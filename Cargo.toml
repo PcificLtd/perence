@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qwen4-core",
+    "crates/qwen4-weights",
+    "crates/qwen4-kernels",
+    "crates/qwen4-cache",
+    "crates/qwen4-rdma",
+    "crates/qwen4-model",
+    "crates/qwen4-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytemuck = { version = "1.21", features = ["derive"] }
+fancy-regex = "0.14"
+half = { version = "2.4", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+libc = "0.2"
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+qwen4-core = { path = "crates/qwen4-core" }
+qwen4-weights = { path = "crates/qwen4-weights" }
+qwen4-kernels = { path = "crates/qwen4-kernels" }
+qwen4-cache = { path = "crates/qwen4-cache" }
+qwen4-rdma = { path = "crates/qwen4-rdma" }
+qwen4-model = { path = "crates/qwen4-model" }

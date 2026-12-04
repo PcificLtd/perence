@@ -1,0 +1,6 @@
+/target/
+*.q4bin
+*.cubin
+*.ptx
+.DS_Store
+*.log

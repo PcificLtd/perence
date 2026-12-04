@@ -1,0 +1,33 @@
+//! Async overlap scheduler and OpenAI-compatible 1P1D server (`--role prefill|decode|router|hybrid`).
+
+pub mod backend;
+pub mod cli;
+pub mod engine_backend;
+pub mod gpu_engine;
+pub mod openai;
+pub mod qwen4_chat;
+pub mod qwen4_sampler;
+pub mod qwen4_tokenizer;
+pub mod qwen4_vision;
+pub mod router;
+pub mod scheduler;
+
+pub use backend::{
+    BackendError, BackendStepOutput, BoxFuture, FinishReason, InferenceBackend, MockBackend,
+    PageId, PrefillHandoffReceipt, RequestId, SampledToken, TokenId,
+};
+pub use cli::{CliArgs, CliError};
+pub use engine_backend::{HandoffTelemetry, Qwen4EngineBackend};
+pub use openai::{
+    AssistantMessage, ChatChoice, ChatChunkChoice, ChatCompletionChunk, ChatCompletionRequest,
+    ChatCompletionResponse, ChatDelta, ChatMessage, OpenAiServer, ParsedDelta,
+    ReasoningStreamParser, Usage,
+};
+pub use router::{
+    HandoffRecord, HandoffStage, MetricsSnapshot, PrefixCacheIndex, RoutedStream, Router,
+    RouterError, TokenDelta, WorkerEndpoint,
+};
+pub use scheduler::{
+    ASYNC_PLACEHOLDER_TOKEN_ID, ActiveStreamDiff, AddedRequest, BufferSlot, OverlapScheduler,
+    RequestPhase, SchedulerConfig, SchedulerError, SchedulerRequest, StepDiff,
+};

@@ -1,0 +1,16 @@
+[package]
+name = "qwen4-kernels"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+qwen4-core.workspace = true
+thiserror.workspace = true

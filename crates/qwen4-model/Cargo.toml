@@ -1,0 +1,19 @@
+[package]
+name = "qwen4-model"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+cuda = ["qwen4-kernels/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+qwen4-cache.workspace = true
+qwen4-core.workspace = true
+qwen4-kernels.workspace = true
+qwen4-weights.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "qwen4-rdma"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+rdma = []
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+qwen4-cache.workspace = true
+qwen4-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

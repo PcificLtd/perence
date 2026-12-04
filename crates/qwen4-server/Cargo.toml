@@ -1,0 +1,27 @@
+[package]
+name = "qwen4-server"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+cuda = ["qwen4-model/cuda", "qwen4-kernels/cuda"]
+rdma = ["qwen4-rdma/rdma"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+fancy-regex.workspace = true
+image.workspace = true
+qwen4-cache.workspace = true
+qwen4-core.workspace = true
+qwen4-kernels.workspace = true
+qwen4-model.workspace = true
+qwen4-rdma.workspace = true
+qwen4-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

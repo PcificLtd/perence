@@ -298,7 +298,7 @@ mod protocol {
            --no-vision                         Disable vision encoder\n\
            --max-seq-len <N>                   Max KV cache sequence length (env: MAX_SEQ_LEN; default: 131072 on >= 48 GiB VRAM, else 65536)\n\
            --max-image-pixels <N>              Max pixels per image (default: 1048576)\n\
-           --max-concurrent-slots <N>          Concurrent request slots, clamped 1..=64 (env: QWEN4_MAX_CONCURRENT_SLOTS; default: 64 on >= 48 GiB VRAM, else 16)\n\
+           --max-concurrent-slots <N>          Concurrent request slots, clamped 1..=64 (env: QWEN4_MAX_CONCURRENT_SLOTS; default: 64 on >= 48 GiB VRAM, 32 on >= 28 GiB, else 16)\n\
            -h, --help                          Show this help message"
     }
 

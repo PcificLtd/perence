@@ -130,6 +130,24 @@ pub fn should_parallelize_engram_lookups(on_network_fs: bool, b: usize) -> bool 
     on_network_fs && b >= 2
 }
 
+/// `(prefetch, parallel)` for one batch of `b` Engram lookups: `prefetch` issues
+/// `posix_fadvise(WILLNEED)`, `parallel` runs one scoped thread per row. A network filesystem
+/// only counts as such until background warmup has pulled the table into host RAM (see
+/// [`need_network_engram_io`]), because after that every lookup is a RAM hit and each FUSE
+/// syscall or thread spawn is pure overhead on the decode step.
+pub fn engram_lookup_io(
+    policy: EngramCachePolicy,
+    on_network_fs: bool,
+    engram_warm_done: bool,
+    b: usize,
+) -> (bool, bool) {
+    let network = need_network_engram_io(on_network_fs, engram_warm_done);
+    (
+        should_prefetch_engram_tokens_on_fs(policy, network),
+        should_parallelize_engram_lookups(network, b),
+    )
+}
+
 /// Computes `(slot_stride, ring_slots)` for the V9 single-allocation pinned DMA ring.
 ///
 /// Sequential MooseFS streaming (`stream_flat_payload_sequential_pipelined`) allocates a 4-slot
@@ -1139,6 +1157,12 @@ pub const HIGH_VRAM_DEFAULT_CONCURRENT_SLOTS: usize =
     qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
 /// KV pages the high-VRAM pool aims for (`49,152 x 16` = 786,432 tokens, ~7.6 GiB FP8).
 pub const HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES: usize = 49_152;
+/// Cards with at least this much VRAM (`28 GiB`, the 32 GB RTX 5090) get 32 slots.
+pub const MID_VRAM_THRESHOLD_BYTES: usize = 28 * 1024 * 1024 * 1024;
+/// Default continuous-batching slots on 28..48 GiB cards. 32 slots of recurrent state cost
+/// ~1.03 GiB, so with the 20,000-page KV target the pool still leaves over 2 GiB of the RTX
+/// 5090's ~8.5 GiB free VRAM unused beyond the 1.5 GiB headroom.
+pub const MID_VRAM_DEFAULT_CONCURRENT_SLOTS: usize = 32;
 
 /// Context window and pool sizing defaults for a card's total VRAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1148,8 +1172,8 @@ pub struct VramCapacityDefaults {
     pub target_concurrent_kv_pages: usize,
 }
 
-/// `>= 48 GiB` (RTX PRO 6000): 128K context, 64 slots, 49,152 pages. Below (RTX 5090): 64K
-/// context, 16 slots, 20,000 pages.
+/// `>= 48 GiB` (RTX PRO 6000): 128K context, 64 slots, 49,152 pages. `28..48 GiB` (32 GB RTX
+/// 5090): 64K context, 32 slots, 20,000 pages. Below: 64K context, 16 slots, 20,000 pages.
 pub fn vram_capacity_defaults(total_vram_bytes: usize) -> VramCapacityDefaults {
     if total_vram_bytes >= HIGH_VRAM_THRESHOLD_BYTES {
         VramCapacityDefaults {
@@ -1160,7 +1184,11 @@ pub fn vram_capacity_defaults(total_vram_bytes: usize) -> VramCapacityDefaults {
     } else {
         VramCapacityDefaults {
             max_seq_len: 65_536,
-            max_concurrent_slots: qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS,
+            max_concurrent_slots: if total_vram_bytes >= MID_VRAM_THRESHOLD_BYTES {
+                MID_VRAM_DEFAULT_CONCURRENT_SLOTS
+            } else {
+                qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS
+            },
             target_concurrent_kv_pages: TARGET_CONCURRENT_KV_PAGES,
         }
     }
@@ -6850,6 +6878,50 @@ pub fn v21_profile_fields(
 }
 
 // ============================================================================================
+// Wave 1B (V25): multi-slot DFlash2 draft + verify kernels of `qwen4_sm120_pro6000_*.cuh`.
+// ============================================================================================
+
+/// Frozen V25 kernel ABI: `(name, parameter count)`, the 8 batched DFlash2 kernels of
+/// `qwen4_sm120_pro6000_dflash2.cuh` then the 10 verify / rollback kernels of
+/// `qwen4_sm120_pro6000_verify.cuh`. All optional: older cubins report them missing.
+pub const V25_KERNEL_ABI: [(&str, usize); 18] = [
+    ("dflash2_embed_multi_slot_v25_sm120", 6),
+    ("dflash2_gemm_fp8_tc_batched_v25_sm120", 8),
+    ("dflash2_gemm_bf16_tc_batched_v25_sm120", 7),
+    ("dflash2_qk_norm_rope_multi_slot_v25_sm120", 15),
+    ("dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120", 13),
+    ("dflash2_candidate_selector_walk_multi_slot_v25_sm120", 17),
+    ("dflash2_gather_tail_rows_v25_sm120", 5),
+    ("gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120", 11),
+    ("gdn_conv1d_silu_multi_slot_verify_v25_sm120", 7),
+    ("gdn_conv_rollback_all30_multi_slot_v25_sm120", 7),
+    ("gdn_verify_pingpong_multi_slot_v25_sm120", 18),
+    ("gdn_replay_all30_multi_slot_v25_sm120", 10),
+    ("full_attn_prep_mrope_kv_paged_verify_v25_sm120", 20),
+    ("full_attn_paged_fp8_verify_tc_v25_sm120", 17),
+    ("ple_engram_layer1_verify_multi_slot_v25_sm120", 12),
+    ("ple_conv_rollback_multi_slot_v25_sm120", 6),
+    ("gpu_logits_topk32_stage1_v25_sm120", 7),
+    ("lmhead_stoch_verify_multi_slot_v25_sm120", 17),
+];
+
+/// Wave 1B fields `/debug/profile` reports: how many of the [`V25_KERNEL_ABI`] kernels the
+/// cubin exports (`loaded[i]` is entry `i`) and the names of the missing ones.
+pub fn v25_profile_fields(loaded: &[bool; 18]) -> serde_json::Value {
+    let missing: Vec<&str> = V25_KERNEL_ABI
+        .iter()
+        .zip(loaded)
+        .filter(|(_, ok)| !**ok)
+        .map(|((name, _), _)| *name)
+        .collect();
+    serde_json::json!({
+        "v25_kernels_loaded": V25_KERNEL_ABI.len() - missing.len(),
+        "v25_kernels_total": V25_KERNEL_ABI.len(),
+        "v25_kernels_missing": missing,
+    })
+}
+
+// ============================================================================================
 // Wave 12B (V22): FP8 DFlash2 `fc`, captured `count = 1..=8` context ingest graphs, pinned
 // DFlash2 control uploads.
 // ============================================================================================
@@ -7362,8 +7434,7 @@ mod cuda_engine {
         plan_vision_batch, select_decode_output_mode, select_fused_proj_batch_variant,
         select_hc_inject_combine_path, select_hc_inject_rmsnorm_v7_path, select_moe_decode_path,
         select_nvfp4_fp16x_gemv_kernel, should_auto_enable_cublaslt_nvfp4, should_enable_pdl,
-        should_parallelize_engram_lookups, should_prefetch_engram_tokens_on_fs,
-        should_skip_mtp_lm_head,
+        engram_lookup_io, should_parallelize_engram_lookups, should_skip_mtp_lm_head,
         should_use_deterministic_moe_down_reduce, should_use_mtp_shortlist,
         should_use_v9_full_attn_tc_prefill, should_use_v9_gdn_conv_2d,
         should_use_v9_gdn_wy_prefill, should_use_v9_moe_tc_prefill, should_use_v9_ple_prefill,
@@ -7443,7 +7514,8 @@ mod cuda_engine {
         v20_full_attn_tc_splits, v20_profile_fields, v20_top8_groups_shared_down_launch,
         V21_DFLASH2_ATTN_SLIDING_BF16_TC_B8, V21_DFLASH2_CONV_PROJ_GROUPED_CONV,
         V21_HC_DOWN_UP_DONE_BYTES, V21_HC_DOWN_UP_MIX_TC_B8,
-        V21_HC_LOW_FP16_BYTES, V21_SHORTLIST_LMHEAD_TOPK_FAST, V21KernelsLoaded, Wave11bKnobs,
+        V21_HC_LOW_FP16_BYTES, V21_SHORTLIST_LMHEAD_TOPK_FAST, V21KernelsLoaded, V25_KERNEL_ABI,
+        Wave11bKnobs, v25_profile_fields,
         dflash2_attn_splits, should_use_v21_dflash2_attn,
         should_use_v21_dflash2_conv_proj, should_use_v21_dflash2_shortlist,
         should_use_v21_hc_down_up_mix, target_hc_component_counts, v21_dflash2_attn_tc_launch,
@@ -9007,6 +9079,8 @@ mod cuda_engine {
         dflash2_attn_sliding_bf16_tc_b8_v21_sm120: Option<CudaFunction>,
         gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120: Option<CudaFunction>,
         dflash2_conv_proj_and_grouped_conv_v21_sm120: Option<CudaFunction>,
+        /// V25 multi-slot kernels in [`V25_KERNEL_ABI`] order.
+        v25_multi_slot: [Option<CudaFunction>; 18],
     }
 
     impl Kernels {
@@ -9308,6 +9382,7 @@ mod cuda_engine {
                 dflash2_attn_sliding_bf16_tc_b8_v21_sm120: opt(V21_DFLASH2_ATTN_SLIDING_BF16_TC_B8),
                 gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120: opt(V21_SHORTLIST_LMHEAD_TOPK_FAST),
                 dflash2_conv_proj_and_grouped_conv_v21_sm120: opt(V21_DFLASH2_CONV_PROJ_GROUPED_CONV),
+                v25_multi_slot: V25_KERNEL_ABI.map(|(name, _)| opt(name)),
                 module,
             })
         }
@@ -9470,6 +9545,10 @@ mod cuda_engine {
                 top8_groups_shared_down: self.fused_top8_groups_and_shared_down_v20_sm120.is_some(),
                 full_attn_decode_fp8_tc_b8: self.full_attn_decode_fp8_tc_b8_v20_sm120.is_some(),
             }
+        }
+
+        fn v25_loaded(&self) -> [bool; 18] {
+            self.v25_multi_slot.each_ref().map(Option::is_some)
         }
 
         fn v21_loaded(&self) -> V21KernelsLoaded {
@@ -10215,17 +10294,12 @@ mod cuda_engine {
         }
     }
 
-    /// `posix_fadvise(WILLNEED)` for every row's Engram pages before any lookup faults one, per
-    /// [`should_prefetch_engram_tokens_on_fs`]. The runtime's own policy skips the hint under
+    /// `posix_fadvise(WILLNEED)` for every row's Engram pages before any lookup faults one, when
+    /// [`engram_lookup_io`] asks for it. The runtime's own policy skips the hint under
     /// `RetainInHostRam`, so the hint is issued with `TrimHostRss`, which only selects the
     /// WILLNEED path here (page-cache trimming runs separately in `maybe_trim_page_cache`).
-    fn prefetch_engram_rows(
-        rt: &SsdEngramRuntime,
-        policy: EngramCachePolicy,
-        on_network_fs: bool,
-        histories: &[&[i32]],
-    ) {
-        if should_prefetch_engram_tokens_on_fs(policy, on_network_fs) {
+    fn prefetch_engram_rows(rt: &SsdEngramRuntime, prefetch: bool, histories: &[&[i32]]) {
+        if prefetch {
             let _ = rt.prefetch_for_tokens_with_policy(histories, EngramCachePolicy::TrimHostRss);
         }
     }
@@ -21769,6 +21843,16 @@ mod cuda_engine {
                 });
         }
 
+        /// [`engram_lookup_io`] for `b` rows with this engine's policy, filesystem and warmup state.
+        fn engram_lookup_io(&self, b: usize) -> (bool, bool) {
+            engram_lookup_io(
+                self.engram_cache_policy,
+                self.engram_on_network_fs,
+                self.engram_warm_done.load(std::sync::atomic::Ordering::Acquire),
+                b,
+            )
+        }
+
         /// Returns `true` when `lm_head` + loaded `sm_120a` V8 kernels support fused persistent
         /// Top-K (`K = 1` greedy & `K = 32` stochastic) + GPU softmax/filter + stochastic verify.
         fn can_use_fused_nvfp4_lmhead_topk(&self) -> bool {
@@ -22334,8 +22418,8 @@ mod cuda_engine {
 
         /// Sizes and allocates the paged KV pool (10 layers x K / V pages + scales) and per-slot
         /// SSM / conv / PLE state from free VRAM (see [`plan_concurrent_slot_capacity_with_limits`]):
-        /// up to 16 slots / 20,000 pages below 48 GiB total VRAM, 64 slots / 49,152 pages at or
-        /// above it (see [`vram_capacity_defaults`]). `max_slots_override` replaces the slot cap
+        /// up to 16 slots / 20,000 pages below 28 GiB total VRAM, 32 slots / 20,000 pages below
+        /// 48 GiB, 64 slots / 49,152 pages at or above it (see [`vram_capacity_defaults`]). `max_slots_override` replaces the slot cap
         /// (capped to `MAX_CONCURRENT_SLOTS`). Returns `None`, allocating nothing, when fewer than
         /// two slots fit or the engine cannot decode slots together (see
         /// `concurrent_decode_supported`). Idempotent.
@@ -22743,12 +22827,8 @@ mod cuda_engine {
             if ple_active {
                 let histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
                 if let Some(ref rt) = self.ssd_engram {
-                    prefetch_engram_rows(
-                        rt,
-                        self.engram_cache_policy,
-                        self.engram_on_network_fs,
-                        &histories,
-                    );
+                    let (prefetch, _) = self.engram_lookup_io(histories.len());
+                    prefetch_engram_rows(rt, prefetch, &histories);
                 }
                 // Host Engram lookup + H2D before the forward, so the forward (and its graph)
                 // only reads the fixed `ple_engram_in` buffer.
@@ -25225,6 +25305,7 @@ mod cuda_engine {
             self.ensure_decode_step_pinned()?;
 
             let b = tokens.len();
+            let (prefetch, parallel) = self.engram_lookup_io(b);
             let stream = self.backend.raw_stream();
             let ctrl = pack_decode_ctrl(tokens, rope_positions, start_pos);
             let pinned = self
@@ -25312,8 +25393,7 @@ mod cuda_engine {
                         )?;
                     }
                 } else if self.kernels.dequant_fp8_engram_to_f32.is_some() {
-                    prefetch_engram_rows(rt, self.engram_cache_policy, self.engram_on_network_fs, histories);
-                    let parallel = should_parallelize_engram_lookups(self.engram_on_network_fs, b);
+                    prefetch_engram_rows(rt, prefetch, histories);
                     let out =
                         &mut pinned.as_mut_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed];
                     if parallel {
@@ -25337,8 +25417,7 @@ mod cuda_engine {
                         )?;
                     }
                 } else {
-                    prefetch_engram_rows(rt, self.engram_cache_policy, self.engram_on_network_fs, histories);
-                    let parallel = should_parallelize_engram_lookups(self.engram_on_network_fs, b);
+                    prefetch_engram_rows(rt, prefetch, histories);
                     let out = &mut self.host_engram[..needed];
                     if parallel {
                         std::thread::scope(|scope| {
@@ -25775,12 +25854,8 @@ mod cuda_engine {
                         .map(|t| &step.engram_history[..step.engram_prefix_len + t + 1])
                         .collect();
                     if let Some(ref rt) = self.ssd_engram {
-                        prefetch_engram_rows(
-                            rt,
-                            self.engram_cache_policy,
-                            self.engram_on_network_fs,
-                            &h,
-                        );
+                        let (prefetch, _) = self.engram_lookup_io(b);
+                        prefetch_engram_rows(rt, prefetch, &h);
                     }
                     h
                 } else {
@@ -29053,6 +29128,7 @@ mod cuda_engine {
                     self.v21_dflash2,
                 );
                 let (dflash2_ingest_b8_us, dflash2_ingest_fc_us) = self.profile_dflash2_ingest(kv_pos)?;
+                let v25_fields = v25_profile_fields(&self.kernels.v25_loaded());
                 let v22_fields = v22_profile_fields(
                     dflash2_ingest_b8_us,
                     dflash2_ingest_fc_us,
@@ -29125,8 +29201,12 @@ mod cuda_engine {
                     "dflash2_fc_fp8": v22_fields["dflash2_fc_fp8"],
                     "dflash2_ingest_graph": v22_fields["dflash2_ingest_graph"],
                 });
-                if let (Some(out), serde_json::Value::Object(fields)) = (profile.as_object_mut(), scaling) {
-                    out.extend(fields);
+                if let Some(out) = profile.as_object_mut() {
+                    for extra in [scaling, v25_fields] {
+                        if let serde_json::Value::Object(fields) = extra {
+                            out.extend(fields);
+                        }
+                    }
                 }
                 Ok(profile)
             })();
@@ -36907,6 +36987,21 @@ mod tests {
     }
 
     #[test]
+    fn wave1b_engram_lookups_skip_fuse_io_once_warmup_holds_the_table_in_ram() {
+        let retain = EngramCachePolicy::RetainInHostRam;
+        // Cold network filesystem: WILLNEED hints plus one thread per row overlap the faults.
+        assert_eq!(engram_lookup_io(retain, true, false, 8), (true, true));
+        // Warmup done: rows come from RAM, so no `posix_fadvise` and no thread spawns.
+        assert_eq!(engram_lookup_io(retain, true, true, 8), (false, false));
+        assert_eq!(engram_lookup_io(retain, true, true, 1024), (false, false));
+        // Local storage never spawns; `TrimHostRss` keeps its WILLNEED path (no warmup runs).
+        assert_eq!(engram_lookup_io(retain, false, false, 8), (false, false));
+        let trim = EngramCachePolicy::TrimHostRss;
+        assert_eq!(engram_lookup_io(trim, false, false, 8), (true, false));
+        assert_eq!(engram_lookup_io(trim, true, false, 1), (true, false));
+    }
+
+    #[test]
     fn wave7b_shortlist_guard_drops_the_shortlist_after_sustained_misses() {
         // 3 consecutive full rounds accepting <= 1 outside think prose.
         let mut g = Dflash2ShortlistGuard::new(true);
@@ -37859,6 +37954,52 @@ mod tests {
     }
 
     #[test]
+    fn wave1b_v25_names_and_arg_counts_match_the_wave1a_kernels() {
+        let abi: [(&str, usize); 18] = [
+            ("dflash2_embed_multi_slot_v25_sm120", 6),
+            ("dflash2_gemm_fp8_tc_batched_v25_sm120", 8),
+            ("dflash2_gemm_bf16_tc_batched_v25_sm120", 7),
+            ("dflash2_qk_norm_rope_multi_slot_v25_sm120", 15),
+            ("dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120", 13),
+            ("dflash2_candidate_selector_walk_multi_slot_v25_sm120", 17),
+            ("dflash2_gather_tail_rows_v25_sm120", 5),
+            ("gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120", 11),
+            ("gdn_conv1d_silu_multi_slot_verify_v25_sm120", 7),
+            ("gdn_conv_rollback_all30_multi_slot_v25_sm120", 7),
+            ("gdn_verify_pingpong_multi_slot_v25_sm120", 18),
+            ("gdn_replay_all30_multi_slot_v25_sm120", 10),
+            ("full_attn_prep_mrope_kv_paged_verify_v25_sm120", 20),
+            ("full_attn_paged_fp8_verify_tc_v25_sm120", 17),
+            ("ple_engram_layer1_verify_multi_slot_v25_sm120", 12),
+            ("ple_conv_rollback_multi_slot_v25_sm120", 6),
+            ("gpu_logits_topk32_stage1_v25_sm120", 7),
+            ("lmhead_stoch_verify_multi_slot_v25_sm120", 17),
+        ];
+        assert_eq!(V25_KERNEL_ABI, abi);
+    }
+
+    #[test]
+    fn wave1b_profile_fields_count_the_loaded_v25_kernels_and_name_the_missing_ones() {
+        let all = v25_profile_fields(&[true; 18]);
+        assert_eq!(all["v25_kernels_loaded"], 18);
+        assert_eq!(all["v25_kernels_total"], 18);
+        assert_eq!(all["v25_kernels_missing"], serde_json::json!([]));
+        let mut loaded = [true; 18];
+        loaded[0] = false;
+        loaded[17] = false;
+        let some = v25_profile_fields(&loaded);
+        assert_eq!(some["v25_kernels_loaded"], 16);
+        assert_eq!(
+            some["v25_kernels_missing"],
+            serde_json::json!([
+                "dflash2_embed_multi_slot_v25_sm120",
+                "lmhead_stoch_verify_multi_slot_v25_sm120"
+            ])
+        );
+        assert_eq!(v25_profile_fields(&[false; 18])["v25_kernels_loaded"], 0);
+    }
+
+    #[test]
     fn wave11b_profile_fields_expose_v21_kernels_and_knobs() {
         let loaded = V21KernelsLoaded {
             hc_down_up_mix_tc_b8: true,
@@ -38492,16 +38633,27 @@ mod tests {
     #[test]
     fn wave0b_vram_capacity_defaults_split_at_48_gib() {
         let gib = 1024 * 1024 * 1024usize;
+        // Wave 1B: 32 GB cards default to 32 slots so `C = 32` runs without flags.
         let rtx5090 = vram_capacity_defaults(32 * gib);
         assert_eq!(
             rtx5090,
+            VramCapacityDefaults {
+                max_seq_len: 65_536,
+                max_concurrent_slots: 32,
+                target_concurrent_kv_pages: TARGET_CONCURRENT_KV_PAGES,
+            }
+        );
+        assert_eq!(vram_capacity_defaults(HIGH_VRAM_THRESHOLD_BYTES - 1), rtx5090);
+        assert_eq!(vram_capacity_defaults(MID_VRAM_THRESHOLD_BYTES), rtx5090);
+        // Below 28 GiB the legacy 16-slot default stays.
+        assert_eq!(
+            vram_capacity_defaults(MID_VRAM_THRESHOLD_BYTES - 1),
             VramCapacityDefaults {
                 max_seq_len: 65_536,
                 max_concurrent_slots: qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS,
                 target_concurrent_kv_pages: TARGET_CONCURRENT_KV_PAGES,
             }
         );
-        assert_eq!(vram_capacity_defaults(HIGH_VRAM_THRESHOLD_BYTES - 1), rtx5090);
         let pro6000 = vram_capacity_defaults(96 * gib);
         assert_eq!(
             pro6000,
@@ -38518,6 +38670,32 @@ mod tests {
             qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS
         );
         assert_eq!(HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES, 49_152);
+    }
+
+    #[test]
+    fn wave1b_32_slots_fit_the_free_vram_of_a_32_gb_rtx_5090() {
+        let gib = 1024 * 1024 * 1024usize;
+        let fp8 = KvCacheDType::FP8E4M3;
+        let page = qwen4_cache::paged_slot_pool::kv_page_bytes(fp8);
+        let defaults = vram_capacity_defaults(32 * gib);
+        // ~31.8 GiB usable minus ~23.3 GiB weights + scratch + CUDA context.
+        let free = 8 * gib + gib / 2;
+        let plan = plan_concurrent_slot_capacity_with_limits(
+            free,
+            fp8,
+            CONCURRENT_SLOT_STATE_BYTES,
+            defaults.max_concurrent_slots,
+            defaults.target_concurrent_kv_pages,
+        )
+        .expect("8.5 GiB free fits a pool");
+        assert_eq!(plan.slots, 32);
+        assert_eq!(plan.kv_pages, TARGET_CONCURRENT_KV_PAGES);
+        assert_eq!(plan.ssm_bytes, 32 * CONCURRENT_SLOT_STATE_BYTES);
+        let used = plan.kv_bytes + plan.ssm_bytes + CONCURRENT_VRAM_HEADROOM_BYTES;
+        assert!(used <= free);
+        // Over 2 GiB stays free beyond the headroom for the speculative buffers.
+        assert!(free - used > 2 * gib);
+        assert_eq!(page, 180_224);
     }
 
     #[test]

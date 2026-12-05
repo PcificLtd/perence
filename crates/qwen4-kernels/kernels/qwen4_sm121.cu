@@ -850,6 +850,8 @@ extern "C" __global__ void moe_router_top8_256(
 
     __shared__ float s_val[256];
     __shared__ float s_red[8];
+    __shared__ float s_max;
+    __shared__ float s_inv_sum;
     float v = router_logits[b * 256 + e];
     s_val[e] = v;
     __syncthreads();
@@ -863,20 +865,20 @@ extern "C" __global__ void moe_router_top8_256(
         float m = (e < 8) ? s_red[e] : -1e30f;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, off));
-        if (e == 0) s_red[0] = m;
+        if (e == 0) s_max = m;
     }
     __syncthreads();
-    float p = __expf(v - s_red[0]);
+    float p = __expf(v - s_max);
     float wsum = warp_reduce_sum(p);
     if ((e & 31) == 0) s_red[e >> 5] = wsum;
     __syncthreads();
     if (e < 32) {
         float s = (e < 8) ? s_red[e] : 0.0f;
         s = warp_reduce_sum(s);
-        if (e == 0) s_red[0] = 1.0f / fmaxf(s, 1e-12f);
+        if (e == 0) s_inv_sum = 1.0f / fmaxf(s, 1e-12f);
     }
     __syncthreads();
-    s_val[e] = p * s_red[0];
+    s_val[e] = p * s_inv_sum;
     __syncthreads();
 
     if (e == 0) {

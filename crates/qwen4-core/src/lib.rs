@@ -43,6 +43,14 @@ pub const GB10_MAX_PERSISTING_L2_BYTES: usize = 18 * 1024 * 1024;
 pub const GB10_SHARED_MEM_PER_SM_BYTES: usize = 100 * 1024;
 pub const GB10_REGISTERS_PER_SM: usize = 65_536;
 
+/// Target RTX 5090 (`sm_120a` GB202) hardware constants.
+pub const RTX5090_SM_COUNT: usize = 170;
+pub const RTX5090_L2_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Safe default ceiling when not queried live via `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`.
+pub const RTX5090_MAX_PERSISTING_L2_BYTES: usize = 64 * 1024 * 1024;
+pub const RTX5090_SHARED_MEM_PER_SM_BYTES: usize = 100 * 1024;
+pub const RTX5090_VRAM_BYTES: usize = 32 * 1024 * 1024 * 1024;
+
 /// Default serving budget for 1P1D Spark deployment.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 300_000;
 pub const DEFAULT_PAGE_SIZE: usize = 64;
@@ -109,6 +117,97 @@ pub enum EngineRole {
     Decode,
     Router,
     Hybrid,
+}
+
+/// Hardware-specific tuning profile for Blackwell GPUs (GB10 `sm_121a` vs RTX 5090 `sm_120a`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareProfile {
+    pub target_arch: String,
+    pub sm_count: usize,
+    pub l2_cache_bytes: usize,
+    pub max_persisting_l2_bytes: usize,
+    pub unified_memory: bool,
+    pub default_prefill_chunk: usize,
+    pub default_kv_dtype: KvCacheDType,
+    pub trim_engram_page_cache: bool,
+    pub default_mtp_steps: usize,
+    pub use_cuda_graphs: bool,
+    pub pin_ssm_in_l2: bool,
+}
+
+impl HardwareProfile {
+    /// NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2 / 18 MiB persisting, 121 GiB unified LPDDR5X).
+    pub fn gb10_spark() -> Self {
+        Self {
+            target_arch: "sm_121a".to_string(),
+            sm_count: GB10_SM_COUNT,
+            l2_cache_bytes: GB10_L2_CACHE_BYTES,
+            max_persisting_l2_bytes: GB10_MAX_PERSISTING_L2_BYTES,
+            unified_memory: true,
+            default_prefill_chunk: 256,
+            default_kv_dtype: KvCacheDType::BF16,
+            trim_engram_page_cache: true,
+            default_mtp_steps: 1,
+            use_cuda_graphs: true,
+            pin_ssm_in_l2: false,
+        }
+    }
+
+    /// NVIDIA GeForce RTX 5090 (`sm_120a`, 170 SMs, 96 MiB L2 / 64 MiB default persisting ceiling,
+    /// 32 GiB discrete GDDR7 VRAM + dedicated host DDR5 RAM).
+    pub fn rtx_5090() -> Self {
+        Self {
+            target_arch: "sm_120a".to_string(),
+            sm_count: RTX5090_SM_COUNT,
+            l2_cache_bytes: RTX5090_L2_CACHE_BYTES,
+            max_persisting_l2_bytes: RTX5090_MAX_PERSISTING_L2_BYTES,
+            unified_memory: false,
+            default_prefill_chunk: 1024,
+            default_kv_dtype: KvCacheDType::FP8E4M3,
+            trim_engram_page_cache: false,
+            default_mtp_steps: 3,
+            use_cuda_graphs: true,
+            pin_ssm_in_l2: true,
+        }
+    }
+
+    /// Derives a [`HardwareProfile`] dynamically from live CUDA device attributes.
+    pub fn from_cuda_props(
+        sm_major: u32,
+        sm_minor: u32,
+        sm_count: usize,
+        l2_bytes: usize,
+        max_persisting_l2_bytes: usize,
+        unified_memory: bool,
+    ) -> Self {
+        let target_arch = if sm_major >= 9 {
+            format!("sm_{sm_major}{sm_minor}a")
+        } else {
+            format!("sm_{sm_major}{sm_minor}")
+        };
+        let high_throughput_discrete = !unified_memory && sm_count >= 96;
+        let ssm_slot_bytes = Qwen4Config::qwen4_35b_a3b().ssm_state_bytes_per_slot();
+        let pin_ssm_in_l2 =
+            max_persisting_l2_bytes >= ssm_slot_bytes && l2_bytes >= ssm_slot_bytes;
+
+        Self {
+            target_arch,
+            sm_count,
+            l2_cache_bytes: l2_bytes,
+            max_persisting_l2_bytes,
+            unified_memory,
+            default_prefill_chunk: if high_throughput_discrete { 1024 } else { 256 },
+            default_kv_dtype: if unified_memory {
+                KvCacheDType::BF16
+            } else {
+                KvCacheDType::FP8E4M3
+            },
+            trim_engram_page_cache: unified_memory,
+            default_mtp_steps: if high_throughput_discrete { 3 } else { 1 },
+            use_cuda_graphs: sm_major >= 8,
+            pin_ssm_in_l2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,5 +423,89 @@ mod tests {
         assert_eq!(DType::NVFP4.storage_bytes(16), 9);
         assert_eq!(DType::BF16.storage_bytes(16), 32);
         assert_eq!(DType::FP8E4M3.storage_bytes(16), 16);
+    }
+
+    #[test]
+    fn rtx5090_constants_and_hardware_profiles_match_architecture() {
+        assert_eq!(RTX5090_SM_COUNT, 170);
+        assert_eq!(RTX5090_L2_CACHE_BYTES, 96 * 1024 * 1024);
+        assert_eq!(RTX5090_MAX_PERSISTING_L2_BYTES, 64 * 1024 * 1024);
+        assert_eq!(RTX5090_SHARED_MEM_PER_SM_BYTES, 100 * 1024);
+        assert_eq!(RTX5090_VRAM_BYTES, 32 * 1024 * 1024 * 1024);
+
+        let gb10 = HardwareProfile::gb10_spark();
+        assert_eq!(gb10.target_arch, "sm_121a");
+        assert_eq!(gb10.sm_count, GB10_SM_COUNT);
+        assert_eq!(gb10.l2_cache_bytes, GB10_L2_CACHE_BYTES);
+        assert_eq!(gb10.max_persisting_l2_bytes, GB10_MAX_PERSISTING_L2_BYTES);
+        assert!(gb10.unified_memory);
+        assert_eq!(gb10.default_prefill_chunk, 256);
+        assert_eq!(gb10.default_kv_dtype, KvCacheDType::BF16);
+        assert!(gb10.trim_engram_page_cache);
+        assert_eq!(gb10.default_mtp_steps, 1);
+        assert!(!gb10.pin_ssm_in_l2);
+
+        let rtx = HardwareProfile::rtx_5090();
+        assert_eq!(rtx.target_arch, "sm_120a");
+        assert_eq!(rtx.sm_count, RTX5090_SM_COUNT);
+        assert_eq!(rtx.l2_cache_bytes, RTX5090_L2_CACHE_BYTES);
+        assert_eq!(rtx.max_persisting_l2_bytes, RTX5090_MAX_PERSISTING_L2_BYTES);
+        assert!(!rtx.unified_memory);
+        assert_eq!(rtx.default_prefill_chunk, 1024);
+        assert_eq!(rtx.default_kv_dtype, KvCacheDType::FP8E4M3);
+        assert!(!rtx.trim_engram_page_cache);
+        assert_eq!(rtx.default_mtp_steps, 3);
+        assert!(rtx.use_cuda_graphs);
+        assert!(rtx.pin_ssm_in_l2);
+
+        assert_eq!(
+            HardwareProfile::from_cuda_props(
+                12,
+                1,
+                GB10_SM_COUNT,
+                GB10_L2_CACHE_BYTES,
+                GB10_MAX_PERSISTING_L2_BYTES,
+                true,
+            ),
+            gb10
+        );
+        assert_eq!(
+            HardwareProfile::from_cuda_props(
+                12,
+                0,
+                RTX5090_SM_COUNT,
+                RTX5090_L2_CACHE_BYTES,
+                RTX5090_MAX_PERSISTING_L2_BYTES,
+                false,
+            ),
+            rtx
+        );
+
+        // Live CUDA query reporting 48 MiB persisting L2 still fits 30 MiB SSM state;
+        // a 20 MiB persisting L2 ceiling must disable L2 SSM pinning.
+        let rtx_48m = HardwareProfile::from_cuda_props(
+            12,
+            0,
+            170,
+            96 * 1024 * 1024,
+            48 * 1024 * 1024,
+            false,
+        );
+        assert_eq!(rtx_48m.max_persisting_l2_bytes, 48 * 1024 * 1024);
+        assert!(rtx_48m.pin_ssm_in_l2);
+
+        let small_l2 = HardwareProfile::from_cuda_props(
+            12,
+            0,
+            170,
+            96 * 1024 * 1024,
+            20 * 1024 * 1024,
+            false,
+        );
+        assert!(!small_l2.pin_ssm_in_l2);
+
+        // Verify Serialize + Deserialize trait bounds
+        fn assert_serde<T: Serialize + for<'de> Deserialize<'de>>() {}
+        assert_serde::<HardwareProfile>();
     }
 }

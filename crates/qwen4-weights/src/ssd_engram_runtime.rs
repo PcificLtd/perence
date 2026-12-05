@@ -6,13 +6,18 @@
 //! live 16-head n-gram lookup + FP8 E4M3 dequantization, and bounds host `VmRSS` via 1 GiB sliced
 //! `madvise(MADV_DONTNEED)` + `posix_fadvise(POSIX_FADV_DONTNEED)` trimming.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
+
+use anyhow::Context;
 
 use memmap2::Mmap;
 use qwen4_core::DType;
@@ -20,6 +25,7 @@ use serde::Deserialize;
 
 use crate::WeightsError;
 use crate::engram::{DEFAULT_TRIM_SLICE_BYTES, OS_PAGE_SIZE};
+use crate::flat_image::{FlatLoadMode, detect_flat_load_mode};
 use crate::nvfp4::fp8_e4m3_to_f32;
 use crate::safetensors::write_safetensors_file;
 
@@ -66,13 +72,35 @@ pub struct EngramShardDesc {
     pub dim: usize,
 }
 
-/// Telemetry returned by `SsdEngramRuntime::lookup_batch_f32`.
+/// Telemetry returned by `SsdEngramRuntime::lookup_batch_f32` and `lookup_batch_fp8`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngramBatchStats {
     pub tokens: usize,
     pub heads_looked_up: usize,
     pub logical_bytes_read: usize,
     pub elapsed_us: u64,
+}
+
+/// Host page-cache retention policy for the 20.48 GB SSD-backed Engram embedding table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngramCachePolicy {
+    /// Actively trim mapped pages (`madvise`/`posix_fadvise` `DONTNEED`) so host `VmRSS` stays
+    /// bounded on unified-memory hosts like NVIDIA GB10.
+    TrimHostRss,
+    /// Retain hot Engram pages in dedicated host DDR5 RAM with zero trim syscalls (discrete
+    /// RTX 5090 servers with separate host RAM).
+    RetainInHostRam,
+}
+
+impl EngramCachePolicy {
+    /// Selects the appropriate retention policy for a [`qwen4_core::HardwareProfile`].
+    pub fn from_profile(profile: &qwen4_core::HardwareProfile) -> Self {
+        if profile.trim_engram_page_cache {
+            Self::TrimHostRss
+        } else {
+            Self::RetainInHostRam
+        }
+    }
 }
 
 /// Parameters for generating a synthetic multi-shard safetensors Engram table in unit tests.
@@ -98,11 +126,44 @@ struct RawTensorEntry {
     data_offsets: [usize; 2],
 }
 
+/// Sequential chunk size (`16 MiB`) used by Engram page-cache warmers.
+const WARM_SEQUENTIAL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum parallel worker threads used when warming Engram shards from local NVMe.
+const WARM_PARALLEL_MAX_THREADS: usize = 16;
+/// Reusable per-thread `pread` scratch buffer size (`4 MiB`) for parallel Engram warming.
+const WARM_PARALLEL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum batch size for the zero-allocation stack-dedup fast path in `lookup_batch_fp8`
+/// (covers every decode/verify step `B = 2..=8` with zero heap allocations and zero hashing).
+const SMALL_FP8_BATCH_FAST_PATH: usize = 8;
+/// Minimum batch size to parallelize unique FP8 Engram lookups across scoped CPU threads.
+const PARALLEL_FP8_LOOKUP_THRESHOLD: usize = 32;
+
+/// Returns the optimal number of Engram warmer threads for a detected [`FlatLoadMode`]:
+/// `8` parallel readers on network/FUSE filesystems (MooseFS / Cloud network volumes), matching
+/// the 8-reader parallel FUSE loader that doubled load throughput, and `16` parallel workers on
+/// local NVMe/warm storage to saturate 30+ GB/s PCIe SSDs.
+pub fn recommended_engram_warm_threads(mode: FlatLoadMode) -> usize {
+    match mode {
+        FlatLoadMode::Network => 8,
+        FlatLoadMode::Direct | FlatLoadMode::Warm | FlatLoadMode::Auto => WARM_PARALLEL_MAX_THREADS,
+    }
+}
+
 #[derive(Debug)]
 struct MappedShardFile {
+    path: PathBuf,
     #[cfg(target_os = "linux")]
     file: File,
     mmap: Mmap,
+}
+
+struct ParsedCandidateFile {
+    weight_scale: Option<f32>,
+    layer_multipliers: Option<[i64; PLE_NGRAM_SIZE]>,
+    ngram_heads_offsets: Option<[i64; PLE_NUM_HEADS]>,
+    ngram_heads_vocab_sizes: Option<[i64; PLE_NUM_HEADS]>,
+    mapped: Option<MappedShardFile>,
+    file_shards: Vec<(usize, usize, usize, usize)>,
 }
 
 /// Zero-copy SSD-backed runtime for the 128-shard FP8 E4M3 PLE/Engram table.
@@ -116,17 +177,81 @@ pub struct SsdEngramRuntime {
     shards: Vec<EngramShardDesc>,
     rows_per_shard: usize,
     total_rows: usize,
+    cache_policy: EngramCachePolicy,
+    /// `true` when bulk `POSIX_FADV_WILLNEED` was held back at open so it does not compete with
+    /// the `.q4bin` weight load for the same disk; [`Self::trigger_deferred_prefetch`] fires it.
+    prefetch_deferred: bool,
+    prefetched: AtomicBool,
+    willneed_files_advised: AtomicUsize,
 }
 
 impl SsdEngramRuntime {
     /// Opens ONLY the `.safetensors` files containing the `ple_embedding.*` metadata and
-    /// `shard_{0..N-1}.weight` tensors, keeping the entire FP8 table mapped on SSD with zero RAM copies.
+    /// `shard_{0..N-1}.weight` tensors in parallel via `std::thread::scope`, keeping the entire
+    /// FP8 table mapped on SSD with zero RAM copies under [`EngramCachePolicy::TrimHostRss`].
     ///
     /// When `model.safetensors.index.json` is present (standard HuggingFace checkpoint layout),
     /// unrelated shards (`model-00007..00011`) are never opened, and files holding only the 4 tiny
     /// metadata tensors (`model-00006`) are read via `File::read_exact` without creating an `mmap`.
     pub fn open_from_safetensors_dir(model_dir: &Path) -> Result<Self, WeightsError> {
+        Self::open_from_safetensors_dir_with_policy(model_dir, EngramCachePolicy::TrimHostRss)
+    }
+
+    /// Opens the Engram shards from `model_dir` with an explicit [`EngramCachePolicy`].
+    ///
+    /// - Under [`EngramCachePolicy::TrimHostRss`], advises `MADV_RANDOM` + `POSIX_FADV_RANDOM` so
+    ///   random 128-byte lookups never trigger FUSE/MooseFS readahead amplification.
+    /// - Under [`EngramCachePolicy::RetainInHostRam`], omits `MADV_RANDOM` / `POSIX_FADV_RANDOM`
+    ///   (which fight kernel readahead during warming) and instead advises `MADV_HUGEPAGE` +
+    ///   `POSIX_FADV_WILLNEED` so the 20.48 GB table warms rapidly into 2 MiB transparent hugepages.
+    pub fn open_from_safetensors_dir_with_policy(
+        model_dir: &Path,
+        policy: EngramCachePolicy,
+    ) -> Result<Self, WeightsError> {
+        Self::open_inner(model_dir, policy, false)
+    }
+
+    /// Opens and mmaps the Engram shards like [`Self::open_from_safetensors_dir_with_policy`] but
+    /// issues ZERO `POSIX_FADV_WILLNEED`, so a cold boot does not make 20.48 GB of Engram
+    /// readahead fight the 22 GB `.q4bin` load on the same disk. Call
+    /// [`Self::trigger_deferred_prefetch`] once the weights are resident on the GPU.
+    pub fn open_from_safetensors_dir_deferred(
+        model_dir: &Path,
+        policy: EngramCachePolicy,
+    ) -> Result<Self, WeightsError> {
+        Self::open_inner(model_dir, policy, true)
+    }
+
+    fn open_inner(
+        model_dir: &Path,
+        policy: EngramCachePolicy,
+        defer_prefetch: bool,
+    ) -> Result<Self, WeightsError> {
+        let fire_willneed = !defer_prefetch;
         let candidate_paths = discover_ple_safetensors_files(model_dir)?;
+
+        let parsed_results: Vec<Result<ParsedCandidateFile, WeightsError>> =
+            if candidate_paths.len() <= 1 {
+                candidate_paths
+                    .iter()
+                    .map(|p| open_and_parse_candidate_file(p, policy, fire_willneed))
+                    .collect()
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = candidate_paths
+                        .iter()
+                        .map(|path| {
+                            scope.spawn(move || {
+                                open_and_parse_candidate_file(path, policy, fire_willneed)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("Engram shard open thread panicked"))
+                        .collect()
+                })
+            };
 
         let mut shard_files: Vec<MappedShardFile> = Vec::new();
         let mut shards_by_idx: BTreeMap<usize, EngramShardDesc> = BTreeMap::new();
@@ -135,117 +260,26 @@ impl SsdEngramRuntime {
         let mut ngram_heads_offsets: Option<[i64; PLE_NUM_HEADS]> = None;
         let mut ngram_heads_vocab_sizes: Option<[i64; PLE_NUM_HEADS]> = None;
 
-        for path in candidate_paths {
-            let mut file = File::open(&path)?;
-            let file_len = usize::try_from(file.metadata()?.len()).map_err(|_| {
-                WeightsError::InvalidSafetensorsHeader(format!(
-                    "shard {} exceeds addressable size",
-                    path.display()
-                ))
-            })?;
-            let (data_base, raw_map) = read_safetensors_header(&mut file, file_len, &path)?;
-
-            if let Some(val) = raw_map.get(PLE_WEIGHT_SCALE_TENSOR) {
-                let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
-                let bytes = read_tensor_payload(
-                    &mut file,
-                    data_base,
-                    file_len,
-                    PLE_WEIGHT_SCALE_TENSOR,
-                    &raw,
-                    "F32",
-                    4,
-                )?;
-                let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for parsed in parsed_results {
+            let parsed = parsed?;
+            if let Some(scale) = parsed.weight_scale {
                 weight_scale = Some(scale);
             }
-
-            if let Some(val) = raw_map.get(PLE_LAYER_MULTIPLIERS_TENSOR) {
-                let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
-                let bytes = read_tensor_payload(
-                    &mut file,
-                    data_base,
-                    file_len,
-                    PLE_LAYER_MULTIPLIERS_TENSOR,
-                    &raw,
-                    "I64",
-                    PLE_NGRAM_SIZE * 8,
-                )?;
-                layer_multipliers = Some(parse_i64_array::<PLE_NGRAM_SIZE>(&bytes));
+            if let Some(mults) = parsed.layer_multipliers {
+                layer_multipliers = Some(mults);
+            }
+            if let Some(offs) = parsed.ngram_heads_offsets {
+                ngram_heads_offsets = Some(offs);
+            }
+            if let Some(vocabs) = parsed.ngram_heads_vocab_sizes {
+                ngram_heads_vocab_sizes = Some(vocabs);
             }
 
-            if let Some(val) = raw_map.get(PLE_HEADS_OFFSETS_TENSOR) {
-                let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
-                let bytes = read_tensor_payload(
-                    &mut file,
-                    data_base,
-                    file_len,
-                    PLE_HEADS_OFFSETS_TENSOR,
-                    &raw,
-                    "I64",
-                    PLE_NUM_HEADS * 8,
-                )?;
-                ngram_heads_offsets = Some(parse_i64_array::<PLE_NUM_HEADS>(&bytes));
-            }
-
-            if let Some(val) = raw_map.get(PLE_HEADS_VOCAB_SIZES_TENSOR) {
-                let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
-                let bytes = read_tensor_payload(
-                    &mut file,
-                    data_base,
-                    file_len,
-                    PLE_HEADS_VOCAB_SIZES_TENSOR,
-                    &raw,
-                    "I64",
-                    PLE_NUM_HEADS * 8,
-                )?;
-                ngram_heads_vocab_sizes = Some(parse_i64_array::<PLE_NUM_HEADS>(&bytes));
-            }
-
-            let mut file_shards: Vec<(usize, usize, usize, usize)> = Vec::new();
-            for (name, val) in &raw_map {
-                let Some(shard_idx) = parse_shard_index(name) else {
-                    continue;
-                };
-                let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
-                if raw.dtype != "F8_E4M3" {
-                    return Err(WeightsError::UnsupportedDType(format!(
-                        "expected F8_E4M3 for `{name}`, found {}",
-                        raw.dtype
-                    )));
-                }
-                if raw.shape.len() != 2 || raw.shape[0] == 0 || raw.shape[1] != PLE_HEAD_DIM {
-                    return Err(WeightsError::ShapeMismatch(format!(
-                        "expected [rows > 0, {PLE_HEAD_DIM}] for `{name}`, found {:?}",
-                        raw.shape
-                    )));
-                }
-                let rows = raw.shape[0];
-                let dim = raw.shape[1];
-                let expected_bytes = rows.checked_mul(dim).ok_or_else(|| {
-                    WeightsError::ShapeMismatch(format!("shard `{name}` byte size overflow"))
-                })?;
-                let (file_offset, byte_len) =
-                    checked_tensor_range(data_base, file_len, name, raw.data_offsets)?;
-                if byte_len != expected_bytes {
-                    return Err(WeightsError::ShapeMismatch(format!(
-                        "shard `{name}` shape [{rows}, {dim}] requires {expected_bytes} bytes, got {byte_len}"
-                    )));
-                }
-                file_shards.push((shard_idx, file_offset, rows, dim));
-            }
-
-            if !file_shards.is_empty() {
+            if let Some(mapped) = parsed.mapped {
                 let shard_file_idx = shard_files.len();
-                // SAFETY: Safetensors checkpoint files are immutable read-only weight files.
-                let mmap = unsafe { Mmap::map(&file)? };
-                shard_files.push(MappedShardFile {
-                    #[cfg(target_os = "linux")]
-                    file,
-                    mmap,
-                });
+                shard_files.push(mapped);
 
-                for (shard_idx, byte_offset, rows, dim) in file_shards {
+                for (shard_idx, byte_offset, rows, dim) in parsed.file_shards {
                     let desc = EngramShardDesc {
                         shard_idx,
                         shard_file_idx,
@@ -323,6 +357,11 @@ impl SsdEngramRuntime {
             WeightsError::InvalidEngramTable("total Engram rows overflow usize".to_string())
         })?;
 
+        let willneed_issued = if fire_willneed && policy == EngramCachePolicy::RetainInHostRam {
+            shard_files.len()
+        } else {
+            0
+        };
         Ok(Self {
             shard_files,
             weight_scale,
@@ -332,7 +371,100 @@ impl SsdEngramRuntime {
             shards,
             rows_per_shard,
             total_rows,
+            cache_policy: policy,
+            prefetch_deferred: defer_prefetch,
+            prefetched: AtomicBool::new(willneed_issued > 0),
+            willneed_files_advised: AtomicUsize::new(willneed_issued),
         })
+    }
+
+    /// Configures the host page-cache retention policy (builder pattern).
+    ///
+    /// On Linux, enabling [`EngramCachePolicy::RetainInHostRam`] advises `MADV_HUGEPAGE`
+    /// (best-effort) across all mapped shard files so the 20.48 GB table uses 2 MiB transparent
+    /// hugepages instead of 4 KiB pages.
+    pub fn with_cache_policy(mut self, policy: EngramCachePolicy) -> Self {
+        self.set_cache_policy(policy);
+        self
+    }
+
+    /// Updates the host page-cache retention policy in place, advising `MADV_HUGEPAGE` on Linux
+    /// when [`EngramCachePolicy::RetainInHostRam`] is selected.
+    pub fn set_cache_policy(&mut self, policy: EngramCachePolicy) {
+        self.cache_policy = policy;
+        self.prefetch_deferred = false;
+        let _ = self.advise_hugepages_for_retention();
+    }
+
+    /// Builder variant of [`Self::set_cache_policy`] that advises only `MADV_HUGEPAGE` and holds
+    /// back the bulk `POSIX_FADV_WILLNEED` until [`Self::trigger_deferred_prefetch`].
+    pub fn with_deferred_cache_policy(mut self, policy: EngramCachePolicy) -> Self {
+        self.cache_policy = policy;
+        self.prefetch_deferred = true;
+        if policy == EngramCachePolicy::RetainInHostRam {
+            for mapped in &self.shard_files {
+                advise_mmap_hugepage(&mapped.mmap);
+            }
+        }
+        self
+    }
+
+    /// Fires the held-back `POSIX_FADV_WILLNEED` across every mapped shard file. Intended to run
+    /// once the `.q4bin` weights are fully on the GPU, so Engram readahead gets the disk to itself.
+    ///
+    /// Returns the number of shard files advised: `0` under [`EngramCachePolicy::TrimHostRss`]
+    /// (random lookups must not warm the whole table) and `0` on every call after the first.
+    pub fn trigger_deferred_prefetch(&self) -> usize {
+        if self.cache_policy != EngramCachePolicy::RetainInHostRam
+            || self.prefetched.swap(true, Ordering::AcqRel)
+        {
+            return 0;
+        }
+        for mapped in &self.shard_files {
+            fadvise_willneed(mapped);
+        }
+        self.willneed_files_advised
+            .fetch_add(self.shard_files.len(), Ordering::AcqRel);
+        self.shard_files.len()
+    }
+
+    /// `true` when the runtime was opened (or reconfigured) with deferred bulk prefetch.
+    pub fn is_prefetch_deferred(&self) -> bool {
+        self.prefetch_deferred
+    }
+
+    /// `true` once bulk `POSIX_FADV_WILLNEED` has been issued for the shard files.
+    pub fn is_prefetched(&self) -> bool {
+        self.prefetched.load(Ordering::Acquire)
+    }
+
+    /// Cumulative number of shard files that received a bulk `POSIX_FADV_WILLNEED` hint.
+    pub fn willneed_files_advised(&self) -> usize {
+        self.willneed_files_advised.load(Ordering::Acquire)
+    }
+
+    /// Advises `MADV_HUGEPAGE` + `POSIX_FADV_WILLNEED` on Linux (best-effort, ignoring non-fatal
+    /// errors) for every mapped Engram shard file when [`EngramCachePolicy::RetainInHostRam`] is
+    /// active.
+    ///
+    /// Returns the number of mapped shard files advised (`0` when [`EngramCachePolicy::TrimHostRss`]).
+    pub fn advise_hugepages_for_retention(&self) -> usize {
+        if self.cache_policy != EngramCachePolicy::RetainInHostRam {
+            return 0;
+        }
+        for mapped in &self.shard_files {
+            advise_mmap_hugepage(&mapped.mmap);
+            fadvise_willneed(mapped);
+        }
+        self.prefetched.store(true, Ordering::Release);
+        self.willneed_files_advised
+            .fetch_add(self.shard_files.len(), Ordering::AcqRel);
+        self.shard_files.len()
+    }
+
+    /// Returns the active host page-cache retention policy.
+    pub fn cache_policy(&self) -> EngramCachePolicy {
+        self.cache_policy
     }
 
     /// Creates a small synthetic multi-file `.safetensors` Engram checkpoint in `dir` and opens it
@@ -595,9 +727,22 @@ impl SsdEngramRuntime {
     /// coalesced 4 KiB pages needed by `token_histories`, returning the number of unique 4 KiB
     /// pages prefetched.
     ///
-    /// Designed to be called right before Layer 0 launches on GPU so the NVMe SSD fetches the
-    /// ~16-64 KiB of n-gram rows asynchronously while Layer 0 runs (~0.4 ms).
+    /// When `self.cache_policy == EngramCachePolicy::RetainInHostRam`, returns `0` immediately
+    /// without issuing blocking `posix_fadvise` syscalls.
     pub fn prefetch_for_tokens(&self, token_histories: &[&[i32]]) -> usize {
+        self.prefetch_for_tokens_with_policy(token_histories, self.cache_policy)
+    }
+
+    /// Policy-explicit variant of [`Self::prefetch_for_tokens`]. Returns `0` immediately when
+    /// `policy == EngramCachePolicy::RetainInHostRam`.
+    pub fn prefetch_for_tokens_with_policy(
+        &self,
+        token_histories: &[&[i32]],
+        policy: EngramCachePolicy,
+    ) -> usize {
+        if policy == EngramCachePolicy::RetainInHostRam {
+            return 0;
+        }
         let (unique_pages, runs) = self.plan_prefetch_runs(token_histories);
 
         #[cfg(target_os = "linux")]
@@ -625,6 +770,221 @@ impl SsdEngramRuntime {
         }
 
         unique_pages
+    }
+
+    /// Warms every mapped Engram shard file into host DDR5 page cache using the optimal strategy
+    /// for the backing filesystem (delegates to [`Self::warm_all_shards_auto`]):
+    /// - Local NVMe / warm storage: up to 16 parallel `pread` workers over 16 MiB chunks (~0.70 s
+    ///   for 20.48 GB on 30+ GB/s NVMe).
+    /// - Network / FUSE storage (MooseFS / Cloud network volumes): 8 parallel `pread` workers
+    ///   over 16 MiB chunks, matching the 8-reader parallel FUSE loader.
+    pub fn warm_all_shards_sequential(&self) -> anyhow::Result<u64> {
+        self.warm_all_shards_auto()
+    }
+
+    /// Auto-selects parallel NVMe warming (`16` threads) vs parallel network warming (`8` threads
+    /// on MooseFS/NFS/FUSE) by inspecting the first shard's backing filesystem via
+    /// [`detect_flat_load_mode`].
+    pub fn warm_all_shards_auto(&self) -> anyhow::Result<u64> {
+        let mode = self
+            .shard_files
+            .first()
+            .map(|f| detect_flat_load_mode(&f.path))
+            .unwrap_or(FlatLoadMode::Warm);
+        let threads = recommended_engram_warm_threads(mode);
+        if threads <= 1 {
+            self.warm_all_shards_single_stream()
+        } else {
+            self.warm_all_shards_parallel(threads).map(|n| n as u64)
+        }
+    }
+
+    /// Warms every mapped Engram shard file into host DDR5 page cache in parallel across
+    /// `num_threads.clamp(1, 16)` workers, partitioning all shard files into `16 MiB` chunks and
+    /// reading via `pread` into a reusable `4 MiB` per-thread scratch buffer.
+    pub fn warm_all_shards_parallel(&self, num_threads: usize) -> anyhow::Result<usize> {
+        let _ = self.advise_hugepages_for_retention();
+
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut max_chunk_len = 0usize;
+        for (file_idx, mapped) in self.shard_files.iter().enumerate() {
+            let file_len = mapped.mmap.len();
+            let mut offset = 0usize;
+            while offset < file_len {
+                let len = (file_len - offset).min(WARM_SEQUENTIAL_CHUNK_BYTES);
+                max_chunk_len = max_chunk_len.max(len);
+                chunks.push((file_idx, offset, len));
+                offset += len;
+            }
+        }
+        if chunks.is_empty() {
+            return Ok(0);
+        }
+
+        let mut files = Vec::with_capacity(self.shard_files.len());
+        for mapped in &self.shard_files {
+            let file = File::open(&mapped.path).with_context(|| {
+                format!(
+                    "failed to open Engram shard {} for parallel warming",
+                    mapped.path.display()
+                )
+            })?;
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: Valid open read-only FD; advise sequential readahead during warm scan.
+                unsafe {
+                    let _ = libc::posix_fadvise(
+                        file.as_raw_fd(),
+                        0,
+                        0,
+                        libc::POSIX_FADV_WILLNEED,
+                    );
+                }
+            }
+            files.push(file);
+        }
+
+        let workers = num_threads
+            .clamp(1, WARM_PARALLEL_MAX_THREADS)
+            .min(chunks.len());
+        let scratch_len = max_chunk_len.clamp(1, WARM_PARALLEL_SCRATCH_BYTES);
+        let next_chunk = AtomicUsize::new(0);
+        let total_warmed = AtomicUsize::new(0);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+
+        let files_ref = &files;
+        let chunks_ref = &chunks;
+        let shard_files_ref = &self.shard_files;
+        let next_ref = &next_chunk;
+        let total_ref = &total_warmed;
+        let err_ref = &first_err;
+
+        let run_worker = move || {
+            let mut scratch = vec![0u8; scratch_len];
+            let mut local_bytes = 0usize;
+            loop {
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= chunks_ref.len() {
+                    break;
+                }
+                let (file_idx, chunk_off, chunk_len) = chunks_ref[idx];
+                let file = &files_ref[file_idx];
+                let mut pos = 0usize;
+                while pos < chunk_len {
+                    let step = (chunk_len - pos).min(scratch.len());
+                    if let Err(e) = file.read_exact_at(&mut scratch[..step], (chunk_off + pos) as u64)
+                    {
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(anyhow::Error::new(e).context(format!(
+                                "parallel pread failed while warming Engram shard {}",
+                                shard_files_ref[file_idx].path.display()
+                            )));
+                        }
+                        return;
+                    }
+                    pos += step;
+                    local_bytes += step;
+                }
+            }
+            total_ref.fetch_add(local_bytes, Ordering::Relaxed);
+        };
+
+        if workers == 1 {
+            run_worker();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(run_worker);
+                }
+            });
+        }
+
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+
+        Ok(total_warmed.load(Ordering::Relaxed))
+    }
+
+    fn warm_all_shards_single_stream(&self) -> anyhow::Result<u64> {
+        let _ = self.advise_hugepages_for_retention();
+
+        let max_file_len = self
+            .shard_files
+            .iter()
+            .map(|f| f.mmap.len())
+            .max()
+            .unwrap_or(0);
+        if max_file_len == 0 {
+            return Ok(0);
+        }
+        let buf_len = max_file_len.min(WARM_SEQUENTIAL_CHUNK_BYTES);
+        let mut scratch = vec![0u8; buf_len];
+        let mut total_bytes = 0u64;
+
+        for mapped in &self.shard_files {
+            let mut reader = File::open(&mapped.path).with_context(|| {
+                format!("failed to open Engram shard {} for warming", mapped.path.display())
+            })?;
+
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: Valid open read-only FD; advise sequential read-ahead during warm scan.
+                unsafe {
+                    let _ = libc::posix_fadvise(
+                        reader.as_raw_fd(),
+                        0,
+                        0,
+                        libc::POSIX_FADV_SEQUENTIAL,
+                    );
+                }
+            }
+
+            let read_res: anyhow::Result<u64> = (|| {
+                let mut shard_bytes = 0u64;
+                loop {
+                    let n = reader.read(&mut scratch).with_context(|| {
+                        format!(
+                            "sequential read failed while warming Engram shard {}",
+                            mapped.path.display()
+                        )
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    shard_bytes = shard_bytes.saturating_add(n as u64);
+                }
+                Ok(shard_bytes)
+            })();
+
+            // Restore random-access hints only under TrimHostRss; RetainInHostRam keeps
+            // MADV_HUGEPAGE + WILLNEED without fighting readahead.
+            if self.cache_policy == EngramCachePolicy::TrimHostRss {
+                #[cfg(target_os = "linux")]
+                {
+                    unsafe {
+                        let _ = libc::posix_fadvise(
+                            reader.as_raw_fd(),
+                            0,
+                            0,
+                            libc::POSIX_FADV_RANDOM,
+                        );
+                        let _ = libc::posix_fadvise(
+                            mapped.file.as_raw_fd(),
+                            0,
+                            0,
+                            libc::POSIX_FADV_RANDOM,
+                        );
+                    }
+                }
+                advise_mmap_random(&mapped.mmap);
+            }
+
+            total_bytes = total_bytes.saturating_add(read_res?);
+        }
+
+        Ok(total_bytes)
     }
 
     /// Performs live 16-head SSD lookup + FP8 E4M3 dequantization directly from the mapped shards
@@ -667,6 +1027,160 @@ impl SsdEngramRuntime {
             heads_looked_up: tokens * PLE_NUM_HEADS,
             logical_bytes_read: required_len,
             elapsed_us,
+        }
+    }
+
+    /// Performs live 16-head SSD lookup returning raw FP8 E4M3 bytes directly into `out_fp8`
+    /// (`[B, 2048]` bytes = 2 KiB/token, 4x smaller PCIe transfer than F32 so GPU dequantizes
+    /// inside Layer 1).
+    ///
+    /// Deduplicates identical normalized `(prev2, prev1, tok_t)` n-gram histories (e.g., long
+    /// `<|image_pad|>` runs on multi-photo vision requests) and parallelizes unique lookups across
+    /// `std::thread::scope` when `token_histories.len() >= 32`.
+    pub fn lookup_batch_fp8(
+        &self,
+        token_histories: &[&[i32]],
+        out_fp8: &mut [u8],
+    ) -> EngramBatchStats {
+        let tokens = token_histories.len();
+        let required_len = tokens * PLE_EMBED_DIM;
+        assert!(
+            out_fp8.len() >= required_len,
+            "out_fp8 length {} is smaller than required {} ({tokens} tokens * {PLE_EMBED_DIM})",
+            out_fp8.len(),
+            required_len
+        );
+
+        let t0 = Instant::now();
+        if tokens == 0 {
+            return EngramBatchStats {
+                tokens: 0,
+                heads_looked_up: 0,
+                logical_bytes_read: 0,
+                elapsed_us: 0,
+            };
+        }
+
+        // Fast path for B = 1 decode steps (zero HashMap or thread-spawn overhead).
+        if tokens == 1 {
+            self.copy_single_token_fp8(token_histories[0], &mut out_fp8[..PLE_EMBED_DIM]);
+        } else if tokens <= SMALL_FP8_BATCH_FAST_PATH {
+            // Zero-allocation stack-dedup fast path for decode/verify steps (B = 2..=8).
+            let mut seen = [([0i32; 3], 0usize); SMALL_FP8_BATCH_FAST_PATH];
+            let mut seen_len = 0usize;
+
+            for (b, history) in token_histories.iter().enumerate() {
+                let key = normalized_ngram_key(history, PLE_DEFAULT_EOS_TOKEN_ID);
+                let mut dup_of: Option<usize> = None;
+                for &(prev_key, first_b) in &seen[..seen_len] {
+                    if prev_key == key {
+                        dup_of = Some(first_b);
+                        break;
+                    }
+                }
+                let dst_start = b * PLE_EMBED_DIM;
+                if let Some(src_b) = dup_of {
+                    let src_start = src_b * PLE_EMBED_DIM;
+                    out_fp8.copy_within(src_start..src_start + PLE_EMBED_DIM, dst_start);
+                } else {
+                    seen[seen_len] = (key, b);
+                    seen_len += 1;
+                    self.copy_single_token_fp8(
+                        history,
+                        &mut out_fp8[dst_start..dst_start + PLE_EMBED_DIM],
+                    );
+                }
+            }
+        } else {
+            // 1. Deduplicate identical normalized `(prev2, prev1, tok_t)` n-gram keys.
+            let mut seen: HashMap<[i32; 3], usize> = HashMap::with_capacity(tokens);
+            let mut unique_indices: Vec<usize> = Vec::with_capacity(tokens);
+            let mut duplicates: Vec<(usize, usize)> = Vec::new();
+
+            for (b, history) in token_histories.iter().enumerate() {
+                let key = normalized_ngram_key(history, PLE_DEFAULT_EOS_TOKEN_ID);
+                if let Some(&first_b) = seen.get(&key) {
+                    duplicates.push((b, first_b));
+                } else {
+                    seen.insert(key, b);
+                    unique_indices.push(b);
+                }
+            }
+
+            // 2. Resolve unique histories (parallelized across scoped threads when batch >= 32).
+            if tokens >= PARALLEL_FP8_LOOKUP_THRESHOLD && unique_indices.len() > 1 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+                    .min(unique_indices.len());
+                let chunk = unique_indices.len().div_ceil(workers);
+                let out_base = out_fp8.as_mut_ptr() as usize;
+                std::thread::scope(|scope| {
+                    for part in unique_indices.chunks(chunk) {
+                        scope.spawn(move || {
+                            for &b in part {
+                                // SAFETY: Every `b` in `unique_indices` is strictly distinct and
+                                // `< tokens`, so `[b * PLE_EMBED_DIM .. (b + 1) * PLE_EMBED_DIM)`
+                                // is disjoint across all worker threads and within `out_fp8`.
+                                let dst = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (out_base + b * PLE_EMBED_DIM) as *mut u8,
+                                        PLE_EMBED_DIM,
+                                    )
+                                };
+                                self.copy_single_token_fp8(token_histories[b], dst);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for &b in &unique_indices {
+                    let dst_start = b * PLE_EMBED_DIM;
+                    self.copy_single_token_fp8(
+                        token_histories[b],
+                        &mut out_fp8[dst_start..dst_start + PLE_EMBED_DIM],
+                    );
+                }
+            }
+
+            // 3. Replicate deduplicated rows from L1/L2 cache instead of re-reading SSD shards.
+            for (dst_b, src_b) in duplicates {
+                let src_start = src_b * PLE_EMBED_DIM;
+                let dst_start = dst_b * PLE_EMBED_DIM;
+                out_fp8.copy_within(src_start..src_start + PLE_EMBED_DIM, dst_start);
+            }
+        }
+
+        let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        EngramBatchStats {
+            tokens,
+            heads_looked_up: tokens * PLE_NUM_HEADS,
+            logical_bytes_read: required_len,
+            elapsed_us,
+        }
+    }
+
+    #[inline]
+    fn copy_single_token_fp8(&self, history: &[i32], dst: &mut [u8]) {
+        let rows = self.compute_head_rows(history);
+        for (h, global_row) in rows.into_iter().enumerate() {
+            let (shard_file_idx, file_byte_offset) = self.locate_row(global_row);
+            let src = &self.shard_files[shard_file_idx].mmap
+                [file_byte_offset..file_byte_offset + PLE_HEAD_DIM];
+            let head_start = h * PLE_HEAD_DIM;
+            dst[head_start..head_start + PLE_HEAD_DIM].copy_from_slice(src);
+        }
+    }
+
+    /// Conditionally trims mapped Engram pages according to `policy`.
+    ///
+    /// Under [`EngramCachePolicy::RetainInHostRam`] (RTX 5090 servers with dedicated host DDR5
+    /// RAM), returns `Ok(0)` immediately with zero syscalls.
+    pub fn maybe_trim_page_cache(&self, policy: EngramCachePolicy) -> Result<usize, WeightsError> {
+        match policy {
+            EngramCachePolicy::TrimHostRss => self.trim_page_cache(),
+            EngramCachePolicy::RetainInHostRam => Ok(0),
         }
     }
 
@@ -771,6 +1285,239 @@ impl SsdEngramRuntime {
     pub fn mapped_file_bytes(&self) -> usize {
         self.shard_files.iter().map(|f| f.mmap.len()).sum()
     }
+}
+
+fn normalized_ngram_key(history: &[i32], eos_token_id: i32) -> [i32; 3] {
+    let len = history.len();
+    let tok_t = if len >= 1 {
+        history[len - 1]
+    } else {
+        eos_token_id
+    };
+    let raw_prev1 = if len >= 2 {
+        history[len - 2]
+    } else {
+        eos_token_id
+    };
+    let raw_prev2 = if len >= 3 {
+        history[len - 3]
+    } else {
+        eos_token_id
+    };
+    let prev1 = if raw_prev1 == eos_token_id {
+        eos_token_id
+    } else {
+        raw_prev1
+    };
+    let prev2 = if raw_prev1 == eos_token_id || raw_prev2 == eos_token_id {
+        eos_token_id
+    } else {
+        raw_prev2
+    };
+    [prev2, prev1, tok_t]
+}
+
+fn fadvise_willneed(mapped: &MappedShardFile) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: Valid open read-only FD; advise asynchronous page-cache readahead.
+        unsafe {
+            let _ = libc::posix_fadvise(mapped.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = mapped;
+}
+
+fn advise_mmap_random(mmap: &Mmap) {
+    #[cfg(unix)]
+    {
+        if !mmap.is_empty() {
+            // SAFETY: `mmap.as_ptr()` and `mmap.len()` cover the valid mapped region.
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr() as *mut libc::c_void,
+                    mmap.len(),
+                    libc::MADV_RANDOM,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mmap;
+    }
+}
+
+fn advise_mmap_hugepage(mmap: &Mmap) {
+    #[cfg(target_os = "linux")]
+    {
+        if !mmap.is_empty() {
+            // SAFETY: `mmap.as_ptr()` and `mmap.len()` cover the valid mapped region.
+            // Best-effort transparent hugepage advice; non-fatal errors are ignored.
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr() as *mut libc::c_void,
+                    mmap.len(),
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mmap;
+    }
+}
+
+fn open_and_parse_candidate_file(
+    path: &Path,
+    policy: EngramCachePolicy,
+    fire_willneed: bool,
+) -> Result<ParsedCandidateFile, WeightsError> {
+    let mut file = File::open(path)?;
+    let file_len = usize::try_from(file.metadata()?.len()).map_err(|_| {
+        WeightsError::InvalidSafetensorsHeader(format!(
+            "shard {} exceeds addressable size",
+            path.display()
+        ))
+    })?;
+    let (data_base, raw_map) = read_safetensors_header(&mut file, file_len, path)?;
+
+    let mut weight_scale = None;
+    let mut layer_multipliers = None;
+    let mut ngram_heads_offsets = None;
+    let mut ngram_heads_vocab_sizes = None;
+
+    if let Some(val) = raw_map.get(PLE_WEIGHT_SCALE_TENSOR) {
+        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+        let bytes = read_tensor_payload(
+            &mut file,
+            data_base,
+            file_len,
+            PLE_WEIGHT_SCALE_TENSOR,
+            &raw,
+            "F32",
+            4,
+        )?;
+        weight_scale = Some(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+    }
+
+    if let Some(val) = raw_map.get(PLE_LAYER_MULTIPLIERS_TENSOR) {
+        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+        let bytes = read_tensor_payload(
+            &mut file,
+            data_base,
+            file_len,
+            PLE_LAYER_MULTIPLIERS_TENSOR,
+            &raw,
+            "I64",
+            PLE_NGRAM_SIZE * 8,
+        )?;
+        layer_multipliers = Some(parse_i64_array::<PLE_NGRAM_SIZE>(&bytes));
+    }
+
+    if let Some(val) = raw_map.get(PLE_HEADS_OFFSETS_TENSOR) {
+        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+        let bytes = read_tensor_payload(
+            &mut file,
+            data_base,
+            file_len,
+            PLE_HEADS_OFFSETS_TENSOR,
+            &raw,
+            "I64",
+            PLE_NUM_HEADS * 8,
+        )?;
+        ngram_heads_offsets = Some(parse_i64_array::<PLE_NUM_HEADS>(&bytes));
+    }
+
+    if let Some(val) = raw_map.get(PLE_HEADS_VOCAB_SIZES_TENSOR) {
+        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+        let bytes = read_tensor_payload(
+            &mut file,
+            data_base,
+            file_len,
+            PLE_HEADS_VOCAB_SIZES_TENSOR,
+            &raw,
+            "I64",
+            PLE_NUM_HEADS * 8,
+        )?;
+        ngram_heads_vocab_sizes = Some(parse_i64_array::<PLE_NUM_HEADS>(&bytes));
+    }
+
+    let mut file_shards: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (name, val) in &raw_map {
+        let Some(shard_idx) = parse_shard_index(name) else {
+            continue;
+        };
+        let raw: RawTensorEntry = serde_json::from_value(val.clone())?;
+        if raw.dtype != "F8_E4M3" {
+            return Err(WeightsError::UnsupportedDType(format!(
+                "expected F8_E4M3 for `{name}`, found {}",
+                raw.dtype
+            )));
+        }
+        if raw.shape.len() != 2 || raw.shape[0] == 0 || raw.shape[1] != PLE_HEAD_DIM {
+            return Err(WeightsError::ShapeMismatch(format!(
+                "expected [rows > 0, {PLE_HEAD_DIM}] for `{name}`, found {:?}",
+                raw.shape
+            )));
+        }
+        let rows = raw.shape[0];
+        let dim = raw.shape[1];
+        let expected_bytes = rows.checked_mul(dim).ok_or_else(|| {
+            WeightsError::ShapeMismatch(format!("shard `{name}` byte size overflow"))
+        })?;
+        let (file_offset, byte_len) =
+            checked_tensor_range(data_base, file_len, name, raw.data_offsets)?;
+        if byte_len != expected_bytes {
+            return Err(WeightsError::ShapeMismatch(format!(
+                "shard `{name}` shape [{rows}, {dim}] requires {expected_bytes} bytes, got {byte_len}"
+            )));
+        }
+        file_shards.push((shard_idx, file_offset, rows, dim));
+    }
+
+    let mapped = if !file_shards.is_empty() {
+        // SAFETY: Safetensors checkpoint files are immutable read-only weight files.
+        let mmap = unsafe { Mmap::map(&file)? };
+        match policy {
+            EngramCachePolicy::TrimHostRss => {
+                advise_mmap_random(&mmap);
+                #[cfg(target_os = "linux")]
+                {
+                    // SAFETY: Valid open read-only FD; disable kernel/FUSE readahead amplification
+                    // on random 128-byte Engram lookups.
+                    unsafe {
+                        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+                    }
+                }
+            }
+            // Keep kernel readahead enabled (no RANDOM) so warming is not fought.
+            EngramCachePolicy::RetainInHostRam => advise_mmap_hugepage(&mmap),
+        }
+        let mapped = MappedShardFile {
+            path: path.to_path_buf(),
+            #[cfg(target_os = "linux")]
+            file,
+            mmap,
+        };
+        if fire_willneed && policy == EngramCachePolicy::RetainInHostRam {
+            fadvise_willneed(&mapped);
+        }
+        Some(mapped)
+    } else {
+        None
+    };
+
+    Ok(ParsedCandidateFile {
+        weight_scale,
+        layer_multipliers,
+        ngram_heads_offsets,
+        ngram_heads_vocab_sizes,
+        mapped,
+        file_shards,
+    })
 }
 
 fn discover_ple_safetensors_files(model_dir: &Path) -> Result<Vec<PathBuf>, WeightsError> {
@@ -1135,6 +1882,64 @@ mod tests {
     }
 
     #[test]
+    fn engram_cache_policy_retain_in_host_ram_skips_trim_and_trim_host_rss_trims() {
+        let (dir, rt) = make_synthetic_runtime("cache_policy", 4, 64);
+
+        assert_eq!(
+            EngramCachePolicy::from_profile(&qwen4_core::HardwareProfile::gb10_spark()),
+            EngramCachePolicy::TrimHostRss
+        );
+        assert_eq!(
+            EngramCachePolicy::from_profile(&qwen4_core::HardwareProfile::rtx_5090()),
+            EngramCachePolicy::RetainInHostRam
+        );
+
+        let retained = rt
+            .maybe_trim_page_cache(EngramCachePolicy::RetainInHostRam)
+            .unwrap();
+        assert_eq!(retained, 0);
+
+        let trimmed = rt
+            .maybe_trim_page_cache(EngramCachePolicy::TrimHostRss)
+            .unwrap();
+        assert_eq!(trimmed, rt.mapped_file_bytes());
+        assert!(trimmed >= rt.total_table_bytes());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_batch_fp8_matches_f32_dequant_with_4x_smaller_buffer() {
+        let (dir, rt) = make_synthetic_runtime("lookup_fp8", 4, 64);
+
+        let h0: &[i32] = &[42];
+        let h1: &[i32] = &[17, 42];
+        let h2: &[i32] = &[999, 17, 42];
+        let batch: &[&[i32]] = &[h0, h1, h2];
+
+        let mut out_f32 = vec![0.0_f32; batch.len() * PLE_EMBED_DIM];
+        let mut out_fp8 = vec![0u8; batch.len() * PLE_EMBED_DIM];
+        assert_eq!(
+            std::mem::size_of_val(out_f32.as_slice()),
+            4 * std::mem::size_of_val(out_fp8.as_slice())
+        );
+
+        let stats_f32 = rt.lookup_batch_f32(batch, &mut out_f32);
+        let stats_fp8 = rt.lookup_batch_fp8(batch, &mut out_fp8);
+        assert_eq!(stats_fp8.tokens, batch.len());
+        assert_eq!(stats_fp8.heads_looked_up, stats_f32.heads_looked_up);
+        assert_eq!(stats_fp8.logical_bytes_read, batch.len() * PLE_EMBED_DIM);
+
+        let scale = rt.weight_scale();
+        for (i, (&raw_fp8, &expected_f32)) in out_fp8.iter().zip(out_f32.iter()).enumerate() {
+            let dequant = fp8_e4m3_to_f32(raw_fp8) * scale;
+            assert_eq!(dequant, expected_f32, "FP8/F32 mismatch at index {i}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn eos_boundary_and_exact_sglang_ngram_hash() {
         let dir = unique_temp_dir("eos_boundary");
         // Use distinct prime vocab sizes per head (like the real Qwen4 checkpoint).
@@ -1248,6 +2053,276 @@ mod tests {
         for &r in &rows {
             assert!(r < rt_scanned.total_rows());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retain_in_host_ram_skips_prefetch_and_warm_all_shards_reads_full_mapped_bytes() {
+        let (dir, rt) = make_synthetic_runtime("warm_and_policy", 8, 64);
+        let hist = &[11, 22, 33];
+
+        // Default policy is TrimHostRss so prefetch returns unique pages > 0.
+        assert_eq!(rt.cache_policy(), EngramCachePolicy::TrimHostRss);
+        assert!(rt.prefetch_for_tokens(&[hist]) > 0);
+        assert_eq!(
+            rt.prefetch_for_tokens_with_policy(&[hist], EngramCachePolicy::RetainInHostRam),
+            0
+        );
+
+        // Switching to RetainInHostRam skips prefetch completely (returns 0 immediately).
+        let rt_retained = rt.with_cache_policy(EngramCachePolicy::RetainInHostRam);
+        assert_eq!(rt_retained.cache_policy(), EngramCachePolicy::RetainInHostRam);
+        assert_eq!(rt_retained.prefetch_for_tokens(&[hist]), 0);
+
+        // Sequential DDR5 warmer reads every byte of every mapped shard file cleanly and leaves
+        // subsequent lookups bit-exact.
+        let mut before = vec![0u8; PLE_EMBED_DIM];
+        rt_retained.lookup_batch_fp8(&[hist], &mut before);
+
+        let warmed = rt_retained.warm_all_shards_sequential().unwrap();
+        assert_eq!(warmed, rt_retained.mapped_file_bytes() as u64);
+        assert!(warmed >= rt_retained.total_table_bytes() as u64);
+
+        let mut after = vec![0u8; PLE_EMBED_DIM];
+        rt_retained.lookup_batch_fp8(&[hist], &mut after);
+        assert_eq!(before, after);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_prefetch_opens_without_willneed_and_trigger_prefetches_exactly_once() {
+        let (dir, rt) = make_synthetic_runtime("deferred_prefetch", 8, 64);
+        let hist = &[11, 22, 33];
+        let mut reference = vec![0u8; PLE_EMBED_DIM];
+        rt.lookup_batch_fp8(&[hist], &mut reference);
+
+        // Deferred open: mmaps every shard file but issues ZERO `POSIX_FADV_WILLNEED`.
+        let deferred = SsdEngramRuntime::open_from_safetensors_dir_deferred(
+            &dir,
+            EngramCachePolicy::RetainInHostRam,
+        )
+        .unwrap();
+        assert_eq!(deferred.cache_policy(), EngramCachePolicy::RetainInHostRam);
+        assert!(deferred.is_prefetch_deferred());
+        assert!(!deferred.is_prefetched());
+        assert_eq!(deferred.willneed_files_advised(), 0);
+
+        // Builder variant on an already-open runtime also defers.
+        let deferred_builder = rt.with_deferred_cache_policy(EngramCachePolicy::RetainInHostRam);
+        assert!(deferred_builder.is_prefetch_deferred());
+        assert!(!deferred_builder.is_prefetched());
+        assert_eq!(deferred_builder.willneed_files_advised(), 0);
+
+        // Trigger (after `.q4bin` is on the GPU) advises every shard file exactly once.
+        let files = deferred.num_shard_files();
+        assert!(files > 0);
+        assert_eq!(deferred.trigger_deferred_prefetch(), files);
+        assert!(deferred.is_prefetched());
+        assert_eq!(deferred.willneed_files_advised(), files);
+        assert_eq!(deferred.trigger_deferred_prefetch(), 0);
+        assert_eq!(deferred.willneed_files_advised(), files);
+
+        let mut after = vec![0u8; PLE_EMBED_DIM];
+        deferred.lookup_batch_fp8(&[hist], &mut after);
+        assert_eq!(after, reference);
+
+        // Eager RetainInHostRam open keeps the old behavior: WILLNEED fires during open.
+        let eager = SsdEngramRuntime::open_from_safetensors_dir_with_policy(
+            &dir,
+            EngramCachePolicy::RetainInHostRam,
+        )
+        .unwrap();
+        assert!(!eager.is_prefetch_deferred());
+        assert!(eager.is_prefetched());
+        assert!(eager.willneed_files_advised() >= eager.num_shard_files());
+
+        // TrimHostRss never bulk-prefetches, even when triggered.
+        let trim = SsdEngramRuntime::open_from_safetensors_dir_deferred(
+            &dir,
+            EngramCachePolicy::TrimHostRss,
+        )
+        .unwrap();
+        assert_eq!(trim.trigger_deferred_prefetch(), 0);
+        assert!(!trim.is_prefetched());
+        assert_eq!(trim.willneed_files_advised(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_batch_fp8_deduplicates_repeated_histories_and_parallel_matches_f32_for_large_batch() {
+        let (dir, rt) = make_synthetic_runtime("dedup_parallel_fp8", 8, 64);
+
+        // Simulate a 96-token multimodal prefill with a long run of repeated `<|image_pad|>` tokens
+        // interleaved with distinct text tokens and EOS boundaries (exercises both dedup & >=32 parallel).
+        const IMG_PAD: i32 = 248_056;
+        let mut seq: Vec<i32> = Vec::with_capacity(96);
+        for i in 0..16 {
+            seq.push(100 + i);
+        }
+        seq.extend(std::iter::repeat_n(IMG_PAD, 48));
+        seq.push(PLE_DEFAULT_EOS_TOKEN_ID);
+        for i in 0..31 {
+            seq.push(500 + i * 3);
+        }
+
+        let histories: Vec<&[i32]> = (1..=seq.len()).map(|end| &seq[..end]).collect();
+        assert_eq!(histories.len(), 96);
+
+        let mut out_f32 = vec![0.0_f32; histories.len() * PLE_EMBED_DIM];
+        let mut out_fp8 = vec![0u8; histories.len() * PLE_EMBED_DIM];
+
+        let stats_f32 = rt.lookup_batch_f32(&histories, &mut out_f32);
+        let stats_fp8 = rt.lookup_batch_fp8(&histories, &mut out_fp8);
+        assert_eq!(stats_fp8.tokens, 96);
+        assert_eq!(stats_fp8.heads_looked_up, stats_f32.heads_looked_up);
+        assert_eq!(stats_fp8.logical_bytes_read, 96 * PLE_EMBED_DIM);
+
+        let scale = rt.weight_scale();
+        for (i, (&raw_fp8, &expected_f32)) in out_fp8.iter().zip(out_f32.iter()).enumerate() {
+            let dequant = fp8_e4m3_to_f32(raw_fp8) * scale;
+            assert_eq!(dequant, expected_f32, "dedup/parallel FP8 mismatch at index {i}");
+        }
+
+        // Verify all repeated `(IMG_PAD, IMG_PAD, IMG_PAD)` tokens produced identical 2048-byte rows.
+        let first_triple_pad = &out_fp8[18 * PLE_EMBED_DIM..19 * PLE_EMBED_DIM];
+        for b in 19..64 {
+            assert_eq!(
+                &out_fp8[b * PLE_EMBED_DIM..(b + 1) * PLE_EMBED_DIM],
+                first_triple_pad,
+                "repeated image_pad token {b} differed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v8_retain_in_host_ram_advises_hugepages_and_small_batch_fp8_fast_path_matches_f32() {
+        let (dir, mut rt) = make_synthetic_runtime("v8_hugepage_and_small_fp8", 8, 64);
+
+        // 1. Hugepage advice activates only when RetainInHostRam is set.
+        assert_eq!(rt.cache_policy(), EngramCachePolicy::TrimHostRss);
+        assert_eq!(rt.advise_hugepages_for_retention(), 0);
+
+        rt.set_cache_policy(EngramCachePolicy::RetainInHostRam);
+        assert_eq!(rt.advise_hugepages_for_retention(), rt.num_shard_files());
+
+        let rt_opened_retained = SsdEngramRuntime::open_from_safetensors_dir_with_policy(
+            &dir,
+            EngramCachePolicy::RetainInHostRam,
+        )
+        .unwrap();
+        assert_eq!(
+            rt_opened_retained.cache_policy(),
+            EngramCachePolicy::RetainInHostRam
+        );
+        assert_eq!(
+            rt_opened_retained.advise_hugepages_for_retention(),
+            rt_opened_retained.num_shard_files()
+        );
+        let warmed = rt_opened_retained.warm_all_shards_sequential().unwrap();
+        assert_eq!(warmed, rt_opened_retained.mapped_file_bytes() as u64);
+
+        // 2. Small-batch zero-allocation stack dedup fast path (B = 0..=8) and boundary B = 9..=12
+        //    match lookup_batch_f32 bit-for-bit, including duplicate & EOS-equivalent histories.
+        let eos = PLE_DEFAULT_EOS_TOKEN_ID;
+        let h_a: &[i32] = &[42];
+        let h_a_eos: &[i32] = &[999, eos, 42]; // normalizes identically to h_a
+        let h_b: &[i32] = &[17, 42];
+        let h_c: &[i32] = &[101, 17, 42];
+        let h_d: &[i32] = &[202, 303, 404];
+        let h_e: &[i32] = &[505, 606, 707];
+        let h_f: &[i32] = &[808, 909, 1010];
+        let h_g: &[i32] = &[1111, 1212, 1313];
+        let h_h: &[i32] = &[1414, 1515, 1616];
+        let pool: [&[i32]; 12] = [
+            h_a, h_b, h_a_eos, h_c, h_b, h_d, h_e, h_a, h_f, h_g, h_c, h_h,
+        ];
+
+        let scale = rt_opened_retained.weight_scale();
+        for batch_len in 0..=pool.len() {
+            let batch = &pool[..batch_len];
+            let mut out_f32 = vec![0.0_f32; batch_len * PLE_EMBED_DIM];
+            let mut out_fp8 = vec![0u8; batch_len * PLE_EMBED_DIM];
+
+            let stats_f32 = rt_opened_retained.lookup_batch_f32(batch, &mut out_f32);
+            let stats_fp8 = rt_opened_retained.lookup_batch_fp8(batch, &mut out_fp8);
+            assert_eq!(stats_fp8.tokens, batch_len);
+            assert_eq!(stats_fp8.heads_looked_up, stats_f32.heads_looked_up);
+            assert_eq!(stats_fp8.logical_bytes_read, batch_len * PLE_EMBED_DIM);
+
+            for (i, (&raw_fp8, &expected_f32)) in out_fp8.iter().zip(out_f32.iter()).enumerate() {
+                let dequant = fp8_e4m3_to_f32(raw_fp8) * scale;
+                assert_eq!(
+                    dequant, expected_f32,
+                    "batch_len={batch_len} FP8/F32 mismatch at index {i}"
+                );
+            }
+        }
+
+        // Verify exact deduplication of EOS-equivalent & repeated rows inside B = 8 fast path.
+        let mut out_b8 = vec![0u8; 8 * PLE_EMBED_DIM];
+        rt_opened_retained.lookup_batch_fp8(&pool[..8], &mut out_b8);
+        assert_eq!(
+            &out_b8[0..PLE_EMBED_DIM],
+            &out_b8[2 * PLE_EMBED_DIM..3 * PLE_EMBED_DIM],
+            "EOS-equivalent history must match slot 0"
+        );
+        assert_eq!(
+            &out_b8[0..PLE_EMBED_DIM],
+            &out_b8[7 * PLE_EMBED_DIM..8 * PLE_EMBED_DIM],
+            "duplicate history at slot 7 must match slot 0"
+        );
+        assert_eq!(
+            &out_b8[PLE_EMBED_DIM..2 * PLE_EMBED_DIM],
+            &out_b8[4 * PLE_EMBED_DIM..5 * PLE_EMBED_DIM],
+            "duplicate history at slot 4 must match slot 1"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v9_parallel_engram_warmer_and_retain_policy_auto_selects_threads() {
+        use crate::flat_image::FlatLoadMode;
+
+        assert_eq!(recommended_engram_warm_threads(FlatLoadMode::Direct), 16);
+        assert_eq!(recommended_engram_warm_threads(FlatLoadMode::Warm), 16);
+        assert_eq!(recommended_engram_warm_threads(FlatLoadMode::Auto), 16);
+        assert_eq!(recommended_engram_warm_threads(FlatLoadMode::Network), 8);
+
+        // Create a multi-file synthetic Engram table (~2 MiB across 2 mapped shard files).
+        let (dir, _rt_default) = make_synthetic_runtime("v9_parallel_warm", 16, 1024);
+        let rt = SsdEngramRuntime::open_from_safetensors_dir_with_policy(
+            &dir,
+            EngramCachePolicy::RetainInHostRam,
+        )
+        .unwrap();
+        assert_eq!(rt.cache_policy(), EngramCachePolicy::RetainInHostRam);
+
+        let hist = &[11, 22, 33];
+        let mut before = vec![0u8; PLE_EMBED_DIM];
+        rt.lookup_batch_fp8(&[hist], &mut before);
+
+        let expected = rt.mapped_file_bytes();
+        assert!(expected >= rt.total_table_bytes());
+
+        // Parallel warmer with 16 threads, 4 threads, 1 thread, and 0 (clamped) all warm exact bytes.
+        assert_eq!(rt.warm_all_shards_parallel(16).unwrap(), expected);
+        assert_eq!(rt.warm_all_shards_parallel(4).unwrap(), expected);
+        assert_eq!(rt.warm_all_shards_parallel(1).unwrap(), expected);
+        assert_eq!(rt.warm_all_shards_parallel(0).unwrap(), expected);
+
+        // Auto warmer and backward-compatible warm_all_shards_sequential both warm exact bytes.
+        assert_eq!(rt.warm_all_shards_auto().unwrap(), expected as u64);
+        assert_eq!(rt.warm_all_shards_sequential().unwrap(), expected as u64);
+
+        let mut after = vec![0u8; PLE_EMBED_DIM];
+        rt.lookup_batch_fp8(&[hist], &mut after);
+        assert_eq!(before, after);
 
         let _ = fs::remove_dir_all(&dir);
     }

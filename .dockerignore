@@ -1,0 +1,7 @@
+target/
+.git/
+*.q4bin
+*.q4state
+*.safetensors
+scratch/
+.DS_Store

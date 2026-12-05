@@ -11,6 +11,8 @@ pub mod qwen4_tokenizer;
 pub mod qwen4_vision;
 pub mod router;
 pub mod scheduler;
+pub mod telemetry;
+pub mod tool_routing;
 
 pub use backend::{
     BackendError, BackendStepOutput, BoxFuture, FinishReason, InferenceBackend, MockBackend,
@@ -30,4 +32,8 @@ pub use router::{
 pub use scheduler::{
     ASYNC_PLACEHOLDER_TOKEN_ID, ActiveStreamDiff, AddedRequest, BufferSlot, OverlapScheduler,
     RequestPhase, SchedulerConfig, SchedulerError, SchedulerRequest, StepDiff,
+};
+pub use tool_routing::{
+    DEFAULT_TOOL_RELEASE, JsonFieldSpec, JsonFormattingStyle, JsonSchemaLookahead, JsonValueKind,
+    ToolId, RequestToolHint,
 };

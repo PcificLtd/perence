@@ -2,11 +2,20 @@
 
 pub mod draft_cache;
 pub mod kv_pool;
+pub mod paged_slot_pool;
 pub mod radix;
 pub mod ssd_vault;
 pub mod ssm_pool;
+pub mod state_snapshot;
+pub mod ttl_session_cache;
 
 pub use ssd_vault::SsdPrefixVault;
+pub use state_snapshot::{
+    DEFAULT_MAX_HOST_BYTES, FrozenToolState, FrozenToolStateInput, HEADER_BOUNDARY_BYTES,
+    PAYLOAD_SECTION_ALIGN, STATE_SNAPSHOT_MAGIC, STATE_SNAPSHOT_VERSION, SectionSpan,
+    StateSnapshotError, StateSnapshotHeader, ToolStateBank, ToolStateKey, fnv1a64_bytes,
+    fnv1a64_tokens,
+};
 
 use qwen4_core::DType;
 use thiserror::Error;

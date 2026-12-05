@@ -1,0 +1,1452 @@
+//! Client-controlled TTL session cache with Zero Data Retention (ZDR).
+//!
+//! Mirrors Anthropic `cache_control` and OpenAI `prompt_cache_key` / `prompt_cache_retention`:
+//! the client picks how long its prompt state may live, or asks that nothing outlive the request.
+//!
+//! * [`ConversationCheckpointStore`] (L2): sparse KV + SSM checkpoints at turn and 1024-token
+//!   boundaries, held in host RAM and spilled least-recently-used to local SSD.
+//! * [`VisionCacheStore`] (L3): pre-decode vision embeddings keyed by the raw image SHA-256, so a
+//!   hit skips image decode, resize, and the ViT.
+//!
+//! Time is passed in as [`SystemTime`] rather than read from a clock, because SSD files must carry
+//! a wall-clock expiry that survives a process restart, and because tests need to move time.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+/// TTL applied when the client opts into caching without naming a duration (Anthropic's 5 min).
+pub const DEFAULT_EPHEMERAL_TTL: Duration = Duration::from_secs(300);
+/// Upper bound on any client-requested TTL.
+pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Spacing of automatic checkpoints inside long prefills.
+pub const CHECKPOINT_CHUNK_TOKENS: usize = 1024;
+
+const CHECKPOINT_FILE_EXT: &str = ".q4ckpt";
+const CHECKPOINT_TMP_EXT: &str = ".q4ckpt.tmp";
+const CHECKPOINT_FILE_MAGIC: [u8; 8] = *b"Q4CKPT01";
+const CHECKPOINT_FILE_HEADER_BYTES: usize = 8 + 8 + 8 + 32;
+
+#[derive(Debug, Error)]
+pub enum SessionCacheError {
+    #[error("session cache I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid session cache input: {0}")]
+    InvalidInput(String),
+    #[error("corrupted checkpoint file {path}: {reason}")]
+    CorruptedCheckpoint { path: PathBuf, reason: String },
+}
+
+// ---------------------------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4), zero external dependencies.
+// ---------------------------------------------------------------------------------------------
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Streaming SHA-256 hasher. `Clone` lets one pass over a prompt yield keys at many depths.
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.block_len = 0;
+            }
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        let pad_len = if self.block_len < 56 {
+            56 - self.block_len
+        } else {
+            120 - self.block_len
+        };
+        let mut padding = [0u8; 72];
+        padding[0] = 0x80;
+        padding[pad_len..pad_len + 8].copy_from_slice(&bit_len.to_be_bytes());
+        // `update` would count the padding into total_len, which no longer matters.
+        self.update(&padding[..pad_len + 8]);
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (s, v) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
+/// 256-bit content key: wide enough that accidental collisions are not a practical concern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key256(pub [u8; 32]);
+
+impl Key256 {
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Retention policy.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheRetentionPolicy {
+    /// Nothing derived from the request is kept in RAM or on SSD after it finishes.
+    ZeroDataRetention,
+    /// Kept for at most this long (clamped to the store's maximum).
+    EphemeralTtl(Duration),
+}
+
+impl CacheRetentionPolicy {
+    /// ZDR always wins over a requested TTL; no TTL means [`DEFAULT_EPHEMERAL_TTL`].
+    pub fn from_client(zero_data_retention: bool, requested_ttl: Option<Duration>) -> Self {
+        if zero_data_retention {
+            Self::ZeroDataRetention
+        } else {
+            Self::EphemeralTtl(requested_ttl.unwrap_or(DEFAULT_EPHEMERAL_TTL))
+        }
+    }
+
+    /// Effective lifetime, or `None` when nothing may be retained (ZDR or a zero TTL).
+    pub fn clamped_ttl(self, max_ttl: Duration) -> Option<Duration> {
+        match self {
+            Self::ZeroDataRetention => None,
+            Self::EphemeralTtl(ttl) if ttl.is_zero() => None,
+            Self::EphemeralTtl(ttl) => Some(ttl.min(max_ttl)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    HostRam,
+    Ssd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+    /// The policy retains nothing (ZDR or zero TTL); zero bytes were written anywhere.
+    SkippedZeroDataRetention,
+    Stored(Tier),
+    /// Larger than the RAM budget with no SSD tier configured.
+    Dropped,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prefix keys.
+// ---------------------------------------------------------------------------------------------
+
+/// Everything that determines the model state after a prompt prefix.
+///
+/// The key at depth `L` covers tokens `[0, L)`, the image hashes whose start position is below
+/// `L`, and those tokens' M-RoPE positions. An empty `mrope_positions` means text-only positions
+/// `(i, i, i)`; prompts with images must pass explicit positions.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefixKeyInput<'a> {
+    /// Per-tenant secret, so equal prompts from different tenants never share a key.
+    pub tenant_salt: &'a [u8],
+    pub weights_fingerprint: u64,
+    pub token_ids: &'a [i32],
+    /// `(token position, raw image SHA-256)`, strictly increasing positions.
+    pub image_hashes: &'a [(usize, [u8; 32])],
+    pub mrope_positions: &'a [[i32; 3]],
+}
+
+impl PrefixKeyInput<'_> {
+    pub fn validate(&self) -> Result<(), SessionCacheError> {
+        let n = self.token_ids.len();
+        if !self.mrope_positions.is_empty() && self.mrope_positions.len() != n {
+            return Err(SessionCacheError::InvalidInput(format!(
+                "mrope_positions has {} entries for {n} tokens",
+                self.mrope_positions.len()
+            )));
+        }
+        let mut prev: Option<usize> = None;
+        for &(pos, _) in self.image_hashes {
+            if pos >= n || prev.is_some_and(|p| pos <= p) {
+                return Err(SessionCacheError::InvalidInput(format!(
+                    "image position {pos} is out of range or not strictly increasing"
+                )));
+            }
+            prev = Some(pos);
+        }
+        Ok(())
+    }
+
+    /// Key of the whole prefix.
+    pub fn key(&self) -> Result<Key256, SessionCacheError> {
+        let keys = self.keys_at(&[self.token_ids.len()])?;
+        keys[0].ok_or_else(|| SessionCacheError::InvalidInput("unreachable depth".into()))
+    }
+
+    /// Keys at each requested depth in one pass; `None` for depths beyond the prompt.
+    pub fn keys_at(&self, depths: &[usize]) -> Result<Vec<Option<Key256>>, SessionCacheError> {
+        self.validate()?;
+        let mut order: Vec<usize> = (0..depths.len()).collect();
+        order.sort_by_key(|&i| depths[i]);
+        let mut out = vec![None; depths.len()];
+
+        let mut h = Sha256::new();
+        h.update(b"perence.q4.prefix.v1\0");
+        h.update(&(self.tenant_salt.len() as u64).to_le_bytes());
+        h.update(self.tenant_salt);
+        h.update(&self.weights_fingerprint.to_le_bytes());
+
+        let mut images = self.image_hashes.iter().peekable();
+        let mut pos = 0usize;
+        for i in order {
+            let depth = depths[i];
+            if depth > self.token_ids.len() {
+                break;
+            }
+            while pos < depth {
+                h.update(&self.token_ids[pos].to_le_bytes());
+                let implied = i32::try_from(pos).unwrap_or(i32::MAX);
+                let mrope = self
+                    .mrope_positions
+                    .get(pos)
+                    .copied()
+                    .unwrap_or([implied; 3]);
+                for m in mrope {
+                    h.update(&m.to_le_bytes());
+                }
+                match images.next_if(|(p, _)| *p == pos) {
+                    Some((_, hash)) => {
+                        h.update(&[1]);
+                        h.update(hash);
+                    }
+                    None => h.update(&[0]),
+                }
+                pos += 1;
+            }
+            let mut fin = h.clone();
+            fin.update(&(depth as u64).to_le_bytes());
+            out[i] = Some(Key256(fin.finalize()));
+        }
+        Ok(out)
+    }
+}
+
+/// Checkpoint depths for a prompt: every turn boundary plus every 1024-token chunk boundary,
+/// deduplicated, ascending, within `1..=seq_len`.
+pub fn plan_checkpoint_depths(turn_boundaries: &[usize], seq_len: usize) -> Vec<usize> {
+    let mut depths: Vec<usize> = turn_boundaries
+        .iter()
+        .copied()
+        .filter(|&d| d > 0 && d <= seq_len)
+        .chain((1..=seq_len / CHECKPOINT_CHUNK_TOKENS).map(|c| c * CHECKPOINT_CHUNK_TOKENS))
+        .collect();
+    depths.sort_unstable();
+    depths.dedup();
+    depths
+}
+
+fn is_expired(expires_at: SystemTime, now: SystemTime) -> bool {
+    now >= expires_at
+}
+
+fn unix_millis(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// L2 conversation checkpoints.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct CheckpointStoreConfig {
+    pub ram_budget_bytes: usize,
+    /// Local SSD spill directory; `None` drops LRU overflow instead of spilling it.
+    pub ssd_dir: Option<PathBuf>,
+    pub max_ttl: Duration,
+}
+
+/// One checkpoint to store: the KV + SSM bytes after the first `depth` tokens of `prefix`.
+pub struct CheckpointPut<'a> {
+    pub tenant_id: &'a str,
+    pub run_id: &'a str,
+    pub prefix: &'a PrefixKeyInput<'a>,
+    pub depth: usize,
+    pub payload: &'a [u8],
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointHit {
+    pub depth: usize,
+    pub prefix_key: Key256,
+    pub tier: Tier,
+    pub payload: Arc<[u8]>,
+}
+
+#[derive(Debug)]
+enum Residence {
+    Ram(Arc<[u8]>),
+    Ssd { path: PathBuf, len: usize },
+}
+
+#[derive(Debug)]
+struct CheckpointEntry {
+    tenant_id: String,
+    run_id: String,
+    depth: usize,
+    prefix_key: Key256,
+    expires_at: SystemTime,
+    last_access: u64,
+    residence: Residence,
+}
+
+#[derive(Debug)]
+pub struct ConversationCheckpointStore {
+    config: CheckpointStoreConfig,
+    entries: HashMap<Key256, CheckpointEntry>,
+    ram_bytes: usize,
+    ssd_bytes: usize,
+    tick: u64,
+}
+
+impl ConversationCheckpointStore {
+    /// Opens the store. The index lives only in memory, so any checkpoint files left by an
+    /// earlier process are unreachable and are deleted rather than left past their TTL.
+    pub fn new(config: CheckpointStoreConfig) -> Result<Self, SessionCacheError> {
+        if let Some(dir) = &config.ssd_dir {
+            fs::create_dir_all(dir)?;
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(CHECKPOINT_FILE_EXT) || name.ends_with(CHECKPOINT_TMP_EXT) {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        Ok(Self {
+            config,
+            entries: HashMap::new(),
+            ram_bytes: 0,
+            ssd_bytes: 0,
+            tick: 0,
+        })
+    }
+
+    pub fn ram_bytes(&self) -> usize {
+        self.ram_bytes
+    }
+
+    pub fn ssd_bytes(&self) -> usize {
+        self.ssd_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn put_checkpoint(
+        &mut self,
+        policy: CacheRetentionPolicy,
+        put: CheckpointPut<'_>,
+        now: SystemTime,
+    ) -> Result<PutOutcome, SessionCacheError> {
+        let Some(ttl) = policy.clamped_ttl(self.config.max_ttl) else {
+            return Ok(PutOutcome::SkippedZeroDataRetention);
+        };
+        if put.tenant_id.is_empty() || put.run_id.is_empty() {
+            return Err(SessionCacheError::InvalidInput(
+                "tenant_id and run_id must not be empty".into(),
+            ));
+        }
+        if put.depth == 0 {
+            return Err(SessionCacheError::InvalidInput(
+                "checkpoint depth must be at least 1 token".into(),
+            ));
+        }
+        let prefix_key = put.prefix.keys_at(&[put.depth])?[0].ok_or_else(|| {
+            SessionCacheError::InvalidInput(format!(
+                "checkpoint depth {} exceeds prompt length {}",
+                put.depth,
+                put.prefix.token_ids.len()
+            ))
+        })?;
+        let id = entry_id(put.tenant_id, put.run_id, &prefix_key);
+        self.remove_entry(&id)?;
+
+        let expires_at = now + ttl;
+        let residence = if put.payload.len() <= self.config.ram_budget_bytes {
+            self.ram_bytes += put.payload.len();
+            Residence::Ram(Arc::from(put.payload))
+        } else if let Some(dir) = &self.config.ssd_dir {
+            let path = write_checkpoint_file(dir, &id, expires_at, put.payload)?;
+            self.ssd_bytes += put.payload.len();
+            Residence::Ssd {
+                path,
+                len: put.payload.len(),
+            }
+        } else {
+            return Ok(PutOutcome::Dropped);
+        };
+        let tier = match residence {
+            Residence::Ram(_) => Tier::HostRam,
+            Residence::Ssd { .. } => Tier::Ssd,
+        };
+        let last_access = self.next_tick();
+        self.entries.insert(
+            id,
+            CheckpointEntry {
+                tenant_id: put.tenant_id.to_owned(),
+                run_id: put.run_id.to_owned(),
+                depth: put.depth,
+                prefix_key,
+                expires_at,
+                last_access,
+                residence,
+            },
+        );
+        self.spill_ram_overflow()?;
+        Ok(PutOutcome::Stored(tier))
+    }
+
+    /// Returns the deepest live checkpoint of `(tenant_id, run_id)` whose prefix key matches the
+    /// request at that depth. An edited token anywhere before a checkpoint changes its key, so an
+    /// edit falls back to the deepest checkpoint before the edit.
+    pub fn lookup_deepest(
+        &mut self,
+        tenant_id: &str,
+        run_id: &str,
+        prefix: &PrefixKeyInput<'_>,
+        now: SystemTime,
+    ) -> Result<Option<CheckpointHit>, SessionCacheError> {
+        let mut candidates: Vec<(usize, Key256)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.tenant_id == tenant_id
+                    && e.run_id == run_id
+                    && e.depth <= prefix.token_ids.len()
+                    && !is_expired(e.expires_at, now)
+            })
+            .map(|(id, e)| (e.depth, *id))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        candidates.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
+        let depths: Vec<usize> = candidates.iter().map(|&(d, _)| d).collect();
+        let keys = prefix.keys_at(&depths)?;
+
+        for ((_, id), key) in candidates.into_iter().zip(keys) {
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
+            };
+            if Some(entry.prefix_key) != key {
+                continue;
+            }
+            let (payload, tier) = match &entry.residence {
+                Residence::Ram(bytes) => (Arc::clone(bytes), Tier::HostRam),
+                Residence::Ssd { path, len } => {
+                    (Arc::from(read_checkpoint_file(path, *len, now)?), Tier::Ssd)
+                }
+            };
+            let hit = CheckpointHit {
+                depth: entry.depth,
+                prefix_key: entry.prefix_key,
+                tier,
+                payload,
+            };
+            let tick = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.last_access = tick;
+            }
+            return Ok(Some(hit));
+        }
+        Ok(None)
+    }
+
+    /// Removes every expired checkpoint from RAM and deletes its SSD file. Returns the count.
+    pub fn evict_expired(&mut self, now: SystemTime) -> Result<usize, SessionCacheError> {
+        let expired: Vec<Key256> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| is_expired(e.expires_at, now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &expired {
+            self.remove_entry(id)?;
+        }
+        Ok(expired.len())
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    fn remove_entry(&mut self, id: &Key256) -> Result<(), SessionCacheError> {
+        if let Some(entry) = self.entries.remove(id) {
+            match entry.residence {
+                Residence::Ram(bytes) => self.ram_bytes -= bytes.len(),
+                Residence::Ssd { path, len } => {
+                    self.ssd_bytes -= len;
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves least-recently-used RAM checkpoints to SSD (or drops them) until RAM fits.
+    fn spill_ram_overflow(&mut self) -> Result<(), SessionCacheError> {
+        while self.ram_bytes > self.config.ram_budget_bytes {
+            let Some(id) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| matches!(e.residence, Residence::Ram(_)))
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            let Some(dir) = self.config.ssd_dir.clone() else {
+                self.remove_entry(&id)?;
+                continue;
+            };
+            let Some(entry) = self.entries.get_mut(&id) else {
+                break;
+            };
+            let Residence::Ram(bytes) = &entry.residence else {
+                break;
+            };
+            let len = bytes.len();
+            let path = write_checkpoint_file(&dir, &id, entry.expires_at, bytes)?;
+            entry.residence = Residence::Ssd { path, len };
+            self.ram_bytes -= len;
+            self.ssd_bytes += len;
+        }
+        Ok(())
+    }
+}
+
+fn entry_id(tenant_id: &str, run_id: &str, prefix_key: &Key256) -> Key256 {
+    let mut h = Sha256::new();
+    h.update(b"perence.q4.ckpt.entry.v1\0");
+    for part in [tenant_id.as_bytes(), run_id.as_bytes()] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.update(&prefix_key.0);
+    Key256(h.finalize())
+}
+
+/// Writes `magic | expires_unix_ms | payload_len | sha256(payload) | payload` to a sibling
+/// temp file, fsyncs it, then renames it into place so readers never see a partial file.
+fn write_checkpoint_file(
+    dir: &Path,
+    id: &Key256,
+    expires_at: SystemTime,
+    payload: &[u8],
+) -> Result<PathBuf, SessionCacheError> {
+    let path = dir.join(format!("{}{CHECKPOINT_FILE_EXT}", id.to_hex()));
+    let tmp = dir.join(format!("{}{CHECKPOINT_TMP_EXT}", id.to_hex()));
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&CHECKPOINT_FILE_MAGIC)?;
+        f.write_all(&unix_millis(expires_at).to_le_bytes())?;
+        f.write_all(&(payload.len() as u64).to_le_bytes())?;
+        f.write_all(&sha256(payload))?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+fn read_checkpoint_file(
+    path: &Path,
+    expected_len: usize,
+    now: SystemTime,
+) -> Result<Vec<u8>, SessionCacheError> {
+    let corrupt = |reason: &str| SessionCacheError::CorruptedCheckpoint {
+        path: path.to_path_buf(),
+        reason: reason.to_owned(),
+    };
+    let mut raw = Vec::with_capacity(CHECKPOINT_FILE_HEADER_BYTES + expected_len);
+    File::open(path)?.read_to_end(&mut raw)?;
+    if raw.len() != CHECKPOINT_FILE_HEADER_BYTES + expected_len {
+        return Err(corrupt("unexpected file length"));
+    }
+    let (header, payload) = raw.split_at(CHECKPOINT_FILE_HEADER_BYTES);
+    if header[0..8] != CHECKPOINT_FILE_MAGIC {
+        return Err(corrupt("bad magic"));
+    }
+    let u64_at = |at: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&header[at..at + 8]);
+        u64::from_le_bytes(b)
+    };
+    if u64_at(16) != expected_len as u64 {
+        return Err(corrupt("payload length mismatch"));
+    }
+    if unix_millis(now) >= u64_at(8) {
+        return Err(corrupt("expired"));
+    }
+    if header[24..56] != sha256(payload) {
+        return Err(corrupt("payload SHA-256 mismatch"));
+    }
+    Ok(payload.to_vec())
+}
+
+// ---------------------------------------------------------------------------------------------
+// L3 pre-decode vision cache.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum VisionScope {
+    Tenant(String),
+    /// Public assets every tenant may reuse.
+    Shared,
+}
+
+/// Looked up from the raw (still encoded) image bytes, before any decode or resize.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VisionCacheKey {
+    pub scope: VisionScope,
+    /// Bumped whenever resize / normalization / ViT weights change.
+    pub preprocess_version: u32,
+    pub raw_image_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionEmbedding {
+    pub grid_thw: [u32; 3],
+    pub num_tokens: usize,
+    /// BF16 bit patterns, `num_tokens * hidden` elements.
+    pub bf16_embeddings: Vec<u16>,
+}
+
+impl VisionEmbedding {
+    fn bytes(&self) -> usize {
+        self.bf16_embeddings.len() * 2
+    }
+}
+
+#[derive(Debug)]
+struct VisionEntry {
+    embedding: Arc<VisionEmbedding>,
+    expires_at: SystemTime,
+    last_access: u64,
+}
+
+#[derive(Debug)]
+pub struct VisionCacheStore {
+    budget_bytes: usize,
+    max_ttl: Duration,
+    entries: HashMap<VisionCacheKey, VisionEntry>,
+    bytes_used: usize,
+    tick: u64,
+}
+
+impl VisionCacheStore {
+    pub fn new(budget_bytes: usize, max_ttl: Duration) -> Self {
+        Self {
+            budget_bytes,
+            max_ttl,
+            entries: HashMap::new(),
+            bytes_used: 0,
+            tick: 0,
+        }
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn put(
+        &mut self,
+        key: VisionCacheKey,
+        policy: CacheRetentionPolicy,
+        embedding: VisionEmbedding,
+        now: SystemTime,
+    ) -> Result<PutOutcome, SessionCacheError> {
+        if embedding.num_tokens == 0
+            || embedding.bf16_embeddings.is_empty()
+            || !embedding
+                .bf16_embeddings
+                .len()
+                .is_multiple_of(embedding.num_tokens)
+        {
+            return Err(SessionCacheError::InvalidInput(format!(
+                "{} BF16 values do not split evenly into {} tokens",
+                embedding.bf16_embeddings.len(),
+                embedding.num_tokens
+            )));
+        }
+        let Some(ttl) = policy.clamped_ttl(self.max_ttl) else {
+            return Ok(PutOutcome::SkippedZeroDataRetention);
+        };
+        let bytes = embedding.bytes();
+        if bytes > self.budget_bytes {
+            return Ok(PutOutcome::Dropped);
+        }
+        self.remove(&key);
+        while self.bytes_used + bytes > self.budget_bytes {
+            let Some(lru) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&lru);
+        }
+        self.tick += 1;
+        self.bytes_used += bytes;
+        self.entries.insert(
+            key,
+            VisionEntry {
+                embedding: Arc::new(embedding),
+                expires_at: now + ttl,
+                last_access: self.tick,
+            },
+        );
+        Ok(PutOutcome::Stored(Tier::HostRam))
+    }
+
+    pub fn lookup_by_hash(
+        &mut self,
+        key: &VisionCacheKey,
+        now: SystemTime,
+    ) -> Option<Arc<VisionEmbedding>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        if is_expired(entry.expires_at, now) {
+            return None;
+        }
+        entry.last_access = tick;
+        Some(Arc::clone(&entry.embedding))
+    }
+
+    pub fn evict_expired(&mut self, now: SystemTime) -> usize {
+        let expired: Vec<VisionCacheKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| is_expired(e.expires_at, now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &expired {
+            self.remove(k);
+        }
+        expired.len()
+    }
+
+    fn remove(&mut self, key: &VisionCacheKey) {
+        if let Some(e) = self.entries.remove(key) {
+            self.bytes_used -= e.embedding.bytes();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "qwen4_ttl_cache_{label}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn t(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs)
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn text<'a>(tenant_salt: &'a [u8], tokens: &'a [i32]) -> PrefixKeyInput<'a> {
+        PrefixKeyInput {
+            tenant_salt,
+            weights_fingerprint: 42,
+            token_ids: tokens,
+            image_hashes: &[],
+            mrope_positions: &[],
+        }
+    }
+
+    fn ttl(secs: u64) -> CacheRetentionPolicy {
+        CacheRetentionPolicy::EphemeralTtl(Duration::from_secs(secs))
+    }
+
+    fn store(ram_budget_bytes: usize, ssd_dir: Option<&TempDir>) -> ConversationCheckpointStore {
+        ConversationCheckpointStore::new(CheckpointStoreConfig {
+            ram_budget_bytes,
+            ssd_dir: ssd_dir.map(|d| d.0.clone()),
+            max_ttl: DEFAULT_MAX_TTL,
+        })
+        .unwrap()
+    }
+
+    fn put(
+        s: &mut ConversationCheckpointStore,
+        policy: CacheRetentionPolicy,
+        (tenant, run): (&str, &str),
+        prefix: &PrefixKeyInput<'_>,
+        depth: usize,
+        payload: &[u8],
+        now: SystemTime,
+    ) -> PutOutcome {
+        s.put_checkpoint(
+            policy,
+            CheckpointPut {
+                tenant_id: tenant,
+                run_id: run,
+                prefix,
+                depth,
+                payload,
+            },
+            now,
+        )
+        .unwrap()
+    }
+
+    // ---------------- SHA-256 (RFC 6234 / FIPS 180-4 vectors) ----------------
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors() {
+        assert_eq!(
+            hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            hex(&sha256(&million_a)),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn sha256_streaming_equals_one_shot_across_block_boundaries() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+        for split in [0, 1, 55, 56, 63, 64, 65, 127, 999, 1000] {
+            let mut h = Sha256::new();
+            h.update(&data[..split]);
+            h.update(&data[split..]);
+            assert_eq!(h.finalize(), sha256(&data), "split={split}");
+        }
+    }
+
+    // ---------------- Retention policy ----------------
+
+    #[test]
+    fn retention_policy_from_client_and_clamping() {
+        assert_eq!(
+            CacheRetentionPolicy::from_client(true, Some(Duration::from_secs(3600))),
+            CacheRetentionPolicy::ZeroDataRetention
+        );
+        assert_eq!(
+            CacheRetentionPolicy::from_client(false, None),
+            CacheRetentionPolicy::EphemeralTtl(DEFAULT_EPHEMERAL_TTL)
+        );
+        assert_eq!(DEFAULT_EPHEMERAL_TTL, Duration::from_secs(300));
+        assert_eq!(DEFAULT_MAX_TTL, Duration::from_secs(24 * 3600));
+        assert_eq!(
+            ttl(3600).clamped_ttl(DEFAULT_MAX_TTL),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            ttl(7 * 24 * 3600).clamped_ttl(DEFAULT_MAX_TTL),
+            Some(DEFAULT_MAX_TTL)
+        );
+        assert_eq!(ttl(0).clamped_ttl(DEFAULT_MAX_TTL), None);
+        assert_eq!(
+            CacheRetentionPolicy::ZeroDataRetention.clamped_ttl(DEFAULT_MAX_TTL),
+            None
+        );
+    }
+
+    // ---------------- Prefix keys ----------------
+
+    #[test]
+    fn prefix_key_binds_salt_fingerprint_tokens_images_and_mrope() {
+        let tokens = [1, 2, 3, 4];
+        let base = text(b"tenant-a", &tokens);
+        let k = base.key().unwrap();
+        assert_eq!(k, text(b"tenant-a", &tokens).key().unwrap());
+        assert_ne!(k, text(b"tenant-b", &tokens).key().unwrap());
+        assert_ne!(k, text(b"tenant-a", &[1, 2, 3, 5]).key().unwrap());
+        assert_ne!(k, text(b"tenant-a", &[1, 2, 3]).key().unwrap());
+
+        let fp = PrefixKeyInput {
+            weights_fingerprint: 43,
+            ..base
+        };
+        assert_ne!(k, fp.key().unwrap());
+
+        let img_a = [(1usize, [0xAA; 32])];
+        let img_b = [(1usize, [0xBB; 32])];
+        let img_moved = [(2usize, [0xAA; 32])];
+        let with = |imgs: &'static [(usize, [u8; 32])]| PrefixKeyInput {
+            image_hashes: imgs,
+            ..base
+        };
+        let ka = with(Box::leak(Box::new(img_a))).key().unwrap();
+        assert_ne!(k, ka);
+        assert_ne!(ka, with(Box::leak(Box::new(img_b))).key().unwrap());
+        assert_ne!(ka, with(Box::leak(Box::new(img_moved))).key().unwrap());
+
+        // Text-only prompts imply M-RoPE positions (i, i, i), so spelling them out changes nothing.
+        let implied = [[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3]];
+        let explicit = PrefixKeyInput {
+            mrope_positions: &implied,
+            ..base
+        };
+        assert_eq!(explicit.key().unwrap(), k);
+        let mrope_a = [[0, 0, 0], [1, 1, 1], [1, 2, 2], [3, 3, 3]];
+        let mrope_b = [[0, 0, 0], [1, 1, 1], [1, 2, 3], [3, 3, 3]];
+        let ma = PrefixKeyInput {
+            mrope_positions: &mrope_a,
+            ..base
+        };
+        let mb = PrefixKeyInput {
+            mrope_positions: &mrope_b,
+            ..base
+        };
+        assert_ne!(ma.key().unwrap(), mb.key().unwrap());
+        assert_ne!(ma.key().unwrap(), k);
+    }
+
+    #[test]
+    fn prefix_keys_at_depth_equal_keys_of_truncated_inputs() {
+        let tokens: Vec<i32> = (0..50).collect();
+        let mrope: Vec<[i32; 3]> = (0..50).map(|i| [i, i + 1, i + 2]).collect();
+        let imgs = [(10usize, [7u8; 32]), (40usize, [9u8; 32])];
+        let full = PrefixKeyInput {
+            tenant_salt: b"s",
+            weights_fingerprint: 1,
+            token_ids: &tokens,
+            image_hashes: &imgs,
+            mrope_positions: &mrope,
+        };
+        let keys = full.keys_at(&[50, 0, 41, 10, 11, 51]).unwrap();
+        for (i, depth) in [50usize, 0, 41, 10, 11].into_iter().enumerate() {
+            let n_imgs = imgs.iter().filter(|(p, _)| *p < depth).count();
+            let truncated = PrefixKeyInput {
+                token_ids: &tokens[..depth],
+                image_hashes: &imgs[..n_imgs],
+                mrope_positions: &mrope[..depth],
+                ..full
+            };
+            assert_eq!(keys[i], Some(truncated.key().unwrap()), "depth={depth}");
+        }
+        assert_eq!(keys[5], None);
+    }
+
+    #[test]
+    fn prefix_key_rejects_malformed_inputs() {
+        let tokens = [1, 2, 3];
+        let bad_mrope = [[0, 0, 0]];
+        assert!(
+            PrefixKeyInput {
+                mrope_positions: &bad_mrope,
+                ..text(b"s", &tokens)
+            }
+            .key()
+            .is_err()
+        );
+        let out_of_range = [(3usize, [0u8; 32])];
+        assert!(
+            PrefixKeyInput {
+                image_hashes: &out_of_range,
+                ..text(b"s", &tokens)
+            }
+            .key()
+            .is_err()
+        );
+        let unsorted = [(2usize, [0u8; 32]), (1usize, [0u8; 32])];
+        assert!(
+            PrefixKeyInput {
+                image_hashes: &unsorted,
+                ..text(b"s", &tokens)
+            }
+            .key()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn checkpoint_plan_unions_turn_boundaries_and_1024_chunks() {
+        assert_eq!(CHECKPOINT_CHUNK_TOKENS, 1024);
+        assert_eq!(
+            plan_checkpoint_depths(&[300, 1024, 2500, 9000, 0], 3000),
+            vec![300, 1024, 2048, 2500]
+        );
+        assert_eq!(plan_checkpoint_depths(&[], 1023), Vec::<usize>::new());
+    }
+
+    // ---------------- L2 conversation checkpoints ----------------
+
+    #[test]
+    fn zero_data_retention_put_is_a_guaranteed_no_op() {
+        let dir = TempDir::new("zdr");
+        let mut s = store(1 << 20, Some(&dir));
+        let tokens: Vec<i32> = (0..64).collect();
+        let prefix = text(b"t", &tokens);
+        let out = put(
+            &mut s,
+            CacheRetentionPolicy::ZeroDataRetention,
+            ("tenant", "run"),
+            &prefix,
+            64,
+            &[0xAB; 4096],
+            t(0),
+        );
+        assert_eq!(out, PutOutcome::SkippedZeroDataRetention);
+        assert_eq!(s.ram_bytes(), 0);
+        assert_eq!(s.ssd_bytes(), 0);
+        assert!(s.is_empty());
+        assert!(dir.files().is_empty());
+        assert!(
+            s.lookup_deepest("tenant", "run", &prefix, t(0))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn multi_trip_run_restores_deepest_matching_checkpoint() {
+        let mut s = store(1 << 20, None);
+        let tokens: Vec<i32> = (0..3000).collect();
+        let prefix = text(b"t", &tokens);
+        for (trip, depth) in [(1u8, 1024usize), (2, 2048), (3, 2600)] {
+            put(
+                &mut s,
+                ttl(3600),
+                ("acme", "planner-7"),
+                &prefix,
+                depth,
+                &[trip; 16],
+                t(0),
+            );
+        }
+        assert_eq!(s.len(), 3);
+
+        // Trip 4 extends trip 3's transcript: deepest (2600) wins.
+        let hit = s
+            .lookup_deepest("acme", "planner-7", &prefix, t(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (hit.depth, hit.payload[0], hit.tier),
+            (2600, 3, Tier::HostRam)
+        );
+
+        // "Edit this": a token edited at position 2100 invalidates 2600, falls back to 2048.
+        let mut edited = tokens.clone();
+        edited[2100] = -1;
+        let hit = s
+            .lookup_deepest("acme", "planner-7", &text(b"t", &edited), t(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.depth, hit.payload[0]), (2048, 2));
+
+        // A shorter request cannot use a checkpoint deeper than itself.
+        let hit = s
+            .lookup_deepest("acme", "planner-7", &text(b"t", &tokens[..2047]), t(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.depth, 1024);
+    }
+
+    #[test]
+    fn checkpoints_never_cross_tenants_runs_or_salts() {
+        let mut s = store(1 << 20, None);
+        let tokens: Vec<i32> = (0..100).collect();
+        put(
+            &mut s,
+            ttl(60),
+            ("acme", "run-1"),
+            &text(b"acme-salt", &tokens),
+            100,
+            &[1],
+            t(0),
+        );
+        assert!(
+            s.lookup_deepest("globex", "run-1", &text(b"acme-salt", &tokens), t(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.lookup_deepest("acme", "run-2", &text(b"acme-salt", &tokens), t(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.lookup_deepest("acme", "run-1", &text(b"other-salt", &tokens), t(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.lookup_deepest("acme", "run-1", &text(b"acme-salt", &tokens), t(1))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn ttl_expiry_hides_entries_and_evict_expired_frees_them() {
+        let mut s = store(1 << 20, None);
+        let tokens: Vec<i32> = (0..10).collect();
+        let prefix = text(b"t", &tokens);
+        put(&mut s, ttl(300), ("a", "r"), &prefix, 5, &[1; 100], t(0));
+        put(&mut s, ttl(3600), ("a", "r"), &prefix, 10, &[2; 50], t(0));
+        // A TTL above the store maximum is clamped to 24 h.
+        put(
+            &mut s,
+            ttl(30 * 24 * 3600),
+            ("a", "r2"),
+            &prefix,
+            10,
+            &[3; 10],
+            t(0),
+        );
+        assert_eq!(s.ram_bytes(), 160);
+
+        let hit = s
+            .lookup_deepest("a", "r", &prefix, t(299))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.depth, 10);
+        // At t=3600 the 1 h checkpoint is expired (expiry is exclusive) and so is the 300 s one.
+        assert!(
+            s.lookup_deepest("a", "r", &prefix, t(3600))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.evict_expired(t(3600)).unwrap(), 2);
+        assert_eq!(s.ram_bytes(), 10);
+        assert!(
+            s.lookup_deepest("a", "r2", &prefix, t(24 * 3600 - 1))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            s.lookup_deepest("a", "r2", &prefix, t(24 * 3600))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.evict_expired(t(24 * 3600)).unwrap(), 1);
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn lru_spills_to_ssd_atomically_and_expiry_deletes_files() {
+        let dir = TempDir::new("spill");
+        let mut s = store(256, Some(&dir));
+        let tokens: Vec<i32> = (0..30).collect();
+        let prefix = text(b"t", &tokens);
+        assert_eq!(
+            put(&mut s, ttl(100), ("a", "r"), &prefix, 10, &[1; 200], t(0)),
+            PutOutcome::Stored(Tier::HostRam)
+        );
+        assert_eq!(
+            put(&mut s, ttl(1000), ("a", "r"), &prefix, 20, &[2; 200], t(1)),
+            PutOutcome::Stored(Tier::HostRam)
+        );
+        // Depth 10 was least recently used, so it spilled to SSD.
+        assert_eq!(s.ram_bytes(), 200);
+        assert_eq!(s.ssd_bytes(), 200);
+        let files = dir.files();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with(".q4ckpt"), "{files:?}");
+
+        let shallow = text(b"t", &tokens[..15]);
+        let hit = s.lookup_deepest("a", "r", &shallow, t(2)).unwrap().unwrap();
+        assert_eq!((hit.depth, hit.tier), (10, Tier::Ssd));
+        assert_eq!(&*hit.payload, &[1u8; 200][..]);
+
+        // Tampered SSD bytes are rejected, never returned.
+        let path = dir.0.join(&files[0]);
+        let mut raw = fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&path, &raw).unwrap();
+        assert!(s.lookup_deepest("a", "r", &shallow, t(2)).is_err());
+
+        assert_eq!(s.evict_expired(t(100)).unwrap(), 1);
+        assert!(dir.files().is_empty());
+        assert_eq!(s.ssd_bytes(), 0);
+    }
+
+    #[test]
+    fn without_ssd_tier_lru_overflow_is_dropped() {
+        let mut s = store(256, None);
+        let tokens: Vec<i32> = (0..30).collect();
+        let prefix = text(b"t", &tokens);
+        put(&mut s, ttl(100), ("a", "r"), &prefix, 10, &[1; 200], t(0));
+        put(&mut s, ttl(100), ("a", "r"), &prefix, 20, &[2; 200], t(1));
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.ram_bytes(), 200);
+        // Touching the survivor keeps it; an oversize payload is never stored.
+        assert_eq!(
+            put(&mut s, ttl(100), ("a", "r"), &prefix, 30, &[3; 300], t(2)),
+            PutOutcome::Dropped
+        );
+        assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn opening_store_purges_orphaned_ssd_files() {
+        let dir = TempDir::new("orphans");
+        fs::write(dir.0.join("deadbeef.q4ckpt"), b"stale").unwrap();
+        fs::write(dir.0.join("deadbeef.q4ckpt.tmp"), b"partial").unwrap();
+        fs::write(dir.0.join("keep.txt"), b"unrelated").unwrap();
+        let _s = store(256, Some(&dir));
+        assert_eq!(dir.files(), vec!["keep.txt".to_string()]);
+    }
+
+    // ---------------- L3 vision cache ----------------
+
+    fn emb(fill: u16) -> VisionEmbedding {
+        VisionEmbedding {
+            grid_thw: [1, 4, 4],
+            num_tokens: 4,
+            bf16_embeddings: vec![fill; 4 * 8],
+        }
+    }
+
+    fn vkey(scope: VisionScope, version: u32, image: &[u8]) -> VisionCacheKey {
+        VisionCacheKey {
+            scope,
+            preprocess_version: version,
+            raw_image_sha256: sha256(image),
+        }
+    }
+
+    #[test]
+    fn vision_cache_hits_by_raw_hash_and_respects_scope_and_version() {
+        let mut v = VisionCacheStore::new(1 << 20, DEFAULT_MAX_TTL);
+        let acme = VisionScope::Tenant("acme".into());
+        let k = vkey(acme.clone(), 1, b"jpeg-bytes");
+        assert_eq!(
+            v.put(k.clone(), ttl(3600), emb(7), t(0)).unwrap(),
+            PutOutcome::Stored(Tier::HostRam)
+        );
+        assert_eq!(v.bytes_used(), 4 * 8 * 2);
+
+        let hit = v.lookup_by_hash(&k, t(1)).unwrap();
+        assert_eq!(hit.grid_thw, [1, 4, 4]);
+        assert_eq!(hit.num_tokens, 4);
+        assert_eq!(hit.bf16_embeddings[0], 7);
+
+        assert!(
+            v.lookup_by_hash(
+                &vkey(VisionScope::Tenant("globex".into()), 1, b"jpeg-bytes"),
+                t(1)
+            )
+            .is_none()
+        );
+        assert!(
+            v.lookup_by_hash(&vkey(VisionScope::Shared, 1, b"jpeg-bytes"), t(1))
+                .is_none()
+        );
+        assert!(
+            v.lookup_by_hash(&vkey(acme.clone(), 2, b"jpeg-bytes"), t(1))
+                .is_none()
+        );
+        assert!(
+            v.lookup_by_hash(&vkey(acme, 1, b"jpeg-bytez"), t(1))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vision_cache_enforces_zdr_ttl_and_lru_budget() {
+        let mut v = VisionCacheStore::new(64 * 2, DEFAULT_MAX_TTL);
+        let k1 = vkey(VisionScope::Shared, 1, b"one");
+        let k2 = vkey(VisionScope::Shared, 1, b"two");
+        let k3 = vkey(VisionScope::Shared, 1, b"three");
+
+        assert_eq!(
+            v.put(
+                k1.clone(),
+                CacheRetentionPolicy::ZeroDataRetention,
+                emb(1),
+                t(0)
+            )
+            .unwrap(),
+            PutOutcome::SkippedZeroDataRetention
+        );
+        assert_eq!(v.bytes_used(), 0);
+        assert!(v.lookup_by_hash(&k1, t(0)).is_none());
+
+        v.put(k1.clone(), ttl(10), emb(1), t(0)).unwrap();
+        v.put(k2.clone(), ttl(100), emb(2), t(0)).unwrap();
+        assert!(v.lookup_by_hash(&k1, t(1)).is_some()); // k1 now most recent
+        v.put(k3.clone(), ttl(100), emb(3), t(2)).unwrap(); // evicts LRU k2
+        assert!(v.lookup_by_hash(&k2, t(3)).is_none());
+        assert!(v.lookup_by_hash(&k3, t(3)).is_some());
+        assert!(v.lookup_by_hash(&k1, t(10)).is_none()); // expired
+        assert_eq!(v.evict_expired(t(10)), 1);
+        assert_eq!(v.len(), 1);
+    }
+
+    #[test]
+    fn vision_cache_rejects_inconsistent_embeddings() {
+        let mut v = VisionCacheStore::new(1 << 20, DEFAULT_MAX_TTL);
+        let k = vkey(VisionScope::Shared, 1, b"x");
+        let bad = VisionEmbedding {
+            grid_thw: [1, 4, 4],
+            num_tokens: 3,
+            bf16_embeddings: vec![0; 32],
+        };
+        assert!(v.put(k.clone(), ttl(10), bad, t(0)).is_err());
+        let empty = VisionEmbedding {
+            grid_thw: [1, 4, 4],
+            num_tokens: 0,
+            bf16_embeddings: vec![],
+        };
+        assert!(v.put(k, ttl(10), empty, t(0)).is_err());
+    }
+}

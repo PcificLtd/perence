@@ -20,9 +20,13 @@ pub use expert_layout::{
 };
 pub use flat_image::{
     DIRECT_IO_BLOCK_SIZE, FLAT_DATA_ALIGN, FLAT_IMAGE_MAGIC, FLAT_TENSOR_ALIGN, FlatDType,
-    FlatImageHeader, FlatImageLayout, FlatLoadStats, FlatTensorMeta, FlatWeightImage,
-    MmapHugeAnon, drop_file_page_cache, load_flat_payload_into_slice, read_flat_image_header,
-    save_flat_payload_atomic, stream_flat_payload_parallel,
+    FlatImageHeader, FlatImageLayout, FlatLoadMode, FlatLoadOptions, FlatLoadStats,
+    FlatStreamOptions, FlatTensorMeta, FlatWeightImage, MmapHugeAnon, drop_file_page_cache,
+    load_flat_payload_into_slice, load_flat_payload_into_slice_with_options,
+    read_flat_image_header, save_flat_payload_atomic, stream_flat_payload_ordered_pipelined,
+    stream_flat_payload_parallel, stream_flat_payload_pipelined,
+    stream_flat_payload_sequential_pipelined, swizzle_nvfp4_scales_128x4,
+    unswizzle_nvfp4_scales_128x4,
 };
 pub use fusion::{
     FusedMatrix, MatrixView, fuse_gate_up_bf16, fuse_matrices_rowwise, fuse_nvfp4_rowwise,
@@ -37,8 +41,9 @@ pub use safetensors::{
     LoadFilter, LoadReport, SafetensorsIndex, TensorCategory, TensorMeta, write_safetensors_file,
 };
 pub use ssd_engram_runtime::{
-    EngramBatchStats, EngramShardDesc, PLE_EMBED_DIM, PLE_HEAD_DIM, PLE_HEADS_PER_NGRAM,
-    PLE_NGRAM_SIZE, PLE_NUM_HEADS, PLE_SPLIT_NGRAM_PARTS, SsdEngramRuntime, SyntheticEngramConfig,
+    EngramBatchStats, EngramCachePolicy, EngramShardDesc, PLE_EMBED_DIM, PLE_HEAD_DIM,
+    PLE_HEADS_PER_NGRAM, PLE_NGRAM_SIZE, PLE_NUM_HEADS, PLE_SPLIT_NGRAM_PARTS, SsdEngramRuntime,
+    SyntheticEngramConfig,
 };
 
 /// Errors produced by `qwen4-weights` loading, fusion, quantization, and mmap operations.

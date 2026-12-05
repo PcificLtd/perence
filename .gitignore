@@ -1,4 +1,7 @@
 /target/
+/target-linux/
+/target-x64/
+/target_linux/
 *.q4bin
 *.cubin
 *.ptx

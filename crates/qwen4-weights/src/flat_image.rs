@@ -10,12 +10,13 @@
 //! [2 MiB..2 MiB+data_len) : 256-byte aligned packed tensors, padded to 4 KiB for `O_DIRECT`
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::{Condvar, Mutex, mpsc};
 use std::time::Instant;
 
 use memmap2::Mmap;
@@ -32,8 +33,21 @@ pub const FLAT_TENSOR_ALIGN: usize = 256;
 pub const FLAT_DATA_ALIGN: usize = HUGE_PAGE_SIZE;
 /// `O_DIRECT` requires buffer size and file offsets to be multiples of the 4 KiB block size.
 pub const DIRECT_IO_BLOCK_SIZE: usize = 4096;
-/// Default per-`pread` chunk size (`16 MiB`) to keep NVMe PCIe Gen4 queues saturated.
+/// Default per-`pread` / sequential `read` chunk size (`16 MiB`) to keep NVMe PCIe Gen4 and
+/// MooseFS kernel read-ahead queues saturated.
 const DIRECT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+/// Trailing page-cache eviction window (`64 MiB`) for sequential network-volume streaming so
+/// kernel read-ahead stays active ahead of the cursor while dead `.q4bin` pages are immediately
+/// dropped behind it instead of stealing 22 GB of DDR5 RAM from Engram.
+const SEQUENTIAL_DROP_TRAILING_BYTES: usize = 64 * 1024 * 1024;
+/// Fixed ring-buffer depth (`4` pinned slots = `64 MiB`) for single-reader sequential streaming.
+const SEQUENTIAL_RING_SLOTS: usize = 4;
+
+/// Concurrent `pread` readers on network filesystems (FUSE / NFS / Cloud Network Volume).
+pub const NETWORK_PARALLEL_READERS: usize = 8;
+
+/// Concurrent `O_DIRECT` readers on local NVMe.
+pub const NVME_PARALLEL_READERS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlatDType {
@@ -73,6 +87,375 @@ pub struct FlatLoadStats {
     pub gb_per_sec: f64,
     pub used_o_direct: bool,
     pub threads: usize,
+}
+
+/// Configuration knobs for loading or streaming a `.q4bin` flat weight image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatLoadOptions {
+    pub threads: usize,
+    pub use_o_direct: bool,
+    pub verify_checksum: bool,
+}
+
+impl Default for FlatLoadOptions {
+    fn default() -> Self {
+        Self {
+            threads: 16,
+            use_o_direct: true,
+            verify_checksum: true,
+        }
+    }
+}
+
+/// High-level `.q4bin` I/O mode selecting between automatic filesystem detection, local NVMe
+/// `O_DIRECT`, warm page cache, and MooseFS / network-volume single-stream sequential reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatLoadMode {
+    /// Automatically inspects the target filesystem (`statfs` on Linux) to pick [`Self::Direct`]
+    /// on local NVMe (`ext4`, `xfs`, `tmpfs`, `overlayfs`, `btrfs`), [`Self::Network`] on network
+    /// or FUSE filesystems (`fuse`/MooseFS, `nfs`, `smb2`, `ceph`, `lustre`, `9p`), and
+    /// [`Self::Warm`] otherwise.
+    Auto,
+    /// Parallel `O_DIRECT` `pread` workers for local NVMe SSDs.
+    Direct,
+    /// Parallel buffered page-cache / warm-RAM reads.
+    Warm,
+    /// In-order `16 MiB` chunks split across parallel `pread` readers (`POSIX_FADV_SEQUENTIAL` +
+    /// trailing `DONTNEED`)
+    /// for network filesystems such as MooseFS / Cloud Network Volumes.
+    Network,
+}
+
+impl FlatLoadMode {
+    /// Parses a CLI / env mode string (`"auto"`, `"direct"`, `"warm"`, `"network"` / `"moosefs"` /
+    /// `"sequential"`).
+    pub fn parse_mode(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "direct" | "o_direct" | "nvme" => Some(Self::Direct),
+            "warm" | "buffered" | "ram" => Some(Self::Warm),
+            "network" | "moosefs" | "sequential" | "seq" => Some(Self::Network),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Warm => "warm",
+            Self::Network => "network",
+        }
+    }
+
+    /// Resolves [`Self::Auto`] dynamically from the filesystem backing `path`, while preserving
+    /// explicit [`Self::Direct`], [`Self::Warm`], and [`Self::Network`] choices unchanged.
+    pub fn resolve(self, path: &Path) -> Self {
+        match self {
+            Self::Auto => detect_flat_load_mode(path),
+            explicit => explicit,
+        }
+    }
+}
+
+/// Classifies a Linux `statfs::f_type` filesystem magic number into the optimal [`FlatLoadMode`].
+///
+/// - Fast local NVMe / RAM filesystems (`EXT4`, `XFS`, `TMPFS`, `OVERLAYFS`, `BTRFS`) select
+///   [`FlatLoadMode::Direct`] (16-thread `O_DIRECT` parallel `pread` -> 30+ GB/s on local NVMe).
+/// - Network / FUSE filesystems (`FUSE`/MooseFS, `NFS`, `SMB2`, `CEPH`, `LUSTRE`, `9P`) select
+///   [`FlatLoadMode::Network`] (single sequential `16 MiB` `read()` stream -> 3.7+ GB/s on MooseFS).
+/// - Unknown filesystems fall back safely to [`FlatLoadMode::Warm`].
+pub fn classify_linux_fs_magic(f_type: i64) -> FlatLoadMode {
+    const EXT4_SUPER_MAGIC: i64 = 0xef53;
+    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    const NFS_SUPER_MAGIC: i64 = 0x6969;
+    const SMB2_SUPER_MAGIC: i64 = 0xfe53_4d42;
+    const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
+    const LUSTRE_SUPER_MAGIC: i64 = 0x0bd0_0bd0;
+    const PLAN9_MAGIC: i64 = 0x0102_1997;
+
+    match f_type {
+        EXT4_SUPER_MAGIC
+        | XFS_SUPER_MAGIC
+        | TMPFS_MAGIC
+        | OVERLAYFS_SUPER_MAGIC
+        | BTRFS_SUPER_MAGIC => FlatLoadMode::Direct,
+        FUSE_SUPER_MAGIC
+        | NFS_SUPER_MAGIC
+        | SMB2_SUPER_MAGIC
+        | CEPH_SUPER_MAGIC
+        | LUSTRE_SUPER_MAGIC
+        | PLAN9_MAGIC => FlatLoadMode::Network,
+        _ => FlatLoadMode::Warm,
+    }
+}
+
+/// Human-readable name for a Linux `statfs::f_type` magic number (`"unknown"` when unmapped).
+pub fn linux_fs_magic_name(f_type: i64) -> &'static str {
+    match f_type {
+        0xef53 => "ext4",
+        0x5846_5342 => "xfs",
+        0x0102_1994 => "tmpfs",
+        0x794c_7630 => "overlayfs",
+        0x9123_683e => "btrfs",
+        0x6573_5546 => "fuse",
+        0x6969 => "nfs",
+        0xfe53_4d42 => "smb2",
+        0x00c3_6400 => "ceph",
+        0x0bd0_0bd0 => "lustre",
+        0x0102_1997 => "9p",
+        _ => "unknown",
+    }
+}
+
+/// Result of probing the filesystem behind a `.q4bin` path: the raw `statfs::f_type` magic (so
+/// Cloud Cached Models vs Network Volume mounts can be told apart from logs), its name, and the
+/// [`FlatLoadMode`] auto-detection picks for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatFsProbe {
+    pub f_type: Option<i64>,
+    pub fs_name: &'static str,
+    pub mode: FlatLoadMode,
+}
+
+impl FlatFsProbe {
+    /// One-line diagnostic, e.g. `statfs f_type=0x65735546 (fuse) -> network`.
+    pub fn describe(&self) -> String {
+        match self.f_type {
+            Some(magic) => format!(
+                "statfs f_type={magic:#x} ({}) -> {}",
+                self.fs_name,
+                self.mode.as_str()
+            ),
+            None => format!("statfs f_type=unavailable -> {}", self.mode.as_str()),
+        }
+    }
+}
+
+/// Probes the filesystem backing `path` without logging.
+///
+/// On Linux, queries `libc::statfs` on `path` (falling back to `path.parent()` if `path` does not
+/// exist yet) and classifies `f_type` via [`classify_linux_fs_magic`]. On non-Linux hosts (macOS
+/// development), reports no magic and [`FlatLoadMode::Warm`].
+pub fn probe_flat_filesystem(path: &Path) -> FlatFsProbe {
+    let f_type = statfs_magic_with_parent(path);
+    FlatFsProbe {
+        f_type,
+        fs_name: f_type.map_or("unavailable", linux_fs_magic_name),
+        mode: f_type.map_or(FlatLoadMode::Warm, classify_linux_fs_magic),
+    }
+}
+
+/// Detects the optimal [`FlatLoadMode`] for `path` via [`probe_flat_filesystem`], logging the
+/// exact `statfs` magic number at `info` level.
+pub fn detect_flat_load_mode(path: &Path) -> FlatLoadMode {
+    let probe = probe_flat_filesystem(path);
+    tracing::info!(path = %path.display(), probe = %probe.describe(), "flat image filesystem probe");
+    probe.mode
+}
+
+fn statfs_magic_with_parent(path: &Path) -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        fn statfs_magic(p: &Path) -> Option<i64> {
+            let c_path = CString::new(p.as_os_str().as_bytes()).ok()?;
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is a valid NUL-terminated path and `st` is valid writable storage.
+            let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
+            if rc == 0 {
+                Some(st.f_type as i64)
+            } else {
+                None
+            }
+        }
+
+        if let Some(magic) = statfs_magic(path) {
+            return Some(magic);
+        }
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(statfs_magic)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Extended streaming configuration for `.q4bin` pipelines, adding MooseFS sequential read-ahead,
+/// trailing page-cache eviction, and automatic filesystem-based mode detection controls on top of
+/// [`FlatLoadOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatStreamOptions {
+    pub threads: usize,
+    pub use_o_direct: bool,
+    pub verify_checksum: bool,
+    pub sequential_read: bool,
+    pub drop_page_cache_after_chunk: bool,
+    pub chunk_bytes: usize,
+    pub auto_detect: bool,
+    /// Concurrent `pread` readers for the network-filesystem path. Each 16 MiB ring chunk is
+    /// split into sub-ranges read in parallel, so more requests are in flight than ring slots.
+    pub parallel_readers: usize,
+}
+
+impl Default for FlatStreamOptions {
+    fn default() -> Self {
+        Self {
+            threads: 16,
+            use_o_direct: true,
+            verify_checksum: true,
+            sequential_read: false,
+            drop_page_cache_after_chunk: false,
+            chunk_bytes: DIRECT_CHUNK_BYTES,
+            auto_detect: false,
+            parallel_readers: NVME_PARALLEL_READERS,
+        }
+    }
+}
+
+impl FlatStreamOptions {
+    /// Local NVMe serverless preset: 16 `O_DIRECT` reader threads, checksum verification disabled.
+    pub fn fast_serverless() -> Self {
+        Self {
+            threads: 16,
+            use_o_direct: true,
+            verify_checksum: false,
+            sequential_read: false,
+            drop_page_cache_after_chunk: false,
+            chunk_bytes: DIRECT_CHUNK_BYTES,
+            auto_detect: false,
+            parallel_readers: NVME_PARALLEL_READERS,
+        }
+    }
+
+    /// Network-volume (MooseFS / Cloud EUR-NO-1) preset: in-order `16 MiB` chunks through a
+    /// 4-slot ring, each chunk split across [`NETWORK_PARALLEL_READERS`] concurrent `pread` calls
+    /// (a single blocking reader keeps only one request in flight, ~0.54 GB/s on a network
+    /// volume), with `POSIX_FADV_SEQUENTIAL` and 64 MiB trailing `POSIX_FADV_DONTNEED` eviction
+    /// so 22 GB of DDR5 page cache is not leaked.
+    pub fn network_volume() -> Self {
+        Self {
+            threads: 2,
+            use_o_direct: false,
+            verify_checksum: false,
+            sequential_read: true,
+            drop_page_cache_after_chunk: true,
+            chunk_bytes: DIRECT_CHUNK_BYTES,
+            auto_detect: false,
+            parallel_readers: NETWORK_PARALLEL_READERS,
+        }
+    }
+
+    /// Builds streaming options from a [`FlatLoadMode`] and `verify_checksum` flag.
+    ///
+    /// When `mode == FlatLoadMode::Auto`, sets `auto_detect = true` so callers (including
+    /// [`stream_flat_payload_pipelined`]) automatically resolve the concrete local-NVMe vs
+    /// network-FS streaming strategy from the target file path via [`Self::resolve_for_path`].
+    pub fn for_mode(mode: FlatLoadMode, verify_checksum: bool) -> Self {
+        match mode {
+            FlatLoadMode::Auto => Self {
+                threads: 16,
+                use_o_direct: true,
+                verify_checksum,
+                sequential_read: false,
+                drop_page_cache_after_chunk: false,
+                chunk_bytes: DIRECT_CHUNK_BYTES,
+                auto_detect: true,
+                parallel_readers: NVME_PARALLEL_READERS,
+            },
+            FlatLoadMode::Direct => Self {
+                threads: 16,
+                use_o_direct: true,
+                verify_checksum,
+                sequential_read: false,
+                drop_page_cache_after_chunk: false,
+                chunk_bytes: DIRECT_CHUNK_BYTES,
+                auto_detect: false,
+                parallel_readers: NVME_PARALLEL_READERS,
+            },
+            FlatLoadMode::Warm => Self {
+                threads: 16,
+                use_o_direct: false,
+                verify_checksum,
+                sequential_read: false,
+                drop_page_cache_after_chunk: false,
+                chunk_bytes: DIRECT_CHUNK_BYTES,
+                auto_detect: false,
+                parallel_readers: NVME_PARALLEL_READERS,
+            },
+            FlatLoadMode::Network => Self {
+                verify_checksum,
+                ..Self::network_volume()
+            },
+        }
+    }
+
+    /// Builds concrete streaming options by resolving `mode` against `path`'s filesystem.
+    pub fn for_mode_and_path(mode: FlatLoadMode, path: &Path, verify_checksum: bool) -> Self {
+        Self::for_mode(mode.resolve(path), verify_checksum)
+    }
+
+    /// Resolves an `auto_detect` preset against `path`'s underlying filesystem, leaving explicit
+    /// presets untouched.
+    pub fn resolve_for_path(self, path: &Path) -> Self {
+        if !self.auto_detect {
+            return self;
+        }
+        let mut resolved = Self::for_mode(detect_flat_load_mode(path), self.verify_checksum);
+        resolved.chunk_bytes = self.chunk_bytes;
+        resolved
+    }
+}
+
+impl From<FlatLoadOptions> for FlatStreamOptions {
+    fn from(opts: FlatLoadOptions) -> Self {
+        Self {
+            threads: opts.threads,
+            use_o_direct: opts.use_o_direct,
+            verify_checksum: opts.verify_checksum,
+            sequential_read: false,
+            drop_page_cache_after_chunk: false,
+            chunk_bytes: DIRECT_CHUNK_BYTES,
+            auto_detect: false,
+            parallel_readers: opts.threads,
+        }
+    }
+}
+
+impl FlatLoadOptions {
+    /// Fast serverless boot profile for immutable cached `.q4bin` images: 16 `O_DIRECT` reader
+    /// threads with CPU FNV-1a checksum verification disabled to eliminate the 1 to 2 second
+    /// post-load CPU scan across 21.5 GiB.
+    pub fn fast_serverless() -> Self {
+        Self {
+            threads: 16,
+            use_o_direct: true,
+            verify_checksum: false,
+        }
+    }
+
+    /// MooseFS / network-volume streaming preset (`sequential_read: true`, `use_o_direct: false`,
+    /// `verify_checksum: false`, `drop_page_cache_after_chunk: true`, `chunk_bytes: 16 MiB`,
+    /// `threads: 2`).
+    pub fn network_volume() -> FlatStreamOptions {
+        FlatStreamOptions::network_volume()
+    }
+
+    /// Converts into [`FlatStreamOptions`] with default non-sequential local-NVMe settings.
+    pub fn to_stream_options(self) -> FlatStreamOptions {
+        FlatStreamOptions::from(self)
+    }
 }
 
 /// Zero-on-demand, 2 MiB-aligned anonymous `mmap` buffer (`MADV_HUGEPAGE` on Linux).
@@ -171,6 +554,18 @@ impl MmapHugeAnon {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: Unique `&mut self` guarantees exclusive access to the valid mapping.
         unsafe { std::slice::from_raw_parts_mut(self.aligned_ptr.as_ptr(), self.len) }
+    }
+}
+
+impl AsRef<[u8]> for MmapHugeAnon {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for MmapHugeAnon {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
     }
 }
 
@@ -380,6 +775,22 @@ impl FlatWeightImage {
         path: &Path,
         num_threads: usize,
     ) -> Result<(Self, FlatLoadStats), WeightsError> {
+        Self::load_direct_parallel_with_options(
+            path,
+            FlatLoadOptions {
+                threads: num_threads,
+                use_o_direct: true,
+                verify_checksum: true,
+            },
+        )
+    }
+
+    /// Loads the flat image using caller-supplied [`FlatLoadOptions`] (e.g.
+    /// [`FlatLoadOptions::fast_serverless()`] to skip the CPU checksum pass on immutable caches).
+    pub fn load_direct_parallel_with_options(
+        path: &Path,
+        options: FlatLoadOptions,
+    ) -> Result<(Self, FlatLoadStats), WeightsError> {
         let t0 = Instant::now();
         let (header, file_len) = read_and_validate_header(path)?;
         let data_offset = header.data_offset as usize;
@@ -392,8 +803,12 @@ impl FlatWeightImage {
         }
 
         let mut backing = MmapHugeAnon::new(data_len)?;
-        let (file, used_o_direct) = open_direct_or_fallback(path)?;
-        let threads = num_threads.clamp(1, 32);
+        let (file, used_o_direct) = if options.use_o_direct {
+            open_direct_or_fallback(path)?
+        } else {
+            (File::open(path)?, false)
+        };
+        let threads = options.threads.clamp(1, 32);
 
         // Partition payload across threads on 2 MiB boundaries so every `O_DIRECT` pread is aligned.
         let raw_per_thread = data_len.div_ceil(threads);
@@ -441,12 +856,15 @@ impl FlatWeightImage {
             return Err(WeightsError::Io(e));
         }
 
-        let actual_checksum = compute_payload_checksum(&backing.as_slice()[..data_len], &header.tensors);
-        if actual_checksum != header.checksum_fnv1a64 {
-            return Err(WeightsError::InvalidFlatImage(format!(
-                "checksum mismatch: expected {:#018x}, got {:#018x}",
-                header.checksum_fnv1a64, actual_checksum
-            )));
+        if options.verify_checksum {
+            let actual_checksum =
+                compute_payload_checksum(&backing.as_slice()[..data_len], &header.tensors);
+            if actual_checksum != header.checksum_fnv1a64 {
+                return Err(WeightsError::InvalidFlatImage(format!(
+                    "checksum mismatch: expected {:#018x}, got {:#018x}",
+                    header.checksum_fnv1a64, actual_checksum
+                )));
+            }
         }
 
         let img = Self::from_parts(header, FlatImageBacking::HugeAnon(backing), 0)?;
@@ -665,6 +1083,25 @@ pub fn load_flat_payload_into_slice(
     num_threads: usize,
     use_o_direct: bool,
 ) -> Result<FlatLoadStats, WeightsError> {
+    load_flat_payload_into_slice_with_options(
+        path,
+        header,
+        dst,
+        FlatLoadOptions {
+            threads: num_threads,
+            use_o_direct,
+            verify_checksum: true,
+        },
+    )
+}
+
+/// Streams a `.q4bin` payload into an externally allocated slice using [`FlatLoadOptions`].
+pub fn load_flat_payload_into_slice_with_options(
+    path: &Path,
+    header: &FlatImageHeader,
+    dst: &mut [u8],
+    options: FlatLoadOptions,
+) -> Result<FlatLoadStats, WeightsError> {
     let t0 = Instant::now();
     let data_offset = header.data_offset as usize;
     let data_len = header.data_len as usize;
@@ -674,9 +1111,9 @@ pub fn load_flat_payload_into_slice(
             dst.len()
         )));
     }
-    let threads = num_threads.clamp(1, 32);
+    let threads = options.threads.clamp(1, 32);
 
-    let used_direct = if use_o_direct {
+    let used_direct = if options.use_o_direct {
         let (file, got_direct) = open_direct_or_fallback(path)?;
         let raw_per_thread = data_len.div_ceil(threads);
         let stride = raw_per_thread
@@ -792,12 +1229,14 @@ pub fn load_flat_payload_into_slice(
         false
     };
 
-    let actual_checksum = compute_payload_checksum(&dst[..data_len], &header.tensors);
-    if actual_checksum != header.checksum_fnv1a64 {
-        return Err(WeightsError::InvalidFlatImage(format!(
-            "checksum mismatch: expected {:#018x}, got {:#018x}",
-            header.checksum_fnv1a64, actual_checksum
-        )));
+    if options.verify_checksum {
+        let actual_checksum = compute_payload_checksum(&dst[..data_len], &header.tensors);
+        if actual_checksum != header.checksum_fnv1a64 {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "checksum mismatch: expected {:#018x}, got {:#018x}",
+                header.checksum_fnv1a64, actual_checksum
+            )));
+        }
     }
 
     let elapsed_s = t0.elapsed().as_secs_f64();
@@ -960,6 +1399,845 @@ where
     })
 }
 
+/// Swizzles row-major NVFP4 block-16 FP8 scale factors (`[rows, scale_cols]`) into NVIDIA
+/// cuBLASLt / CUTLASS `sm_120a` `128 x 4` tile layout so FP4 Tensor Core GEMMs read scales
+/// directly with zero runtime transpose.
+///
+/// Pads `rows` up to a multiple of `128` and `scale_cols` up to a multiple of `4` with zeros,
+/// then packs each `128 x 4` tile (`512` bytes) as `32` warp-lane groups of
+/// `(4 row-blocks of 32 rows x 4 scale columns)`.
+pub fn swizzle_nvfp4_scales_128x4(
+    scales: &[u8],
+    rows: usize,
+    scale_cols: usize,
+) -> Result<Vec<u8>, WeightsError> {
+    let expected = rows.checked_mul(scale_cols).ok_or_else(|| {
+        WeightsError::ShapeMismatch("NVFP4 scale dimensions overflow usize".to_string())
+    })?;
+    if scales.len() != expected {
+        return Err(WeightsError::ShapeMismatch(format!(
+            "NVFP4 scale buffer length {} does not match {rows}x{scale_cols} ({expected})",
+            scales.len()
+        )));
+    }
+    if rows == 0 || scale_cols == 0 {
+        return Ok(Vec::new());
+    }
+
+    let padded_rows = rows
+        .div_ceil(128)
+        .checked_mul(128)
+        .ok_or_else(|| WeightsError::ShapeMismatch("padded NVFP4 scale rows overflow".into()))?;
+    let padded_cols = scale_cols
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| WeightsError::ShapeMismatch("padded NVFP4 scale cols overflow".into()))?;
+    let total_out = padded_rows
+        .checked_mul(padded_cols)
+        .ok_or_else(|| WeightsError::ShapeMismatch("padded NVFP4 scale size overflow".into()))?;
+
+    let col_tiles = padded_cols / 4;
+    let mut out = vec![0u8; total_out];
+
+    for r in 0..rows {
+        let row_tile = r / 128;
+        let lr = r % 128;
+        let sub_block = lr / 32;
+        let lane = lr % 32;
+        let src_row_base = r * scale_cols;
+        let tile_row_base = row_tile * col_tiles;
+        let lane_sub_off = lane * 16 + sub_block * 4;
+
+        for c in 0..scale_cols {
+            let col_tile = c / 4;
+            let lc = c % 4;
+            let dst_idx = (tile_row_base + col_tile) * 512 + lane_sub_off + lc;
+            out[dst_idx] = scales[src_row_base + c];
+        }
+    }
+
+    Ok(out)
+}
+
+/// Exact inverse of [`swizzle_nvfp4_scales_128x4`]: unpacks cuBLASLt / CUTLASS `128 x 4`
+/// swizzled block-16 FP8 scales back into row-major `[rows, scale_cols]`.
+pub fn unswizzle_nvfp4_scales_128x4(
+    swizzled: &[u8],
+    rows: usize,
+    scale_cols: usize,
+) -> Result<Vec<u8>, WeightsError> {
+    let expected_unswizzled = rows.checked_mul(scale_cols).ok_or_else(|| {
+        WeightsError::ShapeMismatch("NVFP4 scale dimensions overflow usize".to_string())
+    })?;
+    if rows == 0 || scale_cols == 0 {
+        if !swizzled.is_empty() {
+            return Err(WeightsError::ShapeMismatch(format!(
+                "expected empty swizzled buffer for {rows}x{scale_cols}, got {}",
+                swizzled.len()
+            )));
+        }
+        return Ok(Vec::new());
+    }
+
+    let padded_rows = rows
+        .div_ceil(128)
+        .checked_mul(128)
+        .ok_or_else(|| WeightsError::ShapeMismatch("padded NVFP4 scale rows overflow".into()))?;
+    let padded_cols = scale_cols
+        .div_ceil(4)
+        .checked_mul(4)
+        .ok_or_else(|| WeightsError::ShapeMismatch("padded NVFP4 scale cols overflow".into()))?;
+    let expected_swizzled = padded_rows
+        .checked_mul(padded_cols)
+        .ok_or_else(|| WeightsError::ShapeMismatch("padded NVFP4 scale size overflow".into()))?;
+    if swizzled.len() != expected_swizzled {
+        return Err(WeightsError::ShapeMismatch(format!(
+            "swizzled NVFP4 scale length {} does not match padded {padded_rows}x{padded_cols} ({expected_swizzled})",
+            swizzled.len()
+        )));
+    }
+
+    let col_tiles = padded_cols / 4;
+    let mut out = vec![0u8; expected_unswizzled];
+
+    for r in 0..rows {
+        let row_tile = r / 128;
+        let lr = r % 128;
+        let sub_block = lr / 32;
+        let lane = lr % 32;
+        let dst_row_base = r * scale_cols;
+        let tile_row_base = row_tile * col_tiles;
+        let lane_sub_off = lane * 16 + sub_block * 4;
+
+        for c in 0..scale_cols {
+            let col_tile = c / 4;
+            let lc = c % 4;
+            let src_idx = (tile_row_base + col_tile) * 512 + lane_sub_off + lc;
+            out[dst_row_base + c] = swizzled[src_idx];
+        }
+    }
+
+    Ok(out)
+}
+
+struct FreePoolState<B> {
+    bufs: VecDeque<B>,
+    next_chunk: usize,
+    aborted: bool,
+}
+
+struct FreeStagingPool<B> {
+    state: Mutex<FreePoolState<B>>,
+    cv: Condvar,
+}
+
+impl<B> FreeStagingPool<B> {
+    fn new(bufs: Vec<B>) -> Self {
+        Self {
+            state: Mutex::new(FreePoolState {
+                bufs: VecDeque::from(bufs),
+                next_chunk: 0,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn claim_next(&self, num_chunks: usize) -> Option<(usize, B)> {
+        let mut guard = self.state.lock().unwrap();
+        loop {
+            if guard.aborted || guard.next_chunk >= num_chunks {
+                return None;
+            }
+            if let Some(buf) = guard.bufs.pop_front() {
+                let idx = guard.next_chunk;
+                guard.next_chunk += 1;
+                if guard.next_chunk >= num_chunks {
+                    self.cv.notify_all();
+                }
+                return Some((idx, buf));
+            }
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn recycle(&self, buf: B) {
+        let mut guard = self.state.lock().unwrap();
+        if !guard.aborted {
+            guard.bufs.push_back(buf);
+            self.cv.notify_one();
+        }
+    }
+
+    fn abort(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.aborted = true;
+        self.cv.notify_all();
+    }
+}
+
+struct StreamingChecksumCollector {
+    data_len: usize,
+    ranges: Vec<(usize, usize)>,
+    samples: Vec<Vec<u8>>,
+}
+
+impl StreamingChecksumCollector {
+    fn new(data_len: usize) -> Self {
+        let mut ranges = Vec::new();
+        let mut samples = Vec::new();
+        if data_len > 0 {
+            for s in 0..CHECKSUM_SAMPLES {
+                let start = if CHECKSUM_SAMPLES == 1 {
+                    0
+                } else {
+                    (s * data_len.saturating_sub(CHECKSUM_SAMPLE_WIN)) / (CHECKSUM_SAMPLES - 1)
+                };
+                let end = (start + CHECKSUM_SAMPLE_WIN).min(data_len);
+                ranges.push((start, end));
+                samples.push(vec![0u8; end - start]);
+            }
+        }
+        Self {
+            data_len,
+            ranges,
+            samples,
+        }
+    }
+
+    fn observe_chunk(&mut self, chunk_start: usize, chunk_bytes: &[u8]) {
+        let chunk_end = chunk_start + chunk_bytes.len();
+        for (&(win_start, win_end), win_buf) in self.ranges.iter().zip(self.samples.iter_mut()) {
+            let lo = chunk_start.max(win_start);
+            let hi = chunk_end.min(win_end);
+            if lo < hi {
+                win_buf[lo - win_start..hi - win_start]
+                    .copy_from_slice(&chunk_bytes[lo - chunk_start..hi - chunk_start]);
+            }
+        }
+    }
+
+    fn finish(&self, tensors: &[FlatTensorMeta]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        fnv1a_mix(&mut h, &(self.data_len as u64).to_le_bytes());
+        fnv1a_mix(&mut h, &(tensors.len() as u64).to_le_bytes());
+        for t in tensors {
+            fnv1a_mix(&mut h, t.name.as_bytes());
+            fnv1a_mix(&mut h, &t.offset.to_le_bytes());
+            fnv1a_mix(&mut h, &t.len.to_le_bytes());
+        }
+        for sample in &self.samples {
+            fnv1a_mix(&mut h, sample);
+        }
+        h
+    }
+}
+
+/// Streams a `.q4bin` payload sequentially in `16 MiB` chunks in strict ascending byte order using
+/// caller-supplied reusable pinned staging buffers (`alloc_buf` / `on_chunk_async`).
+///
+/// Parallel NVMe reader workers fill staging buffers ahead while the caller dispatches ordered
+/// async HtoD DMA (`on_chunk_async`) and receives monotonic VRAM readiness offsets via
+/// `on_bytes_ready(bytes_ready)` so GPU compute can start on Vision + Layer 0 before Layer 39
+/// finishes streaming.
+pub fn stream_flat_payload_ordered_pipelined<B, A, C, P>(
+    path: &Path,
+    header: &FlatImageHeader,
+    options: FlatLoadOptions,
+    mut alloc_buf: A,
+    mut on_chunk_async: C,
+    mut on_bytes_ready: P,
+) -> Result<FlatLoadStats, WeightsError>
+where
+    B: AsMut<[u8]> + Send,
+    A: FnMut(usize) -> Result<B, WeightsError>,
+    C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
+    P: FnMut(usize),
+{
+    let t0 = Instant::now();
+    let data_offset = header.data_offset as usize;
+    let data_len = header.data_len as usize;
+    let threads = options.threads.clamp(1, 32);
+
+    if data_len == 0 {
+        return Ok(FlatLoadStats {
+            mode: "ordered-pipelined-buffered",
+            bytes_loaded: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            gb_per_sec: 0.0,
+            used_o_direct: false,
+            threads,
+        });
+    }
+
+    let num_chunks = data_len.div_ceil(DIRECT_CHUNK_BYTES);
+    let buf_bytes = data_len
+        .min(DIRECT_CHUNK_BYTES)
+        .div_ceil(DIRECT_IO_BLOCK_SIZE)
+        * DIRECT_IO_BLOCK_SIZE;
+    let ring_slots = num_chunks.min(threads.min(16)).max(1);
+
+    let mut staging_bufs = Vec::with_capacity(ring_slots);
+    let mut all_direct_aligned = true;
+    for _ in 0..ring_slots {
+        let mut buf = alloc_buf(buf_bytes)?;
+        let slice = buf.as_mut();
+        if slice.len() < buf_bytes {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "staging buffer length {} is smaller than required {buf_bytes}",
+                slice.len()
+            )));
+        }
+        if !(slice.as_ptr() as usize).is_multiple_of(DIRECT_IO_BLOCK_SIZE) {
+            all_direct_aligned = false;
+        }
+        staging_bufs.push(buf);
+    }
+
+    let (file, used_direct) = if options.use_o_direct && all_direct_aligned {
+        open_direct_or_fallback(path)?
+    } else {
+        (File::open(path)?, false)
+    };
+
+    let pool = FreeStagingPool::new(staging_bufs);
+    let mut checksum = options
+        .verify_checksum
+        .then(|| StreamingChecksumCollector::new(data_len));
+    let mut first_err: Option<WeightsError> = None;
+
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) =
+            mpsc::channel::<Result<(usize, usize, usize, B), WeightsError>>();
+
+        for _ in 0..ring_slots {
+            let f_ref = &file;
+            let pool_ref = &pool;
+            let tx = ready_tx.clone();
+            scope.spawn(move || {
+                while let Some((chunk_idx, mut buf)) = pool_ref.claim_next(num_chunks) {
+                    let offset = chunk_idx * DIRECT_CHUNK_BYTES;
+                    let step = (data_len - offset).min(DIRECT_CHUNK_BYTES);
+                    let read_len = if used_direct {
+                        step.div_ceil(DIRECT_IO_BLOCK_SIZE) * DIRECT_IO_BLOCK_SIZE
+                    } else {
+                        step
+                    };
+                    let slice = &mut buf.as_mut()[..read_len];
+                    if let Err(e) = f_ref.read_exact_at(slice, (data_offset + offset) as u64) {
+                        pool_ref.abort();
+                        let _ = tx.send(Err(WeightsError::Io(e)));
+                        return;
+                    }
+                    if tx.send(Ok((chunk_idx, offset, step, buf))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(ready_tx);
+
+        let mut pending: BTreeMap<usize, (usize, usize, B)> = BTreeMap::new();
+        let mut next_expected = 0usize;
+
+        while next_expected < num_chunks {
+            let msg = match ready_rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            };
+            match msg {
+                Ok((chunk_idx, offset, step, buf)) => {
+                    pending.insert(chunk_idx, (offset, step, buf));
+                    while let Some((off, len, mut ready_buf)) = pending.remove(&next_expected) {
+                        let bytes = &ready_buf.as_mut()[..len];
+                        if let Some(ref mut collector) = checksum {
+                            collector.observe_chunk(off, bytes);
+                        }
+                        if let Err(e) = on_chunk_async(off, bytes) {
+                            pool.abort();
+                            first_err = Some(e);
+                            break;
+                        }
+                        on_bytes_ready(off + len);
+                        pool.recycle(ready_buf);
+                        next_expected += 1;
+                    }
+                    if first_err.is_some() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    pool.abort();
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(ready_rx);
+    });
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+
+    if let Some(collector) = checksum {
+        let actual = collector.finish(&header.tensors);
+        if actual != header.checksum_fnv1a64 {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "checksum mismatch: expected {:#018x}, got {:#018x}",
+                header.checksum_fnv1a64, actual
+            )));
+        }
+    }
+
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    Ok(FlatLoadStats {
+        mode: if used_direct {
+            "ordered-pipelined-o_direct"
+        } else {
+            "ordered-pipelined-buffered"
+        },
+        bytes_loaded: data_len,
+        elapsed_ms: elapsed_s * 1000.0,
+        gb_per_sec: (data_len as f64 / 1e9) / elapsed_s.max(1e-9),
+        used_o_direct: used_direct,
+        threads: ring_slots,
+    })
+}
+
+/// Streams a `.q4bin` payload for network filesystems (MooseFS / Cloud Network Volumes) into a
+/// 4-slot reusable pinned ring buffer while the caller thread issues async `HtoD` DMA.
+///
+/// Chunks are claimed strictly in file order, so the kernel still sees a forward-moving window
+/// (16 scattered out-of-order `pread` threads defeated read-ahead at `0.19 GB/s`). Each `16 MiB`
+/// chunk is split into adjacent sub-ranges read by concurrent `pread` calls, so
+/// `options.parallel_readers` requests are in flight at once instead of one (a single blocking
+/// reader measured ~0.54 GB/s on a network volume because every request waited a full network
+/// round trip). `parallel_readers == 1` reproduces the old single-reader behavior. Chunks may
+/// complete out of order; `on_chunk_async` receives each chunk's payload offset.
+///
+/// When `drop_page_cache_after_chunk` is enabled, issues `posix_fadvise(POSIX_FADV_DONTNEED)`
+/// behind a `64 MiB` trailing window of contiguously consumed chunks (and evicts the tail on exit)
+/// so dead `.q4bin` pages never steal 22 GB of DDR5 RAM from Engram.
+pub fn stream_flat_payload_sequential_pipelined<B, A, C>(
+    path: &Path,
+    header: &FlatImageHeader,
+    options: impl Into<FlatStreamOptions>,
+    mut alloc_buf: A,
+    mut on_chunk_async: C,
+) -> Result<FlatLoadStats, WeightsError>
+where
+    B: AsMut<[u8]> + Send,
+    A: FnMut(usize) -> Result<B, WeightsError>,
+    C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
+{
+    let options: FlatStreamOptions = options.into();
+    let t0 = Instant::now();
+    let data_offset = header.data_offset as usize;
+    let data_len = header.data_len as usize;
+    let chunk_bytes = options
+        .chunk_bytes
+        .max(DIRECT_IO_BLOCK_SIZE)
+        .div_ceil(DIRECT_IO_BLOCK_SIZE)
+        * DIRECT_IO_BLOCK_SIZE;
+
+    if data_len == 0 {
+        return Ok(FlatLoadStats {
+            mode: "sequential-pipelined-network",
+            bytes_loaded: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            gb_per_sec: 0.0,
+            used_o_direct: false,
+            threads: 1,
+        });
+    }
+    let readers = options.parallel_readers.clamp(1, 64);
+
+    let num_chunks = data_len.div_ceil(chunk_bytes);
+    let buf_bytes = data_len
+        .min(chunk_bytes)
+        .div_ceil(DIRECT_IO_BLOCK_SIZE)
+        * DIRECT_IO_BLOCK_SIZE;
+    let ring_slots = num_chunks.clamp(1, SEQUENTIAL_RING_SLOTS);
+
+    let mut staging_bufs = Vec::with_capacity(ring_slots);
+    for _ in 0..ring_slots {
+        let mut buf = alloc_buf(buf_bytes)?;
+        let slice = buf.as_mut();
+        if slice.len() < buf_bytes {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "staging buffer length {} is smaller than required {buf_bytes}",
+                slice.len()
+            )));
+        }
+        staging_bufs.push(buf);
+    }
+
+    // One claimer thread per ring slot (bounded by `readers`); each splits its chunk into
+    // `readers_per_chunk` concurrent sub-range reads, never exceeding `readers` in flight.
+    let slot_threads = ring_slots.min(readers);
+    let readers_per_chunk = readers / slot_threads;
+
+    let file = File::open(path)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: Valid open read-only FD; advise sequential read-ahead across the payload range.
+        unsafe {
+            let _ = libc::posix_fadvise(
+                file.as_raw_fd(),
+                data_offset as libc::off_t,
+                data_len as libc::off_t,
+                libc::POSIX_FADV_SEQUENTIAL,
+            );
+        }
+    }
+
+    let pool = FreeStagingPool::new(staging_bufs);
+    let mut checksum = options
+        .verify_checksum
+        .then(|| StreamingChecksumCollector::new(data_len));
+    let mut first_err: Option<WeightsError> = None;
+    let drop_cache = options.drop_page_cache_after_chunk;
+
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, usize, B), WeightsError>>();
+
+        for _ in 0..slot_threads {
+            let pool_ref = &pool;
+            let file_ref = &file;
+            let tx = ready_tx.clone();
+            scope.spawn(move || {
+                while let Some((chunk_idx, mut buf)) = pool_ref.claim_next(num_chunks) {
+                    let offset = chunk_idx * chunk_bytes;
+                    let step = (data_len - offset).min(chunk_bytes);
+                    let slice = &mut buf.as_mut()[..step];
+                    let file_off = (data_offset + offset) as u64;
+                    if let Err(e) = pread_split_parallel(file_ref, slice, file_off, readers_per_chunk)
+                    {
+                        pool_ref.abort();
+                        let _ = tx.send(Err(WeightsError::Io(e)));
+                        return;
+                    }
+                    if tx.send(Ok((offset, step, buf))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(ready_tx);
+
+        // Chunks can complete out of order, so evict only behind the contiguous consumed prefix.
+        let mut consumed = vec![false; num_chunks];
+        let mut contiguous_chunks = 0usize;
+        let mut dropped_up_to = 0usize;
+        for _ in 0..num_chunks {
+            let msg = match ready_rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            };
+            match msg {
+                Ok((off, len, mut ready_buf)) => {
+                    let bytes = &ready_buf.as_mut()[..len];
+                    if let Some(ref mut collector) = checksum {
+                        collector.observe_chunk(off, bytes);
+                    }
+                    if let Err(e) = on_chunk_async(off, bytes) {
+                        pool.abort();
+                        first_err = Some(e);
+                        break;
+                    }
+                    pool.recycle(ready_buf);
+
+                    if drop_cache {
+                        consumed[off / chunk_bytes] = true;
+                        while contiguous_chunks < num_chunks && consumed[contiguous_chunks] {
+                            contiguous_chunks += 1;
+                        }
+                        let read_end = (contiguous_chunks * chunk_bytes).min(data_len);
+                        if read_end > SEQUENTIAL_DROP_TRAILING_BYTES {
+                            let drop_end = read_end - SEQUENTIAL_DROP_TRAILING_BYTES;
+                            if drop_end > dropped_up_to {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    use std::os::unix::io::AsRawFd;
+                                    // SAFETY: Valid open read-only FD; evict already-consumed
+                                    // pages behind the 64 MiB trailing window.
+                                    unsafe {
+                                        let _ = libc::posix_fadvise(
+                                            file.as_raw_fd(),
+                                            (data_offset + dropped_up_to) as libc::off_t,
+                                            (drop_end - dropped_up_to) as libc::off_t,
+                                            libc::POSIX_FADV_DONTNEED,
+                                        );
+                                    }
+                                }
+                                dropped_up_to = drop_end;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    pool.abort();
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(ready_rx);
+    });
+
+    if drop_cache {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Evict the remaining trailing 64 MiB window and header pages from OS page cache.
+            unsafe {
+                let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+    drop(file);
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+
+    if let Some(collector) = checksum {
+        let actual = collector.finish(&header.tensors);
+        if actual != header.checksum_fnv1a64 {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "checksum mismatch: expected {:#018x}, got {:#018x}",
+                header.checksum_fnv1a64, actual
+            )));
+        }
+    }
+
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    Ok(FlatLoadStats {
+        mode: "sequential-pipelined-network",
+        bytes_loaded: data_len,
+        elapsed_ms: elapsed_s * 1000.0,
+        gb_per_sec: (data_len as f64 / 1e9) / elapsed_s.max(1e-9),
+        used_o_direct: false,
+        threads: slot_threads * readers_per_chunk,
+    })
+}
+
+/// Fills `buf` from `file` at `file_off`, splitting it into up to `parts` adjacent 4 KiB-aligned
+/// sub-ranges read by concurrent `pread` calls (the calling thread reads the first sub-range).
+fn pread_split_parallel(
+    file: &File,
+    buf: &mut [u8],
+    file_off: u64,
+    parts: usize,
+) -> std::io::Result<()> {
+    let piece = buf
+        .len()
+        .div_ceil(parts.max(1))
+        .div_ceil(DIRECT_IO_BLOCK_SIZE)
+        * DIRECT_IO_BLOCK_SIZE;
+    if parts <= 1 || piece >= buf.len() {
+        return file.read_exact_at(buf, file_off);
+    }
+    std::thread::scope(|scope| {
+        let mut pieces = buf.chunks_mut(piece).enumerate();
+        let (_, first) = pieces.next().expect("non-empty buffer has a first piece");
+        let handles: Vec<_> = pieces
+            .map(|(idx, sub)| {
+                let off = file_off + (idx * piece) as u64;
+                scope.spawn(move || file.read_exact_at(sub, off))
+            })
+            .collect();
+        let first_res = file.read_exact_at(first, file_off);
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel pread worker panicked"))
+            .fold(first_res, |acc, res| acc.and(res))
+    })
+}
+
+/// Streams a `.q4bin` payload in `16 MiB` chunks through a FIFO ring of reusable pinned staging
+/// buffers (`alloc_buf` / `on_chunk_async`) in completion order, eliminating Head-of-Line stalls
+/// when callers upload independent disjoint VRAM ranges without needing monotonic byte ordering.
+///
+/// Accepts either [`FlatLoadOptions`] or [`FlatStreamOptions`]. When `sequential_read` is enabled,
+/// automatically dispatches to [`stream_flat_payload_sequential_pipelined`] for MooseFS / network
+/// volumes. When `drop_page_cache_after_chunk` is enabled on non-sequential runs, evicts the file
+/// from the Linux OS page cache via [`drop_file_page_cache`] once streaming completes.
+pub fn stream_flat_payload_pipelined<B, A, C>(
+    path: &Path,
+    header: &FlatImageHeader,
+    options: impl Into<FlatStreamOptions>,
+    mut alloc_buf: A,
+    mut on_chunk_async: C,
+) -> Result<FlatLoadStats, WeightsError>
+where
+    B: AsMut<[u8]> + Send,
+    A: FnMut(usize) -> Result<B, WeightsError>,
+    C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
+{
+    let options: FlatStreamOptions = options.into().resolve_for_path(path);
+    if options.sequential_read {
+        return stream_flat_payload_sequential_pipelined(
+            path,
+            header,
+            options,
+            alloc_buf,
+            on_chunk_async,
+        );
+    }
+
+    let t0 = Instant::now();
+    let data_offset = header.data_offset as usize;
+    let data_len = header.data_len as usize;
+    let threads = options.threads.clamp(1, 32);
+    let chunk_bytes = options
+        .chunk_bytes
+        .max(DIRECT_IO_BLOCK_SIZE)
+        .div_ceil(DIRECT_IO_BLOCK_SIZE)
+        * DIRECT_IO_BLOCK_SIZE;
+
+    if data_len == 0 {
+        return Ok(FlatLoadStats {
+            mode: "pipelined-buffered",
+            bytes_loaded: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            gb_per_sec: 0.0,
+            used_o_direct: false,
+            threads,
+        });
+    }
+
+    let num_chunks = data_len.div_ceil(chunk_bytes);
+    let buf_bytes = data_len
+        .min(chunk_bytes)
+        .div_ceil(DIRECT_IO_BLOCK_SIZE)
+        * DIRECT_IO_BLOCK_SIZE;
+    let ring_slots = num_chunks.min(threads.min(16)).max(1);
+
+    let mut staging_bufs = Vec::with_capacity(ring_slots);
+    let mut all_direct_aligned = true;
+    for _ in 0..ring_slots {
+        let mut buf = alloc_buf(buf_bytes)?;
+        let slice = buf.as_mut();
+        if slice.len() < buf_bytes {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "staging buffer length {} is smaller than required {buf_bytes}",
+                slice.len()
+            )));
+        }
+        if !(slice.as_ptr() as usize).is_multiple_of(DIRECT_IO_BLOCK_SIZE) {
+            all_direct_aligned = false;
+        }
+        staging_bufs.push(buf);
+    }
+
+    let (file, used_direct) = if options.use_o_direct && all_direct_aligned {
+        open_direct_or_fallback(path)?
+    } else {
+        (File::open(path)?, false)
+    };
+
+    let pool = FreeStagingPool::new(staging_bufs);
+    let mut checksum = options
+        .verify_checksum
+        .then(|| StreamingChecksumCollector::new(data_len));
+    let mut first_err: Option<WeightsError> = None;
+
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, usize, B), WeightsError>>();
+
+        for _ in 0..ring_slots {
+            let f_ref = &file;
+            let pool_ref = &pool;
+            let tx = ready_tx.clone();
+            scope.spawn(move || {
+                while let Some((chunk_idx, mut buf)) = pool_ref.claim_next(num_chunks) {
+                    let offset = chunk_idx * chunk_bytes;
+                    let step = (data_len - offset).min(chunk_bytes);
+                    let read_len = if used_direct {
+                        step.div_ceil(DIRECT_IO_BLOCK_SIZE) * DIRECT_IO_BLOCK_SIZE
+                    } else {
+                        step
+                    };
+                    let slice = &mut buf.as_mut()[..read_len];
+                    if let Err(e) = f_ref.read_exact_at(slice, (data_offset + offset) as u64) {
+                        pool_ref.abort();
+                        let _ = tx.send(Err(WeightsError::Io(e)));
+                        return;
+                    }
+                    if tx.send(Ok((offset, step, buf))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(ready_tx);
+
+        for _ in 0..num_chunks {
+            let msg = match ready_rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            };
+            match msg {
+                Ok((off, len, mut ready_buf)) => {
+                    let bytes = &ready_buf.as_mut()[..len];
+                    if let Some(ref mut collector) = checksum {
+                        collector.observe_chunk(off, bytes);
+                    }
+                    if let Err(e) = on_chunk_async(off, bytes) {
+                        pool.abort();
+                        first_err = Some(e);
+                        break;
+                    }
+                    pool.recycle(ready_buf);
+                }
+                Err(e) => {
+                    pool.abort();
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(ready_rx);
+    });
+
+    drop(file);
+    if options.drop_page_cache_after_chunk {
+        let _ = drop_file_page_cache(path);
+    }
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+
+    if let Some(collector) = checksum {
+        let actual = collector.finish(&header.tensors);
+        if actual != header.checksum_fnv1a64 {
+            return Err(WeightsError::InvalidFlatImage(format!(
+                "checksum mismatch: expected {:#018x}, got {:#018x}",
+                header.checksum_fnv1a64, actual
+            )));
+        }
+    }
+
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    Ok(FlatLoadStats {
+        mode: if used_direct {
+            "pipelined-o_direct"
+        } else {
+            "pipelined-buffered"
+        },
+        bytes_loaded: data_len,
+        elapsed_ms: elapsed_s * 1000.0,
+        gb_per_sec: (data_len as f64 / 1e9) / elapsed_s.max(1e-9),
+        used_o_direct: used_direct,
+        threads: ring_slots,
+    })
+}
+
 /// Evicts `path` from the Linux OS page cache (`posix_fadvise(POSIX_FADV_DONTNEED)`) so cold-SSD
 /// benchmarks measure genuine NVMe transfers without root privileges.
 pub fn drop_file_page_cache(path: &Path) -> Result<(), WeightsError> {
@@ -1036,34 +2314,37 @@ fn read_and_validate_header(path: &Path) -> Result<(FlatImageHeader, usize), Wei
     Ok((header, file_len))
 }
 
-/// Fast sampled FNV-1a 64-bit integrity checksum over tensor metadata + 64 evenly-spaced 4 KiB
+const CHECKSUM_SAMPLES: usize = 64;
+const CHECKSUM_SAMPLE_WIN: usize = 512;
+
+#[inline]
+fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+/// Fast sampled FNV-1a 64-bit integrity checksum over tensor metadata + 64 evenly-spaced 512 B
 /// payload blocks (detects truncation/corruption in < 0.1 ms even on a 24 GiB file).
 fn compute_payload_checksum(payload: &[u8], tensors: &[FlatTensorMeta]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |hash: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *hash ^= b as u64;
-            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&mut h, &(payload.len() as u64).to_le_bytes());
-    mix(&mut h, &(tensors.len() as u64).to_le_bytes());
+    fnv1a_mix(&mut h, &(payload.len() as u64).to_le_bytes());
+    fnv1a_mix(&mut h, &(tensors.len() as u64).to_le_bytes());
     for t in tensors {
-        mix(&mut h, t.name.as_bytes());
-        mix(&mut h, &t.offset.to_le_bytes());
-        mix(&mut h, &t.len.to_le_bytes());
+        fnv1a_mix(&mut h, t.name.as_bytes());
+        fnv1a_mix(&mut h, &t.offset.to_le_bytes());
+        fnv1a_mix(&mut h, &t.len.to_le_bytes());
     }
     if !payload.is_empty() {
-        const SAMPLES: usize = 64;
-        const SAMPLE_WIN: usize = 512;
-        for s in 0..SAMPLES {
-            let start = if SAMPLES == 1 {
+        for s in 0..CHECKSUM_SAMPLES {
+            let start = if CHECKSUM_SAMPLES == 1 {
                 0
             } else {
-                (s * payload.len().saturating_sub(SAMPLE_WIN)) / (SAMPLES - 1)
+                (s * payload.len().saturating_sub(CHECKSUM_SAMPLE_WIN)) / (CHECKSUM_SAMPLES - 1)
             };
-            let end = (start + SAMPLE_WIN).min(payload.len());
-            mix(&mut h, &payload[start..end]);
+            let end = (start + CHECKSUM_SAMPLE_WIN).min(payload.len());
+            fnv1a_mix(&mut h, &payload[start..end]);
         }
     }
     h
@@ -1181,5 +2462,707 @@ mod tests {
             Err(WeightsError::InvalidFlatImage(_))
         ));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn flat_load_options_default_and_fast_serverless_skip_checksum() {
+        let def = FlatLoadOptions::default();
+        assert!(def.verify_checksum);
+        assert!(def.threads >= 1);
+
+        let fast = FlatLoadOptions::fast_serverless();
+        assert!(!fast.verify_checksum);
+        assert!(fast.use_o_direct);
+        assert_eq!(fast.threads, 16);
+
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_opts_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("opts.q4bin");
+
+        let mut layout = FlatImageLayout::new();
+        let off = layout.reserve("w", 8192, vec![64, 64], FlatDType::Bf16, 1.0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        buf.as_mut_slice()[off as usize..off as usize + 8192].fill(0x5A);
+        let img = layout.finalize("nvfp4", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+
+        // Corrupt 1 byte so checksum mismatches.
+        let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(FLAT_DATA_ALIGN as u64 + 10)).unwrap();
+        f.write_all(&[0xA5]).unwrap();
+        drop(f);
+
+        // Default options verify checksum -> Err
+        assert!(matches!(
+            FlatWeightImage::load_direct_parallel_with_options(&path, def),
+            Err(WeightsError::InvalidFlatImage(_))
+        ));
+
+        // fast_serverless skips checksum -> Ok with the modified byte intact
+        let (reloaded, stats) =
+            FlatWeightImage::load_direct_parallel_with_options(&path, fast).unwrap();
+        assert_eq!(stats.bytes_loaded, 8192);
+        assert_eq!(reloaded.tensor_bytes("w").unwrap()[10], 0xA5);
+
+        // Slice loader also honors verify_checksum = false
+        let hdr = read_flat_image_header(&path).unwrap();
+        let mut dst = MmapHugeAnon::new(hdr.data_len as usize).unwrap();
+        assert!(matches!(
+            load_flat_payload_into_slice_with_options(&path, &hdr, dst.as_mut_slice(), def),
+            Err(WeightsError::InvalidFlatImage(_))
+        ));
+        let st2 =
+            load_flat_payload_into_slice_with_options(&path, &hdr, dst.as_mut_slice(), fast)
+                .unwrap();
+        assert_eq!(st2.bytes_loaded, 8192);
+        assert_eq!(dst.as_slice()[10], 0xA5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvfp4_128x4_scale_swizzle_layout_and_roundtrip() {
+        // 1. Exact single 128x4 tile: verify CUTLASS/cuBLASLt 32 groups x (4 row-blocks of 32 x 4 cols).
+        let rows = 128usize;
+        let scale_cols = 4usize;
+        let mut scales = vec![0u8; rows * scale_cols];
+        for r in 0..rows {
+            for c in 0..scale_cols {
+                scales[r * scale_cols + c] = ((r * 3 + c * 7 + 1) & 0xFF) as u8;
+            }
+        }
+        let swizzled = swizzle_nvfp4_scales_128x4(&scales, rows, scale_cols).unwrap();
+        assert_eq!(swizzled.len(), 512);
+
+        // Lane 0 (bytes 0..16): rows {0, 32, 64, 96} x cols {0, 1, 2, 3}.
+        for sub_block in 0..4 {
+            let r = sub_block * 32;
+            for c in 0..4 {
+                assert_eq!(swizzled[sub_block * 4 + c], scales[r * scale_cols + c]);
+            }
+        }
+        // Lane 31 (bytes 496..512): rows {31, 63, 95, 127} x cols {0, 1, 2, 3}.
+        for sub_block in 0..4 {
+            let r = sub_block * 32 + 31;
+            for c in 0..4 {
+                assert_eq!(
+                    swizzled[31 * 16 + sub_block * 4 + c],
+                    scales[r * scale_cols + c]
+                );
+            }
+        }
+        assert_eq!(
+            unswizzle_nvfp4_scales_128x4(&swizzled, rows, scale_cols).unwrap(),
+            scales
+        );
+
+        // 2. Non-multiple dimensions pad to 256 x 8 = 2048 bytes with zero padding and roundtrip cleanly.
+        let r2 = 130usize;
+        let c2 = 5usize;
+        let scales2: Vec<u8> = (0..(r2 * c2)).map(|i| ((i * 19 + 5) % 251 + 1) as u8).collect();
+        let sw2 = swizzle_nvfp4_scales_128x4(&scales2, r2, c2).unwrap();
+        assert_eq!(sw2.len(), 256 * 8);
+        // Padded row 130..256 or padded col 5..8 must be zero in swizzled output.
+        let non_zero_count = sw2.iter().filter(|&&b| b != 0).count();
+        assert_eq!(non_zero_count, r2 * c2);
+        assert_eq!(unswizzle_nvfp4_scales_128x4(&sw2, r2, c2).unwrap(), scales2);
+
+        // 3. Realistic Qwen4 projection scale matrix [2048, 128].
+        let r3 = 2048usize;
+        let c3 = 128usize;
+        let scales3: Vec<u8> = (0..(r3 * c3)).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+        let sw3 = swizzle_nvfp4_scales_128x4(&scales3, r3, c3).unwrap();
+        assert_eq!(sw3.len(), r3 * c3);
+        assert_eq!(unswizzle_nvfp4_scales_128x4(&sw3, r3, c3).unwrap(), scales3);
+
+        // 4. Shape mismatch rejected cleanly.
+        assert!(matches!(
+            swizzle_nvfp4_scales_128x4(&[0u8; 10], 128, 4),
+            Err(WeightsError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            unswizzle_nvfp4_scales_128x4(&[0u8; 10], 128, 4),
+            Err(WeightsError::ShapeMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn stream_flat_payload_ordered_pipelined_preserves_order_reuses_buffers_and_reports_progress() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_pipelined_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pipelined.q4bin");
+
+        // 36 MiB payload -> 3 chunks (16 MiB, 16 MiB, 4 MiB) to exercise multi-chunk pipelining.
+        let payload_len = 36 * 1024 * 1024;
+        let mut layout = FlatImageLayout::new();
+        let off = layout.reserve("vision_and_layers", payload_len, vec![payload_len], FlatDType::U8, 1.0);
+        assert_eq!(off, 0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        for (i, b) in buf.as_mut_slice()[..payload_len].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) >> 8) ^ (i & 0xFF)) as u8;
+        }
+        let expected_hash = compute_payload_checksum(buf.as_slice(), layout.tensors());
+        let expected_head = buf.as_slice()[..64].to_vec();
+        let expected_mid = buf.as_slice()[16 * 1024 * 1024..16 * 1024 * 1024 + 64].to_vec();
+        let expected_tail = buf.as_slice()[payload_len - 64..payload_len].to_vec();
+        let img = layout.finalize("nvfp4-rtx5090", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+        drop(img);
+
+        let hdr = read_flat_image_header(&path).unwrap();
+        assert_eq!(hdr.checksum_fnv1a64, expected_hash);
+
+        let mut alloc_count = 0usize;
+        let mut seen_offsets = Vec::new();
+        let mut progress_offsets = Vec::new();
+        let mut reassembled = vec![0u8; hdr.data_len as usize];
+
+        let opts = FlatLoadOptions {
+            threads: 2,
+            use_o_direct: true,
+            verify_checksum: true,
+        };
+        let stats = stream_flat_payload_ordered_pipelined(
+            &path,
+            &hdr,
+            opts,
+            |chunk_bytes| {
+                alloc_count += 1;
+                MmapHugeAnon::new(chunk_bytes)
+            },
+            |offset, bytes| {
+                seen_offsets.push((offset, bytes.len()));
+                reassembled[offset..offset + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+            |bytes_ready| {
+                progress_offsets.push(bytes_ready);
+            },
+        )
+        .unwrap();
+
+        // Only 2 staging buffers allocated and reused across 3 chunks!
+        assert_eq!(alloc_count, 2);
+        assert_eq!(stats.bytes_loaded, payload_len);
+        assert_eq!(
+            seen_offsets,
+            vec![
+                (0, 16 * 1024 * 1024),
+                (16 * 1024 * 1024, 16 * 1024 * 1024),
+                (32 * 1024 * 1024, 4 * 1024 * 1024),
+            ]
+        );
+        assert_eq!(
+            progress_offsets,
+            vec![16 * 1024 * 1024, 32 * 1024 * 1024, 36 * 1024 * 1024]
+        );
+        assert_eq!(&reassembled[..64], &expected_head[..]);
+        assert_eq!(
+            &reassembled[16 * 1024 * 1024..16 * 1024 * 1024 + 64],
+            &expected_mid[..]
+        );
+        assert_eq!(&reassembled[payload_len - 64..payload_len], &expected_tail[..]);
+
+        // Also test fast_serverless (verify_checksum: false) with non-page-aligned Vec<u8> staging buffers.
+        let mut progress_fast = Vec::new();
+        let stats_fast = stream_flat_payload_ordered_pipelined(
+            &path,
+            &hdr,
+            FlatLoadOptions::fast_serverless(),
+            |chunk_bytes| Ok(vec![0u8; chunk_bytes]),
+            |_offset, _bytes| Ok(()),
+            |bytes_ready| progress_fast.push(bytes_ready),
+        )
+        .unwrap();
+        assert_eq!(stats_fast.bytes_loaded, payload_len);
+        assert_eq!(
+            progress_fast,
+            vec![16 * 1024 * 1024, 32 * 1024 * 1024, 36 * 1024 * 1024]
+        );
+
+        // Callback error mid-stream must abort cleanly without hanging and propagate the error.
+        let err = stream_flat_payload_ordered_pipelined(
+            &path,
+            &hdr,
+            FlatLoadOptions {
+                threads: 2,
+                use_o_direct: false,
+                verify_checksum: false,
+            },
+            |chunk_bytes| Ok(vec![0u8; chunk_bytes]),
+            |offset, _bytes| {
+                if offset > 0 {
+                    return Err(WeightsError::InvalidFlatImage("synthetic abort".into()));
+                }
+                Ok(())
+            },
+            |_bytes_ready| {},
+        );
+        assert!(matches!(err, Err(WeightsError::InvalidFlatImage(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_staging_pool_recycles_in_strict_fifo_order_so_async_dma_does_not_stall() {
+        // With 3 slots [0, 1, 2], claiming all 3 and recycling 0 then 1 then 2 must return 0 first
+        // (oldest completed DMA), NOT 2 (the just-launched DMA that a LIFO stack would return!).
+        let pool = FreeStagingPool::new(vec![0usize, 1, 2]);
+        let (c0, b0) = pool.claim_next(6).unwrap();
+        let (c1, b1) = pool.claim_next(6).unwrap();
+        let (c2, b2) = pool.claim_next(6).unwrap();
+        assert_eq!((c0, c1, c2), (0, 1, 2));
+        assert_eq!((b0, b1, b2), (0, 1, 2));
+
+        pool.recycle(b0);
+        pool.recycle(b1);
+        pool.recycle(b2);
+
+        let (c3, next0) = pool.claim_next(6).unwrap();
+        let (c4, next1) = pool.claim_next(6).unwrap();
+        let (c5, next2) = pool.claim_next(6).unwrap();
+        assert_eq!((c3, c4, c5), (3, 4, 5));
+        assert_eq!(
+            (next0, next1, next2),
+            (0, 1, 2),
+            "FreeStagingPool must recycle in FIFO order, never LIFO"
+        );
+    }
+
+    #[test]
+    fn stream_flat_payload_pipelined_delivers_all_chunks_and_verifies_checksum() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_unordered_pipe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unordered.q4bin");
+
+        let payload_len = 36 * 1024 * 1024;
+        let mut layout = FlatImageLayout::new();
+        layout.reserve("w", payload_len, vec![payload_len], FlatDType::U8, 1.0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        for (i, b) in buf.as_mut_slice()[..payload_len].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17) >> 7) ^ (i & 0xFF)) as u8;
+        }
+        let expected_head = buf.as_slice()[..64].to_vec();
+        let expected_mid = buf.as_slice()[16 * 1024 * 1024..16 * 1024 * 1024 + 64].to_vec();
+        let expected_tail = buf.as_slice()[payload_len - 64..payload_len].to_vec();
+        let img = layout.finalize("nvfp4-rtx5090", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+        drop(img);
+
+        let hdr = read_flat_image_header(&path).unwrap();
+        let mut reassembled = vec![0u8; hdr.data_len as usize];
+        let mut covered = 0usize;
+        let opts = FlatLoadOptions {
+            threads: 3,
+            use_o_direct: true,
+            verify_checksum: true,
+        };
+        let stats = stream_flat_payload_pipelined(
+            &path,
+            &hdr,
+            opts,
+            MmapHugeAnon::new,
+            |offset, bytes| {
+                reassembled[offset..offset + bytes.len()].copy_from_slice(bytes);
+                covered += bytes.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(stats.bytes_loaded, payload_len);
+        assert_eq!(covered, payload_len);
+        assert_eq!(&reassembled[..64], &expected_head[..]);
+        assert_eq!(
+            &reassembled[16 * 1024 * 1024..16 * 1024 * 1024 + 64],
+            &expected_mid[..]
+        );
+        assert_eq!(&reassembled[payload_len - 64..payload_len], &expected_tail[..]);
+
+        // Corrupt 1 byte -> verify_checksum = true must reject.
+        let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(FLAT_DATA_ALIGN as u64 + 10)).unwrap();
+        f.write_all(&[reassembled[10] ^ 0xFF]).unwrap();
+        drop(f);
+
+        let bad = stream_flat_payload_pipelined(
+            &path,
+            &hdr,
+            opts,
+            MmapHugeAnon::new,
+            |_off, _bytes| Ok(()),
+        );
+        assert!(matches!(bad, Err(WeightsError::InvalidFlatImage(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_volume_preset_and_sequential_pipelined_stream_preserve_order_and_ring_budget() {
+        let net = FlatLoadOptions::network_volume();
+        assert!(!net.verify_checksum);
+        assert!(!net.use_o_direct);
+        assert!(net.sequential_read);
+        assert!(net.drop_page_cache_after_chunk);
+        assert_eq!(net.chunk_bytes, 16 * 1024 * 1024);
+        assert_eq!(net.threads, 2);
+        assert_eq!(net, FlatStreamOptions::network_volume());
+        assert_eq!(FlatLoadMode::parse_mode("network"), Some(FlatLoadMode::Network));
+        assert_eq!(FlatLoadMode::parse_mode("direct"), Some(FlatLoadMode::Direct));
+        assert_eq!(FlatLoadMode::parse_mode("warm"), Some(FlatLoadMode::Warm));
+        assert_eq!(FlatLoadMode::parse_mode("unknown"), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_seq_net_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("network.q4bin");
+
+        // 72 MiB payload (> 64 MiB trailing drop window -> exercises trailing DONTNEED path too).
+        let payload_len = 72 * 1024 * 1024;
+        let mut layout = FlatImageLayout::new();
+        layout.reserve("weights", payload_len, vec![payload_len], FlatDType::U8, 1.0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        for (i, b) in buf.as_mut_slice()[..payload_len].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29) >> 6) ^ (i & 0xFF)) as u8;
+        }
+        let expected_head = buf.as_slice()[..64].to_vec();
+        let expected_mid = buf.as_slice()[48 * 1024 * 1024..48 * 1024 * 1024 + 64].to_vec();
+        let expected_tail = buf.as_slice()[payload_len - 64..payload_len].to_vec();
+        let img = layout.finalize("nvfp4-rtx5090", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+        drop(img);
+
+        let hdr = read_flat_image_header(&path).unwrap();
+        let mut alloc_count = 0usize;
+        let mut seen = Vec::new();
+        let mut reassembled = vec![0u8; hdr.data_len as usize];
+
+        let mut verified_net = net;
+        verified_net.verify_checksum = true;
+        let stats = stream_flat_payload_sequential_pipelined(
+            &path,
+            &hdr,
+            verified_net,
+            |chunk_bytes| {
+                alloc_count += 1;
+                MmapHugeAnon::new(chunk_bytes)
+            },
+            |offset, bytes| {
+                seen.push((offset, bytes.len()));
+                reassembled[offset..offset + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // 5 chunks (16+16+16+16+8 MiB) streamed through at most a 4-slot ring buffer; parallel
+        // readers may complete out of order, so compare the sorted chunk list.
+        assert_eq!(alloc_count, 4);
+        seen.sort_unstable();
+        assert_eq!(stats.bytes_loaded, payload_len);
+        assert!(!stats.used_o_direct);
+        assert_eq!(stats.mode, "sequential-pipelined-network");
+        assert_eq!(
+            seen,
+            vec![
+                (0, 16 * 1024 * 1024),
+                (16 * 1024 * 1024, 16 * 1024 * 1024),
+                (32 * 1024 * 1024, 16 * 1024 * 1024),
+                (48 * 1024 * 1024, 16 * 1024 * 1024),
+                (64 * 1024 * 1024, 8 * 1024 * 1024),
+            ]
+        );
+        assert_eq!(&reassembled[..64], &expected_head[..]);
+        assert_eq!(
+            &reassembled[48 * 1024 * 1024..48 * 1024 * 1024 + 64],
+            &expected_mid[..]
+        );
+        assert_eq!(&reassembled[payload_len - 64..payload_len], &expected_tail[..]);
+
+        // stream_flat_payload_pipelined with network_volume() dispatches to sequential reader too.
+        let mut seen_dispatch = Vec::new();
+        let stats_dispatch = stream_flat_payload_pipelined(
+            &path,
+            &hdr,
+            FlatLoadOptions::network_volume(),
+            |chunk_bytes| Ok(vec![0u8; chunk_bytes]),
+            |offset, bytes| {
+                seen_dispatch.push((offset, bytes.len()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(stats_dispatch.mode, "sequential-pipelined-network");
+        seen_dispatch.sort_unstable();
+        assert_eq!(seen_dispatch, seen);
+
+        // Corrupt byte rejected when verify_checksum = true.
+        let mut f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(FLAT_DATA_ALIGN as u64 + 10)).unwrap();
+        f.write_all(&[reassembled[10] ^ 0xFF]).unwrap();
+        drop(f);
+
+        let err = stream_flat_payload_sequential_pipelined(
+            &path,
+            &hdr,
+            verified_net,
+            |chunk_bytes| Ok(vec![0u8; chunk_bytes]),
+            |_off, _bytes| Ok(()),
+        );
+        assert!(matches!(err, Err(WeightsError::InvalidFlatImage(_))));
+
+        // Callback error mid-stream aborts cleanly without hanging.
+        let abort_err = stream_flat_payload_sequential_pipelined(
+            &path,
+            &hdr,
+            net,
+            |chunk_bytes| Ok(vec![0u8; chunk_bytes]),
+            |offset, _bytes| {
+                if offset > 0 {
+                    return Err(WeightsError::InvalidFlatImage("mid-stream abort".into()));
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(abort_err, Err(WeightsError::InvalidFlatImage(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flat_load_mode_auto_parse_resolve_and_linux_fs_magic_classification() {
+        // 1. Parse & stringify roundtrip for Auto alongside existing modes.
+        assert_eq!(FlatLoadMode::parse_mode("auto"), Some(FlatLoadMode::Auto));
+        assert_eq!(FlatLoadMode::parse_mode("AUTO"), Some(FlatLoadMode::Auto));
+        assert_eq!(FlatLoadMode::Auto.as_str(), "auto");
+        assert_eq!(FlatLoadMode::parse_mode("direct"), Some(FlatLoadMode::Direct));
+        assert_eq!(FlatLoadMode::parse_mode("warm"), Some(FlatLoadMode::Warm));
+        assert_eq!(FlatLoadMode::parse_mode("network"), Some(FlatLoadMode::Network));
+
+        // 2. Pure Linux statfs f_type classification for local NVMe vs network/FUSE vs unknown.
+        for local_magic in [
+            0xef53_i64,      // EXT4_SUPER_MAGIC
+            0x5846_5342_i64, // XFS_SUPER_MAGIC
+            0x0102_1994_i64, // TMPFS_MAGIC
+            0x794c_7630_i64, // OVERLAYFS_SUPER_MAGIC
+            0x9123_683e_i64, // BTRFS_SUPER_MAGIC
+        ] {
+            assert_eq!(
+                classify_linux_fs_magic(local_magic),
+                FlatLoadMode::Direct,
+                "local fs magic {local_magic:#x} must select Direct"
+            );
+        }
+        for net_magic in [
+            0x6573_5546_i64, // FUSE_SUPER_MAGIC (MooseFS)
+            0x6969_i64,      // NFS_SUPER_MAGIC
+            0xfe53_4d42_i64, // SMB2_SUPER_MAGIC
+            0x00c3_6400_i64, // CEPH_SUPER_MAGIC
+            0x0bd0_0bd0_i64, // LUSTRE_SUPER_MAGIC
+            0x0102_1997_i64, // 9P_MAGIC
+        ] {
+            assert_eq!(
+                classify_linux_fs_magic(net_magic),
+                FlatLoadMode::Network,
+                "network fs magic {net_magic:#x} must select Network"
+            );
+        }
+        assert_eq!(classify_linux_fs_magic(0x1234_5678), FlatLoadMode::Warm);
+
+        // 3. detect_flat_load_mode & FlatLoadMode::resolve behavior.
+        let tmp_dir = std::env::temp_dir();
+        let detected = detect_flat_load_mode(&tmp_dir);
+        assert_ne!(detected, FlatLoadMode::Auto);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(detected, FlatLoadMode::Warm);
+
+        assert_eq!(FlatLoadMode::Auto.resolve(&tmp_dir), detected);
+        assert_eq!(FlatLoadMode::Direct.resolve(&tmp_dir), FlatLoadMode::Direct);
+        assert_eq!(FlatLoadMode::Warm.resolve(&tmp_dir), FlatLoadMode::Warm);
+        assert_eq!(FlatLoadMode::Network.resolve(&tmp_dir), FlatLoadMode::Network);
+
+        // 4. FlatStreamOptions Auto resolves dynamically against path and streams cleanly.
+        let auto_opts = FlatStreamOptions::for_mode(FlatLoadMode::Auto, true);
+        assert!(auto_opts.auto_detect);
+        let resolved_opts = auto_opts.resolve_for_path(&tmp_dir);
+        assert!(!resolved_opts.auto_detect);
+        assert_eq!(resolved_opts, FlatStreamOptions::for_mode(detected, true));
+        assert_eq!(
+            FlatStreamOptions::for_mode_and_path(FlatLoadMode::Auto, &tmp_dir, false),
+            FlatStreamOptions::for_mode(detected, false)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_auto_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auto.q4bin");
+
+        let payload_len = 8 * 1024 * 1024;
+        let mut layout = FlatImageLayout::new();
+        layout.reserve("w", payload_len, vec![payload_len], FlatDType::U8, 1.0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        for (i, b) in buf.as_mut_slice()[..payload_len].iter_mut().enumerate() {
+            *b = ((i * 13 + 7) & 0xFF) as u8;
+        }
+        let img = layout.finalize("nvfp4-auto", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+        drop(img);
+
+        let hdr = read_flat_image_header(&path).unwrap();
+        let mut got_bytes = 0usize;
+        let stats = stream_flat_payload_pipelined(
+            &path,
+            &hdr,
+            FlatStreamOptions::for_mode(FlatLoadMode::Auto, true),
+            MmapHugeAnon::new,
+            |_off, slice| {
+                got_bytes += slice.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(got_bytes, payload_len);
+        assert_eq!(stats.bytes_loaded, payload_len);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_parallel_readers_match_single_reader_bytes_within_4_slot_ring() {
+        // Presets: 8 parallel `pread` readers on network filesystems, 16 on local NVMe, while the
+        // network preset keeps `threads < 4` so the live engine's 4-slot pinned ring still fits.
+        let net = FlatStreamOptions::network_volume();
+        assert_eq!(net.parallel_readers, 8);
+        assert!(net.threads < 4);
+        assert_eq!(FlatStreamOptions::fast_serverless().parallel_readers, 16);
+        assert_eq!(
+            FlatStreamOptions::for_mode(FlatLoadMode::Direct, false).parallel_readers,
+            16
+        );
+        assert_eq!(
+            FlatStreamOptions::for_mode(FlatLoadMode::Network, true).parallel_readers,
+            8
+        );
+
+        // LOAD_MODE=direct always wins over statfs auto-detection.
+        let tmp_dir = std::env::temp_dir();
+        let direct = FlatStreamOptions::for_mode(FlatLoadMode::Direct, false);
+        assert_eq!(direct.resolve_for_path(&tmp_dir), direct);
+        assert_eq!(
+            FlatStreamOptions::for_mode_and_path(FlatLoadMode::Direct, &tmp_dir, false),
+            direct
+        );
+        assert!(direct.use_o_direct && !direct.sequential_read && !direct.auto_detect);
+
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_par_net_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("parallel.q4bin");
+
+        // 72 MiB + odd tail: 5 chunks fill the 4-slot ring, the last chunk is short, and the
+        // sub-range splits are uneven.
+        let payload_len = 72 * 1024 * 1024 + 12_345;
+        let mut layout = FlatImageLayout::new();
+        layout.reserve("weights", payload_len, vec![payload_len], FlatDType::U8, 1.0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        for (i, b) in buf.as_mut_slice()[..payload_len].iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) >> 5) ^ (i >> 13)) as u8;
+        }
+        let img = layout.finalize("nvfp4-par", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+        drop(img);
+        let hdr = read_flat_image_header(&path).unwrap();
+
+        let run = |readers: usize| {
+            let mut opts = FlatStreamOptions::network_volume();
+            opts.verify_checksum = true;
+            opts.parallel_readers = readers;
+            let mut allocs = 0usize;
+            let mut out = vec![0u8; hdr.data_len as usize];
+            let stats = stream_flat_payload_sequential_pipelined(
+                &path,
+                &hdr,
+                opts,
+                |chunk_bytes| {
+                    allocs += 1;
+                    Ok(vec![0u8; chunk_bytes])
+                },
+                |off, bytes| {
+                    out[off..off + bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (stats, allocs, out)
+        };
+
+        let (single_stats, single_allocs, single_bytes) = run(1);
+        let (par_stats, par_allocs, par_bytes) = run(8);
+        assert_eq!(single_stats.threads, 1);
+        assert_eq!(par_stats.threads, 8);
+        assert_eq!(par_stats.mode, "sequential-pipelined-network");
+        assert_eq!(par_stats.bytes_loaded, hdr.data_len as usize);
+        assert!(single_allocs <= 4 && par_allocs <= 4);
+        assert!(par_bytes == single_bytes, "parallel reader bytes diverged");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn statfs_probe_reports_fs_magic_number_name_and_resolved_mode() {
+        assert_eq!(linux_fs_magic_name(0x6573_5546), "fuse");
+        assert_eq!(linux_fs_magic_name(0xef53), "ext4");
+        assert_eq!(linux_fs_magic_name(0x794c_7630), "overlayfs");
+        assert_eq!(linux_fs_magic_name(0x6969), "nfs");
+        assert_eq!(linux_fs_magic_name(0x1234_5678), "unknown");
+
+        let fuse = FlatFsProbe {
+            f_type: Some(0x6573_5546),
+            fs_name: "fuse",
+            mode: FlatLoadMode::Network,
+        };
+        assert_eq!(fuse.describe(), "statfs f_type=0x65735546 (fuse) -> network");
+        let missing = FlatFsProbe {
+            f_type: None,
+            fs_name: "unavailable",
+            mode: FlatLoadMode::Warm,
+        };
+        assert_eq!(missing.describe(), "statfs f_type=unavailable -> warm");
+
+        let tmp_dir = std::env::temp_dir();
+        let probe = probe_flat_filesystem(&tmp_dir);
+        assert_eq!(probe.mode, detect_flat_load_mode(&tmp_dir));
+        #[cfg(target_os = "linux")]
+        {
+            let magic = probe.f_type.expect("statfs must succeed on temp dir");
+            assert_eq!(probe.mode, classify_linux_fs_magic(magic));
+            assert_eq!(probe.fs_name, linux_fs_magic_name(magic));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(probe.f_type, None);
+            assert_eq!(probe.mode, FlatLoadMode::Warm);
+        }
     }
 }

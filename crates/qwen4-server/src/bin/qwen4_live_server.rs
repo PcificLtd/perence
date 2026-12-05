@@ -18,13 +18,159 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(any(feature = "cuda", test))]
 mod protocol {
+    use std::borrow::Borrow;
     use std::path::PathBuf;
 
+    use qwen4_core::KvCacheDType;
+    use qwen4_weights::FlatLoadMode;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
 
-    use qwen4_server::qwen4_chat::{ChatMessage, ToolDefinition};
+    use qwen4_server::gpu_engine::{DecodeStats, GenerateSummary, PrewarmStats};
+    use qwen4_server::qwen4_chat::{
+        ChatEncodeOptions, ChatMessage, ContentPart, IM_START, MessageContent, Qwen4ChatEncoder,
+        Qwen4ResponseStreamParser, ReasoningEffort, StreamParseOutput, ToolDefinition,
+    };
     use qwen4_server::qwen4_sampler::SamplingParams;
+    use qwen4_server::qwen4_tokenizer::{Qwen4Tokenizer, StreamingUtf8Decoder};
+    use qwen4_server::qwen4_vision::{
+        PreprocessedImage, VIT_SPATIAL_MERGE_SIZE, VisionImageInput, sha256_hex,
+    };
+    use qwen4_server::telemetry::{HttpPhase, TurnTraceSummary};
+    use qwen4_server::tool_routing::{JsonSchemaLookahead, RequestContract, RequestToolHint};
+
+    pub const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
+                                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                                    Access-Control-Allow-Headers: Content-Type, Authorization, x-perence-tool, x-perence-release, x-perence-run-id, x-perence-tenant-id, x-perence-priority, x-perence-zdr, x-perence-cache-ttl-sec\r\n\
+                                    Access-Control-Expose-Headers: x-perence-ttft-ms, x-perence-decode-tps, x-perence-state-restore-ms, x-perence-prefix-reused, x-perence-cached-tokens, x-perence-vision-cache-hits\r\n";
+
+    /// Upper bound of concurrently decoding request slots (`--max-concurrent-slots`).
+    pub const MAX_CONCURRENT_SLOTS: usize = 16;
+
+    /// Turn-completion records buffered for the background telemetry logger. When the logger
+    /// falls 1024 turns behind, new records are dropped rather than stalling the GPU worker.
+    pub const TELEMETRY_CHANNEL_CAPACITY: usize = 1024;
+
+    /// Builds HTTP/1.1 streaming SSE response headers with `X-Accel-Buffering: no` so reverse
+    /// proxies (nginx / Cloud Load Balancer) flush the first token immediately.
+    pub fn format_sse_response_headers() -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream; charset=utf-8\r\n\
+             Cache-Control: no-cache\r\n\
+             X-Accel-Buffering: no\r\n\
+             Transfer-Encoding: chunked\r\n\
+             {CORS_HEADERS}\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    /// Encodes one HTTP/1.1 chunked-transfer frame (`{hex}\r\n{data}\r\n`) into a single
+    /// contiguous buffer so each SSE token is dispatched in one `write_all` syscall.
+    pub fn encode_http_chunk(data: &[u8]) -> Vec<u8> {
+        if data.is_empty() {
+            return Vec::new();
+        }
+        let prefix = format!("{:x}\r\n", data.len());
+        let mut frame = Vec::with_capacity(prefix.len() + data.len() + 2);
+        frame.extend_from_slice(prefix.as_bytes());
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
+        frame
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BakeStateSpec {
+        pub tool_id: String,
+        pub release: String,
+        pub prompt_file: PathBuf,
+        pub out_path: PathBuf,
+    }
+
+    impl BakeStateSpec {
+        /// Parses `<TOOL:RELEASE:PROMPT_FILE:OUT_PATH>`.
+        pub fn parse(raw: &str) -> Result<Self, String> {
+            let mut parts = raw.splitn(4, ':');
+            let tool_id = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("invalid --bake-state {raw:?}: missing TOOL"))?
+                .to_string();
+            let release = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("invalid --bake-state {raw:?}: missing RELEASE"))?
+                .to_string();
+            let prompt_file = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("invalid --bake-state {raw:?}: missing PROMPT_FILE"))?;
+            let out_path = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("invalid --bake-state {raw:?}: missing OUT_PATH"))?;
+            Ok(Self {
+                tool_id,
+                release,
+                prompt_file: PathBuf::from(prompt_file),
+                out_path: PathBuf::from(out_path),
+            })
+        }
+    }
+
+    pub fn parse_kv_dtype(raw: &str) -> Result<KvCacheDType, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bf16" => Ok(KvCacheDType::BF16),
+            "fp8" | "fp8e4m3" | "fp8_e4m3" => Ok(KvCacheDType::FP8E4M3),
+            other => Err(format!(
+                "invalid KV cache dtype {other:?}: expected \"bf16\" or \"fp8\""
+            )),
+        }
+    }
+
+    pub fn parse_bool_env(name: &str, raw: &str) -> Result<bool, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            other => Err(format!(
+                "invalid {name} env var {other:?}: expected 1|0|true|false"
+            )),
+        }
+    }
+
+    /// Encodes a `--bake-state` prompt file into the exact Qwen4 chat prefix tokens produced by
+    /// `/v1/chat/completions` for `[system, user, ...]`.
+    ///
+    /// If `raw` already begins with `<|im_start|>`, it is treated as pre-formatted Qwen4 chat
+    /// markup and tokenized directly with special tokens enabled. Otherwise, the trimmed system
+    /// prompt is encoded through [`Qwen4ChatEncoder::encode_segments`] with
+    /// `add_generation_prompt: false` and `reasoning_effort`, guaranteeing an exact
+    /// token-for-token prefix match against live requests (text-only and multimodal).
+    pub fn encode_bake_state_prompt_tokens(
+        tokenizer: &Qwen4Tokenizer,
+        raw: &str,
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<Vec<i32>, String> {
+        if raw.starts_with(IM_START) {
+            return Ok(tokenizer.tokenize_segment(raw, true));
+        }
+        let trimmed = raw.trim();
+        let encoded = Qwen4ChatEncoder::encode_segments(
+            &[ChatMessage::system(trimmed)],
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: false,
+                enable_thinking: Some(reasoning_effort.is_thinking_enabled()),
+                reasoning_effort: Some(reasoning_effort.as_str().to_string()),
+                preserve_thinking: true,
+            },
+        )?;
+        Ok(encoded.to_tokens(tokenizer))
+    }
 
     #[derive(Debug, Clone)]
     pub struct ServerCli {
@@ -41,6 +187,18 @@ mod protocol {
         pub enable_vision: bool,
         pub max_seq_len: usize,
         pub max_image_pixels: u64,
+        pub kv_cache_dtype: Option<KvCacheDType>,
+        pub nvfp4_lm_head: bool,
+        pub skip_checksum: bool,
+        pub state_dir: Option<PathBuf>,
+        pub dflash2_dir: Option<PathBuf>,
+        pub use_cuda_graphs: Option<bool>,
+        pub max_prefill_chunk: Option<usize>,
+        pub enable_json_lookahead: bool,
+        pub swizzle_nvfp4_scales: bool,
+        pub bake_reasoning_effort: ReasoningEffort,
+        pub bake_states: Vec<BakeStateSpec>,
+        pub max_concurrent_slots: usize,
     }
 
     impl Default for ServerCli {
@@ -54,64 +212,171 @@ mod protocol {
                 cache_image: None,
                 cubin_path: default_cubin_path(),
                 precision: "nvfp4-dense".to_string(),
-                load_mode: "warm".to_string(),
+                load_mode: "auto".to_string(),
                 enable_mtp: false,
                 mtp_steps: 0,
                 enable_ssd_engram: true,
                 enable_vision: true,
                 max_seq_len: 65_536,
                 max_image_pixels: 1_048_576,
+                kv_cache_dtype: None,
+                nvfp4_lm_head: false,
+                skip_checksum: false,
+                state_dir: None,
+                dflash2_dir: None,
+                use_cuda_graphs: None,
+                max_prefill_chunk: None,
+                enable_json_lookahead: true,
+                swizzle_nvfp4_scales: false,
+                bake_reasoning_effort: ReasoningEffort::Low,
+                bake_states: Vec::new(),
+                max_concurrent_slots: MAX_CONCURRENT_SLOTS,
             }
         }
     }
 
     fn default_cubin_path() -> PathBuf {
-        let local = PathBuf::from("target/qwen4_sm121.cubin");
-        if local.exists() {
-            return local;
+        for cand in ["target/qwen4_sm120.cubin", "target/qwen4_sm121.cubin"] {
+            let local = PathBuf::from(cand);
+            if local.exists() {
+                return local;
+            }
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            let beside = dir.join("qwen4_sm121.cubin");
-            if beside.exists() {
-                return beside;
+            for name in ["qwen4_sm120.cubin", "qwen4_sm121.cubin"] {
+                let beside = dir.join(name);
+                if beside.exists() {
+                    return beside;
+                }
             }
         }
-        local
+        PathBuf::from("target/qwen4_sm121.cubin")
     }
 
     pub fn usage() -> &'static str {
         "Usage: qwen4_live_server [OPTIONS]\n\
          \n\
          Options:\n\
-           --host <IP>                  Bind host (default: 0.0.0.0)\n\
-           --port <PORT>                Bind port (default: 8000)\n\
-           --bind <HOST:PORT>           Bind socket address (overrides --host/--port)\n\
-           --served-model-name <NAME>   Model ID exposed by /v1/models (default: Qwen4-35B-A3B-NVFP4)\n\
-           --model-dir <PATH>           Checkpoint directory\n\
-           --cache-image <PATH>         Pre-packed .q4bin image path (loads if present, saves if absent)\n\
-           --cubin <PATH>               Path to qwen4_sm121.cubin\n\
-           --precision <MODE>           nvfp4-dense | fp8-dense | stock (default: nvfp4-dense)\n\
-           --load-mode <MODE>           warm | direct (default: warm)\n\
-           --enable-mtp                 Enable shipped NVFP4 MTP speculative decoding (default steps=1)\n\
-           --no-mtp                     Disable MTP speculative decoding\n\
-           --mtp-steps <0|1|2|3>        MTP speculative draft steps (0 disables MTP)\n\
-           --enable-ssd-engram          Enable Layer-1 SSD Engram (default)\n\
-           --no-ssd-engram              Disable Layer-1 SSD Engram\n\
-           --enable-vision              Enable Qwen3-VL vision encoder (default)\n\
-           --no-vision                  Disable vision encoder\n\
-           --max-seq-len <N>            Max KV cache sequence length (default: 65536)\n\
-           --max-image-pixels <N>       Max pixels per image (default: 1048576)\n\
-           -h, --help                   Show this help message"
+           --host <IP>                         Bind host (default: 0.0.0.0)\n\
+           --port <PORT>                       Bind port (default: 8000, env: PORT)\n\
+           --bind <HOST:PORT>                  Bind socket address (overrides --host/--port)\n\
+           --served-model-name <NAME>          Model ID exposed by /v1/models (default: Qwen4-35B-A3B-NVFP4)\n\
+           --model-dir <PATH>                  Checkpoint directory (env: MODEL_DIR)\n\
+           --cache-image <PATH>                Pre-packed .q4bin image path (env: CACHE_IMAGE)\n\
+           --cubin <PATH>                      Path to qwen4_sm120.cubin / qwen4_sm121.cubin (env: CUBIN_PATH)\n\
+           --precision <MODE>                  nvfp4-dense | fp8-dense | stock (default: nvfp4-dense)\n\
+           --load-mode <MODE>                  auto | direct | warm | network (env: LOAD_MODE; default: auto)\n\
+           --kv-dtype <bf16|fp8>               KV cache dtype override (env: KV_DTYPE; default: hardware profile)\n\
+           --nvfp4-lm-head                     Quantize lm_head.weight to NVFP4 (~223 MB less traffic/token, env: NVFP4_LM_HEAD)\n\
+           --no-nvfp4-lm-head                  Keep lm_head.weight in BF16 (overrides NVFP4_LM_HEAD)\n\
+           --skip-checksum                     Skip post-load CPU checksum scan (fast serverless cold boot)\n\
+           --state-dir <PATH>                  Directory of pre-baked .q4state snapshots (env: STATE_DIR)\n\
+           --dflash2-dir <PATH>                DFlash2 drafter checkpoint dir (config.json + model.safetensors, env: DFLASH2_DIR)\n\
+           --no-cuda-graphs                    Disable CUDA Graph capture/replay during decode\n\
+           --max-prefill-chunk <N>             Override prefill chunk size (default: 1024 on 5090, 256 on GB10)\n\
+           --swizzle-nvfp4-scales              Store 128x4 swizzled scales in .q4bin for cuBLASLt FP4 prefill (env: SWIZZLE_NVFP4_SCALES)\n\
+           --no-swizzle-nvfp4-scales           Disable 128x4 swizzled scales (overrides SWIZZLE_NVFP4_SCALES)\n\
+           --no-json-lookahead                 Disable lossless JSON Schema lookahead during MTP decode\n\
+           --bake-reasoning-effort <EFFORT>    Reasoning effort for --bake-state: off|low|high|xhigh (env: BAKE_REASONING_EFFORT; default: low)\n\
+           --bake-state <TOOL:REL:PROMPT:OUT>  Bake .q4state snapshot(s) and exit with status 0 (repeatable)\n\
+           --enable-mtp                        Enable shipped NVFP4 MTP speculative decoding (default steps=3)\n\
+           --no-mtp                            Disable MTP speculative decoding\n\
+           --mtp-steps <0|1|2|3|4>             MTP speculative draft steps (env: QWEN4_MTP_STEPS / MTP_STEPS; 0 disables MTP)\n\
+           --enable-ssd-engram                 Enable Layer-1 SSD Engram (default)\n\
+           --no-ssd-engram                     Disable Layer-1 SSD Engram\n\
+           --enable-vision                     Enable Qwen3-VL vision encoder (default)\n\
+           --no-vision                         Disable vision encoder\n\
+           --max-seq-len <N>                   Max KV cache sequence length (default: 65536)\n\
+           --max-image-pixels <N>              Max pixels per image (default: 1048576)\n\
+           --max-concurrent-slots <N>          Concurrent request slots, clamped 1..=16 (env: QWEN4_MAX_CONCURRENT_SLOTS; default: 16)\n\
+           -h, --help                          Show this help message"
     }
 
     pub fn parse_cli(args: &[String]) -> Result<Option<ServerCli>, String> {
+        parse_cli_with_env(args, |k| std::env::var(k).ok())
+    }
+
+    pub fn parse_cli_with_env<F>(args: &[String], env: F) -> Result<Option<ServerCli>, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let parse_slots = |source: &str, raw: &str| -> Result<usize, String> {
+            raw.trim()
+                .parse::<usize>()
+                .map(|n| n.clamp(1, MAX_CONCURRENT_SLOTS))
+                .map_err(|_| format!("invalid {source} value: {raw:?}"))
+        };
         let mut cfg = ServerCli::default();
         let mut host = "0.0.0.0".to_string();
         let mut port: u16 = 8000;
         let mut explicit_bind: Option<String> = None;
         let mut mtp_steps_set = false;
+
+        // Apply environment-variable fallbacks first so explicit CLI flags always win.
+        if let Some(v) = env("PORT").filter(|s| !s.trim().is_empty()) {
+            port = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid PORT env var: {v:?}"))?;
+        }
+        if let Some(v) = env("MODEL_DIR").filter(|s| !s.trim().is_empty()) {
+            cfg.checkpoint_dir = PathBuf::from(v.trim());
+        }
+        if let Some(v) = env("CACHE_IMAGE").filter(|s| !s.trim().is_empty()) {
+            cfg.cache_image = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(v) = env("CUBIN_PATH").filter(|s| !s.trim().is_empty()) {
+            cfg.cubin_path = PathBuf::from(v.trim());
+        }
+        if let Some(v) = env("STATE_DIR").filter(|s| !s.trim().is_empty()) {
+            cfg.state_dir = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(v) = env("DFLASH2_DIR").filter(|s| !s.trim().is_empty()) {
+            cfg.dflash2_dir = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(v) = env("KV_DTYPE").filter(|s| !s.trim().is_empty()) {
+            cfg.kv_cache_dtype = Some(parse_kv_dtype(&v)?);
+        }
+        if let Some(v) = env("LOAD_MODE").filter(|s| !s.trim().is_empty()) {
+            let parsed = FlatLoadMode::parse_mode(&v).ok_or_else(|| {
+                format!(
+                    "invalid LOAD_MODE env var: {v:?} (expected auto, direct, warm, or network)"
+                )
+            })?;
+            cfg.load_mode = parsed.as_str().to_string();
+        }
+        if let Some(v) = env("NVFP4_LM_HEAD").filter(|s| !s.trim().is_empty()) {
+            cfg.nvfp4_lm_head = parse_bool_env("NVFP4_LM_HEAD", &v)?;
+        }
+        if let Some(v) = env("SWIZZLE_NVFP4_SCALES").filter(|s| !s.trim().is_empty()) {
+            cfg.swizzle_nvfp4_scales = parse_bool_env("SWIZZLE_NVFP4_SCALES", &v)?;
+        }
+        if let Some(v) = env("BAKE_REASONING_EFFORT").filter(|s| !s.trim().is_empty()) {
+            cfg.bake_reasoning_effort = ReasoningEffort::parse_openai(None, Some(&v))
+                .map_err(|e| format!("invalid BAKE_REASONING_EFFORT env var: {e}"))?;
+        }
+        if let Some(v) = env("QWEN4_MAX_CONCURRENT_SLOTS").filter(|s| !s.trim().is_empty()) {
+            cfg.max_concurrent_slots = parse_slots("QWEN4_MAX_CONCURRENT_SLOTS env var", &v)?;
+        }
+        if let Some(v) = env("QWEN4_MTP_STEPS").filter(|s| !s.trim().is_empty()) {
+            let steps = qwen4_server::gpu_engine::parse_mtp_steps_env(Some(&v));
+            cfg.mtp_steps = steps;
+            cfg.enable_mtp = true;
+            mtp_steps_set = true;
+        } else if let Some(v) = env("MTP_STEPS").filter(|s| !s.trim().is_empty()) {
+            let steps: usize = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid MTP_STEPS env var: {v:?}"))?;
+            if steps > 4 {
+                return Err(format!("MTP_STEPS must be 0..=4, got {steps}"));
+            }
+            cfg.mtp_steps = steps;
+            cfg.enable_mtp = steps > 0;
+            mtp_steps_set = true;
+        }
 
         let mut i = 0usize;
         while i < args.len() {
@@ -152,12 +417,68 @@ mod protocol {
                     cfg.precision = next_val(&mut i, "--precision")?;
                 }
                 "--load-mode" => {
-                    cfg.load_mode = next_val(&mut i, "--load-mode")?;
+                    let raw = next_val(&mut i, "--load-mode")?;
+                    let parsed = FlatLoadMode::parse_mode(&raw).ok_or_else(|| {
+                        format!(
+                            "invalid --load-mode value: {raw:?} (expected auto, direct, warm, or network)"
+                        )
+                    })?;
+                    cfg.load_mode = parsed.as_str().to_string();
+                }
+                "--kv-dtype" => {
+                    let v = next_val(&mut i, "--kv-dtype")?;
+                    cfg.kv_cache_dtype = Some(parse_kv_dtype(&v)?);
+                }
+                "--nvfp4-lm-head" => {
+                    cfg.nvfp4_lm_head = true;
+                }
+                "--no-nvfp4-lm-head" => {
+                    cfg.nvfp4_lm_head = false;
+                }
+                "--skip-checksum" => {
+                    cfg.skip_checksum = true;
+                }
+                "--state-dir" => {
+                    cfg.state_dir = Some(PathBuf::from(next_val(&mut i, "--state-dir")?));
+                }
+                "--dflash2-dir" => {
+                    cfg.dflash2_dir = Some(PathBuf::from(next_val(&mut i, "--dflash2-dir")?));
+                }
+                "--no-cuda-graphs" => {
+                    cfg.use_cuda_graphs = Some(false);
+                }
+                "--max-prefill-chunk" => {
+                    let v = next_val(&mut i, "--max-prefill-chunk")?;
+                    let n: usize = v
+                        .parse()
+                        .map_err(|_| format!("invalid --max-prefill-chunk value: {v:?}"))?;
+                    if n == 0 {
+                        return Err("--max-prefill-chunk must be > 0".to_string());
+                    }
+                    cfg.max_prefill_chunk = Some(n);
+                }
+                "--swizzle-nvfp4-scales" => {
+                    cfg.swizzle_nvfp4_scales = true;
+                }
+                "--no-swizzle-nvfp4-scales" => {
+                    cfg.swizzle_nvfp4_scales = false;
+                }
+                "--no-json-lookahead" => {
+                    cfg.enable_json_lookahead = false;
+                }
+                "--bake-reasoning-effort" => {
+                    let v = next_val(&mut i, "--bake-reasoning-effort")?;
+                    cfg.bake_reasoning_effort = ReasoningEffort::parse_openai(None, Some(&v))
+                        .map_err(|e| format!("invalid --bake-reasoning-effort value: {e}"))?;
+                }
+                "--bake-state" => {
+                    let v = next_val(&mut i, "--bake-state")?;
+                    cfg.bake_states.push(BakeStateSpec::parse(&v)?);
                 }
                 "--enable-mtp" => {
                     cfg.enable_mtp = true;
                     if !mtp_steps_set {
-                        cfg.mtp_steps = 1;
+                        cfg.mtp_steps = qwen4_server::gpu_engine::DEFAULT_V12_MTP_STEPS;
                     }
                 }
                 "--no-mtp" => {
@@ -170,8 +491,8 @@ mod protocol {
                     let steps: usize = v
                         .parse()
                         .map_err(|_| format!("invalid --mtp-steps value: {v:?}"))?;
-                    if steps > 3 {
-                        return Err(format!("--mtp-steps must be 0..=3, got {steps}"));
+                    if steps > 4 {
+                        return Err(format!("--mtp-steps must be 0..=4, got {steps}"));
                     }
                     cfg.mtp_steps = steps;
                     cfg.enable_mtp = steps > 0;
@@ -201,6 +522,10 @@ mod protocol {
                         .parse()
                         .map_err(|_| format!("invalid --max-image-pixels value: {v:?}"))?;
                 }
+                "--max-concurrent-slots" => {
+                    let v = next_val(&mut i, "--max-concurrent-slots")?;
+                    cfg.max_concurrent_slots = parse_slots("--max-concurrent-slots", &v)?;
+                }
                 other => return Err(format!("unknown argument: {other}")),
             }
             i += 1;
@@ -208,6 +533,497 @@ mod protocol {
 
         cfg.bind_addr = explicit_bind.unwrap_or_else(|| format!("{host}:{port}"));
         Ok(Some(cfg))
+    }
+
+    /// Returns `true` when `(method, raw_path)` matches `GET /debug/profile` (ignoring query string).
+    pub fn is_debug_profile_route(method: &str, raw_path: &str) -> bool {
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+        method == "GET" && path == "/debug/profile"
+    }
+
+    /// Formats the `HTTP/1.1 200 OK` JSON response for `GET /debug/profile`.
+    pub fn format_debug_profile_response(payload: &Value) -> String {
+        let body = serde_json::to_string_pretty(payload).expect("serialize debug profile payload");
+        format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             {CORS_HEADERS}\
+             Connection: close\r\n\r\n\
+             {body}",
+            body.len()
+        )
+    }
+
+    /// Formats the Cloud Load Balancer Serverless `GET /ping` HTTP response:
+    /// - `204 No Content` while the GPU model is still loading
+    /// - `200 OK` with `{"status":"healthy"}` once the engine is ready to serve requests
+    pub fn format_ping_response(ready: bool) -> String {
+        if !ready {
+            format!(
+                "HTTP/1.1 204 No Content\r\n\
+                 Content-Length: 0\r\n\
+                 {CORS_HEADERS}\
+                 Connection: close\r\n\r\n"
+            )
+        } else {
+            let body = r#"{"status":"healthy"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 {CORS_HEADERS}\
+                 Connection: close\r\n\r\n\
+                 {body}",
+                body.len()
+            )
+        }
+    }
+
+    /// Formats Perence timing and state-reuse HTTP telemetry headers for `perence_bench`.
+    pub fn format_perence_telemetry_headers(
+        ttft_ms: f64,
+        decode_tps: f64,
+        state_restore_ms: f64,
+        prefix_reused_tokens: usize,
+    ) -> String {
+        format!(
+            "x-perence-ttft-ms: {ttft_ms:.2}\r\n\
+             x-perence-decode-tps: {decode_tps:.2}\r\n\
+             x-perence-state-restore-ms: {state_restore_ms:.2}\r\n\
+             x-perence-prefix-reused: {prefix_reused_tokens}\r\n"
+        )
+    }
+
+    /// Formats Perence HTTP telemetry headers including V9 `X-Perence-Decode-Stats` microsecond
+    /// component breakdown (`rounds`, `emitted`, `avg_emit`, `verify_ms`, `mtp_ms`, `restore_ms`,
+    /// `host_ms`, `json_drafts`, `ngram_drafts`, `skips`).
+    pub fn format_perence_telemetry_headers_with_decode_stats(
+        ttft_ms: f64,
+        decode_tps: f64,
+        state_restore_ms: f64,
+        prefix_reused_tokens: usize,
+        decode_stats: &DecodeStats,
+    ) -> String {
+        let mut out = format_perence_telemetry_headers(
+            ttft_ms,
+            decode_tps,
+            state_restore_ms,
+            prefix_reused_tokens,
+        );
+        out.push_str(&format!(
+            "X-Perence-Decode-Stats: {}\r\n",
+            decode_stats.format_header_value()
+        ));
+        out
+    }
+
+    /// Formats `x-perence-cached-tokens` (prompt tokens served from the radix prefix or an L2
+    /// session checkpoint) and `x-perence-vision-cache-hits` for non-streaming responses.
+    pub fn format_perence_cache_headers(cached_tokens: usize, vision_cache_hits: usize) -> String {
+        format!(
+            "x-perence-cached-tokens: {cached_tokens}\r\n\
+             x-perence-vision-cache-hits: {vision_cache_hits}\r\n"
+        )
+    }
+
+    /// The parts of a chat request body that [`RequestContract::parse`] reads. Message
+    /// content keeps only `role`, part `type` / `text` and `cache_control`, so multi-MB base64
+    /// `image_url` payloads are skipped by the deserializer instead of being copied into a
+    /// `serde_json::Value` tree.
+    #[derive(Debug, Default, Deserialize)]
+    struct ContractBodyView {
+        #[serde(default)]
+        metadata: Option<Value>,
+        #[serde(default)]
+        extra_body: Option<Value>,
+        #[serde(default)]
+        user: Option<Value>,
+        #[serde(default)]
+        prompt_cache_key: Option<Value>,
+        #[serde(default)]
+        prompt_cache_retention: Option<Value>,
+        #[serde(default)]
+        store: Option<Value>,
+        #[serde(default)]
+        cache_control: Option<Value>,
+        #[serde(default)]
+        system: Option<Value>,
+        #[serde(default)]
+        perence_schema_hints: Option<Value>,
+        #[serde(default)]
+        messages: Vec<ContractMessageView>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractMessageView {
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        content: ContractContentView,
+        #[serde(default)]
+        cache_control: Option<Value>,
+    }
+
+    #[derive(Debug, Default)]
+    enum ContractContentView {
+        #[default]
+        Absent,
+        Text(String),
+        Parts(Vec<ContractPartView>),
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ContractPartView {
+        #[serde(default, rename = "type")]
+        kind: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        cache_control: Option<Value>,
+    }
+
+    impl<'de> Deserialize<'de> for ContractContentView {
+        fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+            struct ContentVisitor;
+            impl<'de> serde::de::Visitor<'de> for ContentVisitor {
+                type Value = ContractContentView;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("message content string or array of parts")
+                }
+
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(ContractContentView::Text(v.to_string()))
+                }
+
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(ContractContentView::Absent)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut parts = Vec::new();
+                    while let Some(part) = seq.next_element::<ContractPartView>()? {
+                        parts.push(part);
+                    }
+                    Ok(ContractContentView::Parts(parts))
+                }
+            }
+            de.deserialize_any(ContentVisitor)
+        }
+    }
+
+    impl ContractBodyView {
+        fn into_value(self) -> Value {
+            let mut root = serde_json::Map::new();
+            for (key, val) in [
+                ("metadata", self.metadata),
+                ("extra_body", self.extra_body),
+                ("user", self.user),
+                ("prompt_cache_key", self.prompt_cache_key),
+                ("prompt_cache_retention", self.prompt_cache_retention),
+                ("store", self.store),
+                ("cache_control", self.cache_control),
+                ("system", self.system),
+                ("perence_schema_hints", self.perence_schema_hints),
+            ] {
+                if let Some(v) = val {
+                    root.insert(key.to_string(), v);
+                }
+            }
+            let messages = self
+                .messages
+                .into_iter()
+                .map(|m| {
+                    let mut msg = serde_json::Map::new();
+                    if let Some(role) = m.role {
+                        msg.insert("role".to_string(), Value::String(role));
+                    }
+                    if let Some(cc) = m.cache_control {
+                        msg.insert("cache_control".to_string(), cc);
+                    }
+                    match m.content {
+                        ContractContentView::Absent => {}
+                        ContractContentView::Text(t) => {
+                            msg.insert("content".to_string(), Value::String(t));
+                        }
+                        ContractContentView::Parts(parts) => {
+                            let parts = parts
+                                .into_iter()
+                                .map(|p| {
+                                    let mut part = serde_json::Map::new();
+                                    if let Some(kind) = p.kind {
+                                        part.insert("type".to_string(), Value::String(kind));
+                                    }
+                                    if let Some(text) = p.text {
+                                        part.insert("text".to_string(), Value::String(text));
+                                    }
+                                    if let Some(cc) = p.cache_control {
+                                        part.insert("cache_control".to_string(), cc);
+                                    }
+                                    Value::Object(part)
+                                })
+                                .collect();
+                            msg.insert("content".to_string(), Value::Array(parts));
+                        }
+                    }
+                    Value::Object(msg)
+                })
+                .collect();
+            root.insert("messages".to_string(), Value::Array(messages));
+            Value::Object(root)
+        }
+    }
+
+    /// Parses the full [`RequestContract`] of a `/v1/chat/completions` request from its
+    /// HTTP headers and raw JSON body. `None` when no PERENCE tool resolves or the body is not
+    /// valid JSON (the chat request parser reports that error).
+    pub fn parse_request_contract<'a, I>(headers: I, body: &[u8]) -> Option<RequestContract>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let view: ContractBodyView = serde_json::from_slice(body).ok()?;
+        RequestContract::parse(headers, Some(&view.into_value()))
+    }
+
+    /// `perence-sha256:` image references the L3 vision cache does not hold. `cached[i]` is the
+    /// cache probe result for `inputs[i]`; uncached raw-byte images are not missing because the
+    /// server decodes them.
+    pub fn missing_hash_refs(inputs: &[VisionImageInput], cached: &[bool]) -> Vec<[u8; 32]> {
+        inputs
+            .iter()
+            .zip(cached)
+            .filter_map(|(input, &hit)| match input {
+                VisionImageInput::HashRef(sha) if !hit => Some(*sha),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `409 Conflict` telling the client which hash-only images to resend as bytes.
+    pub fn format_vision_cache_miss_response(missing: &[[u8; 32]]) -> String {
+        let body = serde_json::json!({
+            "error": "vision_cache_miss",
+            "missing_hashes": missing.iter().map(sha256_hex).collect::<Vec<_>>(),
+        })
+        .to_string();
+        format!(
+            "HTTP/1.1 409 Conflict\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             {CORS_HEADERS}\
+             Connection: close\r\n\r\n\
+             {body}",
+            body.len()
+        )
+    }
+
+    /// Builds a zero-pixel [`PreprocessedImage`] directly from a cached L3 `(t, h, w)` grid so
+    /// `perence-sha256:` hash-only references can be served without re-uploading bytes.
+    pub fn cached_image_placeholder_from_grid(
+        sha256: &[u8; 32],
+        grid_thw: (usize, usize, usize),
+    ) -> PreprocessedImage {
+        let (grid_t, grid_h, grid_w) = grid_thw;
+        let num_patches = grid_t * grid_h * grid_w;
+        let merged =
+            grid_t * (grid_h / VIT_SPATIAL_MERGE_SIZE) * (grid_w / VIT_SPATIAL_MERGE_SIZE);
+        let content_hash = u64::from_le_bytes([
+            sha256[0], sha256[1], sha256[2], sha256[3], sha256[4], sha256[5], sha256[6], sha256[7],
+        ]);
+        PreprocessedImage {
+            content_hash,
+            grid_thw,
+            num_patches,
+            num_merged_tokens: merged,
+            patches_f32: Vec::new(),
+            rope_cos: Vec::new(),
+            rope_sin: Vec::new(),
+        }
+    }
+
+    /// `POST /v1/prewarm` body.
+    #[derive(Debug, Clone, Default, Deserialize)]
+    pub struct PrewarmRequest {
+        #[serde(default)]
+        pub tool: Option<String>,
+        #[serde(default)]
+        pub release: Option<String>,
+        #[serde(default)]
+        pub tenant_id: Option<String>,
+        #[serde(default)]
+        pub zdr: bool,
+        #[serde(default)]
+        pub cache_ttl_secs: Option<u64>,
+        /// OpenAI-style image URLs (`data:`, file path, `https://`, `perence-sha256:`).
+        #[serde(default)]
+        pub images: Vec<String>,
+        /// Render `messages` + `tools` into the L1 tool-prompt prefix and bake it live.
+        #[serde(default)]
+        pub bake_l1: bool,
+        /// Leading turns (normally the system prompt) shared by the tool's chat requests.
+        #[serde(default)]
+        pub messages: Vec<ChatMessage>,
+        #[serde(default)]
+        pub tools: Option<Vec<ToolDefinition>>,
+        #[serde(default)]
+        pub reasoning_effort: Option<String>,
+    }
+
+    /// Renders the `bake_l1` prefix of a `POST /v1/prewarm` body into the exact token IDs a
+    /// live `/v1/chat/completions` request with the same leading turns, tools and reasoning
+    /// effort starts with. `None` when the body does not ask for an L1 bake.
+    pub fn prepare_prewarm_bake_tokens(
+        req: &PrewarmRequest,
+        tok: &Qwen4Tokenizer,
+    ) -> anyhow::Result<Option<Vec<i32>>> {
+        if !req.bake_l1 || req.messages.is_empty() {
+            return Ok(None);
+        }
+        let opts = ChatEncodeOptions {
+            add_generation_prompt: false,
+            enable_thinking: None,
+            reasoning_effort: req.reasoning_effort.clone(),
+            preserve_thinking: true,
+        };
+        let encoded = Qwen4ChatEncoder::encode_segments(&req.messages, req.tools.as_deref(), &opts)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Some(encoded.to_tokens(tok)))
+    }
+
+    impl PrewarmRequest {
+        /// Contract from the body fields, with real `x-perence-*` HTTP headers taking priority.
+        pub fn contract<'a, I>(&self, headers: I) -> Option<RequestContract>
+        where
+            I: IntoIterator<Item = (&'a str, &'a str)>,
+        {
+            let ttl = self.cache_ttl_secs.map(|t| t.to_string());
+            let mut merged: Vec<(&str, &str)> = Vec::new();
+            for (name, val) in [
+                ("x-perence-tool", self.tool.as_deref()),
+                ("x-perence-release", self.release.as_deref()),
+                ("x-perence-tenant-id", self.tenant_id.as_deref()),
+                ("x-perence-cache-ttl-sec", ttl.as_deref()),
+                ("x-perence-zdr", self.zdr.then_some("true")),
+            ] {
+                if let Some(v) = val {
+                    merged.push((name, v));
+                }
+            }
+            // The contract parser lets the last duplicate header win.
+            for (name, val) in headers {
+                merged.push((name, val));
+            }
+            RequestContract::parse(merged, None)
+        }
+    }
+
+    /// JSON body of `POST /v1/prewarm`. `server_vision_hits` counts images the HTTP layer
+    /// already found cached (and therefore never decoded or sent to the GPU worker).
+    pub fn prewarm_response_json(
+        stats: &PrewarmStats,
+        server_vision_hits: usize,
+        elapsed_ms: f64,
+    ) -> Value {
+        serde_json::json!({
+            "l1_state_ready": stats.tool_state_ready,
+            "vision_hits": server_vision_hits + stats.images_already_cached,
+            "vision_encoded": stats.images_encoded,
+            "elapsed_ms": elapsed_ms,
+            "stats": stats,
+        })
+    }
+
+    /// Time the HTTP layer spent on a request before the GPU worker started it.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct HttpPrepTiming {
+        /// Reading and parsing the HTTP request.
+        pub recv_us: u64,
+        /// Chat-template encoding.
+        pub prep_template_us: u64,
+        /// Image URL resolution, cache probe and decode.
+        pub image_prep_us: u64,
+        /// Waiting in the GPU job queue.
+        pub queue_wait_us: u64,
+    }
+
+    impl HttpPrepTiming {
+        pub fn to_http_phase(self) -> HttpPhase {
+            HttpPhase {
+                parse_ms: self.recv_us as f64 / 1000.0,
+                tokenize_ms: (self.prep_template_us + self.image_prep_us) as f64 / 1000.0,
+                queue_ms: self.queue_wait_us as f64 / 1000.0,
+            }
+        }
+    }
+
+    /// Builds the OpenAI `usage` object (plus Perence extensions) for a finished turn.
+    pub fn usage_from_summary(summary: &GenerateSummary, http: HttpPhase) -> UsagePayload {
+        UsagePayload {
+            prompt_tokens: summary.prompt_tokens,
+            completion_tokens: summary.completion_tokens,
+            total_tokens: summary.prompt_tokens + summary.completion_tokens,
+            prompt_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: summary.prefix_reused_tokens + summary.session_cache_reused_tokens,
+            }),
+            completion_tokens_details: Some(CompletionTokensDetails {
+                reasoning_tokens: summary.reasoning_tokens,
+            }),
+            ttft_ms: Some(summary.ttft_ms),
+            decode_tps: Some(summary.decode_tps),
+            state_restore_ms: Some(summary.state_restore_ms),
+            prefix_reused_tokens: Some(summary.prefix_reused_tokens),
+            decode_stats: Some(summary.decode_stats.format_header_value()),
+            x_perence: summary.turn_trace.as_ref().map(|t| {
+                let mut s = t.summarize();
+                s.http = http;
+                s
+            }),
+        }
+    }
+
+    /// One finished turn, handed from the GPU worker to the background telemetry logger.
+    #[derive(Debug, Clone)]
+    pub struct TurnTelemetryRecord {
+        pub request_id: String,
+        pub finish_reason: &'static str,
+        pub queue_wait_us: u64,
+        pub summary: GenerateSummary,
+    }
+
+    /// Queues `record` for the telemetry logger without ever blocking the caller. Returns
+    /// `false` when the channel is full or closed and the record was dropped.
+    pub fn export_turn_telemetry(
+        tx: &tokio::sync::mpsc::Sender<TurnTelemetryRecord>,
+        record: TurnTelemetryRecord,
+    ) -> bool {
+        tx.try_send(record).is_ok()
+    }
+
+    /// Logs one finished turn; runs on the background telemetry task, never on the GPU worker.
+    pub fn log_turn_telemetry(record: &TurnTelemetryRecord) {
+        let s = &record.summary;
+        tracing::info!(
+            id = %record.request_id,
+            prompt_tokens = s.prompt_tokens,
+            completion_tokens = s.completion_tokens,
+            reasoning_tokens = s.reasoning_tokens,
+            finish_reason = record.finish_reason,
+            queue_wait_us = record.queue_wait_us,
+            ttft_ms = format_args!("{:.1}", s.ttft_ms),
+            decode_tps = format_args!("{:.1}", s.decode_tps),
+            state_restore_ms = format_args!("{:.2}", s.state_restore_ms),
+            prefix_reused_tokens = s.prefix_reused_tokens,
+            session_cache_reused_tokens = s.session_cache_reused_tokens,
+            vision_cache_hits = s.vision_cache_hits,
+            mtp_drafts = s.mtp_drafts,
+            mtp_accepted = s.mtp_accepted,
+            decode_stats = %s.decode_stats.format_header_value(),
+            "completed generation"
+        );
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -287,6 +1103,14 @@ mod protocol {
         pub seed: Option<i64>,
         #[serde(default)]
         pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+        #[serde(default)]
+        pub response_format: Option<Value>,
+        #[serde(default)]
+        pub metadata: Option<Value>,
+        #[serde(default)]
+        pub extra_body: Option<Value>,
+        #[serde(default)]
+        pub user: Option<String>,
     }
 
     impl OpenAiChatRequest {
@@ -351,13 +1175,93 @@ mod protocol {
                 .and_then(Value::as_str)
                 .is_some_and(|s| s.eq_ignore_ascii_case("none"))
         }
+
+        /// Extracts a lossless recursive [`JsonSchemaLookahead`] planner when `response_format`
+        /// carries a JSON object schema (`{"type": "json_schema", "json_schema": {"schema": {...}}}`).
+        pub fn json_schema_lookahead(&self) -> Option<JsonSchemaLookahead> {
+            JsonSchemaLookahead::from_response_format(self.response_format.as_ref()?)
+        }
+
+        /// Resolves [`RequestToolHint`] in strict priority order (HTTP headers > `metadata` /
+        /// `extra_body` / `user` > system prompt) directly from the deserialized request without
+        /// cloning multi-MB multimodal `messages` into an intermediate `serde_json::Value` DOM.
+        pub fn resolve_tool_hint<'a, I>(&self, headers: I) -> Option<RequestToolHint>
+        where
+            I: IntoIterator<Item = (&'a str, &'a str)>,
+        {
+            let mut body_meta = serde_json::Map::new();
+            if let Some(ref m) = self.metadata {
+                body_meta.insert("metadata".to_string(), m.clone());
+            }
+            if let Some(ref eb) = self.extra_body {
+                body_meta.insert("extra_body".to_string(), eb.clone());
+            }
+            if let Some(ref u) = self.user {
+                body_meta.insert("user".to_string(), Value::String(u.clone()));
+            }
+            let body_val = (!body_meta.is_empty()).then_some(Value::Object(body_meta));
+            let sys_prompt = self.first_system_prompt();
+            RequestToolHint::resolve(headers, body_val.as_ref(), sys_prompt.as_deref())
+        }
+
+        fn first_system_prompt(&self) -> Option<String> {
+            for msg in &self.messages {
+                if msg.role != "system" {
+                    continue;
+                }
+                match msg.content.as_ref() {
+                    Some(MessageContent::Text(s)) if !s.trim().is_empty() => {
+                        return Some(s.clone());
+                    }
+                    Some(MessageContent::Parts(parts)) => {
+                        let mut combined = String::new();
+                        for part in parts {
+                            if let ContentPart::Text { text } = part {
+                                combined.push_str(text);
+                            }
+                        }
+                        if !combined.trim().is_empty() {
+                            return Some(combined);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
     }
 
     #[derive(Debug, Serialize)]
+    pub struct PromptTokensDetails {
+        pub cached_tokens: usize,
+    }
+
+    #[derive(Debug, Serialize)]
+    pub struct CompletionTokensDetails {
+        pub reasoning_tokens: usize,
+    }
+
+    #[derive(Debug, Default, Serialize)]
     pub struct UsagePayload {
         pub prompt_tokens: usize,
         pub completion_tokens: usize,
         pub total_tokens: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub prompt_tokens_details: Option<PromptTokensDetails>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub completion_tokens_details: Option<CompletionTokensDetails>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub ttft_ms: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub decode_tps: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub state_restore_ms: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub prefix_reused_tokens: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub decode_stats: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub x_perence: Option<TurnTraceSummary>,
     }
 
     #[derive(Debug, Serialize)]
@@ -518,6 +1422,77 @@ mod protocol {
         }
     }
 
+    /// Turns the raw token IDs the GPU worker streams into OpenAI deltas: UTF-8 reassembly,
+    /// stop-sequence truncation and `<think>` / XML `<tool_call>` parsing. It runs on the HTTP
+    /// task so the GPU worker's per-token callback does no string work between verify rounds.
+    pub struct TokenStreamConsumer<T: Borrow<Qwen4Tokenizer>> {
+        utf8: StreamingUtf8Decoder<T>,
+        stop_filter: StopSequenceFilter,
+        parser: Qwen4ResponseStreamParser,
+        saw_tool_calls: bool,
+    }
+
+    impl<T: Borrow<Qwen4Tokenizer>> TokenStreamConsumer<T> {
+        pub fn new(
+            tokenizer: T,
+            stop_sequences: Vec<String>,
+            thinking_prefilled_open: bool,
+            tools: &[ToolDefinition],
+        ) -> Self {
+            Self {
+                utf8: StreamingUtf8Decoder::new(tokenizer),
+                stop_filter: StopSequenceFilter::new(stop_sequences),
+                parser: Qwen4ResponseStreamParser::new(thinking_prefilled_open).with_tools(tools),
+                saw_tool_calls: false,
+            }
+        }
+
+        /// Consumes one generated token. Returns the parsed delta and whether a stop sequence
+        /// has been hit; once it has, later tokens produce nothing.
+        pub fn push_token(&mut self, tok_id: i32) -> (StreamParseOutput, bool) {
+            let text = self.utf8.push_token(tok_id);
+            if text.is_empty() {
+                return (StreamParseOutput::default(), self.stop_filter.matched());
+            }
+            let (safe_text, hit_stop) = self.stop_filter.push(&text);
+            (self.parse(&safe_text), hit_stop)
+        }
+
+        /// Flushes the UTF-8, stop-filter and parser tails once the GPU reports the turn done,
+        /// and picks the OpenAI `finish_reason`: `tool_calls`, then `stop`, then the engine's.
+        pub fn finish(
+            &mut self,
+            engine_finish_reason: &'static str,
+        ) -> (StreamParseOutput, &'static str) {
+            let utf8_tail = self.utf8.finish();
+            let (safe_tail, _) = self.stop_filter.push(&utf8_tail);
+            let flush_text = format!("{safe_tail}{}", self.stop_filter.finish());
+            let mut out = self.parse(&flush_text);
+            let tail = self.parser.finish();
+            self.saw_tool_calls |= !tail.tool_calls.is_empty();
+            out.reasoning_content.push_str(&tail.reasoning_content);
+            out.content.push_str(&tail.content);
+            out.tool_calls.extend(tail.tool_calls);
+            let finish_reason = if self.saw_tool_calls {
+                "tool_calls"
+            } else if self.stop_filter.matched() {
+                "stop"
+            } else {
+                engine_finish_reason
+            };
+            (out, finish_reason)
+        }
+
+        fn parse(&mut self, text: &str) -> StreamParseOutput {
+            if text.is_empty() {
+                return StreamParseOutput::default();
+            }
+            let parsed = self.parser.push_text(text);
+            self.saw_tool_calls |= !parsed.tool_calls.is_empty();
+            parsed
+        }
+    }
+
     fn longest_suffix_matching_prefix(haystack: &str, needle: &str) -> usize {
         let max_len = haystack.len().min(needle.len().saturating_sub(1));
         for len in (1..=max_len).rev() {
@@ -531,57 +1506,105 @@ mod protocol {
 
 #[cfg(feature = "cuda")]
 mod live_server {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::net::SocketAddr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context, Result, anyhow};
-    use qwen4_server::gpu_engine::{GenerateInput, LiveEngineConfig, LiveQwen4Engine};
-    use qwen4_server::qwen4_chat::{
-        ChatEncodeOptions, Qwen4ChatEncoder, Qwen4ResponseStreamParser, ReasoningEffort,
-        StreamParseOutput, ToolDefinition, compute_mrope_positions, expand_image_pad_tokens,
+    use qwen4_server::gpu_engine::{
+        ConcurrentJob, GenerateInput, GenerateRequestExt, GenerateSummary, LiveEngineConfig,
+        LiveQwen4Engine, PrewarmStats,
     };
-    use qwen4_server::qwen4_tokenizer::{IMAGE_PAD_ID, Qwen4Tokenizer, StreamingUtf8Decoder};
-    use qwen4_server::qwen4_vision::{load_image_from_url, preprocess_image_bytes};
+    use qwen4_server::qwen4_chat::{
+        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ToolDefinition,
+        compute_mrope_positions, expand_image_pad_tokens,
+    };
+    use qwen4_server::qwen4_tokenizer::{IMAGE_PAD_ID, Qwen4Tokenizer};
+    use qwen4_server::qwen4_vision::{
+        PreprocessedImage, VisionImageInput, VisionUrlPolicy, preprocess_images_bytes_parallel,
+        resolve_image_input, sha256_hex,
+    };
+    use qwen4_server::tool_routing::RequestContract;
     use serde::Serialize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{RwLock, mpsc, oneshot};
     use tracing::{error, info, warn};
 
     use crate::protocol::{
-        AssistantMessagePayload, CompletionChoicePayload, CompletionResponsePayload,
-        OpenAiChatRequest, StopSequenceFilter, StreamChoicePayload, StreamChunkPayload,
-        StreamDeltaPayload, StreamToolCallDelta, ToolCallFunctionPayload, ToolCallPayload,
-        UsagePayload, parse_cli, usage,
+        AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
+        CompletionResponsePayload, HttpPrepTiming, OpenAiChatRequest, PrewarmRequest,
+        StreamChoicePayload, StreamChunkPayload, StreamDeltaPayload, StreamToolCallDelta,
+        TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer, ToolCallFunctionPayload, ToolCallPayload,
+        TurnTelemetryRecord, cached_image_placeholder_from_grid, encode_bake_state_prompt_tokens,
+        encode_http_chunk, export_turn_telemetry, format_debug_profile_response,
+        format_perence_cache_headers, format_perence_telemetry_headers_with_decode_stats,
+        format_ping_response, format_sse_response_headers, format_vision_cache_miss_response,
+        is_debug_profile_route, log_turn_telemetry, missing_hash_refs, parse_cli,
+        parse_request_contract, prepare_prewarm_bake_tokens, prewarm_response_json, usage,
+        usage_from_summary,
     };
 
     const MAX_HEADER_BYTES: usize = 64 * 1024;
     const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 screenshots
-    const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
-                                Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                                Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    /// How often an idle GPU worker drops expired L2 checkpoints and L3 vision embeddings.
+    const CACHE_EVICTION_INTERVAL: Duration = Duration::from_secs(60);
 
+    /// What the GPU worker sends the HTTP task. Only raw token IDs cross the channel; all
+    /// text work happens in the HTTP task's [`TokenStreamConsumer`].
     enum StreamEvent {
-        Delta(StreamParseOutput),
+        Token(i32),
         Done {
-            finish_reason: &'static str,
-            prompt_tokens: usize,
-            completion_tokens: usize,
-            ttft_ms: f64,
-            decode_tps: f64,
+            summary: Box<GenerateSummary>,
+            queue_wait_us: u64,
         },
         Error(String),
     }
 
-    struct GpuJob {
+    struct GenerateJob {
         input: GenerateInput,
-        thinking_prefilled_open: bool,
-        tools: Vec<ToolDefinition>,
-        stop_sequences: Vec<String>,
+        ext: GenerateRequestExt,
+        enqueued_at: Instant,
         event_tx: mpsc::UnboundedSender<StreamEvent>,
+        /// Raised by the HTTP task on a stop sequence or client disconnect; the GPU worker
+        /// polls it per token and ends the turn.
+        stop_flag: Arc<AtomicBool>,
+    }
+
+    /// Raises the job's stop flag when the HTTP handler exits on any path (finished, write
+    /// error from a closed client socket, or early return), so the GPU worker stops decoding.
+    struct StopOnDrop(Arc<AtomicBool>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    enum GpuJob {
+        Generate(Box<GenerateJob>),
+        DebugProfile {
+            reply_tx: oneshot::Sender<Result<serde_json::Value>>,
+        },
+        /// L3 vision-cache probe per raw-image SHA-256, before the HTTP layer decodes images.
+        CheckVisionHashes {
+            tenant: Option<String>,
+            hashes: Vec<[u8; 32]>,
+            reply_tx: oneshot::Sender<Vec<Option<(usize, usize, usize)>>>,
+        },
+        Prewarm {
+            contract: Option<Box<RequestContract>>,
+            images: Vec<([u8; 32], PreprocessedImage)>,
+            /// Exact L1 tool-prompt prefix from `bake_l1`, rendered off the GPU worker.
+            bake_l1_tokens: Option<Vec<i32>>,
+            reply_tx: oneshot::Sender<Result<PrewarmStats>>,
+        },
+        RecentTraces {
+            reply_tx: oneshot::Sender<serde_json::Value>,
+        },
+        EvictExpiredCaches,
     }
 
     struct WorkerReady {
@@ -603,8 +1626,31 @@ mod live_server {
         ssd_engram_enabled: bool,
         max_seq_len: usize,
         max_image_pixels: u64,
+        max_concurrent_slots: usize,
+        url_policy: VisionUrlPolicy,
         job_tx: mpsc::Sender<GpuJob>,
+        telemetry_tx: mpsc::Sender<TurnTelemetryRecord>,
         next_req_id: AtomicU64,
+    }
+
+    struct ServerReadiness {
+        ready: RwLock<Option<Arc<AppState>>>,
+    }
+
+    impl ServerReadiness {
+        fn new() -> Self {
+            Self {
+                ready: RwLock::new(None),
+            }
+        }
+
+        async fn get_ready(&self) -> Option<Arc<AppState>> {
+            self.ready.read().await.clone()
+        }
+
+        async fn set_ready(&self, state: Arc<AppState>) {
+            *self.ready.write().await = Some(state);
+        }
     }
 
     #[derive(Serialize)]
@@ -616,6 +1662,7 @@ mod live_server {
         mtp_steps: usize,
         ssd_engram: bool,
         max_seq_len: usize,
+        max_concurrent_slots: usize,
     }
 
     #[derive(Serialize)]
@@ -635,6 +1682,7 @@ mod live_server {
     struct HttpRequest {
         method: String,
         path: String,
+        headers: HashMap<String, String>,
         body: Vec<u8>,
     }
 
@@ -700,63 +1748,117 @@ mod live_server {
             enable_vision: cli.enable_vision,
             max_seq_len: cli.max_seq_len,
             max_image_pixels: cli.max_image_pixels,
+            kv_cache_dtype: cli.kv_cache_dtype,
+            nvfp4_lm_head: cli.nvfp4_lm_head,
+            skip_checksum: cli.skip_checksum,
+            use_cuda_graphs: cli.use_cuda_graphs,
+            state_dir: cli.state_dir.clone(),
+            max_prefill_chunk: cli.max_prefill_chunk,
+            enable_json_lookahead: cli.enable_json_lookahead,
+            swizzle_nvfp4_scales: cli.swizzle_nvfp4_scales,
+            dflash2_dir: cli.dflash2_dir.clone(),
         };
 
-        let (job_tx, job_rx) = mpsc::channel::<GpuJob>(64);
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<WorkerReady>>();
+        // Offline tool-state bake mode: bake every `--bake-state` spec and exit cleanly with code 0.
+        if !cli.bake_states.is_empty() {
+            return run_bake_states(engine_cfg, &cli.bake_states, cli.bake_reasoning_effort);
+        }
 
-        let worker_handle = std::thread::Builder::new()
-            .name("qwen4-gpu-worker".to_string())
-            .spawn(move || run_gpu_worker(engine_cfg, ready_tx, job_rx))
-            .context("spawn dedicated GPU worker thread")?;
-
-        let ready = ready_rx
-            .await
-            .map_err(|_| anyhow!("GPU worker thread exited during startup"))??;
-
-        let state = Arc::new(AppState {
-            served_model_name: cli.served_model_name.clone(),
-            tokenizer: ready.tokenizer,
-            vision_enabled: ready.vision_enabled,
-            mtp_enabled: ready.mtp_enabled,
-            mtp_steps: ready.mtp_steps,
-            ssd_engram_enabled: ready.ssd_engram_enabled,
-            max_seq_len: ready.max_seq_len,
-            max_image_pixels: ready.max_image_pixels,
-            job_tx,
-            next_req_id: AtomicU64::new(1),
-        });
-
+        // Bind TCP listener IMMEDIATELY so Cloud Load Balancer `GET /ping` receives `204 No Content`
+        // while the GPU engine loads in the background, flipping to `200 OK {"status":"healthy"}`
+        // as soon as the model is ready.
         let listener = TcpListener::bind(bind_addr)
             .await
             .with_context(|| format!("bind TCP listener on {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
-
         info!(
             bind = %local_addr,
-            model = %state.served_model_name,
-            vision = state.vision_enabled,
-            mtp = state.mtp_enabled,
-            mtp_steps = state.mtp_steps,
-            ssd_engram = state.ssd_engram_enabled,
-            max_seq_len = state.max_seq_len,
-            "qwen4_live_server listening"
+            model = %cli.served_model_name,
+            "qwen4_live_server bound; loading GPU engine (GET /ping -> 204 until ready)"
         );
 
-        let shutdown = tokio::signal::ctrl_c();
+        let readiness = Arc::new(ServerReadiness::new());
+        let (job_tx, job_rx) = mpsc::channel::<GpuJob>(64);
+        let (ready_tx, mut ready_rx) = oneshot::channel::<Result<WorkerReady>>();
+
+        // Turn-completion logging runs here; HTTP handlers only `try_send` finished turns.
+        let (telemetry_tx, mut telemetry_rx) =
+            mpsc::channel::<TurnTelemetryRecord>(TELEMETRY_CHANNEL_CAPACITY);
+        tokio::spawn(async move {
+            while let Some(record) = telemetry_rx.recv().await {
+                log_turn_telemetry(&record);
+            }
+        });
+
+        let max_concurrent_slots = cli.max_concurrent_slots;
+        let worker_handle = std::thread::Builder::new()
+            .name("qwen4-gpu-worker".to_string())
+            .spawn(move || run_gpu_worker(engine_cfg, max_concurrent_slots, ready_tx, job_rx))
+            .context("spawn dedicated GPU worker thread")?;
+
+        let shutdown = wait_for_shutdown_signal();
         tokio::pin!(shutdown);
+        let mut engine_loaded = false;
+        let mut startup_err: Option<anyhow::Error> = None;
 
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
-                    info!("received shutdown signal, stopping server");
+                    info!("received shutdown signal (SIGINT/SIGTERM), stopping server");
                     break;
+                }
+                res = &mut ready_rx, if !engine_loaded => {
+                    engine_loaded = true;
+                    match res {
+                        Ok(Ok(ready)) => {
+                            let app = Arc::new(AppState {
+                                served_model_name: cli.served_model_name.clone(),
+                                tokenizer: ready.tokenizer,
+                                vision_enabled: ready.vision_enabled,
+                                mtp_enabled: ready.mtp_enabled,
+                                mtp_steps: ready.mtp_steps,
+                                ssd_engram_enabled: ready.ssd_engram_enabled,
+                                max_seq_len: ready.max_seq_len,
+                                max_image_pixels: ready.max_image_pixels,
+                                max_concurrent_slots: cli.max_concurrent_slots,
+                                url_policy: VisionUrlPolicy::from_env(),
+                                job_tx: job_tx.clone(),
+                                telemetry_tx: telemetry_tx.clone(),
+                                next_req_id: AtomicU64::new(1),
+                            });
+                            spawn_idle_cache_eviction(job_tx.clone());
+                            info!(
+                                bind = %local_addr,
+                                model = %app.served_model_name,
+                                vision = app.vision_enabled,
+                                mtp = app.mtp_enabled,
+                                mtp_steps = app.mtp_steps,
+                                ssd_engram = app.ssd_engram_enabled,
+                                max_seq_len = app.max_seq_len,
+                                max_concurrent_slots = app.max_concurrent_slots,
+                                "qwen4_live_server ready (GET /ping -> 200 healthy)"
+                            );
+                            readiness.set_ready(app).await;
+                        }
+                        Ok(Err(err)) => {
+                            error!(error = %err, "GPU engine startup failed");
+                            startup_err = Some(err);
+                            break;
+                        }
+                        Err(_) => {
+                            let err = anyhow!("GPU worker thread exited during startup");
+                            error!(error = %err, "GPU worker startup failure");
+                            startup_err = Some(err);
+                            break;
+                        }
+                    }
                 }
                 accepted = listener.accept() => {
                     let (stream, _peer) = accepted?;
-                    let state_ref = Arc::clone(&state);
+                    let _ = stream.set_nodelay(true);
+                    let readiness_ref = Arc::clone(&readiness);
                     tokio::spawn(async move {
-                        if let Err(err) = handle_connection(stream, state_ref).await {
+                        if let Err(err) = handle_connection(stream, readiness_ref).await {
                             warn!(error = %err, "HTTP connection error");
                         }
                     });
@@ -764,13 +1866,93 @@ mod live_server {
             }
         }
 
-        drop(state);
+        drop(job_tx);
+        *readiness.ready.write().await = None;
         let _ = worker_handle.join();
+        if let Some(err) = startup_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Every [`CACHE_EVICTION_INTERVAL`], queues a cache-eviction job only when the GPU job
+    /// queue is empty, so eviction runs in idle gaps and never sits ahead of a request.
+    fn spawn_idle_cache_eviction(job_tx: mpsc::Sender<GpuJob>) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(CACHE_EVICTION_INTERVAL);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if job_tx.is_closed() {
+                    break;
+                }
+                if job_tx.capacity() == job_tx.max_capacity() {
+                    let _ = job_tx.try_send(GpuJob::EvictExpiredCaches);
+                }
+            }
+        });
+    }
+
+    async fn wait_for_shutdown_signal() {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+
+    fn run_bake_states(
+        cfg: LiveEngineConfig,
+        specs: &[BakeStateSpec],
+        bake_reasoning_effort: ReasoningEffort,
+    ) -> Result<()> {
+        let mut engine = LiveQwen4Engine::load(cfg)?;
+        let tokenizer = Arc::clone(engine.tokenizer());
+        for spec in specs {
+            let raw = std::fs::read_to_string(&spec.prompt_file).with_context(|| {
+                format!(
+                    "failed to read --bake-state prompt file {}",
+                    spec.prompt_file.display()
+                )
+            })?;
+            let prompt_tokens =
+                encode_bake_state_prompt_tokens(&tokenizer, &raw, bake_reasoning_effort)
+                    .map_err(|e| anyhow!("failed to encode system prompt for bake: {e}"))?;
+            let state = engine.bake_tool_state(
+                &spec.tool_id,
+                &spec.release,
+                &prompt_tokens,
+                &spec.out_path,
+            )?;
+            info!(
+                tool = %spec.tool_id,
+                release = %spec.release,
+                reasoning_effort = bake_reasoning_effort.as_str(),
+                tokens = state.header().prompt_token_len,
+                out = %spec.out_path.display(),
+                "successfully baked .q4state snapshot"
+            );
+        }
         Ok(())
     }
 
     fn run_gpu_worker(
         cfg: LiveEngineConfig,
+        max_concurrent_slots: usize,
         ready_tx: oneshot::Sender<Result<WorkerReady>>,
         mut job_rx: mpsc::Receiver<GpuJob>,
     ) {
@@ -780,6 +1962,34 @@ mod live_server {
                 let _ = ready_tx.send(Err(err));
                 return;
             }
+        };
+
+        // Warm the tool-state bank, cuBLASLt plans and the `T = 0.2` `B = 1` / `B = 4` decode
+        // graphs BEFORE `/ping` reports 200, so the first request does not pay ~300 ms of lazy
+        // setup. The rest of the plan resumes below in idle gaps.
+        let next_step = engine.prewarm_critical();
+
+        let concurrent_enabled = if max_concurrent_slots > 1 {
+            match engine.enable_concurrent_batching() {
+                Ok(Some(plan)) => {
+                    info!(
+                        max_slots = plan.slots,
+                        kv_pages = plan.kv_pages,
+                        "16-slot continuous batching pool enabled"
+                    );
+                    true
+                }
+                Ok(None) => {
+                    info!("continuous batching pool unavailable; running single-stream mode");
+                    false
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to allocate continuous batching pool; running single-stream mode");
+                    false
+                }
+            }
+        } else {
+            false
         };
 
         let ready = WorkerReady {
@@ -799,101 +2009,180 @@ mod live_server {
             return;
         }
 
-        while let Some(job) = job_rx.blocking_recv() {
-            let tok = Arc::clone(engine.tokenizer());
-            let mut utf8_dec = StreamingUtf8Decoder::new(tok);
-            let mut stop_filter = StopSequenceFilter::new(job.stop_sequences);
-            let mut parser =
-                Qwen4ResponseStreamParser::new(job.thinking_prefilled_open).with_tools(&job.tools);
-            let mut saw_tool_calls = false;
+        // Pillar 3: kick off low-priority SSD Engram page-cache warmup AFTER `/ping -> 200`
+        // and run preemptible idle warmup (tool VRAM preload + CUDA graph captures) between
+        // incoming requests so real inference jobs are never delayed.
+        engine.spawn_background_engram_warmup();
 
-            let gen_res = engine.generate_stream(&job.input, |tok_id| {
-                if job.event_tx.is_closed() {
-                    return false;
-                }
-                let text = utf8_dec.push_token(tok_id);
-                if text.is_empty() {
-                    return true;
-                }
-                let (safe_text, hit_stop) = stop_filter.push(&text);
-                if !safe_text.is_empty() {
-                    let parsed = parser.push_text(&safe_text);
-                    if !parsed.tool_calls.is_empty() {
-                        saw_tool_calls = true;
-                    }
-                    if !parsed.is_empty()
-                        && job.event_tx.send(StreamEvent::Delta(parsed)).is_err()
-                    {
-                        return false;
-                    }
-                }
-                !hit_stop
-            });
-
-            match gen_res {
-                Ok(summary) => {
-                    let utf8_tail = utf8_dec.finish();
-                    let (safe_tail, _) = stop_filter.push(&utf8_tail);
-                    let rem = stop_filter.finish();
-
-                    let mut flush_text = String::new();
-                    flush_text.push_str(&safe_tail);
-                    flush_text.push_str(&rem);
-
-                    if !flush_text.is_empty() {
-                        let parsed = parser.push_text(&flush_text);
-                        if !parsed.tool_calls.is_empty() {
-                            saw_tool_calls = true;
+        let mut warmup_step = next_step;
+        let mut warmup_done = false;
+        let mut pending_control: VecDeque<GpuJob> = VecDeque::new();
+        let mut next_job_id: u64 = 1;
+        loop {
+            let job = if let Some(ctrl) = pending_control.pop_front() {
+                ctrl
+            } else if !warmup_done {
+                match job_rx.try_recv() {
+                    Ok(job) => job,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        if !engine.prewarm_next_step(warmup_step) {
+                            warmup_done = true;
                         }
-                        if !parsed.is_empty() {
-                            let _ = job.event_tx.send(StreamEvent::Delta(parsed));
+                        warmup_step = warmup_step.saturating_add(1);
+                        continue;
+                    }
+                }
+            } else {
+                let Some(job) = job_rx.blocking_recv() else {
+                    break;
+                };
+                job
+            };
+
+            match job {
+                GpuJob::Generate(first) if concurrent_enabled => {
+                    let mut initial = Vec::with_capacity(max_concurrent_slots);
+                    let id0 = next_job_id;
+                    next_job_id = next_job_id.wrapping_add(1);
+                    initial.push(into_concurrent_job(id0, *first));
+                    while initial.len() < max_concurrent_slots {
+                        match job_rx.try_recv() {
+                            Ok(GpuJob::Generate(more)) => {
+                                let id = next_job_id;
+                                next_job_id = next_job_id.wrapping_add(1);
+                                initial.push(into_concurrent_job(id, *more));
+                            }
+                            Ok(other) => pending_control.push_back(other),
+                            Err(_) => break,
                         }
                     }
-
-                    let tail = parser.finish();
-                    if !tail.tool_calls.is_empty() {
-                        saw_tool_calls = true;
-                    }
-                    if !tail.is_empty() {
-                        let _ = job.event_tx.send(StreamEvent::Delta(tail));
-                    }
-
-                    let finish_reason = if saw_tool_calls {
-                        "tool_calls"
-                    } else if stop_filter.matched() {
-                        "stop"
-                    } else {
-                        summary.finish_reason
-                    };
-
-                    info!(
-                        prompt_tokens = summary.prompt_tokens,
-                        completion_tokens = summary.completion_tokens,
-                        finish_reason,
-                        ttft_ms = format_args!("{:.1}", summary.ttft_ms),
-                        decode_tps = format_args!("{:.1}", summary.decode_tps),
-                        mtp_drafts = summary.mtp_drafts,
-                        mtp_accepted = summary.mtp_accepted,
-                        "completed generation"
-                    );
-
-                    let _ = job.event_tx.send(StreamEvent::Done {
-                        finish_reason,
-                        prompt_tokens: summary.prompt_tokens,
-                        completion_tokens: summary.completion_tokens,
-                        ttft_ms: summary.ttft_ms,
-                        decode_tps: summary.decode_tps,
+                    engine.run_concurrent_batch(initial, || loop {
+                        match job_rx.try_recv() {
+                            Ok(GpuJob::Generate(more)) => {
+                                let id = next_job_id;
+                                next_job_id = next_job_id.wrapping_add(1);
+                                return Some(into_concurrent_job(id, *more));
+                            }
+                            Ok(other) => pending_control.push_back(other),
+                            Err(_) => return None,
+                        }
                     });
                 }
-                Err(err) => {
-                    error!(error = %err, "GPU generation failed");
-                    let _ = job.event_tx.send(StreamEvent::Error(err.to_string()));
-                }
+                other => process_gpu_job(&mut engine, other),
             }
         }
     }
 
-    async fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
+    /// The per-token callback both decode paths run on the GPU worker: one relaxed atomic load
+    /// and one channel send of a 4-byte token ID. Returns `false` to end the turn.
+    fn forward_token(
+        stop_flag: &AtomicBool,
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        tok_id: i32,
+    ) -> bool {
+        !stop_flag.load(Ordering::Relaxed) && event_tx.send(StreamEvent::Token(tok_id)).is_ok()
+    }
+
+    fn send_generate_result(
+        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        res: Result<GenerateSummary>,
+        queue_wait_us: u64,
+    ) {
+        let event = match res {
+            Ok(summary) => StreamEvent::Done {
+                summary: Box::new(summary),
+                queue_wait_us,
+            },
+            Err(err) => {
+                error!(error = %err, "GPU generation failed");
+                StreamEvent::Error(err.to_string())
+            }
+        };
+        let _ = event_tx.send(event);
+    }
+
+    fn into_concurrent_job(job_id: u64, job: GenerateJob) -> ConcurrentJob {
+        let queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
+        let token_tx = job.event_tx.clone();
+        let stop_flag = job.stop_flag;
+        let on_token = Box::new(move |tok_id: i32, _decoded: &str| -> bool {
+            forward_token(&stop_flag, &token_tx, tok_id)
+        });
+        let event_tx = job.event_tx;
+        let on_done = Box::new(move |res: Result<GenerateSummary>| {
+            send_generate_result(&event_tx, res, queue_wait_us);
+        });
+        ConcurrentJob {
+            job_id,
+            input: job.input,
+            ext: job.ext,
+            on_token,
+            on_done,
+        }
+    }
+
+    fn process_gpu_job(engine: &mut LiveQwen4Engine, job: GpuJob) {
+        match job {
+            GpuJob::DebugProfile { reply_tx } => {
+                let res = engine.profile_decode_breakdown();
+                let _ = reply_tx.send(res);
+            }
+            GpuJob::Generate(job) => process_generate_job(engine, *job),
+            GpuJob::CheckVisionHashes {
+                tenant,
+                hashes,
+                reply_tx,
+            } => {
+                let grids = hashes
+                    .iter()
+                    .map(|sha| engine.lookup_vision_cache_grid(tenant.as_deref(), sha))
+                    .collect();
+                let _ = reply_tx.send(grids);
+            }
+            GpuJob::Prewarm {
+                contract,
+                images,
+                bake_l1_tokens,
+                reply_tx,
+            } => {
+                // Bake first so `prewarm_request` finds the new L1 state already banked.
+                let baked = match &bake_l1_tokens {
+                    Some(tokens) => engine.prewarm_bake_l1_prefix(contract.as_deref(), tokens),
+                    None => Ok(false),
+                };
+                let result = baked.and_then(|baked| {
+                    if baked {
+                        info!("prewarm baked the bake_l1 prefix into the L1 tool state bank");
+                    }
+                    engine.prewarm_request(contract.as_deref(), &images)
+                });
+                let _ = reply_tx.send(result);
+            }
+            GpuJob::RecentTraces { reply_tx } => {
+                let _ = reply_tx.send(engine.recent_traces_json());
+            }
+            GpuJob::EvictExpiredCaches => match engine.evict_expired_session_caches() {
+                Ok(0) => {}
+                Ok(n) => info!(evicted = n, "evicted expired session/vision cache entries"),
+                Err(err) => warn!(error = %err, "session cache eviction failed"),
+            },
+        }
+    }
+
+    fn process_generate_job(engine: &mut LiveQwen4Engine, job: GenerateJob) {
+        let queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
+        let gen_res = engine.generate_stream_ext(&job.input, &job.ext, |tok_id| {
+            forward_token(&job.stop_flag, &job.event_tx, tok_id)
+        });
+        send_generate_result(&job.event_tx, gen_res, queue_wait_us);
+    }
+
+    async fn handle_connection(
+        mut stream: TcpStream,
+        readiness: Arc<ServerReadiness>,
+    ) -> std::io::Result<()> {
+        let recv_start = Instant::now();
         let req = match read_http_request(&mut stream).await {
             Ok(Some(r)) => r,
             Ok(None) => return Ok(()),
@@ -903,6 +2192,63 @@ mod live_server {
             }
         };
 
+        if is_debug_profile_route(&req.method, &req.path) {
+            let Some(state) = readiness.get_ready().await else {
+                write_error_json(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "model is still loading",
+                )
+                .await?;
+                return Ok(());
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if state
+                .job_tx
+                .send(GpuJob::DebugProfile { reply_tx })
+                .await
+                .is_err()
+            {
+                write_error_json(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    "GPU worker is not accepting requests",
+                )
+                .await?;
+                return Ok(());
+            }
+            match reply_rx.await {
+                Ok(Ok(payload)) => {
+                    let resp = format_debug_profile_response(&payload);
+                    stream.write_all(resp.as_bytes()).await?;
+                    stream.flush().await?;
+                }
+                Ok(Err(err)) => {
+                    error!(error = %err, "GPU debug profile failed");
+                    write_error_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &format!("debug profile failed: {err}"),
+                    )
+                    .await?;
+                }
+                Err(_) => {
+                    write_error_json(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        "GPU worker dropped debug profile channel",
+                    )
+                    .await?;
+                }
+            }
+            return Ok(());
+        }
+
+        let recv_us = recv_start.elapsed().as_micros() as u64;
         let path = req.path.split('?').next().unwrap_or(&req.path);
         match (req.method.as_str(), path) {
             ("OPTIONS", _) => {
@@ -915,7 +2261,23 @@ mod live_server {
                 stream.write_all(header.as_bytes()).await?;
                 stream.flush().await?;
             }
+            ("GET", "/ping") => {
+                let is_ready = readiness.get_ready().await.is_some();
+                let resp = format_ping_response(is_ready);
+                stream.write_all(resp.as_bytes()).await?;
+                stream.flush().await?;
+            }
             ("GET", "/health") => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
                 let body = serde_json::to_string(&HealthPayload {
                     status: "ok",
                     model: &state.served_model_name,
@@ -924,11 +2286,22 @@ mod live_server {
                     mtp_steps: state.mtp_steps,
                     ssd_engram: state.ssd_engram_enabled,
                     max_seq_len: state.max_seq_len,
+                    max_concurrent_slots: state.max_concurrent_slots,
                 })
                 .expect("serialize health payload");
                 write_json_response(&mut stream, 200, "OK", &body).await?;
             }
             ("GET", "/v1/models") => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
                 let body = serde_json::to_string(&ModelsListPayload {
                     object: "list",
                     data: vec![ModelEntry {
@@ -942,7 +2315,64 @@ mod live_server {
                 write_json_response(&mut stream, 200, "OK", &body).await?;
             }
             ("POST", "/v1/chat/completions") => {
-                handle_chat_completions(&mut stream, &state, &req.body).await?;
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                handle_chat_completions(&mut stream, &state, &req.headers, &req.body, recv_us)
+                    .await?;
+            }
+            ("POST", "/v1/prewarm") => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                handle_prewarm(&mut stream, &state, &req.headers, &req.body).await?;
+            }
+            ("GET", "/debug/traces/recent") => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let sent = state
+                    .job_tx
+                    .send(GpuJob::RecentTraces { reply_tx })
+                    .await
+                    .is_ok();
+                match (sent, reply_rx.await) {
+                    (true, Ok(traces)) => {
+                        let body = serde_json::to_string(&traces).expect("serialize traces");
+                        write_json_response(&mut stream, 200, "OK", &body).await?;
+                    }
+                    _ => {
+                        write_error_json(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "GPU worker is not accepting requests",
+                        )
+                        .await?;
+                    }
+                }
             }
             _ => {
                 write_error_json(&mut stream, 404, "Not Found", "route not found").await?;
@@ -951,10 +2381,114 @@ mod live_server {
         Ok(())
     }
 
+    /// Outcome of probing the L3 vision cache for a request's images.
+    enum VisionProbe {
+        /// `cached[i]` is the cached `(t, h, w)` patch grid of image `i`, or `None` on a miss.
+        Ready(Vec<Option<(usize, usize, usize)>>),
+        /// Hash-only images the cache does not hold; already answered with `409 Conflict`.
+        Answered,
+    }
+
+    /// Resolves every image URL to raw bytes + SHA-256 (or a `perence-sha256:` reference) without
+    /// decoding pixels.
+    fn resolve_image_urls<'a>(
+        urls: impl Iterator<Item = &'a str>,
+        policy: &VisionUrlPolicy,
+    ) -> Result<Vec<VisionImageInput>> {
+        urls.enumerate()
+            .map(|(idx, url)| {
+                resolve_image_input(url, policy)
+                    .with_context(|| format!("failed to load image {idx} URL"))
+            })
+            .collect()
+    }
+
+    /// Probes the L3 vision cache on the GPU worker and answers `409 Conflict` when a
+    /// `perence-sha256:` reference is not cached, so the client resends only those bytes.
+    async fn probe_vision_cache(
+        stream: &mut TcpStream,
+        state: &AppState,
+        tenant: Option<String>,
+        inputs: &[VisionImageInput],
+    ) -> std::io::Result<VisionProbe> {
+        if inputs.is_empty() {
+            return Ok(VisionProbe::Ready(Vec::new()));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job = GpuJob::CheckVisionHashes {
+            tenant,
+            hashes: inputs.iter().map(VisionImageInput::sha256).collect(),
+            reply_tx,
+        };
+        let cached = match state.job_tx.send(job).await {
+            Ok(()) => reply_rx.await.ok(),
+            Err(_) => None,
+        };
+        let Some(cached) = cached else {
+            write_error_json(
+                stream,
+                503,
+                "Service Unavailable",
+                "GPU worker is not accepting requests",
+            )
+            .await?;
+            return Ok(VisionProbe::Answered);
+        };
+        let hit_flags: Vec<bool> = cached.iter().map(Option::is_some).collect();
+        let missing = missing_hash_refs(inputs, &hit_flags);
+        if !missing.is_empty() {
+            let resp = format_vision_cache_miss_response(&missing);
+            stream.write_all(resp.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(VisionProbe::Answered);
+        }
+        Ok(VisionProbe::Ready(cached))
+    }
+
+    /// Builds per-image [`PreprocessedImage`]s: cached images (whether sent as bytes or as
+    /// `perence-sha256:` references) skip CPU decode + resize completely using the cached grid;
+    /// uncached ones run the full CPU decode + resize in parallel.
+    fn prepare_images(
+        inputs: &[VisionImageInput],
+        cached: &[Option<(usize, usize, usize)>],
+        max_image_pixels: u64,
+    ) -> Result<Vec<PreprocessedImage>> {
+        let miss_bytes: Vec<&[u8]> = inputs
+            .iter()
+            .zip(cached)
+            .filter_map(|(input, grid)| match input {
+                VisionImageInput::Bytes { bytes, .. } if grid.is_none() => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let mut decoded =
+            preprocess_images_bytes_parallel(&miss_bytes, max_image_pixels)?.into_iter();
+        inputs
+            .iter()
+            .zip(cached)
+            .enumerate()
+            .map(|(idx, (input, grid))| match (input, *grid) {
+                (VisionImageInput::Bytes { sha256, .. }, Some(grid_thw))
+                | (VisionImageInput::HashRef(sha256), Some(grid_thw)) => {
+                    Ok(cached_image_placeholder_from_grid(sha256, grid_thw))
+                }
+                (VisionImageInput::Bytes { .. }, None) => decoded
+                    .next()
+                    .ok_or_else(|| anyhow!("missing decoded image {idx}")),
+                (VisionImageInput::HashRef(sha), None) => Err(anyhow!(
+                    "image {idx} is an uncached perence-sha256:{} reference without bytes",
+                    sha256_hex(sha)
+                )),
+            })
+            .collect()
+    }
+
     async fn handle_chat_completions(
         stream: &mut TcpStream,
         state: &Arc<AppState>,
+        req_headers: &HashMap<String, String>,
         body: &[u8],
+        recv_us: u64,
     ) -> std::io::Result<()> {
         let req: OpenAiChatRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
@@ -970,26 +2504,27 @@ mod live_server {
             return Ok(());
         }
 
+        let header_pairs = || req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        let tool_hint = req.resolve_tool_hint(header_pairs());
+        let contract = parse_request_contract(header_pairs(), body);
+        let json_lookahead = req.json_schema_lookahead();
+
+        let stream_mode = req.stream;
         let model_name = req
             .model
             .clone()
             .unwrap_or_else(|| state.served_model_name.clone());
         let sampling = req.sampling_params();
         let max_tokens = req.effective_max_tokens();
-        let include_usage = req
-            .stream_options
-            .as_ref()
-            .is_some_and(|o| o.include_usage);
-        let stop_sequences = req
-            .stop
-            .clone()
-            .map(|s| s.into_vec())
-            .unwrap_or_default();
+        let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+        let stop_sequences = req.stop.clone().map(|s| s.into_vec()).unwrap_or_default();
         let active_tools: Vec<ToolDefinition> = if req.tools_disabled_by_choice() {
             Vec::new()
         } else {
             req.tools.clone().unwrap_or_default()
         };
+        let tools_json = (!active_tools.is_empty())
+            .then(|| serde_json::to_string(&active_tools).expect("serialize tool definitions"));
         let encode_opts = ChatEncodeOptions {
             add_generation_prompt: true,
             enable_thinking: req.effective_enable_thinking(),
@@ -997,73 +2532,40 @@ mod live_server {
             preserve_thinking: req.effective_preserve_thinking(),
         };
 
-        // Run chat template encoding, tokenization, image decoding, and preprocessing off the
-        // Tokio reactor and off the GPU worker thread so GPU compute never stalls on I/O or CPU.
-        let tok_ref = Arc::clone(&state.tokenizer);
+        // Chat-template encoding and image URL resolution run off the Tokio reactor and off the
+        // GPU worker thread. Images are only hashed here; pixels are decoded after the cache probe.
         let vision_enabled = state.vision_enabled;
-        let max_image_pixels = state.max_image_pixels;
-        let max_seq_len = state.max_seq_len;
-        let messages_for_prep = req.messages.clone();
+        let url_policy = state.url_policy.clone();
+        let messages_for_prep = req.messages;
         let tools_for_prep = active_tools.clone();
-
-        let prepared = tokio::task::spawn_blocking(move || -> Result<(GenerateInput, ReasoningEffort)> {
+        let resolved = tokio::task::spawn_blocking(move || {
+            let t_template = Instant::now();
             let tools_opt = (!tools_for_prep.is_empty()).then_some(tools_for_prep.as_slice());
             let encoded =
                 Qwen4ChatEncoder::encode_segments(&messages_for_prep, tools_opt, &encode_opts)
                     .map_err(|e| anyhow!(e))?;
-
             if !encoded.images.is_empty() && !vision_enabled {
                 anyhow::bail!(
                     "request contains {} image(s), but server was started without vision support",
                     encoded.images.len()
                 );
             }
-
-            let mut preprocessed_images = Vec::with_capacity(encoded.images.len());
-            for img in &encoded.images {
-                let bytes = load_image_from_url(&img.url)
-                    .with_context(|| format!("failed to load image URL {:?}", img.url))?;
-                let pre = preprocess_image_bytes(&bytes, max_image_pixels)
-                    .context("failed to preprocess image for Qwen3-VL")?;
-                preprocessed_images.push(pre);
-            }
-
-            let mut tokens = encoded.to_tokens(&tok_ref);
-            let grids: Vec<(usize, usize, usize)> =
-                preprocessed_images.iter().map(|im| im.grid_thw).collect();
-            if !grids.is_empty() {
-                tokens = expand_image_pad_tokens(&tokens, &grids, IMAGE_PAD_ID, 2)
-                    .map_err(|e| anyhow!(e))?;
-            }
-            if tokens.len() >= max_seq_len {
-                anyhow::bail!(
-                    "prompt length {} reaches or exceeds max_seq_len {}",
-                    tokens.len(),
-                    max_seq_len
-                );
-            }
-            let (pos_t, pos_h, pos_w) =
-                compute_mrope_positions(&tokens, &grids, IMAGE_PAD_ID, 2);
-
+            let prep_template_us = t_template.elapsed().as_micros() as u64;
+            let t_images = Instant::now();
+            let inputs =
+                resolve_image_urls(encoded.images.iter().map(|i| i.url.as_str()), &url_policy)?;
             Ok((
-                GenerateInput {
-                    prompt_tokens: tokens,
-                    pos_t,
-                    pos_h,
-                    pos_w,
-                    images: preprocessed_images,
-                    sampling,
-                    max_tokens,
-                },
-                encoded.effective_effort,
+                encoded,
+                inputs,
+                prep_template_us,
+                t_images.elapsed().as_micros() as u64,
             ))
         })
         .await;
-
-        let (gen_input, effective_effort) = match prepared {
-            Ok(Ok(pair)) => pair,
+        let (encoded, vision_inputs, prep_template_us, resolve_us) = match resolved {
+            Ok(Ok(v)) => v,
             Ok(Err(err)) => {
-                write_error_json(stream, 400, "Bad Request", &err.to_string()).await?;
+                write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
                 return Ok(());
             }
             Err(join_err) => {
@@ -1078,14 +2580,120 @@ mod live_server {
             }
         };
 
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        let job = GpuJob {
-            input: gen_input,
-            thinking_prefilled_open: effective_effort != ReasoningEffort::Off,
-            tools: active_tools,
-            stop_sequences,
-            event_tx,
+        let t_probe = Instant::now();
+        let tenant = contract.as_ref().and_then(|c| c.tenant_id.clone());
+        let cached = match probe_vision_cache(stream, state, tenant, &vision_inputs).await? {
+            VisionProbe::Ready(cached) => cached,
+            VisionProbe::Answered => return Ok(()),
         };
+        let probe_us = t_probe.elapsed().as_micros() as u64;
+
+        let max_image_pixels = state.max_image_pixels;
+        let max_seq_len = state.max_seq_len;
+        let tok_ref = Arc::clone(&state.tokenizer);
+        let prepared = tokio::task::spawn_blocking(move || {
+            let t_decode = Instant::now();
+            let images = prepare_images(&vision_inputs, &cached, max_image_pixels)?;
+            let mut tokens = encoded.to_tokens(&tok_ref);
+            let grids: Vec<(usize, usize, usize)> = images.iter().map(|im| im.grid_thw).collect();
+            if !grids.is_empty() {
+                tokens = expand_image_pad_tokens(&tokens, &grids, IMAGE_PAD_ID, 2)
+                    .map_err(|e| anyhow!(e))?;
+            }
+            if tokens.len() >= max_seq_len {
+                anyhow::bail!(
+                    "prompt length {} reaches or exceeds max_seq_len {}",
+                    tokens.len(),
+                    max_seq_len
+                );
+            }
+            let (pos_t, pos_h, pos_w) = compute_mrope_positions(&tokens, &grids, IMAGE_PAD_ID, 2);
+            // The engine only needs each image's SHA-256, so the raw bytes are dropped here.
+            let image_hashes: Vec<VisionImageInput> = vision_inputs
+                .iter()
+                .map(|v| VisionImageInput::HashRef(v.sha256()))
+                .collect();
+            Ok((
+                GenerateInput {
+                    prompt_tokens: tokens,
+                    pos_t,
+                    pos_h,
+                    pos_w,
+                    images,
+                    sampling,
+                    max_tokens,
+                    tool_hint,
+                    json_lookahead,
+                },
+                image_hashes,
+                encoded.effective_effort,
+                t_decode.elapsed().as_micros() as u64,
+            ))
+        })
+        .await;
+
+        let (gen_input, image_hashes, effective_effort, decode_us) = match prepared {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
+                return Ok(());
+            }
+            Err(join_err) => {
+                write_error_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!("prompt preparation task failed: {join_err}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        let req_num = state.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let completion_id = format!("chatcmpl-{req_num}");
+        let created = unix_timestamp();
+        let mut prep_timing = HttpPrepTiming {
+            recv_us,
+            prep_template_us,
+            image_prep_us: resolve_us + probe_us + decode_us,
+            queue_wait_us: 0,
+        };
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let _stop_on_exit = StopOnDrop(Arc::clone(&stop_flag));
+        let mut consumer = TokenStreamConsumer::new(
+            Arc::clone(&state.tokenizer),
+            stop_sequences,
+            effective_effort != ReasoningEffort::Off,
+            &active_tools,
+        );
+        let job = GpuJob::Generate(Box::new(GenerateJob {
+            input: gen_input,
+            ext: GenerateRequestExt {
+                contract,
+                tools_json,
+                vision_inputs: (!image_hashes.is_empty()).then_some(image_hashes),
+                request_id: Some(completion_id.clone()),
+            },
+            enqueued_at: Instant::now(),
+            event_tx,
+            stop_flag: Arc::clone(&stop_flag),
+        }));
+        // Turn telemetry is exported here, once the HTTP task knows the final `finish_reason`.
+        let export_telemetry =
+            |finish_reason: &'static str, summary: &GenerateSummary, queue_wait_us: u64| {
+                export_turn_telemetry(
+                    &state.telemetry_tx,
+                    TurnTelemetryRecord {
+                        request_id: completion_id.clone(),
+                        finish_reason,
+                        queue_wait_us,
+                        summary: summary.clone(),
+                    },
+                );
+            };
 
         if state.job_tx.send(job).await.is_err() {
             write_error_json(
@@ -1098,19 +2706,8 @@ mod live_server {
             return Ok(());
         }
 
-        let req_num = state.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let completion_id = format!("chatcmpl-{req_num}");
-        let created = unix_timestamp();
-
-        if req.stream {
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: text/event-stream; charset=utf-8\r\n\
-                 Cache-Control: no-cache\r\n\
-                 Transfer-Encoding: chunked\r\n\
-                 {CORS_HEADERS}\
-                 Connection: close\r\n\r\n"
-            );
+        if stream_mode {
+            let headers = format_sse_response_headers();
             stream.write_all(headers.as_bytes()).await?;
             stream.flush().await?;
 
@@ -1134,110 +2731,20 @@ mod live_server {
 
             let mut next_tool_idx = 0usize;
             while let Some(ev) = event_rx.recv().await {
-                match ev {
-                    StreamEvent::Delta(parsed) => {
-                        if !parsed.reasoning_content.is_empty() || !parsed.content.is_empty() {
-                            let chunk = StreamChunkPayload {
-                                id: completion_id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model_name.clone(),
-                                choices: vec![StreamChoicePayload {
-                                    index: 0,
-                                    delta: StreamDeltaPayload {
-                                        role: None,
-                                        reasoning_content: (!parsed.reasoning_content.is_empty())
-                                            .then_some(parsed.reasoning_content),
-                                        content: (!parsed.content.is_empty())
-                                            .then_some(parsed.content),
-                                        tool_calls: None,
-                                    },
-                                    finish_reason: None,
-                                }],
-                                usage: None,
-                            };
-                            write_sse_chunked(stream, &chunk).await?;
+                let (parsed, finished) = match ev {
+                    StreamEvent::Token(tok_id) => {
+                        let (parsed, hit_stop) = consumer.push_token(tok_id);
+                        if hit_stop {
+                            stop_flag.store(true, Ordering::Relaxed);
                         }
-                        for tc in parsed.tool_calls {
-                            let tc_chunk = StreamChunkPayload {
-                                id: completion_id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model_name.clone(),
-                                choices: vec![StreamChoicePayload {
-                                    index: 0,
-                                    delta: StreamDeltaPayload {
-                                        role: None,
-                                        reasoning_content: None,
-                                        content: None,
-                                        tool_calls: Some(vec![StreamToolCallDelta {
-                                            index: next_tool_idx,
-                                            id: tc.id,
-                                            kind: "function",
-                                            function: ToolCallFunctionPayload {
-                                                name: tc.name,
-                                                arguments: tc.arguments_json,
-                                            },
-                                        }]),
-                                    },
-                                    finish_reason: None,
-                                }],
-                                usage: None,
-                            };
-                            next_tool_idx += 1;
-                            write_sse_chunked(stream, &tc_chunk).await?;
-                        }
+                        (parsed, None)
                     }
                     StreamEvent::Done {
-                        finish_reason,
-                        prompt_tokens,
-                        completion_tokens,
-                        ttft_ms,
-                        decode_tps,
+                        summary,
+                        queue_wait_us,
                     } => {
-                        info!(
-                            id = %completion_id,
-                            stream = true,
-                            prompt_tokens,
-                            completion_tokens,
-                            finish_reason,
-                            ttft_ms = format_args!("{ttft_ms:.1}"),
-                            decode_tps = format_args!("{decode_tps:.1}"),
-                            "served streaming chat completion"
-                        );
-                        let finish_chunk = StreamChunkPayload {
-                            id: completion_id.clone(),
-                            object: "chat.completion.chunk",
-                            created,
-                            model: model_name.clone(),
-                            choices: vec![StreamChoicePayload {
-                                index: 0,
-                                delta: StreamDeltaPayload::default(),
-                                finish_reason: Some(finish_reason),
-                            }],
-                            usage: None,
-                        };
-                        write_sse_chunked(stream, &finish_chunk).await?;
-
-                        if include_usage {
-                            let usage_chunk = StreamChunkPayload {
-                                id: completion_id.clone(),
-                                object: "chat.completion.chunk",
-                                created,
-                                model: model_name.clone(),
-                                choices: Vec::new(),
-                                usage: Some(UsagePayload {
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    total_tokens: prompt_tokens + completion_tokens,
-                                }),
-                            };
-                            write_sse_chunked(stream, &usage_chunk).await?;
-                        }
-                        write_http_chunk(stream, b"data: [DONE]\n\n").await?;
-                        stream.write_all(b"0\r\n\r\n").await?;
-                        stream.flush().await?;
-                        return Ok(());
+                        let (tail, finish_reason) = consumer.finish(summary.finish_reason);
+                        (tail, Some((finish_reason, summary, queue_wait_us)))
                     }
                     StreamEvent::Error(err_msg) => {
                         let err_sse = format!(
@@ -1249,6 +2756,89 @@ mod live_server {
                         stream.flush().await?;
                         return Ok(());
                     }
+                };
+                if !parsed.reasoning_content.is_empty() || !parsed.content.is_empty() {
+                    let chunk = StreamChunkPayload {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model_name.clone(),
+                        choices: vec![StreamChoicePayload {
+                            index: 0,
+                            delta: StreamDeltaPayload {
+                                role: None,
+                                reasoning_content: (!parsed.reasoning_content.is_empty())
+                                    .then_some(parsed.reasoning_content),
+                                content: (!parsed.content.is_empty()).then_some(parsed.content),
+                                tool_calls: None,
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    write_sse_chunked(stream, &chunk).await?;
+                }
+                for tc in parsed.tool_calls {
+                    let tc_chunk = StreamChunkPayload {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model_name.clone(),
+                        choices: vec![StreamChoicePayload {
+                            index: 0,
+                            delta: StreamDeltaPayload {
+                                role: None,
+                                reasoning_content: None,
+                                content: None,
+                                tool_calls: Some(vec![StreamToolCallDelta {
+                                    index: next_tool_idx,
+                                    id: tc.id,
+                                    kind: "function",
+                                    function: ToolCallFunctionPayload {
+                                        name: tc.name,
+                                        arguments: tc.arguments_json,
+                                    },
+                                }]),
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    next_tool_idx += 1;
+                    write_sse_chunked(stream, &tc_chunk).await?;
+                }
+                if let Some((finish_reason, summary, queue_wait_us)) = finished {
+                    export_telemetry(finish_reason, &summary, queue_wait_us);
+                    let finish_chunk = StreamChunkPayload {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model_name.clone(),
+                        choices: vec![StreamChoicePayload {
+                            index: 0,
+                            delta: StreamDeltaPayload::default(),
+                            finish_reason: Some(finish_reason),
+                        }],
+                        usage: None,
+                    };
+                    write_sse_chunked(stream, &finish_chunk).await?;
+
+                    if include_usage {
+                        prep_timing.queue_wait_us = queue_wait_us;
+                        let usage_chunk = StreamChunkPayload {
+                            id: completion_id.clone(),
+                            object: "chat.completion.chunk",
+                            created,
+                            model: model_name.clone(),
+                            choices: Vec::new(),
+                            usage: Some(usage_from_summary(&summary, prep_timing.to_http_phase())),
+                        };
+                        write_sse_chunked(stream, &usage_chunk).await?;
+                    }
+                    write_http_chunk(stream, b"data: [DONE]\n\n").await?;
+                    stream.write_all(b"0\r\n\r\n").await?;
+                    stream.flush().await?;
+                    return Ok(());
                 }
             }
 
@@ -1261,51 +2851,47 @@ mod live_server {
             let mut content = String::new();
             let mut tool_calls: Vec<ToolCallPayload> = Vec::new();
             let mut finish_reason = "stop";
-            let mut prompt_tokens = 0usize;
-            let mut completion_tokens = 0usize;
+            let mut summary = Box::<GenerateSummary>::default();
 
             while let Some(ev) = event_rx.recv().await {
-                match ev {
-                    StreamEvent::Delta(parsed) => {
-                        reasoning.push_str(&parsed.reasoning_content);
-                        content.push_str(&parsed.content);
-                        for tc in parsed.tool_calls {
-                            tool_calls.push(ToolCallPayload {
-                                id: tc.id,
-                                kind: "function",
-                                function: ToolCallFunctionPayload {
-                                    name: tc.name,
-                                    arguments: tc.arguments_json,
-                                },
-                            });
+                let (parsed, done) = match ev {
+                    StreamEvent::Token(tok_id) => {
+                        let (parsed, hit_stop) = consumer.push_token(tok_id);
+                        if hit_stop {
+                            stop_flag.store(true, Ordering::Relaxed);
                         }
+                        (parsed, false)
                     }
                     StreamEvent::Done {
-                        finish_reason: fr,
-                        prompt_tokens: pt,
-                        completion_tokens: ct,
-                        ttft_ms,
-                        decode_tps,
+                        summary: s,
+                        queue_wait_us,
                     } => {
-                        info!(
-                            id = %completion_id,
-                            stream = false,
-                            prompt_tokens = pt,
-                            completion_tokens = ct,
-                            finish_reason = fr,
-                            ttft_ms = format_args!("{ttft_ms:.1}"),
-                            decode_tps = format_args!("{decode_tps:.1}"),
-                            "served chat completion"
-                        );
+                        let (tail, fr) = consumer.finish(s.finish_reason);
+                        export_telemetry(fr, &s, queue_wait_us);
                         finish_reason = fr;
-                        prompt_tokens = pt;
-                        completion_tokens = ct;
-                        break;
+                        summary = s;
+                        prep_timing.queue_wait_us = queue_wait_us;
+                        (tail, true)
                     }
                     StreamEvent::Error(err_msg) => {
                         write_error_json(stream, 500, "Internal Server Error", &err_msg).await?;
                         return Ok(());
                     }
+                };
+                reasoning.push_str(&parsed.reasoning_content);
+                content.push_str(&parsed.content);
+                for tc in parsed.tool_calls {
+                    tool_calls.push(ToolCallPayload {
+                        id: tc.id,
+                        kind: "function",
+                        function: ToolCallFunctionPayload {
+                            name: tc.name,
+                            arguments: tc.arguments_json,
+                        },
+                    });
+                }
+                if done {
+                    break;
                 }
             }
 
@@ -1330,16 +2916,179 @@ mod live_server {
                     },
                     finish_reason,
                 }],
-                usage: UsagePayload {
-                    prompt_tokens,
-                    completion_tokens,
-                    total_tokens: prompt_tokens + completion_tokens,
-                },
+                usage: usage_from_summary(&summary, prep_timing.to_http_phase()),
             };
             let payload = serde_json::to_string(&resp).expect("serialize chat completion");
-            write_json_response(stream, 200, "OK", &payload).await?;
+            let mut extra_headers = format_perence_telemetry_headers_with_decode_stats(
+                summary.ttft_ms,
+                summary.decode_tps,
+                summary.state_restore_ms,
+                summary.prefix_reused_tokens,
+                &summary.decode_stats,
+            );
+            extra_headers.push_str(&format_perence_cache_headers(
+                summary.prefix_reused_tokens + summary.session_cache_reused_tokens,
+                summary.vision_cache_hits,
+            ));
+            write_json_response_with_headers(stream, 200, "OK", &extra_headers, &payload).await?;
         }
 
+        Ok(())
+    }
+
+    /// `POST /v1/prewarm`: loads the contract's `.q4state` into VRAM and ViT-encodes any images
+    /// the L3 cache does not hold yet, so the following chat request skips both.
+    async fn handle_prewarm(
+        stream: &mut TcpStream,
+        state: &Arc<AppState>,
+        req_headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        let started = Instant::now();
+        let req: PrewarmRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => {
+                write_error_json(stream, 400, "Bad Request", &format!("invalid JSON: {err}"))
+                    .await?;
+                return Ok(());
+            }
+        };
+        if !req.images.is_empty() && !state.vision_enabled {
+            write_error_json(
+                stream,
+                400,
+                "Bad Request",
+                "prewarm contains images, but server was started without vision support",
+            )
+            .await?;
+            return Ok(());
+        }
+        let contract = req.contract(req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+
+        let tok = Arc::clone(&state.tokenizer);
+        let rendered = tokio::task::spawn_blocking(move || {
+            let tokens = prepare_prewarm_bake_tokens(&req, &tok);
+            (req, tokens)
+        })
+        .await;
+        let (req, bake_l1_tokens) = match rendered {
+            Ok((req, Ok(tokens))) => (req, tokens),
+            Ok((_, Err(err))) => {
+                write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
+                return Ok(());
+            }
+            Err(join_err) => {
+                write_error_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!("bake_l1 prompt rendering task failed: {join_err}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        let url_policy = state.url_policy.clone();
+        let urls = req.images;
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_image_urls(urls.iter().map(String::as_str), &url_policy)
+        })
+        .await;
+        let inputs = match resolved {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
+                return Ok(());
+            }
+            Err(join_err) => {
+                write_error_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!("image resolution task failed: {join_err}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        let tenant = contract.as_ref().and_then(|c| c.tenant_id.clone());
+        let cached = match probe_vision_cache(stream, state, tenant, &inputs).await? {
+            VisionProbe::Ready(cached) => cached,
+            VisionProbe::Answered => return Ok(()),
+        };
+        let server_hits = cached.iter().filter(|grid| grid.is_some()).count();
+
+        // Only uncached raw-byte images are decoded and sent to the ViT.
+        let max_image_pixels = state.max_image_pixels;
+        let decoded =
+            tokio::task::spawn_blocking(move || -> Result<Vec<([u8; 32], PreprocessedImage)>> {
+                let misses: Vec<VisionImageInput> = inputs
+                    .into_iter()
+                    .zip(cached)
+                    .filter_map(|(input, grid)| grid.is_none().then_some(input))
+                    .collect();
+                let shas: Vec<[u8; 32]> = misses.iter().map(VisionImageInput::sha256).collect();
+                let images = prepare_images(&misses, &vec![None; misses.len()], max_image_pixels)?;
+                Ok(shas.into_iter().zip(images).collect())
+            })
+            .await;
+        let images = match decoded {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
+                return Ok(());
+            }
+            Err(join_err) => {
+                write_error_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!("image decode task failed: {join_err}"),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let job = GpuJob::Prewarm {
+            contract: contract.map(Box::new),
+            images,
+            bake_l1_tokens,
+            reply_tx,
+        };
+        let reply = match state.job_tx.send(job).await {
+            Ok(()) => reply_rx.await.ok(),
+            Err(_) => None,
+        };
+        match reply {
+            Some(Ok(stats)) => {
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let body = prewarm_response_json(&stats, server_hits, elapsed_ms).to_string();
+                write_json_response(stream, 200, "OK", &body).await?;
+            }
+            Some(Err(err)) => {
+                error!(error = %err, "prewarm failed");
+                write_error_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &format!("prewarm failed: {err}"),
+                )
+                .await?;
+            }
+            None => {
+                write_error_json(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    "GPU worker is not accepting requests",
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -1353,10 +3102,8 @@ mod live_server {
         if data.is_empty() {
             return Ok(());
         }
-        let prefix = format!("{:x}\r\n", data.len());
-        stream.write_all(prefix.as_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.write_all(b"\r\n").await?;
+        let frame = encode_http_chunk(data);
+        stream.write_all(&frame).await?;
         stream.flush().await
     }
 
@@ -1394,10 +3141,21 @@ mod live_server {
         reason: &str,
         body: &str,
     ) -> std::io::Result<()> {
+        write_json_response_with_headers(stream, status, reason, "", body).await
+    }
+
+    async fn write_json_response_with_headers(
+        stream: &mut TcpStream,
+        status: u16,
+        reason: &str,
+        extra_headers: &str,
+        body: &str,
+    ) -> std::io::Result<()> {
         let header = format!(
             "HTTP/1.1 {status} {reason}\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\n\
+             {extra_headers}\
              {CORS_HEADERS}\
              Connection: close\r\n\r\n",
             body.len()
@@ -1411,7 +3169,7 @@ mod live_server {
         stream: &mut TcpStream,
     ) -> std::result::Result<Option<HttpRequest>, HttpParseError> {
         let mut buf = Vec::with_capacity(4096);
-        let mut tmp = [0u8; 8192];
+        let mut tmp = vec![0u8; 128 * 1024];
 
         let header_end = loop {
             if let Some(pos) = find_header_end(&buf) {
@@ -1521,7 +3279,12 @@ mod live_server {
             body
         };
 
-        Ok(Some(HttpRequest { method, path, body }))
+        Ok(Some(HttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        }))
     }
 
     async fn read_chunked_body(
@@ -1530,7 +3293,7 @@ mod live_server {
     ) -> std::result::Result<Vec<u8>, HttpParseError> {
         let mut decoded = Vec::new();
         let mut cursor = 0usize;
-        let mut tmp = [0u8; 8192];
+        let mut tmp = vec![0u8; 128 * 1024];
 
         loop {
             let line_end = loop {
@@ -1720,6 +3483,12 @@ mod tests {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
+                ttft_ms: None,
+                decode_tps: None,
+                state_restore_ms: None,
+                prefix_reused_tokens: None,
+                decode_stats: None,
+                ..UsagePayload::default()
             },
         };
         let resp_val = serde_json::to_value(&resp).expect("serialize completion");
@@ -1787,5 +3556,1385 @@ mod tests {
         assert_eq!(cfg.mtp_steps, 2);
         assert!(!cfg.enable_vision);
         assert!(cfg.enable_ssd_engram);
+    }
+
+    #[test]
+    fn cli_parses_rtx5090_flags_bake_state_and_env_fallbacks() {
+        use qwen4_core::KvCacheDType;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let env_map: HashMap<&str, &str> = HashMap::from([
+            ("PORT", "8080"),
+            ("MODEL_DIR", "/cloud-volume/qwen4"),
+            ("CACHE_IMAGE", "/cloud-volume/qwen4.q4bin"),
+            ("CUBIN_PATH", "/app/qwen4_sm120.cubin"),
+            ("STATE_DIR", "/cloud-volume/states"),
+            ("KV_DTYPE", "fp8"),
+            ("MTP_STEPS", "3"),
+        ]);
+        let env_lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
+
+        let from_env = crate::protocol::parse_cli_with_env(&[], env_lookup)
+            .expect("parse env")
+            .expect("not help");
+        assert_eq!(from_env.bind_addr, "0.0.0.0:8080");
+        assert_eq!(
+            from_env.checkpoint_dir,
+            PathBuf::from("/cloud-volume/qwen4")
+        );
+        assert_eq!(
+            from_env.cache_image,
+            Some(PathBuf::from("/cloud-volume/qwen4.q4bin"))
+        );
+        assert_eq!(from_env.cubin_path, PathBuf::from("/app/qwen4_sm120.cubin"));
+        assert_eq!(
+            from_env.state_dir,
+            Some(PathBuf::from("/cloud-volume/states"))
+        );
+        assert_eq!(from_env.kv_cache_dtype, Some(KvCacheDType::FP8E4M3));
+        assert!(from_env.enable_mtp);
+        assert_eq!(from_env.mtp_steps, 3);
+
+        // Explicit CLI flags override env vars and parse --bake-state + new serverless flags.
+        let cli_args: Vec<String> = [
+            "--port",
+            "9090",
+            "--kv-dtype",
+            "bf16",
+            "--nvfp4-lm-head",
+            "--skip-checksum",
+            "--no-cuda-graphs",
+            "--state-dir",
+            "/tmp/states",
+            "--bake-state",
+            "planner:2.0.0:/prompts/planner.txt:/tmp/states/planner_v2.0.0.q4state",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let cfg = crate::protocol::parse_cli_with_env(&cli_args, env_lookup)
+            .expect("parse cli with env")
+            .expect("not help");
+        assert_eq!(cfg.bind_addr, "0.0.0.0:9090");
+        assert_eq!(cfg.kv_cache_dtype, Some(KvCacheDType::BF16));
+        assert!(cfg.nvfp4_lm_head);
+        assert!(cfg.skip_checksum);
+        assert_eq!(cfg.use_cuda_graphs, Some(false));
+        assert_eq!(cfg.state_dir, Some(PathBuf::from("/tmp/states")));
+        assert_eq!(cfg.bake_states.len(), 1);
+        assert_eq!(cfg.bake_states[0].tool_id, "planner");
+        assert_eq!(cfg.bake_states[0].release, "2.0.0");
+        assert_eq!(
+            cfg.bake_states[0].prompt_file,
+            PathBuf::from("/prompts/planner.txt")
+        );
+        assert_eq!(
+            cfg.bake_states[0].out_path,
+            PathBuf::from("/tmp/states/planner_v2.0.0.q4state")
+        );
+    }
+
+    #[test]
+    fn cli_parses_dflash2_dir_flag_with_env_fallback() {
+        use std::path::PathBuf;
+
+        let no_env = |_: &str| None;
+        let defaults = crate::protocol::parse_cli_with_env(&[], no_env)
+            .expect("parse")
+            .expect("not help");
+        assert_eq!(defaults.dflash2_dir, None);
+
+        let env = |k: &str| (k == "DFLASH2_DIR").then(|| "/models/dflash2-env".to_string());
+        let from_env = crate::protocol::parse_cli_with_env(&[], env)
+            .expect("parse env")
+            .expect("not help");
+        assert_eq!(from_env.dflash2_dir, Some(PathBuf::from("/models/dflash2-env")));
+
+        let blank = |k: &str| (k == "DFLASH2_DIR").then(|| "  ".to_string());
+        let from_blank = crate::protocol::parse_cli_with_env(&[], blank)
+            .expect("parse blank env")
+            .expect("not help");
+        assert_eq!(from_blank.dflash2_dir, None);
+
+        let args: Vec<String> = ["--dflash2-dir", "/models/dflash2"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let from_flag = crate::protocol::parse_cli_with_env(&args, env)
+            .expect("parse flag")
+            .expect("not help");
+        assert_eq!(from_flag.dflash2_dir, Some(PathBuf::from("/models/dflash2")));
+
+        let missing: Vec<String> = vec!["--dflash2-dir".to_string()];
+        assert!(crate::protocol::parse_cli_with_env(&missing, no_env).is_err());
+        assert!(crate::protocol::usage().contains("--dflash2-dir <PATH>"));
+    }
+
+    #[test]
+    fn ping_response_returns_204_while_loading_and_200_healthy_when_ready() {
+        let loading = crate::protocol::format_ping_response(false);
+        assert!(loading.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(loading.contains("Content-Length: 0\r\n"));
+
+        let ready = crate::protocol::format_ping_response(true);
+        assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ready.ends_with(r#"{"status":"healthy"}"#));
+    }
+
+    #[test]
+    fn openai_request_parses_response_format_schema_tool_hints_and_telemetry_headers() {
+        let raw = r#"{
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "messages": [
+                {"role": "system", "content": "System prompt: tool-alpha."},
+                {"role": "user", "content": "Classify item"}
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "planner_result",
+                    "schema": {
+                        "type": "object",
+                        "required": ["title", "price"],
+                        "properties": {
+                            "title": {"type": "string"},
+                            "price": {"type": "number"}
+                        }
+                    }
+                }
+            }
+        }"#;
+        let req: OpenAiChatRequest = serde_json::from_str(raw).expect("parse request");
+        let lookahead = req
+            .json_schema_lookahead()
+            .expect("should build JsonSchemaLookahead from response_format");
+        assert_eq!(
+            lookahead.propose_next_literal("").as_deref(),
+            Some("{\n  \"title\": \"")
+        );
+
+        let raw_val: serde_json::Value = serde_json::from_str(raw).expect("parse value");
+        let hint = qwen4_server::RequestToolHint::resolve(
+            [
+                ("x-perence-tool", "reviewer"),
+                ("x-perence-release", "2.1.0"),
+            ],
+            Some(&raw_val),
+            None,
+        )
+        .expect("resolve tool hint");
+        assert_eq!(hint.tool.as_tool_id(), "reviewer");
+        assert_eq!(hint.release, "2.1.0");
+
+        let headers = crate::protocol::format_perence_telemetry_headers(18.5, 195.25, 1.35, 1408);
+        assert!(headers.contains("x-perence-ttft-ms: 18.50\r\n"));
+        assert!(headers.contains("x-perence-decode-tps: 195.25\r\n"));
+        assert!(headers.contains("x-perence-state-restore-ms: 1.35\r\n"));
+        assert!(headers.contains("x-perence-prefix-reused: 1408\r\n"));
+    }
+
+    #[test]
+    fn sse_response_headers_disable_proxy_buffering_and_chunk_encoder_coalesces_single_frame() {
+        let head = crate::protocol::format_sse_response_headers();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(head.contains("Content-Type: text/event-stream; charset=utf-8\r\n"));
+        assert!(head.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(head.contains("X-Accel-Buffering: no\r\n"));
+        assert!(head.ends_with("\r\n\r\n"));
+
+        let payload = b"data: {\"ok\":true}\n\n";
+        let frame = crate::protocol::encode_http_chunk(payload);
+        assert_eq!(frame, b"13\r\ndata: {\"ok\":true}\n\n\r\n");
+        assert!(crate::protocol::encode_http_chunk(b"").is_empty());
+    }
+
+    #[test]
+    fn bake_state_prompt_tokens_match_exact_chat_prefix_for_text_and_multimodal() {
+        use qwen4_server::qwen4_chat::{
+            ChatEncodeOptions, ChatMessage, ContentPart, IM_END, IM_START, IMAGE_PAD, ImageUrl,
+            ImageUrlValue, MessageContent, Qwen4ChatEncoder, ReasoningEffort, THINK_CLOSE,
+            THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN, VISION_END, VISION_START,
+            compute_mrope_positions, expand_image_pad_tokens,
+        };
+        use qwen4_server::qwen4_tokenizer::{
+            IM_END_ID, IM_START_ID, IMAGE_PAD_ID, Qwen4Tokenizer, TOOL_CALL_CLOSE_ID,
+            TOOL_CALL_OPEN_ID, VISION_END_ID, VISION_START_ID,
+        };
+        use std::collections::HashMap;
+
+        let mut ranks = HashMap::new();
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], i32::from(b));
+        }
+        let mut specials = HashMap::new();
+        specials.insert(IM_START_ID, IM_START.to_string());
+        specials.insert(IM_END_ID, IM_END.to_string());
+        specials.insert(VISION_START_ID, VISION_START.to_string());
+        specials.insert(VISION_END_ID, VISION_END.to_string());
+        specials.insert(IMAGE_PAD_ID, IMAGE_PAD.to_string());
+        specials.insert(TOOL_CALL_OPEN_ID, TOOL_CALL_OPEN.to_string());
+        specials.insert(TOOL_CALL_CLOSE_ID, TOOL_CALL_CLOSE.to_string());
+        specials.insert(248_068, THINK_OPEN.to_string());
+        specials.insert(248_069, THINK_CLOSE.to_string());
+        let tok = Qwen4Tokenizer::from_in_memory(ranks, specials).expect("in-memory tokenizer");
+
+        let sys_prompt = "System prompt: tool-alpha. Return valid JSON.";
+        // Default ServerCli bake_reasoning_effort must match PERENCE-Standard-R production config (Low).
+        let default_cli = crate::protocol::ServerCli::default();
+        assert_eq!(default_cli.bake_reasoning_effort, ReasoningEffort::Low);
+        assert!(crate::protocol::usage().contains("default: low"));
+
+        // Even if the prompt file on disk has a trailing newline, trimming keeps exact token parity.
+        let baked_tokens = crate::protocol::encode_bake_state_prompt_tokens(
+            &tok,
+            &format!("{sys_prompt}\n"),
+            default_cli.bake_reasoning_effort,
+        )
+        .expect("encode bake prompt");
+        assert!(!baked_tokens.is_empty());
+
+        // 1. Text-only [system, user] request with enable_thinking=true, reasoning_effort="low" (as sent by perence_bench).
+        let text_msgs = vec![
+            ChatMessage::system(sys_prompt),
+            ChatMessage::user("Selling iPhone 15 Pro 256GB, £540."),
+        ];
+        let text_encoded = Qwen4ChatEncoder::encode_segments(
+            &text_msgs,
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                reasoning_effort: Some("low".to_string()),
+                preserve_thinking: true,
+            },
+        )
+        .expect("encode text chat");
+        let text_tokens = text_encoded.to_tokens(&tok);
+        assert!(
+            text_tokens.starts_with(&baked_tokens),
+            "baked tokens must be exact token-for-token prefix of text-only chat prompt"
+        );
+        assert!(text_tokens.len() > baked_tokens.len());
+
+        // 2. Multimodal [system, user(text + image_url)] after expand_image_pad_tokens & mRoPE.
+        let mm_msgs = vec![
+            ChatMessage::system(sys_prompt),
+            ChatMessage::user(MessageContent::Parts(vec![
+                ContentPart::Text {
+                    text: "3 photos below.".to_string(),
+                },
+                ContentPart::ImageUrl {
+                    image_url: ImageUrlValue::Object(ImageUrl {
+                        url: "data:image/jpeg;base64,AA==".to_string(),
+                        detail: None,
+                    }),
+                },
+            ])),
+        ];
+        let mm_encoded = Qwen4ChatEncoder::encode_segments(
+            &mm_msgs,
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+                reasoning_effort: Some("low".to_string()),
+                preserve_thinking: true,
+            },
+        )
+        .expect("encode multimodal chat");
+        let raw_mm_tokens = mm_encoded.to_tokens(&tok);
+        let grids = vec![(1usize, 4usize, 4usize)];
+        let expanded_mm_tokens = expand_image_pad_tokens(&raw_mm_tokens, &grids, IMAGE_PAD_ID, 2)
+            .expect("expand image pad tokens");
+        assert!(
+            expanded_mm_tokens.starts_with(&baked_tokens),
+            "baked tokens must be exact token-for-token prefix of multimodal chat prompt"
+        );
+        let (pos_t, pos_h, pos_w) =
+            compute_mrope_positions(&expanded_mm_tokens, &grids, IMAGE_PAD_ID, 2);
+        for idx in 0..baked_tokens.len() {
+            let p = idx as i32;
+            assert_eq!((pos_t[idx], pos_h[idx], pos_w[idx]), (p, p, p));
+        }
+
+        // 3. Explicit ReasoningEffort::Off and ReasoningEffort::High match their respective live requests.
+        let baked_off = crate::protocol::encode_bake_state_prompt_tokens(
+            &tok,
+            sys_prompt,
+            ReasoningEffort::Off,
+        )
+        .expect("encode bake prompt off");
+        let off_tokens = Qwen4ChatEncoder::encode_segments(
+            &text_msgs,
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                reasoning_effort: None,
+                preserve_thinking: true,
+            },
+        )
+        .expect("encode off chat")
+        .to_tokens(&tok);
+        assert!(off_tokens.starts_with(&baked_off));
+        assert_ne!(baked_tokens, baked_off);
+
+        let baked_high = crate::protocol::encode_bake_state_prompt_tokens(
+            &tok,
+            sys_prompt,
+            ReasoningEffort::High,
+        )
+        .expect("encode bake prompt high");
+        let high_tokens = Qwen4ChatEncoder::encode_segments(
+            &text_msgs,
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: None,
+                reasoning_effort: None,
+                preserve_thinking: true,
+            },
+        )
+        .expect("encode high chat")
+        .to_tokens(&tok);
+        assert!(high_tokens.starts_with(&baked_high));
+        assert_ne!(baked_tokens, baked_high);
+    }
+
+    #[test]
+    fn cli_parses_swizzle_nvfp4_scales_and_nvfp4_lm_head_env_vars_and_overrides() {
+        use qwen4_server::qwen4_chat::ReasoningEffort;
+        use std::collections::HashMap;
+
+        let env_on: HashMap<&str, &str> = HashMap::from([
+            ("SWIZZLE_NVFP4_SCALES", "1"),
+            ("NVFP4_LM_HEAD", "1"),
+            ("BAKE_REASONING_EFFORT", "high"),
+        ]);
+        let cfg_on =
+            crate::protocol::parse_cli_with_env(&[], |k| env_on.get(k).map(|v| (*v).to_string()))
+                .expect("parse env on")
+                .expect("not help");
+        assert!(cfg_on.swizzle_nvfp4_scales);
+        assert!(cfg_on.nvfp4_lm_head);
+        assert_eq!(cfg_on.bake_reasoning_effort, ReasoningEffort::High);
+
+        let env_off: HashMap<&str, &str> =
+            HashMap::from([("SWIZZLE_NVFP4_SCALES", "0"), ("NVFP4_LM_HEAD", "false")]);
+        let cfg_off =
+            crate::protocol::parse_cli_with_env(&[], |k| env_off.get(k).map(|v| (*v).to_string()))
+                .expect("parse env off")
+                .expect("not help");
+        assert!(!cfg_off.swizzle_nvfp4_scales);
+        assert!(!cfg_off.nvfp4_lm_head);
+
+        // Explicit CLI flags override env vars.
+        let cli_override: Vec<String> = [
+            "--no-swizzle-nvfp4-scales",
+            "--no-nvfp4-lm-head",
+            "--bake-reasoning-effort",
+            "off",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let cfg_over = crate::protocol::parse_cli_with_env(&cli_override, |k| {
+            env_on.get(k).map(|v| (*v).to_string())
+        })
+        .expect("parse cli override")
+        .expect("not help");
+        assert!(!cfg_over.swizzle_nvfp4_scales);
+        assert!(!cfg_over.nvfp4_lm_head);
+        assert_eq!(cfg_over.bake_reasoning_effort, ReasoningEffort::Off);
+    }
+
+    #[test]
+    fn v7_cli_parses_load_mode_network_and_env_fallback() {
+        use std::collections::HashMap;
+
+        let env_net: HashMap<&str, &str> = HashMap::from([("LOAD_MODE", "network")]);
+        let cfg_env =
+            crate::protocol::parse_cli_with_env(&[], |k| env_net.get(k).map(|v| (*v).to_string()))
+                .expect("parse LOAD_MODE env")
+                .expect("not help");
+        assert_eq!(cfg_env.load_mode, "network");
+
+        let cli_direct: Vec<String> = ["--load-mode", "direct"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let cfg_cli = crate::protocol::parse_cli_with_env(&cli_direct, |k| {
+            env_net.get(k).map(|v| (*v).to_string())
+        })
+        .expect("CLI overrides LOAD_MODE env")
+        .expect("not help");
+        assert_eq!(cfg_cli.load_mode, "direct");
+
+        let cli_bad: Vec<String> = ["--load-mode", "bogus"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(
+            crate::protocol::parse_cli_with_env(&cli_bad, |_| None).is_err(),
+            "invalid --load-mode must fail cleanly"
+        );
+        assert!(crate::protocol::usage().contains("network"));
+    }
+
+    #[test]
+    fn v7_openai_request_zero_clone_parses_tool_hint_and_recursive_json_schema_lookahead() {
+        let raw = br#"{
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "metadata": {"perence_tool": "planner", "perence_release": "2.0.0"},
+            "messages": [
+                {"role": "system", "content": "System prompt: tool-gamma."},
+                {"role": "user", "content": "Check this listing"}
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "nested_planner",
+                    "schema": {
+                        "type": "object",
+                        "required": ["meta", "verdict"],
+                        "properties": {
+                            "meta": {
+                                "type": "object",
+                                "required": ["status"],
+                                "properties": {
+                                    "status": {"const": "ok"}
+                                }
+                            },
+                            "verdict": {"type": "string"}
+                        }
+                    }
+                }
+            }
+        }"#;
+        let req: OpenAiChatRequest = serde_json::from_slice(raw).expect("zero-clone slice parse");
+
+        // Header > metadata > system prompt priority without cloning full serde_json::Value DOM.
+        let hdr_hint = req
+            .resolve_tool_hint([
+                ("x-perence-tool", "chat-assistant"),
+                ("x-perence-release", "3.0.0"),
+            ])
+            .expect("header hint");
+        assert_eq!(hdr_hint.tool.as_tool_id(), "chat-assistant");
+        assert_eq!(hdr_hint.release, "3.0.0");
+
+        let meta_hint = req.resolve_tool_hint([]).expect("metadata hint");
+        assert_eq!(meta_hint.tool.as_tool_id(), "planner");
+        assert_eq!(meta_hint.release, "2.0.0");
+
+        let lookahead = req
+            .json_schema_lookahead()
+            .expect("recursive lookahead from response_format");
+        assert_eq!(
+            lookahead.next_literal("").as_deref(),
+            Some("{\n  \"meta\": {\n    \"status\": \"ok\"")
+        );
+    }
+
+    #[test]
+    fn v9_cli_defaults_to_load_mode_auto_and_emits_x_perence_decode_stats_header() {
+        use qwen4_server::gpu_engine::DecodeStats;
+        use std::collections::HashMap;
+
+        // Default CLI load_mode is `auto`.
+        let cfg_default = crate::protocol::parse_cli_with_env(&[], |_| None)
+            .expect("default CLI")
+            .expect("not help");
+        assert_eq!(cfg_default.load_mode, "auto");
+
+        // All 4 load modes parse cleanly via CLI and env.
+        for mode in ["auto", "direct", "warm", "network"] {
+            let cli_args: Vec<String> = ["--load-mode", mode]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let parsed = crate::protocol::parse_cli_with_env(&cli_args, |_| None)
+                .expect("parse --load-mode")
+                .expect("not help");
+            assert_eq!(parsed.load_mode, mode);
+
+            let env_map: HashMap<&str, &str> = HashMap::from([("LOAD_MODE", mode)]);
+            let parsed_env = crate::protocol::parse_cli_with_env(&[], |k| {
+                env_map.get(k).map(|v| (*v).to_string())
+            })
+            .expect("parse LOAD_MODE env")
+            .expect("not help");
+            assert_eq!(parsed_env.load_mode, mode);
+        }
+        assert!(crate::protocol::usage().contains("auto | direct | warm | network"));
+
+        // `X-Perence-Decode-Stats` telemetry header formatting.
+        let decode_stats = DecodeStats {
+            decode_rounds: 100,
+            total_emitted: 350,
+            verify_us: 210_500,
+            mtp_us: 31_200,
+            restore_us: 4_800,
+            host_us: 9_100,
+            json_draft_tokens: 20,
+            ngram_draft_tokens: 15,
+            mtp_skip_rounds: 12,
+            ..DecodeStats::default()
+        };
+        let headers = crate::protocol::format_perence_telemetry_headers_with_decode_stats(
+            18.5,
+            195.25,
+            1.35,
+            1408,
+            &decode_stats,
+        );
+        assert!(headers.contains("x-perence-ttft-ms: 18.50\r\n"));
+        assert!(headers.contains("x-perence-decode-tps: 195.25\r\n"));
+        assert!(headers.contains(
+            "X-Perence-Decode-Stats: rounds=100,emitted=350,avg_emit=3.50,verify_ms=210.5,engram_ms=0.0,mtp_ms=31.2,restore_ms=4.8,host_ms=9.1,json_drafts=20,ngram_drafts=15,suffix_drafts=0,skips=12,b_hist=0/0/0/0/0/0/0/0,pf_vision_ms=0.0,pf_restore_ms=0.0,pf_ms=0.0,pf_tok0_ms=0.0\r\n"
+        ));
+    }
+
+    #[test]
+    fn v10_sse_usage_chunk_carries_decode_stats_and_entrypoint_defaults_mtp_2() {
+        let decode_stats = qwen4_server::gpu_engine::DecodeStats {
+            decode_rounds: 50,
+            total_emitted: 94,
+            verify_us: 100_000,
+            mtp_us: 12_000,
+            restore_us: 1_500,
+            host_us: 3_000,
+            json_draft_tokens: 18,
+            ngram_draft_tokens: 6,
+            mtp_skip_rounds: 5,
+            ..qwen4_server::gpu_engine::DecodeStats::default()
+        };
+        let usage_chunk = StreamChunkPayload {
+            id: "chatcmpl-v10".to_string(),
+            object: "chat.completion.chunk",
+            created: 1_700_000_000,
+            model: "Qwen4-35B-A3B-NVFP4".to_string(),
+            choices: Vec::new(),
+            usage: Some(UsagePayload {
+                prompt_tokens: 512,
+                completion_tokens: 94,
+                total_tokens: 606,
+                ttft_ms: Some(45.2),
+                decode_tps: Some(520.0),
+                state_restore_ms: Some(0.1),
+                prefix_reused_tokens: Some(400),
+                decode_stats: Some(decode_stats.format_header_value()),
+                ..UsagePayload::default()
+            }),
+        };
+        let chunk_val = serde_json::to_value(&usage_chunk).expect("serialize SSE usage chunk");
+        assert_eq!(chunk_val["object"], "chat.completion.chunk");
+        assert_eq!(chunk_val["choices"], serde_json::json!([]));
+        assert_eq!(
+            chunk_val["usage"]["decode_stats"],
+            "rounds=50,emitted=94,avg_emit=1.88,verify_ms=100.0,engram_ms=0.0,mtp_ms=12.0,restore_ms=1.5,host_ms=3.0,json_drafts=18,ngram_drafts=6,suffix_drafts=0,skips=5,b_hist=0/0/0/0/0/0/0/0,pf_vision_ms=0.0,pf_restore_ms=0.0,pf_ms=0.0,pf_tok0_ms=0.0"
+        );
+
+        let usage_no_stats = UsagePayload {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            total_tokens: 15,
+            ttft_ms: None,
+            decode_tps: None,
+            state_restore_ms: None,
+            prefix_reused_tokens: None,
+            decode_stats: None,
+            ..UsagePayload::default()
+        };
+        let no_stats_val = serde_json::to_value(&usage_no_stats).expect("serialize UsagePayload");
+        assert!(no_stats_val.get("decode_stats").is_none());
+
+        let entrypoint_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/rtx5090/entrypoint.sh");
+        let entrypoint =
+            std::fs::read_to_string(&entrypoint_path).expect("read deploy/rtx5090/entrypoint.sh");
+        assert!(
+            entrypoint.contains("RESOLVED_MTP_STEPS=\"${MTP_STEPS:-${QWEN4_MTP_STEPS:-2}}\""),
+            "expected deploy/rtx5090/entrypoint.sh to default RESOLVED_MTP_STEPS to 2"
+        );
+    }
+
+    #[test]
+    fn debug_profile_route_and_http_json_formatting() {
+        assert!(crate::protocol::is_debug_profile_route(
+            "GET",
+            "/debug/profile"
+        ));
+        assert!(crate::protocol::is_debug_profile_route(
+            "GET",
+            "/debug/profile?foo=1"
+        ));
+        assert!(!crate::protocol::is_debug_profile_route(
+            "POST",
+            "/debug/profile"
+        ));
+        assert!(!crate::protocol::is_debug_profile_route(
+            "GET",
+            "/v1/models"
+        ));
+
+        let payload = serde_json::json!({
+            "kv_pos": 1024,
+            "boot": { "load_mode_resolved": "direct", "use_pdl": true },
+            "cuda_graphs_us": { "b1": { "greedy_top1": 1820.5 } }
+        });
+        let http = crate::protocol::format_debug_profile_response(&payload);
+        assert!(http.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(http.contains("Content-Type: application/json\r\n"));
+        let (_, body) = http
+            .split_once("\r\n\r\n")
+            .expect("HTTP response has header/body separator");
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).expect("parse debug profile JSON body");
+        assert_eq!(parsed["kv_pos"], 1024);
+        assert_eq!(parsed["boot"]["load_mode_resolved"], "direct");
+        assert_eq!(parsed["cuda_graphs_us"]["b1"]["greedy_top1"], 1820.5);
+    }
+
+    #[test]
+    fn v12_cli_parses_qwen4_mtp_steps_env_and_defaults_enable_mtp_to_3() {
+        use std::collections::HashMap;
+
+        // `--enable-mtp` without `--mtp-steps` or env defaults to 3 in V12.
+        let args = vec!["--enable-mtp".to_string()];
+        let cfg = crate::protocol::parse_cli_with_env(&args, |_| None)
+            .expect("parse --enable-mtp")
+            .expect("not help");
+        assert!(cfg.enable_mtp);
+        assert_eq!(cfg.mtp_steps, 3);
+
+        // `QWEN4_MTP_STEPS` sets MTP steps (clamped to 1..=4) and enables MTP.
+        let env_map: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "4")]);
+        let from_qwen4_env =
+            crate::protocol::parse_cli_with_env(&[], |k| env_map.get(k).map(|v| (*v).to_string()))
+                .expect("parse QWEN4_MTP_STEPS=4")
+                .expect("not help");
+        assert!(from_qwen4_env.enable_mtp);
+        assert_eq!(from_qwen4_env.mtp_steps, 4);
+
+        // `QWEN4_MTP_STEPS=9` clamps to 4.
+        let env_high: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "9")]);
+        let clamped_high =
+            crate::protocol::parse_cli_with_env(&[], |k| env_high.get(k).map(|v| (*v).to_string()))
+                .expect("parse QWEN4_MTP_STEPS=9")
+                .expect("not help");
+        assert!(clamped_high.enable_mtp);
+        assert_eq!(clamped_high.mtp_steps, 4);
+
+        // `QWEN4_MTP_STEPS=0` clamps to 1 (strict 1..=4 for A/B testing).
+        let env_low: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "0")]);
+        let clamped_low =
+            crate::protocol::parse_cli_with_env(&[], |k| env_low.get(k).map(|v| (*v).to_string()))
+                .expect("parse QWEN4_MTP_STEPS=0")
+                .expect("not help");
+        assert!(clamped_low.enable_mtp);
+        assert_eq!(clamped_low.mtp_steps, 1);
+
+        // `--mtp-steps 4` and `MTP_STEPS=4` are accepted in V12, while `5` is rejected.
+        let cli_4 = crate::protocol::parse_cli_with_env(
+            &["--mtp-steps".to_string(), "4".to_string()],
+            |_| None,
+        )
+        .expect("parse --mtp-steps 4")
+        .expect("not help");
+        assert!(cli_4.enable_mtp);
+        assert_eq!(cli_4.mtp_steps, 4);
+        assert!(
+            crate::protocol::parse_cli_with_env(
+                &["--mtp-steps".to_string(), "5".to_string()],
+                |_| None
+            )
+            .is_err()
+        );
+    }
+
+    fn byte_level_test_tokenizer() -> qwen4_server::qwen4_tokenizer::Qwen4Tokenizer {
+        use qwen4_server::qwen4_chat::{
+            IM_END, IM_START, IMAGE_PAD, THINK_CLOSE, THINK_OPEN, TOOL_CALL_CLOSE, TOOL_CALL_OPEN,
+            VISION_END, VISION_START,
+        };
+        use qwen4_server::qwen4_tokenizer::{
+            IM_END_ID, IM_START_ID, IMAGE_PAD_ID, Qwen4Tokenizer, TOOL_CALL_CLOSE_ID,
+            TOOL_CALL_OPEN_ID, VISION_END_ID, VISION_START_ID,
+        };
+        use std::collections::HashMap;
+
+        let mut ranks = HashMap::new();
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], i32::from(b));
+        }
+        let mut specials = HashMap::new();
+        specials.insert(IM_START_ID, IM_START.to_string());
+        specials.insert(IM_END_ID, IM_END.to_string());
+        specials.insert(VISION_START_ID, VISION_START.to_string());
+        specials.insert(VISION_END_ID, VISION_END.to_string());
+        specials.insert(IMAGE_PAD_ID, IMAGE_PAD.to_string());
+        specials.insert(TOOL_CALL_OPEN_ID, TOOL_CALL_OPEN.to_string());
+        specials.insert(TOOL_CALL_CLOSE_ID, TOOL_CALL_CLOSE.to_string());
+        specials.insert(248_068, THINK_OPEN.to_string());
+        specials.insert(248_069, THINK_CLOSE.to_string());
+        Qwen4Tokenizer::from_in_memory(ranks, specials).expect("in-memory tokenizer")
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encode test PNG");
+        out.into_inner()
+    }
+
+    #[test]
+    fn wave2b_cli_parses_max_concurrent_slots_flag_env_and_clamps() {
+        use std::collections::HashMap;
+
+        assert!(usage().contains("--max-concurrent-slots"));
+        assert!(usage().contains("QWEN4_MAX_CONCURRENT_SLOTS"));
+
+        let default_cfg = crate::protocol::parse_cli_with_env(&[], |_| None)
+            .expect("default CLI")
+            .expect("not help");
+        assert_eq!(default_cfg.max_concurrent_slots, 16);
+
+        let env_map: HashMap<&str, &str> = HashMap::from([("QWEN4_MAX_CONCURRENT_SLOTS", "4")]);
+        let env_lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
+        let from_env = crate::protocol::parse_cli_with_env(&[], env_lookup)
+            .expect("parse env")
+            .expect("not help");
+        assert_eq!(from_env.max_concurrent_slots, 4);
+
+        let flag = vec!["--max-concurrent-slots".to_string(), "8".to_string()];
+        let from_flag = crate::protocol::parse_cli_with_env(&flag, env_lookup)
+            .expect("flag overrides env")
+            .expect("not help");
+        assert_eq!(from_flag.max_concurrent_slots, 8);
+
+        let too_high = vec!["--max-concurrent-slots".to_string(), "99".to_string()];
+        let clamped_high = crate::protocol::parse_cli_with_env(&too_high, |_| None)
+            .expect("clamp high")
+            .expect("not help");
+        assert_eq!(clamped_high.max_concurrent_slots, 16);
+
+        let env_zero: HashMap<&str, &str> = HashMap::from([("QWEN4_MAX_CONCURRENT_SLOTS", "0")]);
+        let clamped_low =
+            crate::protocol::parse_cli_with_env(&[], |k| env_zero.get(k).map(|v| (*v).to_string()))
+                .expect("clamp low")
+                .expect("not help");
+        assert_eq!(clamped_low.max_concurrent_slots, 1);
+
+        let bad = vec!["--max-concurrent-slots".to_string(), "many".to_string()];
+        assert!(crate::protocol::parse_cli_with_env(&bad, |_| None).is_err());
+    }
+
+    #[test]
+    fn wave2b_request_contract_parses_headers_and_body_without_image_bytes() {
+        use qwen4_server::tool_routing::{RequestPriority, ToolId};
+
+        let body = br#"{
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "prompt_cache_key": "run-42",
+            "store": true,
+            "metadata": {"perence_schema_hints": "{\"expected_tool\":\"submit_record\"}"},
+            "messages": [
+                {"role": "system", "content": "System prompt: tool-alpha."},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "two photos", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}
+            ]
+        }"#;
+        let headers = [
+            ("x-perence-tool", "planner"),
+            ("x-perence-release", "2.0.0"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-priority", "interactive"),
+        ];
+        let contract =
+            crate::protocol::parse_request_contract(headers, body).expect("contract from headers");
+        assert_eq!(contract.tool, ToolId::Planner);
+        assert_eq!(contract.release, "2.0.0");
+        assert_eq!(contract.run_id.as_deref(), Some("run-42"));
+        assert_eq!(contract.tenant_id.as_deref(), Some("acme"));
+        assert_eq!(contract.priority, RequestPriority::Interactive);
+        assert!(!contract.zdr);
+        assert_eq!(contract.cache_ttl_secs, 300);
+        assert_eq!(
+            contract
+                .schema_hints
+                .as_ref()
+                .and_then(|h| h.expected_tool.as_deref()),
+            Some("submit_record")
+        );
+
+        // System-prompt tool resolution plus `store: false` => zero data retention.
+        let zdr_body = br#"{
+            "store": false,
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "System prompt: tool-gamma."}]},
+                {"role": "user", "content": "check"}
+            ]
+        }"#;
+        let zdr = crate::protocol::parse_request_contract([], zdr_body).expect("system prompt");
+        assert_eq!(zdr.tool, ToolId::Reviewer);
+        assert!(zdr.zdr);
+        assert_eq!(zdr.cache_ttl_secs, 0);
+
+        let ttl_body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let ttl = crate::protocol::parse_request_contract(
+            [
+                ("x-perence-tool", "planner"),
+                ("x-perence-cache-ttl-sec", "7200"),
+            ],
+            ttl_body,
+        )
+        .expect("ttl header");
+        assert_eq!(ttl.cache_ttl_secs, 7200);
+        let zdr_hdr = crate::protocol::parse_request_contract(
+            [
+                ("x-perence-tool", "planner"),
+                ("x-perence-cache-ttl-sec", "7200"),
+                ("x-perence-zdr", "1"),
+            ],
+            ttl_body,
+        )
+        .expect("zdr header");
+        assert!(zdr_hdr.zdr);
+        assert_eq!(zdr_hdr.cache_ttl_secs, 0);
+
+        assert!(crate::protocol::parse_request_contract([], ttl_body).is_none());
+        assert!(crate::protocol::parse_request_contract([], b"not json").is_none());
+    }
+
+    #[test]
+    fn wave2b_vision_cache_miss_returns_409_with_missing_hex_hashes() {
+        use qwen4_server::qwen4_vision::VisionImageInput;
+
+        let a = [0xaa; 32];
+        let b = [0xbb; 32];
+        let c = [0x0c; 32];
+        let inputs = vec![
+            VisionImageInput::Bytes {
+                sha256: a,
+                bytes: vec![1, 2, 3],
+            },
+            VisionImageInput::HashRef(b),
+            VisionImageInput::HashRef(c),
+        ];
+        // An uncached `Bytes` image is decoded, so only uncached hash refs are missing.
+        let missing = crate::protocol::missing_hash_refs(&inputs, &[false, true, false]);
+        assert_eq!(missing, vec![c]);
+        assert!(crate::protocol::missing_hash_refs(&inputs, &[false, true, true]).is_empty());
+
+        let http = crate::protocol::format_vision_cache_miss_response(&missing);
+        assert!(http.starts_with("HTTP/1.1 409 Conflict\r\n"));
+        assert!(http.contains("Content-Type: application/json\r\n"));
+        let (_, body) = http.split_once("\r\n\r\n").expect("header/body separator");
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("409 JSON body");
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "error": "vision_cache_miss",
+                "missing_hashes": ["0c".repeat(32)],
+            })
+        );
+    }
+
+    #[test]
+    fn wave2b_cached_image_placeholder_matches_full_preprocess_grid_without_decoding_pixels() {
+        use qwen4_server::qwen4_vision::{hash_image_bytes_sha256, preprocess_image_bytes};
+
+        for (w, h, max_pixels) in [(300, 200, 1_048_576), (1920, 1080, 1_048_576), (64, 64, 0)] {
+            let bytes = png_bytes(w, h);
+            let sha = hash_image_bytes_sha256(&bytes);
+            let full = preprocess_image_bytes(&bytes, max_pixels).expect("full preprocess");
+            let placeholder =
+                crate::protocol::cached_image_placeholder_from_grid(&sha, full.grid_thw);
+            assert_eq!(placeholder.grid_thw, full.grid_thw);
+            assert_eq!(placeholder.num_patches, full.num_patches);
+            assert_eq!(placeholder.num_merged_tokens, full.num_merged_tokens);
+            assert!(placeholder.patches_f32.is_empty());
+            assert!(placeholder.rope_cos.is_empty() && placeholder.rope_sin.is_empty());
+        }
+    }
+
+    #[test]
+    fn wave2b_prewarm_request_builds_contract_and_stats_json() {
+        use qwen4_server::gpu_engine::PrewarmStats;
+        use qwen4_server::tool_routing::ToolId;
+
+        let raw = br#"{
+            "tool": "planner",
+            "release": "2.0.0",
+            "tenant_id": "acme",
+            "zdr": false,
+            "cache_ttl_secs": 600,
+            "images": ["perence-sha256:0000000000000000000000000000000000000000000000000000000000000000"]
+        }"#;
+        let req: crate::protocol::PrewarmRequest =
+            serde_json::from_slice(raw).expect("parse prewarm body");
+        assert_eq!(req.images.len(), 1);
+        let contract = req.contract([]).expect("contract from body");
+        assert_eq!(contract.tool, ToolId::Planner);
+        assert_eq!(contract.release, "2.0.0");
+        assert_eq!(contract.tenant_id.as_deref(), Some("acme"));
+        assert!(!contract.zdr);
+        assert_eq!(contract.cache_ttl_secs, 600);
+
+        // HTTP headers win over body fields.
+        let overridden = req
+            .contract([("x-perence-tenant-id", "globex")])
+            .expect("header override");
+        assert_eq!(overridden.tenant_id.as_deref(), Some("globex"));
+
+        let zdr_req: crate::protocol::PrewarmRequest =
+            serde_json::from_slice(br#"{"tool": "reviewer", "zdr": true, "cache_ttl_secs": 600}"#)
+                .expect("parse zdr prewarm");
+        let zdr = zdr_req.contract([]).expect("zdr contract");
+        assert!(zdr.zdr);
+        assert_eq!(zdr.cache_ttl_secs, 0);
+
+        let anon: crate::protocol::PrewarmRequest =
+            serde_json::from_slice(b"{}").expect("empty prewarm body");
+        assert!(anon.contract([]).is_none());
+
+        let stats = PrewarmStats {
+            tool_state_ready: true,
+            images_requested: 2,
+            images_already_cached: 1,
+            images_encoded: 1,
+            images_stored: 1,
+            state_ms: 1.5,
+            vision_ms: 20.0,
+        };
+        let json = crate::protocol::prewarm_response_json(&stats, 2, 30.0);
+        assert_eq!(json["l1_state_ready"], true);
+        assert_eq!(json["vision_hits"], 3);
+        assert_eq!(json["vision_encoded"], 1);
+        assert_eq!(json["elapsed_ms"], 30.0);
+        assert_eq!(json["stats"]["images_stored"], 1);
+    }
+
+    #[test]
+    fn wave2b_usage_carries_cached_tokens_reasoning_tokens_and_x_perence() {
+        use qwen4_server::gpu_engine::GenerateSummary;
+        use qwen4_server::telemetry::TurnTrace;
+        use std::sync::Arc;
+
+        let timing = crate::protocol::HttpPrepTiming {
+            recv_us: 1_500,
+            prep_template_us: 2_000,
+            image_prep_us: 3_000,
+            queue_wait_us: 500,
+        };
+        let http = timing.to_http_phase();
+        assert!((http.parse_ms - 1.5).abs() < 1e-9);
+        assert!((http.tokenize_ms - 5.0).abs() < 1e-9);
+        assert!((http.queue_ms - 0.5).abs() < 1e-9);
+
+        let summary = GenerateSummary {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            prefix_reused_tokens: 40,
+            session_cache_reused_tokens: 30,
+            reasoning_tokens: 7,
+            vision_cache_hits: 2,
+            ttft_ms: 12.0,
+            turn_trace: Some(Arc::new(TurnTrace {
+                request_id: "chatcmpl-7".to_string(),
+                completion_tokens: 20,
+                ..TurnTrace::default()
+            })),
+            ..GenerateSummary::default()
+        };
+        let usage = crate::protocol::usage_from_summary(&summary, http);
+        let v = serde_json::to_value(&usage).expect("serialize usage");
+        assert_eq!(v["prompt_tokens"], 100);
+        assert_eq!(v["completion_tokens"], 20);
+        assert_eq!(v["total_tokens"], 120);
+        assert_eq!(v["prompt_tokens_details"]["cached_tokens"], 70);
+        assert_eq!(v["completion_tokens_details"]["reasoning_tokens"], 7);
+        assert_eq!(v["prefix_reused_tokens"], 40);
+        assert_eq!(v["ttft_ms"], 12.0);
+        assert!(v["decode_stats"].is_string());
+        assert_eq!(v["x_perence"]["request_id"], "chatcmpl-7");
+        assert_eq!(v["x_perence"]["http"]["parse_ms"], 1.5);
+        assert_eq!(v["x_perence"]["http"]["queue_ms"], 0.5);
+
+        let no_trace = GenerateSummary {
+            turn_trace: None,
+            ..summary
+        };
+        let v2 = serde_json::to_value(crate::protocol::usage_from_summary(&no_trace, http))
+            .expect("serialize usage without trace");
+        assert!(v2.get("x_perence").is_none());
+        assert_eq!(v2["prompt_tokens_details"]["cached_tokens"], 70);
+
+        let headers = crate::protocol::format_perence_cache_headers(70, 2);
+        assert!(headers.contains("x-perence-cached-tokens: 70\r\n"));
+        assert!(headers.contains("x-perence-vision-cache-hits: 2\r\n"));
+        assert!(crate::protocol::CORS_HEADERS.contains("x-perence-cached-tokens"));
+        assert!(crate::protocol::CORS_HEADERS.contains("x-perence-tenant-id"));
+    }
+
+    #[test]
+    fn wave2b_telemetry_export_never_blocks_when_channel_full() {
+        use qwen4_server::gpu_engine::GenerateSummary;
+
+        assert_eq!(crate::protocol::TELEMETRY_CHANNEL_CAPACITY, 1024);
+        let record = crate::protocol::TurnTelemetryRecord {
+            request_id: "chatcmpl-9".to_string(),
+            finish_reason: "stop",
+            queue_wait_us: 250,
+            summary: GenerateSummary::default(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(crate::protocol::export_turn_telemetry(&tx, record.clone()));
+        // Full channel: the record is dropped immediately instead of stalling the GPU worker.
+        assert!(!crate::protocol::export_turn_telemetry(&tx, record));
+        let got = rx.try_recv().expect("first record delivered");
+        assert_eq!(got.request_id, "chatcmpl-9");
+        assert_eq!(got.queue_wait_us, 250);
+        assert!(rx.try_recv().is_err());
+        crate::protocol::log_turn_telemetry(&got);
+    }
+
+    #[test]
+    fn wave2b_bake_prompt_with_tools_prerendered_is_tokenized_verbatim() {
+        use qwen4_server::qwen4_chat::{
+            ChatEncodeOptions, ChatMessage, Qwen4ChatEncoder, ReasoningEffort, ToolDefinition,
+        };
+
+        let tok = byte_level_test_tokenizer();
+        let sys_prompt = "System prompt: tool-alpha. Return valid JSON.";
+        let tools: Vec<ToolDefinition> = serde_json::from_value(serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "submit_record",
+                "description": "Submit the listing",
+                "parameters": {"type": "object", "properties": {"title": {"type": "string"}}}
+            }
+        }]))
+        .expect("tool definitions");
+        let opts = |add_generation_prompt| ChatEncodeOptions {
+            add_generation_prompt,
+            enable_thinking: Some(true),
+            reasoning_effort: Some("low".to_string()),
+            preserve_thinking: true,
+        };
+
+        // What `bake_perence_states.sh --with-tools DIR` expects on disk: system + tools rendered.
+        let bundle = Qwen4ChatEncoder::encode_segments(
+            &[ChatMessage::system(sys_prompt)],
+            Some(&tools),
+            &opts(false),
+        )
+        .expect("render tool bundle")
+        .render_string();
+        assert!(bundle.starts_with("<|im_start|>"));
+
+        let baked =
+            crate::protocol::encode_bake_state_prompt_tokens(&tok, &bundle, ReasoningEffort::Low)
+                .expect("encode pre-rendered bundle");
+        assert_eq!(baked, tok.tokenize_segment(&bundle, true));
+
+        let live = Qwen4ChatEncoder::encode_segments(
+            &[
+                ChatMessage::system(sys_prompt),
+                ChatMessage::user("Selling a bike"),
+            ],
+            Some(&tools),
+            &opts(true),
+        )
+        .expect("encode live request")
+        .to_tokens(&tok);
+        assert!(
+            live.starts_with(&baked),
+            "pre-rendered tool bundle must be an exact token prefix of the live request"
+        );
+
+        let bare = crate::protocol::encode_bake_state_prompt_tokens(
+            &tok,
+            sys_prompt,
+            ReasoningEffort::Low,
+        )
+        .expect("encode bare system prompt");
+        assert!(
+            baked.len() > bare.len(),
+            "tool bundle must not be re-wrapped"
+        );
+    }
+
+    /// The pre-Wave-3A GPU-thread pipeline (UTF-8 decode -> stop filter -> XML parser, then the
+    /// tail flush), kept here as the reference the off-thread consumer must match exactly.
+    fn reference_gpu_thread_pipeline(
+        tok: &qwen4_server::qwen4_tokenizer::Qwen4Tokenizer,
+        ids: &[i32],
+        stops: Vec<String>,
+        thinking_prefilled_open: bool,
+        tools: &[qwen4_server::qwen4_chat::ToolDefinition],
+        engine_finish_reason: &'static str,
+    ) -> (qwen4_server::qwen4_chat::StreamParseOutput, &'static str) {
+        use qwen4_server::qwen4_chat::{Qwen4ResponseStreamParser, StreamParseOutput};
+        use qwen4_server::qwen4_tokenizer::StreamingUtf8Decoder;
+
+        let mut utf8 = StreamingUtf8Decoder::new(tok);
+        let mut stop = StopSequenceFilter::new(stops);
+        let mut parser = Qwen4ResponseStreamParser::new(thinking_prefilled_open).with_tools(tools);
+        let mut all = StreamParseOutput::default();
+        let absorb = |all: &mut StreamParseOutput, p: StreamParseOutput| {
+            all.reasoning_content.push_str(&p.reasoning_content);
+            all.content.push_str(&p.content);
+            all.tool_calls.extend(p.tool_calls);
+        };
+        for &id in ids {
+            let text = utf8.push_token(id);
+            if text.is_empty() {
+                continue;
+            }
+            let (safe, hit) = stop.push(&text);
+            if !safe.is_empty() {
+                absorb(&mut all, parser.push_text(&safe));
+            }
+            if hit {
+                break;
+            }
+        }
+        let (safe_tail, _) = stop.push(&utf8.finish());
+        let flush = format!("{safe_tail}{}", stop.finish());
+        if !flush.is_empty() {
+            absorb(&mut all, parser.push_text(&flush));
+        }
+        absorb(&mut all, parser.finish());
+        let finish = if !all.tool_calls.is_empty() {
+            "tool_calls"
+        } else if stop.matched() {
+            "stop"
+        } else {
+            engine_finish_reason
+        };
+        (all, finish)
+    }
+
+    /// Feeds `ids` one token at a time (as `StreamEvent::Token` would) and concatenates every
+    /// emitted delta. Tokens keep arriving after `hit_stop`, as they do while the GPU worker
+    /// has not yet observed the shared stop flag.
+    fn run_token_stream_consumer(
+        tok: &qwen4_server::qwen4_tokenizer::Qwen4Tokenizer,
+        ids: &[i32],
+        stops: Vec<String>,
+        thinking_prefilled_open: bool,
+        tools: &[qwen4_server::qwen4_chat::ToolDefinition],
+        engine_finish_reason: &'static str,
+    ) -> (
+        qwen4_server::qwen4_chat::StreamParseOutput,
+        &'static str,
+        Option<usize>,
+    ) {
+        use qwen4_server::qwen4_chat::StreamParseOutput;
+
+        let mut consumer =
+            crate::protocol::TokenStreamConsumer::new(tok, stops, thinking_prefilled_open, tools);
+        let mut all = StreamParseOutput::default();
+        let mut first_stop_at = None;
+        for (i, &id) in ids.iter().enumerate() {
+            let (parsed, hit_stop) = consumer.push_token(id);
+            if hit_stop && first_stop_at.is_none() {
+                first_stop_at = Some(i);
+            }
+            all.reasoning_content.push_str(&parsed.reasoning_content);
+            all.content.push_str(&parsed.content);
+            all.tool_calls.extend(parsed.tool_calls);
+        }
+        let (tail, finish) = consumer.finish(engine_finish_reason);
+        all.reasoning_content.push_str(&tail.reasoning_content);
+        all.content.push_str(&tail.content);
+        all.tool_calls.extend(tail.tool_calls);
+        (all, finish, first_stop_at)
+    }
+
+    fn weather_tools() -> Vec<qwen4_server::qwen4_chat::ToolDefinition> {
+        serde_json::from_value(serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}
+                }
+            }
+        }]))
+        .expect("tool definitions")
+    }
+
+    #[test]
+    fn wave3a_token_stream_consumer_matches_gpu_thread_pipeline_for_thinking_and_tool_calls() {
+        let tok = byte_level_test_tokenizer();
+        let tools = weather_tools();
+        // Byte-level ids split every multi-byte character (é, 日本, 🚲) across several tokens.
+        let generated = "Plan: café 日本 🚲 weather</think>Checking now.\n\
+                         <tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n</parameter>\n\
+                         <parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+        let ids = tok.tokenize_segment(generated, true);
+
+        let (want, want_finish) =
+            reference_gpu_thread_pipeline(&tok, &ids, Vec::new(), true, &tools, "eos");
+        let (got, got_finish, stop_at) =
+            run_token_stream_consumer(&tok, &ids, Vec::new(), true, &tools, "eos");
+
+        assert_eq!(got, want);
+        assert_eq!(got_finish, want_finish);
+        assert_eq!(got_finish, "tool_calls");
+        assert_eq!(stop_at, None);
+        assert_eq!(got.reasoning_content.trim(), "Plan: café 日本 🚲 weather");
+        assert_eq!(got.tool_calls.len(), 1);
+        assert_eq!(got.tool_calls[0].name, "get_weather");
+        assert_eq!(
+            got.tool_calls[0].arguments_json,
+            r#"{"city":"Köln","days":3}"#
+        );
+    }
+
+    #[test]
+    fn wave3a_token_stream_consumer_truncates_at_stop_sequence_and_ignores_late_tokens() {
+        let tok = byte_level_test_tokenizer();
+        let generated = "Answer: naïve 日本語 text Observation: leaked 🚲 tail";
+        let ids = tok.tokenize_segment(generated, true);
+        let stops = vec!["Observation:".to_string()];
+
+        let (want, want_finish) =
+            reference_gpu_thread_pipeline(&tok, &ids, stops.clone(), false, &[], "eos");
+        let (got, got_finish, stop_at) =
+            run_token_stream_consumer(&tok, &ids, stops, false, &[], "eos");
+
+        assert_eq!(got, want);
+        assert_eq!(got_finish, want_finish);
+        assert_eq!(got_finish, "stop");
+        assert_eq!(got.content, "Answer: naïve 日本語 text ");
+        assert!(!got.content.contains("leaked"));
+        // `hit_stop` fires on the token that completes the stop string, so the HTTP task can
+        // raise the shared stop flag right then.
+        let stop_end = generated.find("Observation:").expect("stop") + "Observation:".len();
+        assert_eq!(stop_at, Some(stop_end - 1));
+    }
+
+    #[test]
+    fn wave3a_token_stream_consumer_falls_back_to_engine_finish_reason_and_flushes_tail() {
+        let tok = byte_level_test_tokenizer();
+        let generated = "Partial answer ending in a held stop prefix Obs";
+        let ids = tok.tokenize_segment(generated, true);
+        let stops = vec!["Observation:".to_string()];
+
+        let (want, want_finish) =
+            reference_gpu_thread_pipeline(&tok, &ids, stops.clone(), false, &[], "length");
+        let (got, got_finish, stop_at) =
+            run_token_stream_consumer(&tok, &ids, stops, false, &[], "length");
+
+        assert_eq!(got, want);
+        assert_eq!(got_finish, want_finish);
+        assert_eq!(got_finish, "length");
+        assert_eq!(stop_at, None);
+        // The held `Obs` suffix is released only by the tail flush on `StreamEvent::Done`.
+        assert_eq!(got.content, generated);
+    }
+
+    #[test]
+    fn wave3a_prewarm_request_parses_bake_l1_fields_with_defaults() {
+        let legacy: crate::protocol::PrewarmRequest =
+            serde_json::from_value(serde_json::json!({"tool": "planner"})).expect("legacy body");
+        assert!(!legacy.bake_l1);
+        assert!(legacy.messages.is_empty());
+        assert!(legacy.tools.is_none());
+        assert!(legacy.reasoning_effort.is_none());
+
+        let tok = byte_level_test_tokenizer();
+        assert_eq!(
+            crate::protocol::prepare_prewarm_bake_tokens(&legacy, &tok).expect("no bake"),
+            None
+        );
+
+        let no_messages: crate::protocol::PrewarmRequest =
+            serde_json::from_value(serde_json::json!({"bake_l1": true})).expect("body");
+        assert!(no_messages.bake_l1);
+        assert_eq!(
+            crate::protocol::prepare_prewarm_bake_tokens(&no_messages, &tok).expect("no bake"),
+            None
+        );
+    }
+
+    #[test]
+    fn wave3a_prewarm_bake_tokens_are_exact_prefix_of_live_chat_request_with_tools() {
+        let tok = byte_level_test_tokenizer();
+        let system = "System prompt: tool-alpha. Return valid JSON.";
+        let tools = serde_json::to_value(weather_tools()).expect("tools json");
+
+        let prewarm: crate::protocol::PrewarmRequest = serde_json::from_value(serde_json::json!({
+            "tool": "planner",
+            "bake_l1": true,
+            "messages": [{"role": "system", "content": system}],
+            "tools": tools,
+            "reasoning_effort": "low"
+        }))
+        .expect("prewarm body");
+        let baked = crate::protocol::prepare_prewarm_bake_tokens(&prewarm, &tok)
+            .expect("render bake prefix")
+            .expect("bake_l1 with messages yields tokens");
+
+        // Encode the live request exactly as `handle_chat_completions` does.
+        let live: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "model": "qwen4",
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "Weather in Köln for 3 days?"}
+            ],
+            "tools": tools,
+            "reasoning_effort": "low"
+        }))
+        .expect("live request");
+        let opts = qwen4_server::qwen4_chat::ChatEncodeOptions {
+            add_generation_prompt: true,
+            enable_thinking: live.effective_enable_thinking(),
+            reasoning_effort: live.effective_reasoning_effort(),
+            preserve_thinking: live.effective_preserve_thinking(),
+        };
+        let live_tokens = qwen4_server::qwen4_chat::Qwen4ChatEncoder::encode_segments(
+            &live.messages,
+            live.tools.as_deref(),
+            &opts,
+        )
+        .expect("encode live request")
+        .to_tokens(&tok);
+
+        assert!(baked.len() < live_tokens.len());
+        assert!(
+            live_tokens.starts_with(&baked),
+            "baked L1 prefix must be an exact token prefix of the live chat request"
+        );
+        // The prefix carries the rendered tool definitions and ends on the system turn.
+        let rendered = tok.decode(&baked);
+        assert!(rendered.contains("get_weather"));
+        assert!(rendered.ends_with("<|im_end|>\n"));
+        assert!(!rendered.contains("Köln"));
+    }
+
+    #[test]
+    fn v13_cached_image_placeholder_from_grid_supports_hash_only_refs_without_bytes() {
+        let sha = [0xABu8; 32];
+        let ph = crate::protocol::cached_image_placeholder_from_grid(&sha, (1, 28, 28));
+        assert_eq!(ph.grid_thw, (1, 28, 28));
+        assert_eq!(ph.num_patches, 784);
+        assert_eq!(ph.num_merged_tokens, 196);
+        assert!(ph.patches_f32.is_empty());
+        assert!(ph.rope_cos.is_empty());
+        assert!(ph.rope_sin.is_empty());
     }
 }

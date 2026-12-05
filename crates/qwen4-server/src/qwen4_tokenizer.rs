@@ -25,6 +25,12 @@ pub const NUM_RESERVED_SPECIAL_TOKENS: usize = 276;
 pub const EXPECTED_BASE_VOCAB_SIZE: usize = 248_044;
 /// Expected total Qwen4 vocabulary size (`248_044 + 276 = 248_320`).
 pub const EXPECTED_TOTAL_VOCAB_SIZE: usize = 248_320;
+/// V9 L2-pinned English/JSON LM-head shortlist budget (`24_576` tokens = `26.4 MiB` NVFP4,
+/// fitting inside the 64.0 MiB hardware-pinned RTX 5090 L2 arena alongside 30 MiB SSM +
+/// 3.1 MiB conv + 4.5 MiB MTP).
+pub const L2_PINNED_SHORTLIST_MAX_TOKENS: usize = 24_576;
+/// Extended English/JSON LM-head shortlist budget (`32_768` tokens = `35.2 MiB` NVFP4).
+pub const EXTENDED_SHORTLIST_MAX_TOKENS: usize = 32_768;
 
 /// Key Qwen4 control token IDs from `tokenizer_config.json`.
 pub const ENDOFTEXT_ID: i32 = 248_044;
@@ -396,6 +402,89 @@ impl Qwen4Tokenizer {
     pub fn streaming_decoder(&self) -> StreamingUtf8Decoder<&Self> {
         StreamingUtf8Decoder::new(self)
     }
+
+    /// Builds a sorted, deduplicated token-ID shortlist of at most `max_tokens` entries tailored
+    /// for English + JSON + Latin-1/GBP/EUR/common typography workloads (e.g., `49_152` tokens for
+    /// V7-P3 fast MTP LM-head GEMV).
+    ///
+    /// Always includes all registered special/control tokens (`<|im_end|>`, `<|endoftext|>`,
+    /// `<think>`, `</think>`, etc.), then fills the remaining budget with the lowest-ID
+    /// (highest-frequency) base BPE tokens whose bytes decode as valid UTF-8 restricted to ASCII,
+    /// Latin-1 Supplement (`£`, accented Latin), Euro/common currency (`€`), and standard English
+    /// typography (smart quotes, dashes, ellipsis, bullets).
+    pub fn build_english_json_shortlist(&self, max_tokens: usize) -> Vec<i32> {
+        if max_tokens == 0 {
+            return Vec::new();
+        }
+
+        let mut special_ids: Vec<i32> = self.special_tokens.values().copied().collect();
+        special_ids.sort_unstable();
+        special_ids.dedup();
+        if special_ids.len() >= max_tokens {
+            special_ids.truncate(max_tokens);
+            return special_ids;
+        }
+
+        let remaining = max_tokens - special_ids.len();
+        let mut shortlist = Vec::with_capacity(max_tokens.min(self.total_vocab_size));
+
+        for (id, bytes) in self.base_id_to_bytes.iter().enumerate() {
+            if shortlist.len() >= remaining {
+                break;
+            }
+            if is_english_json_token(bytes) {
+                shortlist.push(id as i32);
+            }
+        }
+
+        shortlist.extend_from_slice(&special_ids);
+        shortlist.sort_unstable();
+        shortlist.dedup();
+        shortlist
+    }
+
+    /// Computes the fraction `[0.0, 1.0]` of `prompt_tokens` present in `shortlist_sorted` using
+    /// `binary_search` (`O(P log N)`), enabling instant automatic fallback to the full 248K LM
+    /// head on multilingual or non-Latin prompts. Returns `1.0` for empty prompts.
+    pub fn prompt_in_shortlist_ratio(
+        &self,
+        prompt_tokens: &[i32],
+        shortlist_sorted: &[i32],
+    ) -> f32 {
+        if prompt_tokens.is_empty() {
+            return 1.0;
+        }
+        let hits = prompt_tokens
+            .iter()
+            .filter(|tok| shortlist_sorted.binary_search(tok).is_ok())
+            .count();
+        (hits as f32) / (prompt_tokens.len() as f32)
+    }
+}
+
+#[inline]
+fn is_english_json_char(c: char) -> bool {
+    c.is_ascii()
+        || ('\u{00A0}'..='\u{00FF}').contains(&c)
+        || ('\u{2010}'..='\u{2027}').contains(&c)
+        || ('\u{2030}'..='\u{203A}').contains(&c)
+        || ('\u{20A0}'..='\u{20CF}').contains(&c)
+        || matches!(
+            c,
+            '\u{2122}' | '\u{2190}'
+                ..='\u{2193}' | '\u{2248}' | '\u{2260}' | '\u{2264}' | '\u{2265}'
+        )
+}
+
+#[inline]
+fn is_english_json_token(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    s.chars().all(is_english_json_char)
 }
 
 /// Incremental UTF-8 decoder that buffers incomplete multi-byte UTF-8 sequences across
@@ -479,7 +568,7 @@ impl<T: Borrow<Qwen4Tokenizer>> StreamingUtf8Decoder<T> {
 }
 
 fn parse_tiktoken_model(contents: &str) -> Result<HashMap<Vec<u8>, i32>> {
-    let mut ranks = HashMap::new();
+    let mut ranks = HashMap::with_capacity(EXPECTED_BASE_VOCAB_SIZE);
     for (line_idx, raw_line) in contents.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -753,5 +842,225 @@ mod tests {
         // Raw non-UTF8 byte tokens decode losslessly via decode_bytes
         let raw_ids = vec![0xFF, 0xFE, i32::from(b'A')];
         assert_eq!(tok.decode_bytes(&raw_ids), vec![0xFF, 0xFE, b'A']);
+    }
+
+    #[test]
+    fn english_json_shortlist_includes_specials_filters_non_latin_and_computes_ratio() {
+        let mut ranks: HashMap<Vec<u8>, i32> = HashMap::new();
+        // Low-ID ASCII, Latin-1/GBP, EUR, smart quotes, CJK, Cyrillic, Emoji, invalid UTF-8 bytes
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], i32::from(b));
+        }
+        ranks.insert("{\"status\":\"ok\"}".as_bytes().to_vec(), 256);
+        ranks.insert("£19.99".as_bytes().to_vec(), 257);
+        ranks.insert("€42.50".as_bytes().to_vec(), 258);
+        ranks.insert("“hello”—’world’".as_bytes().to_vec(), 259);
+        ranks.insert("café".as_bytes().to_vec(), 260);
+        ranks.insert("世界".as_bytes().to_vec(), 261); // CJK -> excluded
+        ranks.insert("привет".as_bytes().to_vec(), 262); // Cyrillic -> excluded
+        ranks.insert("🦀".as_bytes().to_vec(), 263); // Emoji -> excluded
+        ranks.insert(vec![0xFF, 0xFE], 264); // Invalid UTF-8 -> excluded
+        ranks.insert(b"extra_low_priority".to_vec(), 265);
+
+        let mut specials = HashMap::new();
+        specials.insert(ENDOFTEXT_ID, "<|endoftext|>".to_string());
+        specials.insert(IM_START_ID, "<|im_start|>".to_string());
+        specials.insert(IM_END_ID, "<|im_end|>".to_string());
+        specials.insert(248_068, "<think>".to_string());
+        specials.insert(248_069, "</think>".to_string());
+
+        let tok = Qwen4Tokenizer::from_in_memory(ranks, specials).unwrap();
+
+        // Full shortlist covering all English/JSON/Latin-1/EUR/typography base tokens + all specials.
+        let shortlist = tok.build_english_json_shortlist(512);
+        assert!(
+            shortlist.windows(2).all(|w| w[0] < w[1]),
+            "must be strictly sorted & deduped"
+        );
+        // All specials always included
+        for req in [ENDOFTEXT_ID, IM_START_ID, IM_END_ID, 248_068, 248_069] {
+            assert!(
+                shortlist.binary_search(&req).is_ok(),
+                "missing special token {req}"
+            );
+        }
+        // ASCII + GBP + EUR + smart quotes + accented Latin-1 included
+        for inc in [
+            i32::from(b'{'),
+            i32::from(b'A'),
+            256,
+            257,
+            258,
+            259,
+            260,
+            265,
+        ] {
+            assert!(
+                shortlist.binary_search(&inc).is_ok(),
+                "missing English/JSON token {inc}"
+            );
+        }
+        // Raw high bytes (invalid UTF-8 alone), CJK, Cyrillic, Emoji excluded
+        for exc in [0x80_i32, 0xFF_i32, 261, 262, 263, 264] {
+            assert!(
+                shortlist.binary_search(&exc).is_err(),
+                "unexpected non-English token {exc}"
+            );
+        }
+
+        // Budget cap: max_tokens=20 keeps all 5 specials + 15 lowest-ID ASCII base tokens (0..15).
+        let capped = tok.build_english_json_shortlist(20);
+        assert_eq!(capped.len(), 20);
+        for req in [ENDOFTEXT_ID, IM_START_ID, IM_END_ID, 248_068, 248_069] {
+            assert!(capped.binary_search(&req).is_ok());
+        }
+        assert_eq!(&capped[..15], &(0..15).collect::<Vec<i32>>()[..]);
+        assert!(tok.build_english_json_shortlist(0).is_empty());
+
+        // Ratio helper: English/JSON prompt = 1.0, mixed prompt = 0.5, empty prompt = 1.0.
+        assert_eq!(tok.prompt_in_shortlist_ratio(&[], &shortlist), 1.0);
+        let eng_prompt = vec![IM_START_ID, 256, 257, 258, 259, IM_END_ID];
+        assert!((tok.prompt_in_shortlist_ratio(&eng_prompt, &shortlist) - 1.0).abs() < 1e-6);
+        let mixed_prompt = vec![256, 257, 261, 262];
+        assert!((tok.prompt_in_shortlist_ratio(&mixed_prompt, &shortlist) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shortlist_24576_and_32768_preserve_specials_ascii_json_and_high_coverage() {
+        assert_eq!(L2_PINNED_SHORTLIST_MAX_TOKENS, 24_576);
+        assert_eq!(EXTENDED_SHORTLIST_MAX_TOKENS, 32_768);
+
+        let mut ranks: HashMap<Vec<u8>, i32> = HashMap::new();
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], i32::from(b));
+        }
+
+        // Populate 35,000+ base tokens: common English/JSON tokens at low IDs, interleaved with
+        // CJK/non-Latin tokens that must be filtered out, plus lower-frequency English tokens.
+        let mut next_id = 256_i32;
+        for tok_str in [
+            "{\"status\":",
+            "\"ok\"",
+            "\"items\":",
+            "\"total\":",
+            "\"currency\":",
+            "\"GBP\"",
+            "\"EUR\"",
+            "\"USD\"",
+            "true",
+            "false",
+            "null",
+            " the",
+            " and",
+            " of",
+            " to",
+            " in",
+            " is",
+            " for",
+            " with",
+            " price",
+            " £",
+            " €",
+        ] {
+            ranks.insert(tok_str.as_bytes().to_vec(), next_id);
+            next_id += 1;
+        }
+        // Interleave 33,000 English/JSON tokens and 3,000 CJK tokens so both 24,576 and 32,768 hit
+        // their exact budgets after reserving all 276 special slots.
+        let mut cjk_ids = Vec::new();
+        for i in 0..33_000usize {
+            if i % 11 == 0 {
+                let cjk = format!("中{i}");
+                ranks.insert(cjk.into_bytes(), next_id);
+                cjk_ids.push(next_id);
+                next_id += 1;
+            }
+            let eng = format!("tok_{i}");
+            ranks.insert(eng.into_bytes(), next_id);
+            next_id += 1;
+        }
+
+        let special_base = next_id;
+        let mut specials = HashMap::new();
+        let endoftext_id = special_base;
+        let im_start_id = special_base + 1;
+        let im_end_id = special_base + 2;
+        let image_pad_id = special_base + 12;
+        let think_open_id = special_base + 24;
+        let think_close_id = special_base + 25;
+        specials.insert(endoftext_id, "<|endoftext|>".to_string());
+        specials.insert(im_start_id, "<|im_start|>".to_string());
+        specials.insert(im_end_id, "<|im_end|>".to_string());
+        specials.insert(image_pad_id, "<|image_pad|>".to_string());
+        specials.insert(think_open_id, "<think>".to_string());
+        specials.insert(think_close_id, "</think>".to_string());
+
+        let tok = Qwen4Tokenizer::from_in_memory_with_reserved(
+            ranks,
+            specials,
+            NUM_RESERVED_SPECIAL_TOKENS,
+        )
+        .unwrap();
+
+        let sl_24k = tok.build_english_json_shortlist(L2_PINNED_SHORTLIST_MAX_TOKENS);
+        assert_eq!(sl_24k.len(), 24_576);
+        assert!(
+            sl_24k.windows(2).all(|w| w[0] < w[1]),
+            "24,576 shortlist must be strictly sorted and deduplicated"
+        );
+
+        // All 276 special/reserved tokens including <|image_pad|>, <think>, </think>, <|im_end|>.
+        for (&_, &sp_id) in tok.special_tokens() {
+            assert!(
+                sl_24k.binary_search(&sp_id).is_ok(),
+                "24,576 shortlist missing special token {sp_id}"
+            );
+        }
+        for key_sp in [
+            endoftext_id,
+            im_start_id,
+            im_end_id,
+            image_pad_id,
+            think_open_id,
+            think_close_id,
+        ] {
+            assert!(sl_24k.binary_search(&key_sp).is_ok());
+        }
+
+        // All printable ASCII (0x20..=0x7E), whitespace (\t, \n, \r), digits, JSON punctuation.
+        for b in (0x20u8..=0x7Eu8).chain(*b"\t\n\r") {
+            assert!(
+                sl_24k.binary_search(&i32::from(b)).is_ok(),
+                "24,576 shortlist missing ASCII byte {b:#x}"
+            );
+        }
+        for punct in *b"{}[]\":,09" {
+            assert!(sl_24k.binary_search(&i32::from(punct)).is_ok());
+        }
+
+        // Non-Latin CJK tokens must be excluded.
+        for &cid in cjk_ids.iter().take(32) {
+            assert!(sl_24k.binary_search(&cid).is_err());
+        }
+
+        // High coverage on typical English + JSON + special-token prompt.
+        let sample_prompt = "<|im_start|>user\n<|image_pad|>Return {\"status\":\"ok\",\"total\":42,\"currency\":\"GBP\"}<|im_end|><think>done</think>";
+        let encoded = tok.tokenize_segment(sample_prompt, true);
+        let coverage = tok.prompt_in_shortlist_ratio(&encoded, &sl_24k);
+        assert!(
+            coverage >= 0.99,
+            "expected >=99% English+JSON coverage in 24,576 shortlist, got {coverage}"
+        );
+
+        // 32,768 shortlist is also strictly sorted, <= 32,768, and a superset of 24,576.
+        let sl_32k = tok.build_english_json_shortlist(EXTENDED_SHORTLIST_MAX_TOKENS);
+        assert_eq!(sl_32k.len(), 32_768);
+        assert!(sl_32k.windows(2).all(|w| w[0] < w[1]));
+        for &id in &sl_24k {
+            assert!(
+                sl_32k.binary_search(&id).is_ok(),
+                "32,768 shortlist must be a superset of 24,576 shortlist (missing {id})"
+            );
+        }
     }
 }

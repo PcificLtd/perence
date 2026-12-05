@@ -20475,3 +20475,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
     }
     pdl_launch_dependents();
 }
+
+
+// ============================================================================
+// Wave 1 (V25): RTX PRO 6000 Multi-Slot Batched Speculative Decoding (C=1..64)
+// ============================================================================
+#include "qwen4_sm120_pro6000_dflash2.cuh"
+#include "qwen4_sm120_pro6000_verify.cuh"

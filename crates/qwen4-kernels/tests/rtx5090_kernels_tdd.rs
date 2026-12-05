@@ -6538,13 +6538,13 @@ fn tdd_v13_qwen4_sm120_kernels_exist_and_structural_invariants() {
     assert!(pf.contains("cp.async.bulk.prefetch.L2.global"), "cp_async_bulk_prefetch_l2_sm120 must emit cp.async.bulk.prefetch.L2.global");
     assert!(src.matches("cp_async_bulk_prefetch_l2_sm120(").count() >= 3, "prefetch helper must be used");
 
-    // 2. Batched weight-resident hc_down: weights loaded ONCE above the wait, loop over B <= 16.
+    // 2. Batched weight-resident hc_down: weights loaded ONCE above the wait, loop over B <= 64.
     {
         let body = v13_body_of(&src, "void fused_hc_norm_down_nvfp4_batched_v13_sm120(");
         let wait = body.find("pdl_wait_primary();").unwrap();
         assert!(body[..wait].contains("ld_cs_u4("), "hc_down v13 must load its weight row before pdl_wait_primary()");
         assert!(body.contains("for (int b = 0; b < B; ++b)"), "hc_down v13 must loop tokens inside the block");
-        assert!(body.contains("B > 16"), "hc_down v13 must guard B <= 16");
+        assert!(body.contains("B > 64"), "hc_down v13 must guard B <= 64 (MAX_CONCURRENT_SLOTS)");
         assert!(!body.contains("blockIdx.y"), "hc_down v13 must not re-read weights per token via blockIdx.y");
     }
 

@@ -12838,7 +12838,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void fused_hc_norm_down_nvfp4_ba
     int B
 ) {
     const int row = blockIdx.x; // 0..255
-    if (row >= 256 || B <= 0 || B > 16) return;
+    if (row >= 256 || B <= 0 || B > 64) return;
 
     const int tid = threadIdx.x;  // 0..255
     const int warp_id = tid >> 5; // 0..7
@@ -13864,7 +13864,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void full_attn_paged_fp8_decode_
 ) {
     const int qh = blockIdx.x;
     const int c = blockIdx.y;
-    if (qh >= 16 || c >= C || c >= 16) return;
+    if (qh >= 16 || c >= C || c >= 64) return;
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -13993,7 +13993,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void full_attn_prep_mrope_kv_pag
 ) {
     const int qh = blockIdx.x;
     const int c = blockIdx.y;
-    if (qh >= 16 || c >= C || c >= 16) return;
+    if (qh >= 16 || c >= C || c >= 64) return;
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -14136,14 +14136,14 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
     const __nv_bfloat16* __restrict__ dt_bias,         // [32]
     __nv_bfloat16* const* __restrict__ ssm_state_ptrs, // [C] -> [32, 128, 128] bf16
     float* const* __restrict__ conv_state_ptrs,        // [C] -> [8192, 3] f32 shift register
-    unsigned int* __restrict__ conv_tickets,           // [16, 16] zero-initialized, self-resetting
+    unsigned int* __restrict__ conv_tickets,           // [MAX_CONCURRENT_SLOTS, 16] zero-initialized, self-resetting
     float* __restrict__ raw_out,                       // [C, 32, 128] f32
     int C
 ) {
     const int vh = blockIdx.x;
     const int col_tile = blockIdx.y;
     const int c = blockIdx.z;
-    if (vh >= 32 || col_tile >= 8 || c >= C || c >= 16) return;
+    if (vh >= 32 || col_tile >= 8 || c >= C || c >= 64) return;
 
     const int dv_base = col_tile << 4;
     const int kh = vh >> 1;

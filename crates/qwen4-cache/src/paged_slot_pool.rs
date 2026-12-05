@@ -1,4 +1,4 @@
-//! 16-slot continuous-batching pool of paged KV pages and SSM state slots.
+//! 64-slot continuous-batching pool of paged KV pages and SSM state slots.
 //!
 //! Each active request ("slot") owns a page table of physical KV page ids plus one SSM state
 //! slot. Pages are handed out from a shared free list, so two slots never alias a page, and
@@ -8,7 +8,9 @@ use qwen4_core::{FULL_HEAD_DIM, KvCacheDType, NUM_FULL_ATTENTION_LAYERS, NUM_KV_
 use thiserror::Error;
 
 /// Hard cap on concurrently decoding requests.
-pub const MAX_CONCURRENT_SLOTS: usize = 16;
+pub const MAX_CONCURRENT_SLOTS: usize = 64;
+/// SSM slot count sized for RTX 5090 (32 GiB VRAM) deployments.
+pub const RTX5090_DEFAULT_CONCURRENT_SLOTS: usize = 16;
 /// Active-slot count the autoscaler aims for: the top of the `SpecMode::Light` band.
 pub const DEFAULT_AUTOSCALE_TARGET: usize = 8;
 /// Tokens per KV page. Note `qwen4_core::DEFAULT_PAGE_SIZE` (64) is used by `kv_pool`; this pool
@@ -251,7 +253,8 @@ mod tests {
 
     #[test]
     fn page_geometry_matches_core_constants() {
-        assert_eq!(MAX_CONCURRENT_SLOTS, 16);
+        assert_eq!(MAX_CONCURRENT_SLOTS, 64);
+        assert_eq!(RTX5090_DEFAULT_CONCURRENT_SLOTS, 16);
         assert_eq!(DEFAULT_AUTOSCALE_TARGET, 8);
         assert_eq!(KV_PAGE_TOKENS, 16);
         assert_eq!(KV_PAGE_LAYERS, 11);
@@ -348,8 +351,9 @@ mod tests {
     }
 
     #[test]
-    fn caps_at_sixteen_slots_and_switches_spec_modes() {
-        let mut pool = PagedSlotPool::new(KvCacheDType::BF16, 1024, 32).unwrap();
+    fn caps_at_max_concurrent_slots_and_switches_spec_modes() {
+        let mut pool =
+            PagedSlotPool::new(KvCacheDType::BF16, 1024, 2 * MAX_CONCURRENT_SLOTS).unwrap();
         let mut ids = Vec::new();
         for i in 0..MAX_CONCURRENT_SLOTS {
             ids.push(pool.admit(SlotPriority::Background, 16).unwrap());
@@ -365,6 +369,80 @@ mod tests {
             pool.release(id).unwrap();
         }
         assert_eq!(pool.spec_mode(), SpecMode::Full);
+    }
+
+    #[test]
+    fn sixty_four_slots_admit_grow_release_without_aliasing() {
+        let mut pool =
+            PagedSlotPool::new(KvCacheDType::FP8E4M3, 64 * 8, MAX_CONCURRENT_SLOTS).unwrap();
+        let ids: Vec<usize> = (0..64)
+            .map(|_| pool.admit(SlotPriority::Interactive, 17).unwrap())
+            .collect();
+        assert_eq!(pool.active_slots(), 64);
+        for &id in &ids {
+            pool.grow(id, 8 * KV_PAGE_TOKENS).unwrap();
+        }
+        let t = pool.telemetry();
+        assert_eq!((t.kv_pages_used, t.ssm_slots_used), (64 * 8, 64));
+
+        let mut pages: Vec<u32> = ids
+            .iter()
+            .flat_map(|&id| pool.slot(id).unwrap().page_table.clone())
+            .collect();
+        let mut ssm: Vec<u32> = ids
+            .iter()
+            .map(|&id| pool.slot(id).unwrap().ssm_slot_id)
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        ssm.sort_unstable();
+        ssm.dedup();
+        assert_eq!((pages.len(), ssm.len()), (64 * 8, 64));
+
+        assert_eq!(
+            pool.admit(SlotPriority::Interactive, 0),
+            Err(SlotPoolError::OutOfSlots)
+        );
+        for id in ids {
+            pool.release(id).unwrap();
+        }
+        let t = pool.telemetry();
+        assert_eq!(
+            (t.active_slots, t.kv_pages_used, t.ssm_slots_used),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn rtx5090_sixteen_ssm_slots_reject_seventeenth_admit() {
+        let mut pool =
+            PagedSlotPool::new(KvCacheDType::FP8E4M3, 64, RTX5090_DEFAULT_CONCURRENT_SLOTS)
+                .unwrap();
+        for _ in 0..RTX5090_DEFAULT_CONCURRENT_SLOTS {
+            pool.admit(SlotPriority::Background, 1).unwrap();
+        }
+        assert_eq!(
+            pool.admit(SlotPriority::Background, 1),
+            Err(SlotPoolError::OutOfSsmSlots)
+        );
+        assert_eq!(pool.active_slots(), RTX5090_DEFAULT_CONCURRENT_SLOTS);
+    }
+
+    #[test]
+    fn single_slot_grows_to_300k_tokens() {
+        let mut pool = PagedSlotPool::new(KvCacheDType::FP8E4M3, 18_750, 1).unwrap();
+        let a = pool.admit(SlotPriority::Interactive, 1).unwrap();
+        pool.grow(a, 300_000).unwrap();
+        let s = pool.slot(a).unwrap();
+        assert_eq!((s.seq_len, s.page_table.len()), (300_000, 18_750));
+        assert_eq!(pool.telemetry().kv_pages_used, 18_750);
+        assert_eq!(
+            pool.grow(a, 300_001),
+            Err(SlotPoolError::OutOfKvPages {
+                requested: 1,
+                available: 0
+            })
+        );
     }
 
     #[test]

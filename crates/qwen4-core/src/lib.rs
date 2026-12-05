@@ -51,6 +51,14 @@ pub const RTX5090_MAX_PERSISTING_L2_BYTES: usize = 64 * 1024 * 1024;
 pub const RTX5090_SHARED_MEM_PER_SM_BYTES: usize = 100 * 1024;
 pub const RTX5090_VRAM_BYTES: usize = 32 * 1024 * 1024 * 1024;
 
+/// Target RTX PRO 6000 Blackwell (`sm_120a` uncut GB202) hardware constants.
+pub const RTX_PRO_6000_SM_COUNT: usize = 188;
+pub const RTX_PRO_6000_L2_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Safe default ceiling when not queried live via `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`.
+pub const RTX_PRO_6000_MAX_PERSISTING_L2_BYTES: usize = 96 * 1024 * 1024;
+pub const RTX_PRO_6000_SHARED_MEM_PER_SM_BYTES: usize = 100 * 1024;
+pub const RTX_PRO_6000_VRAM_BYTES: usize = 96 * 1024 * 1024 * 1024;
+
 /// Default serving budget for 1P1D Spark deployment.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 300_000;
 pub const DEFAULT_PAGE_SIZE: usize = 64;
@@ -169,6 +177,19 @@ impl HardwareProfile {
             use_cuda_graphs: true,
             pin_ssm_in_l2: true,
         }
+    }
+
+    /// NVIDIA RTX PRO 6000 Blackwell (`sm_120a` uncut GB202, 188 SMs, 128 MiB L2 / 96 MiB default
+    /// persisting ceiling, 96 GiB discrete GDDR7 VRAM).
+    pub fn rtx_pro_6000() -> Self {
+        Self::from_cuda_props(
+            12,
+            0,
+            RTX_PRO_6000_SM_COUNT,
+            RTX_PRO_6000_L2_CACHE_BYTES,
+            RTX_PRO_6000_MAX_PERSISTING_L2_BYTES,
+            false,
+        )
     }
 
     /// Derives a [`HardwareProfile`] dynamically from live CUDA device attributes.
@@ -423,6 +444,45 @@ mod tests {
         assert_eq!(DType::NVFP4.storage_bytes(16), 9);
         assert_eq!(DType::BF16.storage_bytes(16), 32);
         assert_eq!(DType::FP8E4M3.storage_bytes(16), 16);
+    }
+
+    #[test]
+    fn rtx_pro_6000_constants_profile_and_96gb_vram_budget() {
+        assert_eq!(RTX_PRO_6000_SM_COUNT, 188);
+        assert_eq!(RTX_PRO_6000_L2_CACHE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(RTX_PRO_6000_MAX_PERSISTING_L2_BYTES, 96 * 1024 * 1024);
+        assert_eq!(RTX_PRO_6000_SHARED_MEM_PER_SM_BYTES, 100 * 1024);
+        assert_eq!(RTX_PRO_6000_VRAM_BYTES, 96 * 1024 * 1024 * 1024);
+
+        let pro = HardwareProfile::rtx_pro_6000();
+        assert_eq!(
+            pro,
+            HardwareProfile::from_cuda_props(
+                12,
+                0,
+                RTX_PRO_6000_SM_COUNT,
+                RTX_PRO_6000_L2_CACHE_BYTES,
+                RTX_PRO_6000_MAX_PERSISTING_L2_BYTES,
+                false,
+            )
+        );
+        assert_eq!(pro.target_arch, "sm_120a");
+        assert!(!pro.unified_memory);
+        assert_eq!(pro.default_kv_dtype, KvCacheDType::FP8E4M3);
+        assert!(pro.pin_ssm_in_l2);
+
+        // 300K FP8 KV tokens (10 KiB/token) + 64 x 30 MiB SSM slots + 24 GiB model/overhead.
+        let cfg = Qwen4Config::qwen4_35b_a3b();
+        let kv_fp8 = cfg.kv_bytes_per_token() / 2 * DEFAULT_MAX_CONTEXT_TOKENS;
+        assert_eq!(kv_fp8, 3_072_000_000);
+        let ssm = 64 * cfg.ssm_state_bytes_per_slot();
+        assert_eq!(ssm, 64 * 30 * 1024 * 1024);
+        let headroom = 24 * 1024 * 1024 * 1024;
+        let total = kv_fp8 + ssm + headroom;
+        assert!(
+            total < RTX_PRO_6000_VRAM_BYTES / 2,
+            "{total} bytes must fit comfortably"
+        );
     }
 
     #[test]

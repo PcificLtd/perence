@@ -58,6 +58,45 @@ pub fn v9_top8_shared_down_grid_x(_b: i32) -> u32 {
     170
 }
 
+/// SM-count-derived Stage-1 `lm_head` partial counts and MoE prelude grid width. Every Stage-1
+/// launch and its Stage-2 reduce / host readback read the same instance, so the partial counts
+/// always match. At 170 SMs (RTX 5090) every field equals the legacy fixed constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SmGridConfig {
+    pub sm_count: usize,
+    /// Full-vocab `lm_head` Top-K partials (3 blocks/SM, `<= 1024` for the Stage-2 reduces).
+    pub full_lmhead_partials: i32,
+    /// V9 / V16 / V18 shortlist partials (1 block/SM, `<= 256` for the O(1) cursor merge).
+    pub shortlist_v16_partials: i32,
+    /// V21 fast shortlist partials (2 blocks/SM, `<= 1024`).
+    pub shortlist_v21_partials: i32,
+    /// `fused_top8_and_shared_down_v7_sm120` grid (1 block/SM, `>= 16` so shared-down blocks
+    /// remain after the `B` router blocks).
+    pub top8_shared_down_grid_x: u32,
+}
+
+impl SmGridConfig {
+    pub fn for_sm_count(sm_count: usize) -> Self {
+        let sm = sm_count.max(1);
+        Self {
+            sm_count,
+            full_lmhead_partials: (3 * sm).clamp(1, 1024) as i32,
+            shortlist_v16_partials: sm.clamp(1, 256) as i32,
+            shortlist_v21_partials: (2 * sm).clamp(1, 1024) as i32,
+            top8_shared_down_grid_x: sm.max(16) as u32,
+        }
+    }
+
+    /// Stage-1 partials per row the DFlash2 shortlist `lm_head` writes (V21 fast vs V16 / V18).
+    pub fn dflash2_shortlist_stage1_partials(&self, v21_shortlist: bool) -> i32 {
+        if v21_shortlist {
+            self.shortlist_v21_partials
+        } else {
+            self.shortlist_v16_partials
+        }
+    }
+}
+
 /// Total bytes for the V10 contiguous 60 MiB dual-bank L2-pinned GDN SSM pool (`2 * 30 MiB`).
 #[inline]
 pub fn v10_ssm_dual_pool_total_bytes(num_linear_layers: usize, ssm_layer_bytes: usize) -> usize {
@@ -467,6 +506,9 @@ pub struct LiveEngineConfig {
     /// Optional DFlash2 drafter checkpoint directory (`config.json` + `model.safetensors`).
     /// `None` keeps every V13 / V14.1 decode path unchanged.
     pub dflash2_dir: Option<PathBuf>,
+    /// When `true`, `LiveQwen4Engine::load` replaces `max_seq_len` with
+    /// [`vram_capacity_defaults`] of the card's total VRAM (128K on >= 48 GiB, else 64K).
+    pub max_seq_len_auto: bool,
 }
 
 impl Default for LiveEngineConfig {
@@ -494,6 +536,7 @@ impl Default for LiveEngineConfig {
             enable_json_lookahead: true,
             swizzle_nvfp4_scales: false,
             dflash2_dir: None,
+            max_seq_len_auto: false,
         }
     }
 }
@@ -986,7 +1029,7 @@ pub fn select_hc_norm_down_kernel(
 ) -> HcNormDownKernel {
     if !use_sm120 || !shape_ok {
         HcNormDownKernel::Unfused
-    } else if has_v13 && (2..=16).contains(&b) {
+    } else if has_v13 && (2..=64).contains(&b) {
         HcNormDownKernel::V13Batched
     } else if b1_eligible {
         HcNormDownKernel::B1
@@ -1087,6 +1130,65 @@ pub const CONCURRENT_VRAM_HEADROOM_BYTES: usize = 1536 * 1024 * 1024;
 /// Smallest useful per-slot KV share (1,024 tokens).
 pub const MIN_KV_PAGES_PER_SLOT: usize = 64;
 
+/// Cards with at least this much VRAM (`48 GiB`) get the 128K / 64-slot defaults.
+pub const HIGH_VRAM_THRESHOLD_BYTES: usize = 48 * 1024 * 1024 * 1024;
+/// Default context window (`128K`) on high-VRAM cards.
+pub const HIGH_VRAM_DEFAULT_MAX_SEQ_LEN: usize = 131_072;
+/// Default continuous-batching slots on high-VRAM cards.
+pub const HIGH_VRAM_DEFAULT_CONCURRENT_SLOTS: usize =
+    qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+/// KV pages the high-VRAM pool aims for (`49,152 x 16` = 786,432 tokens, ~7.6 GiB FP8).
+pub const HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES: usize = 49_152;
+
+/// Context window and pool sizing defaults for a card's total VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VramCapacityDefaults {
+    pub max_seq_len: usize,
+    pub max_concurrent_slots: usize,
+    pub target_concurrent_kv_pages: usize,
+}
+
+/// `>= 48 GiB` (RTX PRO 6000): 128K context, 64 slots, 49,152 pages. Below (RTX 5090): 64K
+/// context, 16 slots, 20,000 pages.
+pub fn vram_capacity_defaults(total_vram_bytes: usize) -> VramCapacityDefaults {
+    if total_vram_bytes >= HIGH_VRAM_THRESHOLD_BYTES {
+        VramCapacityDefaults {
+            max_seq_len: HIGH_VRAM_DEFAULT_MAX_SEQ_LEN,
+            max_concurrent_slots: HIGH_VRAM_DEFAULT_CONCURRENT_SLOTS,
+            target_concurrent_kv_pages: HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES,
+        }
+    } else {
+        VramCapacityDefaults {
+            max_seq_len: 65_536,
+            max_concurrent_slots: qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS,
+            target_concurrent_kv_pages: TARGET_CONCURRENT_KV_PAGES,
+        }
+    }
+}
+
+/// Hardware and capacity-scaling fields `/debug/profile` reports: SM count, L2 sizes, total
+/// VRAM, the resolved context window, the SM grid, and the continuous-batching pool size
+/// (`0` slots / pages when the pool is not allocated).
+pub fn hardware_scaling_profile_fields(
+    profile: &HardwareProfile,
+    total_vram_bytes: usize,
+    max_seq_len: usize,
+    sm_grid: SmGridConfig,
+    pool: Option<&SlotCapacityPlan>,
+) -> serde_json::Value {
+    const MIB: f64 = 1024.0 * 1024.0;
+    serde_json::json!({
+        "sm_count": profile.sm_count,
+        "l2_cache_mib": profile.l2_cache_bytes as f64 / MIB,
+        "max_persisting_l2_mib": profile.max_persisting_l2_bytes as f64 / MIB,
+        "total_vram_mib": total_vram_bytes as f64 / MIB,
+        "max_seq_len": max_seq_len,
+        "sm_grid": sm_grid,
+        "concurrent_pool_slots": pool.map_or(0, |p| p.slots),
+        "concurrent_pool_kv_pages": pool.map_or(0, |p| p.kv_pages),
+    })
+}
+
 /// VRAM sizing of the continuous-batching pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotCapacityPlan {
@@ -1105,14 +1207,32 @@ pub fn plan_concurrent_slot_capacity(
     kv_dtype: KvCacheDType,
     ssm_slot_bytes: usize,
 ) -> Option<SlotCapacityPlan> {
+    plan_concurrent_slot_capacity_with_limits(
+        free_vram_bytes,
+        kv_dtype,
+        ssm_slot_bytes,
+        qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS,
+        TARGET_CONCURRENT_KV_PAGES,
+    )
+}
+
+/// [`plan_concurrent_slot_capacity`] with explicit limits: at most `max_slots` slots (clamped to
+/// `2..=MAX_CONCURRENT_SLOTS`) and `target_kv_pages` KV pages.
+pub fn plan_concurrent_slot_capacity_with_limits(
+    free_vram_bytes: usize,
+    kv_dtype: KvCacheDType,
+    ssm_slot_bytes: usize,
+    max_slots: usize,
+    target_kv_pages: usize,
+) -> Option<SlotCapacityPlan> {
     let budget = free_vram_bytes.checked_sub(CONCURRENT_VRAM_HEADROOM_BYTES)?;
     let page_bytes = qwen4_cache::paged_slot_pool::kv_page_bytes(kv_dtype);
-    (2..=qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
+    let max_slots = max_slots.clamp(2, qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS);
+    (2..=max_slots)
         .rev()
         .find_map(|slots| {
             let ssm_bytes = slots.checked_mul(ssm_slot_bytes)?;
-            let kv_pages =
-                (budget.checked_sub(ssm_bytes)? / page_bytes).min(TARGET_CONCURRENT_KV_PAGES);
+            let kv_pages = (budget.checked_sub(ssm_bytes)? / page_bytes).min(target_kv_pages);
             (kv_pages >= slots * MIN_KV_PAGES_PER_SLOT).then_some(SlotCapacityPlan {
                 slots,
                 kv_pages,
@@ -1186,6 +1306,14 @@ impl ConcurrentScheduler {
             prefill_chunk: prefill_chunk.max(1),
             next_seq: 0,
         })
+    }
+
+    /// Slots the pool was sized with (the most requests that can be live at once).
+    pub fn capacity_slots(&self) -> usize {
+        self.pool
+            .telemetry()
+            .ssm_slots_total
+            .min(qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
     }
 
     /// Admits a request, reserving KV pages for its prompt. Nothing is reserved on failure.
@@ -1870,7 +1998,6 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     B: ConcurrentSlotBackend,
     F: FnMut() -> Option<ConcurrentJob>,
 {
-    use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
     let mut pending: std::collections::VecDeque<ConcurrentJob> = initial_jobs.into();
     if pending.len() <= 1 {
         match poll_new_jobs() {
@@ -1905,7 +2032,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     }
 
     loop {
-        if live.len() < MAX_CONCURRENT_SLOTS
+        if live.len() < sched.capacity_slots()
             && let Some(job) = poll_new_jobs()
         {
             pending.push_back(job);
@@ -2423,8 +2550,8 @@ fn lock_session_caches(
 /// first (`join`), and dropping the saver joins it, so the next lookup always sees the save.
 #[cfg(any(feature = "cuda", test))]
 /// Maximum number of concurrent background L2 session saves kept in flight before the GPU worker
-/// waits on the oldest save to recycle its pinned buffer (matches `MAX_CONCURRENT_SLOTS = 16`
-/// so a full 16-slot admission burst never stalls on background CPU serialization).
+/// waits on the oldest save to recycle its pinned buffer (matches `MAX_CONCURRENT_SLOTS = 64`
+/// so a full 64-slot admission burst never stalls on background CPU serialization).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) const SESSION_SAVER_MAX_INFLIGHT: usize =
     qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
@@ -7196,6 +7323,10 @@ mod cuda_engine {
         CublasLtMatmulHeuristicResult,
     };
     use super::{
+        SmGridConfig, hardware_scaling_profile_fields, plan_concurrent_slot_capacity_with_limits,
+        vram_capacity_defaults,
+    };
+    use super::{
         PrefixSource, SESSION_SNAPSHOT_TOOL_ID, TRACE_RING_STAMP_BYTES, decode_session_payload,
         decode_turn_gpu_readback, image_hash_positions, mrope_positions,
         parse_fused_stoch_verify_env, select_prefix_source, should_save_session_checkpoint,
@@ -7210,8 +7341,8 @@ mod cuda_engine {
         MAX_DECODE_BATCH, MAX_VERIFY_DRAFTS, MTP_CTRL_BYTES, MTP_CTRL_KV_POS_BYTE_OFF,
         MTP_CTRL_ROPE_POS_BYTE_OFF, MTP_CTRL_TOK_BYTE_OFF, MoeDecodePath, Nvfp4Fp16xCaps,
         Nvfp4Fp16xKernel, PrefillBreakdown, SnapshotCompatCtx, ToolRestoreMode, V9_DMA_RING_SLOTS,
-        V9_LMHEAD_TOPK_BLOCK_THREADS, V9_LMHEAD_TOPK_PARTIALS, V10_SHORTLIST_MAX_TOKENS,
-        V10KernelsLoaded, V11KernelsLoaded, V12_FULL_LMHEAD_TOPK_PARTIALS, VisionSlotSource,
+        V9_LMHEAD_TOPK_BLOCK_THREADS, V10_SHORTLIST_MAX_TOKENS,
+        V10KernelsLoaded, V11KernelsLoaded, VisionSlotSource,
         VramKvPrefixSig, VramToolBankLru, can_use_cublaslt_nvfp4_for_dense,
         can_use_fast_moe_router, can_use_fused_gdn_in_proj_4way,
         can_use_fused_gdn_in_proj_4way_conv, can_use_fused_gdn_norm_gate_out_proj,
@@ -7238,7 +7369,7 @@ mod cuda_engine {
         should_use_v9_gdn_wy_prefill, should_use_v9_moe_tc_prefill, should_use_v9_ple_prefill,
         should_use_v10_lmhead_topk_b2, should_use_v10_mtp_fc_add_hc_b1, should_use_v10_small_n_b2,
         should_use_v11_lmhead_topk_b4, should_use_v11_small_n_b4, sm120_gemv_split_k,
-        snapshot_is_compatible, v9_router_shared_grid_x, v9_top8_shared_down_grid_x,
+        snapshot_is_compatible, v9_router_shared_grid_x, 
         v10_ssm_dual_bank_span, v10_ssm_dual_pool_total_bytes,
     };
     use crate::qwen4_sampler::{SamplingParams, TokenDistribution, TokenSampler};
@@ -7313,7 +7444,7 @@ mod cuda_engine {
         V21_DFLASH2_ATTN_SLIDING_BF16_TC_B8, V21_DFLASH2_CONV_PROJ_GROUPED_CONV,
         V21_HC_DOWN_UP_DONE_BYTES, V21_HC_DOWN_UP_MIX_TC_B8,
         V21_HC_LOW_FP16_BYTES, V21_SHORTLIST_LMHEAD_TOPK_FAST, V21KernelsLoaded, Wave11bKnobs,
-        dflash2_attn_splits, dflash2_shortlist_stage1_partials, should_use_v21_dflash2_attn,
+        dflash2_attn_splits, should_use_v21_dflash2_attn,
         should_use_v21_dflash2_conv_proj, should_use_v21_dflash2_shortlist,
         should_use_v21_hc_down_up_mix, target_hc_component_counts, v21_dflash2_attn_tc_launch,
         v21_dflash2_conv_proj_launch, v21_hc_down_up_mix_launch, v21_profile_fields,
@@ -7336,7 +7467,7 @@ mod cuda_engine {
         HcNormDownKernel, PrewarmStats, PrewarmTask, SlotCapacityPlan, StepPlan,
         V13KernelsLoaded, V13MoePath, bf16_bits_to_f32, build_tool_call_drafter,
         count_reasoning_tokens, vision_embedding_from_f32,
-        l2_pin_mb_after_attempt, parse_moe_expert_major_env, plan_concurrent_slot_capacity,
+        l2_pin_mb_after_attempt, parse_moe_expert_major_env, 
         prewarm_plan, propose_structural_literal, select_hc_norm_down_kernel,
         select_v13_moe_path, should_use_v13_shared_down_prefill,
     };
@@ -7373,8 +7504,6 @@ mod cuda_engine {
     const _: () = assert!(V20_FULL_ATTN_TC_SPLITS as usize == MAX_SPLITKV_SPLITS);
     const ARGMAX_BLOCKS_PER_ROW: i32 = 128;
     const SHORTLIST_ARGMAX_PARTIALS: i32 = 256;
-    const SHORTLIST_LMHEAD_TOPK_PARTIALS: i32 = V9_LMHEAD_TOPK_PARTIALS;
-    const FULL_LMHEAD_TOPK_PARTIALS: i32 = V12_FULL_LMHEAD_TOPK_PARTIALS;
     const LMHEAD_TOPK_MAX_K: usize = 32;
     const ARGMAX_MAX_PARTIALS: usize = 256;
     const SHORTLIST_MAX_TOKENS: usize = V10_SHORTLIST_MAX_TOKENS;
@@ -9443,12 +9572,13 @@ mod cuda_engine {
             tc_gate: V17TcGate,
             use_sm120: bool,
             b: i32,
+            v7_grid_x: u32,
         ) -> (&'a CudaFunction, LaunchDims) {
             match self.fused_top8_and_shared_down_v17_sm120.as_ref() {
                 Some(tc) if should_use_v17_top8_shared_down(tc_gate, use_sm120, b, true) => {
                     (tc, v17_top8_shared_down_launch(b as usize))
                 }
-                _ => (v7, ((v9_top8_shared_down_grid_x(b), 1, 1), (256, 1, 1))),
+                _ => (v7, ((v7_grid_x, 1, 1), (256, 1, 1))),
             }
         }
 
@@ -10883,8 +11013,8 @@ mod cuda_engine {
         // V8-P4 device sampling control + Top-K buffers (100% CUDA Graph safe for T=0.0 & T=0.2!).
         d_sample_f32: DeviceBuffer, // [3] f32: [inv_temp, top_p, min_p]
         d_rng_u32: DeviceBuffer,    // [4] u32: [seed_lo, seed_hi, step, top_k_eff]
-        lmhead_partial_vals: DeviceBuffer, // [MAX_DECODE_BATCH * 510 * 32] f32 (~510 KiB)
-        lmhead_partial_ids: DeviceBuffer, // [MAX_DECODE_BATCH * 510 * 32] i32 (~510 KiB)
+        lmhead_partial_vals: DeviceBuffer, // [MAX_DECODE_BATCH * full_lmhead_partials * 32] f32
+        lmhead_partial_ids: DeviceBuffer, // [MAX_DECODE_BATCH * full_lmhead_partials * 32] i32
         target_topk_ids: DeviceBuffer, // [MAX_DECODE_BATCH * 32] i32 (1 KiB)
         target_topk_probs: DeviceBuffer, // [MAX_DECODE_BATCH * 32] f32 (1 KiB)
         target_topk_lens: DeviceBuffer, // [MAX_DECODE_BATCH] i32 (32 B)
@@ -10907,7 +11037,7 @@ mod cuda_engine {
     }
 
     impl ScratchGpu {
-        fn new(backend: &CudaBackend, max_b: usize) -> Result<Self> {
+        fn new(backend: &CudaBackend, max_b: usize, full_lmhead_partials: usize) -> Result<Self> {
             let max_b = cublaslt_nvfp4_bucket_m(max_b.max(MAX_DECODE_BATCH) as i32) as usize;
             let f = |n: usize| {
                 backend
@@ -11020,12 +11150,8 @@ mod cuda_engine {
                 d_mtp_sync_ctrl: f(DECODE_CTRL_BYTES / 4)?,
                 d_sample_f32: f(GPU_SAMPLE_F32_BYTES / 4)?,
                 d_rng_u32: f(GPU_RNG_U32_BYTES / 4)?,
-                lmhead_partial_vals: f(MAX_DECODE_BATCH
-                    * (FULL_LMHEAD_TOPK_PARTIALS as usize)
-                    * LMHEAD_TOPK_MAX_K)?,
-                lmhead_partial_ids: f(MAX_DECODE_BATCH
-                    * (FULL_LMHEAD_TOPK_PARTIALS as usize)
-                    * LMHEAD_TOPK_MAX_K)?,
+                lmhead_partial_vals: f(MAX_DECODE_BATCH * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
+                lmhead_partial_ids: f(MAX_DECODE_BATCH * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
                 target_topk_ids: f(MAX_DECODE_BATCH * LMHEAD_TOPK_MAX_K)?,
                 target_topk_probs: f(MAX_DECODE_BATCH * LMHEAD_TOPK_MAX_K)?,
                 target_topk_lens: f(MAX_DECODE_BATCH)?,
@@ -12378,7 +12504,7 @@ mod cuda_engine {
         /// `QWEN4_V14_HC_FUSION` (default off): `fused_hc_inject_norm_down_v14_sm120` measured
         /// `+1.33..+4.19 ms` per turn live, so it runs only when opted in.
         v14_hc_fusion: bool,
-        /// Set only by the 16-slot continuous-batching forward: row `c` of the batch is slot `c`'s
+        /// Set only by the multi-slot continuous-batching forward: row `c` of the batch is slot `c`'s
         /// decode token, so the GDN and attention cores read per-slot state instead of one sequence.
         multi_slot: Option<MultiSlotLayer>,
         /// DFlash2 `taps_bf16` base, `0` when DFlash2 is not loaded (then no tap launches) or
@@ -12426,6 +12552,9 @@ mod cuda_engine {
         hc_low_fp16: u64,
         /// `[18]` u32 V21 fused HC arrival counters (zeroed once, self-resetting).
         hc_down_up_done: u64,
+        /// SM-derived Stage-1 `lm_head` partial counts shared by every Stage-1 launch and its
+        /// Stage-2 reduce.
+        sm_grid: SmGridConfig,
     }
 
     impl DenseCtx<'_> {
@@ -15337,6 +15466,12 @@ mod cuda_engine {
         Ok(())
     }
 
+    /// Replaces a Stage-1 launch's grid width with `partials` (one block per partial).
+    fn with_grid_x(dims: LaunchDims, partials: i32) -> LaunchDims {
+        let ((_, gy, gz), block) = dims;
+        ((partials as u32, gy, gz), block)
+    }
+
     /// V8-P4: Fused persistent NVFP4 `lm_head` + Stage-1 Top-K (`top_k = 1` greedy or `32`
     /// stochastic) for `B = 1..=8`: stages `X_fp16` once in 32 KiB SMEM and writes ZERO 4-8 MB logits!
     fn dispatch_fused_lmhead_topk(
@@ -15358,10 +15493,11 @@ mod cuda_engine {
         let v19_topk_fn = ctx.k.gemv_nvfp4_lmhead_topk_fast_v19_sm120.as_ref().filter(|_| {
             should_use_v19_lmhead_fast(ctx.v19, ctx.use_sm120, b, top_k, v18_topk_fn.is_some(), true)
         });
+        let partials = ctx.sm_grid.full_lmhead_partials;
         let (topk_fn_opt, (topk_grid, topk_block)) = if let Some(v18) = v18_topk_fn {
-            (Some(v18), v18_lmhead_topk_launch())
+            (Some(v18), with_grid_x(v18_lmhead_topk_launch(), partials))
         } else if let Some(v19) = v19_topk_fn {
-            (Some(v19), v19_lmhead_topk_fast_launch())
+            (Some(v19), with_grid_x(v19_lmhead_topk_fast_launch(), partials))
         } else {
             let legacy =
                 if should_use_v10_lmhead_topk_b2(b, ctx.k.gemv_nvfp4_lmhead_topk_b2_sm120.is_some()) {
@@ -15377,7 +15513,7 @@ mod cuda_engine {
             (
                 legacy,
                 (
-                    (FULL_LMHEAD_TOPK_PARTIALS as u32, 1, 1),
+                    (partials as u32, 1, 1),
                     (V9_LMHEAD_TOPK_BLOCK_THREADS, 1, 1),
                 ),
             )
@@ -15415,7 +15551,7 @@ mod cuda_engine {
         let mut p_pvals = s.lmhead_partial_vals.device_ptr();
         let mut p_pids = s.lmhead_partial_ids.device_ptr();
         // SAFETY: Kernel arguments match `gemv_nvfp4_lmhead_topk_batched_sm120` and its V18
-        // tensor-core / V19 fast variants (10 args); all write `FULL_LMHEAD_TOPK_PARTIALS`
+        // tensor-core / V19 fast variants (10 args); all write `ctx.sm_grid.full_lmhead_partials`
         // partials per row.
         unsafe {
             let mut args: [*mut c_void; 10] = [
@@ -15506,7 +15642,7 @@ mod cuda_engine {
             ];
             launch_pdl_if_supported(
                 short_fn,
-                (SHORTLIST_LMHEAD_TOPK_PARTIALS as u32, 1, 1),
+                (ctx.sm_grid.shortlist_v16_partials as u32, 1, 1),
                 (V9_LMHEAD_TOPK_BLOCK_THREADS, 1, 1),
                 0,
                 ctx.stream,
@@ -15519,7 +15655,8 @@ mod cuda_engine {
 
     /// V16: L2-resident 32K shortlist NVFP4 `lm_head` + Stage-1 Top-K for `B <= 8` rows (the
     /// DFlash2 draft block) for `gpu_topk_softmax_filter_reduce`. Returns the Stage-1 partials
-    /// per row it wrote (340 for the V21 fast kernel, else 170), or `None` when not eligible.
+    /// per row it wrote (`sm_grid.shortlist_v21_partials` for the V21 fast kernel, else
+    /// `sm_grid.shortlist_v16_partials`), or `None` when not eligible.
     fn dispatch_shortlist_lmhead_topk_b8(
         ctx: &DenseCtx<'_>,
         lm_head: &DenseWeight,
@@ -15574,10 +15711,12 @@ mod cuda_engine {
             }
             _ => (short_fn, v16_shortlist_lmhead_launch()),
         };
+        let partials = ctx.sm_grid.dflash2_shortlist_stage1_partials(v21.is_some());
+        let dims = with_grid_x(dims, partials);
         // SAFETY: Kernel arguments match `gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120`, its
         // V18 tensor-core variant and the V21 fast variant (11 args). V16 / V18 write
-        // `V16_SHORTLIST_LMHEAD_PARTIALS` partials per row, V21 `V21_SHORTLIST_LMHEAD_PARTIALS`;
-        // `lmhead_partial_*` hold `FULL_LMHEAD_TOPK_PARTIALS` (510) per row.
+        // `sm_grid.shortlist_v16_partials` partials per row, V21 `sm_grid.shortlist_v21_partials`;
+        // `lmhead_partial_*` hold `sm_grid.full_lmhead_partials` (>= both) per row.
         unsafe {
             let mut args: [*mut c_void; 11] = [
                 (&mut wp as *mut u64).cast(),
@@ -15602,7 +15741,7 @@ mod cuda_engine {
                 &mut args,
             )?;
         }
-        Ok(Some(dflash2_shortlist_stage1_partials(v21.is_some())))
+        Ok(Some(partials))
     }
 
     /// V8-P4: Stage-2 exact Top-K merge + `inv_temp` softmax + `min_p` + `top_p` nucleus filter +
@@ -15715,7 +15854,7 @@ mod cuda_engine {
         Ok(())
     }
 
-    /// V13-5: one-block fused 510-partial top-32 reduce + T softmax + top-k/top-p filter +
+    /// V13-5: one-block fused `sm_grid.full_lmhead_partials` top-32 reduce + T softmax + top-k/top-p filter +
     /// lossless stochastic verify for `b = k_drafts + 1 <= 8`, writing the same target top-32
     /// buffers and accepted ids as `gpu_topk_softmax_filter_reduce` + `gpu_mtp_stochastic_verify`.
     fn dispatch_fused_stoch_reduce_verify(
@@ -15726,7 +15865,7 @@ mod cuda_engine {
     ) -> Result<()> {
         let mut p_pvals = s.lmhead_partial_vals.device_ptr();
         let mut p_pids = s.lmhead_partial_ids.device_ptr();
-        let mut num_partials = FULL_LMHEAD_TOPK_PARTIALS;
+        let mut num_partials = ctx.sm_grid.full_lmhead_partials;
         let mut ptk = LMHEAD_TOPK_MAX_K as i32;
         let mut p_sf32 = s.d_sample_f32.device_ptr();
         let mut p_ru32 = s.d_rng_u32.device_ptr();
@@ -18218,7 +18357,13 @@ mod cuda_engine {
             let mut p_sho = shared_dst_ptr;
             if let Some(ref fused_v7_fn) = k.fused_top8_and_shared_down_v7_sm120 {
                 let (fused_fn, (grid, block)) =
-                    k.top8_and_shared_down_launch(fused_v7_fn, ctx.v17_gate(), ctx.use_sm120, b);
+                    k.top8_and_shared_down_launch(
+                        fused_v7_fn,
+                        ctx.v17_gate(),
+                        ctx.use_sm120,
+                        b,
+                        ctx.sm_grid.top8_shared_down_grid_x,
+                    );
                 // SAFETY: Kernel arguments match `fused_top8_and_shared_down_v7_sm120` and its V17
                 // variant (11 args).
                 unsafe {
@@ -19695,6 +19840,10 @@ mod cuda_engine {
     pub struct LiveQwen4Engine {
         config: LiveEngineConfig,
         hardware_profile: HardwareProfile,
+        /// `lm_head` partial counts and MoE prelude grid derived from `hardware_profile.sm_count`.
+        sm_grid: SmGridConfig,
+        /// Total device VRAM (`cuMemGetInfo`), which picks the context / pool defaults.
+        total_vram_bytes: usize,
         kv_cache_dtype: KvCacheDType,
         max_prefill_chunk: usize,
         max_prose_drafts: usize,
@@ -19951,7 +20100,7 @@ mod cuda_engine {
         Ok(Some(GpuTraceRing { ring, round_ptr }))
     }
 
-    /// 16-slot continuous-batching state: the slot scheduler plus its paged FP8/BF16 KV pool and
+    /// Continuous-batching state (up to 64 slots): the slot scheduler plus its paged FP8/BF16 KV pool and
     /// per-slot SSM/conv state, allocated only when [`LiveQwen4Engine::enable_concurrent_batching`]
     /// finds enough free VRAM.
     struct ConcurrentBatching {
@@ -19975,32 +20124,32 @@ mod cuda_engine {
     struct ConcurrentGpuPool {
         kv_layers: Vec<PagedKvLayer>,
         slot_state: DeviceBuffer,
-        /// `[30, 16]` u64: row `c` of GDN layer `lin` -> that row's slot SSM state.
+        /// `[30, 64]` u64: row `c` of GDN layer `lin` -> that row's slot SSM state.
         ssm_ptr_tables: DeviceBuffer,
-        /// `[30, 16]` u64: row `c` of GDN layer `lin` -> that row's slot conv state.
+        /// `[30, 64]` u64: row `c` of GDN layer `lin` -> that row's slot conv state.
         conv_ptr_tables: DeviceBuffer,
-        /// `[16, 16]` u32 last-reader tickets of `gdn_decode_multi_slot_v13_sm120` (self-resetting).
+        /// `[64, 16]` u32 last-reader tickets of `gdn_decode_multi_slot_v13_sm120` (self-resetting).
         conv_tickets: DeviceBuffer,
-        /// `[16, max_pages_per_seq]` i32 page table per batch row.
+        /// `[64, max_pages_per_seq]` i32 page table per batch row.
         page_tables: DeviceBuffer,
-        /// `[16]` i32 KV rows per batch row (including this step's token).
+        /// `[64]` i32 KV rows per batch row (including this step's token).
         seq_lens: DeviceBuffer,
         max_pages_per_seq: usize,
         /// Slot of each batch row the pointer tables were last built for.
         row_slots: Vec<usize>,
         /// Page table last uploaded for each batch row.
         row_tables: Vec<Vec<u32>>,
-        /// `C`-slot decode graphs (`C = 2..=16`), captured lazily on the first `C`-row step.
+        /// `C`-slot decode graphs (`C = 2..=64`), captured lazily on the first `C`-row step.
         decode_graphs: HashMap<usize, ConcurrentDecodeGraph>,
         /// Buckets whose capture failed; they keep the eager path.
         graph_failed: HashSet<usize>,
-        /// `[16]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
-        /// (uploaded each step, <= 128 bytes; captured graphs read it at a fixed address).
+        /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
+        /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
         ple_conv_ptrs: DeviceBuffer,
         /// Pinned readback of the GPU-reduced `lm_head`: `[8, 32]` ids, `[8, 32]` probs, `[8]` lens.
         topk_readback: PinnedHostBuffer,
-        /// Pinned per-step control staging: `[0..64)` toks, `[64..128)` pos, `[128..192)` lens,
-        /// `[192..320)` ple_conv_ptrs (320 bytes total, avoids 6 pageable HtoD copies per tick).
+        /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
+        /// `[768..1280)` ple_conv_ptrs (1,280 bytes total, avoids 6 pageable HtoD copies per tick).
         step_ctrl_pinned: PinnedHostBuffer,
     }
 
@@ -20391,6 +20540,12 @@ mod cuda_engine {
             let hardware_profile = props.hardware_profile();
             let resolved = config.resolve_runtime_settings(&hardware_profile);
             let mem_ops = CudaMemOps::load()?;
+            // Total VRAM picks the context default before any KV cache is sized from it.
+            let (_, total_vram_bytes) = mem_ops.mem_get_info()?;
+            if config.max_seq_len_auto {
+                config.max_seq_len = vram_capacity_defaults(total_vram_bytes).max_seq_len;
+            }
+            let sm_grid = SmGridConfig::for_sm_count(hardware_profile.sm_count);
             let kernels = Kernels::load(&backend, &config.cubin_path)?;
             let kv_cache_dtype = if resolved.kv_cache_dtype == KvCacheDType::FP8E4M3
                 && !kernels.supports_fp8_kv()
@@ -21156,7 +21311,8 @@ mod cuda_engine {
                 None
             };
 
-            let scratch = ScratchGpu::new(&backend, max_prefill_chunk)?;
+            let scratch =
+                ScratchGpu::new(&backend, max_prefill_chunk, sm_grid.full_lmhead_partials as usize)?;
 
             // V10: Pin BOTH ping-pong SSM banks (60 MiB contiguous `ssm_pool_dual`) inside RTX 5090's
             // 64 MiB persisting L2 window so `ReplaySSM` + ping-pong reads hit L2; fall back to 8 MiB
@@ -21426,6 +21582,8 @@ mod cuda_engine {
             let mut engine = Self {
                 config,
                 hardware_profile,
+                sm_grid,
+                total_vram_bytes,
                 kv_cache_dtype,
                 max_prefill_chunk,
                 max_prose_drafts,
@@ -22169,11 +22327,22 @@ mod cuda_engine {
                 && self.linear_layer_indices.iter().flatten().count() == CONCURRENT_GDN_LAYERS
         }
 
-        /// Sizes and allocates the 16-slot paged KV pool (10 layers x K / V pages + scales) and
-        /// per-slot SSM / conv / PLE state from free VRAM (see [`plan_concurrent_slot_capacity`]).
-        /// Returns `None`, allocating nothing, when fewer than two slots fit or the engine cannot
-        /// decode slots together (see `concurrent_decode_supported`). Idempotent.
+        /// [`Self::enable_concurrent_batching_with_max_slots`] with the VRAM-derived slot count.
         pub fn enable_concurrent_batching(&mut self) -> Result<Option<SlotCapacityPlan>> {
+            self.enable_concurrent_batching_with_max_slots(None)
+        }
+
+        /// Sizes and allocates the paged KV pool (10 layers x K / V pages + scales) and per-slot
+        /// SSM / conv / PLE state from free VRAM (see [`plan_concurrent_slot_capacity_with_limits`]):
+        /// up to 16 slots / 20,000 pages below 48 GiB total VRAM, 64 slots / 49,152 pages at or
+        /// above it (see [`vram_capacity_defaults`]). `max_slots_override` replaces the slot cap
+        /// (capped to `MAX_CONCURRENT_SLOTS`). Returns `None`, allocating nothing, when fewer than
+        /// two slots fit or the engine cannot decode slots together (see
+        /// `concurrent_decode_supported`). Idempotent.
+        pub fn enable_concurrent_batching_with_max_slots(
+            &mut self,
+            max_slots_override: Option<usize>,
+        ) -> Result<Option<SlotCapacityPlan>> {
             if let Some(ref cb) = self.concurrent {
                 return Ok(Some(cb.plan));
             }
@@ -22182,9 +22351,18 @@ mod cuda_engine {
             }
             self.backend.make_current()?;
             let (free, _) = self.mem_ops.mem_get_info()?;
-            let Some(plan) =
-                plan_concurrent_slot_capacity(free, self.kv_cache_dtype, CONCURRENT_SLOT_STATE_BYTES)
-            else {
+            let defaults = vram_capacity_defaults(self.total_vram_bytes);
+            let max_slots = max_slots_override
+                .map_or(defaults.max_concurrent_slots, |n| {
+                    n.min(qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
+                });
+            let Some(plan) = plan_concurrent_slot_capacity_with_limits(
+                free,
+                self.kv_cache_dtype,
+                CONCURRENT_SLOT_STATE_BYTES,
+                max_slots,
+                defaults.target_concurrent_kv_pages,
+            ) else {
                 return Ok(None);
             };
             let pool = ConcurrentGpuPool::alloc(&self.backend, &plan, self.config.max_seq_len)?;
@@ -22211,7 +22389,7 @@ mod cuda_engine {
 
         /// Serves `initial_jobs` plus whatever `poll_new_jobs` returns until both run dry. One
         /// job with nothing else waiting takes the single-stream path (CUDA Graph, tool grammar,
-        /// MTP, suffix drafting); otherwise up to 16 jobs decode together, one batched forward
+        /// MTP, suffix drafting); otherwise up to the pool's slot count of jobs decode together, one batched forward
         /// pass per step, with new arrivals admitted between steps (see
         /// [`Self::enable_concurrent_batching`]; without it jobs run one after another).
         pub fn run_concurrent_batch<F>(&mut self, initial_jobs: Vec<ConcurrentJob>, poll_new_jobs: F)
@@ -22637,7 +22815,7 @@ mod cuda_engine {
             };
 
             // 6. Fused NVFP4 lm_head top-32 per <= 8-row chunk (eager: the chunks reuse one
-            // partials buffer). The `[n, 510, 32]` partials are merged to `[n, 32]` on the GPU
+            // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
             // (2 KiB pinned readback instead of 1 MiB pageable) unless a row uses the
             // repetition penalty, which needs raw logits; then sampled per slot on the host.
             let gpu_reduce = self.kernels.gpu_topk_softmax_filter_reduce.is_some()
@@ -22647,7 +22825,7 @@ mod cuda_engine {
             }
             let ctx = self.dense_ctx();
             let x_f32 = self.scratch.x_in.device_ptr();
-            let partials = FULL_LMHEAD_TOPK_PARTIALS as usize * LMHEAD_TOPK_MAX_K;
+            let partials = ctx.sm_grid.full_lmhead_partials as usize * LMHEAD_TOPK_MAX_K;
             let mut next = Vec::with_capacity(c);
             for r0 in (0..c).step_by(MAX_DECODE_BATCH) {
                 let n = (c - r0).min(MAX_DECODE_BATCH);
@@ -22669,7 +22847,7 @@ mod cuda_engine {
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
                         &self.scratch,
-                        FULL_LMHEAD_TOPK_PARTIALS,
+                        ctx.sm_grid.full_lmhead_partials,
                         K as i32,
                         0,
                         (
@@ -23781,6 +23959,7 @@ mod cuda_engine {
                 v21_dflash2_conv: self.v21_dflash2_conv,
                 hc_low_fp16: self.scratch.hc_low_fp16.device_ptr(),
                 hc_down_up_done: self.scratch.hc_down_up_done.device_ptr(),
+                sm_grid: self.sm_grid,
             }
         }
 
@@ -24031,7 +24210,7 @@ mod cuda_engine {
                             dispatch_topk_softmax_filter_reduce(
                                 &ctx,
                                 &self.scratch,
-                                FULL_LMHEAD_TOPK_PARTIALS,
+                                ctx.sm_grid.full_lmhead_partials,
                                 1,
                                 0,
                                 (
@@ -24404,9 +24583,9 @@ mod cuda_engine {
                     }
                 }
                 let num_partials = if used_short_topk {
-                    SHORTLIST_LMHEAD_TOPK_PARTIALS
+                    ctx.sm_grid.shortlist_v16_partials
                 } else {
-                    FULL_LMHEAD_TOPK_PARTIALS
+                    ctx.sm_grid.full_lmhead_partials
                 };
                 dispatch_topk_softmax_filter_reduce(
                     ctx,
@@ -25236,7 +25415,7 @@ mod cuda_engine {
             dispatch_topk_softmax_filter_reduce(
                 ctx,
                 &self.scratch,
-                FULL_LMHEAD_TOPK_PARTIALS,
+                ctx.sm_grid.full_lmhead_partials,
                 LMHEAD_TOPK_MAX_K as i32,
                 0,
                 (
@@ -25767,7 +25946,7 @@ mod cuda_engine {
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
                         &self.scratch,
-                        FULL_LMHEAD_TOPK_PARTIALS,
+                        ctx.sm_grid.full_lmhead_partials,
                         top_k,
                         0,
                         (
@@ -26079,9 +26258,9 @@ mod cuda_engine {
                         }
                     }
                     let num_partials = if used_short {
-                        SHORTLIST_LMHEAD_TOPK_PARTIALS
+                        ctx.sm_grid.shortlist_v16_partials
                     } else {
-                        FULL_LMHEAD_TOPK_PARTIALS
+                        ctx.sm_grid.full_lmhead_partials
                     };
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
@@ -28885,7 +29064,14 @@ mod cuda_engine {
                             .is_some_and(|d| d.ingest_graphs.iter().all(Option::is_some)),
                 );
                 let engram_warm = self.engram_warm_status.lock().ok().and_then(|g| *g);
-                Ok(serde_json::json!({
+                let scaling = hardware_scaling_profile_fields(
+                    &self.hardware_profile,
+                    self.total_vram_bytes,
+                    self.config.max_seq_len,
+                    self.sm_grid,
+                    self.concurrent.as_ref().map(|c| &c.plan),
+                );
+                let mut profile = serde_json::json!({
                     "kv_pos": kv_pos,
                     "hardware": {
                         "arch": self.hardware_profile.target_arch,
@@ -28938,7 +29124,11 @@ mod cuda_engine {
                     "dflash2_ingest_fc_us": v22_fields["dflash2_ingest_fc_us"],
                     "dflash2_fc_fp8": v22_fields["dflash2_fc_fp8"],
                     "dflash2_ingest_graph": v22_fields["dflash2_ingest_graph"],
-                }))
+                });
+                if let (Some(out), serde_json::Value::Object(fields)) = (profile.as_object_mut(), scaling) {
+                    out.extend(fields);
+                }
+                Ok(profile)
             })();
 
             // Always restore clean request state so live inference is completely unaffected.
@@ -30013,7 +30203,13 @@ mod cuda_engine {
                 k.fused_top8_and_shared_down_v7_sm120.as_ref(),
             ) {
                 let (fused_fn, (grid, block)) =
-                    k.top8_and_shared_down_launch(fused_v7_fn, ctx.v17_gate(), ctx.use_sm120, b);
+                    k.top8_and_shared_down_launch(
+                        fused_v7_fn,
+                        ctx.v17_gate(),
+                        ctx.use_sm120,
+                        b,
+                        ctx.sm_grid.top8_shared_down_grid_x,
+                    );
                 Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                     let mut p_rl = s.router_logits.device_ptr();
                     let mut p_ids = s.topk_ids.device_ptr();
@@ -30354,7 +30550,7 @@ mod cuda_engine {
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
                         s,
-                        FULL_LMHEAD_TOPK_PARTIALS,
+                        ctx.sm_grid.full_lmhead_partials,
                         1,
                         0,
                         reduce_out,
@@ -30376,7 +30572,7 @@ mod cuda_engine {
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
                         s,
-                        FULL_LMHEAD_TOPK_PARTIALS,
+                        ctx.sm_grid.full_lmhead_partials,
                         LMHEAD_TOPK_MAX_K as i32,
                         0,
                         reduce_out,
@@ -30917,7 +31113,7 @@ mod cuda_engine {
                 )? {
                     bail!("DFlash2 needs the NVFP4 lm_head Top-K kernel");
                 }
-                FULL_LMHEAD_TOPK_PARTIALS
+                ctx.sm_grid.full_lmhead_partials
             })
         }
 
@@ -33677,19 +33873,21 @@ mod tests {
     }
 
     #[test]
-    fn wave2a_hc_norm_down_uses_v13_batched_for_b_2_to_16() {
+    fn wave2a_hc_norm_down_uses_v13_batched_for_b_2_to_64() {
         use HcNormDownKernel::*;
         assert_eq!(select_hc_norm_down_kernel(true, 1, true, true, true), B1);
         assert_eq!(
             select_hc_norm_down_kernel(true, 2, true, true, true),
             V13Batched
         );
+        for b in [16, 17, 32, 64] {
+            assert_eq!(
+                select_hc_norm_down_kernel(true, b, true, false, true),
+                V13Batched
+            );
+        }
         assert_eq!(
-            select_hc_norm_down_kernel(true, 16, true, false, true),
-            V13Batched
-        );
-        assert_eq!(
-            select_hc_norm_down_kernel(true, 17, true, false, true),
+            select_hc_norm_down_kernel(true, 65, true, false, true),
             Unfused
         );
         // Old cubin: V12 B1 kernel for 2..=4, unfused beyond.
@@ -33906,9 +34104,10 @@ mod tests {
             .map(|i| s.admit(i, SlotPriority::Background, 40, 3).expect("admit"))
             .collect();
         assert_eq!(s.active_slots(), 16);
+        // The 16-slot (RTX 5090) pool runs out of SSM slots before the 64-slot hard cap.
         assert_eq!(
             s.admit(99, SlotPriority::Interactive, 10, 1),
-            Err(SlotPoolError::OutOfSlots)
+            Err(SlotPoolError::OutOfSsmSlots)
         );
         let used = s.telemetry().kv_pages_used;
         assert_eq!(used, 16 * 3);
@@ -35347,12 +35546,12 @@ mod tests {
     }
 
     #[test]
-    fn wave3b_concurrent_graph_buckets_cover_c1_to_c16_and_recapture_on_slot_change() {
+    fn wave3b_concurrent_graph_buckets_cover_c1_to_c64_and_recapture_on_slot_change() {
         assert_eq!(concurrent_graph_bucket(0, true, true), None);
-        for c in 1..=16 {
+        for c in 1..=64 {
             assert_eq!(concurrent_graph_bucket(c, true, true), Some(c));
         }
-        assert_eq!(concurrent_graph_bucket(17, true, true), None);
+        assert_eq!(concurrent_graph_bucket(65, true, true), None);
         assert_eq!(concurrent_graph_bucket(8, false, true), None);
         assert_eq!(concurrent_graph_bucket(8, true, false), None);
         // Per-row PLE conv pointers are kernel arguments, so a remapped batch needs a new graph.
@@ -35511,7 +35710,7 @@ mod tests {
         assert!(concurrent_graph_reusable(&[1, 2], &[1, 2], false));
         assert!(!concurrent_graph_reusable(&[1, 2], &[2, 1], false));
         assert!(concurrent_graph_reusable(&[], &[], false));
-        assert_eq!(CONCURRENT_PLE_PTR_TABLE_BYTES, 16 * 8);
+        assert_eq!(CONCURRENT_PLE_PTR_TABLE_BYTES, 64 * 8);
     }
 
     #[test]
@@ -38231,5 +38430,223 @@ mod tests {
         assert!(err2.contains("injected promotion error"), "{err2}");
         assert!(!sched3.has_active_slots());
         assert_eq!(sched3.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn wave0b_sm_grid_config_scales_partials_with_sm_count() {
+        let rtx5090 = SmGridConfig::for_sm_count(170);
+        assert_eq!(
+            rtx5090,
+            SmGridConfig {
+                sm_count: 170,
+                full_lmhead_partials: 510,
+                shortlist_v16_partials: 170,
+                shortlist_v21_partials: 340,
+                top8_shared_down_grid_x: 170,
+            }
+        );
+        // RTX 5090 grids equal the legacy constants exactly.
+        assert_eq!(rtx5090.full_lmhead_partials, V12_FULL_LMHEAD_TOPK_PARTIALS);
+        assert_eq!(rtx5090.shortlist_v16_partials, V9_LMHEAD_TOPK_PARTIALS);
+        assert_eq!(rtx5090.shortlist_v16_partials, V16_SHORTLIST_LMHEAD_PARTIALS as i32);
+        assert_eq!(rtx5090.shortlist_v21_partials, V21_SHORTLIST_LMHEAD_PARTIALS as i32);
+        assert_eq!(rtx5090.top8_shared_down_grid_x, v9_top8_shared_down_grid_x(8));
+        for v21 in [false, true] {
+            assert_eq!(
+                rtx5090.dflash2_shortlist_stage1_partials(v21),
+                dflash2_shortlist_stage1_partials(v21)
+            );
+        }
+
+        let pro6000 = SmGridConfig::for_sm_count(188);
+        assert_eq!(pro6000.full_lmhead_partials, 564);
+        assert_eq!(pro6000.shortlist_v16_partials, 188);
+        assert_eq!(pro6000.shortlist_v21_partials, 376);
+        assert_eq!(pro6000.top8_shared_down_grid_x, 188);
+        assert_eq!(pro6000.dflash2_shortlist_stage1_partials(false), 188);
+        assert_eq!(pro6000.dflash2_shortlist_stage1_partials(true), 376);
+
+        let small = SmGridConfig::for_sm_count(48);
+        assert_eq!(
+            (
+                small.full_lmhead_partials,
+                small.shortlist_v16_partials,
+                small.shortlist_v21_partials,
+                small.top8_shared_down_grid_x
+            ),
+            (144, 48, 96, 48)
+        );
+
+        // Degenerate and huge SM counts stay inside the Stage-2 reduce limits (V16 cursor path
+        // <= 256, stochastic reduce <= 1024) and leave top-8 shared-down blocks after `B` routers.
+        let zero = SmGridConfig::for_sm_count(0);
+        assert_eq!(zero.full_lmhead_partials, 3);
+        assert_eq!(zero.shortlist_v16_partials, 1);
+        assert_eq!(zero.top8_shared_down_grid_x, 16);
+        let huge = SmGridConfig::for_sm_count(4096);
+        assert_eq!(huge.full_lmhead_partials, 1024);
+        assert_eq!(huge.shortlist_v16_partials, 256);
+        assert_eq!(huge.shortlist_v21_partials, 1024);
+    }
+
+    #[test]
+    fn wave0b_vram_capacity_defaults_split_at_48_gib() {
+        let gib = 1024 * 1024 * 1024usize;
+        let rtx5090 = vram_capacity_defaults(32 * gib);
+        assert_eq!(
+            rtx5090,
+            VramCapacityDefaults {
+                max_seq_len: 65_536,
+                max_concurrent_slots: qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS,
+                target_concurrent_kv_pages: TARGET_CONCURRENT_KV_PAGES,
+            }
+        );
+        assert_eq!(vram_capacity_defaults(HIGH_VRAM_THRESHOLD_BYTES - 1), rtx5090);
+        let pro6000 = vram_capacity_defaults(96 * gib);
+        assert_eq!(
+            pro6000,
+            VramCapacityDefaults {
+                max_seq_len: 131_072,
+                max_concurrent_slots: 64,
+                target_concurrent_kv_pages: 49_152,
+            }
+        );
+        assert_eq!(vram_capacity_defaults(HIGH_VRAM_THRESHOLD_BYTES), pro6000);
+        assert_eq!(HIGH_VRAM_DEFAULT_MAX_SEQ_LEN, 131_072);
+        assert_eq!(
+            HIGH_VRAM_DEFAULT_CONCURRENT_SLOTS,
+            qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS
+        );
+        assert_eq!(HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES, 49_152);
+    }
+
+    #[test]
+    fn wave0b_slot_capacity_with_limits_fills_64_slots_on_96_gib() {
+        let gib = 1024 * 1024 * 1024usize;
+        let ssm = 33 * 1024 * 1024 + 100 * 1024;
+        let fp8 = KvCacheDType::FP8E4M3;
+        let page = qwen4_cache::paged_slot_pool::kv_page_bytes(fp8);
+
+        let big = plan_concurrent_slot_capacity_with_limits(
+            80 * gib,
+            fp8,
+            ssm,
+            HIGH_VRAM_DEFAULT_CONCURRENT_SLOTS,
+            HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES,
+        )
+        .expect("80 GiB free fits 64 slots");
+        assert_eq!(big.slots, 64);
+        assert_eq!(big.kv_pages, HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES);
+        assert_eq!(big.kv_bytes, HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES * page);
+        assert_eq!(big.ssm_bytes, 64 * ssm);
+        assert!(big.kv_bytes + big.ssm_bytes + CONCURRENT_VRAM_HEADROOM_BYTES <= 80 * gib);
+
+        // `max_slots` clamps to `2..=MAX_CONCURRENT_SLOTS`.
+        let over = plan_concurrent_slot_capacity_with_limits(80 * gib, fp8, ssm, 1000, 49_152)
+            .expect("plan");
+        assert_eq!(over.slots, 64);
+        let under =
+            plan_concurrent_slot_capacity_with_limits(80 * gib, fp8, ssm, 1, 49_152).expect("plan");
+        assert_eq!(under.slots, 2);
+        let capped =
+            plan_concurrent_slot_capacity_with_limits(80 * gib, fp8, ssm, 32, 49_152).expect("plan");
+        assert_eq!(capped.slots, 32);
+
+        // The legacy entry point keeps the RTX 5090 16-slot / 20,000-page plan.
+        for free in [3 * gib, 8 * gib, 80 * gib] {
+            assert_eq!(
+                plan_concurrent_slot_capacity(free, fp8, ssm),
+                plan_concurrent_slot_capacity_with_limits(
+                    free,
+                    fp8,
+                    ssm,
+                    qwen4_cache::paged_slot_pool::RTX5090_DEFAULT_CONCURRENT_SLOTS,
+                    TARGET_CONCURRENT_KV_PAGES,
+                )
+            );
+        }
+        assert_eq!(plan_concurrent_slot_capacity(80 * gib, fp8, ssm).expect("plan").slots, 16);
+    }
+
+    #[test]
+    fn wave0b_live_engine_config_defaults_to_explicit_max_seq_len() {
+        let cfg = LiveEngineConfig::default();
+        assert!(!cfg.max_seq_len_auto);
+        assert_eq!(cfg.max_seq_len, 65_536);
+    }
+
+    #[test]
+    fn wave0b_scheduler_capacity_slots_tracks_pool_size() {
+        assert_eq!(wave2c_scheduler(16, 4096).capacity_slots(), 16);
+        assert_eq!(wave2c_scheduler(64, 8192).capacity_slots(), 64);
+        assert_eq!(wave2c_scheduler(2, 4096).capacity_slots(), 2);
+    }
+
+    #[test]
+    fn wave0b_run_concurrent_batch_stops_polling_at_pool_capacity() {
+        let log: Wave2cLogRef = Default::default();
+        let mut be = Wave2cBackend::new();
+        let mut sched = wave2c_scheduler(2, 4096);
+        let jobs = vec![
+            wave2c_job(1, 16, 6, None, None, &log),
+            wave2c_job(2, 16, 6, None, None, &log),
+        ];
+        let mut extra: std::collections::VecDeque<ConcurrentJob> =
+            (3..=5).map(|id| wave2c_job(id, 16, 3, None, None, &log)).collect();
+        let mut handed = 2usize;
+        let mut max_outstanding_at_poll = 0usize;
+        let poll_log = log.clone();
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || {
+            let done = poll_log.lock().unwrap().done.len();
+            max_outstanding_at_poll = max_outstanding_at_poll.max(handed - done);
+            let job = extra.pop_front()?;
+            handed += 1;
+            Some(job)
+        });
+        assert_eq!(log.lock().unwrap().done.len(), 5);
+        // A 2-slot pool never polls while both slots are live.
+        assert!(max_outstanding_at_poll < 2, "polled with {max_outstanding_at_poll} outstanding");
+    }
+
+    #[test]
+    fn wave0b_profile_fields_report_hardware_scaling() {
+        let gib = 1024 * 1024 * 1024usize;
+        let profile = HardwareProfile::rtx_pro_6000();
+        let grid = SmGridConfig::for_sm_count(profile.sm_count);
+        let plan = SlotCapacityPlan {
+            slots: 64,
+            kv_pages: 49_152,
+            kv_bytes: 0,
+            ssm_slot_bytes: 0,
+            ssm_bytes: 0,
+        };
+        let v = hardware_scaling_profile_fields(&profile, 96 * gib, 131_072, grid, Some(&plan));
+        assert_eq!(v["sm_count"], 188);
+        assert_eq!(
+            v["l2_cache_mib"].as_f64(),
+            Some(profile.l2_cache_bytes as f64 / (1024.0 * 1024.0))
+        );
+        assert_eq!(
+            v["max_persisting_l2_mib"].as_f64(),
+            Some(profile.max_persisting_l2_bytes as f64 / (1024.0 * 1024.0))
+        );
+        assert_eq!(v["total_vram_mib"].as_f64(), Some(96.0 * 1024.0));
+        assert_eq!(v["max_seq_len"], 131_072);
+        assert_eq!(v["sm_grid"]["full_lmhead_partials"], 564);
+        assert_eq!(v["sm_grid"]["top8_shared_down_grid_x"], 188);
+        assert_eq!(v["concurrent_pool_slots"], 64);
+        assert_eq!(v["concurrent_pool_kv_pages"], 49_152);
+
+        let off = hardware_scaling_profile_fields(
+            &HardwareProfile::rtx_5090(),
+            32 * gib,
+            65_536,
+            SmGridConfig::for_sm_count(170),
+            None,
+        );
+        assert_eq!(off["sm_count"], 170);
+        assert_eq!(off["sm_grid"]["full_lmhead_partials"], 510);
+        assert_eq!(off["concurrent_pool_slots"], 0);
+        assert_eq!(off["concurrent_pool_kv_pages"], 0);
     }
 }

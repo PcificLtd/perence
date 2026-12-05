@@ -45,7 +45,7 @@ mod protocol {
                                     Access-Control-Expose-Headers: x-perence-ttft-ms, x-perence-decode-tps, x-perence-state-restore-ms, x-perence-prefix-reused, x-perence-cached-tokens, x-perence-vision-cache-hits\r\n";
 
     /// Upper bound of concurrently decoding request slots (`--max-concurrent-slots`).
-    pub const MAX_CONCURRENT_SLOTS: usize = 16;
+    pub const MAX_CONCURRENT_SLOTS: usize = qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
 
     /// Turn-completion records buffered for the background telemetry logger. When the logger
     /// falls 1024 turns behind, new records are dropped rather than stalling the GPU worker.
@@ -186,6 +186,9 @@ mod protocol {
         pub enable_ssd_engram: bool,
         pub enable_vision: bool,
         pub max_seq_len: usize,
+        /// `true` until `MAX_SEQ_LEN` / `--max-seq-len` pins `max_seq_len`; the engine then picks
+        /// the context window from total VRAM (128K on >= 48 GiB, else 64K).
+        pub max_seq_len_auto: bool,
         pub max_image_pixels: u64,
         pub kv_cache_dtype: Option<KvCacheDType>,
         pub nvfp4_lm_head: bool,
@@ -199,6 +202,9 @@ mod protocol {
         pub bake_reasoning_effort: ReasoningEffort,
         pub bake_states: Vec<BakeStateSpec>,
         pub max_concurrent_slots: usize,
+        /// Slot cap set by `QWEN4_MAX_CONCURRENT_SLOTS` / `--max-concurrent-slots`; `None` lets
+        /// the engine size the pool from total VRAM (16 below 48 GiB, else 64).
+        pub max_concurrent_slots_override: Option<usize>,
     }
 
     impl Default for ServerCli {
@@ -218,6 +224,7 @@ mod protocol {
                 enable_ssd_engram: true,
                 enable_vision: true,
                 max_seq_len: 65_536,
+                max_seq_len_auto: true,
                 max_image_pixels: 1_048_576,
                 kv_cache_dtype: None,
                 nvfp4_lm_head: false,
@@ -231,6 +238,7 @@ mod protocol {
                 bake_reasoning_effort: ReasoningEffort::Low,
                 bake_states: Vec::new(),
                 max_concurrent_slots: MAX_CONCURRENT_SLOTS,
+                max_concurrent_slots_override: None,
             }
         }
     }
@@ -288,9 +296,9 @@ mod protocol {
            --no-ssd-engram                     Disable Layer-1 SSD Engram\n\
            --enable-vision                     Enable Qwen3-VL vision encoder (default)\n\
            --no-vision                         Disable vision encoder\n\
-           --max-seq-len <N>                   Max KV cache sequence length (default: 65536)\n\
+           --max-seq-len <N>                   Max KV cache sequence length (env: MAX_SEQ_LEN; default: 131072 on >= 48 GiB VRAM, else 65536)\n\
            --max-image-pixels <N>              Max pixels per image (default: 1048576)\n\
-           --max-concurrent-slots <N>          Concurrent request slots, clamped 1..=16 (env: QWEN4_MAX_CONCURRENT_SLOTS; default: 16)\n\
+           --max-concurrent-slots <N>          Concurrent request slots, clamped 1..=64 (env: QWEN4_MAX_CONCURRENT_SLOTS; default: 64 on >= 48 GiB VRAM, else 16)\n\
            -h, --help                          Show this help message"
     }
 
@@ -359,6 +367,14 @@ mod protocol {
         }
         if let Some(v) = env("QWEN4_MAX_CONCURRENT_SLOTS").filter(|s| !s.trim().is_empty()) {
             cfg.max_concurrent_slots = parse_slots("QWEN4_MAX_CONCURRENT_SLOTS env var", &v)?;
+            cfg.max_concurrent_slots_override = Some(cfg.max_concurrent_slots);
+        }
+        if let Some(v) = env("MAX_SEQ_LEN").filter(|s| !s.trim().is_empty()) {
+            cfg.max_seq_len = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid MAX_SEQ_LEN env var: {v:?}"))?;
+            cfg.max_seq_len_auto = false;
         }
         if let Some(v) = env("QWEN4_MTP_STEPS").filter(|s| !s.trim().is_empty()) {
             let steps = qwen4_server::gpu_engine::parse_mtp_steps_env(Some(&v));
@@ -515,6 +531,7 @@ mod protocol {
                     cfg.max_seq_len = v
                         .parse()
                         .map_err(|_| format!("invalid --max-seq-len value: {v:?}"))?;
+                    cfg.max_seq_len_auto = false;
                 }
                 "--max-image-pixels" => {
                     let v = next_val(&mut i, "--max-image-pixels")?;
@@ -525,6 +542,7 @@ mod protocol {
                 "--max-concurrent-slots" => {
                     let v = next_val(&mut i, "--max-concurrent-slots")?;
                     cfg.max_concurrent_slots = parse_slots("--max-concurrent-slots", &v)?;
+                    cfg.max_concurrent_slots_override = Some(cfg.max_concurrent_slots);
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
@@ -1615,6 +1633,8 @@ mod live_server {
         ssd_engram_enabled: bool,
         max_seq_len: usize,
         max_image_pixels: u64,
+        /// Slots of the allocated continuous-batching pool (`1` without one).
+        max_concurrent_slots: usize,
     }
 
     struct AppState {
@@ -1757,6 +1777,7 @@ mod live_server {
             enable_json_lookahead: cli.enable_json_lookahead,
             swizzle_nvfp4_scales: cli.swizzle_nvfp4_scales,
             dflash2_dir: cli.dflash2_dir.clone(),
+            max_seq_len_auto: cli.max_seq_len_auto,
         };
 
         // Offline tool-state bake mode: bake every `--bake-state` spec and exit cleanly with code 0.
@@ -1790,10 +1811,12 @@ mod live_server {
             }
         });
 
-        let max_concurrent_slots = cli.max_concurrent_slots;
+        let max_concurrent_slots_override = cli.max_concurrent_slots_override;
         let worker_handle = std::thread::Builder::new()
             .name("qwen4-gpu-worker".to_string())
-            .spawn(move || run_gpu_worker(engine_cfg, max_concurrent_slots, ready_tx, job_rx))
+            .spawn(move || {
+                run_gpu_worker(engine_cfg, max_concurrent_slots_override, ready_tx, job_rx)
+            })
             .context("spawn dedicated GPU worker thread")?;
 
         let shutdown = wait_for_shutdown_signal();
@@ -1820,7 +1843,7 @@ mod live_server {
                                 ssd_engram_enabled: ready.ssd_engram_enabled,
                                 max_seq_len: ready.max_seq_len,
                                 max_image_pixels: ready.max_image_pixels,
-                                max_concurrent_slots: cli.max_concurrent_slots,
+                                max_concurrent_slots: ready.max_concurrent_slots,
                                 url_policy: VisionUrlPolicy::from_env(),
                                 job_tx: job_tx.clone(),
                                 telemetry_tx: telemetry_tx.clone(),
@@ -1952,7 +1975,7 @@ mod live_server {
 
     fn run_gpu_worker(
         cfg: LiveEngineConfig,
-        max_concurrent_slots: usize,
+        max_concurrent_slots_override: Option<usize>,
         ready_tx: oneshot::Sender<Result<WorkerReady>>,
         mut job_rx: mpsc::Receiver<GpuJob>,
     ) {
@@ -1969,28 +1992,29 @@ mod live_server {
         // setup. The rest of the plan resumes below in idle gaps.
         let next_step = engine.prewarm_critical();
 
-        let concurrent_enabled = if max_concurrent_slots > 1 {
-            match engine.enable_concurrent_batching() {
+        let max_concurrent_slots = if max_concurrent_slots_override == Some(1) {
+            1
+        } else {
+            match engine.enable_concurrent_batching_with_max_slots(max_concurrent_slots_override) {
                 Ok(Some(plan)) => {
                     info!(
                         max_slots = plan.slots,
                         kv_pages = plan.kv_pages,
-                        "16-slot continuous batching pool enabled"
+                        "continuous batching pool enabled"
                     );
-                    true
+                    plan.slots
                 }
                 Ok(None) => {
                     info!("continuous batching pool unavailable; running single-stream mode");
-                    false
+                    1
                 }
                 Err(err) => {
                     warn!(error = %err, "failed to allocate continuous batching pool; running single-stream mode");
-                    false
+                    1
                 }
             }
-        } else {
-            false
         };
+        let concurrent_enabled = max_concurrent_slots > 1;
 
         let ready = WorkerReady {
             tokenizer: Arc::clone(engine.tokenizer()),
@@ -2004,6 +2028,7 @@ mod live_server {
             ssd_engram_enabled: engine.ssd_engram_enabled(),
             max_seq_len: engine.config().max_seq_len,
             max_image_pixels: engine.config().max_image_pixels,
+            max_concurrent_slots,
         };
         if ready_tx.send(Ok(ready)).is_err() {
             return;
@@ -4303,7 +4328,8 @@ mod tests {
         let default_cfg = crate::protocol::parse_cli_with_env(&[], |_| None)
             .expect("default CLI")
             .expect("not help");
-        assert_eq!(default_cfg.max_concurrent_slots, 16);
+        assert_eq!(default_cfg.max_concurrent_slots, 64);
+        assert_eq!(default_cfg.max_concurrent_slots_override, None);
 
         let env_map: HashMap<&str, &str> = HashMap::from([("QWEN4_MAX_CONCURRENT_SLOTS", "4")]);
         let env_lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
@@ -4311,18 +4337,27 @@ mod tests {
             .expect("parse env")
             .expect("not help");
         assert_eq!(from_env.max_concurrent_slots, 4);
+        assert_eq!(from_env.max_concurrent_slots_override, Some(4));
 
         let flag = vec!["--max-concurrent-slots".to_string(), "8".to_string()];
         let from_flag = crate::protocol::parse_cli_with_env(&flag, env_lookup)
             .expect("flag overrides env")
             .expect("not help");
         assert_eq!(from_flag.max_concurrent_slots, 8);
+        assert_eq!(from_flag.max_concurrent_slots_override, Some(8));
+
+        let sixty_four = vec!["--max-concurrent-slots".to_string(), "64".to_string()];
+        let full = crate::protocol::parse_cli_with_env(&sixty_four, |_| None)
+            .expect("64 slots")
+            .expect("not help");
+        assert_eq!(full.max_concurrent_slots_override, Some(64));
 
         let too_high = vec!["--max-concurrent-slots".to_string(), "99".to_string()];
         let clamped_high = crate::protocol::parse_cli_with_env(&too_high, |_| None)
             .expect("clamp high")
             .expect("not help");
-        assert_eq!(clamped_high.max_concurrent_slots, 16);
+        assert_eq!(clamped_high.max_concurrent_slots, 64);
+        assert_eq!(clamped_high.max_concurrent_slots_override, Some(64));
 
         let env_zero: HashMap<&str, &str> = HashMap::from([("QWEN4_MAX_CONCURRENT_SLOTS", "0")]);
         let clamped_low =
@@ -4330,9 +4365,48 @@ mod tests {
                 .expect("clamp low")
                 .expect("not help");
         assert_eq!(clamped_low.max_concurrent_slots, 1);
+        assert_eq!(clamped_low.max_concurrent_slots_override, Some(1));
 
         let bad = vec!["--max-concurrent-slots".to_string(), "many".to_string()];
         assert!(crate::protocol::parse_cli_with_env(&bad, |_| None).is_err());
+    }
+
+    #[test]
+    fn wave0b_cli_max_seq_len_defaults_to_auto_and_env_or_flag_pins_it() {
+        use std::collections::HashMap;
+
+        assert_eq!(
+            crate::protocol::MAX_CONCURRENT_SLOTS,
+            qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS
+        );
+        assert!(usage().contains("MAX_SEQ_LEN"));
+
+        let default_cfg = crate::protocol::parse_cli_with_env(&[], |_| None)
+            .expect("default CLI")
+            .expect("not help");
+        assert_eq!(default_cfg.max_seq_len, 65_536);
+        assert!(default_cfg.max_seq_len_auto);
+
+        let env_map: HashMap<&str, &str> = HashMap::from([("MAX_SEQ_LEN", "32768")]);
+        let env_lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
+        let from_env = crate::protocol::parse_cli_with_env(&[], env_lookup)
+            .expect("parse env")
+            .expect("not help");
+        assert_eq!(from_env.max_seq_len, 32_768);
+        assert!(!from_env.max_seq_len_auto);
+
+        let flag = vec!["--max-seq-len".to_string(), "131072".to_string()];
+        let from_flag = crate::protocol::parse_cli_with_env(&flag, env_lookup)
+            .expect("flag overrides env")
+            .expect("not help");
+        assert_eq!(from_flag.max_seq_len, 131_072);
+        assert!(!from_flag.max_seq_len_auto);
+
+        let bad_env: HashMap<&str, &str> = HashMap::from([("MAX_SEQ_LEN", "lots")]);
+        assert!(
+            crate::protocol::parse_cli_with_env(&[], |k| bad_env.get(k).map(|v| (*v).to_string()))
+                .is_err()
+        );
     }
 
     #[test]

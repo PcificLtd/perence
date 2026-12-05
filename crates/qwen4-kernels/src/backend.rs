@@ -4,10 +4,9 @@
 
 use qwen4_core::{
     GB10_L2_CACHE_BYTES, GB10_MAX_PERSISTING_L2_BYTES, GB10_SHARED_MEM_PER_SM_BYTES, GB10_SM_COUNT,
-    HardwareProfile,
+    HardwareProfile, RTX_PRO_6000_L2_CACHE_BYTES, RTX_PRO_6000_MAX_PERSISTING_L2_BYTES,
+    RTX5090_L2_CACHE_BYTES, RTX5090_MAX_PERSISTING_L2_BYTES,
 };
-#[cfg(feature = "cuda")]
-use qwen4_core::{RTX5090_L2_CACHE_BYTES, RTX5090_MAX_PERSISTING_L2_BYTES};
 
 use crate::fused_ops::{
     LinearAttnBf16Io, LinearAttnIo, LinearAttnParams, Nvfp4WeightView, PartialRopeKvIo,
@@ -1598,12 +1597,7 @@ mod cuda_impl {
             let unified_addressing = attr(CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING).unwrap_or(0) != 0;
             let managed_memory = attr(CU_DEVICE_ATTRIBUTE_MANAGED_MEMORY).unwrap_or(0) != 0;
             let unified_memory = integrated && (unified_addressing || managed_memory);
-            let default_persisting_l2 = if !unified_memory && l2_cache_bytes >= RTX5090_L2_CACHE_BYTES
-            {
-                RTX5090_MAX_PERSISTING_L2_BYTES
-            } else {
-                GB10_MAX_PERSISTING_L2_BYTES.min(l2_cache_bytes)
-            };
+            let default_persisting_l2 = default_persisting_l2_bytes(l2_cache_bytes, unified_memory);
             let raw_persisting_l2 = attr(CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE)
                 .ok()
                 .filter(|&v| v > 0)
@@ -2465,12 +2459,24 @@ mod cuda_impl {
     }
 }
 
+/// Persisting-L2 ceiling used when the driver does not report
+/// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`: 96 MiB on RTX PRO 6000 class L2 (128 MiB),
+/// 64 MiB on RTX 5090 class L2 (96 MiB), otherwise the GB10 18 MiB ceiling clamped to the L2 size.
+pub fn default_persisting_l2_bytes(l2_cache_bytes: usize, unified_memory: bool) -> usize {
+    if !unified_memory && l2_cache_bytes >= RTX_PRO_6000_L2_CACHE_BYTES {
+        RTX_PRO_6000_MAX_PERSISTING_L2_BYTES
+    } else if !unified_memory && l2_cache_bytes >= RTX5090_L2_CACHE_BYTES {
+        RTX5090_MAX_PERSISTING_L2_BYTES
+    } else {
+        GB10_MAX_PERSISTING_L2_BYTES.min(l2_cache_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use qwen4_core::{
-        HardwareProfile, RTX5090_L2_CACHE_BYTES, RTX5090_MAX_PERSISTING_L2_BYTES,
-        RTX5090_SHARED_MEM_PER_SM_BYTES, RTX5090_SM_COUNT,
+        HardwareProfile, RTX5090_SHARED_MEM_PER_SM_BYTES, RTX5090_SM_COUNT,
     };
 
     #[test]
@@ -2500,6 +2506,53 @@ mod tests {
         let w_gb10 = L2PersistenceWindow::for_profile(&gb10, 0x4000, ssm_30_mib, 0.8);
         assert_eq!(w_gb10.num_bytes, GB10_MAX_PERSISTING_L2_BYTES);
         assert_eq!(w_gb10, L2PersistenceWindow::for_gb10(0x4000, ssm_30_mib, 0.8));
+    }
+
+    #[test]
+    fn l2_persistence_window_clamps_rtx_pro_6000_to_96_mib() {
+        let pro = HardwareProfile::rtx_pro_6000();
+        let w_pro = L2PersistenceWindow::for_profile(&pro, 0x1000, 120 * 1024 * 1024, 1.0);
+        assert_eq!(w_pro.num_bytes, RTX_PRO_6000_MAX_PERSISTING_L2_BYTES);
+        assert_eq!(w_pro.num_bytes, 96 * 1024 * 1024);
+
+        let w_rtx = L2PersistenceWindow::for_profile(
+            &HardwareProfile::rtx_5090(),
+            0x2000,
+            120 * 1024 * 1024,
+            1.0,
+        );
+        assert_eq!(w_rtx.num_bytes, 64 * 1024 * 1024);
+
+        let w_gb10 = L2PersistenceWindow::for_profile(
+            &HardwareProfile::gb10_spark(),
+            0x3000,
+            120 * 1024 * 1024,
+            1.0,
+        );
+        assert_eq!(w_gb10.num_bytes, 18 * 1024 * 1024);
+    }
+
+    #[test]
+    fn default_persisting_l2_fallback_selects_per_device_ceiling() {
+        assert_eq!(
+            default_persisting_l2_bytes(RTX_PRO_6000_L2_CACHE_BYTES, false),
+            RTX_PRO_6000_MAX_PERSISTING_L2_BYTES
+        );
+        assert_eq!(
+            default_persisting_l2_bytes(RTX5090_L2_CACHE_BYTES, false),
+            RTX5090_MAX_PERSISTING_L2_BYTES
+        );
+        assert_eq!(
+            default_persisting_l2_bytes(GB10_L2_CACHE_BYTES, true),
+            GB10_MAX_PERSISTING_L2_BYTES
+        );
+        // Unified memory never takes the discrete ceilings, even with a large L2.
+        assert_eq!(
+            default_persisting_l2_bytes(RTX_PRO_6000_L2_CACHE_BYTES, true),
+            GB10_MAX_PERSISTING_L2_BYTES
+        );
+        // Small discrete L2 clamps the GB10 fallback to the L2 size.
+        assert_eq!(default_persisting_l2_bytes(8 * 1024 * 1024, false), 8 * 1024 * 1024);
     }
 
     #[test]

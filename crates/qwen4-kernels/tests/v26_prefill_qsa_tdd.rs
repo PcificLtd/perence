@@ -1877,6 +1877,79 @@ fn v26_identity_selection_up_to_2048_tokens_is_exact_dense_causal_attention() {
     }
 }
 
+/// Sparse prefill as the engine dispatches it for `b` rows at `start_pos..`: one indexer
+/// selection per query row (`qsa_indexer_score_topk_v26_sm120`), then attention over that row's
+/// own selection (`full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120`). Returns
+/// `(selected blocks per row, [b, 16, 256] output)`.
+fn sparse_prefill_rows(
+    idx_q: &[f32],
+    pooled: &[f32],
+    q: &[f32],
+    gate: &[f32],
+    cache: &Fp8Cache,
+    start_pos: i32,
+    max_blocks: usize,
+) -> (Vec<Vec<i32>>, Vec<f32>) {
+    let b = idx_q.len() / (4 * IDX_D);
+    let mut sels = Vec::with_capacity(b);
+    let mut out = Vec::with_capacity(b * QH * AD);
+    for row in 0..b {
+        let q_pos = start_pos + row as i32;
+        let (sel, ns, _) =
+            score_topk_model(&idx_q[row * 4 * IDX_D..][..4 * IDX_D], pooled, q_pos, max_blocks);
+        let a = AttnQuery {
+            q: &q[row * QH * AD..][..QH * AD],
+            gate: &gate[row * QH * AD..][..QH * AD],
+            sel: &sel,
+            num_sel: ns,
+            q_pos,
+        };
+        out.extend(sparse_attn_model(&a, cache, &RowMap { page_table: None, page_shift: 0 }));
+        sels.push(sel);
+    }
+    (sels, out)
+}
+
+/// Causality of sparse prefill: query `i` may depend only on positions `<= i`. With 16 queries
+/// from position 2048, queries 0 and 1 both see 513 causal blocks, one more than the 512 budget.
+/// Both rank blocks 2..=511 at 2, block 0 at 1 and block 1 at 0, so block 1 is the one evicted.
+/// Rewriting only query 1 so that it ranks block 1 at 10 makes query 1 evict block 0 instead;
+/// query 0's selection and output must stay bit-identical. A selection shared by several queries
+/// would evict block 0 from query 0 as well.
+#[test]
+fn qsa_sparse_prefill_future_query_cannot_change_an_earlier_output() {
+    let (b, start_pos) = (16usize, 2048i32);
+    let max_seq = start_pos as usize + b;
+    let max_blocks = max_seq / R;
+    let cache = build_cache(max_seq, 111);
+    let (q, gate) = query_inputs(b, 112);
+    let mut idx_q = vec![0.0f32; b * 4 * IDX_D];
+    let mut pooled = vec![0.0f32; max_blocks * IDX_D];
+    idx_q[0] = 1.0;
+    idx_q[4 * IDX_D] = 1.0;
+    pooled[0] = 1.0;
+    pooled[IDX_D + 1] = 10.0;
+    for blk in 2..512 {
+        pooled[blk * IDX_D] = 2.0;
+    }
+    let (sel_before, out_before) =
+        sparse_prefill_rows(&idx_q, &pooled, &q, &gate, &cache, start_pos, max_blocks);
+    assert!(sel_before[0].contains(&0) && !sel_before[0].contains(&1));
+    assert_eq!(sel_before[1], sel_before[0]);
+
+    idx_q[4 * IDX_D + 1] = 1.0;
+    let (sel_after, out_after) =
+        sparse_prefill_rows(&idx_q, &pooled, &q, &gate, &cache, start_pos, max_blocks);
+    assert!(
+        sel_after[1].contains(&1) && !sel_after[1].contains(&0),
+        "the rewrite makes query 1 evict block 0"
+    );
+    assert_eq!(sel_after[0], sel_before[0], "query 1 changed query 0's selection");
+    let bits = |o: &[f32]| o[..QH * AD].iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&out_after), bits(&out_before), "query 1 changed query 0's output");
+    assert_ne!(out_after[QH * AD..2 * QH * AD], out_before[QH * AD..2 * QH * AD]);
+}
+
 #[test]
 fn v26_paged_sparse_verify_matches_contiguous_sparse_and_dense_masked_attention() {
     let c_slots = 3usize;

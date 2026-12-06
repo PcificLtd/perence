@@ -1,20 +1,16 @@
 //! Wave 4A-2 (Blackwell sm_120a / sm_121a) TDD for `kernels/qwen4_sm120_v28_prefill.cuh`:
-//!   - source ABI checks (names, exact parameter lists against the V27 / V26 kernels they replace,
-//!     launch bounds, PDL hooks, Tensor Core helper reuse, movmatrix PTX, no duplicate symbols
-//!     against the including translation unit, register-only local arrays, SMEM budgets),
-//!   - exact CPU models of the three kernels checked against independent references:
-//!       * the full-warp parallel-V GDN recurrence (each warp = 8 value columns, state as the B
-//!         operand) against the sequential FP64 recurrence and against the V27 model, B = 37 .. 512,
-//!       * the 16-query union QSA indexer (BF16 scoring, tile max, forced local blocks, radix
-//!         top-512) at 16K and 32K context with planted needle blocks,
-//!       * the union sparse FP8 attention against dense FP64 attention (identity selection,
-//!         L <= 2048) and against both the exact sparse and the full dense reference at 16K.
+//!   - source ABI checks (name, exact parameter list against the V27 kernel it replaces, launch
+//!     bounds, PDL hooks, Tensor Core helper reuse, movmatrix PTX, no duplicate symbols against
+//!     the including translation unit, register-only local arrays, SMEM budget),
+//!   - an exact CPU model of the full-warp parallel-V GDN recurrence (each warp = 8 value
+//!     columns, state as the B operand) checked against the sequential FP64 recurrence and
+//!     against the V27 model, B = 37 .. 512.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use half::{bf16, f16};
-use qwen4_kernels::{decode_fp8_e4m3, encode_fp8_e4m3, gdn_rmsnorm_silu_gate_d128_ref};
+use half::bf16;
+use qwen4_kernels::gdn_rmsnorm_silu_gate_d128_ref;
 
 // ============================================================================
 // Shared helpers
@@ -66,17 +62,12 @@ fn rbf(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
 }
 
-fn rh(x: f32) -> f32 {
-    f16::from_f32(x).to_f32()
-}
-
 // ============================================================================
 // Source ABI checks
 // ============================================================================
 
 const CUH: &str = "qwen4_sm120_v28_prefill.cuh";
 const BF16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
-const F16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32";
 const MOVMATRIX: &str = "movmatrix.sync.aligned.m8n8.trans.b16";
 
 fn kernel_source(filename: &str) -> String {
@@ -196,15 +187,8 @@ fn base_sources() -> String {
     .concat()
 }
 
-const EXPECTED_KERNELS: [(&str, usize, &str); 3] = [
-    ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12, "128,2"),
-    ("qsa_indexer_score_topk_union_v28_sm120", 8, "128,2"),
-    (
-        "full_attn_flash_fp8_qsa_union_prefill_v28_sm120",
-        11,
-        "128,2",
-    ),
-];
+const EXPECTED_KERNELS: [(&str, usize, &str); 1] =
+    [("gdn_prefill_tc_chunk16_recur_v28_sm120", 12, "128,2")];
 
 #[test]
 fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
@@ -221,30 +205,12 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
     }
 
-    // Drop-in ABIs: identical parameter lists to the V27 recurrence and the V26 sparse prefill.
+    // Drop-in ABI: identical parameter list to the V27 recurrence.
     let v27 = find_kernel(
         &kernel_source("qwen4_sm120_v27_lmhead_gdn.cuh"),
         "gdn_prefill_tc_chunk16_recur_v27_sm120",
     );
     assert_eq!(kernels[0].params, v27.params, "V28 GDN recur == V27 ABI");
-    let v26 = find_kernel(
-        &kernel_source("qwen4_sm120_prefill_v26.cuh"),
-        "full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120",
-    );
-    assert_eq!(kernels[2].params, v26.params, "V28 union attn == V26 ABI");
-    assert_eq!(
-        kernels[1].params,
-        [
-            "const float* __restrict__ idx_q",
-            "const float* __restrict__ pooled_k_cache",
-            "uint32_t* __restrict__ score_scratch",
-            "int32_t* __restrict__ selected_blocks",
-            "int32_t* __restrict__ num_selected",
-            "int start_pos",
-            "int max_blocks",
-            "int B",
-        ]
-    );
 
     // PDL: wait first (after the shared declarations), trigger last, once each.
     for sig in &kernels {
@@ -263,7 +229,7 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     // Tensor Core paths: the PTX lives in the including TU's helpers, plus one movmatrix.
     let base = base_sources();
     let base_clean = strip_comments(&base);
-    assert!(base_clean.contains(BF16_MMA) && base_clean.contains(F16_MMA));
+    assert!(base_clean.contains(BF16_MMA));
     assert!(!cuh.contains("mma.sync"), "no MMA PTX of its own");
     assert_eq!(cuh.matches("asm volatile(").count(), 1, "only movmatrix");
     assert!(cuh.contains(MOVMATRIX));
@@ -276,24 +242,6 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         !gdn.contains("s_y"),
         "Y leaves straight from the accumulators"
     );
-    assert_eq!(
-        kernels[1]
-            .body
-            .matches("mma_m16n8k16_bf16_v17_sm120(")
-            .count(),
-        1
-    );
-    assert!(
-        kernels[2]
-            .body
-            .contains("mma_m16n8k16_f16_acc_v20_sm120(qf[ks][0]")
-    );
-    assert!(
-        kernels[2]
-            .body
-            .contains("mma_m16n8k16_f16_v17_sm120(pa[mt][0]")
-    );
-    assert!(kernels[2].body.contains("sigmoid_f(gate_in[o])"));
 
     // Symbols: every definition is V28-namespaced, unique and absent from the including TU.
     assert!(!cuh.contains("#include"), "the .cuh includes nothing");
@@ -308,7 +256,7 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
             defined.push(t[..open].split_whitespace().last().unwrap().to_string());
         }
     }
-    assert_eq!(defined.len(), 3 + 3 + 5, "3 kernels, 3 macros, 5 helpers");
+    assert_eq!(defined.len(), 1 + 1 + 3, "1 kernel, 1 macro, 3 helpers");
     let unique: HashSet<&String> = defined.iter().collect();
     assert_eq!(unique.len(), defined.len(), "duplicate definitions");
     for name in &defined {
@@ -321,21 +269,10 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
-        "sigmoid_f",
-        "mma_m16n8k16_bf16_v17_sm120",
-        "mma_m16n8k16_f16_acc_v20_sm120",
-        "mma_m16n8k16_f16_v17_sm120",
-        "lds_u32_v20_sm120",
-        "pack_h2_v20_sm120",
-        "kv_tile_st_v20_sm120",
         "ld_bf16x2_v27",
         "split_bf16_v27",
         "split_pack_bf16x2_v27",
         "mma_bf16x3_v27",
-        "qsa_tile_kp_v26",
-        "qsa_kv_row_v26",
-        "qsa_kv_tile_ld_v26",
-        "qsa_kv_scale_ld_v26",
     ] {
         assert!(cuh.contains(&format!("{helper}(")), "{helper}: reused");
         assert!(
@@ -344,10 +281,6 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         );
     }
     for mac in [
-        "V20_KV_STRIDE 264",
-        "V20_P_STRIDE 24",
-        "V26_QSA_SEL 512",
-        "V26_QSA_DENSE_LEN 2048",
         "V27_CK 16",
         "V27_GDN_LD 136",
         "V27_GDN_TLD 24",
@@ -357,19 +290,7 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     }
 
     // Zero-stack rule: per-thread arrays are fixed register tiles indexed by unrolled loops.
-    let allowed = [
-        "s_acc[8][4]",
-        "ah[4]",
-        "al[4]",
-        "acc[4][4]",
-        "qf[16][4]",
-        "o_acc[2][8][4]",
-        "pa[2][4]",
-        "al_lo[2]",
-        "al_hi[2]",
-        "pv_lo[2]",
-        "pv_hi[2]",
-    ];
+    let allowed = ["s_acc[8][4]", "ah[4]", "al[4]"];
     let mut seen = 0;
     for line in cuh.lines() {
         let t = line.trim_start();
@@ -386,7 +307,7 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
                     let name = decl.split('=').next().unwrap().trim();
                     if decl.contains('=') {
                         assert!(
-                            ["pacc[4]", "qacc[4]", "dacc[4]", "sc[4]"].contains(&name),
+                            ["pacc[4]", "qacc[4]", "dacc[4]"].contains(&name),
                             "initialized local array `{name}`"
                         );
                     } else {
@@ -397,38 +318,17 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
             }
         }
     }
-    assert_eq!(seen, allowed.len() + 4);
-    // Only the streaming loops stay rolled.
-    for (sig, rolled) in kernels.iter().zip([1usize, 4, 2]) {
-        assert_eq!(
-            sig.body.matches("#pragma unroll 1").count(),
-            rolled,
-            "{}",
-            sig.name
-        );
-    }
+    assert_eq!(seen, allowed.len() + 3);
+    // Only the streaming chunk loop stays rolled.
+    assert_eq!(gdn.matches("#pragma unroll 1").count(), 1);
 
-    // Static SMEM budgets (<= 48 KiB, 2 CTAs / SM within the 99 KiB carve-out).
+    // Static SMEM budget (<= 48 KiB, 2 CTAs / SM within the 99 KiB carve-out).
     let gdn_smem = 4 * 16 * 136 * 2 + 2 * 128 * 24 * 2 + 4 * 16 * 24 * 2 + 16 * 4;
-    let idx_smem = 64 * 136 * 2 + 256 * 4 + 2 * 4 * 4 + 2 * 4;
-    let attn_smem = 16 * 264 * 2 + 32 * 24 * 2 + 32 * 24 * 4 + 32 * 4 + 3 * 16 * 4 + 3 * 32 * 4;
     assert_eq!(gdn_smem, 32_832);
-    assert_eq!(idx_smem, 18_472);
-    assert_eq!(attn_smem, 13_760);
-    for (s, cap) in [
-        (gdn_smem, 48 * 1024),
-        (idx_smem, 48 * 1024),
-        (attn_smem, 32 * 1024),
-    ] {
-        assert!(s <= cap && 2 * s <= 99 * 1024);
-    }
+    assert!(gdn_smem <= 48 * 1024 && 2 * gdn_smem <= 99 * 1024);
     for doc in [
         "Static SMEM: 32,832 B",
-        "Static SMEM: 18,472 B",
-        "Static SMEM: 13,760 B",
         "Grid: (32, 4, 1) = 128 CTAs, Block: (128, 1, 1), norm_w = nullptr",
-        "Grid: (min(ceil(B / 16), 2 * num_SMs), 1, 1) grid-striding over tiles, Block: (128, 1, 1).",
-        "Grid: (2, ceil(B / 16), 4), Block: (128, 1, 1).",
         "gdn_rmsnorm_silu_gate_d128",
     ] {
         assert!(src.contains(doc), "doc: {doc}");
@@ -440,19 +340,6 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert!(gdn.contains(code), "gdn: {code}");
     }
     assert!(!gdn.contains("z["), "raw-y path never reads z");
-    let attn = &kernels[2].body;
-    for code in [
-        "const bool ok0 = row_live && kp0 >= 0 && kp0 <= row_pos;",
-        "qsa_tile_kp_v26(sel_row, ns, tile + 1, ld_j, p_last)",
-        "const int qh0 = kvh * 8 + hg * 2;",
-    ] {
-        assert!(attn.contains(code), "attn: {code}");
-    }
-    assert!(
-        kernels[1]
-            .body
-            .contains("const int blk_lo = min(start_pos + q0, seq_len - 1) >> 2;")
-    );
 }
 
 // ============================================================================
@@ -882,657 +769,4 @@ fn v28_gdn_recur_full_warp_4tile_matches_sequential_fp32_across_chunks() {
             assert_eq!(v28.y_raw.len(), b * D);
         }
     }
-}
-
-// ============================================================================
-// V28-2: 16-query union QSA indexer
-// ============================================================================
-
-const QT: usize = 16;
-const QSA_SEL: usize = 512;
-const QSA_DENSE_LEN: usize = 2048;
-
-struct IdxCase {
-    b: usize,
-    start_pos: usize,
-    max_blocks: usize,
-    idx_q: Vec<f32>,  // [B, 4, 128]
-    pooled: Vec<f32>, // [max_blocks, 128]
-}
-
-struct TileSel {
-    sel: Vec<i32>,
-    num: usize,
-    nb: usize,
-    blk_lo: usize,
-    p_last: usize,
-}
-
-/// Exact model of `qsa_indexer_score_topk_union_v28_sm120` for query tile qt: BF16 operands,
-/// FP32 accumulation per 16-wide k-step, relu-sum over the 4 heads, max over live queries,
-/// forced local blocks, then the kernel's 8-bit radix top-512.
-fn union_indexer_tile(c: &IdxCase, qb: &[f32], pb: &[f32], qt: usize) -> TileSel {
-    let q0 = qt * QT;
-    let q_len = QT.min(c.b - q0);
-    let p_last = c.start_pos + q0 + q_len - 1;
-    let seq_len = (p_last + 1).min(c.max_blocks * 4).max(1);
-    let nb = seq_len.div_ceil(4);
-    if seq_len <= QSA_DENSE_LEN {
-        let sel = (0..QSA_SEL)
-            .map(|j| if j < nb { j as i32 } else { -1 })
-            .collect();
-        return TileSel {
-            sel,
-            num: nb,
-            nb,
-            blk_lo: 0,
-            p_last,
-        };
-    }
-    let blk_lo = (c.start_pos + q0).min(seq_len - 1) / 4;
-    let mut keys = vec![0u32; nb];
-    for (blk, key) in keys.iter_mut().enumerate().take(blk_lo) {
-        let kr = &pb[blk * 128..(blk + 1) * 128];
-        let mut m = 0.0f32;
-        for qi in 0..q_len {
-            let mut s = 0.0f32;
-            for h in 0..4 {
-                let qr = &qb[((q0 + qi) * 4 + h) * 128..((q0 + qi) * 4 + h + 1) * 128];
-                let mut acc = 0.0f32;
-                for ks in 0..8 {
-                    acc += dot64(&qr[ks * 16..ks * 16 + 16], &kr[ks * 16..ks * 16 + 16]);
-                }
-                s += acc.max(0.0);
-            }
-            m = m.max(s);
-        }
-        *key = (m + 0.0).to_bits();
-    }
-    for key in keys.iter_mut().skip(blk_lo) {
-        *key = 1e9f32.to_bits();
-    }
-    let sel_blocks = radix_top512(&keys);
-    assert_eq!(
-        sel_blocks,
-        sort_top512(&keys),
-        "radix select == sort definition"
-    );
-    let mut sel = vec![-1i32; QSA_SEL];
-    for (j, &blk) in sel_blocks.iter().enumerate() {
-        sel[j] = blk as i32;
-    }
-    TileSel {
-        sel,
-        num: QSA_SEL,
-        nb,
-        blk_lo,
-        p_last,
-    }
-}
-
-/// The kernel's four MSB-first 8-bit radix passes plus the ordered take.
-fn radix_top512(keys: &[u32]) -> Vec<usize> {
-    let (mut prefix, mut mask, mut remaining) = (0u32, 0u32, QSA_SEL as i64);
-    for shift in [24u32, 16, 8, 0] {
-        let mut hist = [0i64; 256];
-        for &k in keys {
-            if k & mask == prefix {
-                hist[((k >> shift) & 255) as usize] += 1;
-            }
-        }
-        let (mut cum, mut digit) = (0i64, 255usize);
-        while digit > 0 {
-            if cum + hist[digit] >= remaining {
-                break;
-            }
-            cum += hist[digit];
-            digit -= 1;
-        }
-        prefix |= (digit as u32) << shift;
-        mask |= 255 << shift;
-        remaining -= cum;
-    }
-    let mut run_eq = 0i64;
-    let mut out = Vec::new();
-    for (blk, &k) in keys.iter().enumerate() {
-        let eq = k == prefix;
-        if k > prefix || (eq && run_eq < remaining) {
-            out.push(blk);
-        }
-        if eq {
-            run_eq += 1;
-        }
-    }
-    out
-}
-
-/// Top-512 by (key desc, block asc), returned in ascending block order.
-fn sort_top512(keys: &[u32]) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..keys.len()).collect();
-    idx.sort_by(|&a, &b| keys[b].cmp(&keys[a]).then(a.cmp(&b)));
-    let mut top: Vec<usize> = idx.into_iter().take(QSA_SEL).collect();
-    top.sort_unstable();
-    top
-}
-
-fn bf16_round(v: &[f32]) -> Vec<f32> {
-    v.iter().map(|&x| rbf(x)).collect()
-}
-
-/// Sets pooled key `blk` to `gain` x the sum of query row q's four indexer heads.
-fn plant_needle(c: &mut IdxCase, blk: usize, q: usize, gain: f32) {
-    for d in 0..128 {
-        let s: f32 = (0..4).map(|h| c.idx_q[(q * 4 + h) * 128 + d]).sum();
-        c.pooled[blk * 128 + d] = gain * s;
-    }
-}
-
-fn check_tile(t: &TileSel, local_from: usize, needles: &[usize], what: &str) {
-    let live: Vec<i32> = t.sel[..t.num].to_vec();
-    assert!(
-        live.windows(2).all(|w| w[0] < w[1]),
-        "{what}: ascending, unique"
-    );
-    assert!(
-        t.sel[t.num..].iter().all(|&s| s == -1),
-        "{what}: -1 padding"
-    );
-    for &blk in &live {
-        assert!(
-            blk >= 0 && (blk as usize) < t.nb,
-            "{what}: block {blk} in range"
-        );
-        assert!(
-            4 * blk as usize <= t.p_last,
-            "{what}: block {blk} starts in the future"
-        );
-    }
-    let set: HashSet<i32> = live.iter().copied().collect();
-    for blk in local_from..t.nb {
-        assert!(
-            set.contains(&(blk as i32)),
-            "{what}: local block {blk} missing"
-        );
-    }
-    for &n in needles {
-        assert!(
-            set.contains(&(n as i32)),
-            "{what}: needle block {n} missing"
-        );
-    }
-}
-
-#[test]
-fn v28_qsa_union_indexer_preserves_local_blocks_and_causal_mask_at_16k_and_32k() {
-    let max_blocks = 8192; // 32K tokens
-    // (start_pos, B): straddles 16K with a 3-row tail; ends at 32,767 from an unaligned start;
-    // crosses the L = 2048 identity boundary inside the batch.
-    for (case_id, &(start_pos, b)) in [(16_384usize - 29, 35usize), (32_768 - 37, 37), (2_000, 64)]
-        .iter()
-        .enumerate()
-    {
-        let mut c = IdxCase {
-            b,
-            start_pos,
-            max_blocks,
-            idx_q: rand_vec(b * 512, 300 + case_id as u64, 1.0),
-            pooled: rand_vec(max_blocks * 128, 310 + case_id as u64, 0.25),
-        };
-        let num_tiles = b.div_ceil(QT);
-        // Needles, each aligned with ONE query of its tile: blocks far in the past.
-        let mut needles: Vec<Vec<usize>> = vec![Vec::new(); num_tiles];
-        for (qt, tile_needles) in needles.iter_mut().enumerate() {
-            let q_len = QT.min(b - qt * QT);
-            if c.start_pos + qt * QT + q_len <= QSA_DENSE_LEN {
-                continue;
-            }
-            // Strictly before the tile's first own block, so visible to every query of the tile.
-            let blk_lo = (c.start_pos + qt * QT) / 4;
-            for (i, &blk) in [7 + 3 * qt, 333 + 101 * qt, 1_234 + 17 * qt]
-                .iter()
-                .enumerate()
-            {
-                let blk = blk % blk_lo;
-                let q = qt * QT + (5 * i + 3) % q_len;
-                plant_needle(&mut c, blk, q, 2.0);
-                tile_needles.push(blk);
-            }
-        }
-        // A needle after the batch's last position is never selected (causal).
-        // (The 32K case ends at the cache's last block, so it has no future block to plant.)
-        let future = (start_pos + b + 64) / 4;
-        if future < max_blocks {
-            plant_needle(&mut c, future, b - 1, 4.0);
-        }
-        let qb = bf16_round(&c.idx_q);
-        let pb = bf16_round(&c.pooled);
-        for (qt, tile_needles) in needles.iter().enumerate() {
-            let t = union_indexer_tile(&c, &qb, &pb, qt);
-            let what = format!("start {start_pos} tile {qt}");
-            let q0 = qt * QT;
-            let q_len = QT.min(b - q0);
-            assert_eq!(t.p_last, start_pos + q0 + q_len - 1, "{what}");
-            if t.p_last < QSA_DENSE_LEN {
-                assert_eq!(t.num, t.nb, "{what}: identity count");
-                assert!((0..t.nb).all(|j| t.sel[j] == j as i32), "{what}: identity");
-                check_tile(&t, 0, &[], &what);
-                continue;
-            }
-            assert_eq!(t.num, QSA_SEL, "{what}");
-            assert_eq!(t.blk_lo, (start_pos + q0) / 4, "{what}: first local block");
-            assert!(
-                t.nb - t.blk_lo <= 5,
-                "{what}: 16 positions span <= 5 blocks"
-            );
-            check_tile(&t, t.blk_lo, tile_needles, &what);
-            assert!(
-                !t.sel.contains(&(future as i32)),
-                "{what}: future needle selected"
-            );
-            // Every query of the tile has its own block and all earlier positions of that block.
-            for qi in 0..q_len {
-                let blk = (start_pos + q0 + qi) / 4;
-                assert!(t.sel.contains(&(blk as i32)), "{what}: q{qi} own block");
-            }
-        }
-        // The selection table shrinks 16x: one row per tile.
-        assert_eq!(num_tiles, b.div_ceil(16));
-    }
-}
-
-// ============================================================================
-// V28-3: block-union sparse FP8 attention
-// ============================================================================
-
-struct AttnCase {
-    b: usize,
-    start_pos: usize,
-    q_rot: Vec<f32>, // [B, 16, 256]
-    gate: Vec<f32>,  // [B, 16, 256]
-    k8: Vec<u8>,     // [max_seq, 2, 256]
-    ks: Vec<f32>,    // [max_seq, 2]
-    v8: Vec<u8>,
-    vs: Vec<f32>,
-}
-
-fn quantize_rows(x: &[f32], rows: usize) -> (Vec<u8>, Vec<f32>) {
-    let mut q = vec![0u8; rows * 256];
-    let mut s = vec![0.0f32; rows];
-    for r in 0..rows {
-        let row = &x[r * 256..(r + 1) * 256];
-        let amax = row.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let scale = if amax > 0.0 { amax / 448.0 } else { 1.0 };
-        s[r] = scale;
-        for d in 0..256 {
-            q[r * 256 + d] = encode_fp8_e4m3(row[d] / scale);
-        }
-    }
-    (q, s)
-}
-
-fn attn_case(
-    b: usize,
-    start_pos: usize,
-    max_seq: usize,
-    seed: u64,
-) -> (AttnCase, Vec<f32>, Vec<f32>) {
-    let q_rot: Vec<f32> = rand_vec(b * 16 * 256, seed, 1.0)
-        .iter()
-        .map(|v| v / 16.0)
-        .collect();
-    let k = rand_vec(max_seq * 512, seed + 1, 1.0);
-    let v = rand_vec(max_seq * 512, seed + 2, 1.0);
-    let c = AttnCase {
-        b,
-        start_pos,
-        q_rot,
-        gate: rand_vec(b * 16 * 256, seed + 3, 2.0),
-        k8: Vec::new(),
-        ks: Vec::new(),
-        v8: Vec::new(),
-        vs: Vec::new(),
-    };
-    (c, k, v)
-}
-
-fn finish_case(c: &mut AttnCase, k: &[f32], v: &[f32], max_seq: usize) {
-    let (k8, ks) = quantize_rows(k, max_seq * 2);
-    let (v8, vs) = quantize_rows(v, max_seq * 2);
-    c.k8 = k8;
-    c.ks = ks;
-    c.v8 = v8;
-    c.vs = vs;
-}
-
-fn kv_pos_of(sel: &[i32], ns: usize, tile: usize, j: usize, p_last: usize) -> i64 {
-    let si = tile * 4 + j / 4;
-    if si >= ns || sel[si] < 0 {
-        return -1;
-    }
-    let kp = sel[si] as usize * 4 + j % 4;
-    if kp <= p_last { kp as i64 } else { -1 }
-}
-
-/// Exact model of one `full_attn_flash_fp8_qsa_union_prefill_v28_sm120` CTA (kvh, qt, hg).
-fn union_attn_cta(
-    c: &AttnCase,
-    sel: &[i32],
-    ns: usize,
-    kvh: usize,
-    qt: usize,
-    hg: usize,
-    out: &mut [f32],
-) {
-    let q0 = qt * QT;
-    let q_len = QT.min(c.b - q0);
-    let p_last = c.start_pos + q0 + q_len - 1;
-    let ns = ns.min(QSA_SEL);
-    let qh0 = kvh * 8 + hg * 2;
-    let mut q16 = vec![[0.0f32; 256]; 32];
-    let mut qsc = [1.0f32; 32];
-    for m in 0..32 {
-        let (hl, qi) = (m / 16, m % 16);
-        if qi >= q_len {
-            continue;
-        }
-        let src = &c.q_rot[((q0 + qi) * 16 + qh0 + hl) * 256..][..256];
-        let qmax = src.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-        let inv = if qmax > 16384.0 { 16384.0 / qmax } else { 1.0 };
-        qsc[m] = if qmax > 16384.0 { qmax / 16384.0 } else { 1.0 };
-        for d in 0..256 {
-            q16[m][d] = rh(src[d] * inv);
-        }
-    }
-    let mut m_max = [-3.402_823_5e38f32; 32];
-    let mut l_sum = [0.0f32; 32];
-    let mut o = vec![[0.0f32; 256]; 32];
-    for tile in 0..ns.div_ceil(4) {
-        let kp: Vec<i64> = (0..16)
-            .map(|j| kv_pos_of(sel, ns, tile, j, p_last))
-            .collect();
-        let row_of = |j: usize| (kp[j] as usize * 2 + kvh) * 256;
-        let k16: Vec<Vec<f32>> = (0..16)
-            .map(|j| {
-                (0..256)
-                    .map(|d| {
-                        if kp[j] >= 0 {
-                            decode_fp8_e4m3(c.k8[row_of(j) + d])
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        // V transposed: vt[d][j].
-        let vt: Vec<Vec<f32>> = (0..256)
-            .map(|d| {
-                (0..16)
-                    .map(|j| {
-                        if kp[j] >= 0 {
-                            decode_fp8_e4m3(c.v8[row_of(j) + d])
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let ksc: Vec<f32> = (0..16)
-            .map(|j| {
-                if kp[j] >= 0 {
-                    c.ks[kp[j] as usize * 2 + kvh]
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let vsc: Vec<f32> = (0..16)
-            .map(|j| {
-                if kp[j] >= 0 {
-                    c.vs[kp[j] as usize * 2 + kvh]
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        for m in 0..32 {
-            let qi = m % 16;
-            let live = qi < q_len;
-            let row_pos = (c.start_pos + q0 + qi) as i64;
-            let ok: Vec<bool> = (0..16)
-                .map(|j| live && kp[j] >= 0 && kp[j] <= row_pos)
-                .collect();
-            let s: Vec<f32> = (0..16)
-                .map(|j| dot64(&q16[m], &k16[j]) * qsc[m] * ksc[j])
-                .collect();
-            let any = ok.iter().any(|&x| x);
-            let row_max = (0..16)
-                .map(|j| if ok[j] { s[j] } else { -3.402_823_5e38 })
-                .fold(-3.402_823_5e38f32, f32::max);
-            let new_m = if l_sum[m] > 0.0 {
-                m_max[m].max(row_max)
-            } else {
-                row_max
-            };
-            let alpha_raw = if l_sum[m] > 0.0 {
-                (m_max[m] - new_m).exp()
-            } else {
-                0.0
-            };
-            let p: Vec<f32> = (0..16)
-                .map(|j| if ok[j] { (s[j] - new_m).exp() } else { 0.0 })
-                .collect();
-            let part = |g: usize| (p[4 * g] + p[4 * g + 1]) + (p[4 * g + 2] + p[4 * g + 3]);
-            let tile_l = (part(0) + part(1)) + (part(2) + part(3));
-            let pv: Vec<f32> = (0..16).map(|j| p[j] * vsc[j]).collect();
-            let pv_max = pv.iter().fold(0.0f32, |a, v| a.max(v.abs()));
-            let inv_pv = if pv_max > 0.0 { 1.0 / pv_max } else { 0.0 };
-            let (mut alpha, mut pvs, mut ph) = (1.0f32, 0.0f32, [0.0f32; 16]);
-            if any {
-                alpha = alpha_raw;
-                pvs = pv_max;
-                l_sum[m] = l_sum[m] * alpha_raw + tile_l;
-                m_max[m] = new_m;
-                for j in 0..16 {
-                    ph[j] = rh(pv[j] * inv_pv);
-                }
-            }
-            for (od, col) in o[m].iter_mut().zip(vt.iter()) {
-                *od = dot64(&ph, col).mul_add(pvs, *od * alpha);
-            }
-        }
-    }
-    for m in 0..32 {
-        let (hl, qi) = (m / 16, m % 16);
-        if qi >= q_len {
-            continue;
-        }
-        let l_den = l_sum[m].max(1e-6);
-        let base = ((q0 + qi) * 16 + qh0 + hl) * 256;
-        for d in 0..256 {
-            out[base + d] = (o[m][d] / l_den) * sigmoid(c.gate[base + d]);
-        }
-    }
-}
-
-/// FP64 gated attention of row (q, qh) over the key positions `keys` (all <= q_pos).
-fn ref_attn_row(c: &AttnCase, q: usize, qh: usize, keys: &[usize]) -> Vec<f64> {
-    let kvh = qh / 8;
-    let qv = &c.q_rot[(q * 16 + qh) * 256..][..256];
-    let s: Vec<f64> = keys
-        .iter()
-        .map(|&kp| {
-            let row = (kp * 2 + kvh) * 256;
-            let sc = f64::from(c.ks[kp * 2 + kvh]);
-            (0..256)
-                .map(|d| f64::from(qv[d]) * f64::from(decode_fp8_e4m3(c.k8[row + d])) * sc)
-                .sum()
-        })
-        .collect();
-    let mx = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let w: Vec<f64> = s.iter().map(|v| (v - mx).exp()).collect();
-    let den: f64 = w.iter().sum();
-    let mut o = vec![0.0f64; 256];
-    for (wi, &kp) in w.iter().zip(keys.iter()) {
-        let row = (kp * 2 + kvh) * 256;
-        let sc = f64::from(c.vs[kp * 2 + kvh]);
-        for (d, od) in o.iter_mut().enumerate() {
-            *od += wi / den * f64::from(decode_fp8_e4m3(c.v8[row + d])) * sc;
-        }
-    }
-    let base = (q * 16 + qh) * 256;
-    (0..256)
-        .map(|d| o[d] * f64::from(sigmoid(c.gate[base + d])))
-        .collect()
-}
-
-fn selected_keys(t: &TileSel, q_pos: usize) -> Vec<usize> {
-    t.sel[..t.num]
-        .iter()
-        .flat_map(|&blk| (0..4).map(move |i| blk as usize * 4 + i))
-        .filter(|&kp| kp <= q_pos)
-        .collect()
-}
-
-#[test]
-fn v28_qsa_union_sparse_attn_matches_dense_when_all_blocks_selected_and_preserves_causal_mask() {
-    // --- L <= 2048: the union selection is the identity, so sparse == dense causal attention.
-    let (b, start_pos, max_seq) = (45usize, 301usize, 512usize);
-    let (mut c, mut k, mut v) = attn_case(b, start_pos, max_seq, 400);
-    finish_case(&mut c, &k, &v, max_seq);
-    let idx = IdxCase {
-        b,
-        start_pos,
-        max_blocks: max_seq / 4,
-        idx_q: vec![0.0; b * 512],
-        pooled: vec![0.0; max_seq * 32],
-    };
-    let num_tiles = b.div_ceil(QT);
-    let tiles: Vec<TileSel> = (0..num_tiles)
-        .map(|qt| union_indexer_tile(&idx, &idx.idx_q, &idx.pooled, qt))
-        .collect();
-    let run_all = |c: &AttnCase, tiles: &[TileSel]| -> Vec<f32> {
-        let mut out = vec![0.0f32; b * 16 * 256];
-        for (qt, t) in tiles.iter().enumerate() {
-            for kvh in 0..2 {
-                for hg in 0..4 {
-                    union_attn_cta(c, &t.sel, t.num, kvh, qt, hg, &mut out);
-                }
-            }
-        }
-        out
-    };
-    let got = run_all(&c, &tiles);
-    let mut want = vec![0.0f64; b * 16 * 256];
-    for q in 0..b {
-        let keys: Vec<usize> = (0..=start_pos + q).collect();
-        for qh in 0..16 {
-            want[(q * 16 + qh) * 256..][..256].copy_from_slice(&ref_attn_row(&c, q, qh, &keys));
-        }
-    }
-    let e = rel_l2(&got, &want);
-    assert!(e < 2e-3, "identity selection vs dense FP64: rel_l2 {e:.3e}");
-
-    // --- Per-query causal mask inside the tile's shared local blocks: rewriting every token
-    // after query 0 of tile 1 leaves its output bit-identical and changes the tile's last query.
-    let q_first = QT;
-    let q_lastq = 2 * QT - 1;
-    for p in start_pos + q_first + 1..max_seq {
-        for i in 0..512 {
-            k[p * 512 + i] = -k[p * 512 + i] * 1.7;
-            v[p * 512 + i] = v[p * 512 + i] * 0.3 + 0.5;
-        }
-    }
-    let mut c2 = AttnCase {
-        b,
-        start_pos,
-        q_rot: c.q_rot.clone(),
-        gate: c.gate.clone(),
-        k8: Vec::new(),
-        ks: Vec::new(),
-        v8: Vec::new(),
-        vs: Vec::new(),
-    };
-    finish_case(&mut c2, &k, &v, max_seq);
-    let got2 = run_all(&c2, &tiles);
-    let row = |o: &[f32], q: usize| o[q * 4096..(q + 1) * 4096].to_vec();
-    assert_eq!(
-        row(&got, q_first),
-        row(&got2, q_first),
-        "future tokens leaked into q{q_first}"
-    );
-    assert_ne!(
-        row(&got, q_lastq),
-        row(&got2, q_lastq),
-        "q{q_lastq} sees those tokens"
-    );
-    // Tile 1's forced local block range includes positions after q_first's own.
-    assert!(
-        (start_pos + q_first) % 4 != 3,
-        "q_first shares its block with later tokens"
-    );
-
-    // --- 16K needle: the indexer's union keeps blocks planted for single queries, and the union
-    // sparse attention matches the exact sparse reference and (needles dominating) dense.
-    let (b, max_seq) = (16usize, 16_384usize);
-    let start_pos = max_seq - b;
-    let mut idx = IdxCase {
-        b,
-        start_pos,
-        max_blocks: max_seq / 4,
-        idx_q: rand_vec(b * 512, 410, 1.0),
-        pooled: rand_vec(max_seq * 32, 411, 0.25),
-    };
-    let needle_blocks = [37usize, 1_500, 3_333];
-    for (i, &blk) in needle_blocks.iter().enumerate() {
-        plant_needle(&mut idx, blk, [2, 9, 15][i], 2.0);
-    }
-    let t = union_indexer_tile(&idx, &bf16_round(&idx.idx_q), &bf16_round(&idx.pooled), 0);
-    assert_eq!(t.num, QSA_SEL);
-    check_tile(&t, t.blk_lo, &needle_blocks, "16K tile");
-
-    let (mut c, mut k, v) = attn_case(b, start_pos, max_seq, 420);
-    // Heads 0 and 1 (CTA kvh 0, hg 0) of every query share direction u; the needle tokens' keys
-    // (KV head 0) are 32 u, a score of ~16 against ~0 elsewhere.
-    let u: Vec<f32> = rand_vec(256, 421, 1.0)
-        .iter()
-        .map(|x| if *x >= 0.0 { 1.0 / 16.0 } else { -1.0 / 16.0 })
-        .collect();
-    for q in 0..b {
-        for qh in 0..2 {
-            let row = &mut c.q_rot[(q * 16 + qh) * 256..][..256];
-            for (x, &ud) in row.iter_mut().zip(u.iter()) {
-                *x = 0.5 * ud + 0.05 * *x;
-            }
-        }
-    }
-    for &blk in &needle_blocks {
-        for p in blk * 4..blk * 4 + 4 {
-            for d in 0..256 {
-                k[p * 512 + d] = 32.0 * u[d] + 0.01 * k[p * 512 + d];
-            }
-        }
-    }
-    finish_case(&mut c, &k, &v, max_seq);
-    let mut got = vec![0.0f32; b * 16 * 256];
-    union_attn_cta(&c, &t.sel, t.num, 0, 0, 0, &mut got);
-    let mut got_rows = Vec::new();
-    let mut want_sparse = Vec::new();
-    let mut want_dense = Vec::new();
-    for q in 0..b {
-        let q_pos = start_pos + q;
-        let sparse_keys = selected_keys(&t, q_pos);
-        assert!(sparse_keys.iter().all(|&kp| kp <= q_pos));
-        let dense_keys: Vec<usize> = (0..=q_pos).collect();
-        for qh in 0..2 {
-            got_rows.extend_from_slice(&got[(q * 16 + qh) * 256..][..256]);
-            want_sparse.extend(ref_attn_row(&c, q, qh, &sparse_keys));
-            want_dense.extend(ref_attn_row(&c, q, qh, &dense_keys));
-        }
-    }
-    let e_sparse = rel_l2(&got_rows, &want_sparse);
-    let e_dense = rel_l2(&got_rows, &want_dense);
-    assert!(e_sparse < 2e-3, "16K union vs exact sparse: {e_sparse:.3e}");
-    assert!(e_dense < 2e-3, "16K needle union vs dense: {e_dense:.3e}");
 }

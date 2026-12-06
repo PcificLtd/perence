@@ -11566,14 +11566,12 @@ pub const V27_GDN_RECUR: usize = 2;
 
 /// Frozen V28 kernel ABI of `qwen4_sm120_v28_decode.cuh` then `qwen4_sm120_v28_prefill.cuh`:
 /// `(name, parameter count)`.
-pub const V28_KERNEL_ABI: [(&str, usize); 7] = [
+pub const V28_KERNEL_ABI: [(&str, usize); 5] = [
     ("nvfp4_gemm_bf16_tc_v28_sm120", 8),
     ("moe_plan_tiles_m16_v28_sm120", 6),
     ("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120", 13),
     ("moe_nvfp4_down_w4a16_v28_sm120", 11),
     ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12),
-    ("qsa_indexer_score_topk_union_v28_sm120", 8),
-    ("full_attn_flash_fp8_qsa_union_prefill_v28_sm120", 11),
 ];
 
 /// Indices into [`V28_KERNEL_ABI`] (and `Kernels::v28`).
@@ -11582,8 +11580,6 @@ pub const V28_MOE_PLAN_TILES_M16: usize = 1;
 pub const V28_MOE_GATE_UP_W4A16: usize = 2;
 pub const V28_MOE_DOWN_W4A16: usize = 3;
 pub const V28_GDN_RECUR: usize = 4;
-pub const V28_QSA_SCORE_TOPK_UNION: usize = 5;
-pub const V28_QSA_UNION_PREFILL: usize = 6;
 
 /// `QWEN4_W4A4_PREFILL_MIN_B` default: smallest prefill chunk whose routed MoE runs W4A4. Decode
 /// and verify (`B < 1024`) keep W4A16 weights x 16-bit activations.
@@ -11641,8 +11637,6 @@ pub struct Wave3cKnobs {
     pub v28_w4a16_moe: bool,
     /// `QWEN4_V28_GDN` (default on): full-warp chunk-16 GDN recurrence.
     pub v28_gdn: bool,
-    /// `QWEN4_V28_QSA_UNION` (default on): 16-query block-union QSA sparse prefill.
-    pub v28_qsa_union: bool,
     /// `QWEN4_CONCURRENT_SPEC_MAX_K` (`None` = adaptive: 8 at `C >= 8`, 16 at `C < 8`).
     pub concurrent_spec_max_k: Option<usize>,
 }
@@ -11660,7 +11654,6 @@ impl Wave3cKnobs {
             v28_shared_down: parse_default_on_env(get("QWEN4_V28_SHARED_DOWN").as_deref()),
             v28_w4a16_moe: parse_default_on_env(get("QWEN4_V28_W4A16_MOE").as_deref()),
             v28_gdn: parse_default_on_env(get("QWEN4_V28_GDN").as_deref()),
-            v28_qsa_union: parse_default_on_env(get("QWEN4_V28_QSA_UNION").as_deref()),
             concurrent_spec_max_k: num("QWEN4_CONCURRENT_SPEC_MAX_K")
                 .filter(|&k| (2..=CONCURRENT_SPEC_MAX_K).contains(&k)),
         }
@@ -11812,8 +11805,6 @@ pub fn v27_gdn_workspace_bytes(max_b: usize) -> usize {
 
 /// Rows per routed-MoE tile of the V28 W4A16 kernels (`V28_MOE_BM`).
 pub const V28_MOE_TILE_ROWS: usize = 16;
-/// Queries sharing one block selection in the V28 union QSA kernels (`V28_QT`).
-pub const V28_QSA_QUERY_TILE: usize = 16;
 /// The only launch shape `gdn_prefill_tc_chunk16_recur_v28_sm120` accepts (4 value-column tiles
 /// of 32 per head, 4 warps x 8 columns each); any other returns without writing.
 pub const V28_GDN_RECUR_DIMS: LaunchDims = ((32, 4, 1), (128, 1, 1));
@@ -11824,13 +11815,12 @@ pub struct V28Switches {
     pub shared_down: bool,
     pub w4a16_moe: bool,
     pub gdn: bool,
-    pub qsa_union: bool,
 }
 
 impl V28Switches {
     /// `moe_helpers_loaded`: `moe_group_experts_sm120`, `moe_reduce_8slots_shared_sm120` and
     /// `f32_to_fp16_vec`, which the V28 MoE shares with V9.
-    pub fn resolve(knobs: &Wave3cKnobs, loaded: [bool; 7], use_sm120: bool, moe_helpers_loaded: bool) -> Self {
+    pub fn resolve(knobs: &Wave3cKnobs, loaded: [bool; 5], use_sm120: bool, moe_helpers_loaded: bool) -> Self {
         let all = |idx: &[usize]| use_sm120 && idx.iter().all(|&i| loaded[i]);
         Self {
             shared_down: knobs.v28_shared_down && all(&[V28_SHARED_DOWN_BF16_TC]),
@@ -11838,7 +11828,6 @@ impl V28Switches {
                 && moe_helpers_loaded
                 && all(&[V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16]),
             gdn: knobs.v28_gdn && all(&[V28_GDN_RECUR]),
-            qsa_union: knobs.v28_qsa_union && all(&[V28_QSA_SCORE_TOPK_UNION, V28_QSA_UNION_PREFILL]),
         }
     }
 }
@@ -11879,23 +11868,6 @@ pub fn should_use_v28_gdn(enabled: bool, has_gdn_norm: bool, b: i32) -> bool {
 /// `[grid, max_blocks]` score scratch rows).
 pub fn qsa_score_grid(sm_count: usize) -> usize {
     (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID)
-}
-
-/// 16-query tiles of a `b`-row union QSA prefill.
-pub fn v28_qsa_query_tiles(b: i32) -> u32 {
-    (b.max(0) as u32).div_ceil(V28_QSA_QUERY_TILE as u32)
-}
-
-/// `gridDim.x` of `qsa_indexer_score_topk_union_v28_sm120` (it grid-strides over query tiles):
-/// at most one CTA per tile and never more than the `score_grid` rows of score scratch.
-pub fn v28_qsa_union_grid_x(b: i32, score_grid: u32) -> u32 {
-    v28_qsa_query_tiles(b).min(score_grid).max(1)
-}
-
-/// Grid of `full_attn_flash_fp8_qsa_union_prefill_v28_sm120`: `(kv heads, query tiles, head
-/// groups)`.
-pub fn v28_qsa_union_attn_grid(b: i32) -> (u32, u32, u32) {
-    (2, v28_qsa_query_tiles(b), 4)
 }
 
 // ============================================================================================
@@ -12500,7 +12472,7 @@ pub struct Wave3cProfile {
     pub concurrent_spec_graphs_enabled: bool,
     /// Concurrent speculative rounds that replayed captured verify graphs.
     pub concurrent_spec_graph_hits: u64,
-    pub v28_loaded: [bool; 7],
+    pub v28_loaded: [bool; 5],
     pub v28_enabled: V28Switches,
 }
 
@@ -12530,7 +12502,6 @@ pub fn wave3c_profile_fields(p: &Wave3cProfile) -> serde_json::Value {
         "v28_shared_down_enabled": p.v28_enabled.shared_down,
         "v28_w4a16_moe_enabled": p.v28_enabled.w4a16_moe,
         "v28_gdn_enabled": p.v28_enabled.gdn,
-        "v28_qsa_union_enabled": p.v28_enabled.qsa_union,
     })
 }
 
@@ -13096,9 +13067,8 @@ mod cuda_engine {
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
         v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
         V28_SHARED_DOWN_BF16_TC, V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16,
-        V28_GDN_RECUR, V28_GDN_RECUR_DIMS, V28_QSA_SCORE_TOPK_UNION, V28_QSA_UNION_PREFILL,
+        V28_GDN_RECUR, V28_GDN_RECUR_DIMS,
         should_use_v28_shared_down, should_use_v28_w4a16_moe, should_use_v28_gdn, v28_moe_max_tiles,
-        v28_qsa_union_grid_x, v28_qsa_union_attn_grid,
         wave3c_profile_fields, kv_page_copy_plan_after_shared,
         l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k,
         hybrid_stage_a_burst, hybrid_slot_drafts, chain_grammar_and_suffix,
@@ -15236,7 +15206,7 @@ mod cuda_engine {
         /// V27 kernels in [`V27_KERNEL_ABI`] order.
         v27: [Option<CudaFunction>; 3],
         /// V28 kernels in [`V28_KERNEL_ABI`] order.
-        v28: [Option<CudaFunction>; 7],
+        v28: [Option<CudaFunction>; 5],
         /// V29 kernels in [`V29_KERNEL_ABI`] order.
         v29: [Option<CudaFunction>; 6],
         /// V30 kernels in [`V30_KERNEL_ABI`] order.
@@ -15737,7 +15707,7 @@ mod cuda_engine {
             self.v27.each_ref().map(Option::is_some)
         }
 
-        fn v28_loaded(&self) -> [bool; 7] {
+        fn v28_loaded(&self) -> [bool; 5] {
             self.v28.each_ref().map(Option::is_some)
         }
 
@@ -22074,14 +22044,13 @@ mod cuda_engine {
     /// `x_in`, positions already in `qsa.positions`): `index_qk = x_in @ index_qk_proj^T`
     /// (`[B, 640]`), per-head GemmaRMSNorm + partial RoPE into `idx_q` and the layer's raw /
     /// 4-token pooled key caches, then (only when `qsa.sparse`) the exact top-512 block selection
-    /// the sparse attention reads: one per 16-query tile under V28 (`[ceil(B / 16), 512]`), else
-    /// one per query (V26).
+    /// the sparse attention reads, one per query (`[B, 512]`): query `i`'s selection depends only
+    /// on its own index query and the blocks at or before its position, so prefill stays causal.
     fn dispatch_qsa_indexer(
         ctx: &DenseCtx<'_>,
         qsa: &QsaLayerCtx<'_>,
         s: &ScratchGpu,
         b: i32,
-        start_pos: i32,
     ) -> Result<()> {
         launch_dense(ctx, qsa.index_qk_proj, s.x_in.device_ptr(), qsa.qk, b)?;
         let mut p_qk = qsa.qk;
@@ -22110,17 +22079,6 @@ mod cuda_engine {
         let mut p_sel = qsa.selected;
         let mut p_nsel = qsa.num_selected;
         let mut max_blocks = qsa.max_tokens / QSA_BLOCK_TOKENS as i32;
-        if ctx.v28.qsa_union {
-            let mut sp = start_pos;
-            return launch_v28(
-                ctx.k,
-                V28_QSA_SCORE_TOPK_UNION,
-                ((v28_qsa_union_grid_x(b, qsa.score_grid), 1, 1), (128, 1, 1)),
-                ctx.stream,
-                ctx.use_pdl,
-                &mut kernel_args![p_idx_q, p_pool, p_score, p_sel, p_nsel, sp, max_blocks, b_arg],
-            );
-        }
         let grid = (b as u32).min(qsa.score_grid);
         launch_v26(
             ctx.k,
@@ -22203,20 +22161,7 @@ mod cuda_engine {
             // Phase 2: QSA sparse attention over the indexer's top-512 blocks (single-stream
             // prefill past 2,048 tokens), Split-KV FP8 decode (saturates 170 SMs on long
             // sequences) or FP8 FlashAttention.
-            if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse && ctx.v28.qsa_union) {
-                // V28 block-union attention over the indexer's per-16-query-tile selection.
-                let mut p_sel = qsa.selected;
-                let mut p_nsel = qsa.num_selected;
-                let (gx, gy, gz) = v28_qsa_union_attn_grid(b);
-                launch_v28(
-                    k,
-                    V28_QSA_UNION_PREFILL,
-                    ((gx, gy, gz), (128, 1, 1)),
-                    stream,
-                    ctx.use_pdl,
-                    &mut kernel_args![p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, sp, b_arg],
-                )?;
-            } else if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
+            if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
                 let mut p_sel = qsa.selected;
                 let mut p_nsel = qsa.num_selected;
                 launch_v26(
@@ -24554,7 +24499,7 @@ mod cuda_engine {
                     dispatch_paged_attn_core_multi_slot(ctx, fa, s, paged, b)?;
                 } else {
                     if let Some(ref qsa) = ctx.qsa {
-                        dispatch_qsa_indexer(ctx, qsa, s, b, start_pos)?;
+                        dispatch_qsa_indexer(ctx, qsa, s, b)?;
                     }
                     dispatch_full_attn_core(
                         ctx,
@@ -52126,7 +52071,7 @@ mod tests {
             cublaslt_fallbacks: 5,
             concurrent_spec_graphs_enabled: false,
             concurrent_spec_graph_hits: 0,
-            v28_loaded: [false; 7],
+            v28_loaded: [false; 5],
             v28_enabled: V28Switches::default(),
         };
         let f = wave3c_profile_fields(&p);
@@ -52162,7 +52107,6 @@ mod tests {
                 v28_shared_down: true,
                 v28_w4a16_moe: true,
                 v28_gdn: true,
-                v28_qsa_union: true,
                 concurrent_spec_max_k: None,
             }
         );
@@ -52210,8 +52154,7 @@ mod tests {
     }
 
     // ========================================================================================
-    // V28 (Wave 4A): BF16 TC shared_down, M = 16 W4A16 routed MoE, full-warp GDN recurrence,
-    // block-union QSA sparse prefill.
+    // V28 (Wave 4A): BF16 TC shared_down, M = 16 W4A16 routed MoE, full-warp GDN recurrence.
     // ========================================================================================
 
     #[test]
@@ -52234,24 +52177,13 @@ mod tests {
         );
         assert_eq!(V28_KERNEL_ABI[V28_MOE_DOWN_W4A16], ("moe_nvfp4_down_w4a16_v28_sm120", 11));
         assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR], ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12));
-        assert_eq!(
-            V28_KERNEL_ABI[V28_QSA_SCORE_TOPK_UNION],
-            ("qsa_indexer_score_topk_union_v28_sm120", 8)
-        );
-        assert_eq!(
-            V28_KERNEL_ABI[V28_QSA_UNION_PREFILL],
-            ("full_attn_flash_fp8_qsa_union_prefill_v28_sm120", 11)
-        );
-        // Drop-in ABIs: the V28 GDN recurrence and union attention take V27's / V26's arguments.
+        // Drop-in ABI: the V28 GDN recurrence takes V27's arguments.
         assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR].1, V27_KERNEL_ABI[V27_GDN_RECUR].1);
-        assert_eq!(V28_KERNEL_ABI[V28_QSA_UNION_PREFILL].1, V26_KERNEL_ABI[V26_QSA_SPARSE_PREFILL].1);
         // The header's launch contract: (32, 4, 1) x (128, 1, 1), anything else returns early.
         assert_eq!(V28_GDN_RECUR_DIMS, ((32, 4, 1), (128, 1, 1)));
         // Header tile sizes.
         let decode = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v28_decode.cuh");
-        let prefill = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v28_prefill.cuh");
         assert!(decode.contains(&format!("#define V28_MOE_BM {V28_MOE_TILE_ROWS}")));
-        assert!(prefill.contains(&format!("#define V28_QT {V28_QSA_QUERY_TILE}")));
         // `qwen4_sm120.cu` compiles both headers into the cubin the engine loads.
         let cu = include_str!("../../qwen4-kernels/kernels/qwen4_sm120.cu");
         assert!(cu.contains("#include \"qwen4_sm120_v28_decode.cuh\""));
@@ -52261,38 +52193,34 @@ mod tests {
     #[test]
     fn v28_knobs_default_on_and_env_disables_cleanly() {
         let none = Wave3cKnobs::from_lookup(|_| None);
-        assert!(none.v28_shared_down && none.v28_w4a16_moe && none.v28_gdn && none.v28_qsa_union);
+        assert!(none.v28_shared_down && none.v28_w4a16_moe && none.v28_gdn);
         for off in ["0", "off", "false"] {
             let env: HashMap<&str, &str> = HashMap::from([
                 ("QWEN4_V28_SHARED_DOWN", off),
                 ("QWEN4_V28_W4A16_MOE", off),
                 ("QWEN4_V28_GDN", off),
-                ("QWEN4_V28_QSA_UNION", off),
             ]);
             let k = Wave3cKnobs::from_lookup(|key| env.get(key).map(|v| v.to_string()));
-            assert!(!k.v28_shared_down && !k.v28_w4a16_moe && !k.v28_gdn && !k.v28_qsa_union, "{off}");
+            assert!(!k.v28_shared_down && !k.v28_w4a16_moe && !k.v28_gdn, "{off}");
             // V28 switches never touch the V26 / V27 ones.
             assert!(k.qsa_sparse && k.v27_gdn_tc && k.v27_fused_lmhead);
             assert_eq!(k.w4a4_prefill_min_b, None);
         }
         // Each env var disables exactly its own path.
         let only_gdn_off = Wave3cKnobs::from_lookup(|k| (k == "QWEN4_V28_GDN").then(|| "0".to_string()));
-        assert!(only_gdn_off.v28_shared_down && only_gdn_off.v28_w4a16_moe && only_gdn_off.v28_qsa_union);
+        assert!(only_gdn_off.v28_shared_down && only_gdn_off.v28_w4a16_moe);
         assert!(!only_gdn_off.v28_gdn);
 
         // Resolution against the loaded kernels and `use_sm120`.
-        let all = [true; 7];
+        let all = [true; 5];
         let on = V28Switches::resolve(&none, all, true, true);
-        assert_eq!(on, V28Switches { shared_down: true, w4a16_moe: true, gdn: true, qsa_union: true });
+        assert_eq!(on, V28Switches { shared_down: true, w4a16_moe: true, gdn: true });
         assert_eq!(V28Switches::resolve(&none, all, false, true), V28Switches::default());
         let mut no_down = all;
         no_down[V28_MOE_DOWN_W4A16] = false;
         let r = V28Switches::resolve(&none, no_down, true, true);
-        assert!(!r.w4a16_moe && r.shared_down && r.gdn && r.qsa_union);
+        assert!(!r.w4a16_moe && r.shared_down && r.gdn);
         assert!(!V28Switches::resolve(&none, all, true, false).w4a16_moe, "needs group / reduce / f32->fp16");
-        let mut no_union = all;
-        no_union[V28_QSA_SCORE_TOPK_UNION] = false;
-        assert!(!V28Switches::resolve(&none, no_union, true, true).qsa_union);
         let mut no_gemm = all;
         no_gemm[V28_SHARED_DOWN_BF16_TC] = false;
         assert!(!V28Switches::resolve(&none, no_gemm, true, true).shared_down);
@@ -52319,19 +52247,18 @@ mod tests {
         assert!(!should_use_v28_gdn(true, false, 1024), "raw y needs the RMSNorm gate after it");
 
         // Profile fields.
-        let mut loaded = [true; 7];
-        loaded[V28_QSA_UNION_PREFILL] = false;
+        let mut loaded = [true; 5];
+        loaded[V28_MOE_DOWN_W4A16] = false;
         let f = wave3c_profile_fields(&Wave3cProfile {
             v28_loaded: loaded,
-            v28_enabled: V28Switches { shared_down: true, w4a16_moe: false, gdn: true, qsa_union: false },
+            v28_enabled: V28Switches { shared_down: true, w4a16_moe: false, gdn: true },
             ..Wave3cProfile::default()
         });
-        assert_eq!(f["v28_kernels_loaded"], 6);
-        assert_eq!(f["v28_kernels_total"], 7);
+        assert_eq!(f["v28_kernels_loaded"], 4);
+        assert_eq!(f["v28_kernels_total"], 5);
         assert_eq!(f["v28_shared_down_enabled"], true);
         assert_eq!(f["v28_w4a16_moe_enabled"], false);
         assert_eq!(f["v28_gdn_enabled"], true);
-        assert_eq!(f["v28_qsa_union_enabled"], false);
     }
 
     #[test]
@@ -52383,32 +52310,18 @@ mod tests {
     }
 
     #[test]
-    fn v28_qsa_union_grid_and_score_scratch_bounds() {
+    fn qsa_score_grid_is_two_ctas_per_sm_within_the_score_scratch() {
         for sm_count in [1usize, 20, 48, 84, 128, 170, 188] {
             let score_grid = qsa_score_grid(sm_count);
             assert!((1..=QSA_SCORE_MAX_GRID).contains(&score_grid));
             assert_eq!(score_grid, (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID));
-            for b in 1..=4096i32 {
-                let tiles = v28_qsa_query_tiles(b);
-                assert_eq!(tiles as usize, (b as usize).div_ceil(V28_QSA_QUERY_TILE));
-                // `selected_blocks [tiles, 512]` / `num_selected [tiles]` fit the `[max_b, ..]`
-                // V26 buffers.
-                assert!(tiles as usize <= b as usize);
-                // The scorer's `[gridDim.x, max_blocks]` scratch rows fit the allocated grid.
-                let grid = v28_qsa_union_grid_x(b, score_grid as u32);
-                assert!(grid >= 1 && grid as usize <= score_grid, "sm {sm_count}, b {b}");
-                assert!(grid <= tiles);
-                assert_eq!(v28_qsa_union_attn_grid(b), (2, tiles, 4));
-            }
         }
         // 2 x 170 SMs = 340 CTAs covers the full RTX 5090 SM grid without artificial 128-CTA cap.
-        assert_eq!(v28_qsa_union_grid_x(8192, qsa_score_grid(170) as u32), 340);
-        assert_eq!(v28_qsa_union_grid_x(2049, qsa_score_grid(170) as u32), 129);
-        assert_eq!(v28_qsa_union_grid_x(100, qsa_score_grid(20) as u32), 7);
+        assert_eq!(qsa_score_grid(170), 340);
     }
 
     #[test]
-    fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_v26_fallbacks() {
+    fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_fallbacks() {
         let src = include_str!("gpu_engine.rs");
         let engine = &src[..src.find("\nmod tests {").expect("top-level tests module")];
         let at = |needle: &str, from: usize| -> usize {
@@ -52425,8 +52338,6 @@ mod tests {
             "V28_MOE_GATE_UP_W4A16,",
             "V28_MOE_DOWN_W4A16,",
             "V28_GDN_RECUR,",
-            "V28_QSA_SCORE_TOPK_UNION,",
-            "V28_QSA_UNION_PREFILL,",
         ] {
             assert!(launched.contains(&idx), "no launch_v28 of {idx}: {launched:?}");
         }
@@ -52448,11 +52359,28 @@ mod tests {
         let v28_recur = at("V28_GDN_RECUR,", v27_block);
         let v27_recur = at("V27_GDN_RECUR,", v27_block);
         assert!(v28_gdn < v28_recur && v28_recur < v27_recur);
-        // QSA: union indexer and attention, V26 kernels as fallback.
-        let idx = at("fn dispatch_qsa_indexer(", 0);
-        assert!(at("V28_QSA_SCORE_TOPK_UNION,", idx) < at("V26_QSA_SCORE_TOPK,", idx));
-        let core = at("fn dispatch_full_attn_core(", 0);
-        assert!(at("V28_QSA_UNION_PREFILL,", core) < at("V26_QSA_SPARSE_PREFILL,", core));
+    }
+
+    /// QSA sparse prefill must stay causal: query `i`'s block selection and attention may not
+    /// depend on any later query of the chunk. Only the per-query V26 indexer and attention
+    /// guarantee that; a selection shared by a tile of queries lets a later query evict a block
+    /// an earlier query needs (`qsa_sparse_prefill_future_query_cannot_change_an_earlier_output`).
+    #[test]
+    fn qsa_sparse_prefill_dispatches_only_per_query_selection_and_attention() {
+        let src = include_str!("gpu_engine.rs");
+        let engine = &src[..src.find("\nmod tests {").expect("top-level tests module")];
+        let body = |name: &str| -> &str {
+            let start = engine.find(name).unwrap_or_else(|| panic!("missing `{name}`"));
+            let end = engine[start + 1..].find("\n    fn ").map_or(engine.len(), |e| start + 1 + e);
+            &engine[start..end]
+        };
+        let indexer = body("fn dispatch_qsa_indexer(");
+        assert!(indexer.contains("V26_QSA_SCORE_TOPK,"), "per-query V26 indexer");
+        let core = body("fn dispatch_full_attn_core(");
+        assert!(core.contains("V26_QSA_SPARSE_PREFILL,"), "per-query V26 sparse attention");
+        for shared in ["V28_QSA", "qsa_union", "union_v28", "QSA_UNION"] {
+            assert!(!engine.contains(shared), "a shared-selection QSA path is still wired: `{shared}`");
+        }
     }
 
     #[test]

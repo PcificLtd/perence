@@ -1339,7 +1339,7 @@ pub struct ConcurrentSpecLayout {
     pub splitkv_out: usize,
     /// `[B_max, 16, 16]` F32 (`m` and `l` each).
     pub splitkv_ml: usize,
-    /// `[B_max, 32]` F32 / i32 (draft top-k vals, ids, probs each).
+    /// `[B_max, 32]` F32 / i32 (candidate ids and probs, draft top-k ids and probs each).
     pub draft_topk: usize,
     /// `[128, vocab]` F32.
     pub multi_slot_logits: usize,
@@ -1358,16 +1358,16 @@ impl ConcurrentSpecLayout {
         let s = spec_slots.min(MAX_CONCURRENT_SPEC_SLOTS);
         let b = s * DFLASH2_BLOCK_SIZE;
         let gdn = CONCURRENT_GDN_LAYERS;
-        let control = s * 4 * 3 // slot ids, base pos, seq lens
+        let control = s * 4 * 3 // slot ids, base pos, anchors
             + b * 4 // tokens
             + s * CONCURRENT_SPEC_REPLAY_ROWS * 4 // draft ids
             + b * 4 // accepted ids
             + s * 4 // num accepted
-            + s * 8 // rng seeds
-            + s * 4 * 3 // temps, top-p, top-k
-            + s * 8 // ring ptrs
+            + 2 * s * 3 * 4 // draft + verify `[inv_temp, top_p, min_p]`
+            + 2 * s * 4 * 4 // draft + verify `[seed_lo, seed_hi, step, top_k]`
             + 2 * gdn * s * 8 // live + alt SSM ptrs
-            + s * 8 // page table ptrs
+            + 2 * b * 4 // ring row positions + ring row slots
+            + 2 * b * 4 // candidate + draft top-k lens
             + DFLASH2_CTX_SHORTLIST_CAP * 4;
         Self {
             spec_slots: s,
@@ -1414,7 +1414,7 @@ impl ConcurrentSpecLayout {
             + self.proj_hidden
             + self.splitkv_out
             + 2 * self.splitkv_ml
-            + 3 * self.draft_topk
+            + 4 * self.draft_topk
             + self.multi_slot_logits
             + 2 * self.lmhead_stage1
             + self.control
@@ -1657,6 +1657,152 @@ pub fn concurrent_spec_profile_fields(
         }
     })
 }
+
+/// Verify rows per slot of a concurrent speculative round: the fed (anchor) token plus
+/// `K - 1 = 7` DFlash2 drafts, so one round emits `1..=K` tokens per slot.
+pub const CONCURRENT_SPEC_K: usize = DFLASH2_BLOCK_SIZE;
+
+/// One active slot as [`can_run_concurrent_spec`] sees it.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConcurrentSpecRowView<'a> {
+    pub slot: usize,
+    /// KV rows including the fed token, which sits at position `kv_len - 1`.
+    pub kv_len: usize,
+    /// KV rows the slot's page table already covers.
+    pub reserved_kv_rows: usize,
+    /// The slot's pooled DFlash2 ring coverage.
+    pub coverage: Dflash2Coverage,
+    pub sampling: &'a SamplingParams,
+}
+
+/// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
+/// one-token-per-slot decode. `spec_slots` is `None` without a speculative pool or DFlash2.
+/// Every slot must sit inside the pool, have a ring that ends at its fed token's position and
+/// holds the whole window (the single-stream `dflash2_ring_ready` rule), use GPU-exact sampling
+/// (no repetition / presence penalty, top-k within the Top-32), have KV pages for all `K` verify
+/// rows, and stay clear of the context end (`pos + K < max_seq_len`). `C * K` rows must fit the
+/// forward scratch (`max_rows`).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn can_run_concurrent_spec(
+    spec_slots: Option<usize>,
+    max_seq_len: usize,
+    max_rows: usize,
+    rows: &[ConcurrentSpecRowView<'_>],
+) -> bool {
+    let Some(spec_slots) = spec_slots else {
+        return false;
+    };
+    let c = rows.len();
+    (2..=spec_slots).contains(&c)
+        && c * CONCURRENT_SPEC_K <= max_rows
+        && rows.iter().all(|r| {
+            let Some(pos) = r.kv_len.checked_sub(1) else {
+                return false;
+            };
+            r.slot < spec_slots
+                && r.coverage.is_valid(DFLASH2_SLIDING_WINDOW, pos)
+                && can_use_gpu_stochastic_sampling(r.sampling, true)
+                && pos + CONCURRENT_SPEC_K < max_seq_len
+                && r.reserved_kv_rows >= pos + CONCURRENT_SPEC_K
+        })
+}
+
+/// `(live, alt)` SSM pointers of a slot on `bank` (`0` = `pool.slot_state`, `1` = the
+/// speculative `slot_state_alt`). Every reader of a slot's recurrent state (non-speculative
+/// decode, lone-slot promotion, the next verify) takes `live`; the verify writes `alt`.
+pub fn spec_ssm_bank_ptrs(bank: u8, bank0_ptr: u64, bank1_ptr: u64) -> (u64, u64) {
+    if bank & 1 == 0 {
+        (bank0_ptr, bank1_ptr)
+    } else {
+        (bank1_ptr, bank0_ptr)
+    }
+}
+
+/// The bank after a speculative round: the replay leaves every slot's committed state in its
+/// `alt` pointer, so flipping makes it live without a copy.
+pub fn flip_ssm_bank(bank: u8) -> u8 {
+    (bank & 1) ^ 1
+}
+
+/// One accepted verify row the batched DFlash2 context ingest writes into a ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecIngestRow {
+    /// Pool slot whose ring receives the row.
+    pub ring_slot: i32,
+    /// Absolute token position of the row.
+    pub ring_pos: i32,
+    /// Verify row (`c * k + j`) whose target taps feed the row.
+    pub tap_row: usize,
+}
+
+/// Compacted ingest rows of a round: slot `c` (pool slot `slots[c]`, fed token at
+/// `base_pos[c]`) keeps its first `num_accepted[c]` (clamped to `1..=k`) verify rows, in order.
+pub fn concurrent_spec_ingest_rows(
+    slots: &[usize],
+    base_pos: &[i32],
+    num_accepted: &[usize],
+    k: usize,
+) -> Vec<SpecIngestRow> {
+    slots
+        .iter()
+        .zip(base_pos)
+        .zip(num_accepted)
+        .enumerate()
+        .flat_map(|(c, ((&slot, &pos), &n))| {
+            (0..n.clamp(1, k)).map(move |j| SpecIngestRow {
+                ring_slot: slot as i32,
+                ring_pos: pos + j as i32,
+                tap_row: c * k + j,
+            })
+        })
+        .collect()
+}
+
+/// `(src_row, dst_row, rows)` contiguous tap copies that compact the accepted verify rows of
+/// every slot (the same order as [`concurrent_spec_ingest_rows`]).
+pub fn concurrent_spec_tap_runs(num_accepted: &[usize], k: usize) -> Vec<(usize, usize, usize)> {
+    let mut dst = 0;
+    num_accepted
+        .iter()
+        .enumerate()
+        .map(|(c, &n)| {
+            let n = n.clamp(1, k);
+            let run = (c * k, dst, n);
+            dst += n;
+            run
+        })
+        .collect()
+}
+
+/// `[C * K]` verify tokens: `[anchor[c], drafts[c * (K - 1)..(c + 1) * (K - 1)]]` per slot.
+pub fn concurrent_spec_verify_tokens(anchors: &[i32], drafts: &[i32]) -> Vec<i32> {
+    let d = CONCURRENT_SPEC_K - 1;
+    anchors
+        .iter()
+        .enumerate()
+        .flat_map(|(c, &a)| std::iter::once(a).chain(drafts[c * d..(c + 1) * d].iter().copied()))
+        .collect()
+}
+
+/// Indices into [`V25_KERNEL_ABI`] (and `Kernels::v25_multi_slot`).
+pub const V25_DFLASH2_EMBED: usize = 0;
+pub const V25_DFLASH2_GEMM_FP8: usize = 1;
+pub const V25_DFLASH2_GEMM_BF16: usize = 2;
+pub const V25_DFLASH2_QK_NORM_ROPE: usize = 3;
+pub const V25_DFLASH2_ATTN: usize = 4;
+pub const V25_DFLASH2_SELECTOR: usize = 5;
+pub const V25_DFLASH2_GATHER_TAIL: usize = 6;
+pub const V25_SHORTLIST_LMHEAD: usize = 7;
+pub const V25_GDN_CONV: usize = 8;
+pub const V25_GDN_CONV_ROLLBACK: usize = 9;
+pub const V25_GDN_PINGPONG: usize = 10;
+pub const V25_GDN_REPLAY: usize = 11;
+pub const V25_FULL_ATTN_PREP: usize = 12;
+pub const V25_FULL_ATTN_VERIFY: usize = 13;
+pub const V25_PLE_VERIFY: usize = 14;
+pub const V25_PLE_ROLLBACK: usize = 15;
+pub const V25_STOCH_VERIFY: usize = 17;
 
 /// Smallest non-speculative concurrent step that takes the batched `cuBLASLt` `lm_head` (one GEMM
 /// for all rows instead of `C / 8` serial fused top-k chunks).
@@ -7861,6 +8007,13 @@ pub use cuda_engine::LiveQwen4Engine;
 
 #[cfg(feature = "cuda")]
 mod cuda_engine {
+    /// Kernel-argument array from mutable locals (`&mut x as *mut T` per argument).
+    macro_rules! kernel_args {
+        ($($v:ident),* $(,)?) => {
+            [$(&raw mut $v as *mut c_void),*]
+        };
+    }
+
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::fs::File;
@@ -8058,6 +8211,16 @@ mod cuda_engine {
         l2_pin_mb_after_attempt, parse_moe_expert_major_env, 
         prewarm_plan, propose_structural_literal, select_hc_norm_down_kernel,
         select_v13_moe_path, should_use_v13_shared_down_prefill,
+    };
+    use super::{
+        CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecRowView, SpecIngestRow,
+        V21_DFLASH2_SPLITKV_SPLITS, V25_DFLASH2_ATTN, V25_DFLASH2_EMBED, V25_DFLASH2_GATHER_TAIL,
+        V25_DFLASH2_GEMM_BF16, V25_DFLASH2_GEMM_FP8, V25_DFLASH2_QK_NORM_ROPE,
+        V25_DFLASH2_SELECTOR, V25_FULL_ATTN_PREP, V25_FULL_ATTN_VERIFY, V25_GDN_CONV,
+        V25_GDN_CONV_ROLLBACK, V25_GDN_PINGPONG, V25_GDN_REPLAY, V25_PLE_ROLLBACK,
+        V25_PLE_VERIFY, V25_SHORTLIST_LMHEAD, V25_STOCH_VERIFY, can_run_concurrent_spec,
+        concurrent_spec_ingest_rows, concurrent_spec_tap_runs, concurrent_spec_verify_tokens,
+        flip_ssm_bank, spec_ssm_bank_ptrs,
     };
     use super::{
         L1BakePlan, L1StateFacts, MTP_NUM_ACCEPTED_BYTE_OFF, MTP_VERIFY_READBACK_BYTES,
@@ -11544,6 +11707,148 @@ mod cuda_engine {
         Ok(())
     }
 
+    /// `dflash2_gemm_fp8_tc_batched_v25_sm120`: `Y[b, n] = X[b, k] @ (scale[n] * W_fp8[n, k])^T`
+    /// for `b = 1..=1024` BF16 rows in one launch.
+    fn launch_v25_gemm_fp8(
+        dl: &Dflash2Launch<'_>,
+        k: &Kernels,
+        fp8: &Dflash2Fp8Weights,
+        m: Dflash2Fp8Mat,
+        (x, y): (u64, u64),
+        b: usize,
+    ) -> Result<()> {
+        let (mut pw, mut ps, mut px, mut py) = (fp8.w(m), fp8.s(m), x, y);
+        let (mut n_a, mut k_a, mut b_a, mut add) = (m.n as i32, m.k as i32, b as i32, 0i32);
+        launch_v25(
+            k,
+            V25_DFLASH2_GEMM_FP8,
+            (((m.n / 16) as u32, b.div_ceil(32) as u32, 1), (128, 1, 1)),
+            dl.stream,
+            dl.use_pdl,
+            &mut kernel_args![pw, ps, px, py, n_a, k_a, b_a, add],
+        )
+    }
+
+    /// `dflash2_gemm_bf16_tc_batched_v25_sm120`: `Y[b, n] = X[b, k] @ W[n, k]^T` (BF16) for
+    /// `b = 1..=1024` rows in one launch.
+    fn launch_v25_gemm_bf16(
+        dl: &Dflash2Launch<'_>,
+        k: &Kernels,
+        w: u64,
+        (x, y): (u64, u64),
+        (n, kdim): (usize, usize),
+        b: usize,
+    ) -> Result<()> {
+        let (mut pw, mut px, mut py) = (w, x, y);
+        let (mut n_a, mut k_a, mut b_a, mut add) = (n as i32, kdim as i32, b as i32, 0i32);
+        launch_v25(
+            k,
+            V25_DFLASH2_GEMM_BF16,
+            (((n / 16) as u32, b.div_ceil(32) as u32, 1), (128, 1, 1)),
+            dl.stream,
+            dl.use_pdl,
+            &mut kernel_args![pw, px, py, n_a, k_a, b_a, add],
+        )
+    }
+
+    /// `dflash2_grouped_conv_v15_sm120` over `b` rows of 8-token blocks (`side` 0 = pre,
+    /// 1 = post); tap 1 is masked at every block start, so `C` slots batch in one launch.
+    fn launch_dflash2_grouped_conv_rows(
+        dl: &Dflash2Launch<'_>,
+        (x, coeffs, base_kernel, out): (u64, u64, u64, u64),
+        side: i32,
+        b: usize,
+    ) -> Result<()> {
+        let (mut px, mut pc, mut pb, mut po) = (x, coeffs, base_kernel, out);
+        let (mut b_a, mut side_a, mut blk_a) = (b as i32, side, DFLASH2_BLOCK_SIZE as i32);
+        let mut args: [*mut c_void; 7] = kernel_args![px, pc, pb, po, b_a, side_a, blk_a];
+        launch_v15(dl.k.grouped_conv, v15_grouped_conv_launch(b), dl.stream, dl.use_pdl, &mut args)
+    }
+
+    /// `dflash2_grouped_conv_rmsnorm_v19_sm120` over `b` rows of 8-token blocks.
+    fn launch_dflash2_conv_rmsnorm_rows(
+        dl: &Dflash2Launch<'_>,
+        func: &CudaFunction,
+        (x, coeffs, base_kernel): (u64, u64, u64),
+        (residual, norm_w): (u64, u64),
+        (out, residual_out): (u64, u64),
+        b: usize,
+    ) -> Result<()> {
+        let (mut px, mut pc, mut pb, mut pr, mut pw) = (x, coeffs, base_kernel, residual, norm_w);
+        let (mut po, mut pro) = (out, residual_out);
+        let (mut b_a, mut blk_a, mut h_a, mut eps_a) =
+            (b as i32, DFLASH2_BLOCK_SIZE as i32, DFLASH2_HIDDEN as i32, dl.eps);
+        let mut args: [*mut c_void; 11] =
+            kernel_args![px, pc, pb, pr, pw, po, pro, b_a, blk_a, h_a, eps_a];
+        launch_v15(func, v19_dflash2_conv_rmsnorm_launch(b), dl.stream, dl.use_pdl, &mut args)
+    }
+
+    /// `dflash2_swiglu_bf16_v15_sm120` over `b` rows: `mid = silu(gate) * up`.
+    fn launch_dflash2_swiglu_rows(dl: &Dflash2Launch<'_>, gate_up: u64, mid: u64, b: usize) -> Result<()> {
+        let (mut p_gu, mut p_mid) = (gate_up, mid);
+        let (mut b_a, mut inter) = (b as i32, DFLASH2_INTERMEDIATE as i32);
+        let mut args: [*mut c_void; 4] = kernel_args![p_gu, p_mid, b_a, inter];
+        launch_v15(dl.k.swiglu, v15_swiglu_launch(b), dl.stream, dl.use_pdl, &mut args)
+    }
+
+    /// `dflash2_attn_splitkv_reduce_v15_sm120` over `b` rows of `num_splits` partials.
+    fn launch_dflash2_attn_reduce_rows(
+        dl: &Dflash2Launch<'_>,
+        (partial_out, partial_m, partial_l): (u64, u64, u64),
+        out: u64,
+        num_splits: i32,
+        b: usize,
+    ) -> Result<()> {
+        let (mut p_po, mut p_pm, mut p_pl, mut p_out) = (partial_out, partial_m, partial_l, out);
+        let (mut splits, mut b_a) = (num_splits, b as i32);
+        let mut args: [*mut c_void; 6] = kernel_args![p_po, p_pm, p_pl, p_out, splits, b_a];
+        launch_v15(dl.k.attn_reduce, v15_attn_reduce_launch(b), dl.stream, dl.use_pdl, &mut args)
+    }
+
+    /// `dflash2_qk_norm_rope_multi_slot_v25_sm120` for DFlash2 layer `l`: `write_ctx = false`
+    /// rotates the Q / K heads of `rows` block rows in place; `write_ctx = true` writes the
+    /// rotated K and raw V of `rows` context rows into ring slot `row_slots[r]` at position
+    /// `row_pos[r]`. Rings are `[slot][layer][K | V][2048, 2, 128]` BF16 (10 MiB per slot).
+    fn launch_v25_qk_norm_rope(
+        dl: &Dflash2Launch<'_>,
+        k: &Kernels,
+        d: &Dflash2Gpu,
+        (l, rings): (usize, u64),
+        (buf, row_slots, row_pos): (u64, u64, u64),
+        rows: usize,
+        write_ctx: bool,
+    ) -> Result<()> {
+        let ly = &d.layout.layers[l];
+        let mut p_buf = buf;
+        let mut p_qn = if write_ctx { 0 } else { d.w(ly.q_norm) };
+        let mut p_kn = d.w(ly.k_norm);
+        let mut p_kr = rings + (2 * l * DFLASH2_RING_KV_LAYER_BYTES) as u64;
+        let mut p_vr = rings + ((2 * l + 1) * DFLASH2_RING_KV_LAYER_BYTES) as u64;
+        let (mut p_slots, mut p_pos) = (row_slots, row_pos);
+        let mut total = rows as i32;
+        let (mut nq, mut nkv, mut hd) =
+            (DFLASH2_NUM_Q_HEADS as i32, DFLASH2_NUM_KV_HEADS as i32, DFLASH2_HEAD_DIM as i32);
+        let mut stride = (CONCURRENT_SPEC_RING_BYTES / 2) as i32;
+        let (mut eps, mut theta) = (d.cfg.rms_norm_eps, d.cfg.rope_theta);
+        let mut wc = i32::from(write_ctx);
+        let heads = if write_ctx {
+            DFLASH2_NUM_KV_HEADS
+        } else {
+            DFLASH2_NUM_Q_HEADS + DFLASH2_NUM_KV_HEADS
+        };
+        launch_v25(
+            k,
+            V25_DFLASH2_QK_NORM_ROPE,
+            ((heads as u32, rows as u32, 1), (128, 1, 1)),
+            dl.stream,
+            dl.use_pdl,
+            &mut kernel_args![
+                p_buf, p_qn, p_kn, p_kr, p_vr, p_slots, p_pos, total, nq, nkv, hd, stride, eps,
+                theta, wc
+            ],
+        )
+    }
+
     struct ScratchGpu {
         max_b: usize,
         token_ids: DeviceBuffer,        // [MAX_B] i32
@@ -13207,6 +13512,193 @@ mod cuda_engine {
             seq_lens: u64,
             max_pages_per_seq: i32,
         },
+        /// GDN layer of a `C`-slot `K`-token speculative verify (V25): this layer's `[C]`
+        /// conv-state / live-SSM / alt-SSM pointer tables and its conv / replay history slices.
+        GdnVerify(GdnVerifyLayer),
+        /// Full-attention layer of a `C`-slot `K`-token speculative verify (V25).
+        AttnVerify(AttnVerifyLayer),
+    }
+
+    /// One GDN layer of the V25 multi-slot verify (see `gdn_verify_pingpong_multi_slot_v25_sm120`).
+    #[derive(Clone, Copy)]
+    struct GdnVerifyLayer {
+        /// `[C]` u64 -> each slot's `[8192, 3]` F32 conv state (read-only during the verify).
+        conv_ptr_table: u64,
+        /// `[C]` u64 -> each slot's live `[32, 128, 128]` BF16 SSM state (read-only).
+        ssm_live_table: u64,
+        /// `[C]` u64 -> each slot's alt SSM bank (receives the post-`K` state).
+        ssm_alt_table: u64,
+        /// `[C, K + 3, 8192]` F32 conv history of this layer.
+        conv_hist: u64,
+        /// `[C, max_log_steps, 48, 128]` BF16 / `[C, max_log_steps, 64]` F32 replay logs.
+        replay_kv: u64,
+        replay_gb: u64,
+        /// `[C * 32]` u32 self-resetting arrival counters.
+        head_done: u64,
+        c: i32,
+        k: i32,
+        max_log_steps: i32,
+    }
+
+    /// One full-attention layer of the V25 multi-slot verify (see
+    /// `full_attn_prep_mrope_kv_paged_verify_v25_sm120`).
+    #[derive(Clone, Copy)]
+    struct AttnVerifyLayer {
+        k_pages: u64,
+        k_scales: u64,
+        v_pages: u64,
+        v_scales: u64,
+        /// `[C, max_pages_per_seq]` i32.
+        page_tables: u64,
+        /// `[C]` i32 KV rows BEFORE the `K` verify rows (the fed token's position).
+        seq_lens: u64,
+        max_pages_per_seq: i32,
+        c: i32,
+        k: i32,
+    }
+
+    /// Launches V25 kernel `idx` of [`V25_KERNEL_ABI`] (PDL when enabled: every V25 kernel opens
+    /// with `pdl_wait_primary()`).
+    fn launch_v25(
+        k: &Kernels,
+        idx: usize,
+        dims: LaunchDims,
+        stream: *mut c_void,
+        use_pdl: bool,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let (name, n_args) = V25_KERNEL_ABI[idx];
+        let Some(func) = k.v25_multi_slot[idx].as_ref() else {
+            bail!("concurrent speculative decode needs V25 kernel `{name}`");
+        };
+        if args.len() != n_args {
+            bail!("`{name}` takes {n_args} arguments, got {}", args.len());
+        }
+        // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
+        // `qwen4_sm120_pro6000_dflash2.cuh` / `qwen4_sm120_pro6000_verify.cuh` (count checked
+        // against `V25_KERNEL_ABI` above), with device pointers sized for the launch grid.
+        unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
+    }
+
+    /// V25 GDN verify core for `C` slots x `K` rows: causal conv1d + SiLU from each slot's
+    /// read-only conv state (history logged for the rollback), then the ping-pong recurrence from
+    /// the live SSM bank into the alt bank with the fused RMSNorm + SiLU(z) gate into
+    /// `s.attn_out`. Returns the FP16 copy of the gated output when written.
+    fn dispatch_gdn_verify_multi_slot(
+        ctx: &DenseCtx<'_>,
+        la: &LinearAttnGpu,
+        s: &ScratchGpu,
+        v: GdnVerifyLayer,
+        b: i32,
+    ) -> Result<Option<u64>> {
+        let (c_u, rows) = (v.c as u32, v.c * v.k);
+        if rows != b {
+            bail!("GDN verify layer covers {rows} rows, the forward runs {b}");
+        }
+        let mut p_raw = s.qkv_buf.device_ptr();
+        let mut p_cw = la.conv1d_w.device_ptr();
+        let mut p_cs = v.conv_ptr_table;
+        // Post-conv rows go to `s.hc_up` (`[B, 8192]` F32, free during GDN attention).
+        let mut p_qkv = s.hc_up.device_ptr();
+        let mut p_hist = v.conv_hist;
+        let (mut c_a, mut k_a) = (v.c, v.k);
+        launch_v25(
+            ctx.k,
+            V25_GDN_CONV,
+            ((32, c_u, 1), (256, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![p_raw, p_cw, p_cs, p_qkv, p_hist, c_a, k_a],
+        )?;
+        let out_fp16 = can_use_gdn_rmsnorm_silu_gate_fp16(ctx.use_sm120, b, true)
+            .then(|| s.x_bf16_tmp.device_ptr());
+        let mut p_a = s.a_buf.device_ptr();
+        let mut p_b = s.b_buf.device_ptr();
+        let mut p_alog = la.a_log.device_ptr();
+        let mut p_dt = la.dt_bias.device_ptr();
+        let mut p_in = v.ssm_live_table;
+        let mut p_out_tbl = v.ssm_alt_table;
+        let mut p_rawo = s.attn_out.device_ptr();
+        let mut p_rkv = v.replay_kv;
+        let mut p_rgb = v.replay_gb;
+        let mut p_z = s.z_buf.device_ptr();
+        let mut p_nw = la.norm.device_ptr();
+        let mut p_out = s.attn_out.device_ptr();
+        let mut p_out16 = out_fp16.unwrap_or(0);
+        let mut p_done = v.head_done;
+        let mut steps = v.max_log_steps;
+        // `raw_out` aliases `out` (allowed: each element is read then written by one thread).
+        launch_v25(
+            ctx.k,
+            V25_GDN_PINGPONG,
+            ((32, 16, c_u), (128, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![
+                p_qkv, p_a, p_b, p_alog, p_dt, p_in, p_out_tbl, p_rawo, p_rkv, p_rgb, p_z, p_nw,
+                p_out, p_out16, p_done, c_a, k_a, steps
+            ],
+        )?;
+        Ok(out_fp16)
+    }
+
+    /// V25 full-attention verify core for `C` slots x `K` rows: Q/K norm + mRoPE + FP8 K/V
+    /// scatter of all `K` rows into each slot's pages (positions `seq_lens[c] + k`), then causal
+    /// paged attention (one split, gated) into `s.attn_out` (`[C * K, 4096]` F32).
+    fn dispatch_paged_attn_verify_multi_slot(
+        ctx: &DenseCtx<'_>,
+        fa: &FullAttnGpu,
+        s: &ScratchGpu,
+        v: AttnVerifyLayer,
+        b: i32,
+    ) -> Result<()> {
+        if v.c * v.k != b {
+            bail!("attention verify layer covers {} rows, the forward runs {b}", v.c * v.k);
+        }
+        let mut p_qg = s.qkv_buf.device_ptr();
+        let mut p_k = s.k_buf.device_ptr();
+        let mut p_v = s.v_buf.device_ptr();
+        let mut p_qn = fa.q_norm.device_ptr();
+        let mut p_kn = fa.k_norm.device_ptr();
+        let mut p_pt = s.pos_t.device_ptr();
+        let mut p_ph = s.pos_h.device_ptr();
+        let mut p_pw = s.pos_w.device_ptr();
+        let mut p_table = v.page_tables;
+        let mut p_lens = v.seq_lens;
+        let mut p_qrot = s.q_rot_buf.device_ptr();
+        let mut p_gate = s.gate_buf.device_ptr();
+        let mut p_kp = v.k_pages;
+        let mut p_ks = v.k_scales;
+        let mut p_vp = v.v_pages;
+        let mut p_vs = v.v_scales;
+        let mut max_pages = v.max_pages_per_seq;
+        let mut page_shift = qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS.trailing_zeros() as i32;
+        let (mut c_a, mut k_a) = (v.c, v.k);
+        launch_v25(
+            ctx.k,
+            V25_FULL_ATTN_PREP,
+            ((16, b as u32, 1), (256, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![
+                p_qg, p_k, p_v, p_qn, p_kn, p_pt, p_ph, p_pw, p_table, p_lens, p_qrot, p_gate, p_kp,
+                p_ks, p_vp, p_vs, max_pages, page_shift, c_a, k_a
+            ],
+        )?;
+        let mut p_out = s.attn_out.device_ptr();
+        let (mut p_out16, mut p_po, mut p_pm, mut p_pl) = (0u64, 0u64, 0u64, 0u64);
+        let pairs = (v.k as u32).div_ceil(2);
+        launch_v25(
+            ctx.k,
+            V25_FULL_ATTN_VERIFY,
+            ((2, 1, v.c as u32 * pairs), (128, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![
+                p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_out, p_out16, p_po,
+                p_pm, p_pl, max_pages, page_shift, c_a, k_a
+            ],
+        )
     }
 
     /// Device buffers and switches for the optional V13 decode kernels.
@@ -17436,7 +17928,11 @@ mod cuda_engine {
 
                 // `Some(out_fp16)` once the V14 kernel already normalized + gated `attn_out`.
                 let mut v14_gdn_out_fp16: Option<Option<u64>> = None;
-                let is_raw_gdn_out = if let Some(MultiSlotLayer::Gdn {
+                let is_raw_gdn_out = if let Some(MultiSlotLayer::GdnVerify(v)) = ctx.multi_slot {
+                    // V25 C-slot K-token verify: the gated output is already normalized.
+                    v14_gdn_out_fp16 = Some(dispatch_gdn_verify_multi_slot(ctx, la, s, v, b)?);
+                    true
+                } else if let Some(MultiSlotLayer::Gdn {
                     ssm_ptr_table,
                     conv_ptr_table,
                     conv_tickets,
@@ -17803,7 +18299,9 @@ mod cuda_engine {
             }
             AttnGpu::Full(fa) => {
                 dispatch_full_layer_pre_attn(ctx, layer, s, b, hc_state)?;
-                if let Some(paged) = ctx.multi_slot {
+                if let Some(MultiSlotLayer::AttnVerify(v)) = ctx.multi_slot {
+                    dispatch_paged_attn_verify_multi_slot(ctx, fa, s, v, b)?;
+                } else if let Some(paged) = ctx.multi_slot {
                     dispatch_paged_attn_core_multi_slot(ctx, fa, s, paged, b)?;
                 } else {
                     dispatch_full_attn_core(
@@ -20803,8 +21301,8 @@ mod cuda_engine {
         /// `[64]` i32 KV rows per batch row (including this step's token).
         seq_lens: DeviceBuffer,
         max_pages_per_seq: usize,
-        /// Slot of each batch row the pointer tables were last built for.
-        row_slots: Vec<usize>,
+        /// `(slot, live SSM bank)` of each batch row the pointer tables were last built for.
+        row_slots: Vec<(usize, u8)>,
         /// Page table last uploaded for each batch row.
         row_tables: Vec<Vec<u32>>,
         /// `C`-slot decode graphs (`C = 2..=64`), captured lazily on the first `C`-row step.
@@ -20864,29 +21362,34 @@ mod cuda_engine {
         dflash2_splitkv_out: DeviceBuffer, // [B_max, 16, 16, 128] f32
         dflash2_splitkv_m: DeviceBuffer,   // [B_max, 16, 16] f32
         dflash2_splitkv_l: DeviceBuffer,   // [B_max, 16, 16] f32
-        d_draft_topk_vals: DeviceBuffer,   // [B_max, 32] f32
-        d_draft_topk_ids: DeviceBuffer,    // [B_max, 32] i32
+        d_cand_ids: DeviceBuffer,          // [B_max, 32] i32 draft lm_head Top-32 ids
+        d_cand_probs: DeviceBuffer,        // [B_max, 32] f32 their T = 1 softmax
+        d_draft_topk_ids: DeviceBuffer,    // [B_max, 32] i32 selector distributions
         d_draft_probs: DeviceBuffer,       // [B_max, 32] f32
         /// `[128, vocab]` F32 batched verify logits (one `cuBLASLt` call per 128 rows).
         multi_slot_logits: DeviceBuffer,
         /// `[B_max, 16, 32]` F32 / i32 Stage-1 Top-32 partials.
         lmhead_stage1_vals: DeviceBuffer,
         lmhead_stage1_ids: DeviceBuffer,
-        d_slot_ids: DeviceBuffer,        // [spec_slots] i32
-        d_base_pos: DeviceBuffer,        // [spec_slots] i32
-        d_seq_lens: DeviceBuffer,        // [spec_slots] i32
-        d_tokens: DeviceBuffer,          // [B_max] i32
+        d_slot_ids: DeviceBuffer,        // [spec_slots] i32 pool slot (= ring slot) per row
+        d_base_pos: DeviceBuffer,        // [spec_slots] i32 fed token position per row
+        d_anchors: DeviceBuffer,         // [spec_slots] i32 fed token per row
+        d_tokens: DeviceBuffer,          // [B_max] i32 verify tokens
         d_draft_ids: DeviceBuffer,       // [spec_slots * 7] i32
         d_accepted_ids: DeviceBuffer,    // [B_max] i32
         d_num_accepted: DeviceBuffer,    // [spec_slots] i32
-        d_rng_seeds: DeviceBuffer,       // [spec_slots] u64
-        d_temps: DeviceBuffer,           // [spec_slots] f32
-        d_top_ps: DeviceBuffer,          // [spec_slots] f32
-        d_top_ks: DeviceBuffer,          // [spec_slots] i32
-        d_ring_ptrs: DeviceBuffer,       // [spec_slots] u64
+        /// `[2, spec_slots, 3]` F32 `[inv_temp, top_p, min_p]`: draft selector, then verify.
+        d_sample_f32: DeviceBuffer,
+        /// `[2, spec_slots, 4]` u32 `[seed_lo, seed_hi, philox_step, top_k]`: draft, then verify.
+        d_rng_u32: DeviceBuffer,
         d_ssm_live_ptrs: DeviceBuffer,   // [30 * spec_slots] u64
         d_ssm_alt_ptrs: DeviceBuffer,    // [30 * spec_slots] u64
-        d_page_table_ptrs: DeviceBuffer, // [spec_slots] u64
+        d_row_pos: DeviceBuffer,         // [B_max] i32 absolute position per DFlash2 row
+        d_row_slots: DeviceBuffer,       // [B_max] i32 ring slot per DFlash2 row
+        /// `[2, B_max]` i32: candidate lens, then draft top-k lens.
+        d_lens: DeviceBuffer,
+        /// Per slot `(seed, next Philox step)`, set on the slot's first speculative round.
+        rng: Vec<Option<(u64, u32)>>,
         /// 4 KiB: 896-byte draft readback or 1,152-byte accept readback.
         pinned_readback: PinnedHostBuffer,
         /// `[base_len + 1024]` i32: the static shortlist, then the live appendix.
@@ -20949,7 +21452,8 @@ mod cuda_engine {
                 dflash2_splitkv_out: raw(lay.splitkv_out, "splitkv out")?,
                 dflash2_splitkv_m: raw(lay.splitkv_ml, "splitkv m")?,
                 dflash2_splitkv_l: raw(lay.splitkv_ml, "splitkv l")?,
-                d_draft_topk_vals: raw(lay.draft_topk, "draft top-k vals")?,
+                d_cand_ids: raw(lay.draft_topk, "draft candidate ids")?,
+                d_cand_probs: raw(lay.draft_topk, "draft candidate probs")?,
                 d_draft_topk_ids: raw(lay.draft_topk, "draft top-k ids")?,
                 d_draft_probs: raw(lay.draft_topk, "draft probs")?,
                 multi_slot_logits: raw(lay.multi_slot_logits, "multi-slot logits")?,
@@ -20957,19 +21461,19 @@ mod cuda_engine {
                 lmhead_stage1_ids: raw(lay.lmhead_stage1, "lm_head stage-1 ids")?,
                 d_slot_ids: zeroed(s * 4, "slot ids")?,
                 d_base_pos: zeroed(s * 4, "base pos")?,
-                d_seq_lens: zeroed(s * 4, "seq lens")?,
+                d_anchors: zeroed(s * 4, "anchors")?,
                 d_tokens: zeroed(b * 4, "tokens")?,
                 d_draft_ids: zeroed(s * super::CONCURRENT_SPEC_REPLAY_ROWS * 4, "draft ids")?,
                 d_accepted_ids: zeroed(b * 4, "accepted ids")?,
                 d_num_accepted: zeroed(s * 4, "num accepted")?,
-                d_rng_seeds: zeroed(s * 8, "rng seeds")?,
-                d_temps: zeroed(s * 4, "temps")?,
-                d_top_ps: zeroed(s * 4, "top-p")?,
-                d_top_ks: zeroed(s * 4, "top-k")?,
-                d_ring_ptrs: zeroed(s * 8, "ring ptrs")?,
+                d_sample_f32: zeroed(2 * s * 3 * 4, "sample f32")?,
+                d_rng_u32: zeroed(2 * s * 4 * 4, "rng u32")?,
                 d_ssm_live_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "live SSM ptrs")?,
                 d_ssm_alt_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "alt SSM ptrs")?,
-                d_page_table_ptrs: zeroed(s * 8, "page table ptrs")?,
+                d_row_pos: zeroed(b * 4, "row positions")?,
+                d_row_slots: zeroed(b * 4, "row slots")?,
+                d_lens: zeroed(2 * b * 4, "top-k lens")?,
+                rng: vec![None; s],
                 pinned_readback: backend
                     .alloc_pinned_host_bytes(CONCURRENT_SPEC_PINNED_READBACK_BYTES)
                     .context("alloc concurrent spec pinned readback")?,
@@ -21002,7 +21506,8 @@ mod cuda_engine {
                 &self.dflash2_splitkv_out,
                 &self.dflash2_splitkv_m,
                 &self.dflash2_splitkv_l,
-                &self.d_draft_topk_vals,
+                &self.d_cand_ids,
+                &self.d_cand_probs,
                 &self.d_draft_topk_ids,
                 &self.d_draft_probs,
                 &self.multi_slot_logits,
@@ -21010,19 +21515,18 @@ mod cuda_engine {
                 &self.lmhead_stage1_ids,
                 &self.d_slot_ids,
                 &self.d_base_pos,
-                &self.d_seq_lens,
+                &self.d_anchors,
                 &self.d_tokens,
                 &self.d_draft_ids,
                 &self.d_accepted_ids,
                 &self.d_num_accepted,
-                &self.d_rng_seeds,
-                &self.d_temps,
-                &self.d_top_ps,
-                &self.d_top_ks,
-                &self.d_ring_ptrs,
+                &self.d_sample_f32,
+                &self.d_rng_u32,
                 &self.d_ssm_live_ptrs,
                 &self.d_ssm_alt_ptrs,
-                &self.d_page_table_ptrs,
+                &self.d_row_pos,
+                &self.d_row_slots,
+                &self.d_lens,
                 &self.shortlist_ids,
             ]
             .iter()
@@ -21032,6 +21536,12 @@ mod cuda_engine {
 
         fn ring_ptr(&self, slot: usize) -> u64 {
             self.dflash2_rings.device_ptr() + (slot * CONCURRENT_SPEC_RING_BYTES) as u64
+        }
+
+        /// Slot `slot`'s alternate SSM state of GDN layer `lin` (bank 1).
+        fn alt_ssm_ptr(&self, slot: usize, lin: usize) -> u64 {
+            self.slot_state_alt.device_ptr()
+                + ((slot * CONCURRENT_GDN_LAYERS + lin) * CONCURRENT_SSM_LAYER_BYTES) as u64
         }
 
         /// Row `row` of GDN layer `lin`'s conv history of `slot`.
@@ -21075,6 +21585,7 @@ mod cuda_engine {
             }
             self.dflash2_coverage[slot].reset();
             self.ssm_bank[slot] = 0;
+            self.rng[slot] = None;
             self.shortlist_appendix.release_slot(slot);
             self.upload_shortlist_appendix(mem_ops, stream)
         }
@@ -21141,8 +21652,27 @@ mod cuda_engine {
             self.slot_state.device_ptr() + (slot * CONCURRENT_SLOT_STATE_BYTES) as u64
         }
 
+        /// Bank 0 (`slot_state`) SSM state of GDN layer `lin`.
         fn slot_ssm_ptr(&self, slot: usize, lin: usize) -> u64 {
             self.slot_base(slot) + (lin * CONCURRENT_SSM_LAYER_BYTES) as u64
+        }
+
+        /// Live SSM bank of `slot` (`0` without a speculative pool or outside it).
+        fn slot_ssm_bank(&self, slot: usize) -> u8 {
+            self.spec
+                .as_ref()
+                .and_then(|sp| sp.ssm_bank.get(slot).copied())
+                .unwrap_or(0)
+        }
+
+        /// `(live, alt)` SSM state of `slot`'s GDN layer `lin` (see [`spec_ssm_bank_ptrs`]);
+        /// both are bank 0 for slots without an alternate bank.
+        fn slot_ssm_bank_ptrs(&self, slot: usize, lin: usize) -> (u64, u64) {
+            let bank0 = self.slot_ssm_ptr(slot, lin);
+            match self.spec.as_ref().filter(|sp| slot < sp.spec_slots) {
+                Some(sp) => spec_ssm_bank_ptrs(sp.ssm_bank[slot], bank0, sp.alt_ssm_ptr(slot, lin)),
+                None => (bank0, bank0),
+            }
         }
 
         fn slot_conv_ptr(&self, slot: usize, lin: usize) -> u64 {
@@ -21266,6 +21796,25 @@ mod cuda_engine {
             self.engine.decode_concurrent_step(pool, rows, &mut self.samplers)
         }
 
+        fn spec_lookahead(&self) -> usize {
+            let active = self.pool.as_deref().is_some_and(|p| p.spec.is_some())
+                && self.engine.dflash2.is_some();
+            if active { CONCURRENT_SPEC_K } else { 0 }
+        }
+
+        fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+            let pool = self
+                .pool
+                .as_deref_mut()
+                .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+            if self.engine.can_run_concurrent_spec_rows(pool, rows) {
+                return self.engine.decode_concurrent_spec_step(pool, rows);
+            }
+            self.engine
+                .decode_concurrent_step(pool, rows, &mut self.samplers)
+                .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
+        }
+
         fn token_text(&mut self, slot: usize, token: i32) -> String {
             self.decoders[slot]
                 .as_mut()
@@ -21375,6 +21924,15 @@ mod cuda_engine {
                             ls,
                             err: format!("{err:#}"),
                         };
+                    }
+                    // The copy wrote SSM bank 0, so bank 0 is the slot's live bank again.
+                    if let Some(spec) = self
+                        .pool
+                        .as_deref_mut()
+                        .and_then(|p| p.spec.as_mut())
+                        .filter(|s| slot < s.spec_slots)
+                    {
+                        spec.ssm_bank[slot] = 0;
                     }
                     return LoneSlotPromotion::Preempted {
                         ls,
@@ -23507,6 +24065,7 @@ mod cuda_engine {
                 None => spec.dflash2_coverage[slot].reset(),
             }
             spec.ssm_bank[slot] = 0;
+            spec.rng[slot] = None;
             const GDN_TAPS: usize = CONCURRENT_CONV_LAYER_BYTES / (8192 * 4);
             for (lin, &conv) in conv_ptrs.iter().enumerate() {
                 for tap in 0..GDN_TAPS {
@@ -23597,7 +24156,7 @@ mod cuda_engine {
                             .ok_or_else(|| anyhow!("layer {l} has no linear-state index"))?;
                         self.mem_ops.memcpy_dtod_async(
                             la.ssm_ptr(0),
-                            pool.slot_ssm_ptr(slot, lin),
+                            pool.slot_ssm_bank_ptrs(slot, lin).0,
                             CONCURRENT_SSM_LAYER_BYTES,
                             stream,
                         )?;
@@ -23621,6 +24180,53 @@ mod cuda_engine {
             Ok(())
         }
 
+        /// BF16 DFlash2 tap rows of a non-speculative concurrent step (`[C, 10240]` at the start of
+        /// `spec.dflash2_verify_taps`), or `0` without a speculative pool or DFlash2. Fixed for the
+        /// pool's lifetime, so captured decode graphs stay valid.
+        fn concurrent_ring_taps(&self, pool: &ConcurrentGpuPool) -> u64 {
+            match (&pool.spec, &self.dflash2) {
+                (Some(spec), Some(_)) => spec.dflash2_verify_taps.device_ptr(),
+                _ => 0,
+            }
+        }
+
+        /// Keeps each speculative slot's DFlash2 ring in step with a non-speculative concurrent
+        /// step: ingests row `c`'s taps at its fed position for every slot whose ring ends there,
+        /// so the next tick may run a speculative round. Launch-only.
+        fn ingest_concurrent_ring_rows(
+            &self,
+            pool: &mut ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+        ) -> Result<()> {
+            if self.concurrent_ring_taps(pool) == 0 || self.dflash2_engine_launch().is_none() {
+                return Ok(());
+            }
+            let Some(spec) = pool.spec.as_mut() else {
+                return Ok(());
+            };
+            let mut ingest = Vec::new();
+            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            for (row, r) in rows.iter().enumerate() {
+                let pos = r.kv_len.saturating_sub(1);
+                if r.slot >= spec.spec_slots || spec.dflash2_coverage[r.slot].end != pos {
+                    continue;
+                }
+                runs.push((row, ingest.len(), 1));
+                ingest.push(SpecIngestRow {
+                    ring_slot: r.slot as i32,
+                    ring_pos: pos as i32,
+                    tap_row: row,
+                });
+            }
+            for ing in &ingest {
+                spec.dflash2_coverage[ing.ring_slot as usize].advance(ing.ring_pos as usize, 1);
+            }
+            let Some(spec) = pool.spec.as_ref() else {
+                return Ok(());
+            };
+            self.launch_spec_ingest(spec, &ingest, &runs)
+        }
+
         /// One iteration-level decode step over `rows` (`C = 1..=16` slots, row `c` = one slot's
         /// next token): ONE batched 40-layer forward at `B = C` (per-slot GDN state, paged FP8
         /// attention, per-slot Layer-1 PLE, expert-major MoE reading each unique expert once),
@@ -23634,6 +24240,7 @@ mod cuda_engine {
             c: usize,
             ple_states: &[u64],
         ) -> Result<Option<u64>> {
+            let dflash2_taps_bf16 = self.concurrent_ring_taps(pool);
             let stream = self.backend.raw_stream();
             let c_i32 = c as i32;
             let ple_active = !ple_states.is_empty();
@@ -23680,7 +24287,7 @@ mod cuda_engine {
                 };
                 let ctx = DenseCtx {
                     multi_slot: Some(multi),
-                    dflash2_taps_bf16: 0,
+                    dflash2_taps_bf16,
                     ..self.dense_ctx()
                 };
                 dispatch_layer(
@@ -23785,28 +24392,25 @@ mod cuda_engine {
             Ok(true)
         }
 
-        fn decode_concurrent_step(
-            &mut self,
+        /// Steps 1-2 of every concurrent step: per-row `(slot, live SSM bank)` SSM / conv pointer
+        /// tables (rebuilt only when that mapping changed; a speculative round flips banks) and
+        /// per-row page tables (only rows whose table changed).
+        fn stage_concurrent_slot_tables(
+            &self,
             pool: &mut ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
-            samplers: &mut [Option<TokenSampler>],
-        ) -> Result<Vec<i32>> {
+        ) -> Result<()> {
             use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
-            let c = rows.len();
-            if c == 0 || c > MAX_CONCURRENT_SLOTS {
-                bail!("concurrent decode step needs 1..={MAX_CONCURRENT_SLOTS} rows, got {c}");
-            }
             let stream = self.backend.raw_stream();
-
-            // 1. Per-row slot state pointer tables (only when the row -> slot mapping changed).
-            let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+            let slots: Vec<(usize, u8)> =
+                rows.iter().map(|r| (r.slot, pool.slot_ssm_bank(r.slot))).collect();
             if pool.row_slots != slots {
                 let mut ssm_tbl = Vec::with_capacity(CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8);
                 let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
                 for lin in 0..CONCURRENT_GDN_LAYERS {
                     for row in 0..MAX_CONCURRENT_SLOTS {
-                        let (ssm, conv) = slots.get(row).map_or((0, 0), |&slot| {
-                            (pool.slot_ssm_ptr(slot, lin), pool.slot_conv_ptr(slot, lin))
+                        let (ssm, conv) = slots.get(row).map_or((0, 0), |&(slot, _)| {
+                            (pool.slot_ssm_bank_ptrs(slot, lin).0, pool.slot_conv_ptr(slot, lin))
                         });
                         ssm_tbl.extend_from_slice(&ssm.to_le_bytes());
                         conv_tbl.extend_from_slice(&conv.to_le_bytes());
@@ -23818,8 +24422,7 @@ mod cuda_engine {
                     .memcpy_htod_async(pool.conv_ptr_tables.device_ptr(), &conv_tbl, stream)?;
                 pool.row_slots = slots;
             }
-            // 2. Per-row page tables (only rows whose table changed: new slot or a new page).
-            pool.row_tables.resize(c, Vec::new());
+            pool.row_tables.resize(rows.len(), Vec::new());
             for (row, r) in rows.iter().enumerate() {
                 if r.page_table.len() > pool.max_pages_per_seq {
                     bail!("slot {} needs {} pages > {}", r.slot, r.page_table.len(), pool.max_pages_per_seq);
@@ -23834,6 +24437,788 @@ mod cuda_engine {
                     pool.row_tables[row] = r.page_table.to_vec();
                 }
             }
+            Ok(())
+        }
+
+        /// `true` when `rows` can run one concurrent speculative round: the speculative pool,
+        /// FP8 DFlash2, every V25 / DFlash2 kernel, the NVFP4 `lm_head` and a non-empty shortlist
+        /// are present, and [`can_run_concurrent_spec`] admits every row.
+        fn can_run_concurrent_spec_rows(&self, pool: &ConcurrentGpuPool, rows: &[DecodeRow<'_>]) -> bool {
+            let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+                && self.kernels.dflash2_kernels().is_some()
+                && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
+                && self.kernels.v25_loaded().iter().all(|&ok| ok)
+                && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+            let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
+            let views: Vec<ConcurrentSpecRowView<'_>> = rows
+                .iter()
+                .map(|r| ConcurrentSpecRowView {
+                    slot: r.slot,
+                    kv_len: r.kv_len,
+                    reserved_kv_rows: r.page_table.len()
+                        * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS,
+                    coverage: spec
+                        .and_then(|sp| sp.dflash2_coverage.get(r.slot).copied())
+                        .unwrap_or_default(),
+                    sampling: r.sampling,
+                })
+                .collect();
+            can_run_concurrent_spec(
+                spec.map(|sp| sp.spec_slots),
+                self.config.max_seq_len,
+                self.scratch.max_b,
+                &views,
+            )
+        }
+
+        /// Stage 1 of a speculative round for `c` slots (`B = c * 8` rows, controls already on
+        /// the device: `d_anchors`, `d_base_pos`, `d_slot_ids`, `d_row_pos` / `d_row_slots` of
+        /// the block rows, the draft half of `d_sample_f32` / `d_rng_u32`): the batched 5-layer
+        /// FP8 DFlash2 block pass over every slot's ring (the single-stream `emit_dflash2_draft`
+        /// op order: input RMSNorm, pre conv, QKV, QK norm + RoPE, sliding attention, O, post
+        /// conv + RMSNorm, pre conv, gate / up + SwiGLU, down, post conv + next RMSNorm), then
+        /// the final norm, `hidden_proj` and the shortlist `lm_head` Top-32 of the `c * 7` MASK
+        /// rows, their `T = 1` softmax, and one candidate-selector walk per slot into
+        /// `d_draft_ids [c, 7]` and `d_draft_topk_* [c, 7, 32]`. Launch-only.
+        fn launch_spec_draft(&self, spec: &ConcurrentSpecPool, c: usize) -> Result<()> {
+            let Some((dl, d)) = self.dflash2_engine_launch() else {
+                bail!("concurrent speculative draft needs DFlash2 and its V15 kernels");
+            };
+            let Some(fp8) = d.fp8.as_ref() else {
+                bail!("concurrent speculative draft needs the FP8 DFlash2 linears");
+            };
+            let k = &self.kernels;
+            let (blk, h) = (CONCURRENT_SPEC_K, DFLASH2_HIDDEN);
+            let b = c * blk;
+            let tail_rows = c * DFLASH2_MAX_DRAFTS;
+            let (b_h, b_res, b_norm, b_conv) = (
+                spec.blk_h.device_ptr(),
+                spec.blk_res.device_ptr(),
+                spec.blk_norm.device_ptr(),
+                spec.blk_conv.device_ptr(),
+            );
+            // `[B, 512]` conv coefficients live in `tail_hidden` until the layers are done.
+            let b_coeffs = spec.tail_hidden.device_ptr();
+            let (b_qkv, b_attn) = (spec.blk_qkv.device_ptr(), spec.blk_attn_out.device_ptr());
+            let rings = spec.dflash2_rings.device_ptr();
+            let (row_slots, row_pos) = (spec.d_row_slots.device_ptr(), spec.d_row_pos.device_ptr());
+            const CONV_PROJ_N: usize = 512;
+
+            // 1. Row c * 8 embeds slot c's anchor, rows c * 8 + 1..8 the MASK token.
+            let mut p_emb = self.embed_tokens.device_ptr();
+            let mut p_anchor = spec.d_anchors.device_ptr();
+            let mut mask = d.cfg.mask_token_id;
+            let mut p_out = b_h;
+            let (mut c_a, mut blk_a) = (c as i32, blk as i32);
+            launch_v25(
+                k,
+                V25_DFLASH2_EMBED,
+                (((h as u32).div_ceil(256), b as u32, 1), (256, 1, 1)),
+                dl.stream,
+                dl.use_pdl,
+                &mut kernel_args![p_emb, p_anchor, mask, p_out, c_a, blk_a],
+            )?;
+
+            // 2. Five layers over all B rows.
+            let conv_rmsnorm = dl.k.conv_rmsnorm_v19.filter(|_| dl.v19);
+            let splits = V21_DFLASH2_SPLITKV_SPLITS as i32;
+            let mut x = b_h;
+            let mut normed_by_prev = false;
+            for l in 0..DFLASH2_NUM_LAYERS {
+                let ly = &d.layout.layers[l];
+                let fl = &fp8.layout.layers[l];
+                if !normed_by_prev {
+                    let residual = if l == 0 { 0 } else { b_res };
+                    launch_dflash2_rmsnorm(&dl, x, residual, d.w(ly.input_norm), b_norm, b_res, b)?;
+                }
+                launch_v25_gemm_bf16(&dl, k, d.w(ly.attn_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
+                launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.attn_conv_base), b_conv), 0, b)?;
+                launch_v25_gemm_fp8(&dl, k, fp8, fl.qkv, (b_conv, b_qkv), b)?;
+                launch_v25_qk_norm_rope(&dl, k, d, (l, rings), (b_qkv, row_slots, row_pos), b, false)?;
+                {
+                    let mut p_qkv = b_qkv;
+                    let mut p_kr = rings + (2 * l * DFLASH2_RING_KV_LAYER_BYTES) as u64;
+                    let mut p_vr = rings + ((2 * l + 1) * DFLASH2_RING_KV_LAYER_BYTES) as u64;
+                    let mut p_prefix = spec.d_base_pos.device_ptr();
+                    let mut p_slots = spec.d_slot_ids.device_ptr();
+                    let mut p_o = 0u64;
+                    let mut p_po = spec.dflash2_splitkv_out.device_ptr();
+                    let mut p_pm = spec.dflash2_splitkv_m.device_ptr();
+                    let mut p_pl = spec.dflash2_splitkv_l.device_ptr();
+                    let (mut ns, mut causal) = (splits, 1i32);
+                    let mut stride = (CONCURRENT_SPEC_RING_BYTES / 2) as i32;
+                    launch_v25(
+                        k,
+                        V25_DFLASH2_ATTN,
+                        ((2, splits as u32, (c * blk / 2) as u32), (128, 1, 1)),
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut kernel_args![
+                            p_qkv, p_kr, p_vr, p_prefix, p_slots, p_o, p_po, p_pm, p_pl, ns, causal,
+                            blk_a, stride
+                        ],
+                    )?;
+                }
+                launch_dflash2_attn_reduce_rows(
+                    &dl,
+                    (
+                        spec.dflash2_splitkv_out.device_ptr(),
+                        spec.dflash2_splitkv_m.device_ptr(),
+                        spec.dflash2_splitkv_l.device_ptr(),
+                    ),
+                    b_attn,
+                    splits,
+                    b,
+                )?;
+                launch_v25_gemm_fp8(&dl, k, fp8, fl.o, (b_attn, b_h), b)?;
+                match conv_rmsnorm {
+                    Some(func) => launch_dflash2_conv_rmsnorm_rows(
+                        &dl,
+                        func,
+                        (b_h, b_coeffs, d.w(ly.attn_conv_base)),
+                        (b_res, d.w(ly.post_attn_norm)),
+                        (b_norm, b_res),
+                        b,
+                    )?,
+                    None => {
+                        launch_dflash2_grouped_conv_rows(&dl, (b_h, b_coeffs, d.w(ly.attn_conv_base), b_conv), 1, b)?;
+                        launch_dflash2_rmsnorm(&dl, b_conv, b_res, d.w(ly.post_attn_norm), b_norm, b_res, b)?;
+                    }
+                }
+                launch_v25_gemm_bf16(&dl, k, d.w(ly.mlp_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
+                launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.mlp_conv_base), b_conv), 0, b)?;
+                launch_v25_gemm_fp8(&dl, k, fp8, fl.gate_up, (b_conv, spec.blk_mlp_gu.device_ptr()), b)?;
+                launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
+                launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
+                match conv_rmsnorm {
+                    Some(func) => {
+                        // The next layer's input RMSNorm, or the final norm (no residual out).
+                        let (norm_w, residual_out) = match d.layout.layers.get(l + 1) {
+                            Some(next) => (d.w(next.input_norm), b_res),
+                            None => (d.w(d.layout.norm), 0),
+                        };
+                        launch_dflash2_conv_rmsnorm_rows(
+                            &dl,
+                            func,
+                            (b_h, b_coeffs, d.w(ly.mlp_conv_base)),
+                            (b_res, norm_w),
+                            (b_norm, residual_out),
+                            b,
+                        )?;
+                        normed_by_prev = true;
+                    }
+                    None => {
+                        launch_dflash2_grouped_conv_rows(&dl, (b_h, b_coeffs, d.w(ly.mlp_conv_base), b_conv), 1, b)?;
+                        x = b_conv;
+                    }
+                }
+            }
+            if !normed_by_prev {
+                launch_dflash2_rmsnorm(&dl, x, b_res, d.w(d.layout.norm), b_norm, 0, b)?;
+            }
+
+            // 3. MASK rows 1..8 of every slot -> `[c * 7, 2048]` BF16 (selector state) + FP16
+            // (shortlist lm_head input, in `blk_attn_out`).
+            let tail = spec.tail_hidden.device_ptr();
+            {
+                let (mut p_src, mut p_bf16, mut p_fp16) = (b_norm, tail, b_attn);
+                launch_v25(
+                    k,
+                    V25_DFLASH2_GATHER_TAIL,
+                    (((h as u32).div_ceil(256), tail_rows as u32, 1), (256, 1, 1)),
+                    dl.stream,
+                    dl.use_pdl,
+                    &mut kernel_args![p_src, p_bf16, p_fp16, c_a, blk_a],
+                )?;
+            }
+            launch_v25_gemm_bf16(
+                &dl,
+                k,
+                d.w(d.layout.hidden_proj),
+                (tail, spec.proj_hidden.device_ptr()),
+                (DFLASH2_SELECTOR_RANK, h),
+                tail_rows,
+            )?;
+            let DenseWeight::Nvfp4 {
+                w: lm_w,
+                scales: lm_sc,
+                tensor_scale: lm_ts,
+                k: lm_k,
+                ..
+            } = &self.lm_head
+            else {
+                bail!("concurrent speculative draft needs the NVFP4 lm_head");
+            };
+            let num_partials = CONCURRENT_SPEC_LMHEAD_BLOCKS as i32;
+            {
+                let (mut p_w, mut p_s, mut ts) = (lm_w.device_ptr(), lm_sc.device_ptr(), *lm_ts);
+                let mut p_x = b_attn;
+                let mut p_short = spec.shortlist_ids.device_ptr();
+                let mut short_len = spec.shortlist_len() as i32;
+                let (mut k_a, mut b_a, mut tk) = (*lm_k, tail_rows as i32, LMHEAD_TOPK_MAX_K as i32);
+                let mut p_pv = spec.lmhead_stage1_vals.device_ptr();
+                let mut p_pi = spec.lmhead_stage1_ids.device_ptr();
+                launch_v25(
+                    k,
+                    V25_SHORTLIST_LMHEAD,
+                    ((num_partials as u32, tail_rows.div_ceil(8) as u32, 1), (256, 1, 1)),
+                    dl.stream,
+                    dl.use_pdl,
+                    &mut kernel_args![p_w, p_s, ts, p_x, p_short, short_len, k_a, b_a, tk, p_pv, p_pi],
+                )?;
+            }
+            // Stage 2 under the drafter's fixed `T = 1` control (as `emit_dflash2_topk_reduce`).
+            let Some(reduce_fn) = k.gpu_topk_softmax_filter_reduce.as_ref() else {
+                bail!("concurrent speculative draft needs `gpu_topk_softmax_filter_reduce`");
+            };
+            let lens = spec.d_lens.device_ptr();
+            {
+                let mut p_pvals = spec.lmhead_stage1_vals.device_ptr();
+                let mut p_pids = spec.lmhead_stage1_ids.device_ptr();
+                let (mut np, mut ptk) = (num_partials, LMHEAD_TOPK_MAX_K as i32);
+                let mut p_sf32 = d.d_cand_f32.device_ptr();
+                let mut p_ru32 = d.d_cand_u32.device_ptr();
+                let mut substream = DFLASH2_RNG_SUBSTREAM;
+                let mut p_oid = spec.d_cand_ids.device_ptr();
+                let mut p_oprob = spec.d_cand_probs.device_ptr();
+                let mut p_olen = lens;
+                let mut p_osamp = 0u64;
+                let mut b_a = tail_rows as i32;
+                let mut args: [*mut c_void; 12] = kernel_args![
+                    p_pvals, p_pids, np, ptk, p_sf32, p_ru32, substream, p_oid, p_oprob, p_olen,
+                    p_osamp, b_a
+                ];
+                // SAFETY: Kernel arguments match `gpu_topk_softmax_filter_reduce` (12 args):
+                // `[c * 7, 16, 32]` Stage-1 partials in, `[c * 7, 32]` ids / probs + `[c * 7]`
+                // lens out (all within `B_max` rows).
+                unsafe {
+                    launch_pdl_if_supported(
+                        reduce_fn,
+                        (tail_rows as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut args,
+                    )?;
+                }
+            }
+            // One selector walk per slot (slot c's slices; codebooks shared).
+            let mut p_cand = spec.d_cand_ids.device_ptr();
+            let mut p_unary = spec.d_cand_probs.device_ptr();
+            let mut p_proj = spec.proj_hidden.device_ptr();
+            let mut p_pred = d.w(d.layout.pred_codebook);
+            let mut p_succ = d.w(d.layout.succ_codebook);
+            let mut p_sf32 = spec.d_sample_f32.device_ptr();
+            let mut p_ru32 = spec.d_rng_u32.device_ptr();
+            let mut p_draft = spec.d_draft_ids.device_ptr();
+            let mut p_tids = spec.d_draft_topk_ids.device_ptr();
+            let mut p_tprobs = spec.d_draft_probs.device_ptr();
+            let mut p_tlens = lens + (spec.b_max * 4) as u64;
+            let mut steps = DFLASH2_MAX_DRAFTS as i32;
+            let mut top_k = DFLASH2_SELECTOR_TOP_K as i32;
+            let mut cand_stride = LMHEAD_TOPK_MAX_K as i32;
+            let mut rank = DFLASH2_SELECTOR_RANK as i32;
+            launch_v25(
+                k,
+                V25_DFLASH2_SELECTOR,
+                ((c as u32, 1, 1), (256, 1, 1)),
+                dl.stream,
+                dl.use_pdl,
+                &mut kernel_args![
+                    p_cand, p_unary, p_proj, p_pred, p_succ, p_anchor, p_sf32, p_ru32, p_draft,
+                    p_tids, p_tprobs, p_tlens, steps, top_k, cand_stride, rank, c_a
+                ],
+            )
+        }
+
+        /// Stage 3 of a speculative round: ONE 40-layer target forward over `B = c * 8` verify
+        /// rows (tokens in `spec.d_tokens`, mRoPE bases in `scratch.pos_*`, page tables and
+        /// pointer tables staged): embedding -> per layer HC read, V25 multi-slot GDN verify
+        /// (live SSM bank read-only, post-`K` state into the alt bank, conv / replay history
+        /// logged) or V25 paged attention verify (all `K` rows' FP8 K/V scattered), the same MoE
+        /// / dense path as prefill at `B` rows, DFlash2 taps captured at their layers into
+        /// `spec.dflash2_verify_taps` -> Layer-1 PLE verify after layer 0 -> final HC mix into
+        /// `scratch.x_in [B, 2048]`. Launch-only.
+        fn launch_concurrent_verify_forward(
+            &self,
+            pool: &ConcurrentGpuPool,
+            spec: &ConcurrentSpecPool,
+            c: usize,
+            ple_active: bool,
+        ) -> Result<()> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            const K: usize = CONCURRENT_SPEC_K;
+            const LOG: usize = CONCURRENT_SPEC_REPLAY_ROWS;
+            let stream = self.backend.raw_stream();
+            let b = c * K;
+            let b_i32 = b as i32;
+            let mut p_emb = self.embed_tokens.device_ptr();
+            let mut p_tok = spec.d_tokens.device_ptr();
+            let mut p_hc = self.scratch.hc_streams.device_ptr();
+            let mut b_arg = b_i32;
+            // SAFETY: Kernel arguments match `embed_tokens_to_hc4` (`[B]` tokens -> `[B, 4, 2048]`).
+            unsafe {
+                let mut args: [*mut c_void; 4] = kernel_args![p_emb, p_tok, p_hc, b_arg];
+                self.kernels.embed_tokens_to_hc4.launch((b as u32, 8, 1), (256, 1, 1), 0, stream, &mut args)?;
+            }
+            let mut hc_state = HcPingPongState::primary();
+            let mut full_idx = 0usize;
+            for l in 0..self.layers.len() {
+                let next_hc = if l == 0 && ple_active {
+                    None
+                } else if l + 1 < self.layers.len() {
+                    Some(&self.layers[l + 1].attn_hc)
+                } else {
+                    Some(&self.final_hc)
+                };
+                let multi = match &self.layers[l].attn {
+                    AttnGpu::Linear(_) => {
+                        let lin = self.linear_layer_indices[l]
+                            .ok_or_else(|| anyhow!("layer {l} has no linear-state index"))?;
+                        MultiSlotLayer::GdnVerify(GdnVerifyLayer {
+                            conv_ptr_table: pool.conv_ptr_tables.device_ptr()
+                                + (lin * MAX_CONCURRENT_SLOTS * 8) as u64,
+                            ssm_live_table: spec.d_ssm_live_ptrs.device_ptr()
+                                + (lin * spec.spec_slots * 8) as u64,
+                            ssm_alt_table: spec.d_ssm_alt_ptrs.device_ptr()
+                                + (lin * spec.spec_slots * 8) as u64,
+                            conv_hist: spec.gdn_conv_hist.device_ptr()
+                                + (lin * c * CONCURRENT_SPEC_GDN_CONV_HIST_ROWS * 8192 * 4) as u64,
+                            replay_kv: spec.gdn_replay_kv.device_ptr()
+                                + (lin * c * LOG * 48 * 128 * 2) as u64,
+                            replay_gb: spec.gdn_replay_gb.device_ptr() + (lin * c * LOG * 64 * 4) as u64,
+                            head_done: spec.head_done.device_ptr(),
+                            c: c as i32,
+                            k: K as i32,
+                            max_log_steps: LOG as i32,
+                        })
+                    }
+                    AttnGpu::Full(_) => {
+                        let kv = &pool.kv_layers[full_idx];
+                        full_idx += 1;
+                        MultiSlotLayer::AttnVerify(AttnVerifyLayer {
+                            k_pages: kv.k_pages.device_ptr(),
+                            k_scales: kv.k_scales.device_ptr(),
+                            v_pages: kv.v_pages.device_ptr(),
+                            v_scales: kv.v_scales.device_ptr(),
+                            page_tables: pool.page_tables.device_ptr(),
+                            seq_lens: spec.d_base_pos.device_ptr(),
+                            max_pages_per_seq: pool.max_pages_per_seq as i32,
+                            c: c as i32,
+                            k: K as i32,
+                        })
+                    }
+                };
+                let ctx = DenseCtx {
+                    multi_slot: Some(multi),
+                    dflash2_taps_bf16: spec.dflash2_verify_taps.device_ptr(),
+                    ..self.dense_ctx()
+                };
+                dispatch_layer(&ctx, &self.layers[l], next_hc, &self.scratch, (b_i32, 0), None, &mut hc_state)?;
+                if l == 0
+                    && ple_active
+                    && let Some(ref ple) = self.ple_layer1
+                {
+                    debug_assert!(!hc_state.next_norm_down_done);
+                    let ctx = self.dense_ctx();
+                    let s = &self.scratch;
+                    launch_ple_projections(&ctx, ple, s, b_i32)?;
+                    let mut p_hc = s.hc_streams.device_ptr();
+                    let mut p_k = s.qkv_buf.device_ptr();
+                    let mut p_v = s.block_out.device_ptr();
+                    let mut p_nq = ple.norm_query.device_ptr();
+                    let mut p_nk = ple.norm_key.device_ptr();
+                    let mut p_nc = ple.norm_conv.device_ptr();
+                    let mut p_cw = ple.conv1d.device_ptr();
+                    let mut p_tbl = pool.ple_conv_ptrs.device_ptr();
+                    let mut p_hist = spec.ple_conv_hist.device_ptr();
+                    let mut eps = 1e-6f32;
+                    let (mut c_a, mut k_a) = (c as i32, K as i32);
+                    launch_v25(
+                        &self.kernels,
+                        V25_PLE_VERIFY,
+                        ((4, c as u32, 1), (256, 1, 1)),
+                        stream,
+                        self.use_pdl,
+                        &mut kernel_args![p_hc, p_k, p_v, p_nq, p_nk, p_nc, p_cw, p_tbl, p_hist, eps, c_a, k_a],
+                    )?;
+                }
+            }
+            launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, b_i32, &mut hc_state)?;
+            Ok(())
+        }
+
+        /// Stages 4 + 5.1 of a speculative round: batched `lm_head` Top-32 of the `c * 8` verify
+        /// rows, one lossless stochastic verify block per slot (`d_accepted_ids [c, 8]`,
+        /// `d_num_accepted [c]`), then the rollback of every slot's GDN SSM (replay into the alt
+        /// bank), GDN conv and PLE conv state to `num_accepted[c]`, read from the device: no
+        /// host sync between verify and rollback. Launch-only.
+        fn launch_spec_verify_and_rollback(
+            &self,
+            pool: &ConcurrentGpuPool,
+            spec: &ConcurrentSpecPool,
+            c: usize,
+            ple_active: bool,
+        ) -> Result<(f64, f64)> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            const K: usize = CONCURRENT_SPEC_K;
+            let stream = self.backend.raw_stream();
+            let k = &self.kernels;
+            let t_lm = Instant::now();
+            if !self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c * K)? {
+                bail!("concurrent speculative verify needs `gpu_logits_topk32_stage1_v25_sm120`");
+            }
+            let mut p_pv = spec.lmhead_stage1_vals.device_ptr();
+            let mut p_pi = spec.lmhead_stage1_ids.device_ptr();
+            let (mut np, mut ptk) = (CONCURRENT_SPEC_LMHEAD_BLOCKS as i32, LMHEAD_TOPK_MAX_K as i32);
+            let mut p_sf32 = spec.d_sample_f32.device_ptr() + (spec.spec_slots * 3 * 4) as u64;
+            let mut p_ru32 = spec.d_rng_u32.device_ptr() + (spec.spec_slots * 4 * 4) as u64;
+            let mut p_dtok = spec.d_draft_ids.device_ptr();
+            let mut p_dids = spec.d_draft_topk_ids.device_ptr();
+            let mut p_dprobs = spec.d_draft_probs.device_ptr();
+            let mut p_dlens = spec.d_lens.device_ptr() + (spec.b_max * 4) as u64;
+            let mut p_acc = spec.d_accepted_ids.device_ptr();
+            let mut p_num = spec.d_num_accepted.device_ptr();
+            let (mut c_a, mut k_a, mut kd) = (c as i32, K as i32, (K - 1) as i32);
+            let (mut dstride, mut astride) = ((K - 1) as i32, K as i32);
+            launch_v25(
+                k,
+                V25_STOCH_VERIFY,
+                ((c as u32, 1, 1), (256, 1, 1)),
+                stream,
+                self.use_pdl,
+                &mut kernel_args![
+                    p_pv, p_pi, np, ptk, p_sf32, p_ru32, p_dtok, p_dids, p_dprobs, p_dlens, p_acc,
+                    p_num, c_a, k_a, kd, dstride, astride
+                ],
+            )?;
+            let lmhead_ms = t_lm.elapsed().as_secs_f64() * 1e3;
+
+            let t_rb = Instant::now();
+            let mut p_live = spec.d_ssm_live_ptrs.device_ptr();
+            let mut p_alt = spec.d_ssm_alt_ptrs.device_ptr();
+            let mut p_rkv = spec.gdn_replay_kv.device_ptr();
+            let mut p_rgb = spec.gdn_replay_gb.device_ptr();
+            let mut stride = spec.spec_slots as i32;
+            let mut log = CONCURRENT_SPEC_REPLAY_ROWS as i32;
+            let mut layers = CONCURRENT_GDN_LAYERS as i32;
+            launch_v25(
+                k,
+                V25_GDN_REPLAY,
+                ((32, 16, (CONCURRENT_GDN_LAYERS * c) as u32), (128, 1, 1)),
+                stream,
+                self.use_pdl,
+                &mut kernel_args![p_live, p_alt, p_rkv, p_rgb, p_num, stride, log, layers, c_a, k_a],
+            )?;
+            let mut p_hist = spec.gdn_conv_hist.device_ptr();
+            let mut p_conv = pool.conv_ptr_tables.device_ptr();
+            let mut conv_stride = MAX_CONCURRENT_SLOTS as i32;
+            launch_v25(
+                k,
+                V25_GDN_CONV_ROLLBACK,
+                ((32, c as u32, CONCURRENT_GDN_LAYERS as u32), (256, 1, 1)),
+                stream,
+                self.use_pdl,
+                &mut kernel_args![p_hist, p_conv, p_num, conv_stride, layers, c_a, k_a],
+            )?;
+            if ple_active {
+                let mut p_phist = spec.ple_conv_hist.device_ptr();
+                let mut p_ple = pool.ple_conv_ptrs.device_ptr();
+                let mut channels = 8192i32;
+                launch_v25(
+                    k,
+                    V25_PLE_ROLLBACK,
+                    ((32, c as u32, 1), (256, 1, 1)),
+                    stream,
+                    self.use_pdl,
+                    &mut kernel_args![p_phist, p_ple, p_num, channels, c_a, k_a],
+                )?;
+            }
+            Ok((lmhead_ms, t_rb.elapsed().as_secs_f64() * 1e3))
+        }
+
+        /// Batched DFlash2 context ingest: compacts the tap rows of `runs` (`(src_row, dst_row,
+        /// rows)` of [`concurrent_spec_tap_runs`]) from the BF16 `[B_max, 10240]` taps (first half
+        /// of `dflash2_verify_taps`) into its second half, then `fc` -> `hidden_norm` -> per
+        /// layer `kv` + K norm / RoPE written into ring slot `rows[i].ring_slot` at
+        /// `rows[i].ring_pos`. Launch-only (the row tables are pageable uploads).
+        fn launch_spec_ingest(
+            &self,
+            spec: &ConcurrentSpecPool,
+            rows: &[SpecIngestRow],
+            runs: &[(usize, usize, usize)],
+        ) -> Result<()> {
+            let total = rows.len();
+            if total == 0 {
+                return Ok(());
+            }
+            if total > spec.b_max {
+                bail!("DFlash2 ingest of {total} rows exceeds {} rows", spec.b_max);
+            }
+            let Some((dl, d)) = self.dflash2_engine_launch() else {
+                bail!("concurrent DFlash2 ingest needs DFlash2 and its V15 kernels");
+            };
+            let Some(fp8) = d.fp8.as_ref() else {
+                bail!("concurrent DFlash2 ingest needs the FP8 DFlash2 linears");
+            };
+            let k = &self.kernels;
+            let stream = dl.stream;
+            let pos: Vec<i32> = rows.iter().map(|r| r.ring_pos).collect();
+            let slots: Vec<i32> = rows.iter().map(|r| r.ring_slot).collect();
+            self.mem_ops
+                .memcpy_htod_async(spec.d_row_pos.device_ptr(), i32_slice_as_bytes(&pos), stream)?;
+            self.mem_ops
+                .memcpy_htod_async(spec.d_row_slots.device_ptr(), i32_slice_as_bytes(&slots), stream)?;
+            let row_bytes = DFLASH2_TAP_ROW_ELEMS * 2;
+            let taps = spec.dflash2_verify_taps.device_ptr();
+            let compact = taps + (spec.b_max * row_bytes) as u64;
+            for &(src, dst, n) in runs {
+                self.mem_ops.memcpy_dtod_async(
+                    compact + (dst * row_bytes) as u64,
+                    taps + (src * row_bytes) as u64,
+                    n * row_bytes,
+                    stream,
+                )?;
+            }
+            let (b_h, b_norm, b_kv) =
+                (spec.blk_h.device_ptr(), spec.blk_norm.device_ptr(), spec.blk_qkv.device_ptr());
+            launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.fc, (compact, b_h), total)?;
+            launch_dflash2_rmsnorm(&dl, b_h, 0, d.w(d.layout.hidden_norm), b_norm, 0, total)?;
+            let rings = spec.dflash2_rings.device_ptr();
+            for l in 0..DFLASH2_NUM_LAYERS {
+                launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].kv(), (b_norm, b_kv), total)?;
+                launch_v25_qk_norm_rope(
+                    &dl,
+                    k,
+                    d,
+                    (l, rings),
+                    (b_kv, spec.d_row_slots.device_ptr(), spec.d_row_pos.device_ptr()),
+                    total,
+                    true,
+                )?;
+            }
+            Ok(())
+        }
+
+        /// One concurrent speculative round over `rows` (`C = 2..=spec_slots`, admitted by
+        /// [`Self::can_run_concurrent_spec_rows`]): batched DFlash2 draft (7 drafts per slot,
+        /// one 896-byte readback), ONE 40-layer verify forward over `B = C * 8` rows, batched
+        /// `lm_head` + lossless stochastic verify, zero-sync rollback to each slot's
+        /// `num_accepted`, SSM bank flip, one 1,152-byte readback, then the batched DFlash2
+        /// context ingest of the accepted rows. Returns `1..=8` tokens per row, in row order.
+        fn decode_concurrent_spec_step(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+        ) -> Result<Vec<Vec<i32>>> {
+            const K: usize = CONCURRENT_SPEC_K;
+            const D: usize = K - 1;
+            let c = rows.len();
+            let stream = self.backend.raw_stream();
+            let t_draft = Instant::now();
+            self.stage_concurrent_slot_tables(pool, rows)?;
+            let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+            let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+            let base_pos: Vec<i32> = rows.iter().map(|r| r.kv_len as i32 - 1).collect();
+            let anchors: Vec<i32> = rows.iter().map(|r| r.token).collect();
+            // mRoPE base of verify row c * 8 + k (text decode: t = h = w).
+            let rope: Vec<i32> = rows
+                .iter()
+                .flat_map(|r| (0..K as i32).map(move |k| r.rope_pos + k))
+                .collect();
+            let spec_slots = pool
+                .spec
+                .as_ref()
+                .map(|sp| sp.spec_slots)
+                .ok_or_else(|| anyhow!("concurrent speculative step without a speculative pool"))?;
+            // Live / alt SSM tables `[30, spec_slots]` (row c of layer lin at lin * spec_slots + c).
+            let mut live_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
+            let mut alt_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
+            for lin in 0..CONCURRENT_GDN_LAYERS {
+                for (row, &slot) in slots.iter().enumerate() {
+                    let (live, alt) = pool.slot_ssm_bank_ptrs(slot, lin);
+                    live_tbl[lin * spec_slots + row] = live;
+                    alt_tbl[lin * spec_slots + row] = alt;
+                }
+            }
+            let ple_ptrs: Vec<u64> = slots.iter().map(|&slot| pool.slot_ple_ptr(slot)).collect();
+            let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            if ple_active {
+                self.mem_ops
+                    .memcpy_htod_async(pool.ple_conv_ptrs.device_ptr(), &u64_bytes(&ple_ptrs), stream)?;
+            }
+            for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
+                self.mem_ops
+                    .memcpy_htod_async(dst.device_ptr(), i32_slice_as_bytes(&rope), stream)?;
+            }
+            let Some(spec) = pool.spec.as_mut() else {
+                bail!("concurrent speculative step without a speculative pool");
+            };
+            // Per-slot sampling controls: the draft selector draws at Philox step `s`, the
+            // verify at `s + 1`, and the slot's counter advances by 2 every round.
+            let mut sample_f32 = vec![0f32; 2 * spec_slots * 3];
+            let mut rng_u32 = vec![0u32; 2 * spec_slots * 4];
+            for (row, r) in rows.iter().enumerate() {
+                let (seed, step) = spec.rng[r.slot].get_or_insert_with(|| {
+                    let seed = if r.sampling.seed != 0 {
+                        r.sampling.seed
+                    } else {
+                        fresh_entropy_seed()
+                    };
+                    (seed, 0)
+                });
+                for (half, philox) in [*step, step.wrapping_add(1)].into_iter().enumerate() {
+                    let (f, u) = pack_gpu_sample_ctrl(r.sampling, *seed, philox);
+                    let fo = (half * spec_slots + row) * 3;
+                    let uo = (half * spec_slots + row) * 4;
+                    sample_f32[fo..fo + 3].copy_from_slice(&f);
+                    rng_u32[uo..uo + 4].copy_from_slice(&u);
+                }
+                *step = step.wrapping_add(2);
+            }
+            let row_pos: Vec<i32> = base_pos
+                .iter()
+                .flat_map(|&p| (0..K as i32).map(move |k| p + k))
+                .collect();
+            let row_slots: Vec<i32> =
+                slots.iter().flat_map(|&s| std::iter::repeat_n(s as i32, K)).collect();
+            let slot_ids: Vec<i32> = slots.iter().map(|&s| s as i32).collect();
+            let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
+            for (dst, bytes) in [
+                (spec.d_slot_ids.device_ptr(), i32_slice_as_bytes(&slot_ids)),
+                (spec.d_base_pos.device_ptr(), i32_slice_as_bytes(&base_pos)),
+                (spec.d_anchors.device_ptr(), i32_slice_as_bytes(&anchors)),
+                (spec.d_row_pos.device_ptr(), i32_slice_as_bytes(&row_pos)),
+                (spec.d_row_slots.device_ptr(), i32_slice_as_bytes(&row_slots)),
+                (spec.d_sample_f32.device_ptr(), f32_slice_as_bytes(&sample_f32)),
+                (spec.d_rng_u32.device_ptr(), &u32_bytes),
+            ] {
+                self.mem_ops.memcpy_htod_async(dst, bytes, stream)?;
+            }
+            self.mem_ops
+                .memcpy_htod_async(spec.d_ssm_live_ptrs.device_ptr(), &u64_bytes(&live_tbl), stream)?;
+            self.mem_ops
+                .memcpy_htod_async(spec.d_ssm_alt_ptrs.device_ptr(), &u64_bytes(&alt_tbl), stream)?;
+            for (&slot, &anchor) in slots.iter().zip(&anchors) {
+                spec.shortlist_appendix.add_slot_tokens(slot, &[anchor]);
+            }
+            spec.upload_shortlist_appendix(&self.mem_ops, stream)?;
+
+            // Stage 1 + 2: batched draft, then the 896-byte draft readback.
+            self.launch_spec_draft(spec, c)?;
+            let draft_bytes = c * D * 4;
+            self.mem_ops.memcpy_dtoh_async(
+                &mut spec.pinned_readback.as_mut_slice()[..draft_bytes],
+                spec.d_draft_ids.device_ptr(),
+                stream,
+            )?;
+            self.backend.synchronize()?;
+            let drafts: Vec<i32> = spec.pinned_readback.as_slice()[..draft_bytes]
+                .chunks_exact(4)
+                .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                .collect();
+            let tokens = concurrent_spec_verify_tokens(&anchors, &drafts);
+            self.mem_ops
+                .memcpy_htod_async(spec.d_tokens.device_ptr(), i32_slice_as_bytes(&tokens), stream)?;
+            let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+
+            let t_verify = Instant::now();
+            if ple_active {
+                // Row c * 8 + k's n-gram history: the slot's history then drafts 0..k.
+                let owned: Vec<Vec<i32>> = rows
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(ci, r)| {
+                        let drafts = &drafts[ci * D..(ci + 1) * D];
+                        (0..K).map(move |k| [r.history, &drafts[..k]].concat())
+                    })
+                    .collect();
+                let histories: Vec<&[i32]> = owned.iter().map(Vec::as_slice).collect();
+                if let Some(ref rt) = self.ssd_engram {
+                    let (prefetch, _) = self.engram_lookup_io(histories.len());
+                    prefetch_engram_rows(rt, prefetch, &histories);
+                }
+                self.upload_engram_rows(&histories)?;
+            }
+            let Some(spec) = pool.spec.as_ref() else {
+                bail!("concurrent speculative step without a speculative pool");
+            };
+            self.launch_concurrent_verify_forward(pool, spec, c, ple_active)?;
+            let verify_launch_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+            let (lmhead_ms, rollback_ms) = self.launch_spec_verify_and_rollback(pool, spec, c, ple_active)?;
+
+            // 5.2 + 5.3: flip every slot's bank (the alt bank now holds the committed state),
+            // then the 1,152-byte accept readback.
+            let Some(spec) = pool.spec.as_mut() else {
+                bail!("concurrent speculative step without a speculative pool");
+            };
+            for &slot in &slots {
+                spec.ssm_bank[slot] = flip_ssm_bank(spec.ssm_bank[slot]);
+            }
+            let acc_bytes = c * K * 4;
+            let rb = spec.pinned_readback.as_mut_slice();
+            let (acc_rb, num_rb) = rb.split_at_mut(acc_bytes);
+            self.mem_ops
+                .memcpy_dtoh_async(acc_rb, spec.d_accepted_ids.device_ptr(), stream)?;
+            self.mem_ops
+                .memcpy_dtoh_async(&mut num_rb[..c * 4], spec.d_num_accepted.device_ptr(), stream)?;
+            self.backend.synchronize()?;
+            // GPU time of verify + lm_head + rollback (the stage times above are host enqueue).
+            let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3 - lmhead_ms - rollback_ms;
+            let word = |b: &[u8], i: usize| i32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+            let rb = spec.pinned_readback.as_slice();
+            let mut accepted = Vec::with_capacity(c);
+            let mut counts = Vec::with_capacity(c);
+            for (ci, &slot) in slots.iter().enumerate() {
+                let n = word(&rb[acc_bytes..], ci);
+                if !(1..=K as i32).contains(&n) {
+                    bail!("speculative verify accepted {n} tokens for slot {slot} (1..={K})");
+                }
+                let n = n as usize;
+                counts.push(n);
+                accepted.push((0..n).map(|j| word(rb, ci * K + j)).collect::<Vec<i32>>());
+            }
+
+            // 5.4: batched DFlash2 context ingest of every slot's accepted rows.
+            let t_ingest = Instant::now();
+            let ingest_rows = concurrent_spec_ingest_rows(&slots, &base_pos, &counts, K);
+            let runs = concurrent_spec_tap_runs(&counts, K);
+            let Some(spec) = pool.spec.as_ref() else {
+                bail!("concurrent speculative step without a speculative pool");
+            };
+            self.launch_spec_ingest(spec, &ingest_rows, &runs)?;
+            let Some(spec) = pool.spec.as_mut() else {
+                bail!("concurrent speculative step without a speculative pool");
+            };
+            for ((&slot, &pos), (&n, toks)) in slots.iter().zip(&base_pos).zip(counts.iter().zip(&accepted)) {
+                spec.dflash2_coverage[slot].advance(pos as usize, n);
+                spec.shortlist_appendix.add_slot_tokens(slot, toks);
+            }
+            spec.upload_shortlist_appendix(&self.mem_ops, stream)?;
+            let ingest_ms = t_ingest.elapsed().as_secs_f64() * 1e3;
+            self.concurrent_spec_stats.record_round(
+                counts.iter().sum(),
+                [draft_ms, verify_ms.max(verify_launch_ms), lmhead_ms, rollback_ms, ingest_ms],
+            );
+            Ok(accepted)
+        }
+
+        fn decode_concurrent_step(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+        ) -> Result<Vec<i32>> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            let c = rows.len();
+            if c == 0 || c > MAX_CONCURRENT_SLOTS {
+                bail!("concurrent decode step needs 1..={MAX_CONCURRENT_SLOTS} rows, got {c}");
+            }
+            let stream = self.backend.raw_stream();
+
+            // 1. + 2. Per-row slot state pointer tables and page tables.
+            self.stage_concurrent_slot_tables(pool, rows)?;
             // 3. Tokens, mRoPE positions (text decode: t = h = w) and KV lengths staged through
             // `pool.step_ctrl_pinned` (zero per-step pageable driver staging copies).
             const TOKS_OFF: usize = 0;
@@ -23952,6 +25337,7 @@ mod cuda_engine {
                 }
                 _ => self.launch_concurrent_forward(pool, c, &ple_states)?,
             };
+            self.ingest_concurrent_ring_rows(pool, rows)?;
 
             // 6. Fused NVFP4 lm_head top-32 per <= 8-row chunk (eager: the chunks reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
@@ -40261,5 +41647,166 @@ mod tests {
         assert_eq!(cs["lmhead_ms"].as_f64(), Some(1.0));
         assert_eq!(cs["rollback_ms"].as_f64(), Some(0.5));
         assert_eq!(cs["ingest_ms"].as_f64(), Some(1.0));
+    }
+
+    // ========================================================================================
+    // Wave 1B-2b: concurrent speculative round admission, SSM bank selection, ingest compaction.
+    // ========================================================================================
+
+    fn wave1b2b_row(
+        slot: usize,
+        kv_len: usize,
+        sampling: &SamplingParams,
+    ) -> ConcurrentSpecRowView<'_> {
+        ConcurrentSpecRowView {
+            slot,
+            kv_len,
+            reserved_kv_rows: kv_len - 1 + CONCURRENT_SPEC_K,
+            // A ring that ends at the fed token's position `kv_len - 1`, from position 0.
+            coverage: Dflash2Coverage { from: 0, end: kv_len - 1 },
+            sampling,
+        }
+    }
+
+    #[test]
+    fn wave1b2b_can_run_concurrent_spec_admission_rules() {
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let t02 = SamplingParams {
+            temperature: 0.2,
+            top_k: 20,
+            ..SamplingParams::default()
+        };
+        let (max_seq, max_rows) = (4096, 2048);
+        let ok = |spec: Option<usize>, rows: &[ConcurrentSpecRowView<'_>]| {
+            can_run_concurrent_spec(spec, max_seq, max_rows, rows)
+        };
+
+        // `C = 2..=32` greedy and `T = 0.2` rows with fresh rings are admitted.
+        let two = [wave1b2b_row(0, 100, &greedy), wave1b2b_row(1, 300, &t02)];
+        assert!(ok(Some(32), &two));
+        let full: Vec<_> = (0..32).map(|s| wave1b2b_row(s, 50 + s, &t02)).collect();
+        assert!(ok(Some(32), &full));
+
+        // Disabled (no pool, `QWEN4_CONCURRENT_SPEC=0`, or no DFlash2): never.
+        assert!(!ok(None, &two));
+        // `C = 1` stays on the non-speculative step; `C > spec_slots` too.
+        assert!(!ok(Some(32), &two[..1]));
+        assert!(!ok(Some(32), &[]));
+        let three: Vec<_> = (0..3).map(|s| wave1b2b_row(s, 64, &greedy)).collect();
+        assert!(!ok(Some(2), &three));
+        // A slot outside the speculative pool has no ring / alt bank.
+        assert!(!ok(Some(4), &[wave1b2b_row(0, 64, &greedy), wave1b2b_row(4, 64, &greedy)]));
+        // `B = C * 8` must fit the scratch rows.
+        assert!(!can_run_concurrent_spec(Some(32), max_seq, 15, &two));
+        assert!(can_run_concurrent_spec(Some(32), max_seq, 16, &two));
+
+        // Ring coverage: stale end, or a partial window past 2,048 positions.
+        let mut stale = wave1b2b_row(1, 300, &greedy);
+        stale.coverage.end = 298;
+        assert!(!ok(Some(32), &[two[0], stale]));
+        let mut short = wave1b2b_row(1, 3000, &greedy);
+        short.coverage.from = 1000;
+        assert!(!ok(Some(32), &[two[0], short]));
+        let mut windowed = wave1b2b_row(1, 3000, &greedy);
+        windowed.coverage.from = 2999 - DFLASH2_SLIDING_WINDOW;
+        assert!(ok(Some(32), &[two[0], windowed]));
+
+        // Exact penalty sampling stays on the host sampler.
+        let rep = SamplingParams {
+            repetition_penalty: 1.1,
+            ..t02
+        };
+        let pres = SamplingParams {
+            presence_penalty: 0.5,
+            ..t02
+        };
+        assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &rep)]));
+        assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &pres)]));
+        // `top_k > 32` at `T = 1` is not exact on the GPU Top-32 path.
+        let wide = SamplingParams {
+            temperature: 1.0,
+            top_k: 64,
+            ..t02
+        };
+        assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &wide)]));
+
+        // Context boundary: `pos + K >= max_seq_len` falls back.
+        let edge = wave1b2b_row(1, max_seq - CONCURRENT_SPEC_K + 1, &greedy);
+        assert!(!ok(Some(32), &[two[0], edge]));
+        let inside = wave1b2b_row(1, max_seq - CONCURRENT_SPEC_K, &greedy);
+        assert!(ok(Some(32), &[two[0], inside]));
+        // KV pages must already cover all `K` verify rows.
+        let mut unreserved = wave1b2b_row(1, 300, &greedy);
+        unreserved.reserved_kv_rows = 299 + CONCURRENT_SPEC_K - 1;
+        assert!(!ok(Some(32), &[two[0], unreserved]));
+    }
+
+    #[test]
+    fn wave1b2b_active_ssm_bank_pointers_and_flip_invariant() {
+        let (bank0, bank1) = (0x1000_0000u64, 0x2000_0000u64);
+        // Bank 0: `pool.slot_state` is live, `slot_state_alt` receives the verify state.
+        assert_eq!(spec_ssm_bank_ptrs(0, bank0, bank1), (bank0, bank1));
+        // Bank 1: the alt bank is live (non-spec decode, lone promotion and the next verify all
+        // read it) and `pool.slot_state` becomes the write target.
+        assert_eq!(spec_ssm_bank_ptrs(1, bank0, bank1), (bank1, bank0));
+        // Only the low bit selects the bank.
+        assert_eq!(spec_ssm_bank_ptrs(3, bank0, bank1), (bank1, bank0));
+
+        // After the replay every slot's committed state sits in its alt pointer, so flipping
+        // makes it live with zero copies, and the old live bank is the next round's target.
+        for start in [0u8, 1] {
+            let (live, alt) = spec_ssm_bank_ptrs(start, bank0, bank1);
+            let flipped = flip_ssm_bank(start);
+            assert_eq!(spec_ssm_bank_ptrs(flipped, bank0, bank1), (alt, live));
+            assert_eq!(flip_ssm_bank(flipped), start);
+        }
+    }
+
+    #[test]
+    fn wave1b2b_ingest_compaction_maps_accepted_rows_to_ring_positions() {
+        // `C = 4` slots (pool slots 7, 2, 5, 0) at different positions, accepting 1..=8 rows.
+        let slots = [7usize, 2, 5, 0];
+        let base_pos = [100i32, 2047, 5, 9000];
+        let accepted = [3usize, 1, 8, 5];
+        let rows = concurrent_spec_ingest_rows(&slots, &base_pos, &accepted, CONCURRENT_SPEC_K);
+        assert_eq!(rows.len(), 3 + 1 + 8 + 5);
+        let expect: Vec<SpecIngestRow> = slots
+            .iter()
+            .zip(base_pos)
+            .zip(accepted)
+            .enumerate()
+            .flat_map(|(c, ((&slot, pos), n))| {
+                (0..n).map(move |j| SpecIngestRow {
+                    ring_slot: slot as i32,
+                    ring_pos: pos + j as i32,
+                    tap_row: c * CONCURRENT_SPEC_K + j,
+                })
+            })
+            .collect();
+        assert_eq!(rows, expect);
+        // Spot checks: slot 2's lone row is its anchor tap; slot 5 keeps all 8 rows.
+        assert_eq!(rows[3], SpecIngestRow { ring_slot: 2, ring_pos: 2047, tap_row: 8 });
+        assert_eq!(rows[4].tap_row, 16);
+        assert_eq!(rows[11], SpecIngestRow { ring_slot: 5, ring_pos: 12, tap_row: 23 });
+        assert_eq!(rows[16], SpecIngestRow { ring_slot: 0, ring_pos: 9004, tap_row: 28 });
+
+        // One contiguous tap copy per slot into the compact buffer.
+        assert_eq!(
+            concurrent_spec_tap_runs(&accepted, CONCURRENT_SPEC_K),
+            vec![(0, 0, 3), (8, 3, 1), (16, 4, 8), (24, 12, 5)]
+        );
+        // `num_accepted` is clamped to `1..=K`.
+        assert_eq!(
+            concurrent_spec_tap_runs(&[0, 9], CONCURRENT_SPEC_K),
+            vec![(0, 0, 1), (8, 1, 8)]
+        );
+        assert_eq!(concurrent_spec_ingest_rows(&[1], &[4], &[12], CONCURRENT_SPEC_K).len(), 8);
+
+        // Verify rows: `[anchor, draft_0..draft_6]` per slot.
+        let toks = concurrent_spec_verify_tokens(&[11, 22], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(toks, vec![11, 1, 2, 3, 4, 5, 6, 7, 22, 8, 9, 10, 11, 12, 13, 14]);
     }
 }

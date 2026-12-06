@@ -7,6 +7,7 @@ pub mod radix;
 pub mod ssd_vault;
 pub mod ssm_pool;
 pub mod state_snapshot;
+pub mod suffix_drafter;
 pub mod ttl_session_cache;
 
 pub use ssd_vault::SsdPrefixVault;
@@ -16,6 +17,7 @@ pub use state_snapshot::{
     StateSnapshotError, StateSnapshotHeader, ToolStateBank, ToolStateKey, fnv1a64_bytes,
     fnv1a64_tokens,
 };
+pub use suffix_drafter::{SuffixDrafter, SuffixProposal, merge_suffix_and_dflash2_drafts};
 
 use qwen4_core::DType;
 use thiserror::Error;

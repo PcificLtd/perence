@@ -1,8 +1,16 @@
 //! 64-slot continuous-batching pool of paged KV pages and SSM state slots.
 //!
 //! Each active request ("slot") owns a page table of physical KV page ids plus one SSM state
-//! slot. Pages are handed out from a shared free list, so two slots never alias a page, and
-//! growth is all-or-nothing so a failed step never leaves a half-extended page table.
+//! slot. Pages are handed out from a shared free list and growth is all-or-nothing, so a
+//! failed step never leaves a half-extended page table.
+//!
+//! Full pages of a pinned shared prefix (one system prompt served to many slots) are the one
+//! exception to "no aliasing": they are refcounted and mapped read-only into every slot that
+//! starts from that prefix. A page returns to the free list only when its refcount reaches 0.
+//! Private pages (the copied partial tail page and everything grown later) always have
+//! refcount 1 and are never mapped into another slot.
+
+use std::collections::HashMap;
 
 use qwen4_core::{FULL_HEAD_DIM, KvCacheDType, NUM_FULL_ATTENTION_LAYERS, NUM_KV_HEADS};
 use thiserror::Error;
@@ -39,6 +47,42 @@ pub enum SlotPoolError {
     SlotNotActive(usize),
     #[error("slot sequence cannot shrink from {current} to {requested} tokens")]
     ShrinkNotSupported { current: usize, requested: usize },
+    #[error("KV page {0} is out of range or not allocated")]
+    InvalidPage(u32),
+    #[error("prefix of {tokens} tokens needs {expected} pages, got {actual}")]
+    PrefixPageCountMismatch {
+        tokens: usize,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("shared prefix {0:#x} is already pinned")]
+    PrefixAlreadyPinned(u64),
+    #[error("shared prefix {0:#x} is not pinned")]
+    PrefixNotPinned(u64),
+}
+
+/// A read-only prefix page list kept alive by one extra refcount per page while pinned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedPrefixPin {
+    pub key: u64,
+    /// `tokens.div_ceil(KV_PAGE_TOKENS)` pages; the last one may be partially filled.
+    pub pages: Vec<u32>,
+    pub tokens: usize,
+}
+
+/// One-page copy the GPU caller must perform before the slot appends past `prefix_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryCopyPlan {
+    pub src_page: u32,
+    pub dst_page: u32,
+    /// Leading token rows of `src_page` to copy (`prefix_tokens % KV_PAGE_TOKENS`).
+    pub copy_tokens: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedPrefixSlot {
+    pub slot: usize,
+    pub boundary_copy: Option<BoundaryCopyPlan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +153,9 @@ pub struct PagedSlotPool {
     kv_dtype: KvCacheDType,
     kv_pages_total: usize,
     free_pages: Vec<u32>,
+    /// Owners per physical page: slot page tables plus prefix pins. 0 means free.
+    page_refcounts: Vec<u32>,
+    prefix_pins: HashMap<u64, SharedPrefixPin>,
     ssm_slots_total: usize,
     free_ssm_slots: Vec<u32>,
     slots: [Option<SlotState>; MAX_CONCURRENT_SLOTS],
@@ -135,6 +182,8 @@ impl PagedSlotPool {
             kv_dtype,
             kv_pages_total,
             free_pages: to_ids(kv_pages_total)?,
+            page_refcounts: vec![0; kv_pages_total],
+            prefix_pins: HashMap::new(),
             ssm_slots_total,
             free_ssm_slots: to_ids(ssm_slots_total)?,
             slots: std::array::from_fn(|_| None),
@@ -201,9 +250,110 @@ impl PagedSlotPool {
             .get_mut(slot)
             .and_then(Option::take)
             .ok_or(SlotPoolError::SlotNotActive(slot))?;
-        self.free_pages.extend(state.page_table);
+        self.release_pages(&state.page_table);
         self.free_ssm_slots.push(state.ssm_slot_id);
         Ok(())
+    }
+
+    /// Pins `pages` (already owned by some slot) as the shared prefix `key`.
+    pub fn pin_shared_prefix(
+        &mut self,
+        key: u64,
+        pages: &[u32],
+        tokens: usize,
+    ) -> Result<(), SlotPoolError> {
+        if self.prefix_pins.contains_key(&key) {
+            return Err(SlotPoolError::PrefixAlreadyPinned(key));
+        }
+        self.check_live_prefix(pages, tokens)?;
+        self.retain(pages);
+        self.prefix_pins.insert(
+            key,
+            SharedPrefixPin {
+                key,
+                pages: pages.to_vec(),
+                tokens,
+            },
+        );
+        Ok(())
+    }
+
+    /// Drops the pin's refcount; pages no slot still maps go straight back to the free list.
+    pub fn unpin_shared_prefix(&mut self, key: u64) -> Result<(), SlotPoolError> {
+        let pin = self
+            .prefix_pins
+            .remove(&key)
+            .ok_or(SlotPoolError::PrefixNotPinned(key))?;
+        self.release_pages(&pin.pages);
+        Ok(())
+    }
+
+    pub fn shared_prefix(&self, key: u64) -> Option<&SharedPrefixPin> {
+        self.prefix_pins.get(&key)
+    }
+
+    /// Activates a slot whose first `prefix_tokens / KV_PAGE_TOKENS` pages alias `prefix_pages`
+    /// read-only. A partial tail gets one fresh private page plus a copy plan. Allocates
+    /// nothing on failure.
+    pub fn acquire_with_shared_prefix(
+        &mut self,
+        priority: SlotPriority,
+        prefix_pages: &[u32],
+        prefix_tokens: usize,
+    ) -> Result<SharedPrefixSlot, SlotPoolError> {
+        let idx = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(SlotPoolError::OutOfSlots)?;
+        if self.free_ssm_slots.is_empty() {
+            return Err(SlotPoolError::OutOfSsmSlots);
+        }
+        self.check_live_prefix(prefix_pages, prefix_tokens)?;
+        let full_pages = prefix_tokens / KV_PAGE_TOKENS;
+        let copy_tokens = prefix_tokens % KV_PAGE_TOKENS;
+        let tail = self.take_pages(usize::from(copy_tokens > 0))?;
+        let ssm_slot_id = self
+            .free_ssm_slots
+            .pop()
+            .ok_or(SlotPoolError::OutOfSsmSlots)?;
+        let shared = &prefix_pages[..full_pages];
+        self.retain(shared);
+        let boundary_copy = tail.first().map(|&dst_page| BoundaryCopyPlan {
+            src_page: prefix_pages[full_pages],
+            dst_page,
+            copy_tokens,
+        });
+        let mut page_table = shared.to_vec();
+        page_table.extend(tail);
+        self.slots[idx] = Some(SlotState {
+            page_table,
+            seq_len: prefix_tokens,
+            ssm_slot_id,
+            priority,
+        });
+        Ok(SharedPrefixSlot {
+            slot: idx,
+            boundary_copy,
+        })
+    }
+
+    pub fn page_refcount(&self, page: u32) -> u32 {
+        self.page_refcounts.get(page as usize).copied().unwrap_or(0)
+    }
+
+    /// Physical pages saved by sharing: slot page-table entries minus distinct pages they map.
+    pub fn shared_pages_saved(&self) -> usize {
+        let mut mapped = vec![false; self.kv_pages_total];
+        let mut entries = 0;
+        let mut distinct = 0;
+        for page in self.slots.iter().flatten().flat_map(|s| &s.page_table) {
+            entries += 1;
+            if !std::mem::replace(&mut mapped[*page as usize], true) {
+                distinct += 1;
+            }
+        }
+        entries - distinct
     }
 
     pub fn slot(&self, slot: usize) -> Option<&SlotState> {
@@ -242,7 +392,40 @@ impl PagedSlotPool {
         }
         let mut pages = self.free_pages.split_off(available - count);
         pages.reverse(); // the free list is a stack, so this yields ascending ids
+        self.retain(&pages);
         Ok(pages)
+    }
+
+    fn retain(&mut self, pages: &[u32]) {
+        for &page in pages {
+            self.page_refcounts[page as usize] += 1;
+        }
+    }
+
+    /// Drops one reference per page and frees every page whose refcount reaches 0.
+    fn release_pages(&mut self, pages: &[u32]) {
+        for &page in pages {
+            let rc = &mut self.page_refcounts[page as usize];
+            *rc -= 1;
+            if *rc == 0 {
+                self.free_pages.push(page);
+            }
+        }
+    }
+
+    fn check_live_prefix(&self, pages: &[u32], tokens: usize) -> Result<(), SlotPoolError> {
+        let expected = tokens.div_ceil(KV_PAGE_TOKENS);
+        if pages.len() != expected {
+            return Err(SlotPoolError::PrefixPageCountMismatch {
+                tokens,
+                expected,
+                actual: pages.len(),
+            });
+        }
+        match pages.iter().find(|&&p| self.page_refcount(p) == 0) {
+            Some(&page) => Err(SlotPoolError::InvalidPage(page)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -470,6 +653,221 @@ mod tests {
                 current: 20,
                 requested: 19
             })
+        );
+    }
+
+    const L1_KEY: u64 = 0x0b17_5afe;
+    const L1_TOKENS: usize = 2_500;
+    const L1_FULL_PAGES: usize = L1_TOKENS / KV_PAGE_TOKENS; // 156
+    const L1_PAGES: usize = L1_FULL_PAGES + 1; // 157, last page holds 4 tokens
+
+    /// Creator slot prefilled with the L1 prompt, its pages pinned under `L1_KEY`.
+    fn pool_with_pinned_l1(kv_pages: usize) -> (PagedSlotPool, usize, Vec<u32>) {
+        let mut pool = PagedSlotPool::new(KvCacheDType::FP8E4M3, kv_pages, 64).unwrap();
+        let creator = pool.admit(SlotPriority::Interactive, L1_TOKENS).unwrap();
+        let prefix = pool.slot(creator).unwrap().page_table.clone();
+        assert_eq!(prefix.len(), L1_PAGES);
+        pool.pin_shared_prefix(L1_KEY, &prefix, L1_TOKENS).unwrap();
+        (pool, creator, prefix)
+    }
+
+    #[test]
+    fn thirty_two_slots_share_l1_prefix_pages() {
+        let (mut pool, creator, prefix) = pool_with_pinned_l1(6_000);
+        let sharers: Vec<usize> = (0..31)
+            .map(|_| {
+                pool.acquire_with_shared_prefix(SlotPriority::Interactive, &prefix, L1_TOKENS)
+                    .unwrap()
+                    .slot
+            })
+            .collect();
+        assert_eq!(pool.active_slots(), 32);
+        // 156 shared full pages + one private tail page per slot (creator's own included).
+        assert_eq!(pool.telemetry().kv_pages_used, L1_FULL_PAGES + 32);
+        assert_eq!(
+            pool.shared_pages_saved(),
+            32 * L1_PAGES - (L1_FULL_PAGES + 32)
+        );
+        assert_eq!(pool.shared_pages_saved(), 4_836);
+        assert_eq!(
+            pool.shared_pages_saved() * kv_page_bytes(KvCacheDType::FP8E4M3),
+            871_563_264
+        );
+
+        let mut tails = vec![prefix[L1_FULL_PAGES]];
+        for &s in &sharers {
+            let st = pool.slot(s).unwrap();
+            assert_eq!(st.seq_len, L1_TOKENS);
+            assert_eq!(st.page_table[..L1_FULL_PAGES], prefix[..L1_FULL_PAGES]);
+            assert_eq!(st.page_table.len(), L1_PAGES);
+            tails.push(st.page_table[L1_FULL_PAGES]);
+        }
+        tails.sort_unstable();
+        tails.dedup();
+        assert_eq!(tails.len(), 32, "partial tail pages are private per slot");
+        // creator + pin + 31 sharers.
+        assert!(
+            prefix[..L1_FULL_PAGES]
+                .iter()
+                .all(|&p| pool.page_refcount(p) == 33)
+        );
+        assert_eq!(pool.page_refcount(prefix[L1_FULL_PAGES]), 2);
+        assert_ne!(creator, sharers[0]);
+    }
+
+    #[test]
+    fn partial_boundary_emits_copy_plan_without_touching_shared_tail() {
+        let (mut pool, _creator, prefix) = pool_with_pinned_l1(1_000);
+        let used_before = pool.telemetry().kv_pages_used;
+        let got = pool
+            .acquire_with_shared_prefix(SlotPriority::Interactive, &prefix, L1_TOKENS)
+            .unwrap();
+        let dst = pool.slot(got.slot).unwrap().page_table[L1_FULL_PAGES];
+        assert_eq!(
+            got.boundary_copy,
+            Some(BoundaryCopyPlan {
+                src_page: prefix[L1_FULL_PAGES],
+                dst_page: dst,
+                copy_tokens: 4,
+            })
+        );
+        assert_ne!(dst, prefix[L1_FULL_PAGES]);
+        assert_eq!(
+            pool.page_refcount(prefix[L1_FULL_PAGES]),
+            2,
+            "source tail is not mapped"
+        );
+        assert_eq!(pool.page_refcount(dst), 1);
+        assert_eq!(pool.telemetry().kv_pages_used, used_before + 1);
+
+        // A page-aligned prefix needs no copy and allocates zero pages.
+        let aligned = L1_FULL_PAGES * KV_PAGE_TOKENS;
+        pool.pin_shared_prefix(L1_KEY + 1, &prefix[..L1_FULL_PAGES], aligned)
+            .unwrap();
+        let got = pool
+            .acquire_with_shared_prefix(SlotPriority::Background, &prefix[..L1_FULL_PAGES], aligned)
+            .unwrap();
+        assert_eq!(got.boundary_copy, None);
+        assert_eq!(
+            pool.slot(got.slot).unwrap().page_table,
+            prefix[..L1_FULL_PAGES]
+        );
+        assert_eq!(pool.telemetry().kv_pages_used, used_before + 1);
+    }
+
+    #[test]
+    fn shared_pages_live_until_last_slot_and_unpin_then_all_return() {
+        let total = 6_000;
+        let (mut pool, creator, prefix) = pool_with_pinned_l1(total);
+        let sharers: Vec<usize> = (0..31)
+            .map(|_| {
+                pool.acquire_with_shared_prefix(SlotPriority::Interactive, &prefix, L1_TOKENS)
+                    .unwrap()
+                    .slot
+            })
+            .collect();
+        pool.release(creator).unwrap();
+        for &s in &sharers[..30] {
+            pool.release(s).unwrap();
+        }
+        assert_eq!(pool.active_slots(), 1);
+        assert!(prefix.iter().all(|&p| pool.page_refcount(p) >= 1));
+        // Pinned 157 pages + the last slot's private tail.
+        assert_eq!(pool.telemetry().kv_pages_used, L1_PAGES + 1);
+        assert_eq!(pool.shared_pages_saved(), 0);
+
+        pool.release(sharers[30]).unwrap();
+        assert_eq!(
+            pool.telemetry().kv_pages_used,
+            L1_PAGES,
+            "pin keeps the prefix"
+        );
+        pool.unpin_shared_prefix(L1_KEY).unwrap();
+        assert_eq!(pool.shared_prefix(L1_KEY), None);
+        assert_eq!(pool.telemetry().kv_pages_used, 0);
+        assert!((0..total as u32).all(|p| pool.page_refcount(p) == 0));
+        let mut free = pool.free_pages.clone();
+        free.sort_unstable();
+        free.dedup();
+        assert_eq!(free.len(), total, "no page leaked or double-freed");
+        assert_eq!(
+            pool.unpin_shared_prefix(L1_KEY),
+            Err(SlotPoolError::PrefixNotPinned(L1_KEY))
+        );
+    }
+
+    #[test]
+    fn unpin_while_slots_active_frees_nothing_until_they_finish() {
+        let (mut pool, creator, prefix) = pool_with_pinned_l1(1_000);
+        let s = pool
+            .acquire_with_shared_prefix(SlotPriority::Interactive, &prefix, L1_TOKENS)
+            .unwrap()
+            .slot;
+        pool.unpin_shared_prefix(L1_KEY).unwrap();
+        assert_eq!(pool.telemetry().kv_pages_used, L1_PAGES + 1);
+        pool.release(creator).unwrap();
+        assert_eq!(pool.telemetry().kv_pages_used, L1_FULL_PAGES + 1);
+        pool.release(s).unwrap();
+        assert_eq!(pool.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn private_grown_pages_are_never_shared_and_free_on_release() {
+        let (mut pool, _creator, prefix) = pool_with_pinned_l1(1_000);
+        let a = pool
+            .acquire_with_shared_prefix(SlotPriority::Interactive, &prefix, L1_TOKENS)
+            .unwrap()
+            .slot;
+        let b = pool
+            .acquire_with_shared_prefix(SlotPriority::Interactive, &prefix, L1_TOKENS)
+            .unwrap()
+            .slot;
+        pool.grow(a, L1_TOKENS + 40).unwrap();
+        pool.grow(b, L1_TOKENS + 40).unwrap();
+        let pa = pool.slot(a).unwrap().page_table[L1_FULL_PAGES..].to_vec();
+        let pb = pool.slot(b).unwrap().page_table[L1_FULL_PAGES..].to_vec();
+        assert_eq!(pa.len(), 3); // tail copy + 2 grown pages
+        assert!(pa.iter().chain(&pb).all(|&p| pool.page_refcount(p) == 1));
+        assert!(pa.iter().all(|p| !pb.contains(p) && !prefix.contains(p)));
+
+        let used = pool.telemetry().kv_pages_used;
+        pool.release(a).unwrap();
+        assert_eq!(pool.telemetry().kv_pages_used, used - 3);
+        assert!(pa.iter().all(|&p| pool.page_refcount(p) == 0));
+    }
+
+    #[test]
+    fn shared_prefix_validation_leaks_nothing() {
+        let (mut pool, _creator, prefix) = pool_with_pinned_l1(1_000);
+        let before = pool.telemetry();
+        assert_eq!(
+            pool.acquire_with_shared_prefix(SlotPriority::Interactive, &prefix[..10], L1_TOKENS),
+            Err(SlotPoolError::PrefixPageCountMismatch {
+                tokens: L1_TOKENS,
+                expected: L1_PAGES,
+                actual: 10
+            })
+        );
+        let mut bad = prefix.clone();
+        bad[3] = 999; // never allocated
+        assert_eq!(
+            pool.acquire_with_shared_prefix(SlotPriority::Interactive, &bad, L1_TOKENS),
+            Err(SlotPoolError::InvalidPage(999))
+        );
+        bad[3] = 5_000; // out of range
+        assert_eq!(
+            pool.pin_shared_prefix(7, &bad, L1_TOKENS),
+            Err(SlotPoolError::InvalidPage(5_000))
+        );
+        assert_eq!(
+            pool.pin_shared_prefix(L1_KEY, &prefix, L1_TOKENS),
+            Err(SlotPoolError::PrefixAlreadyPinned(L1_KEY))
+        );
+        assert_eq!(pool.telemetry(), before);
+        assert!(
+            prefix[..L1_FULL_PAGES]
+                .iter()
+                .all(|&p| pool.page_refcount(p) == 2)
         );
     }
 }

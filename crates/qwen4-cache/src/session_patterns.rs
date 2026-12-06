@@ -9,8 +9,8 @@
 //! - **RAM-only, never persisted:** no disk I/O, no `Serialize` / `Deserialize`, no logging of raw
 //!   keys or tokens (`Debug` is redacted).
 //! - **Keyed hashing:** session identifiers are hashed with a per-process 256-bit random secret
-//!   (HKDF-SHA256 / SHA-256 keyed MAC), so raw tenant or user identifiers are never retained as
-//!   plaintext map keys.
+//!   (keyed SHA-256 digest), so raw tenant or user identifiers are never retained as plaintext map
+//!   keys.
 //! - **Strict zeroization:** every token ring and index entry is explicitly zero-filled (`zeroize`)
 //!   on `Drop`, session release (`refcount == 0` for ZDR), explicit deletion, TTL expiration, or
 //!   LRU eviction.
@@ -24,8 +24,11 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
-/// Maximum tokens kept per session pattern ring (~16 KiB per session).
+/// Maximum tokens retained after compaction per session pattern ring (~16 KiB per session).
 pub const MAX_SESSION_PATTERN_TOKENS: usize = 4096;
+/// Compaction watermark (`2x` cap) so single-token decode appends are amortized O(1) instead of
+/// rebuilding the index on every token once the ring reaches `MAX_SESSION_PATTERN_TOKENS`.
+const COMPACT_TRIGGER_TOKENS: usize = MAX_SESSION_PATTERN_TOKENS * 2;
 /// Maximum concurrent sessions kept in RAM (~2 MiB total token rings).
 pub const DEFAULT_MAX_PATTERN_SESSIONS: usize = 128;
 /// Default TTL for non-ZDR session pattern rings.
@@ -73,6 +76,7 @@ struct SessionPatternEntry {
     expires_at: Instant,
     active_refs: usize,
     zdr_ephemeral: bool,
+    final_turn_pending: bool,
 }
 
 impl SessionPatternEntry {
@@ -85,6 +89,7 @@ impl SessionPatternEntry {
             expires_at: now + ttl,
             active_refs: 0,
             zdr_ephemeral,
+            final_turn_pending: false,
         }
     }
 
@@ -105,8 +110,16 @@ impl SessionPatternEntry {
         if incoming.is_empty() {
             return;
         }
-        // Keep a bounded sliding window of the most recent `MAX_SESSION_PATTERN_TOKENS`.
-        if self.tokens.len() + incoming.len() > MAX_SESSION_PATTERN_TOKENS {
+        // Fast path for prompts larger than the window: retain only the trailing cap once.
+        if incoming.len() >= MAX_SESSION_PATTERN_TOKENS {
+            let tail = &incoming[incoming.len() - MAX_SESSION_PATTERN_TOKENS..];
+            self.wipe_in_place();
+            self.append_and_index(tail);
+            return;
+        }
+        // Amortized O(1) compaction: append up to `2 * MAX_SESSION_PATTERN_TOKENS`, then compact
+        // back to `MAX_SESSION_PATTERN_TOKENS` once every 4096 tokens (~0.07 us/token amortized).
+        if self.tokens.len() + incoming.len() > COMPACT_TRIGGER_TOKENS {
             let keep = MAX_SESSION_PATTERN_TOKENS.saturating_sub(incoming.len());
             let mut retained = if keep > 0 && self.tokens.len() > keep {
                 self.tokens[self.tokens.len() - keep..].to_vec()
@@ -115,8 +128,7 @@ impl SessionPatternEntry {
             } else {
                 Vec::new()
             };
-            let take_inc = incoming.len().min(MAX_SESSION_PATTERN_TOKENS);
-            retained.extend_from_slice(&incoming[incoming.len() - take_inc..]);
+            retained.extend_from_slice(incoming);
             self.wipe_in_place();
             self.append_and_index(&retained);
             retained.zeroize();
@@ -229,13 +241,8 @@ impl Default for SessionPatternStore {
 impl SessionPatternStore {
     pub fn new(max_sessions: usize, default_ttl: Duration) -> Self {
         let mut secret = [0u8; 32];
-        if getrandom::getrandom(&mut secret).is_err() {
-            // Deterministic process-local entropy fallback if OS CSPRNG is unavailable.
-            let mut h = Sha256::new();
-            h.update(std::process::id().to_le_bytes());
-            h.update((&secret as *const _ as usize).to_le_bytes());
-            secret.copy_from_slice(&h.finalize());
-        }
+        getrandom::getrandom(&mut secret)
+            .expect("OS CSPRNG required for SessionPatternStore secret");
         Self {
             secret,
             max_sessions: max_sessions.max(1),
@@ -249,12 +256,12 @@ impl SessionPatternStore {
         let mut h = Sha256::new();
         h.update(b"qwen4-session-pattern-v1:");
         h.update(self.secret);
-        h.update([0u8]);
         if let Some(t) = tenant {
+            h.update([1u8]);
             h.update((t.len() as u64).to_le_bytes());
             h.update(t.as_bytes());
         } else {
-            h.update(0u64.to_le_bytes());
+            h.update([0u8]);
         }
         h.update((session_id.len() as u64).to_le_bytes());
         h.update(session_id.as_bytes());
@@ -315,12 +322,16 @@ impl SessionPatternStore {
         entry.propose(query_tail, max_drafts)
     }
 
-    /// Ends a turn; wipes and removes the session immediately if `final_turn` is true OR if it
-    /// is ZDR-ephemeral and `active_refs` reaches `0`.
+    /// Ends a turn; marks `final_turn_pending` sticky when `final_turn` is true, and wipes and
+    /// removes the session immediately once `active_refs` reaches `0` if it is ZDR-ephemeral or
+    /// marked for final-turn wipe.
     pub fn end_turn(&mut self, key: SessionPatternKey, final_turn: bool) {
         let should_remove = if let Some(entry) = self.entries.get_mut(&key) {
+            if final_turn {
+                entry.final_turn_pending = true;
+            }
             entry.active_refs = entry.active_refs.saturating_sub(1);
-            (entry.zdr_ephemeral && entry.active_refs == 0) || (final_turn && entry.active_refs == 0)
+            entry.active_refs == 0 && (entry.zdr_ephemeral || entry.final_turn_pending)
         } else {
             false
         };
@@ -503,5 +514,49 @@ mod tests {
         let evicted = store.evict_expired(t0 + Duration::from_secs(30));
         assert_eq!(evicted, 2);
         assert_eq!(store.session_count(), 0);
+    }
+
+    #[test]
+    fn overlapping_turns_sticky_final_turn_wipes_when_last_ref_ends() {
+        let mut store = SessionPatternStore::default();
+        let now = Instant::now();
+        let key = store.derive_key(Some("tenant-a"), "run-overlap");
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
+        store.ingest(key, &[10, 20, 30, 40, 50, 60], now);
+        // Second overlapping turn starts and marks final_turn = true before turn 1 ends.
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
+        store.end_turn(key, true);
+        assert_eq!(store.session_count(), 1, "turn 1 is still active");
+        // When turn 1 finishes with final_turn = false, the sticky final_turn flag must still wipe.
+        store.end_turn(key, false);
+        assert_eq!(
+            store.session_count(),
+            0,
+            "sticky final_turn must wipe entry once active_refs hits 0"
+        );
+    }
+
+    #[test]
+    fn full_ring_single_token_ingest_is_amortized_o1_and_preserves_recent_patterns() {
+        let mut store = SessionPatternStore::default();
+        let now = Instant::now();
+        let key = store.derive_key(Some("tenant-a"), "long-session");
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
+        // Fill past MAX_SESSION_PATTERN_TOKENS, then ingest 1,500 individual decode tokens.
+        let initial: Vec<i32> = (0..MAX_SESSION_PATTERN_TOKENS as i32).collect();
+        store.ingest(key, &initial, now);
+        let start = Instant::now();
+        for i in 0..1_500i32 {
+            let tok = 100_000 + (i % 97);
+            store.ingest(key, &[tok], now);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 200,
+            "1,500 single-token ingests past cap took {elapsed:?} (must be amortized O(1), not O(N) rebuild per token)"
+        );
+        // Recent repeating sequence must still be proposed accurately.
+        let prop = store.propose(key, &[100_000, 100_001, 100_002, 100_003], 3, now);
+        assert_eq!(prop.tokens, vec![100_004, 100_005, 100_006]);
     }
 }

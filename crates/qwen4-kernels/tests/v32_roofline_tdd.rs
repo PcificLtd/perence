@@ -5,7 +5,7 @@
 //!    shared-memory XOR swizzles.
 //! 2. Exact numerical parity of the 16-lane half-warp `v32` NVFP4 down-projection reduction
 //!    against the V16 32-lane BF16-slot reference.
-//! 3. Frozen kernel ABI, PTX cache-hint (`cp.async.cg.shared.global.L2::256B.L2::cache_hint`),
+//! 3. Frozen kernel ABI, PTX cache-hint (`cp.async.cg.shared.global.L2::cache_hint`),
 //!    and include wiring assertions.
 
 use std::collections::HashSet;
@@ -201,6 +201,7 @@ fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
         std::fs::read_to_string(dir.join("qwen4_sm120_prefill.cu")).expect("qwen4_sm120_prefill.cu");
     let v26 = std::fs::read_to_string(dir.join("qwen4_sm120_prefill_v26.cuh"))
         .expect("qwen4_sm120_prefill_v26.cuh");
+    let v29 = std::fs::read_to_string(dir.join("qwen4_sm120_v29.cuh")).expect("v29.cuh");
     let v30 = std::fs::read_to_string(dir.join("qwen4_sm120_v30.cuh")).expect("v30.cuh");
     let v27 = std::fs::read_to_string(dir.join("qwen4_sm120_v27_lmhead_gdn.cuh")).expect("v27.cuh");
     let v31 = std::fs::read_to_string(dir.join("qwen4_sm120_v31.cuh")).expect("v31.cuh");
@@ -224,8 +225,9 @@ fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
     assert!(v26.contains("#define V26_MOE_SMEM_ROW 64"));
     assert!(v26.contains("v26_swz64("));
 
-    // All 3 lm_head kernels use streaming L2 evict_first + 256B prefetch for weights.
-    assert!(v30.contains("v9p_cp_async_cg_16_zfill_evict_first("));
+    // All 4 lm_head kernels use streaming L2 evict_first (without L2::256B overfetch) for weights.
     assert!(v27.contains("v9p_cp_async_cg_16_zfill_evict_first("));
+    assert!(v29.contains("v9p_cp_async_cg_16_zfill_evict_first("));
+    assert!(v30.contains("v9p_cp_async_cg_16_zfill_evict_first("));
     assert!(v31.contains("v9p_cp_async_cg_16_zfill_evict_first("));
 }

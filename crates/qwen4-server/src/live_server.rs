@@ -845,6 +845,9 @@ mod protocol {
         pub cache_turn: Option<u64>,
         /// `x-perence-final-turn: true`: the blind run is closed once this request finishes.
         pub final_turn: bool,
+        /// Optional `x-perence-tenant-id` header preserved for generic non-contract requests so
+        /// automatic static-prefix caching stays isolated per tenant.
+        pub generic_tenant: Option<String>,
     }
 
     impl EngineAdmission {
@@ -908,6 +911,7 @@ mod protocol {
             let cache_turn = privacy.cache_turn.map(u64::from);
             let final_turn = privacy.final_turn;
             let cache_key = if cache_read { privacy.cache_key } else { None };
+            let generic_tenant = hdr_tenant.clone();
             let contract = if cache_write {
                 match contract {
                     Some(mut c) => {
@@ -958,11 +962,15 @@ mod protocol {
                 cache_key,
                 cache_turn,
                 final_turn,
+                generic_tenant,
             }
         }
 
         pub fn tenant_id(&self) -> Option<&str> {
-            self.contract.as_ref().and_then(|c| c.tenant_id.as_deref())
+            self.contract
+                .as_ref()
+                .and_then(|c| c.tenant_id.as_deref())
+                .or(self.generic_tenant.as_deref())
         }
 
         pub fn run_id(&self) -> Option<&str> {
@@ -2681,9 +2689,6 @@ mod server_impl {
         let worker_handle = std::thread::Builder::new()
             .name("qwen4-gpu-worker".to_string())
             .spawn(move || {
-                if let Some(p_cpu) = crate::adaptive_ecu::pin_current_thread_to_p_core() {
-                    info!(cpu = p_cpu, "pinned GPU worker thread to high-frequency P-core");
-                }
                 run_gpu_worker(
                     engine_cfg,
                     max_concurrent_slots_override,
@@ -2933,6 +2938,13 @@ mod server_impl {
         // and run preemptible idle warmup (tool VRAM preload + CUDA graph captures) between
         // incoming requests so real inference jobs are never delayed.
         engine.spawn_background_engram_warmup();
+
+        // Pin ONLY the GPU worker thread to a high-frequency P-core AFTER parallel weight loading
+        // and background warmup threads are spawned so child threads never inherit single-core
+        // affinity.
+        if let Some(p_cpu) = crate::adaptive_ecu::pin_current_thread_to_p_core() {
+            info!(cpu = p_cpu, "pinned GPU worker thread to high-frequency P-core");
+        }
 
         let mut warmup_step = next_step;
         let mut warmup_done = false;
@@ -3919,6 +3931,11 @@ mod server_impl {
                 generic_prefix_cache_write: admission.contract.is_none()
                     && admission.cache_write
                     && admission.cache_key.is_none(),
+                generic_prefix_cache_tenant: (admission.contract.is_none()
+                    && admission.cache_read
+                    && admission.cache_key.is_none())
+                .then(|| admission.generic_tenant.clone())
+                .flatten(),
             },
             enqueued_at: Instant::now(),
             event_tx,
@@ -7203,5 +7220,17 @@ mod tests {
             "expected nullable union type, got: {text}"
         );
         assert!(super::protocol::extract_response_format_schema(Some(&rf)).is_some());
+    }
+
+    #[test]
+    fn v10_1_generic_admission_preserves_tenant_header_for_prefix_isolation() {
+        let headers = [("x-perence-tenant-id", "tenant-a")];
+        let env = crate::tool_routing::RequestEnvelope {
+            privacy: crate::tool_routing::PrivacyPolicy::parse(headers, None),
+            contract: None,
+        };
+        let adm = super::protocol::EngineAdmission::new(env, headers, |_, _| false);
+        assert!(adm.contract.is_none());
+        assert_eq!(adm.tenant_id(), Some("tenant-a"));
     }
 }

@@ -2572,15 +2572,15 @@ pub fn select_adaptive_spec_k_for_hw(
     select_hybrid_spec_k(lens, max_rows, c, k_fit.min(cap))
 }
 
-/// Wave V10 adaptive per-round verify width selector (`K in {3, 4, 6, 8, 12, 16}`):
+/// Wave V10.1 adaptive per-round verify width selector (`K in {4, 6, 8, 12, 16}`):
 /// - Explicit `QWEN4_CONCURRENT_SPEC_MAX_K` always wins.
 /// - On unified-memory GB10 (`unified_memory == true`) at `c >= 4`:
 ///   - Expands smoothly to `6 / 8 / 12 / 16` when the cohort quorum holds a deterministic
 ///     grammar / suffix / session-pattern burst longer than 3 tokens (`burst_need > 4`).
-///   - Expands to `K = 6` when the cohort's mean observed acceptance EMA is high (`>= 4.2`).
-///   - Shrinks to `K = 3` on low-acceptance chatty cohorts (`avg_ema < 2.2`) when `c >= 8`
-///     (preserving the `c * K >= 16` W4A4 floor while cutting verify compute 25%).
-///   - Defaults to compact `K = 4` on normal prose (`c * 4 >= 16`).
+///   - Expands to `K = 6` when the cohort's mean observed acceptance EMA is high (`>= 4.2`) AND
+///     the draft lengths (`lens`) warrant more than 4 verify rows.
+///   - Keeps compact `K = 4` as the prose floor (`c * 4 >= 16` W4A4 floor, avoiding the `K = 3`
+///     low-EMA negative feedback loop) and never exceeds `k_fit`.
 /// - On discrete GPUs (`unified_memory == false`), preserves `select_adaptive_spec_k_for_hw`.
 pub fn select_adaptive_spec_k_v10(
     burst_lens: &[usize],
@@ -2593,7 +2593,13 @@ pub fn select_adaptive_spec_k_v10(
     if max_k_override.is_some() || !unified_memory || c < 4 {
         return select_adaptive_spec_k_for_hw(lens, max_rows, c, k_fit, max_k_override, unified_memory);
     }
-    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(2));
+    let max_fit_rows = max_rows / c.max(1);
+    let widest = widest_concurrent_spec_k(c, max_rows)
+        .min(k_fit)
+        .min(max_fit_rows);
+    if widest < 2 {
+        return widest.max(1);
+    }
     let n = c.min(burst_lens.len());
     if n > 0 {
         let mut sorted_bursts = burst_lens[..n].to_vec();
@@ -2611,16 +2617,20 @@ pub fn select_adaptive_spec_k_v10(
     } else {
         slot_emas.iter().copied().sum::<f32>() / slot_emas.len() as f32
     };
-    if avg_ema >= 4.2 {
-        let k6 = 6usize.min(widest);
-        if c * k6 <= max_rows {
-            return k6;
+    if avg_ema >= 4.2 && widest >= 6 {
+        let ln = c.min(lens.len());
+        let lens_need = if ln == 0 || lens == burst_lens {
+            6
+        } else {
+            let mut sorted_lens = lens[..ln].to_vec();
+            sorted_lens.sort_unstable_by(|a, b| b.cmp(a));
+            sorted_lens[adaptive_spec_k_quorum(ln).min(ln) - 1] + 1
+        };
+        if lens_need > 4 {
+            return 6;
         }
     }
-    if avg_ema < 2.2 && c >= 8 && c * 3 >= 16 {
-        return 3usize.min(k_fit.max(2));
-    }
-    4usize.min(k_fit.max(2))
+    4usize.min(widest)
 }
 
 /// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
@@ -3013,12 +3023,20 @@ pub fn extend_drafts_with_v10_patterns(
     let mut best_order = 0usize;
     let mut best_tokens: Vec<i32> = Vec::new();
 
-    if drafts.is_empty() {
-        let prop = st.suffix_v10().propose(remaining);
-        if prop.match_order >= min_order && !prop.tokens.is_empty() {
-            best_order = prop.match_order;
-            best_tokens = prop.tokens;
-        }
+    let mut extra = [0i32; 16];
+    let elen = if drafts.len() < 16 {
+        extra[0] = cur_tok;
+        let take_d = drafts.len().min(15);
+        extra[1..1 + take_d].copy_from_slice(&drafts[..take_d]);
+        1 + take_d
+    } else {
+        extra.copy_from_slice(&drafts[drafts.len() - 16..]);
+        16
+    };
+    let prop = st.suffix_v10().propose_after(&extra[..elen], remaining);
+    if prop.match_order >= min_order && !prop.tokens.is_empty() {
+        best_order = prop.match_order;
+        best_tokens = prop.tokens;
     }
 
     if let (Some(store), Some((key, _))) = (session_patterns, st.session_pattern_binding()) {
@@ -3484,7 +3502,11 @@ pub fn resolve_static_prefix_policy(
         return None;
     }
     let ttl = ext.generic_prefix_cache_ttl_secs.filter(|&t| t > 0)?;
-    Some((None, ttl, ext.generic_prefix_cache_write && !ext.final_turn))
+    Some((
+        ext.generic_prefix_cache_tenant.as_deref(),
+        ttl,
+        ext.generic_prefix_cache_write && !ext.final_turn,
+    ))
 }
 
 /// Static system-prefix state cache capacity: 16 entries on >= 64 GiB unified memory (holds all
@@ -5758,6 +5780,9 @@ pub struct GenerateRequestExt {
     pub generic_prefix_cache_ttl_secs: Option<u64>,
     /// Whether a non-contract, non-ZDR generic OpenAI request may write/pin its system prefix.
     pub generic_prefix_cache_write: bool,
+    /// Optional `x-perence-tenant-id` header for generic non-contract requests so static prefix
+    /// caching stays strictly isolated per tenant.
+    pub generic_prefix_cache_tenant: Option<String>,
 }
 
 /// Tracks a request's open `<think>` block against its thinking budget. It starts open when the
@@ -5959,11 +5984,13 @@ pub const DEFAULT_SESSION_CHECKPOINT_RAM_BYTES: usize = 8 * 1024 * 1024 * 1024;
 /// Default host RAM budget for L3 BF16 vision embeddings.
 pub const DEFAULT_VISION_CACHE_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
-/// L2 conversation checkpoints + L3 pre-decode vision cache, both honoring client TTL and ZDR.
+/// L2 conversation checkpoints + L3 pre-decode vision cache + RAM-only session pattern store,
+/// all honoring client TTL, explicit run deletion, and ZDR.
 #[derive(Debug)]
 pub struct EngineSessionCaches {
     checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore,
     vision: qwen4_cache::ttl_session_cache::VisionCacheStore,
+    session_patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
     weights_fingerprint: u64,
 }
 
@@ -5982,8 +6009,19 @@ impl EngineSessionCaches {
                 vision_budget_bytes,
                 max_ttl,
             ),
+            session_patterns: std::sync::Arc::new(std::sync::Mutex::new(
+                qwen4_cache::SessionPatternStore::default(),
+            )),
             weights_fingerprint,
         })
+    }
+
+    /// Shared handle to the RAM-only session pattern store (dedicated lock so decode hot paths
+    /// never wait behind checkpoint SSD I/O, while `evict_run` and `evict_expired` wipe it).
+    pub fn session_patterns(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>> {
+        std::sync::Arc::clone(&self.session_patterns)
     }
 
     /// ZDR wins; otherwise the client TTL (`0` retains nothing).
@@ -6147,21 +6185,40 @@ impl EngineSessionCaches {
             .lookup_best_for_request(tenant_id, run_id, &prefix, std::time::SystemTime::now())
     }
 
-    /// Removes every plaintext checkpoint of `(tenant_id, run_id)`; returns how many.
+    /// Removes every plaintext checkpoint and RAM-only session pattern ring of
+    /// `(tenant_id, run_id)`; returns how many checkpoints were removed.
     pub fn evict_run(
         &mut self,
         tenant_id: &str,
         run_id: &str,
     ) -> Result<usize, qwen4_cache::ttl_session_cache::SessionCacheError> {
+        {
+            let mut patterns = self
+                .session_patterns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let k = patterns.derive_key(Some(tenant_id), run_id);
+            patterns.remove(k);
+            if tenant_id.is_empty() {
+                let k_none = patterns.derive_key(None, run_id);
+                patterns.remove(k_none);
+            }
+        }
         self.checkpoints.evict_run(tenant_id, run_id)
     }
 
-    /// Drops expired checkpoints and vision embeddings; returns how many were removed.
+    /// Drops expired checkpoints, vision embeddings, and RAM-only session pattern rings; returns
+    /// how many entries were removed.
     pub fn evict_expired(
         &mut self,
     ) -> Result<usize, qwen4_cache::ttl_session_cache::SessionCacheError> {
         let now = std::time::SystemTime::now();
-        Ok(self.checkpoints.evict_expired(now)? + self.vision.evict_expired(now))
+        let pat_evicted = self
+            .session_patterns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_expired(std::time::Instant::now());
+        Ok(self.checkpoints.evict_expired(now)? + self.vision.evict_expired(now) + pat_evicted)
     }
 
     pub fn checkpoint_ram_bytes(&self) -> usize {
@@ -27571,7 +27628,9 @@ mod cuda_engine {
         /// Auto-captured non-secret static system+tools prefix continuations (compute-skipping Auto-L1).
         static_prefix_cache: StaticPrefixStateCache<Arc<FrozenToolState>>,
         /// Strictly in-memory, ZDR-safe per-session n-gram/pattern drafter (never persisted).
-        session_patterns: qwen4_cache::SessionPatternStore,
+        /// Shared RAM-only session pattern store (wired into `EngineSessionCaches` for explicit
+        /// run deletion and periodic TTL expiry; never touched by ZDR or anonymous requests).
+        session_patterns: Arc<Mutex<qwen4_cache::SessionPatternStore>>,
         /// Requests that skipped leading system+tools prefill via `static_prefix_cache`.
         static_prefix_hits: u64,
         /// Active resumable background chunked prefill cursor (Lever 3).
@@ -28413,36 +28472,51 @@ mod cuda_engine {
                 boilerplate,
                 |frag| tok.tokenize_segment(frag, false),
             );
-            let now = Instant::now();
             let contract = job.ext.contract.as_ref();
             let zdr = contract.is_some_and(|c| c.zdr)
-                || job.ext.blind_cache_key.is_some()
-                || (contract.is_none() && job.ext.generic_prefix_cache_ttl_secs.is_none());
-            let (tenant, session_id, ttl, zdr_ephemeral) = if !zdr
+                || job.ext.blind_cache_key.is_some();
+            // Only non-ZDR multi-turn sessions with an explicit `run_id` and positive TTL bind to
+            // the shared RAM-only `SessionPatternStore`. ZDR and anonymous single-turn requests
+            // rely strictly on per-slot `SuffixDrafter` + `SuffixDraftMatcher` (wiped on release),
+            // avoiding any cross-request key collision and paying zero lock/index cost.
+            if !zdr
                 && let Some(c) = contract
                 && let Some(run_id) = c.run_id.as_deref()
                 && c.cache_ttl_secs > 0
             {
-                (
-                    c.tenant_id.as_deref(),
-                    run_id.to_string(),
-                    Some(std::time::Duration::from_secs(c.cache_ttl_secs.min(600))),
-                    false,
-                )
-            } else {
-                // ZDR or anonymous single-turn request: ephemeral per-request key wiped immediately
-                // when `release_slot` drops its refcount to 0.
-                (None, format!("ephem-{}", job.job_id), Some(std::time::Duration::from_secs(300)), true)
-            };
-            let key = self.engine.session_patterns.derive_key(tenant, &session_id);
-            self.engine
-                .session_patterns
-                .begin_turn(key, ttl, zdr_ephemeral, now);
-            self.engine
-                .session_patterns
-                .ingest(key, &job.input.prompt_tokens, now);
-            st.attach_session_pattern(key, job.ext.final_turn || zdr_ephemeral);
+                let now = Instant::now();
+                let ttl = Some(std::time::Duration::from_secs(c.cache_ttl_secs.min(600)));
+                let mut store = self
+                    .engine
+                    .session_patterns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let key = store.derive_key(c.tenant_id.as_deref(), run_id);
+                store.begin_turn(key, ttl, false, now);
+                store.ingest(key, &job.input.prompt_tokens, now);
+                st.attach_session_pattern(key, job.ext.final_turn);
+            }
             Some(st)
+        }
+
+        /// Wipes any prior drafter state on `slot` (releasing its session pattern reference if
+        /// bound) so overwriting a slot can never leak an `active_refs` count.
+        fn clear_slot_draft_state(&mut self, slot: usize) {
+            if let Some(mut st) = self.slot_drafts[slot].take() {
+                if let Some((key, final_turn)) = st.session_pattern_binding() {
+                    self.engine
+                        .session_patterns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .end_turn(key, final_turn);
+                }
+                st.wipe();
+            }
+        }
+
+        fn install_slot_draft_state(&mut self, slot: usize, job: &ConcurrentJob) {
+            self.clear_slot_draft_state(slot);
+            self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
         }
     }
 
@@ -28578,7 +28652,7 @@ mod cuda_engine {
                     }
                 }
                 self.slot_grammars[res.slot] = g;
-                self.slot_drafts[res.slot] = self.new_slot_draft_state(res.slot, &job);
+                self.install_slot_draft_state(res.slot, &job);
             if let Some(st) = self.slot_drafts[res.slot].as_mut() {
                 st.push_text(&self.engine.tokenizer.decode(&generated));
             }
@@ -28661,7 +28735,7 @@ mod cuda_engine {
                     self.engine.tokenizer.think_close_id(),
                 )
             });
-            self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
+            self.install_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
             Ok(SlotPrefillOutcome {
@@ -28791,7 +28865,7 @@ mod cuda_engine {
                     self.engine.tokenizer.think_close_id(),
                 )
             });
-            self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
+            self.install_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
             Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
@@ -28992,6 +29066,8 @@ mod cuda_engine {
                 if let Some((key, _)) = st.session_pattern_binding() {
                     self.engine
                         .session_patterns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .ingest(key, &[token], Instant::now());
                 }
             }
@@ -29010,12 +29086,7 @@ mod cuda_engine {
             self.decoders[slot] = None;
             self.samplers[slot] = None;
             self.slot_grammars[slot] = None;
-            if let Some(mut st) = self.slot_drafts[slot].take() {
-                if let Some((key, final_turn)) = st.session_pattern_binding() {
-                    self.engine.session_patterns.end_turn(key, final_turn);
-                }
-                st.wipe();
-            }
+            self.clear_slot_draft_state(slot);
             if let Some(spec) = self.pool.as_deref_mut().and_then(|p| p.spec.as_mut()) {
                 if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
                     tr.reset();
@@ -30515,7 +30586,7 @@ mod cuda_engine {
                         Some(total_vram_bytes as u64),
                     ),
                 ),
-                session_patterns: qwen4_cache::SessionPatternStore::default(),
+                session_patterns: session_caches.session_patterns(),
                 static_prefix_hits: 0,
                 bg_prefill: None,
                 scrub_vram_on_release: parse_scrub_vram_env(
@@ -33457,7 +33528,18 @@ mod cuda_engine {
             // lookahead literal, then suffix tokens).
             let now_pat = Instant::now();
             let tok = Arc::clone(&self.tokenizer);
-            let session_patterns_ref = &self.session_patterns;
+            let any_session_pat = rows.iter().any(|r| {
+                slot_drafts
+                    .get(r.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|st| st.session_pattern_binding().is_some())
+            });
+            let session_patterns_guard = any_session_pat.then(|| {
+                self.session_patterns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let session_patterns_ref = session_patterns_guard.as_deref();
             let bursts: Vec<HybridBurst> = rows
                 .iter()
                 .map(|r| match slot_drafts.get_mut(r.slot).and_then(Option::as_mut) {
@@ -33484,7 +33566,7 @@ mod cuda_engine {
                                 r.history,
                                 r.token,
                                 st,
-                                Some(session_patterns_ref),
+                                session_patterns_ref,
                                 (cap, grammar_ctx),
                                 now_pat,
                             );
@@ -33494,6 +33576,7 @@ mod cuda_engine {
                     None => HybridBurst::default(),
                 })
                 .collect();
+            drop(session_patterns_guard);
             let burst_lens: Vec<usize> = bursts.iter().map(|b| b.tokens.len()).collect();
             let slot_emas: Vec<f32> = pool
                 .spec
@@ -33632,6 +33715,12 @@ mod cuda_engine {
                 )
             };
             // Stage C: per-slot override / splice / post-DFlash2 extension.
+            let session_patterns_guard2 = any_session_pat.then(|| {
+                self.session_patterns
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let session_patterns_ref2 = session_patterns_guard2.as_deref();
             let plans: Vec<HybridSlotDraft> = rows
                 .iter()
                 .enumerate()
@@ -33654,7 +33743,7 @@ mod cuda_engine {
                                     r.history,
                                     r.token,
                                     st,
-                                    Some(&self.session_patterns),
+                                    session_patterns_ref2,
                                     (cap, grammar > 0),
                                     now_pat,
                                 );
@@ -33665,6 +33754,7 @@ mod cuda_engine {
                     })
                 })
                 .collect();
+            drop(session_patterns_guard2);
             let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
             let k = super::select_adaptive_spec_k_v10(
                 &burst_lens,
@@ -55374,20 +55464,31 @@ mod tests {
             select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[2.5; 16], (4096, 16, 16), None, true),
             4
         );
-        // Low-EMA chatty prose at C = 16: shrinks to K = 3 (16*3 = 48 >= 16, saves 25% verify).
+        // Low-EMA chatty prose at C = 16: MUST stay at K = 4 (never shrink to K = 3, which
+        // caused a low-EMA feedback loop on GB10).
         assert_eq!(
             select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[1.8; 16], (4096, 16, 16), None, true),
-            3
+            4
         );
-        // At C = 4, K = 3 would hit B = 12 < 16 W4A4 cliff, so MUST stay >= 4.
+        // At C = 4, K = 3 would hit B = 12 < 16 W4A4 cliff, so MUST stay >= 4 when k_fit allows.
         assert_eq!(
             select_adaptive_spec_k_v10(&[0; 4], &[7; 4], &[1.8; 4], (4096, 4, 16), None, true),
             4
         );
-        // High-EMA repetitive / code cohort on GB10 UMA: expands to K = 6.
+        // Never exceeds k_fit even when k_fit is tight.
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[2.5; 16], (4096, 16, 3), None, true),
+            3
+        );
+        // High-EMA repetitive / code cohort on GB10 UMA: expands to K = 6 when drafts warrant it,
+        // and stays at K = 4 when actual post-DFlash2 draft lengths are short (<= 3).
         assert_eq!(
             select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[4.6; 16], (4096, 16, 16), None, true),
             6
+        );
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 16], &[3; 16], &[4.6; 16], (4096, 16, 16), None, true),
+            4
         );
         // Structured JSON / tool-call / session-pattern burst (11 forced tokens): expands to K = 12!
         assert_eq!(
@@ -55403,6 +55504,102 @@ mod tests {
         assert_eq!(
             select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[2.4; 16], (4096, 16, 16), None, false),
             8
+        );
+    }
+
+    #[test]
+    fn v10_1_suffix_v10_proposes_after_cur_tok_without_off_by_one() {
+        // P1-1 regression test: history ends with [1, 2, 3, 4, 5] and cur_tok = 5.
+        // SlotDraftState::sync ingests history[..len-1], so extend_drafts_with_v10_patterns
+        // MUST match [history[..len-1], cur_tok] and propose [99, 100, 101, 1], NOT [5, 99, ...].
+        let mut st = SlotDraftState::new(None, None, &[], |_| Vec::new());
+        let history = [1, 2, 3, 4, 5, 99, 100, 101, 1, 2, 3, 4, 5];
+        st.sync(&history);
+        let mut drafts = Vec::new();
+        let added = extend_drafts_with_v10_patterns(
+            &mut drafts,
+            &history,
+            5,
+            &st,
+            None,
+            (4, false),
+            std::time::Instant::now(),
+        );
+        assert_eq!(added, 4);
+        assert_eq!(drafts, vec![99, 100, 101, 1]);
+    }
+
+    #[test]
+    fn v10_1_delete_run_and_evict_expired_wipe_session_patterns() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_v10_1_pat_evict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
+            ram_budget_bytes: 1024 * 1024,
+            ssd_dir: Some(dir.clone()),
+            max_ttl: std::time::Duration::from_secs(60),
+        };
+        let caches = EngineSessionCaches::new(cfg, 1024 * 1024, 0x1234).expect("caches");
+        let pat_arc = caches.session_patterns();
+        let sessions = std::sync::Arc::new(std::sync::Mutex::new(caches));
+        let blind = EngineBlindCache::new(1024 * 1024, 0x1234);
+
+        let now = std::time::Instant::now();
+        let k1 = {
+            let mut s = pat_arc.lock().unwrap();
+            let k = s.derive_key(Some("acme"), "run-del");
+            s.begin_turn(k, Some(std::time::Duration::from_secs(60)), false, now);
+            s.ingest(k, &[1, 2, 3, 4, 5, 6], now);
+            s.end_turn(k, false);
+            assert_eq!(s.session_count(), 1);
+            k
+        };
+        let _ = delete_run_caches(&blind, &sessions, "acme", "run-del");
+        assert_eq!(
+            pat_arc.lock().unwrap().session_count(),
+            0,
+            "DELETE /v1/cache/run must immediately wipe SessionPatternStore"
+        );
+        assert!(pat_arc.lock().unwrap().propose(k1, &[1, 2, 3], 2, now).tokens.is_empty());
+
+        // Expired session pattern ring is wiped by EngineSessionCaches::evict_expired().
+        {
+            let mut s = pat_arc.lock().unwrap();
+            let k2 = s.derive_key(Some("acme"), "run-exp");
+            s.begin_turn(k2, Some(std::time::Duration::ZERO), false, now);
+            s.ingest(k2, &[7, 8, 9, 10, 11], now);
+            s.end_turn(k2, false);
+            assert_eq!(s.session_count(), 1);
+        }
+        let evicted = sessions.lock().unwrap().evict_expired().expect("evict_expired");
+        assert!(evicted >= 1);
+        assert_eq!(pat_arc.lock().unwrap().session_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v10_1_generic_prefix_cache_honors_tenant_header_isolation() {
+        let tenant_a = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(1800),
+            generic_prefix_cache_write: true,
+            generic_prefix_cache_tenant: Some("tenant-a".to_string()),
+            ..Default::default()
+        };
+        let tenant_b = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(1800),
+            generic_prefix_cache_write: true,
+            generic_prefix_cache_tenant: Some("tenant-b".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_static_prefix_policy(&tenant_a),
+            Some((Some("tenant-a"), 1800, true))
+        );
+        assert_eq!(
+            resolve_static_prefix_policy(&tenant_b),
+            Some((Some("tenant-b"), 1800, true))
         );
     }
 

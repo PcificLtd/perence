@@ -72,27 +72,47 @@ impl SuffixDrafter {
     /// when no candidate reaches order 6. Ties prefer the longer, then the more recent,
     /// continuation.
     pub fn propose(&self, max_drafts: usize) -> SuffixProposal {
+        self.propose_after(&[], max_drafts)
+    }
+
+    /// Continuation of the longest earlier occurrence of `[self.tokens, extra_tail]`, at most
+    /// `max_drafts` tokens, without mutating the drafter. Used when the drafter holds
+    /// `history[..len - 1]` and `extra_tail` supplies `[cur_tok, drafts...]`.
+    pub fn propose_after(&self, extra_tail: &[i32], max_drafts: usize) -> SuffixProposal {
         let len = self.tokens.len();
-        if max_drafts == 0 {
+        let total = len + extra_tail.len();
+        if max_drafts == 0 || len < MIN_SUFFIX_ORDER {
             return SuffixProposal::default();
         }
+        let tok_at = |idx: usize| -> i32 {
+            if idx < len {
+                self.tokens[idx]
+            } else {
+                extra_tail[idx - len]
+            }
+        };
         let mut best: Option<(usize, usize)> = None; // (order, end position)
         for (order, index) in [
             (LONG_INDEX_ORDER, &self.long_index),
             (MIN_SUFFIX_ORDER, &self.short_index),
         ] {
-            if best.is_some_and(|(o, _)| o >= LONG_INDEX_ORDER) || len < order {
+            if best.is_some_and(|(o, _)| o >= LONG_INDEX_ORDER) || total < order {
                 continue;
             }
-            let Some(ends) = index.get(&gram_hash(&self.tokens[len - order..])) else {
+            let key = (total - order..total).fold(0xcbf2_9ce4_8422_2325u64, |h, idx| {
+                (h ^ u64::from(tok_at(idx) as u32)).wrapping_mul(0x0100_0000_01b3)
+            });
+            let Some(ends) = index.get(&key) else {
                 continue;
             };
             for &end in ends.iter().rev().take(MAX_CANDIDATES) {
                 let end = end as usize;
-                if end == len {
-                    continue; // the suffix itself has no continuation
+                if end >= len {
+                    continue; // no historical continuation inside `self.tokens`
                 }
-                let matched = self.match_order(end);
+                let matched = (1..=MAX_SUFFIX_ORDER.min(end).min(total))
+                    .take_while(|&k| self.tokens[end - k] == tok_at(total - k))
+                    .count();
                 if matched < MIN_SUFFIX_ORDER {
                     continue; // hash collision or shorter than the gram
                 }
@@ -119,15 +139,6 @@ impl SuffixDrafter {
         self.tokens.clear();
         self.short_index.clear();
         self.long_index.clear();
-    }
-
-    /// Length of the common run ending at `end` and at the stream end, capped at
-    /// `MAX_SUFFIX_ORDER`.
-    fn match_order(&self, end: usize) -> usize {
-        let len = self.tokens.len();
-        (1..=MAX_SUFFIX_ORDER.min(end))
-            .take_while(|&k| self.tokens[end - k] == self.tokens[len - k])
-            .count()
     }
 }
 
@@ -337,6 +348,22 @@ mod tests {
         // A short match never overrides.
         let s = suffix(diverging, STRONG_OVERRIDE_ORDER - 1);
         assert_eq!(merge_suffix_and_dflash2_drafts(&ids, &conf, &s, 12), ids);
+    }
+
+    #[test]
+    fn propose_after_matches_fed_token_without_off_by_one() {
+        // SlotDraftState::sync holds `history[..len-1]` while `cur_tok` is the fed token.
+        // History is [1, 2, 3, 4, 5, 99, 100, 101, 1, 2, 3, 4, 5] with cur_tok = 5.
+        let mut d = SuffixDrafter::new();
+        d.ingest_tokens(&[1, 2, 3, 4, 5, 99, 100, 101, 1, 2, 3, 4]);
+        let p = d.propose_after(&[5], 4);
+        assert_eq!(p.match_order, 5);
+        assert_eq!(p.tokens, vec![99, 100, 101, 1]);
+
+        // Extending past `[cur_tok, draft0]` continues from `100`.
+        let p2 = d.propose_after(&[5, 99], 3);
+        assert_eq!(p2.match_order, 6);
+        assert_eq!(p2.tokens, vec![100, 101, 1]);
     }
 
     #[test]

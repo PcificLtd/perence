@@ -1271,6 +1271,454 @@ pub fn plan_concurrent_slot_capacity_with_limits(
         })
 }
 
+// ============================================================================================
+// Wave 1B-2a: concurrent speculative pool (multi-slot DFlash2 draft + batched verify).
+// ============================================================================================
+
+/// Most slots that run speculative decode together (`B_max = 32 x 8 = 256` verify rows).
+pub const MAX_CONCURRENT_SPEC_SLOTS: usize = 32;
+/// KV pages the card must still hold after the speculative pool is reserved.
+pub const CONCURRENT_SPEC_MIN_KV_PAGES: usize = 4096;
+/// Extra free VRAM kept on top of [`CONCURRENT_SPEC_MIN_KV_PAGES`] before the pool is reserved.
+pub const CONCURRENT_SPEC_SAFETY_BYTES: usize = 1024 * 1024 * 1024;
+/// Rows of the batched verify `lm_head` logits buffer: `B <= 128` runs in one `cuBLASLt` call,
+/// `B = 129..=256` in two.
+pub const CONCURRENT_SPEC_LOGITS_ROWS: usize = 128;
+/// Stage-1 Top-32 blocks per row of `gpu_logits_topk32_stage1_v25_sm120`.
+pub const CONCURRENT_SPEC_LMHEAD_BLOCKS: usize = 16;
+/// Pinned host readback: `[32 x 7]` i32 drafts (896 B) or `[256]` accepted ids + `[32]` counts
+/// (1,152 B).
+pub const CONCURRENT_SPEC_PINNED_READBACK_BYTES: usize = 4096;
+/// Conversation-local tokens appended to the static DFlash2 shortlist.
+pub const DFLASH2_CTX_SHORTLIST_CAP: usize = 1024;
+/// Recent prompt tokens of a freshly prefilled slot registered in the shortlist appendix.
+pub const CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS: usize = 256;
+/// `[5][K|V][2048, 2, 128]` BF16 DFlash2 sliding-window ring of one slot (10 MiB).
+pub const CONCURRENT_SPEC_RING_BYTES: usize = 5 * 2 * 2048 * 2 * 128 * 2;
+/// GDN conv history rows kept per layer / slot for the verify rollback (`3` taps + 8 rows).
+pub const CONCURRENT_SPEC_GDN_CONV_HIST_ROWS: usize = 11;
+/// Layer-1 PLE conv history rows kept per slot (`9` taps + 8 rows).
+pub const CONCURRENT_SPEC_PLE_CONV_HIST_ROWS: usize = 17;
+/// Draft rows replayed through the GDN recurrence after a partial accept.
+pub const CONCURRENT_SPEC_REPLAY_ROWS: usize = 7;
+
+/// Device bytes of every buffer of the concurrent speculative pool for `spec_slots` slots
+/// (`B_max = spec_slots x 8` verify rows). Shared by the planner and the allocator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcurrentSpecLayout {
+    pub spec_slots: usize,
+    pub b_max: usize,
+    /// `[spec_slots, 5, 2, 2048, 2, 128]` BF16 DFlash2 rings.
+    pub rings: usize,
+    /// `[spec_slots, 30, 32, 128, 128]` BF16 alternate GDN SSM bank.
+    pub slot_state_alt: usize,
+    /// `[30, spec_slots, 11, 8192]` F32.
+    pub gdn_conv_hist: usize,
+    /// `[30, spec_slots, 7, 48 * 128]` BF16.
+    pub gdn_replay_kv: usize,
+    /// `[30, spec_slots, 7, 64]` F32.
+    pub gdn_replay_gb: usize,
+    /// `[spec_slots, 17, 8192]` F32.
+    pub ple_conv_hist: usize,
+    /// `[spec_slots * 32]` u32.
+    pub head_done: usize,
+    /// `[B_max, 5, 2048]` F32.
+    pub verify_taps: usize,
+    /// `[B_max, 2048]` BF16 (`blk_h`, `blk_res`, `blk_norm`, `blk_conv`, `blk_attn_out`,
+    /// `tail_hidden` each).
+    pub blk_row: usize,
+    /// `[B_max, 2560]` BF16.
+    pub blk_qkv: usize,
+    /// `[B_max, 12288]` BF16.
+    pub blk_mlp_gu: usize,
+    /// `[B_max, 6144]` BF16.
+    pub blk_mlp_mid: usize,
+    /// `[B_max, 256]` BF16.
+    pub proj_hidden: usize,
+    /// `[B_max, 16, 16, 128]` F32.
+    pub splitkv_out: usize,
+    /// `[B_max, 16, 16]` F32 (`m` and `l` each).
+    pub splitkv_ml: usize,
+    /// `[B_max, 32]` F32 / i32 (draft top-k vals, ids, probs each).
+    pub draft_topk: usize,
+    /// `[128, vocab]` F32.
+    pub multi_slot_logits: usize,
+    /// `[B_max, 16, 32]` F32 / i32 (vals and ids each).
+    pub lmhead_stage1: usize,
+    /// Per-slot / per-row control tables and the shortlist appendix.
+    pub control: usize,
+}
+
+/// Number of `blk_row`-sized scratch buffers.
+const CONCURRENT_SPEC_BLK_ROW_BUFFERS: usize = 6;
+
+impl ConcurrentSpecLayout {
+    /// `spec_slots` is capped to [`MAX_CONCURRENT_SPEC_SLOTS`].
+    pub fn new(spec_slots: usize, vocab_size: usize) -> Self {
+        let s = spec_slots.min(MAX_CONCURRENT_SPEC_SLOTS);
+        let b = s * DFLASH2_BLOCK_SIZE;
+        let gdn = CONCURRENT_GDN_LAYERS;
+        let control = s * 4 * 3 // slot ids, base pos, seq lens
+            + b * 4 // tokens
+            + s * CONCURRENT_SPEC_REPLAY_ROWS * 4 // draft ids
+            + b * 4 // accepted ids
+            + s * 4 // num accepted
+            + s * 8 // rng seeds
+            + s * 4 * 3 // temps, top-p, top-k
+            + s * 8 // ring ptrs
+            + 2 * gdn * s * 8 // live + alt SSM ptrs
+            + s * 8 // page table ptrs
+            + DFLASH2_CTX_SHORTLIST_CAP * 4;
+        Self {
+            spec_slots: s,
+            b_max: b,
+            rings: s * CONCURRENT_SPEC_RING_BYTES,
+            slot_state_alt: s * gdn * CONCURRENT_SSM_LAYER_BYTES,
+            gdn_conv_hist: gdn * s * CONCURRENT_SPEC_GDN_CONV_HIST_ROWS * 8192 * 4,
+            gdn_replay_kv: gdn * s * CONCURRENT_SPEC_REPLAY_ROWS * 48 * 128 * 2,
+            gdn_replay_gb: gdn * s * CONCURRENT_SPEC_REPLAY_ROWS * 64 * 4,
+            ple_conv_hist: s * CONCURRENT_SPEC_PLE_CONV_HIST_ROWS * 8192 * 4,
+            head_done: s * 32 * 4,
+            verify_taps: b * 5 * 2048 * 4,
+            blk_row: b * 2048 * 2,
+            blk_qkv: b * 2560 * 2,
+            blk_mlp_gu: b * 12288 * 2,
+            blk_mlp_mid: b * 6144 * 2,
+            proj_hidden: b * 256 * 2,
+            splitkv_out: b * 16 * 16 * 128 * 4,
+            splitkv_ml: b * 16 * 16 * 4,
+            draft_topk: b * 32 * 4,
+            multi_slot_logits: if s == 0 {
+                0
+            } else {
+                CONCURRENT_SPEC_LOGITS_ROWS * vocab_size * 4
+            },
+            lmhead_stage1: b * CONCURRENT_SPEC_LMHEAD_BLOCKS * 32 * 4,
+            control: if s == 0 { 0 } else { control },
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.rings
+            + self.slot_state_alt
+            + self.gdn_conv_hist
+            + self.gdn_replay_kv
+            + self.gdn_replay_gb
+            + self.ple_conv_hist
+            + self.head_done
+            + self.verify_taps
+            + CONCURRENT_SPEC_BLK_ROW_BUFFERS * self.blk_row
+            + self.blk_qkv
+            + self.blk_mlp_gu
+            + self.blk_mlp_mid
+            + self.proj_hidden
+            + self.splitkv_out
+            + 2 * self.splitkv_ml
+            + 3 * self.draft_topk
+            + self.multi_slot_logits
+            + 2 * self.lmhead_stage1
+            + self.control
+    }
+}
+
+/// Device bytes of the concurrent speculative pool (`spec_slots` capped to 32).
+pub fn concurrent_spec_pool_bytes(spec_slots: usize, vocab_size: usize) -> usize {
+    ConcurrentSpecLayout::new(spec_slots, vocab_size).total_bytes()
+}
+
+/// `true` when `free_vram_bytes` still holds [`CONCURRENT_SPEC_MIN_KV_PAGES`] KV pages plus
+/// [`CONCURRENT_SPEC_SAFETY_BYTES`] after reserving the `spec_slots` speculative pool.
+pub fn concurrent_spec_pool_fits(
+    free_vram_bytes: usize,
+    kv_dtype: KvCacheDType,
+    spec_slots: usize,
+    vocab_size: usize,
+) -> bool {
+    let page = qwen4_cache::paged_slot_pool::kv_page_bytes(kv_dtype);
+    spec_slots > 0
+        && free_vram_bytes.saturating_sub(concurrent_spec_pool_bytes(spec_slots, vocab_size))
+            >= CONCURRENT_SPEC_MIN_KV_PAGES * page + CONCURRENT_SPEC_SAFETY_BYTES
+}
+
+/// Speculative slots and bytes reserved next to a [`SlotCapacityPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcurrentSpecPlan {
+    pub spec_slots: usize,
+    pub spec_bytes: usize,
+}
+
+/// [`plan_concurrent_slot_capacity_with_limits`] with the speculative pool reserved first: when
+/// `want_spec` and it fits ([`concurrent_spec_pool_fits`]), its bytes leave `free_vram_bytes`
+/// before the KV pages are sized, and the plan must still hold
+/// [`CONCURRENT_SPEC_MIN_KV_PAGES`]; otherwise the plan is exactly the non-speculative one.
+pub fn plan_concurrent_pool_with_spec(
+    free_vram_bytes: usize,
+    kv_dtype: KvCacheDType,
+    ssm_slot_bytes: usize,
+    max_slots: usize,
+    target_kv_pages: usize,
+    want_spec: bool,
+    vocab_size: usize,
+) -> Option<(SlotCapacityPlan, Option<ConcurrentSpecPlan>)> {
+    let spec_slots = max_slots
+        .clamp(2, qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
+        .min(MAX_CONCURRENT_SPEC_SLOTS);
+    if want_spec && concurrent_spec_pool_fits(free_vram_bytes, kv_dtype, spec_slots, vocab_size) {
+        let reserved = concurrent_spec_pool_bytes(spec_slots, vocab_size);
+        if let Some(plan) = plan_concurrent_slot_capacity_with_limits(
+            free_vram_bytes - reserved,
+            kv_dtype,
+            ssm_slot_bytes,
+            max_slots,
+            target_kv_pages,
+        )
+        .filter(|p| p.kv_pages >= CONCURRENT_SPEC_MIN_KV_PAGES)
+        {
+            let spec_slots = spec_slots.min(plan.slots);
+            return Some((
+                plan,
+                Some(ConcurrentSpecPlan {
+                    spec_slots,
+                    spec_bytes: concurrent_spec_pool_bytes(spec_slots, vocab_size),
+                }),
+            ));
+        }
+    }
+    plan_concurrent_slot_capacity_with_limits(
+        free_vram_bytes,
+        kv_dtype,
+        ssm_slot_bytes,
+        max_slots,
+        target_kv_pages,
+    )
+    .map(|plan| (plan, None))
+}
+
+/// Up to [`DFLASH2_CTX_SHORTLIST_CAP`] conversation-local token ids (recent prompt and anchor
+/// tokens of the active slots that the static shortlist lacks) appended to the DFlash2 shortlist.
+/// A released slot's tokens leave the table at once (strict ZDR: nothing outlives a request).
+#[derive(Debug, Default)]
+pub struct DynamicShortlistAppendix {
+    base: std::collections::HashSet<i32>,
+    base_len: usize,
+    /// Per slot: unique non-base tokens, latest first, at most the cap.
+    slots: std::collections::BTreeMap<usize, Vec<i32>>,
+    table: Vec<i32>,
+    dirty: bool,
+}
+
+impl DynamicShortlistAppendix {
+    pub fn new(base_shortlist: &[i32]) -> Self {
+        Self {
+            base: base_shortlist.iter().copied().collect(),
+            base_len: base_shortlist.len(),
+            ..Self::default()
+        }
+    }
+
+    pub fn base_len(&self) -> usize {
+        self.base_len
+    }
+
+    pub fn active_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Live appendix entries (unique, never in the base shortlist).
+    pub fn tokens(&self) -> &[i32] {
+        &self.table
+    }
+
+    /// `true` once after every change, so the device copy is refreshed only when needed.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Replaces `slot`'s contribution with `tokens` (latest tokens win the cap).
+    pub fn register_slot(&mut self, slot: usize, tokens: &[i32]) {
+        let fresh = self.latest_unique(tokens, &[]);
+        self.slots.insert(slot, fresh);
+        self.rebuild();
+    }
+
+    /// Prepends `tokens` (e.g. new anchor tokens) to `slot`'s contribution.
+    pub fn add_slot_tokens(&mut self, slot: usize, tokens: &[i32]) {
+        let prev = self.slots.remove(&slot).unwrap_or_default();
+        let merged = self.latest_unique(tokens, &prev);
+        self.slots.insert(slot, merged);
+        self.rebuild();
+    }
+
+    /// Drops every token `slot` contributed.
+    pub fn release_slot(&mut self, slot: usize) {
+        if self.slots.remove(&slot).is_some() {
+            self.rebuild();
+            self.dirty = true;
+        }
+    }
+
+    /// The device appendix region: [`DFLASH2_CTX_SHORTLIST_CAP`] ids, zero past the live ones,
+    /// so a shrunk table also overwrites the released ids on the GPU.
+    pub fn device_payload(&self) -> Vec<i32> {
+        let mut out = vec![0; DFLASH2_CTX_SHORTLIST_CAP];
+        out[..self.table.len()].copy_from_slice(&self.table);
+        out
+    }
+
+    /// `newest` reversed (latest first), then `older`, unique and outside the base, capped.
+    fn latest_unique(&self, newest: &[i32], older: &[i32]) -> Vec<i32> {
+        let mut seen = std::collections::HashSet::new();
+        newest
+            .iter()
+            .rev()
+            .chain(older)
+            .copied()
+            .filter(|t| !self.base.contains(t) && seen.insert(*t))
+            .take(DFLASH2_CTX_SHORTLIST_CAP)
+            .collect()
+    }
+
+    /// Round-robin over slots by recency so every active slot is represented under the cap.
+    fn rebuild(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut table = Vec::new();
+        let depth = self.slots.values().map(Vec::len).max().unwrap_or(0);
+        'fill: for i in 0..depth {
+            for toks in self.slots.values() {
+                if let Some(&t) = toks.get(i)
+                    && seen.insert(t)
+                {
+                    table.push(t);
+                    if table.len() == DFLASH2_CTX_SHORTLIST_CAP {
+                        break 'fill;
+                    }
+                }
+            }
+        }
+        if table != self.table {
+            self.table = table;
+            self.dirty = true;
+        }
+    }
+}
+
+/// Concurrent speculative decode telemetry (`/debug/profile` `concurrent_spec`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct ConcurrentSpecStats {
+    pub rounds: u64,
+    pub total_emitted: u64,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub lmhead_ms: f64,
+    pub rollback_ms: f64,
+    pub ingest_ms: f64,
+}
+
+impl ConcurrentSpecStats {
+    /// Adds one round that emitted `emitted` tokens across all slots, with its
+    /// `[draft, verify, lmhead, rollback, ingest]` stage times in ms.
+    pub fn record_round(&mut self, emitted: usize, stage_ms: [f64; 5]) {
+        let [draft, verify, lmhead, rollback, ingest] = stage_ms;
+        self.rounds += 1;
+        self.total_emitted += emitted as u64;
+        self.draft_ms += draft;
+        self.verify_ms += verify;
+        self.lmhead_ms += lmhead;
+        self.rollback_ms += rollback;
+        self.ingest_ms += ingest;
+    }
+
+    pub fn mean_emitted_per_round(&self) -> f64 {
+        if self.rounds == 0 {
+            0.0
+        } else {
+            self.total_emitted as f64 / self.rounds as f64
+        }
+    }
+}
+
+/// `/debug/profile` `concurrent_spec` object (`spec_slots = 0` when the pool is not allocated).
+pub fn concurrent_spec_profile_fields(
+    stats: &ConcurrentSpecStats,
+    spec_slots: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "concurrent_spec": {
+            "enabled": spec_slots > 0,
+            "spec_slots": spec_slots,
+            "rounds": stats.rounds,
+            "total_emitted": stats.total_emitted,
+            "mean_emitted_per_round": stats.mean_emitted_per_round(),
+            "draft_ms": stats.draft_ms,
+            "verify_ms": stats.verify_ms,
+            "lmhead_ms": stats.lmhead_ms,
+            "rollback_ms": stats.rollback_ms,
+            "ingest_ms": stats.ingest_ms,
+        }
+    })
+}
+
+/// Smallest non-speculative concurrent step that takes the batched `cuBLASLt` `lm_head` (one GEMM
+/// for all rows instead of `C / 8` serial fused top-k chunks).
+pub const CONCURRENT_BATCHED_LMHEAD_MIN_C: usize = 16;
+
+/// Index of `gpu_logits_topk32_stage1_v25_sm120` in [`V25_KERNEL_ABI`].
+pub const V25_LOGITS_TOPK32_STAGE1: usize = 16;
+
+/// `CUDA_MEMCPY2D` for `cuMemcpy2DAsync_v2` (driver API layout, 128 bytes on 64-bit hosts).
+#[cfg(any(feature = "cuda", test))]
+mod cuda_memcpy2d_abi {
+    /// `CU_MEMORYTYPE_DEVICE`.
+    pub const CU_MEMORYTYPE_DEVICE: u32 = 2;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct CuMemcpy2D {
+        pub src_x_in_bytes: usize,
+        pub src_y: usize,
+        pub src_memory_type: u32,
+        pub src_host: usize,
+        pub src_device: u64,
+        pub src_array: usize,
+        pub src_pitch: usize,
+        pub dst_x_in_bytes: usize,
+        pub dst_y: usize,
+        pub dst_memory_type: u32,
+        pub dst_host: usize,
+        pub dst_device: u64,
+        pub dst_array: usize,
+        pub dst_pitch: usize,
+        pub width_in_bytes: usize,
+        pub height: usize,
+    }
+
+    impl CuMemcpy2D {
+        /// Device-to-device copy of `height` rows of `width` bytes; consecutive rows start
+        /// `src_pitch` / `dst_pitch` bytes apart. A `width` smaller than `src_pitch` gathers one
+        /// column of a row-major matrix into a contiguous row.
+        pub fn device(
+            dst: u64,
+            dst_pitch: usize,
+            src: u64,
+            src_pitch: usize,
+            width: usize,
+            height: usize,
+        ) -> Self {
+            Self {
+                src_memory_type: CU_MEMORYTYPE_DEVICE,
+                src_device: src,
+                src_pitch,
+                dst_memory_type: CU_MEMORYTYPE_DEVICE,
+                dst_device: dst,
+                dst_pitch,
+                width_in_bytes: width,
+                height,
+                ..Self::default()
+            }
+        }
+    }
+}
+
 /// Execution path for one scheduler iteration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchPath {
@@ -1460,10 +1908,32 @@ impl ConcurrentScheduler {
             ));
         }
         let generated = job.generated + n;
-        self.pool.grow(slot, job.prompt_len + generated)?;
+        let rows = job.prompt_len + generated;
+        // Pages reserved ahead by `reserve_ahead` already cover `rows`.
+        if self.pool.slot(slot).is_some_and(|s| rows > s.seq_len) {
+            self.pool.grow(slot, rows)?;
+        }
         let job = self.job_mut(slot)?;
         job.generated = generated;
         Ok(generated >= job.max_tokens)
+    }
+
+    /// Reserves KV pages so `slot` can hold `kv_len` rows before a speculative step writes up
+    /// to `K` rows past its fed token. Never shrinks; all-or-nothing.
+    pub fn reserve_ahead(
+        &mut self,
+        slot: usize,
+        kv_len: usize,
+    ) -> Result<(), qwen4_cache::paged_slot_pool::SlotPoolError> {
+        let reserved = self
+            .pool
+            .slot(slot)
+            .ok_or(qwen4_cache::paged_slot_pool::SlotPoolError::SlotNotActive(slot))?
+            .seq_len;
+        if kv_len > reserved {
+            self.pool.grow(slot, kv_len)?;
+        }
+        Ok(())
     }
 
     /// Frees the slot's pages and SSM state.
@@ -1741,6 +2211,17 @@ pub(crate) trait ConcurrentSlotBackend {
     ) -> anyhow::Result<SlotPrefillOutcome>;
     /// One batched forward pass over `rows`; returns the next token of every row.
     fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>>;
+    /// Tokens a speculative step may emit per row (`0` = no speculative decode). The driver
+    /// reserves that many KV rows past each fed token before [`Self::decode_spec_step`].
+    fn spec_lookahead(&self) -> usize {
+        0
+    }
+    /// One speculative step over `rows`: `1..=spec_lookahead()` accepted tokens per row, in
+    /// order. Defaults to [`Self::decode_step`] (one token per row).
+    fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+        self.decode_step(rows)
+            .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
+    }
     /// Incremental UTF-8 text of `token` for `slot`.
     fn token_text(&mut self, slot: usize, token: i32) -> String;
     fn release_slot(&mut self, slot: usize);
@@ -1948,13 +2429,24 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     None
 }
 
-/// One iteration-level decode step over every live slot.
+/// One iteration-level decode step over every live slot. With a speculative backend every slot
+/// first reserves `K` KV rows ahead and the step emits `1..=K` tokens per slot (stopping at the
+/// first EOS, `max_tokens` or the context limit); when a reservation fails the tick falls back to
+/// one token per slot.
 #[cfg(any(feature = "cuda", test))]
 fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     backend: &mut B,
     sched: &mut ConcurrentScheduler,
     live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
 ) {
+    let k = backend.spec_lookahead();
+    let max_seq_len = backend.max_seq_len();
+    let spec = k > 0
+        && live.iter().all(|(&slot, ls)| {
+            sched
+                .reserve_ahead(slot, (ls.history.len() + k).min(max_seq_len))
+                .is_ok()
+        });
     let rows: Vec<DecodeRow<'_>> = live
         .iter()
         .map(|(&slot, ls)| DecodeRow {
@@ -1971,26 +2463,41 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
         })
         .collect();
     let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
-    let result = backend.decode_step(&rows).and_then(|toks| {
-        if toks.len() == slots.len() {
-            Ok(toks)
-        } else {
-            Err(anyhow::anyhow!(
-                "decode step returned {} tokens for {} slots",
-                toks.len(),
+    let (result, max_block) = if spec {
+        (backend.decode_spec_step(&rows), k)
+    } else {
+        (
+            backend
+                .decode_step(&rows)
+                .map(|toks| toks.into_iter().map(|t| vec![t]).collect()),
+            1,
+        )
+    };
+    let result = result.and_then(|blocks: Vec<Vec<i32>>| {
+        if blocks.len() != slots.len() {
+            anyhow::bail!(
+                "decode step returned {} rows for {} slots",
+                blocks.len(),
                 slots.len()
-            ))
+            );
         }
+        if let Some(bad) = blocks.iter().find(|b| !(1..=max_block).contains(&b.len())) {
+            anyhow::bail!("decode step returned {} tokens for one slot (1..={max_block})", bad.len());
+        }
+        Ok(blocks)
     });
     drop(rows);
     match result {
-        Ok(toks) => {
-            for (slot, tok) in slots.into_iter().zip(toks) {
+        Ok(blocks) => {
+            for (slot, block) in slots.into_iter().zip(blocks) {
                 let Some(mut ls) = live.remove(&slot) else {
                     continue;
                 };
-                ls.rope_pos += 1;
-                match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
+                let finished = block.into_iter().find_map(|tok| {
+                    ls.rope_pos += 1;
+                    accept_concurrent_token(backend, sched, slot, &mut ls, tok)
+                });
+                match finished {
                     Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
                     None => {
                         live.insert(slot, ls);
@@ -7395,8 +7902,7 @@ mod cuda_engine {
         CublasLtMatmulHeuristicResult,
     };
     use super::{
-        SmGridConfig, hardware_scaling_profile_fields, plan_concurrent_slot_capacity_with_limits,
-        vram_capacity_defaults,
+        SmGridConfig, hardware_scaling_profile_fields, vram_capacity_defaults,
     };
     use super::{
         PrefixSource, SESSION_SNAPSHOT_TOOL_ID, TRACE_RING_STAMP_BYTES, decode_session_payload,
@@ -7527,6 +8033,16 @@ mod cuda_engine {
         DFLASH2_FP8_CACHE_FILENAME, dflash2_dir_source_fingerprint, quantize_dflash2_fp8_parallel,
         read_dflash2_fp8_cache, should_run_speculative_prefill, write_dflash2_fp8_cache,
     };
+    use super::cuda_memcpy2d_abi::CuMemcpy2D;
+    use super::{
+        CONCURRENT_BATCHED_LMHEAD_MIN_C, CONCURRENT_SPEC_GDN_CONV_HIST_ROWS,
+        CONCURRENT_SPEC_LMHEAD_BLOCKS,
+        CONCURRENT_SPEC_LOGITS_ROWS, CONCURRENT_SPEC_PINNED_READBACK_BYTES,
+        CONCURRENT_SPEC_PLE_CONV_HIST_ROWS, CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS,
+        CONCURRENT_SPEC_RING_BYTES, ConcurrentSpecLayout, ConcurrentSpecStats,
+        DFLASH2_CTX_SHORTLIST_CAP, DynamicShortlistAppendix, V25_LOGITS_TOPK32_STAGE1,
+        concurrent_spec_profile_fields, plan_concurrent_pool_with_spec,
+    };
     use super::{
         CONCURRENT_CONV_LAYER_BYTES, CONCURRENT_GDN_LAYERS, CONCURRENT_KV_LAYER_PAGE_BYTES,
         CONCURRENT_PLE_CONV_BYTES, CONCURRENT_SLOT_STATE_BYTES, CONCURRENT_SSM_LAYER_BYTES,
@@ -7630,8 +8146,11 @@ mod cuda_engine {
         memcpy_dtod_async: FnCuMemcpyDtoDAsync,
         memcpy_htod_async: FnCuMemcpyHtoDAsync,
         memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+        memcpy_2d_async: FnCuMemcpy2DAsync,
         mem_get_info: Option<FnCuMemGetInfo>,
     }
+
+    type FnCuMemcpy2DAsync = unsafe extern "C" fn(*const CuMemcpy2D, *mut c_void) -> c_int;
 
     type FnCuMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
 
@@ -7666,8 +8185,9 @@ mod cuda_engine {
             let p_dtod = load_sym(&["cuMemcpyDtoDAsync_v2", "cuMemcpyDtoDAsync"]);
             let p_htod = load_sym(&["cuMemcpyHtoDAsync_v2", "cuMemcpyHtoDAsync"]);
             let p_dtoh = load_sym(&["cuMemcpyDtoHAsync_v2", "cuMemcpyDtoHAsync"]);
-            let (Some(p_memset), Some(p_dtod), Some(p_htod), Some(p_dtoh)) =
-                (p_memset, p_dtod, p_htod, p_dtoh)
+            let p_2d = load_sym(&["cuMemcpy2DAsync_v2"]);
+            let (Some(p_memset), Some(p_dtod), Some(p_htod), Some(p_dtoh), Some(p_2d)) =
+                (p_memset, p_dtod, p_htod, p_dtoh, p_2d)
             else {
                 // SAFETY: `lib` was opened above.
                 unsafe {
@@ -7691,6 +8211,7 @@ mod cuda_engine {
                     memcpy_dtoh_async: std::mem::transmute::<*mut c_void, FnCuMemcpyDtoHAsync>(
                         p_dtoh,
                     ),
+                    memcpy_2d_async: std::mem::transmute::<*mut c_void, FnCuMemcpy2DAsync>(p_2d),
                     mem_get_info: load_sym(&["cuMemGetInfo_v2", "cuMemGetInfo"])
                         .map(|p| std::mem::transmute::<*mut c_void, FnCuMemGetInfo>(p)),
                 })
@@ -7750,6 +8271,20 @@ mod cuda_engine {
                 unsafe { (self.memcpy_htod_async)(dst, src.as_ptr().cast(), src.len(), stream) };
             if rc != 0 {
                 bail!("cuMemcpyHtoDAsync_v2 failed with CUDA status {rc}");
+            }
+            Ok(())
+        }
+
+        /// Stream-ordered strided device-to-device copy (see [`CuMemcpy2D::device`]).
+        fn memcpy_dtod_2d_async(&self, copy: &CuMemcpy2D, stream: *mut c_void) -> Result<()> {
+            if copy.width_in_bytes == 0 || copy.height == 0 {
+                return Ok(());
+            }
+            // SAFETY: `copy` is a valid `CUDA_MEMCPY2D` naming device ranges the caller owns; the
+            // driver reads the descriptor before returning.
+            let rc = unsafe { (self.memcpy_2d_async)(copy, stream) };
+            if rc != 0 {
+                bail!("cuMemcpy2DAsync_v2 failed with CUDA status {rc}");
             }
             Ok(())
         }
@@ -13426,6 +13961,63 @@ mod cuda_engine {
             )?;
         }
         Ok(true)
+    }
+
+    /// `cuBLASLt` NVFP4 W4A4 GEMM of `b` FP32 rows into `y_ptr`, which must hold
+    /// `cublaslt_nvfp4_bucket_m(b)` rows of `n` F32 (the GEMM writes every bucket row; rows past
+    /// `b` are padding). `false` when `w` lacks `128x4` scales, `cuBLASLt` is absent, or any step
+    /// declines.
+    fn launch_cublaslt_nvfp4_rows(
+        ctx: &DenseCtx<'_>,
+        w: &DenseWeight,
+        x_ptr: u64,
+        y_ptr: u64,
+        b: i32,
+    ) -> Result<bool> {
+        let (
+            DenseWeight::Nvfp4 {
+                w: wbuf,
+                scales_128x4: Some(w_swz),
+                tensor_scale,
+                n,
+                k: kdim,
+                ..
+            },
+            Some(lt),
+        ) = (w, ctx.cublaslt_nvfp4)
+        else {
+            return Ok(false);
+        };
+        let b_gemm = cublaslt_nvfp4_bucket_m(b);
+        if b_gemm > ctx.max_scratch_b {
+            return Ok(false);
+        }
+        let Some((act_ts, combined_alpha)) = nvfp4_prefill_act_tensor_scale(*tensor_scale) else {
+            return Ok(false);
+        };
+        let Some(plan) =
+            lt.resolve_plan((*n, b_gemm, *kdim), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+        else {
+            return Ok(false);
+        };
+        if !launch_quantize_act_nvfp4(ctx, x_ptr, b, b_gemm, *kdim, act_ts)? {
+            return Ok(false);
+        }
+        Ok(matches!(
+            lt.gemm_nvfp4_f32_with_plan(
+                Nvfp4GemmArgs {
+                    w_packed: wbuf.device_ptr(),
+                    w_scales_128x4: w_swz.device_ptr(),
+                    x_packed: ctx.act_nvfp4_packed,
+                    x_scales_128x4: ctx.act_nvfp4_scales,
+                    y_f32: y_ptr,
+                    alpha: combined_alpha,
+                },
+                &plan,
+                ctx.stream,
+            ),
+            Ok(true)
+        ))
     }
 
     fn launch_dense_inner(
@@ -20063,6 +20655,8 @@ mod cuda_engine {
         hot_engram_cache: Option<HotEngramFp8Cache>,
         /// Per-request DFlash2 verify-depth and shortlist pacing.
         dflash2_pacing: Dflash2Pacing,
+        /// Concurrent speculative decode telemetry (`/debug/profile` `concurrent_spec`).
+        concurrent_spec_stats: ConcurrentSpecStats,
     }
 
     /// Per-request DFlash2 pacing, reset at the start of every speculative decode.
@@ -20225,6 +20819,265 @@ mod cuda_engine {
         /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
         /// `[768..1280)` ple_conv_ptrs (1,280 bytes total, avoids 6 pageable HtoD copies per tick).
         step_ctrl_pinned: PinnedHostBuffer,
+        /// Concurrent speculative buffers, `None` unless DFlash2 FP8, all 18 V25 kernels and
+        /// enough VRAM are present (see [`plan_concurrent_pool_with_spec`]).
+        spec: Option<ConcurrentSpecPool>,
+    }
+
+    /// Device side of concurrent speculative decode for the first `spec_slots` pool slots:
+    /// per-slot DFlash2 rings and alternate SSM banks, verify conv / replay history, batched
+    /// DFlash2 draft scratch, the batched verify `lm_head`, per-slot control tables, and the
+    /// shortlist with its conversation-local appendix. Sizes follow [`ConcurrentSpecLayout`].
+    struct ConcurrentSpecPool {
+        spec_slots: usize,
+        /// `spec_slots * 8` verify rows.
+        b_max: usize,
+        /// `[spec_slots, 5, 2, 2048, 2, 128]` BF16, slot `s` at `s * 10 MiB`.
+        dflash2_rings: DeviceBuffer,
+        dflash2_coverage: Vec<Dflash2Coverage>,
+        /// `[spec_slots, 30, 32, 128, 128]` BF16.
+        slot_state_alt: DeviceBuffer,
+        /// Live SSM bank per slot: `0` = `pool.slot_state`, `1` = `slot_state_alt`.
+        ssm_bank: Vec<u8>,
+        /// `[30, spec_slots, 11, 8192]` F32: rows `0..3` the pre-step conv state, then 8 rows.
+        gdn_conv_hist: DeviceBuffer,
+        /// `[30, spec_slots, 7, 48 * 128]` BF16.
+        gdn_replay_kv: DeviceBuffer,
+        /// `[30, spec_slots, 7, 64]` F32.
+        gdn_replay_gb: DeviceBuffer,
+        /// `[spec_slots, 17, 8192]` F32: rows `0..9` the pre-step PLE conv window, then 8 rows.
+        ple_conv_hist: DeviceBuffer,
+        /// `[spec_slots * 32]` u32 arrival counters (zeroed, self-resetting).
+        head_done: DeviceBuffer,
+        /// `[B_max, 5, 2048]` F32.
+        dflash2_verify_taps: DeviceBuffer,
+        blk_h: DeviceBuffer,        // [B_max, 2048] bf16
+        blk_res: DeviceBuffer,      // [B_max, 2048] bf16
+        blk_norm: DeviceBuffer,     // [B_max, 2048] bf16
+        blk_conv: DeviceBuffer,     // [B_max, 2048] bf16
+        blk_qkv: DeviceBuffer,      // [B_max, 2560] bf16
+        blk_attn_out: DeviceBuffer, // [B_max, 2048] bf16
+        blk_mlp_gu: DeviceBuffer,   // [B_max, 12288] bf16
+        blk_mlp_mid: DeviceBuffer,  // [B_max, 6144] bf16
+        tail_hidden: DeviceBuffer,  // [B_max, 2048] bf16
+        proj_hidden: DeviceBuffer,  // [B_max, 256] bf16
+        dflash2_splitkv_out: DeviceBuffer, // [B_max, 16, 16, 128] f32
+        dflash2_splitkv_m: DeviceBuffer,   // [B_max, 16, 16] f32
+        dflash2_splitkv_l: DeviceBuffer,   // [B_max, 16, 16] f32
+        d_draft_topk_vals: DeviceBuffer,   // [B_max, 32] f32
+        d_draft_topk_ids: DeviceBuffer,    // [B_max, 32] i32
+        d_draft_probs: DeviceBuffer,       // [B_max, 32] f32
+        /// `[128, vocab]` F32 batched verify logits (one `cuBLASLt` call per 128 rows).
+        multi_slot_logits: DeviceBuffer,
+        /// `[B_max, 16, 32]` F32 / i32 Stage-1 Top-32 partials.
+        lmhead_stage1_vals: DeviceBuffer,
+        lmhead_stage1_ids: DeviceBuffer,
+        d_slot_ids: DeviceBuffer,        // [spec_slots] i32
+        d_base_pos: DeviceBuffer,        // [spec_slots] i32
+        d_seq_lens: DeviceBuffer,        // [spec_slots] i32
+        d_tokens: DeviceBuffer,          // [B_max] i32
+        d_draft_ids: DeviceBuffer,       // [spec_slots * 7] i32
+        d_accepted_ids: DeviceBuffer,    // [B_max] i32
+        d_num_accepted: DeviceBuffer,    // [spec_slots] i32
+        d_rng_seeds: DeviceBuffer,       // [spec_slots] u64
+        d_temps: DeviceBuffer,           // [spec_slots] f32
+        d_top_ps: DeviceBuffer,          // [spec_slots] f32
+        d_top_ks: DeviceBuffer,          // [spec_slots] i32
+        d_ring_ptrs: DeviceBuffer,       // [spec_slots] u64
+        d_ssm_live_ptrs: DeviceBuffer,   // [30 * spec_slots] u64
+        d_ssm_alt_ptrs: DeviceBuffer,    // [30 * spec_slots] u64
+        d_page_table_ptrs: DeviceBuffer, // [spec_slots] u64
+        /// 4 KiB: 896-byte draft readback or 1,152-byte accept readback.
+        pinned_readback: PinnedHostBuffer,
+        /// `[base_len + 1024]` i32: the static shortlist, then the live appendix.
+        shortlist_ids: DeviceBuffer,
+        shortlist_appendix: DynamicShortlistAppendix,
+    }
+
+    impl ConcurrentSpecPool {
+        fn new(
+            backend: &CudaBackend,
+            spec_slots: usize,
+            vocab_size: usize,
+            base_shortlist: &[i32],
+        ) -> Result<Self> {
+            let lay = ConcurrentSpecLayout::new(spec_slots, vocab_size);
+            if lay.spec_slots < 2 {
+                bail!("concurrent speculative pool needs at least 2 slots, got {spec_slots}");
+            }
+            let (s, b) = (lay.spec_slots, lay.b_max);
+            let raw = |bytes: usize, what: &str| {
+                backend
+                    .alloc_device_bytes_raw(bytes)
+                    .with_context(|| format!("alloc concurrent spec {what}"))
+            };
+            let zeroed = |bytes: usize, what: &str| {
+                backend
+                    .alloc_device_bytes(bytes)
+                    .with_context(|| format!("alloc concurrent spec {what}"))
+            };
+            let mut shortlist_ids =
+                zeroed((base_shortlist.len() + DFLASH2_CTX_SHORTLIST_CAP) * 4, "shortlist ids")?;
+            if !base_shortlist.is_empty() {
+                shortlist_ids
+                    .copy_from_host(i32_slice_as_bytes(base_shortlist))
+                    .context("upload concurrent spec base shortlist")?;
+            }
+            Ok(Self {
+                spec_slots: s,
+                b_max: b,
+                dflash2_rings: raw(lay.rings, "DFlash2 rings")?,
+                dflash2_coverage: vec![Dflash2Coverage::default(); s],
+                slot_state_alt: raw(lay.slot_state_alt, "alt SSM bank")?,
+                ssm_bank: vec![0; s],
+                gdn_conv_hist: raw(lay.gdn_conv_hist, "GDN conv history")?,
+                gdn_replay_kv: raw(lay.gdn_replay_kv, "GDN replay kv")?,
+                gdn_replay_gb: raw(lay.gdn_replay_gb, "GDN replay g/beta")?,
+                ple_conv_hist: raw(lay.ple_conv_hist, "PLE conv history")?,
+                head_done: zeroed(lay.head_done, "head_done")?,
+                dflash2_verify_taps: raw(lay.verify_taps, "verify taps")?,
+                blk_h: raw(lay.blk_row, "blk_h")?,
+                blk_res: raw(lay.blk_row, "blk_res")?,
+                blk_norm: raw(lay.blk_row, "blk_norm")?,
+                blk_conv: raw(lay.blk_row, "blk_conv")?,
+                blk_qkv: raw(lay.blk_qkv, "blk_qkv")?,
+                blk_attn_out: raw(lay.blk_row, "blk_attn_out")?,
+                blk_mlp_gu: raw(lay.blk_mlp_gu, "blk_mlp_gu")?,
+                blk_mlp_mid: raw(lay.blk_mlp_mid, "blk_mlp_mid")?,
+                tail_hidden: raw(lay.blk_row, "tail_hidden")?,
+                proj_hidden: raw(lay.proj_hidden, "proj_hidden")?,
+                dflash2_splitkv_out: raw(lay.splitkv_out, "splitkv out")?,
+                dflash2_splitkv_m: raw(lay.splitkv_ml, "splitkv m")?,
+                dflash2_splitkv_l: raw(lay.splitkv_ml, "splitkv l")?,
+                d_draft_topk_vals: raw(lay.draft_topk, "draft top-k vals")?,
+                d_draft_topk_ids: raw(lay.draft_topk, "draft top-k ids")?,
+                d_draft_probs: raw(lay.draft_topk, "draft probs")?,
+                multi_slot_logits: raw(lay.multi_slot_logits, "multi-slot logits")?,
+                lmhead_stage1_vals: raw(lay.lmhead_stage1, "lm_head stage-1 vals")?,
+                lmhead_stage1_ids: raw(lay.lmhead_stage1, "lm_head stage-1 ids")?,
+                d_slot_ids: zeroed(s * 4, "slot ids")?,
+                d_base_pos: zeroed(s * 4, "base pos")?,
+                d_seq_lens: zeroed(s * 4, "seq lens")?,
+                d_tokens: zeroed(b * 4, "tokens")?,
+                d_draft_ids: zeroed(s * super::CONCURRENT_SPEC_REPLAY_ROWS * 4, "draft ids")?,
+                d_accepted_ids: zeroed(b * 4, "accepted ids")?,
+                d_num_accepted: zeroed(s * 4, "num accepted")?,
+                d_rng_seeds: zeroed(s * 8, "rng seeds")?,
+                d_temps: zeroed(s * 4, "temps")?,
+                d_top_ps: zeroed(s * 4, "top-p")?,
+                d_top_ks: zeroed(s * 4, "top-k")?,
+                d_ring_ptrs: zeroed(s * 8, "ring ptrs")?,
+                d_ssm_live_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "live SSM ptrs")?,
+                d_ssm_alt_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "alt SSM ptrs")?,
+                d_page_table_ptrs: zeroed(s * 8, "page table ptrs")?,
+                pinned_readback: backend
+                    .alloc_pinned_host_bytes(CONCURRENT_SPEC_PINNED_READBACK_BYTES)
+                    .context("alloc concurrent spec pinned readback")?,
+                shortlist_ids,
+                shortlist_appendix: DynamicShortlistAppendix::new(base_shortlist),
+            })
+        }
+
+        /// Device bytes actually allocated (`/debug/profile` checks it against the plan).
+        fn device_bytes(&self) -> usize {
+            [
+                &self.dflash2_rings,
+                &self.slot_state_alt,
+                &self.gdn_conv_hist,
+                &self.gdn_replay_kv,
+                &self.gdn_replay_gb,
+                &self.ple_conv_hist,
+                &self.head_done,
+                &self.dflash2_verify_taps,
+                &self.blk_h,
+                &self.blk_res,
+                &self.blk_norm,
+                &self.blk_conv,
+                &self.blk_qkv,
+                &self.blk_attn_out,
+                &self.blk_mlp_gu,
+                &self.blk_mlp_mid,
+                &self.tail_hidden,
+                &self.proj_hidden,
+                &self.dflash2_splitkv_out,
+                &self.dflash2_splitkv_m,
+                &self.dflash2_splitkv_l,
+                &self.d_draft_topk_vals,
+                &self.d_draft_topk_ids,
+                &self.d_draft_probs,
+                &self.multi_slot_logits,
+                &self.lmhead_stage1_vals,
+                &self.lmhead_stage1_ids,
+                &self.d_slot_ids,
+                &self.d_base_pos,
+                &self.d_seq_lens,
+                &self.d_tokens,
+                &self.d_draft_ids,
+                &self.d_accepted_ids,
+                &self.d_num_accepted,
+                &self.d_rng_seeds,
+                &self.d_temps,
+                &self.d_top_ps,
+                &self.d_top_ks,
+                &self.d_ring_ptrs,
+                &self.d_ssm_live_ptrs,
+                &self.d_ssm_alt_ptrs,
+                &self.d_page_table_ptrs,
+                &self.shortlist_ids,
+            ]
+            .iter()
+            .map(|b| b.bytes())
+            .sum()
+        }
+
+        fn ring_ptr(&self, slot: usize) -> u64 {
+            self.dflash2_rings.device_ptr() + (slot * CONCURRENT_SPEC_RING_BYTES) as u64
+        }
+
+        /// Row `row` of GDN layer `lin`'s conv history of `slot`.
+        fn gdn_conv_hist_row_ptr(&self, lin: usize, slot: usize, row: usize) -> u64 {
+            let idx = (lin * self.spec_slots + slot) * CONCURRENT_SPEC_GDN_CONV_HIST_ROWS + row;
+            self.gdn_conv_hist.device_ptr() + (idx * 8192 * 4) as u64
+        }
+
+        fn ple_conv_hist_row_ptr(&self, slot: usize, row: usize) -> u64 {
+            let idx = slot * CONCURRENT_SPEC_PLE_CONV_HIST_ROWS + row;
+            self.ple_conv_hist.device_ptr() + (idx * 8192 * 4) as u64
+        }
+
+        /// Live shortlist length (static base plus appendix) for the draft `lm_head`.
+        fn shortlist_len(&self) -> usize {
+            self.shortlist_appendix.base_len() + self.shortlist_appendix.tokens().len()
+        }
+
+        /// Writes the whole 1,024-entry appendix region when it changed, zero past the live
+        /// entries, so released slots' ids never stay on the GPU. Stream-ordered.
+        fn upload_shortlist_appendix(
+            &mut self,
+            mem_ops: &CudaMemOps,
+            stream: *mut c_void,
+        ) -> Result<()> {
+            if !self.shortlist_appendix.take_dirty() {
+                return Ok(());
+            }
+            let payload = self.shortlist_appendix.device_payload();
+            mem_ops.memcpy_htod_async(
+                self.shortlist_ids.device_ptr() + (self.shortlist_appendix.base_len() * 4) as u64,
+                i32_slice_as_bytes(&payload),
+                stream,
+            )
+        }
+
+        /// Drops `slot`'s appendix tokens (host and device) and its ring / bank bookkeeping.
+        fn release_slot(&mut self, slot: usize, mem_ops: &CudaMemOps, stream: *mut c_void) -> Result<()> {
+            if slot >= self.spec_slots {
+                return Ok(());
+            }
+            self.dflash2_coverage[slot].reset();
+            self.ssm_bank[slot] = 0;
+            self.shortlist_appendix.release_slot(slot);
+            self.upload_shortlist_appendix(mem_ops, stream)
+        }
     }
 
     /// One captured `C`-slot forward (embedding, 40 layers, final HC mix). Every kernel reads the
@@ -20280,6 +21133,7 @@ mod cuda_engine {
                         MAX_CONCURRENT_SLOTS * 4 * 3 + CONCURRENT_PLE_PTR_TABLE_BYTES,
                     )
                     .context("alloc pinned concurrent step ctrl")?,
+                spec: None,
             })
         }
 
@@ -20365,7 +21219,7 @@ mod cuda_engine {
         ) -> anyhow::Result<SlotPrefillOutcome> {
             let pool = self
                 .pool
-                .as_deref()
+                .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             // Prefill + tok0 on the single-stream path (L1 / L2 restore, vision, GPU sampling);
             // `max_tokens = 1` stops right after tok0 without feeding it.
@@ -20388,6 +21242,8 @@ mod cuda_engine {
                     page_table,
                     job.input.prompt_tokens.len(),
                 )?;
+                self.engine
+                    .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
                 // L2 TTL checkpoint of the prompt state (never for ZDR or zero TTL).
                 if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| sp.save) {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
@@ -20420,6 +21276,15 @@ mod cuda_engine {
         fn release_slot(&mut self, slot: usize) {
             self.decoders[slot] = None;
             self.samplers[slot] = None;
+            if let Some(spec) = self.pool.as_deref_mut().and_then(|p| p.spec.as_mut())
+                && let Err(err) = spec.release_slot(
+                    slot,
+                    &self.engine.mem_ops,
+                    self.engine.backend.raw_stream(),
+                )
+            {
+                warn!(slot, error = %err, "failed to wipe the slot's DFlash2 shortlist appendix");
+            }
         }
 
         fn think_ids(&self) -> (Option<i32>, Option<i32>) {
@@ -20470,6 +21335,15 @@ mod cuda_engine {
             self.engine.vram_kv_prefix_sig = None;
             if let Some(ref mut d) = self.engine.dflash2 {
                 d.coverage.reset();
+            }
+            // The slot advances on the single-stream path, so its pooled DFlash2 ring goes stale.
+            if let Some(spec) = self
+                .pool
+                .as_deref_mut()
+                .and_then(|p| p.spec.as_mut())
+                .filter(|s| slot < s.spec_slots)
+            {
+                spec.dflash2_coverage[slot].reset();
             }
 
             let use_fused_topk = self.engine.can_use_fused_nvfp4_lmhead_topk();
@@ -21772,6 +22646,7 @@ mod cuda_engine {
                 engram_warm_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hot_engram_cache,
                 dflash2_pacing: Dflash2Pacing::for_request(false),
+                concurrent_spec_stats: ConcurrentSpecStats::default(),
             };
             if engine.use_cuda_graphs {
                 engine.ensure_dflash2_graph(false);
@@ -22417,7 +23292,9 @@ mod cuda_engine {
         }
 
         /// Sizes and allocates the paged KV pool (10 layers x K / V pages + scales) and per-slot
-        /// SSM / conv / PLE state from free VRAM (see [`plan_concurrent_slot_capacity_with_limits`]):
+        /// SSM / conv / PLE state from free VRAM (see [`plan_concurrent_pool_with_spec`]; with
+        /// `QWEN4_CONCURRENT_SPEC` on, DFlash2 FP8 and all 18 V25 kernels loaded, the concurrent
+        /// speculative pool is reserved first):
         /// up to 16 slots / 20,000 pages below 28 GiB total VRAM, 32 slots / 20,000 pages below
         /// 48 GiB, 64 slots / 49,152 pages at or above it (see [`vram_capacity_defaults`]). `max_slots_override` replaces the slot cap
         /// (capped to `MAX_CONCURRENT_SLOTS`). Returns `None`, allocating nothing, when fewer than
@@ -22440,16 +23317,37 @@ mod cuda_engine {
                 .map_or(defaults.max_concurrent_slots, |n| {
                     n.min(qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
                 });
-            let Some(plan) = plan_concurrent_slot_capacity_with_limits(
+            // The speculative pool's bytes leave `free` before the KV pages are sized.
+            let want_spec =
+                parse_default_on_env(std::env::var("QWEN4_CONCURRENT_SPEC").ok().as_deref())
+                    && self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+                    && self.kernels.v25_loaded().iter().all(|&ok| ok);
+            let Some((plan, spec_plan)) = plan_concurrent_pool_with_spec(
                 free,
                 self.kv_cache_dtype,
                 CONCURRENT_SLOT_STATE_BYTES,
                 max_slots,
                 defaults.target_concurrent_kv_pages,
+                want_spec,
+                VOCAB_SIZE,
             ) else {
                 return Ok(None);
             };
-            let pool = ConcurrentGpuPool::alloc(&self.backend, &plan, self.config.max_seq_len)?;
+            let mut pool = ConcurrentGpuPool::alloc(&self.backend, &plan, self.config.max_seq_len)?;
+            if let Some(sp) = spec_plan {
+                let spec = ConcurrentSpecPool::new(
+                    &self.backend,
+                    sp.spec_slots,
+                    VOCAB_SIZE,
+                    &self.shortlist_ids_host,
+                )?;
+                info!(
+                    spec_slots = spec.spec_slots,
+                    spec_mib = spec.device_bytes() / (1024 * 1024),
+                    "allocated concurrent speculative pool"
+                );
+                pool.spec = Some(spec);
+            }
             let scheduler =
                 ConcurrentScheduler::new(&plan, self.kv_cache_dtype, self.max_prefill_chunk)
                     .map_err(|err| anyhow!("create concurrent scheduler: {err}"))?;
@@ -22564,6 +23462,91 @@ mod cuda_engine {
                     CONCURRENT_PLE_CONV_BYTES,
                     stream,
                 )?;
+            }
+            Ok(())
+        }
+
+        /// Hands a freshly prefilled `slot` to the concurrent speculative pool (no-op without
+        /// one or for `slot >= spec_slots`): DtoD-copies the single-stream DFlash2 ring into the
+        /// slot's ring with its coverage, resets the slot to SSM bank 0, registers the last 256
+        /// prompt tokens in the shortlist appendix, and seeds the verify conv history (GDN rows
+        /// `0..3`, PLE rows `0..9`) from the slot's conv state, transposing each `[8192, taps]`
+        /// tap column into a contiguous `[8192]` row with one 2D copy. Stream-ordered after
+        /// [`Self::copy_prefill_state_to_slot`].
+        fn handoff_prefill_to_spec(
+            &self,
+            pool: &mut ConcurrentGpuPool,
+            slot: usize,
+            prompt_tokens: &[i32],
+        ) -> Result<()> {
+            let conv_ptrs: Vec<u64> = (0..CONCURRENT_GDN_LAYERS)
+                .map(|lin| pool.slot_conv_ptr(slot, lin))
+                .collect();
+            let ple_ptr = pool.slot_ple_ptr(slot);
+            let Some(spec) = pool.spec.as_mut().filter(|s| slot < s.spec_slots) else {
+                return Ok(());
+            };
+            let stream = self.backend.raw_stream();
+            match self.dflash2.as_ref() {
+                Some(d) => {
+                    if d.ring.bytes() != CONCURRENT_SPEC_RING_BYTES {
+                        bail!(
+                            "DFlash2 ring is {} bytes, the concurrent spec pool expects {}",
+                            d.ring.bytes(),
+                            CONCURRENT_SPEC_RING_BYTES
+                        );
+                    }
+                    self.mem_ops.memcpy_dtod_async(
+                        spec.ring_ptr(slot),
+                        d.ring.device_ptr(),
+                        CONCURRENT_SPEC_RING_BYTES,
+                        stream,
+                    )?;
+                    spec.dflash2_coverage[slot] = d.coverage;
+                }
+                None => spec.dflash2_coverage[slot].reset(),
+            }
+            spec.ssm_bank[slot] = 0;
+            const GDN_TAPS: usize = CONCURRENT_CONV_LAYER_BYTES / (8192 * 4);
+            for (lin, &conv) in conv_ptrs.iter().enumerate() {
+                for tap in 0..GDN_TAPS {
+                    self.mem_ops.memcpy_dtod_2d_async(
+                        &CuMemcpy2D::device(
+                            spec.gdn_conv_hist_row_ptr(lin, slot, tap),
+                            4,
+                            conv + (tap * 4) as u64,
+                            GDN_TAPS * 4,
+                            4,
+                            8192,
+                        ),
+                        stream,
+                    )?;
+                }
+            }
+            if self.ple_layer1.is_some() {
+                const PLE_TAPS: usize = CONCURRENT_PLE_CONV_BYTES / (8192 * 4);
+                for tap in 0..PLE_TAPS {
+                    self.mem_ops.memcpy_dtod_2d_async(
+                        &CuMemcpy2D::device(
+                            spec.ple_conv_hist_row_ptr(slot, tap),
+                            4,
+                            ple_ptr + (tap * 4) as u64,
+                            PLE_TAPS * 4,
+                            4,
+                            8192,
+                        ),
+                        stream,
+                    )?;
+                }
+            }
+            // Last, so a failed handoff (never paired with `release_slot`) leaves no prompt
+            // tokens behind in the appendix.
+            let recent = &prompt_tokens
+                [prompt_tokens.len().saturating_sub(CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS)..];
+            spec.shortlist_appendix.register_slot(slot, recent);
+            if let Err(err) = spec.upload_shortlist_appendix(&self.mem_ops, stream) {
+                spec.shortlist_appendix.release_slot(slot);
+                return Err(err);
             }
             Ok(())
         }
@@ -22724,6 +23707,82 @@ mod cuda_engine {
                 }
             }
             launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c_i32, &mut hc_state)
+        }
+
+        /// Stage-1 Top-32 partials `[b, 16, 32]` (raw logits + ids) into
+        /// `spec.lmhead_stage1_vals / ids` for `b = 1..=spec.b_max` FP32 hidden rows at `x_f32`
+        /// (`[b, 2048]`). Per `<= 128`-row chunk: one `cuBLASLt` NVFP4 GEMM into
+        /// `spec.multi_slot_logits` when `lm_head` has `128x4` scales, otherwise `<= 8`-row dense
+        /// `lm_head` slices (every `.q4bin` format); then `gpu_logits_topk32_stage1_v25_sm120`
+        /// (`grid = (16, chunk, 1)`). Launch-only. `Ok(false)` without the Stage-1 kernel.
+        fn launch_batched_lmhead_stage1_v25(
+            &self,
+            spec: &ConcurrentSpecPool,
+            x_f32: u64,
+            b: usize,
+        ) -> Result<bool> {
+            let Some(stage1) = self.kernels.v25_multi_slot[V25_LOGITS_TOPK32_STAGE1].as_ref() else {
+                return Ok(false);
+            };
+            if b == 0 || b > spec.b_max {
+                bail!("batched lm_head needs 1..={} rows, got {b}", spec.b_max);
+            }
+            let vocab = match &self.lm_head {
+                DenseWeight::Bf16 { n, .. }
+                | DenseWeight::Fp8 { n, .. }
+                | DenseWeight::Nvfp4 { n, .. } => *n as usize,
+            };
+            if vocab != VOCAB_SIZE {
+                bail!("batched lm_head expects {VOCAB_SIZE} vocab rows, lm_head has {vocab}");
+            }
+            let ctx = self.dense_ctx();
+            let logits = spec.multi_slot_logits.device_ptr();
+            let row_bytes = (CONCURRENT_SPEC_LMHEAD_BLOCKS * LMHEAD_TOPK_MAX_K * 4) as u64;
+            for row0 in (0..b).step_by(CONCURRENT_SPEC_LOGITS_ROWS) {
+                let chunk = (b - row0).min(CONCURRENT_SPEC_LOGITS_ROWS);
+                let x_chunk = x_f32 + (row0 * HIDDEN_SIZE * 4) as u64;
+                if !launch_cublaslt_nvfp4_rows(&ctx, &self.lm_head, x_chunk, logits, chunk as i32)? {
+                    for r in (0..chunk).step_by(MAX_DECODE_BATCH) {
+                        let n = (chunk - r).min(MAX_DECODE_BATCH);
+                        launch_dense(
+                            &ctx,
+                            &self.lm_head,
+                            x_chunk + (r * HIDDEN_SIZE * 4) as u64,
+                            logits + (r * VOCAB_SIZE * 4) as u64,
+                            n as i32,
+                        )?;
+                    }
+                }
+                let mut p_logits = logits;
+                let mut n_arg = VOCAB_SIZE as i32;
+                let mut b_arg = chunk as i32;
+                let mut k_arg = LMHEAD_TOPK_MAX_K as i32;
+                let mut p_vals = spec.lmhead_stage1_vals.device_ptr() + row0 as u64 * row_bytes;
+                let mut p_ids = spec.lmhead_stage1_ids.device_ptr() + row0 as u64 * row_bytes;
+                let mut blocks = CONCURRENT_SPEC_LMHEAD_BLOCKS as i32;
+                // SAFETY: Kernel arguments match `gpu_logits_topk32_stage1_v25_sm120` (7 args):
+                // `[chunk, VOCAB_SIZE]` logits, and `[chunk, 16, 32]` partials at row `row0` of the
+                // `[B_max, 16, 32]` buffers (`row0 + chunk <= b <= B_max`).
+                unsafe {
+                    let mut args: [*mut c_void; 7] = [
+                        (&mut p_logits as *mut u64).cast(),
+                        (&mut n_arg as *mut i32).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                        (&mut k_arg as *mut i32).cast(),
+                        (&mut p_vals as *mut u64).cast(),
+                        (&mut p_ids as *mut u64).cast(),
+                        (&mut blocks as *mut i32).cast(),
+                    ];
+                    stage1.launch(
+                        (CONCURRENT_SPEC_LMHEAD_BLOCKS as u32, chunk as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        ctx.stream,
+                        &mut args,
+                    )?;
+                }
+            }
+            Ok(true)
         }
 
         fn decode_concurrent_step(
@@ -22898,6 +23957,48 @@ mod cuda_engine {
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
             // (2 KiB pinned readback instead of 1 MiB pageable) unless a row uses the
             // repetition penalty, which needs raw logits; then sampled per slot on the host.
+            // 6a. `C >= 16` with `128x4` lm_head scales and a speculative pool: one batched
+            // `cuBLASLt` lm_head + Stage-1 Top-32 for every row, merged and sampled per slot on
+            // the host from raw logits (so the repetition penalty stays exact).
+            let lm_head_128x4 =
+                matches!(self.lm_head, DenseWeight::Nvfp4 { scales_128x4: Some(_), .. });
+            if c >= CONCURRENT_BATCHED_LMHEAD_MIN_C
+                && lm_head_128x4
+                && let Some(spec) = pool.spec.as_ref()
+                && self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c)?
+            {
+                let per_row = CONCURRENT_SPEC_LMHEAD_BLOCKS * LMHEAD_TOPK_MAX_K;
+                let mut vals = vec![0u8; c * per_row * 4];
+                let mut ids = vec![0u8; c * per_row * 4];
+                self.mem_ops
+                    .memcpy_dtoh_async(&mut vals, spec.lmhead_stage1_vals.device_ptr(), stream)?;
+                self.mem_ops
+                    .memcpy_dtoh_async(&mut ids, spec.lmhead_stage1_ids.device_ptr(), stream)?;
+                self.backend.synchronize()?;
+                let mut next = Vec::with_capacity(c);
+                for (i, row) in rows.iter().enumerate() {
+                    let span = i * per_row * 4..(i + 1) * per_row * 4;
+                    let v: Vec<f32> = vals[span.clone()]
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    let d: Vec<i32> = ids[span]
+                        .chunks_exact(4)
+                        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                        .collect();
+                    let cands = merge_lmhead_topk_partials(&v, &d, LMHEAD_TOPK_MAX_K);
+                    let sampler = samplers[row.slot]
+                        .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
+                    next.push(sample_from_topk_candidates(
+                        sampler,
+                        &cands,
+                        row.sampling,
+                        row.generated,
+                    ));
+                }
+                return Ok(next);
+            }
+
             let gpu_reduce = self.kernels.gpu_topk_softmax_filter_reduce.is_some()
                 && concurrent_rows_allow_gpu_topk_reduce(rows.iter().map(|r| r.sampling));
             if gpu_reduce {
@@ -29201,8 +30302,29 @@ mod cuda_engine {
                     "dflash2_fc_fp8": v22_fields["dflash2_fc_fp8"],
                     "dflash2_ingest_graph": v22_fields["dflash2_ingest_graph"],
                 });
+                let spec_pool = self.concurrent.as_ref().and_then(|c| c.pool.spec.as_ref());
+                let mut spec_fields = concurrent_spec_profile_fields(
+                    &self.concurrent_spec_stats,
+                    spec_pool.map_or(0, |s| s.spec_slots),
+                );
+                if let (Some(spec), Some(cs)) = (
+                    spec_pool,
+                    spec_fields
+                        .get_mut("concurrent_spec")
+                        .and_then(serde_json::Value::as_object_mut),
+                ) {
+                    cs.insert(
+                        "device_mib".to_string(),
+                        serde_json::json!(spec.device_bytes() as f64 / (1024.0 * 1024.0)),
+                    );
+                    cs.insert(
+                        "pinned_readback_bytes".to_string(),
+                        serde_json::json!(spec.pinned_readback.len()),
+                    );
+                    cs.insert("shortlist_len".to_string(), serde_json::json!(spec.shortlist_len()));
+                }
                 if let Some(out) = profile.as_object_mut() {
-                    for extra in [scaling, v25_fields] {
+                    for extra in [scaling, v25_fields, spec_fields] {
                         if let serde_json::Value::Object(fields) = extra {
                             out.extend(fields);
                         }
@@ -38826,5 +39948,318 @@ mod tests {
         assert_eq!(off["sm_grid"]["full_lmhead_partials"], 510);
         assert_eq!(off["concurrent_pool_slots"], 0);
         assert_eq!(off["concurrent_pool_kv_pages"], 0);
+    }
+
+    // ========================================================================================
+    // Wave 1B-2a: concurrent speculative pool sizing, 1K context shortlist appendix,
+    // multi-token scheduler emission, `concurrent_spec` profile telemetry.
+    // ========================================================================================
+
+    #[test]
+    fn wave1b2a_spec_pool_bytes_and_32_slots_fit_a_32_gb_rtx_5090() {
+        let mib = 1024 * 1024usize;
+        let gib = 1024 * mib;
+        let vocab = qwen4_core::VOCAB_SIZE;
+        // Per-slot recurrent buffers dominate: 10 MiB ring + 30 MiB alt SSM bank.
+        let one = concurrent_spec_pool_bytes(1, vocab);
+        let full = concurrent_spec_pool_bytes(32, vocab);
+        assert!(one > 40 * mib + 128 * vocab * 4, "logits buffer is slot-independent");
+        assert!(full > 32 * 40 * mib, "32 rings + 32 alt SSM banks");
+        assert!(full < 2 * gib, "32-slot spec pool stays under 2 GiB, got {full}");
+        // Capped at 32 speculative slots.
+        assert_eq!(concurrent_spec_pool_bytes(64, vocab), full);
+        assert_eq!(concurrent_spec_pool_bytes(0, vocab), 0);
+
+        let fp8 = KvCacheDType::FP8E4M3;
+        let defaults = vram_capacity_defaults(32 * gib);
+        let free = 8 * gib + gib / 2;
+        let (plan, spec) = plan_concurrent_pool_with_spec(
+            free,
+            fp8,
+            CONCURRENT_SLOT_STATE_BYTES,
+            defaults.max_concurrent_slots,
+            defaults.target_concurrent_kv_pages,
+            true,
+            vocab,
+        )
+        .expect("8.5 GiB free fits a pool");
+        let spec = spec.expect("32 spec slots fit");
+        assert_eq!(plan.slots, 32);
+        assert_eq!(spec.spec_slots, 32);
+        assert_eq!(spec.spec_bytes, full);
+        assert!(plan.kv_pages >= 14_000, "only {} KV pages", plan.kv_pages);
+        let used = plan.kv_bytes
+            + plan.ssm_bytes
+            + spec.spec_bytes
+            + CONCURRENT_VRAM_HEADROOM_BYTES;
+        assert!(used <= free, "pool {used} exceeds free {free}");
+
+        // Spec disabled: the plan is exactly the legacy one.
+        let (legacy, none) = plan_concurrent_pool_with_spec(
+            free,
+            fp8,
+            CONCURRENT_SLOT_STATE_BYTES,
+            defaults.max_concurrent_slots,
+            defaults.target_concurrent_kv_pages,
+            false,
+            vocab,
+        )
+        .expect("plan");
+        assert!(none.is_none());
+        assert_eq!(
+            Some(legacy),
+            plan_concurrent_slot_capacity_with_limits(
+                free,
+                fp8,
+                CONCURRENT_SLOT_STATE_BYTES,
+                defaults.max_concurrent_slots,
+                defaults.target_concurrent_kv_pages,
+            )
+        );
+
+        // Too little VRAM for the spec pool + 4,096 pages + 1 GiB margin: no spec, legacy plan.
+        let tight = 3 * gib;
+        let (tight_plan, tight_spec) = plan_concurrent_pool_with_spec(
+            tight,
+            fp8,
+            CONCURRENT_SLOT_STATE_BYTES,
+            32,
+            TARGET_CONCURRENT_KV_PAGES,
+            true,
+            vocab,
+        )
+        .expect("3 GiB still fits a non-spec pool");
+        assert!(tight_spec.is_none());
+        assert!(tight_plan.slots >= 2);
+        assert!(!concurrent_spec_pool_fits(tight, fp8, 32, vocab));
+        assert!(concurrent_spec_pool_fits(free, fp8, 32, vocab));
+    }
+
+    #[test]
+    fn wave1b2a_dynamic_shortlist_appendix_dedups_caps_and_wipes_on_release() {
+        let base: Vec<i32> = (0..100).collect();
+        let mut app = DynamicShortlistAppendix::new(&base);
+        assert_eq!(app.base_len(), 100);
+        assert!(app.tokens().is_empty());
+
+        // Base-shortlist tokens and duplicates are dropped; latest tokens come first.
+        app.register_slot(3, &[5, 500, 501, 500, 99, 502]);
+        assert_eq!(app.tokens(), &[502, 500, 501]);
+        assert!(app.take_dirty());
+        assert!(!app.take_dirty());
+
+        // Another slot sharing a token keeps it unique in the table.
+        app.register_slot(7, &[600, 501, 601]);
+        let t: std::collections::HashSet<i32> = app.tokens().iter().copied().collect();
+        assert_eq!(t.len(), app.tokens().len(), "unique");
+        assert_eq!(t, [500, 501, 502, 600, 601].into_iter().collect());
+
+        // Anchor tokens extend a slot's contribution.
+        app.add_slot_tokens(7, &[700, 42]);
+        assert!(app.tokens().contains(&700));
+        assert!(!app.tokens().contains(&42));
+
+        // Releasing slot 3 drops 500 / 502 but 501 survives via slot 7.
+        app.release_slot(3);
+        let t: std::collections::HashSet<i32> = app.tokens().iter().copied().collect();
+        assert_eq!(t, [501, 600, 601, 700].into_iter().collect());
+        assert!(app.take_dirty());
+
+        // Cap at 1,024 entries across slots.
+        let many: Vec<i32> = (10_000..12_000).collect();
+        app.register_slot(1, &many);
+        app.register_slot(2, &(20_000..21_000).collect::<Vec<_>>());
+        assert_eq!(app.tokens().len(), DFLASH2_CTX_SHORTLIST_CAP);
+        let t: std::collections::HashSet<i32> = app.tokens().iter().copied().collect();
+        assert_eq!(t.len(), DFLASH2_CTX_SHORTLIST_CAP);
+        assert!(t.iter().all(|id| *id >= 100));
+        // Round-robin keeps every slot represented.
+        assert!(t.iter().any(|id| (20_000..21_000).contains(id)));
+        assert!(t.iter().any(|id| (10_000..12_000).contains(id)));
+
+        // Device payload is always the full capacity, zero-padded past the live entries.
+        let payload = app.device_payload();
+        assert_eq!(payload.len(), DFLASH2_CTX_SHORTLIST_CAP);
+
+        // Strict ZDR: once every slot is released nothing survives, host or device payload.
+        for slot in [1, 2, 7] {
+            app.release_slot(slot);
+        }
+        assert!(app.tokens().is_empty());
+        assert!(app.device_payload().iter().all(|&id| id == 0));
+        assert_eq!(app.active_slots(), 0);
+    }
+
+    /// Mock speculative GPU: forwards to [`Wave2cBackend`] and accepts a per-job cycle of
+    /// `1..=8` tokens per spec step.
+    struct Wave1b2aSpecBackend {
+        inner: Wave2cBackend,
+        accept: HashMap<u64, Vec<usize>>,
+        spec_ticks: Vec<Vec<(usize, usize, usize)>>,
+        last: HashMap<usize, (usize, usize)>,
+        steps: HashMap<u64, usize>,
+    }
+
+    impl ConcurrentSlotBackend for Wave1b2aSpecBackend {
+        fn max_seq_len(&self) -> usize {
+            self.inner.max_seq_len()
+        }
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            self.inner.serve_single(job);
+        }
+        fn prefill_slot(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.last.remove(&slot);
+            self.inner.prefill_slot(slot, page_table, job)
+        }
+        fn decode_step(&mut self, _rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            panic!("spec backend must only see spec steps");
+        }
+        fn spec_lookahead(&self) -> usize {
+            DFLASH2_BLOCK_SIZE
+        }
+        fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+            let mut out = Vec::new();
+            let mut tick = Vec::new();
+            for r in rows {
+                let (job, prompt_len) = self.inner.slot_job[&r.slot];
+                assert_eq!(r.kv_len, prompt_len + r.generated.len(), "seq_len tracks accepted");
+                assert_eq!(r.rope_pos as usize, r.kv_len - 1);
+                assert_eq!(r.history.last(), Some(&r.token));
+                assert!(
+                    r.page_table.len() * 16 >= r.kv_len + DFLASH2_BLOCK_SIZE,
+                    "K = 8 rows pre-reserved: {} pages for kv_len {}",
+                    r.page_table.len(),
+                    r.kv_len
+                );
+                if let Some(&(prev_kv, prev_n)) = self.last.get(&r.slot) {
+                    assert_eq!(r.kv_len, prev_kv + prev_n, "advance by exact accepted count");
+                }
+                let step = self.steps.entry(job).or_default();
+                let cycle = &self.accept[&job];
+                let n = cycle[*step % cycle.len()];
+                *step += 1;
+                assert!((1..=8).contains(&n));
+                let toks: Vec<i32> = (0..n)
+                    .map(|i| self.inner.token(job, r.generated.len() + i))
+                    .collect();
+                self.last.insert(r.slot, (r.kv_len, n));
+                tick.push((r.slot, r.kv_len, n));
+                out.push(toks);
+            }
+            self.spec_ticks.push(tick);
+            Ok(out)
+        }
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+        fn release_slot(&mut self, slot: usize) {
+            self.last.remove(&slot);
+            self.inner.release_slot(slot);
+        }
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            self.inner.think_ids()
+        }
+        fn record_turn_trace(&mut self, trace: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+            self.inner.record_turn_trace(trace, zdr);
+        }
+    }
+
+    #[test]
+    fn wave1b2a_scheduler_emits_variable_multi_token_blocks_per_slot() {
+        let log = Wave2cLogRef::default();
+        let mut inner = Wave2cBackend::new();
+        // Job 2 hits EOS at completion index 6, in the middle of its first 8-token block.
+        inner.eos_at.insert(2, 6);
+        let mut be = Wave1b2aSpecBackend {
+            inner,
+            accept: HashMap::from([
+                (1, vec![8, 1, 3]),
+                (2, vec![8]),
+                (3, vec![8]),
+                (4, vec![2, 5, 7]),
+            ]),
+            spec_ticks: Vec::new(),
+            last: HashMap::new(),
+            steps: HashMap::new(),
+        };
+        let mut sched = wave2c_scheduler(4, 4096);
+        let jobs = vec![
+            wave2c_job(1, 20, 20, None, None, &log),
+            wave2c_job(2, 17, 30, None, None, &log),
+            wave2c_job(3, 33, 5, None, None, &log),
+            wave2c_job(4, 15, 40, None, None, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+
+        let seq = |job: u64, n: usize| -> Vec<i32> { (0..n).map(|i| job as i32 * 1000 + i as i32).collect() };
+        assert_eq!(wave2c_tokens(&log, 1), seq(1, 20));
+        assert_eq!(wave2c_done(&log, 1).finish_reason, "length");
+        assert_eq!(wave2c_done(&log, 1).completion_tokens, 20);
+        // Mid-block EOS: tokens 1..=5 of the 8-token block are emitted, EOS and the rest are not.
+        assert_eq!(wave2c_tokens(&log, 2), seq(2, 6));
+        assert_eq!(wave2c_done(&log, 2).finish_reason, "stop");
+        // `max_tokens = 5` truncates the first 8-token block after 4 tokens (+ tok0).
+        assert_eq!(wave2c_tokens(&log, 3), seq(3, 5));
+        assert_eq!(wave2c_done(&log, 3).finish_reason, "length");
+        assert_eq!(wave2c_tokens(&log, 4), seq(4, 40));
+        assert_eq!(wave2c_done(&log, 4).finish_reason, "length");
+
+        // Every slot was released exactly once, and job 4 kept decoding alone afterwards.
+        assert_eq!(be.inner.released.len(), 4);
+        assert!(be.inner.slot_job.is_empty());
+        assert_eq!(sched.active_slots(), 0);
+        assert!(be.spec_ticks.first().is_some_and(|t| t.len() == 4));
+        assert!(be.spec_ticks.last().is_some_and(|t| t.len() == 1));
+        assert!(be.spec_ticks.iter().flatten().any(|&(_, _, n)| n > 1));
+    }
+
+    #[test]
+    fn wave1b2a_memcpy2d_abi_and_stage1_kernel_index_match_cuda() {
+        use cuda_memcpy2d_abi::{CU_MEMORYTYPE_DEVICE, CuMemcpy2D};
+        assert_eq!(std::mem::size_of::<CuMemcpy2D>(), 128);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, src_memory_type), 16);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, src_host), 24);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, src_device), 32);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, src_pitch), 48);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, dst_memory_type), 72);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, dst_device), 88);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, dst_pitch), 104);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, width_in_bytes), 112);
+        assert_eq!(std::mem::offset_of!(CuMemcpy2D, height), 120);
+        // Tap `j` of a `[8192, 3]` F32 conv state -> one contiguous `[8192]` history row.
+        let c = CuMemcpy2D::device(0x2000, 4, 0x1000 + 8, 12, 4, 8192);
+        assert_eq!((c.src_memory_type, c.dst_memory_type), (CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_DEVICE));
+        assert_eq!((c.src_device, c.src_pitch, c.dst_device, c.dst_pitch), (0x1008, 12, 0x2000, 4));
+        assert_eq!((c.width_in_bytes, c.height, c.src_host, c.dst_array), (4, 8192, 0, 0));
+        assert_eq!(V25_KERNEL_ABI[V25_LOGITS_TOPK32_STAGE1], ("gpu_logits_topk32_stage1_v25_sm120", 7));
+    }
+
+    #[test]
+    fn wave1b2a_concurrent_spec_stats_serialize_into_debug_profile() {
+        let mut stats = ConcurrentSpecStats::default();
+        let empty = concurrent_spec_profile_fields(&stats, 0);
+        assert_eq!(empty["concurrent_spec"]["rounds"], 0);
+        assert_eq!(empty["concurrent_spec"]["enabled"], false);
+        assert_eq!(empty["concurrent_spec"]["mean_emitted_per_round"].as_f64(), Some(0.0));
+
+        stats.record_round(12, [1.5, 2.0, 0.5, 0.25, 0.75]);
+        stats.record_round(20, [0.5, 1.0, 0.5, 0.25, 0.25]);
+        let v = concurrent_spec_profile_fields(&stats, 32);
+        let cs = &v["concurrent_spec"];
+        assert_eq!(cs["enabled"], true);
+        assert_eq!(cs["spec_slots"], 32);
+        assert_eq!(cs["rounds"], 2);
+        assert_eq!(cs["total_emitted"], 32);
+        assert_eq!(cs["mean_emitted_per_round"].as_f64(), Some(16.0));
+        assert_eq!(cs["draft_ms"].as_f64(), Some(2.0));
+        assert_eq!(cs["verify_ms"].as_f64(), Some(3.0));
+        assert_eq!(cs["lmhead_ms"].as_f64(), Some(1.0));
+        assert_eq!(cs["rollback_ms"].as_f64(), Some(0.5));
+        assert_eq!(cs["ingest_ms"].as_f64(), Some(1.0));
     }
 }

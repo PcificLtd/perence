@@ -1772,6 +1772,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
 // weight fragments to four 16-row slabs. For B = 256 this halves the number of row groups
 // that read each weight tile, from eight to four. One 16-row score buffer serves all slabs
 // in turn to keep enough shared memory for two blocks per multiprocessor.
+#define V30_LM_MAX_SPLITS 96
+
 // Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1). nvb = num_v_blocks > 0 ? num_v_blocks : 32.
 // Writes the V29 [B, nvb, 32] partials, sorted by value descending and ID ascending.
 // Empty positions are (-inf, -1).
@@ -1803,7 +1805,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
     const int nvb = (num_v_blocks > 0) ? num_v_blocks : V29_LM_VBLOCKS;
     const int vb = blockIdx.x;
     const int row0 = blockIdx.y * V30_LM_BM;
-    if (nvb > V29_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
+    if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
 
     const int chunk = (V + nvb - 1) / nvb;
     const int v_beg = min(vb * chunk, V);

@@ -9861,7 +9861,59 @@ pub const V16_DFLASH2_GEMV_FP8_B8: &str = "dflash2_gemv_fp8_b8_v16_sm120";
 pub const V16_SHORTLIST_LMHEAD_TOPK_B8: &str = "gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120";
 pub const V16_MOE_DOWN_BF16_SLOT: &str = "moe_nvfp4_down_reduce_bf16slot_v16_sm120";
 pub const V32_MOE_DOWN_BF16_SLOT: &str = "moe_nvfp4_down_reduce_bf16slot_v32_sm120";
+pub const V32_MOE_DOWN_ATOMIC: &str = "moe_nvfp4_down_atomic_v32_sm120";
+pub const V33_GDN_VERIFY: &str = "gdn_verify_pingpong_multi_slot_v33_sm120";
+pub const V33_QUANTIZE_FP16: &str = "nvfp4_quantize_rows_fp16_v33_sm120";
+pub const V33_SHORTLIST_LMHEAD_W4A4: &str = "dflash2_shortlist_lmhead_w4a4_v33_sm120";
+pub const V33_HC_UP_MIX_WIDE: &str = "fused_hc_up_mix_nvfp4_wide_v33_sm120";
+pub const V33_MOE_GATE_UP: &str = "moe_nvfp4_gate_up_swiglu_v33_sm120";
 pub const V16_MOE_REDUCE_BF16_SLOT: &str = "moe_reduce_8slots_shared_bf16_v16_sm120";
+
+/// Vocab split count (`nvb`) for `lmhead_nvfp4_w4a4_topk32_v30_sm120` on 48-SM GB10 UMA:
+/// uses 96 splits at `B <= 64` (2.0 CTAs/SM on all 48 SMs vs 32 CTAs leaving 16 SMs idle) and
+/// 48 splits at `65..=256` (exact 2.0/4.0 waves on 48 SMs, zero tail), always fitting inside the
+/// existing `b_max * 32` stage-1 buffer. Discrete GPUs keep `V29_LMHEAD_V_BLOCKS` (32).
+pub fn v33_lmhead_v_blocks(b: usize, b_max: usize, unified_memory: bool) -> usize {
+    if !unified_memory {
+        return V29_LMHEAD_V_BLOCKS;
+    }
+    let cap_slots = b_max.saturating_mul(V29_LMHEAD_V_BLOCKS);
+    let target = if b <= 64 {
+        96
+    } else if b <= 256 {
+        48
+    } else {
+        V29_LMHEAD_V_BLOCKS
+    };
+    if b > 0 && b.saturating_mul(target) <= cap_slots {
+        target
+    } else {
+        V29_LMHEAD_V_BLOCKS
+    }
+}
+
+/// Shortlist split count (`nvb`) for `dflash2_shortlist_lmhead_w4a4_v33_sm120`: picks exact
+/// 48-SM wave multiples (`48` for `B <= 128`, `24` for `B <= 256`, `16` otherwise) inside the
+/// existing `b_max * 32` stage-1 buffer.
+pub fn v33_shortlist_nvb(b: usize, b_max: usize, unified_memory: bool) -> usize {
+    let cap_slots = b_max.saturating_mul(V29_LMHEAD_V_BLOCKS);
+    let target = if unified_memory {
+        if b <= 128 {
+            48
+        } else if b <= 256 {
+            24
+        } else {
+            CONCURRENT_SPEC_LMHEAD_BLOCKS
+        }
+    } else {
+        CONCURRENT_SPEC_LMHEAD_BLOCKS
+    };
+    if b > 0 && b.saturating_mul(target) <= cap_slots {
+        target
+    } else {
+        CONCURRENT_SPEC_LMHEAD_BLOCKS
+    }
+}
 
 /// Frozen V16 kernel ABI: `(name, parameter count)`.
 pub const V16_KERNEL_ABI: [(&str, usize); 4] = [
@@ -15129,6 +15181,12 @@ mod cuda_engine {
         gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120: Option<CudaFunction>,
         moe_nvfp4_down_reduce_bf16slot_v16_sm120: Option<CudaFunction>,
         moe_nvfp4_down_reduce_bf16slot_v32_sm120: Option<CudaFunction>,
+        moe_nvfp4_down_atomic_v32_sm120: Option<CudaFunction>,
+        gdn_verify_pingpong_multi_slot_v33_sm120: Option<CudaFunction>,
+        nvfp4_quantize_rows_fp16_v33_sm120: Option<CudaFunction>,
+        dflash2_shortlist_lmhead_w4a4_v33_sm120: Option<CudaFunction>,
+        fused_hc_up_mix_nvfp4_wide_v33_sm120: Option<CudaFunction>,
+        moe_nvfp4_gate_up_swiglu_v33_sm120: Option<CudaFunction>,
         moe_reduce_8slots_shared_bf16_v16_sm120: Option<CudaFunction>,
         // V17 (all optional; frozen ABI in `V17_KERNEL_ABI`):
         gemv_nvfp4_tc_b8_v17_sm120: Option<CudaFunction>,
@@ -15448,6 +15506,12 @@ mod cuda_engine {
                 gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120: opt(V16_SHORTLIST_LMHEAD_TOPK_B8),
                 moe_nvfp4_down_reduce_bf16slot_v16_sm120: opt(V16_MOE_DOWN_BF16_SLOT),
                 moe_nvfp4_down_reduce_bf16slot_v32_sm120: opt(super::V32_MOE_DOWN_BF16_SLOT),
+                moe_nvfp4_down_atomic_v32_sm120: opt(super::V32_MOE_DOWN_ATOMIC),
+                gdn_verify_pingpong_multi_slot_v33_sm120: opt(super::V33_GDN_VERIFY),
+                nvfp4_quantize_rows_fp16_v33_sm120: opt(super::V33_QUANTIZE_FP16),
+                dflash2_shortlist_lmhead_w4a4_v33_sm120: opt(super::V33_SHORTLIST_LMHEAD_W4A4),
+                fused_hc_up_mix_nvfp4_wide_v33_sm120: opt(super::V33_HC_UP_MIX_WIDE),
+                moe_nvfp4_gate_up_swiglu_v33_sm120: opt(super::V33_MOE_GATE_UP),
                 moe_reduce_8slots_shared_bf16_v16_sm120: opt(V16_MOE_REDUCE_BF16_SLOT),
                 gemv_nvfp4_tc_b8_v17_sm120: opt(V17_TC_GEMV_B8),
                 fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120: opt(V17_GDN_4WAY_CONV_TC_B8),
@@ -19461,17 +19525,34 @@ mod cuda_engine {
         let mut p_done = v.head_done;
         let mut steps = v.max_log_steps;
         // `raw_out` aliases `out` (allowed: each element is read then written by one thread).
-        launch_v25(
-            ctx.k,
-            V25_GDN_PINGPONG,
-            ((32, 16, c_u), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![
-                p_qkv, p_a, p_b, p_alog, p_dt, p_in, p_out_tbl, p_rawo, p_rkv, p_rgb, p_z, p_nw,
-                p_out, p_out16, p_done, c_a, k_a, steps
-            ],
-        )?;
+        let mut gdn_args = kernel_args![
+            p_qkv, p_a, p_b, p_alog, p_dt, p_in, p_out_tbl, p_rawo, p_rkv, p_rgb, p_z, p_nw,
+            p_out, p_out16, p_done, c_a, k_a, steps
+        ];
+        if let Some(v33_fn) = ctx.k.gdn_verify_pingpong_multi_slot_v33_sm120.as_ref() {
+            // SAFETY: `gdn_verify_pingpong_multi_slot_v33_sm120` has the exact 18-arg ABI of V25
+            // with 8 full-sector (16-BF16 = 32 B) column tiles instead of 16 half-sector tiles.
+            unsafe {
+                launch_pdl_if_supported(
+                    v33_fn,
+                    (32, 8, c_u),
+                    (128, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut gdn_args,
+                )?;
+            }
+        } else {
+            launch_v25(
+                ctx.k,
+                V25_GDN_PINGPONG,
+                ((32, 16, c_u), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut gdn_args,
+            )?;
+        }
         Ok(out_fp16)
     }
 
@@ -20961,14 +21042,31 @@ mod cuda_engine {
             let mut p_low = s.hc_low.device_ptr();
             let mut p_out = s.x_in.device_ptr();
             let mut p_out_fp16 = 0u64;
-            launch_v29(
-                k,
-                V29_HC_UP_MIX_WIDE,
-                v29_hc_up_mix_dims(b),
-                stream,
-                ctx.use_pdl,
-                &mut kernel_args![pw, ps, ts, p_low, p_norm, p_out, p_out_fp16, b_arg],
-            )?;
+            let mut hc_args = kernel_args![pw, ps, ts, p_low, p_norm, p_out, p_out_fp16, b_arg];
+            if let Some(v33_hc) = k.fused_hc_up_mix_nvfp4_wide_v33_sm120.as_ref() {
+                // SAFETY: `fused_hc_up_mix_nvfp4_wide_v33_sm120` has the exact 8-arg ABI of V29
+                // with 16-token tiles (6 CTAs/SM) and all-8-warps coalesced Phase 2.
+                unsafe {
+                    launch_pdl_if_supported(
+                        v33_hc,
+                        (256, (b as u32).div_ceil(16), 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        ctx.use_pdl,
+                        &mut hc_args,
+                    )?;
+                }
+            } else {
+                launch_v29(
+                    k,
+                    V29_HC_UP_MIX_WIDE,
+                    v29_hc_up_mix_dims(b),
+                    stream,
+                    ctx.use_pdl,
+                    &mut hc_args,
+                )?;
+            }
             return Ok(None);
         }
         if (1..=4).contains(&b) {
@@ -24502,10 +24600,12 @@ mod cuda_engine {
         } = em;
         let mut b_arg = b;
         let groups = (8 * b as u32).min(128);
-        // V15 expert-major kernels share the V13 ABI (12 / 10 args) with wider grids.
+        // V15/V33 expert-major kernels share the V13 ABI (12 / 10 args) with wider grids.
+        // Prefer V33 SMEM-cached X_fp16 gate_up over V15 when present in the cubin.
         let v15 = if ctx.v13.v15_moe {
-            k.moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120
+            k.moe_nvfp4_gate_up_swiglu_v33_sm120
                 .as_ref()
+                .or(k.moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120.as_ref())
                 .zip(k.moe_nvfp4_down_reduce_expert_major_v15_sm120.as_ref())
         } else {
             None
@@ -25143,9 +25243,14 @@ mod cuda_engine {
         let mut p_off = em.group_offsets;
         let mut p_ent = em.group_entries;
         let mut p_out = out;
-        let (grid, block) = v19_moe_down_atomic_launch(b as usize);
-        // SAFETY: Kernel arguments match `moe_nvfp4_down_atomic_v19_sm120` (10 args): (down_u8,
-        // down_sc, down_ts, num_active, active_experts, group_offsets, group_entries,
+        let (v19_grid, block) = v19_moe_down_atomic_launch(b as usize);
+        let (target_fn, grid) = if let Some(v32_fn) = ctx.k.moe_nvfp4_down_atomic_v32_sm120.as_ref() {
+            (v32_fn, (32, v19_grid.1, 1))
+        } else {
+            (func, v19_grid)
+        };
+        // SAFETY: Kernel arguments match `moe_nvfp4_down_atomic_{v19,v32}_sm120` (10 args):
+        // (down_u8, down_sc, down_ts, num_active, active_experts, group_offsets, group_entries,
         // topk_weights, mid_in_bf, block_out).
         unsafe {
             let mut args: [*mut c_void; 10] = [
@@ -25160,7 +25265,7 @@ mod cuda_engine {
                 (&mut p_mid as *mut u64).cast(),
                 (&mut p_out as *mut u64).cast(),
             ];
-            launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)
+            launch_pdl_if_supported(target_fn, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)
         }
     }
 
@@ -25175,7 +25280,12 @@ mod cuda_engine {
         em: ExpertMajorScratchPtrs,
         out: u64,
     ) -> Result<()> {
-        let Some(gate_up_fn) = ctx.k.moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120.as_ref() else {
+        let Some(gate_up_fn) = ctx
+            .k
+            .moe_nvfp4_gate_up_swiglu_v33_sm120
+            .as_ref()
+            .or(ctx.k.moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120.as_ref())
+        else {
             bail!("V19 MoE selected without `{V15_MOE_GATE_UP_EXPERT_MAJOR}`");
         };
         let [mut p_gu8, mut p_gsc, mut p_gts, mut p_uu8, mut p_usc, mut p_uts] = gate_up;
@@ -32349,7 +32459,11 @@ mod cuda_engine {
                 (self.wave3c.v27_fused_lmhead, self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
             {
                 let v29 = self.wave3c.v29.lmhead;
-                let nvb = concurrent_verify_lmhead_blocks(v29);
+                let nvb = if v29 && self.wave3c.v30.lmhead && vocab_mask.is_none() {
+                    super::v33_lmhead_v_blocks(b, spec.b_max, self.hardware_profile.unified_memory)
+                } else {
+                    concurrent_verify_lmhead_blocks(v29)
+                };
                 let row_bytes = (nvb * LMHEAD_TOPK_MAX_K * 4) as u64;
                 let s = &self.scratch;
                 for row0 in (0..b).step_by(s.max_b) {
@@ -32911,8 +33025,66 @@ mod cuda_engine {
             else {
                 bail!("concurrent speculative draft needs the NVFP4 lm_head");
             };
-            let num_partials = CONCURRENT_SPEC_LMHEAD_BLOCKS as i32;
+            let mut num_partials = CONCURRENT_SPEC_LMHEAD_BLOCKS as i32;
+            if tail_rows >= 16
+                && self.wave3c.v29.dflash2_dynlen
+                && let (Some(ts_buf), Some(q16_fn), Some(w4a4_fn)) = (
+                    self.wave3c.lm_head_ts.as_ref(),
+                    k.nvfp4_quantize_rows_fp16_v33_sm120.as_ref(),
+                    k.dflash2_shortlist_lmhead_w4a4_v33_sm120.as_ref(),
+                )
             {
+                let nvb = super::v33_shortlist_nvb(
+                    tail_rows,
+                    spec.b_max,
+                    self.hardware_profile.unified_memory,
+                );
+                num_partials = nvb as i32;
+                let s = &self.scratch;
+                let mut p_src = b_attn;
+                let mut p_apk = s.v26_x_packed.device_ptr();
+                let mut p_asc = s.v26_x_scales.device_ptr();
+                let mut p_ags = s.v26_x_gs.device_ptr();
+                let mut rows_a = tail_rows as i32;
+                let mut k_a = *lm_k;
+                // SAFETY: Kernel arguments match `nvfp4_quantize_rows_fp16_v33_sm120` (6 args).
+                unsafe {
+                    launch_pdl_if_supported(
+                        q16_fn,
+                        ((tail_rows as u32).div_ceil(4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut kernel_args![p_src, p_apk, p_asc, p_ags, rows_a, k_a],
+                    )?;
+                }
+                let mut p_w = lm_w.device_ptr();
+                let mut p_wsc = lm_sc.device_ptr();
+                let mut p_ts = ts_buf.device_ptr();
+                let mut p_short = spec.shortlist_ids.device_ptr();
+                let mut p_short_len = spec.d_short_len.device_ptr();
+                let mut p_pv = spec.lmhead_stage1_vals.device_ptr();
+                let mut p_pi = spec.lmhead_stage1_ids.device_ptr();
+                let mut b_a = tail_rows as i32;
+                let mut blocks = num_partials;
+                let dims = v30_lmhead_dims(tail_rows, nvb);
+                // SAFETY: Kernel arguments match `dflash2_shortlist_lmhead_w4a4_v33_sm120` (12 args).
+                unsafe {
+                    launch_pdl_if_supported(
+                        w4a4_fn,
+                        dims.0,
+                        dims.1,
+                        0,
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut kernel_args![
+                            p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_short, p_short_len,
+                            p_pv, p_pi, b_a, blocks
+                        ],
+                    )?;
+                }
+            } else {
                 let (mut p_w, mut p_s, mut ts) = (lm_w.device_ptr(), lm_sc.device_ptr(), *lm_ts);
                 let mut p_x = b_attn;
                 let mut p_short = spec.shortlist_ids.device_ptr();
@@ -55601,6 +55773,24 @@ mod tests {
             resolve_static_prefix_policy(&tenant_b),
             Some((Some("tenant-b"), 1800, true))
         );
+    }
+
+    #[test]
+    fn v33_lmhead_and_shortlist_split_sizing_fills_48_sms_within_stage1_buffer() {
+        // GB10 48-SM UMA: B=64 -> 96x1=96 CTAs (2.0 CTAs/SM); B=128 -> 48x2=96 CTAs (zero tail).
+        assert_eq!(v33_lmhead_v_blocks(64, 512, true), 96);
+        assert_eq!(v33_lmhead_v_blocks(128, 512, true), 48);
+        assert_eq!(v33_lmhead_v_blocks(256, 512, true), 48);
+        assert_eq!(v33_lmhead_v_blocks(384, 512, true), 32);
+        // Fits inside b_max * 32 buffer; falls back to 32 when b_max is small.
+        assert_eq!(v33_lmhead_v_blocks(64, 64, true), 32);
+        // Discrete GPU untouched.
+        assert_eq!(v33_lmhead_v_blocks(64, 512, false), 32);
+
+        // Shortlist W4A4: 48x2=96 CTAs at C=16 (B=112), 24x4=96 CTAs at C=32 (B=224).
+        assert_eq!(v33_shortlist_nvb(112, 512, true), 48);
+        assert_eq!(v33_shortlist_nvb(224, 512, true), 24);
+        assert_eq!(v33_shortlist_nvb(112, 512, false), CONCURRENT_SPEC_LMHEAD_BLOCKS);
     }
 
     #[test]

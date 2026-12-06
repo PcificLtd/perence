@@ -429,7 +429,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_gate_up_swig
 // slot_out_bf[ts * 2048 + col], the exact input of `moe_reduce_8slots_shared_sm120`.
 // Static SMEM: 17,152 B.
 // Grid: (32, B * 8 / 32 + 256, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_down_tc_v26_sm120(
+extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120(
     const uint8_t* __restrict__ down_u8,         // [256, 2048, 256] e2m1
     const uint8_t* __restrict__ down_sc,         // [256, 2048, 32] ue4m3
     const float* __restrict__ down_ts,           // [256]
@@ -446,7 +446,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_down_tc_v26_
     __shared__ __align__(16) uint8_t s_a[2][V26_MOE_BM][V26_MOE_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_w[2][64][V26_MOE_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_sa[2][V26_MOE_BM][8];
-    __shared__ __align__(16) uint8_t s_sw[2][64][8];
+    __shared__ __align__(16) uint8_t s_sw_all[64][32];
     __shared__ int32_t s_ts[V26_MOE_BM];
     __shared__ float s_rw[V26_MOE_BM];
 
@@ -483,6 +483,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_down_tc_v26_
     const int a_row = (s_ts[a_r] >= 0) ? s_ts[a_r] : 0;
     const int sa_row = (tid < V26_MOE_BM && s_ts[tid] >= 0) ? s_ts[tid] : 0;
 
+    // Coalesced 1-shot 2,048 B `down_sc` prefetch (16 B/thread, keeps 6 CTAs/SM).
+    *reinterpret_cast<uint4*>(&s_sw_all[tid >> 1][(tid & 1) << 4]) =
+        ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_sc + ws_base) + tid);
+
     auto issue_stage = [&](int stage, int kt) {
         v9p_cp_async_ca_16(
             &s_a[stage][a_r][v26_swz64(a_r, a_c)], mid_packed + (size_t)a_row * 256 + kt * 64 + a_c, (a_r < tile_m) ? 16u : 0u
@@ -497,10 +501,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_down_tc_v26_
             const int idx = tid + pass * 128;
             const int r = idx >> 2;
             const int c = (idx & 3) << 4;
-            v9p_cp_async_ca_16_evict_first(&s_w[stage][r][v26_swz64(r, c)], down_u8 + w_base + (size_t)r * 256 + kt * 64 + c, policy);
-        }
-        if (tid < 64) {
-            cp_async_8_zfill_v26(&s_sw[stage][tid][0], down_sc + ws_base + (size_t)tid * 32 + kt * 8, 8u);
+            v9p_cp_async_ca_16_evict_first(
+                &s_w[stage][r][v26_swz64(r, c)], down_u8 + w_base + (size_t)r * 256 + kt * 64 + c, policy
+            );
         }
     };
 
@@ -549,14 +552,16 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_down_tc_v26_
                 const int n = warp * 16 + nt * 8 + g;
                 const uint32_t b0 = lds_b32_v26(&s_w[cur][n][v26_swz64(n, bo)]);
                 const uint32_t b1 = lds_b32_v26(&s_w[cur][n][v26_swz64(n, bo + 16)]);
-                const uint32_t sb = lds_b32_v26(&s_sw[cur][n][kk << 2]);
+                const uint32_t sb = lds_b32_v26(&s_sw_all[n][kt * 8 + (kk << 2)]);
                 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     mma_nvfp4_m16n8k64_v26(af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sb, acc[mt][nt]);
                 }
             }
         }
-        __syncthreads();
+        if (kt + 1 < NUM_K_TILES) {
+            __syncthreads();
+        }
     }
 
     #pragma unroll

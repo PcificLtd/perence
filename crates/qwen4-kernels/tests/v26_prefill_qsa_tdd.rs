@@ -203,7 +203,7 @@ const EXPECTED_KERNELS: [(&str, usize, &str); 8] = [
     ("nvfp4_quantize_rows_v26_sm120", 7, "128,8"),
     ("moe_plan_tiles_v26_sm120", 2, "256,1"),
     ("moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120", 14, "128,4"),
-    ("moe_nvfp4_w4a4_down_tc_v26_sm120", 12, "128,4"),
+    ("moe_nvfp4_w4a4_down_tc_v26_sm120", 12, "128,6"),
     ("qsa_indexer_prep_pool_v26_sm120", 11, "128,8"),
     ("qsa_indexer_score_topk_v26_sm120", 9, "256,2"),
     (

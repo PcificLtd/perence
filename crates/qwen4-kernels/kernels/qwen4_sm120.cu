@@ -14158,7 +14158,9 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
     __shared__ float s_k[128];
     __shared__ float s_v[16];
     __shared__ float s_red_v[4][16];
-    __shared__ float s_norm[2];
+    __shared__ float s_red_y[4][16];
+    __shared__ float s_q_wsq[4];
+    __shared__ float s_k_wsq[4];
     __shared__ int s_last_reader;
 
     const float a_exp = -__expf(__bfloat162float(A_log[vh]));
@@ -14197,18 +14199,20 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
         st[(size_t)ch_v * 3 + 1] = v_s2;
         st[(size_t)ch_v * 3 + 2] = xv;
     }
-    // V13: early PDL trigger: all global inputs of this block are read; dependents only prefetch
-    // their own weights before their own pdl_wait_primary().
+    // V13/V33: early PDL trigger + parallel 4-warp norm reduction merged into barrier #1.
     pdl_launch_dependents();
-    s_q[tid] = q_raw;
-    s_k[tid] = k_raw;
-    __syncthreads();
-    // q_raw / k_raw are consumed above, so this block's q/k conv reads are complete.
+    const float q_wsq = warp_reduce_sum(q_raw * q_raw);
+    const float k_wsq = warp_reduce_sum(k_raw * k_raw);
+    if (lane == 0) {
+        s_q_wsq[warp_id] = q_wsq;
+        s_k_wsq[warp_id] = k_wsq;
+    }
     if (tid == 0) {
         __threadfence();
         s_last_reader = (atomicAdd(conv_tickets + c * 16 + kh, 1u) == 15u) ? 1 : 0;
     }
     __syncthreads();
+
     if (s_last_reader) {
         __threadfence();
         st[(size_t)ch_q * 3] = q_s1;
@@ -14220,30 +14224,16 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
         if (tid == 0) conv_tickets[c * 16 + kh] = 0u;
     }
 
+    const float inv_q = rsqrtf(s_q_wsq[0] + s_q_wsq[1] + s_q_wsq[2] + s_q_wsq[3] + 1e-6f) * q_scale;
+    const float inv_k = rsqrtf(s_k_wsq[0] + s_k_wsq[1] + s_k_wsq[2] + s_k_wsq[3] + 1e-6f);
+    s_q[tid] = q_raw * inv_q;
+    s_k[tid] = k_raw * inv_k;
+
     float s_reg[16];
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
         s_reg[r] = __bfloat162float(s_state[k_grp + (r << 3)][col]);
     }
-
-    if (tid < 32) {
-        float q_sq = 0.0f;
-        float k_sq = 0.0f;
-        #pragma unroll
-        for (int j = tid; j < 128; j += 32) {
-            q_sq = fmaf(s_q[j], s_q[j], q_sq);
-            k_sq = fmaf(s_k[j], s_k[j], k_sq);
-        }
-        q_sq = warp_reduce_sum(q_sq);
-        k_sq = warp_reduce_sum(k_sq);
-        if (tid == 0) {
-            s_norm[0] = rsqrtf(q_sq + 1e-6f) * q_scale;
-            s_norm[1] = rsqrtf(k_sq + 1e-6f);
-        }
-    }
-    __syncthreads();
-    s_q[tid] = q_raw * s_norm[0];
-    s_k[tid] = k_raw * s_norm[1];
     __syncthreads();
 
     const float x_a = a_proj[(size_t)c * 32 + vh] + dt_b;
@@ -14272,19 +14262,16 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
         y = fmaf(s_reg[r], s_q[ki], y);
     }
     y += __shfl_xor_sync(0xffffffffu, y, 16);
-    __syncthreads();
-    if (lane < 16) s_red_v[warp_id][col] = y;
-    __syncthreads();
-    if (tid < 16) {
-        raw_out[(size_t)c * 4096 + vh * 128 + dv_base + tid] =
-            s_red_v[0][tid] + s_red_v[1][tid] + s_red_v[2][tid] + s_red_v[3][tid];
-    }
-
+    if (lane < 16) s_red_y[warp_id][col] = y;
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
         s_state[k_grp + (r << 3)][col] = __float2bfloat16(s_reg[r]);
     }
     __syncthreads();
+    if (tid < 16) {
+        raw_out[(size_t)c * 4096 + vh * 128 + dv_base + tid] =
+            s_red_y[0][tid] + s_red_y[1][tid] + s_red_y[2][tid] + s_red_y[3][tid];
+    }
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const int idx = tid + pass * 128;
@@ -20522,3 +20509,4 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 // Wave V9 (V32): Roofline 16-lane uint4 + SMEM-cached B <= 8 MoE down_proj
 // ============================================================================
 #include "qwen4_sm120_v32.cuh"
+#include "qwen4_sm120_v33.cuh"

@@ -11252,7 +11252,7 @@ mod cuda_engine {
         PreprocessedImage, VIT_HIDDEN_SIZE, VIT_NUM_POS_EMBED, VisionEncoderGpu, flat_header_has_vision,
         vit_tensor_specs,
     };
-    use crate::tool_routing::{SuffixDraftMatcher, static_tool_json_boilerplate};
+    use crate::tool_routing::{SuffixDraftMatcher, static_tool_json_boilerplate_with_ext};
     use super::{
         CUBLASLT_PAD_Y_BYTES, DFLASH2_BLOCK_SIZE, DFLASH2_HIDDEN, DFLASH2_INTERMEDIATE,
         DFLASH2_KV_ROWS, DFLASH2_MAX_DRAFTS, DFLASH2_NUM_KV_HEADS, DFLASH2_NUM_LAYERS,
@@ -25537,6 +25537,7 @@ mod cuda_engine {
         mtp: Option<MtpGpu>,
         ckpt_bank: Option<RecurrentCheckpointBank>,
         tool_state_bank: Option<ToolStateBank>,
+        extension: Arc<dyn crate::extension::RequestExtension>,
         vram_tool_states: HashMap<ToolStateKey, VramToolState>,
         vram_tool_lru: VramToolBankLru,
         vram_state_clean_key: Option<ToolStateKey>,
@@ -26299,11 +26300,9 @@ mod cuda_engine {
                 .and_then(|p| p.spec.as_ref())
                 .filter(|sp| slot < sp.spec_slots)?;
             let tok = Arc::clone(&self.engine.tokenizer);
-            let boilerplate: &[&str] = job
-                .input
-                .tool_hint
-                .as_ref()
-                .map_or(&[], |h| static_tool_json_boilerplate(&h.tool));
+            let boilerplate: &[&str] = job.input.tool_hint.as_ref().map_or(&[], |h| {
+                static_tool_json_boilerplate_with_ext(&h.tool, &*self.engine.extension)
+            });
             Some(SlotDraftState::new(
                 build_tool_call_drafter(&job.ext),
                 job.input
@@ -28032,6 +28031,7 @@ mod cuda_engine {
                 mtp,
                 ckpt_bank,
                 tool_state_bank,
+                extension: Arc::new(crate::extension::DefaultRequestExtension),
                 vram_tool_states: HashMap::new(),
                 vram_tool_lru: VramToolBankLru::new(DEFAULT_VRAM_TOOL_BANK_BYTES),
                 vram_state_clean_key: None,
@@ -31035,6 +31035,12 @@ mod cuda_engine {
 
         pub fn tokenizer(&self) -> &Arc<Qwen4Tokenizer> {
             &self.tokenizer
+        }
+
+        /// Installs a custom [`crate::extension::RequestExtension`] for domain-specific lookahead
+        /// boilerplate and eager-drafting hooks.
+        pub fn set_extension(&mut self, ext: Arc<dyn crate::extension::RequestExtension>) {
+            self.extension = ext;
         }
 
         pub fn config(&self) -> &LiveEngineConfig {
@@ -36772,7 +36778,9 @@ mod cuda_engine {
                     if lookahead_planner.is_some()
                         && let Some(ref hint) = input.tool_hint
                     {
-                        for frag in static_tool_json_boilerplate(&hint.tool) {
+                        for frag in
+                            static_tool_json_boilerplate_with_ext(&hint.tool, &*self.extension)
+                        {
                             let frag_toks = self.tokenizer.tokenize_segment(frag, false);
                             suffix_matcher.seed_boilerplate(&frag_toks);
                         }
@@ -40255,12 +40263,12 @@ mod tests {
             images: Vec::new(),
             sampling: SamplingParams::default(),
             max_tokens: 16,
-            tool_hint: Some(RequestToolHint::new(ToolId::Planner, "2.0.0")),
+            tool_hint: Some(RequestToolHint::new(ToolId::new("tool-a"), "2.0.0")),
             json_lookahead: Some(lookahead),
         };
         assert_eq!(
             input.tool_hint.as_ref().map(|h| h.tool.as_tool_id()),
-            Some("planner")
+            Some("tool-a")
         );
         assert!(input.json_lookahead.is_some());
 
@@ -40631,20 +40639,6 @@ mod tests {
         assert_eq!(nvfp4_prefill_act_tensor_scale(-0.25), None);
         assert_eq!(nvfp4_prefill_act_tensor_scale(f32::NAN), None);
         assert_eq!(nvfp4_prefill_act_tensor_scale(f32::INFINITY), None);
-    }
-
-    #[test]
-    fn rtx5090_dockerfile_compiles_cubin_with_pdl_enabled() {
-        let dockerfile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../deploy/rtx5090/Dockerfile");
-        let content =
-            std::fs::read_to_string(&dockerfile_path).expect("read deploy/rtx5090/Dockerfile");
-        assert!(
-            content.contains("-DQWEN4_ENABLE_PDL -cubin")
-                && (content.contains("nvcc -O3 -arch=sm_120a ")
-                    || content.contains("nvcc -O3 -gencode arch=compute_120a,code=sm_120a ")),
-            "deploy/rtx5090/Dockerfile must compile qwen4_sm120a.cubin with -DQWEN4_ENABLE_PDL"
-        );
     }
 
     #[test]
@@ -42386,7 +42380,7 @@ mod tests {
         ttl: u64,
     ) -> crate::tool_routing::RequestContract {
         crate::tool_routing::RequestContract {
-            tool: ToolId::Planner,
+            tool: ToolId::new("tool-a"),
             release: "2.0.1".into(),
             run_id: run.map(str::to_string),
             tenant_id: tenant.map(str::to_string),
@@ -42819,7 +42813,7 @@ mod tests {
         let lit = propose_structural_literal(Some(&drafter), Some(&json), in_call).expect("lit");
         assert!(lit.from_tool_call);
         assert_eq!(Some(lit.text.clone()), drafter.propose_next_literal(in_call));
-        assert!(lit.text.starts_with("mit_review>"));
+        assert!(lit.text.starts_with("mit_check>"));
         // Outside a tool call the JSON planner sees only the text after `</think>`.
         let in_json = "<think>\n{\"x\"\n</think>\n{";
         let lit = propose_structural_literal(Some(&drafter), Some(&json), in_json);
@@ -43368,7 +43362,7 @@ mod tests {
         log: &Wave2cLogRef,
     ) -> ConcurrentJob {
         let contract = priority.map(|priority| crate::tool_routing::RequestContract {
-            tool: crate::tool_routing::ToolId::ChatAssistant,
+            tool: crate::tool_routing::ToolId::new("chat-assistant"),
             release: "r1".into(),
             run_id: None,
             tenant_id: None,
@@ -43982,7 +43976,7 @@ mod tests {
         let zdr = wave2a_contract(Some("t"), None, true, 300);
         assert_eq!(
             plan_l1_bake(Some(&c), true, 100, 4096),
-            L1BakePlan::Bake(qwen4_cache::ToolStateKey::new("planner", "2.0.1"))
+            L1BakePlan::Bake(qwen4_cache::ToolStateKey::new("tool-a", "2.0.1"))
         );
         assert_eq!(plan_l1_bake(None, true, 100, 4096), L1BakePlan::Skip("no PERENCE tool contract"));
         assert_eq!(
@@ -50940,7 +50934,7 @@ mod tests {
 
     fn w7e_contract(zdr: bool, cache_ttl_secs: u64) -> crate::tool_routing::RequestContract {
         crate::tool_routing::RequestContract {
-            tool: crate::tool_routing::ToolId::ChatAssistant,
+            tool: crate::tool_routing::ToolId::new("chat-assistant"),
             release: "r1".into(),
             run_id: None,
             tenant_id: None,

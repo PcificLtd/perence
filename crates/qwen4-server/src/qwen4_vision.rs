@@ -354,10 +354,10 @@ fn https_url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-fn parse_perence_sha256_ref(hex: &str) -> anyhow::Result<[u8; 32]> {
+fn parse_sha256_ref(prefix: &str, hex: &str) -> anyhow::Result<[u8; 32]> {
     let hex = hex.trim();
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("`{PERENCE_SHA256_PREFIX}` reference must be exactly 64 hex characters");
+        bail!("`{prefix}` reference must be exactly 64 hex characters");
     }
     let mut digest = [0u8; 32];
     for (dst, pair) in digest.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
@@ -414,21 +414,33 @@ fn fetch_https_image(url: &str, policy: &VisionUrlPolicy) -> anyhow::Result<Vec<
 }
 
 /// Resolves an OpenAI `image_url` into [`VisionImageInput`] without decoding the image:
-/// - `perence-sha256:<64 hex>` -> [`VisionImageInput::HashRef`] (zero bytes read)
+/// - `perence-sha256:<64 hex>` (or any prefix in `extra_prefixes`) -> [`VisionImageInput::HashRef`]
 /// - `data:image/...;base64,...`, `file://`, local path, or (when `policy` allows) `https://`
 ///   -> [`VisionImageInput::Bytes`] with the SHA-256 of the raw bytes.
-pub fn resolve_image_input(
+pub fn resolve_image_input_with_aliases(
     url: &str,
     policy: &VisionUrlPolicy,
+    extra_prefixes: &[&str],
 ) -> anyhow::Result<VisionImageInput> {
-    if let Some(hex) = url.trim().strip_prefix(PERENCE_SHA256_PREFIX) {
-        return parse_perence_sha256_ref(hex).map(VisionImageInput::HashRef);
+    let trimmed = url.trim();
+    for prefix in std::iter::once(PERENCE_SHA256_PREFIX).chain(extra_prefixes.iter().copied()) {
+        if let Some(hex) = trimmed.strip_prefix(prefix) {
+            return parse_sha256_ref(prefix, hex).map(VisionImageInput::HashRef);
+        }
     }
     let bytes = load_image_from_url_with_policy(url, policy)?;
     Ok(VisionImageInput::Bytes {
         sha256: hash_image_bytes_sha256(&bytes),
         bytes,
     })
+}
+
+/// Resolves an OpenAI `image_url` into [`VisionImageInput`] with default `perence-sha256:` support.
+pub fn resolve_image_input(
+    url: &str,
+    policy: &VisionUrlPolicy,
+) -> anyhow::Result<VisionImageInput> {
+    resolve_image_input_with_aliases(url, policy, &[])
 }
 
 /// `true` when `(height, width)` are positive multiples of [`VIT_SMART_RESIZE_FACTOR`] (`32` =

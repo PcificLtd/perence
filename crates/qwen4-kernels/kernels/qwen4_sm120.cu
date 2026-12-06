@@ -20492,3 +20492,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 // Wave 3 (V27): Fused NVFP4 TC lm_head Top-32 + 16-Token TC Chunked GDN Prefill
 // ============================================================================
 #include "qwen4_sm120_v27_lmhead_gdn.cuh"
+
+// ============================================================================
+// Wave 4 (V28): BF16 TC shared_down + Adaptive M=16 W4A16 MoE + Full-Warp GDN
+//               + Block-Union Tensor Core QSA Sparse Prefill
+// ============================================================================
+#include "qwen4_sm120_v28_decode.cuh"
+#include "qwen4_sm120_v28_prefill.cuh"

@@ -4219,10 +4219,20 @@ struct SnapshotCompatCtx<'a> {
     pos_t: &'a [i32],
     pos_h: &'a [i32],
     pos_w: &'a [i32],
+    /// The engine's `.q4bin` weights fingerprint (`0` = unfingerprinted).
+    weights_fingerprint: u64,
+}
+
+/// `true` unless the snapshot was stamped by different weights (a stored or expected `0` means
+/// unfingerprinted and is accepted, so legacy `.q4state` files keep loading).
+#[cfg(any(feature = "cuda", test))]
+fn snapshot_weights_match(hdr: &qwen4_cache::StateSnapshotHeader, weights_fingerprint: u64) -> bool {
+    hdr.validate_fingerprint(weights_fingerprint).is_ok()
 }
 
 /// State layout checks shared by L1 tool snapshots and L2 session checkpoints: a usable depth,
-/// the engine's KV dtype, and the PLE conv / MTP boundary sections the active features need.
+/// the engine's KV dtype and weights, and the PLE conv / MTP boundary sections the active
+/// features need.
 #[cfg(any(feature = "cuda", test))]
 fn snapshot_state_is_compatible(
     hdr: &qwen4_cache::StateSnapshotHeader,
@@ -4232,6 +4242,7 @@ fn snapshot_state_is_compatible(
     slen > 0
         && slen < ctx.prompt_len
         && hdr.kv_dtype == ctx.kv_dtype
+        && snapshot_weights_match(hdr, ctx.weights_fingerprint)
         && (!ctx.ple_active
             || (hdr.has_ple_conv && hdr.ple_conv_bytes.len == SNAPSHOT_PLE_CONV_BYTES))
         && (!ctx.mtp_active
@@ -5864,6 +5875,182 @@ fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -
         && env_enabled
         && (1..=qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS).contains(&c))
     .then_some(c)
+}
+
+/// Graphs kept per speculative pool, one entry per `(c, k, ple_active, w4a4_moe)` round shape.
+pub const CONCURRENT_SPEC_GRAPH_CACHE_MAX: usize = 16;
+/// Captured graphs per round shape: embed + Layer 0, PLE + Layers 1..40 + final HC mix,
+/// `lm_head` + stochastic verify, rollback. GPU timing events sit between them, outside capture.
+pub const CONCURRENT_SPEC_GRAPH_STAGES: usize = 4;
+
+/// `(c, k, ple_active, w4a4_moe)`: every scalar kernel argument of a concurrent speculative
+/// verify round is a function of this key, and every buffer it touches lives at a fixed address
+/// in `ConcurrentSpecPool` / `ScratchGpu`, so one capture replays for any slots of that shape.
+pub type ConcurrentSpecGraphKey = (usize, usize, bool, bool);
+
+/// The graph cache key of a `c`-slot, `k`-row speculative round.
+pub fn concurrent_spec_graph_key(c: usize, k: usize, ple_active: bool, w4a4_moe: bool) -> ConcurrentSpecGraphKey {
+    (c, k, ple_active, w4a4_moe)
+}
+
+/// `true` when a speculative round may capture or replay its verify graphs:
+/// `QWEN4_CONCURRENT_SPEC_GRAPHS` and CUDA graphs on, not the `QWEN4_PROFILE_VERIFY_LAYERS` round
+/// (its per-layer events must run eagerly), and the shape already ran once eagerly, which
+/// resolved every `cuBLASLt` plan it needs, so capture never queries heuristics.
+pub fn should_use_concurrent_spec_graph(
+    enabled: bool,
+    cuda_graphs: bool,
+    profiling_layers: bool,
+    warm_seen: bool,
+) -> bool {
+    enabled && cuda_graphs && !profiling_layers && warm_seen
+}
+
+/// What a speculative round does with its verify graphs.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecGraphAction {
+    Eager,
+    Capture,
+    Replay,
+}
+
+/// Bounded per-pool cache of captured speculative round graphs: a shape's first round runs
+/// eagerly (warming its `cuBLASLt` plans), its second captures, later ones replay. A failed
+/// capture keeps the shape eager. Past [`CONCURRENT_SPEC_GRAPH_CACHE_MAX`] shapes the least
+/// recently used entry is dropped (which destroys its graphs).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) struct SpecGraphCache<G> {
+    graphs: Vec<(ConcurrentSpecGraphKey, G, u64)>,
+    warm: std::collections::HashSet<ConcurrentSpecGraphKey>,
+    failed: std::collections::HashSet<ConcurrentSpecGraphKey>,
+    tick: u64,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<G> Default for SpecGraphCache<G> {
+    fn default() -> Self {
+        Self {
+            graphs: Vec::new(),
+            warm: std::collections::HashSet::new(),
+            failed: std::collections::HashSet::new(),
+            tick: 0,
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<G> SpecGraphCache<G> {
+    pub(crate) fn action(
+        &mut self,
+        key: ConcurrentSpecGraphKey,
+        enabled: bool,
+        cuda_graphs: bool,
+        profiling_layers: bool,
+    ) -> SpecGraphAction {
+        let warm_seen = !self.warm.insert(key);
+        if !should_use_concurrent_spec_graph(enabled, cuda_graphs, profiling_layers, warm_seen)
+            || self.failed.contains(&key)
+        {
+            return SpecGraphAction::Eager;
+        }
+        self.tick += 1;
+        match self.graphs.iter_mut().find(|e| e.0 == key) {
+            Some(entry) => {
+                entry.2 = self.tick;
+                SpecGraphAction::Replay
+            }
+            None => SpecGraphAction::Capture,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: ConcurrentSpecGraphKey, graph: G) {
+        self.tick += 1;
+        self.graphs.retain(|e| e.0 != key);
+        if self.graphs.len() >= CONCURRENT_SPEC_GRAPH_CACHE_MAX
+            && let Some(lru) = self.graphs.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i)
+        {
+            self.graphs.swap_remove(lru);
+        }
+        self.graphs.push((key, graph, self.tick));
+    }
+
+    pub(crate) fn get(&self, key: ConcurrentSpecGraphKey) -> Option<&G> {
+        self.graphs.iter().find(|e| e.0 == key).map(|e| &e.1)
+    }
+
+    pub(crate) fn mark_failed(&mut self, key: ConcurrentSpecGraphKey) {
+        self.failed.insert(key);
+        self.graphs.retain(|e| e.0 != key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.graphs.len()
+    }
+}
+
+/// One step of a concurrent speculative round after its tokens are staged.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecVerifyStage {
+    RecordBeforeVerify,
+    /// Embedding + Layer 0 (graph stage 0).
+    VerifyLayer0,
+    /// Host Engram lookup + upload on the main stream, behind Layer 0.
+    EngramUploadMain,
+    /// Host Engram lookup + upload on the Engram stream while Layer 0 runs.
+    EngramUploadSide,
+    /// The main stream waits for the Engram stream's upload.
+    WaitEngram,
+    /// Layer-1 PLE + Layers 1..40 + final HC mix (graph stage 1).
+    VerifyRest,
+    RecordAfterForward,
+    /// Batched `lm_head` + stochastic verify (graph stage 2).
+    LmHeadVerify,
+    RecordAfterLmhead,
+    /// GDN SSM / conv + PLE conv rollback (graph stage 3).
+    Rollback,
+    RecordAfterRollback,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl SpecVerifyStage {
+    /// Index of the captured graph that runs this stage, `None` for host / event steps.
+    pub(crate) fn graph_stage(self) -> Option<usize> {
+        match self {
+            Self::VerifyLayer0 => Some(0),
+            Self::VerifyRest => Some(1),
+            Self::LmHeadVerify => Some(2),
+            Self::Rollback => Some(3),
+            _ => None,
+        }
+    }
+}
+
+/// Order of a speculative round's verify. Layer 0 never reads the Engram rows (only the Layer-1
+/// PLE after it does), so the host lookup + upload runs while Layer 0 executes: on the Engram
+/// stream, joined by an event wait right before the PLE, or without one on the main stream,
+/// stream-ordered between Layer 0 and the PLE. The four graph stages sit between the GPU events
+/// that time `verify`, `lm_head` and `rollback`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn concurrent_spec_verify_plan(ple_active: bool, engram_stream: bool) -> Vec<SpecVerifyStage> {
+    use SpecVerifyStage as S;
+    let mut plan = vec![S::RecordBeforeVerify, S::VerifyLayer0];
+    match (ple_active, engram_stream) {
+        (false, _) => {}
+        (true, true) => plan.extend([S::EngramUploadSide, S::WaitEngram]),
+        (true, false) => plan.push(S::EngramUploadMain),
+    }
+    plan.extend([
+        S::VerifyRest,
+        S::RecordAfterForward,
+        S::LmHeadVerify,
+        S::RecordAfterLmhead,
+        S::Rollback,
+        S::RecordAfterRollback,
+    ]);
+    plan
 }
 
 /// `[16]` u64 device table of per-row Layer-1 PLE conv pointers read by
@@ -8161,6 +8348,27 @@ pub const V27_LMHEAD_TOPK32: usize = 0;
 pub const V27_GDN_PREP: usize = 1;
 pub const V27_GDN_RECUR: usize = 2;
 
+/// Frozen V28 kernel ABI of `qwen4_sm120_v28_decode.cuh` then `qwen4_sm120_v28_prefill.cuh`:
+/// `(name, parameter count)`.
+pub const V28_KERNEL_ABI: [(&str, usize); 7] = [
+    ("nvfp4_gemm_bf16_tc_v28_sm120", 8),
+    ("moe_plan_tiles_m16_v28_sm120", 6),
+    ("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120", 13),
+    ("moe_nvfp4_down_w4a16_v28_sm120", 11),
+    ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12),
+    ("qsa_indexer_score_topk_union_v28_sm120", 8),
+    ("full_attn_flash_fp8_qsa_union_prefill_v28_sm120", 11),
+];
+
+/// Indices into [`V28_KERNEL_ABI`] (and `Kernels::v28`).
+pub const V28_SHARED_DOWN_BF16_TC: usize = 0;
+pub const V28_MOE_PLAN_TILES_M16: usize = 1;
+pub const V28_MOE_GATE_UP_W4A16: usize = 2;
+pub const V28_MOE_DOWN_W4A16: usize = 3;
+pub const V28_GDN_RECUR: usize = 4;
+pub const V28_QSA_SCORE_TOPK_UNION: usize = 5;
+pub const V28_QSA_UNION_PREFILL: usize = 6;
+
 /// `QWEN4_W4A4_PREFILL_MIN_B` default: smallest prefill chunk whose routed MoE runs W4A4. Decode
 /// and verify (`B < 1024`) keep W4A16 weights x 16-bit activations.
 pub const DEFAULT_W4A4_PREFILL_MIN_B: usize = 1024;
@@ -8201,6 +8409,14 @@ pub struct Wave3cKnobs {
     pub v27_fused_lmhead: bool,
     /// `QWEN4_V27_GDN_TC` (default on).
     pub v27_gdn_tc: bool,
+    /// `QWEN4_V28_SHARED_DOWN` (default on): BF16 TC prefill / verify `shared_down_proj`.
+    pub v28_shared_down: bool,
+    /// `QWEN4_V28_W4A16_MOE` (default on): 16-row tile W4A16 routed MoE for `B > 8`.
+    pub v28_w4a16_moe: bool,
+    /// `QWEN4_V28_GDN` (default on): full-warp chunk-16 GDN recurrence.
+    pub v28_gdn: bool,
+    /// `QWEN4_V28_QSA_UNION` (default on): 16-query block-union QSA sparse prefill.
+    pub v28_qsa_union: bool,
 }
 
 impl Wave3cKnobs {
@@ -8212,6 +8428,10 @@ impl Wave3cKnobs {
             qsa_max_seq_len: num("QWEN4_QSA_MAX_SEQ_LEN").filter(|&n| n > 0),
             v27_fused_lmhead: parse_default_on_env(get("QWEN4_V27_FUSED_LMHEAD").as_deref()),
             v27_gdn_tc: parse_default_on_env(get("QWEN4_V27_GDN_TC").as_deref()),
+            v28_shared_down: parse_default_on_env(get("QWEN4_V28_SHARED_DOWN").as_deref()),
+            v28_w4a16_moe: parse_default_on_env(get("QWEN4_V28_W4A16_MOE").as_deref()),
+            v28_gdn: parse_default_on_env(get("QWEN4_V28_GDN").as_deref()),
+            v28_qsa_union: parse_default_on_env(get("QWEN4_V28_QSA_UNION").as_deref()),
         }
     }
 }
@@ -8304,6 +8524,94 @@ pub fn v27_gdn_workspace_bytes(max_b: usize) -> usize {
     chunks * (2 * 16 * 16 * 128 + 32 * 16 + 2 * 32 * 16 * 16) * 4
 }
 
+/// Rows per routed-MoE tile of the V28 W4A16 kernels (`V28_MOE_BM`).
+pub const V28_MOE_TILE_ROWS: usize = 16;
+/// Queries sharing one block selection in the V28 union QSA kernels (`V28_QT`).
+pub const V28_QSA_QUERY_TILE: usize = 16;
+/// The only launch shape `gdn_prefill_tc_chunk16_recur_v28_sm120` accepts (4 value-column tiles
+/// of 32 per head, 4 warps x 8 columns each); any other returns without writing.
+pub const V28_GDN_RECUR_DIMS: LaunchDims = ((32, 4, 1), (128, 1, 1));
+
+/// V28 paths resolved against `use_sm120`, the env switches and the loaded kernels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V28Switches {
+    pub shared_down: bool,
+    pub w4a16_moe: bool,
+    pub gdn: bool,
+    pub qsa_union: bool,
+}
+
+impl V28Switches {
+    /// `moe_helpers_loaded`: `moe_group_experts_sm120`, `moe_reduce_8slots_shared_sm120` and
+    /// `f32_to_fp16_vec`, which the V28 MoE shares with V9.
+    pub fn resolve(knobs: &Wave3cKnobs, loaded: [bool; 7], use_sm120: bool, moe_helpers_loaded: bool) -> Self {
+        let all = |idx: &[usize]| use_sm120 && idx.iter().all(|&i| loaded[i]);
+        Self {
+            shared_down: knobs.v28_shared_down && all(&[V28_SHARED_DOWN_BF16_TC]),
+            w4a16_moe: knobs.v28_w4a16_moe
+                && moe_helpers_loaded
+                && all(&[V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16]),
+            gdn: knobs.v28_gdn && all(&[V28_GDN_RECUR]),
+            qsa_union: knobs.v28_qsa_union && all(&[V28_QSA_SCORE_TOPK_UNION, V28_QSA_UNION_PREFILL]),
+        }
+    }
+}
+
+/// `true` when an `[m, k] x [n, k]^T` NVFP4 `shared_down_proj` runs the V28 BF16 TC GEMM: any
+/// `m >= 2` (no row cap, BF16 activations never clip SwiGLU spikes), `n % 16 == 0`,
+/// `k % 64 == 0`.
+pub fn should_use_v28_shared_down(enabled: bool, m: i32, n: i32, k: i32) -> bool {
+    enabled && m >= 2 && n > 0 && n % 16 == 0 && k > 0 && k % 64 == 0
+}
+
+/// Upper bound on the 16-row tiles of a `b`-row routed MoE (`gridDim.y` of the V28 grouped
+/// GEMMs): `sum_e ceil(c_e / 16) <= (8 b + 15 A) / 16` with `A = min(256, 8 b)` active experts.
+pub fn v28_moe_max_tiles(b: usize) -> usize {
+    let rows = 8 * b;
+    (rows + (V28_MOE_TILE_ROWS - 1) * rows.min(qwen4_core::NUM_EXPERTS)).div_ceil(V28_MOE_TILE_ROWS)
+}
+
+/// Device bytes of the V28 MoE tile plan for `max_b` rows: `tile_expert`, `tile_start`,
+/// `tile_len [max_tiles]` and `num_tiles [1]` i32.
+pub fn v28_moe_tile_scratch_bytes(max_b: usize) -> usize {
+    (3 * v28_moe_max_tiles(max_b) + 1) * 4
+}
+
+/// `true` when a `b`-row grouped routed MoE runs the V28 16-row W4A16 kernels: `b > 8` (decode
+/// keeps its fused paths) and the tile bound fits the `tile_capacity` plan buffers.
+pub fn should_use_v28_w4a16_moe(enabled: bool, b: i32, tile_capacity: usize) -> bool {
+    enabled && b > MAX_DECODE_BATCH as i32 && v28_moe_max_tiles(b as usize) <= tile_capacity
+}
+
+/// `true` when a chunk-16 TC GDN prefill of `b` rows runs the V28 recurrence. It writes raw `y`,
+/// so a RMSNorm gate kernel must follow.
+pub fn should_use_v28_gdn(enabled: bool, has_gdn_norm: bool, b: i32) -> bool {
+    enabled && has_gdn_norm && b >= V27_GDN_TC_MIN_B
+}
+
+/// `gridDim.x` of the QSA indexer scorers: `2 x SMs`, capped by [`QSA_SCORE_MAX_GRID`] (the
+/// `[grid, max_blocks]` score scratch rows).
+pub fn qsa_score_grid(sm_count: usize) -> usize {
+    (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID)
+}
+
+/// 16-query tiles of a `b`-row union QSA prefill.
+pub fn v28_qsa_query_tiles(b: i32) -> u32 {
+    (b.max(0) as u32).div_ceil(V28_QSA_QUERY_TILE as u32)
+}
+
+/// `gridDim.x` of `qsa_indexer_score_topk_union_v28_sm120` (it grid-strides over query tiles):
+/// at most one CTA per tile and never more than the `score_grid` rows of score scratch.
+pub fn v28_qsa_union_grid_x(b: i32, score_grid: u32) -> u32 {
+    v28_qsa_query_tiles(b).min(score_grid).max(1)
+}
+
+/// Grid of `full_attn_flash_fp8_qsa_union_prefill_v28_sm120`: `(kv heads, query tiles, head
+/// groups)`.
+pub fn v28_qsa_union_attn_grid(b: i32) -> (u32, u32, u32) {
+    (2, v28_qsa_query_tiles(b), 4)
+}
+
 /// Stages of the opt-in `QWEN4_PROFILE_VERIFY_LAYERS=1` concurrent verify forward profile, in
 /// log order. Each mark closes the stage it names: the GPU time since the previous mark is
 /// billed to it.
@@ -8376,6 +8684,12 @@ pub struct Wave3cProfile {
     pub suffix_k12_rounds: u64,
     pub interleaved_prefill_admissions: u64,
     pub cublaslt_fallbacks: u64,
+    /// `QWEN4_CONCURRENT_SPEC_GRAPHS` and CUDA graphs are on.
+    pub concurrent_spec_graphs_enabled: bool,
+    /// Concurrent speculative rounds that replayed captured verify graphs.
+    pub concurrent_spec_graph_hits: u64,
+    pub v28_loaded: [bool; 7],
+    pub v28_enabled: V28Switches,
 }
 
 /// Wave 3C fields of `/debug/profile`.
@@ -8397,6 +8711,14 @@ pub fn wave3c_profile_fields(p: &Wave3cProfile) -> serde_json::Value {
         "suffix_k12_rounds": p.suffix_k12_rounds,
         "interleaved_prefill_admissions": p.interleaved_prefill_admissions,
         "cublaslt_fallbacks": p.cublaslt_fallbacks,
+        "concurrent_spec_graphs_enabled": p.concurrent_spec_graphs_enabled,
+        "concurrent_spec_graph_hits": p.concurrent_spec_graph_hits,
+        "v28_kernels_loaded": count(&p.v28_loaded),
+        "v28_kernels_total": V28_KERNEL_ABI.len(),
+        "v28_shared_down_enabled": p.v28_enabled.shared_down,
+        "v28_w4a16_moe_enabled": p.v28_enabled.w4a16_moe,
+        "v28_gdn_enabled": p.v28_enabled.gdn,
+        "v28_qsa_union_enabled": p.v28_enabled.qsa_union,
     })
 }
 
@@ -8414,19 +8736,30 @@ pub fn l2_persist_transition(active: bool, pinned_at_boot: bool, concurrent: boo
 
 /// Verify rows per slot when the suffix drafter extends DFlash2's 7 drafts (`V25_MAX_K`).
 pub const CONCURRENT_SPEC_MAX_K: usize = 12;
-/// Suffix match order a slot needs to count as a strong match for `K = 12`.
-pub const ADAPTIVE_SPEC_K_MIN_ORDER: usize = qwen4_cache::suffix_drafter::STRONG_OVERRIDE_ORDER;
-/// Continuation tokens a strong suffix match must offer (enough to fill drafts 8..11).
+/// Suffix match order that counts a slot as a strong match for `K = 12`.
+pub const ADAPTIVE_SPEC_K_MIN_ORDER: usize = 4;
+/// Suffix confidence that counts a slot as a strong match for `K = 12` on its own.
+pub const ADAPTIVE_SPEC_K_MIN_CONFIDENCE: f32 = 0.5;
+/// Continuation tokens a strong suffix match must offer: a suffix only replaces DFlash2's 7
+/// drafts when it agrees with all of them and goes further
+/// ([`qwen4_cache::merge_suffix_and_dflash2_drafts`]), so 8 is the least that lands a draft 8.
 pub const ADAPTIVE_SPEC_K_MIN_CONTINUATION: usize = CONCURRENT_SPEC_K;
 
 /// Most verify rows of a `K = 12` round: past about 400 rows the W4A16 MoE verify crosses a
 /// tile cliff, so `C = 32 x K = 12 = 384` is the ceiling.
 pub const ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS: usize = 384;
 
+/// Strong suffix matches a `c`-slot round needs for `K = 12`: a quarter of the slots, at least
+/// one. Slots without a match still verify 12 rows, on Dirac rows that keep them lossless, so a
+/// few mid-number / mid-key slots no longer hold every repeating slot at `K = 8`.
+pub fn adaptive_spec_k_quorum(c: usize) -> usize {
+    c.div_ceil(4).max(1)
+}
+
 /// Verify rows per slot of the next round: [`CONCURRENT_SPEC_MAX_K`] when `c * 12` rows fit both
-/// `max_rows` and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`] and at least half of the `c` active slots
-/// have a strong suffix match (order `>= 6`, `>= 8` continuation tokens), else
-/// [`CONCURRENT_SPEC_K`].
+/// `max_rows` and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`] and at least [`adaptive_spec_k_quorum`]
+/// of the `c` active slots have a strong suffix match (order `>= 4` or confidence `>= 0.5`, and
+/// `>= 8` continuation tokens), else [`CONCURRENT_SPEC_K`].
 pub fn select_adaptive_spec_k(
     proposals: &[qwen4_cache::SuffixProposal],
     max_rows: usize,
@@ -8436,12 +8769,16 @@ pub fn select_adaptive_spec_k(
         .iter()
         .take(c)
         .filter(|p| {
-            p.match_order >= ADAPTIVE_SPEC_K_MIN_ORDER
+            (p.match_order >= ADAPTIVE_SPEC_K_MIN_ORDER
+                || p.confidence >= ADAPTIVE_SPEC_K_MIN_CONFIDENCE)
                 && p.tokens.len() >= ADAPTIVE_SPEC_K_MIN_CONTINUATION
         })
         .count();
     let rows = c * CONCURRENT_SPEC_MAX_K;
-    if c > 0 && rows <= max_rows.min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS) && 2 * strong >= c {
+    if c > 0
+        && rows <= max_rows.min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
+        && strong >= adaptive_spec_k_quorum(c)
+    {
         CONCURRENT_SPEC_MAX_K
     } else {
         CONCURRENT_SPEC_K
@@ -8902,20 +9239,25 @@ mod cuda_engine {
 
     use super::{
         CONCURRENT_SPEC_MAX_K, L1PrefixHint, QSA_BLOCK_TOKENS, QSA_HEAD_DIM, QSA_INDEX_QK_DIM,
-        QSA_SCORE_MAX_GRID, QSA_SELECTED_BLOCKS, SpecLmHead, V26_MOE_PLAN_TILES,
+        QSA_SELECTED_BLOCKS, SpecLmHead, V26_MOE_PLAN_TILES,
         V26_MOE_W4A4_DOWN, V26_MOE_W4A4_GATE_UP, V26_QSA_PREP_POOL, V26_QSA_SCORE_TOPK,
         V26_QSA_SPARSE_PREFILL, V27_GDN_CHUNK, V27_GDN_PREP, V27_GDN_RECUR, V27_LMHEAD_TOPK32,
         V27_LMHEAD_V_BLOCKS, Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
         V27_KERNEL_ABI, qsa_indexer_cache_bytes, sync_suffix_drafter,
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
-        v27_gdn_recur_dv_tiles,
+        v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
+        V28_SHARED_DOWN_BF16_TC, V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16,
+        V28_GDN_RECUR, V28_GDN_RECUR_DIMS, V28_QSA_SCORE_TOPK_UNION, V28_QSA_UNION_PREFILL,
+        should_use_v28_shared_down, should_use_v28_w4a16_moe, should_use_v28_gdn, v28_moe_max_tiles,
+        v28_qsa_union_grid_x, v28_qsa_union_attn_grid,
         wave3c_profile_fields, concurrent_spec_k_drafts, kv_page_copy_plan_after_shared,
         l1_prefix_key, qsa_forward_plan, round_spec_k, concurrent_spec_suffix_tail,
         dirac_draft_rows, engram_verify_windows, gdn_conv_hist_layer_offset_bytes, qsa_max_tokens,
         resolve_prefill_chunk, l2_persist_transition, MAX_CONCURRENT_SPEC_SLOTS,
         prefill_slot_forces_dflash2, resolve_use_sm120,
         VerifyLayerStage, VERIFY_LAYER_PROFILE_EVENTS, sum_verify_layer_stages,
-        verify_layer_profile_line,
+        verify_layer_profile_line, SpecGraphAction, SpecGraphCache, SpecVerifyStage,
+        concurrent_spec_graph_key, concurrent_spec_verify_plan, CONCURRENT_SPEC_GRAPH_STAGES,
     };
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::ffi::{CString, c_char, c_int, c_void};
@@ -8934,7 +9276,7 @@ mod cuda_engine {
         FULL_ATTENTION_INTERVAL, HC_COUNT, HC_LOWRANK, HIDDEN_SIZE, HardwareProfile, KvCacheDType,
         NUM_EXPERTS, NUM_LAYERS, VOCAB_SIZE,
     };
-    use qwen4_kernels::backend::{CudaEvent, PdlLaunchAttrs, PinnedHostBuffer};
+    use qwen4_kernels::backend::{CudaEvent, CudaStream, PdlLaunchAttrs, PinnedHostBuffer};
     use qwen4_kernels::{
         CapturedGraph, ComputeBackend, CudaBackend, CudaFunction, DeviceBuffer, KernelError,
         L2PersistenceWindow, PtxModule, encode_fp8_e4m3, encode_nvfp4_e2m1,
@@ -9002,7 +9344,7 @@ mod cuda_engine {
         should_use_v9_gdn_wy_prefill, should_use_v9_moe_tc_prefill, should_use_v9_ple_prefill,
         should_use_v10_lmhead_topk_b2, should_use_v10_mtp_fc_add_hc_b1, should_use_v10_small_n_b2,
         should_use_v11_lmhead_topk_b4, should_use_v11_small_n_b4, sm120_gemv_split_k,
-        snapshot_is_compatible, v9_router_shared_grid_x, 
+        snapshot_is_compatible, snapshot_weights_match, v9_router_shared_grid_x, 
         v10_ssm_dual_bank_span, v10_ssm_dual_pool_total_bytes,
     };
     use crate::qwen4_sampler::{SamplingParams, TokenDistribution, TokenSampler};
@@ -10424,11 +10766,15 @@ mod cuda_engine {
         v27_fused_lmhead: bool,
         /// GDN prefill chunks of `>= 64` rows run the V27 chunk-16 TC kernels.
         v27_gdn_tc: bool,
+        /// V28 paths (already gated on `use_sm120` and the loaded kernels).
+        v28: V28Switches,
         /// One F32 holding the NVFP4 `lm_head` tensor scale (the V27 kernel reads it by pointer).
         lm_head_ts: Option<DeviceBuffer>,
         qsa: Option<QsaGpu>,
         /// Concurrent speculative rounds that verified `K = 12` rows per slot.
         suffix_k12_rounds: u64,
+        /// Concurrent speculative rounds that replayed captured verify graphs.
+        concurrent_spec_graph_hits: u64,
     }
 
     enum AttnGpu {
@@ -10946,6 +11292,8 @@ mod cuda_engine {
         v26: [Option<CudaFunction>; 8],
         /// V27 kernels in [`V27_KERNEL_ABI`] order.
         v27: [Option<CudaFunction>; 3],
+        /// V28 kernels in [`V28_KERNEL_ABI`] order.
+        v28: [Option<CudaFunction>; 7],
     }
 
     impl Kernels {
@@ -11250,6 +11598,7 @@ mod cuda_engine {
                 v25_multi_slot: V25_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v26: V26_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v27: V27_KERNEL_ABI.map(|(name, _)| opt(name)),
+                v28: V28_KERNEL_ABI.map(|(name, _)| opt(name)),
                 module,
             })
         }
@@ -11424,6 +11773,10 @@ mod cuda_engine {
 
         fn v27_loaded(&self) -> [bool; 3] {
             self.v27.each_ref().map(Option::is_some)
+        }
+
+        fn v28_loaded(&self) -> [bool; 7] {
+            self.v28.each_ref().map(Option::is_some)
         }
 
         /// The quantizer, tile planner and both W4A4 MoE GEMMs of V26.
@@ -13161,6 +13514,13 @@ mod cuda_engine {
         v27_ws_g: DeviceBuffer,        // [chunks16, 32, 16] f32
         v27_ws_solve: DeviceBuffer,    // [chunks16, 32, 16, 16] f32
         v27_ws_mqk: DeviceBuffer,      // [chunks16, 32, 16, 16] f32
+        // V28 16-row MoE tile plan (`v28_moe_tile_scratch_bytes`):
+        v28_tile_expert: DeviceBuffer, // [v28_max_tiles] i32
+        v28_tile_start: DeviceBuffer,  // [v28_max_tiles] i32
+        v28_tile_len: DeviceBuffer,    // [v28_max_tiles] i32
+        v28_num_tiles: DeviceBuffer,   // [1] i32
+        /// `v28_moe_max_tiles(max_b)`: capacity of the V28 tile plan buffers.
+        v28_max_tiles: usize,
         mm_embeds_buf: Option<DeviceBuffer>,
     }
 
@@ -13181,6 +13541,7 @@ mod cuda_engine {
             let pad4_kblocks = (8192usize / 16).div_ceil(4) * 4;
             let max_chunks = max_b.div_ceil(64).max(1);
             let chunks16 = max_b.div_ceil(V27_GDN_CHUNK).max(1);
+            let v28_max_tiles = v28_moe_max_tiles(max_b);
             Ok(Self {
                 max_b,
                 token_ids: f(max_b)?,
@@ -13329,6 +13690,11 @@ mod cuda_engine {
                 v27_ws_g: f(chunks16 * 32 * 16)?,
                 v27_ws_solve: f(chunks16 * 32 * 16 * 16)?,
                 v27_ws_mqk: f(chunks16 * 32 * 16 * 16)?,
+                v28_tile_expert: f(v28_max_tiles)?,
+                v28_tile_start: f(v28_max_tiles)?,
+                v28_tile_len: f(v28_max_tiles)?,
+                v28_num_tiles: f(1)?,
+                v28_max_tiles,
                 mm_embeds_buf: None,
             })
         }
@@ -14576,7 +14942,7 @@ mod cuda_engine {
         let max_tokens = max_tokens.div_ceil(QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS;
         let blocks = max_tokens / QSA_BLOCK_TOKENS;
         let full = layers.len();
-        let score_grid = (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID);
+        let score_grid = qsa_score_grid(sm_count);
         let raw = |bytes: usize, what: &str| {
             backend
                 .alloc_device_bytes_raw(bytes)
@@ -14826,6 +15192,8 @@ mod cuda_engine {
         w4a4_prefill_min_b: usize,
         /// `QWEN4_V27_GDN_TC` with both V27 GDN kernels loaded.
         v27_gdn_tc: bool,
+        /// V28 paths resolved at boot.
+        v28: V28Switches,
         /// Per-layer QSA indexer state, set by the single-stream prefill layer loop only.
         qsa: Option<QsaLayerCtx<'a>>,
         /// Stage marks of the one profiled concurrent verify forward
@@ -15005,6 +15373,29 @@ mod cuda_engine {
         // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
         // `qwen4_sm120_v27_lmhead_gdn.cuh` (count checked against `V27_KERNEL_ABI` above), with
         // device pointers sized for the launch grid.
+        unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
+    }
+
+    /// Launches V28 kernel `idx` of [`V28_KERNEL_ABI`] (PDL when enabled: every V28 kernel opens
+    /// with `pdl_wait_primary()`).
+    fn launch_v28(
+        k: &Kernels,
+        idx: usize,
+        dims: LaunchDims,
+        stream: *mut c_void,
+        use_pdl: bool,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let (name, n_args) = V28_KERNEL_ABI[idx];
+        let Some(func) = k.v28[idx].as_ref() else {
+            bail!("missing V28 kernel `{name}`");
+        };
+        if args.len() != n_args {
+            bail!("`{name}` takes {n_args} arguments, got {}", args.len());
+        }
+        // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
+        // `qwen4_sm120_v28_decode.cuh` / `qwen4_sm120_v28_prefill.cuh` (count checked against
+        // `V28_KERNEL_ABI` above), with device pointers sized for the launch grid.
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
@@ -17460,8 +17851,15 @@ mod cuda_engine {
     /// `x_in`, positions already in `qsa.positions`): `index_qk = x_in @ index_qk_proj^T`
     /// (`[B, 640]`), per-head GemmaRMSNorm + partial RoPE into `idx_q` and the layer's raw /
     /// 4-token pooled key caches, then (only when `qsa.sparse`) the exact top-512 block selection
-    /// the sparse attention reads.
-    fn dispatch_qsa_indexer(ctx: &DenseCtx<'_>, qsa: &QsaLayerCtx<'_>, s: &ScratchGpu, b: i32) -> Result<()> {
+    /// the sparse attention reads: one per 16-query tile under V28 (`[ceil(B / 16), 512]`), else
+    /// one per query (V26).
+    fn dispatch_qsa_indexer(
+        ctx: &DenseCtx<'_>,
+        qsa: &QsaLayerCtx<'_>,
+        s: &ScratchGpu,
+        b: i32,
+        start_pos: i32,
+    ) -> Result<()> {
         launch_dense(ctx, qsa.index_qk_proj, s.x_in.device_ptr(), qsa.qk, b)?;
         let mut p_qk = qsa.qk;
         let mut p_qn = qsa.q_norm.device_ptr();
@@ -17489,6 +17887,17 @@ mod cuda_engine {
         let mut p_sel = qsa.selected;
         let mut p_nsel = qsa.num_selected;
         let mut max_blocks = qsa.max_tokens / QSA_BLOCK_TOKENS as i32;
+        if ctx.v28.qsa_union {
+            let mut sp = start_pos;
+            return launch_v28(
+                ctx.k,
+                V28_QSA_SCORE_TOPK_UNION,
+                ((v28_qsa_union_grid_x(b, qsa.score_grid), 1, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_idx_q, p_pool, p_score, p_sel, p_nsel, sp, max_blocks, b_arg],
+            );
+        }
         let grid = (b as u32).min(qsa.score_grid);
         launch_v26(
             ctx.k,
@@ -17571,7 +17980,20 @@ mod cuda_engine {
             // Phase 2: QSA sparse attention over the indexer's top-512 blocks (single-stream
             // prefill past 2,048 tokens), Split-KV FP8 decode (saturates 170 SMs on long
             // sequences) or FP8 FlashAttention.
-            if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
+            if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse && ctx.v28.qsa_union) {
+                // V28 block-union attention over the indexer's per-16-query-tile selection.
+                let mut p_sel = qsa.selected;
+                let mut p_nsel = qsa.num_selected;
+                let (gx, gy, gz) = v28_qsa_union_attn_grid(b);
+                launch_v28(
+                    k,
+                    V28_QSA_UNION_PREFILL,
+                    ((gx, gy, gz), (128, 1, 1)),
+                    stream,
+                    ctx.use_pdl,
+                    &mut kernel_args![p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, sp, b_arg],
+                )?;
+            } else if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
                 let mut p_sel = qsa.selected;
                 let mut p_nsel = qsa.num_selected;
                 launch_v26(
@@ -19530,19 +19952,37 @@ mod cuda_engine {
                             num_chunks
                         ],
                     )?;
-                    launch_v27(
-                        k,
-                        V27_GDN_RECUR,
-                        ((32, dv_tiles, 1), (256, 1, 1)),
-                        stream,
-                        ctx.use_pdl,
-                        &mut kernel_args![
-                            p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_recur_nw, p_ssm, p_out,
-                            b_arg, num_chunks
-                        ],
-                    )?;
-                    if dv_tiles == 1 {
-                        v14_gdn_out_fp16 = Some(None);
+                    if should_use_v28_gdn(ctx.v28.gdn, has_gdn_norm, b) {
+                        // V28 full-warp recurrence (4 x 32 value columns per head, all 4 warps
+                        // on MMAs): raw `y` into `attn_out`, normalized by the `is_raw_gdn_out`
+                        // norm-gate path below.
+                        let mut p_raw_nw = 0u64;
+                        launch_v28(
+                            k,
+                            V28_GDN_RECUR,
+                            V28_GDN_RECUR_DIMS,
+                            stream,
+                            ctx.use_pdl,
+                            &mut kernel_args![
+                                p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_raw_nw, p_ssm, p_out,
+                                b_arg, num_chunks
+                            ],
+                        )?;
+                    } else {
+                        launch_v27(
+                            k,
+                            V27_GDN_RECUR,
+                            ((32, dv_tiles, 1), (256, 1, 1)),
+                            stream,
+                            ctx.use_pdl,
+                            &mut kernel_args![
+                                p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_recur_nw, p_ssm, p_out,
+                                b_arg, num_chunks
+                            ],
+                        )?;
+                        if dv_tiles == 1 {
+                            v14_gdn_out_fp16 = Some(None);
+                        }
                     }
                     true
                 } else if should_use_v9_gdn_wy_prefill(
@@ -19878,7 +20318,7 @@ mod cuda_engine {
                     dispatch_paged_attn_core_multi_slot(ctx, fa, s, paged, b)?;
                 } else {
                     if let Some(ref qsa) = ctx.qsa {
-                        dispatch_qsa_indexer(ctx, qsa, s, b)?;
+                        dispatch_qsa_indexer(ctx, qsa, s, b, start_pos)?;
                     }
                     dispatch_full_attn_core(
                         ctx,
@@ -20043,6 +20483,46 @@ mod cuda_engine {
             )?;
         }
         Ok(())
+    }
+
+    /// Prefill / verify `shared_down` through the V28 NVFP4 x BF16 Tensor Core GEMM in one launch
+    /// for any `m >= 2`: BF16 keeps the FP32 exponent, so SwiGLU spikes beyond FP16 range are
+    /// neither clipped nor rescaled. Returns `false` when not eligible (then V13 runs).
+    fn launch_v28_shared_down_bf16_tc(
+        ctx: &DenseCtx<'_>,
+        w: &DenseWeight,
+        x_ptr: u64,
+        y_ptr: u64,
+        m: i32,
+    ) -> Result<bool> {
+        let DenseWeight::Nvfp4 {
+            w: w_u8,
+            scales,
+            tensor_scale,
+            n,
+            k,
+            ..
+        } = w
+        else {
+            return Ok(false);
+        };
+        if !should_use_v28_shared_down(ctx.v28.shared_down, m, *n, *k) {
+            return Ok(false);
+        }
+        let mut p_w = w_u8.device_ptr();
+        let mut p_sc = scales.device_ptr();
+        let mut ts = *tensor_scale;
+        let (mut p_x, mut p_y) = (x_ptr, y_ptr);
+        let (mut m_arg, mut n_arg, mut k_arg) = (m, *n, *k);
+        launch_v28(
+            ctx.k,
+            V28_SHARED_DOWN_BF16_TC,
+            (((*n as u32).div_ceil(64), (m as u32).div_ceil(32), 1), (128, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![p_w, p_sc, ts, p_x, p_y, m_arg, n_arg, k_arg],
+        )?;
+        Ok(true)
     }
 
     /// Prefill `shared_down` through the V13 per-token-scale NVFP4 GEMM, one launch per tile of
@@ -20572,6 +21052,90 @@ mod cuda_engine {
     /// `sh_gate_scalar`): quantize `x_in` (K = 2048) -> group experts -> device tile plan ->
     /// W4A4 gate / up + SwiGLU into BF16 `moe_mid [B * 8, 512]` -> quantize it (K = 512) -> W4A4
     /// down into `moe_slot_out_bf` -> the deterministic 8-slot + shared reduce into `block_out`.
+    /// V28 W4A16 grouped routed MoE for `b > 8` rows (verify `C = 4..32` and prefill chunks below
+    /// the W4A4 threshold) on 16-row expert tiles: `x_in` F32 -> FP16, expert grouping, the
+    /// device-side 16-row tile plan, gate_up + SwiGLU (FP16 TC -> BF16 `moe_mid`), down (BF16 TC
+    /// -> BF16 `moe_slot_out_bf`) and the fixed-order 8-slot + shared reduce into `block_out`.
+    fn dispatch_moe_w4a16_v28_prefill(ctx: &DenseCtx<'_>, moe: &MoeGpu, s: &ScratchGpu, b: i32) -> Result<()> {
+        let k = ctx.k;
+        let (Some(group_fn), Some(reduce_fn)) =
+            (k.moe_group_experts_sm120.as_ref(), k.moe_reduce_8slots_shared_sm120.as_ref())
+        else {
+            bail!("V28 MoE needs `moe_group_experts_sm120` and `moe_reduce_8slots_shared_sm120`");
+        };
+        // `should_use_v28_w4a16_moe` already checked this bound against `s.v28_max_tiles`.
+        let max_tiles = v28_moe_max_tiles(b as usize);
+        if !launch_f32_to_fp16(ctx, s.x_in.device_ptr(), s.x_bf16_tmp.device_ptr(), b * HIDDEN_SIZE as i32)? {
+            bail!("V28 MoE needs `f32_to_fp16_vec`");
+        }
+        let mut p_ids = s.topk_ids.device_ptr();
+        let mut p_cnt = s.expert_counts.device_ptr();
+        let mut p_off = s.expert_offsets.device_ptr();
+        let mut p_srt = s.sorted_tok_slot.device_ptr();
+        let mut p_act = s.active_experts.device_ptr();
+        let mut b_arg = b;
+        // SAFETY: Kernel arguments match `moe_group_experts_sm120` (6 args): `[B, 8]` top-k ids
+        // into `[256]` counts / `[257]` offsets and `[B * 8]` sorted token-slots.
+        unsafe {
+            let mut args: [*mut c_void; 6] = kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, b_arg];
+            launch_pdl_if_supported(group_fn, (1, 1, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
+        }
+        let mut p_te = s.v28_tile_expert.device_ptr();
+        let mut p_tst = s.v28_tile_start.device_ptr();
+        let mut p_tl = s.v28_tile_len.device_ptr();
+        let mut p_nt = s.v28_num_tiles.device_ptr();
+        launch_v28(
+            k,
+            V28_MOE_PLAN_TILES_M16,
+            ((1, 1, 1), (256, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![p_cnt, p_off, p_te, p_tst, p_tl, p_nt],
+        )?;
+        let mut p_gu8 = moe.gate_u8.device_ptr();
+        let mut p_gsc = moe.gate_sc.device_ptr();
+        let mut p_gts = moe.gate_ts.device_ptr();
+        let mut p_uu8 = moe.up_u8.device_ptr();
+        let mut p_usc = moe.up_sc.device_ptr();
+        let mut p_uts = moe.up_ts.device_ptr();
+        let mut p_x_fp16 = s.x_bf16_tmp.device_ptr();
+        let mut p_mid = s.moe_mid.device_ptr();
+        launch_v28(
+            k,
+            V28_MOE_GATE_UP_W4A16,
+            ((8, max_tiles as u32, 1), (128, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![
+                p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_te, p_tst, p_tl, p_nt, p_srt, p_x_fp16,
+                p_mid
+            ],
+        )?;
+        let mut p_du8 = moe.down_u8.device_ptr();
+        let mut p_dsc = moe.down_sc.device_ptr();
+        let mut p_dts = moe.down_ts.device_ptr();
+        let mut p_w = s.topk_weights.device_ptr();
+        let mut p_slot_bf = s.moe_slot_out_bf.device_ptr();
+        launch_v28(
+            k,
+            V28_MOE_DOWN_W4A16,
+            ((32, max_tiles as u32, 1), (128, 1, 1)),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![p_du8, p_dsc, p_dts, p_te, p_tst, p_tl, p_nt, p_srt, p_w, p_mid, p_slot_bf],
+        )?;
+        let mut p_sho = s.sh_out.device_ptr();
+        let mut p_shg = s.sh_gate_scalar.device_ptr();
+        let mut p_out = s.block_out.device_ptr();
+        // SAFETY: Kernel arguments match `moe_reduce_8slots_shared_sm120` (5 args): `[B * 8,
+        // 2048]` BF16 slot outputs + shared expert into `[B, 2048]` F32 `block_out`.
+        unsafe {
+            let mut args: [*mut c_void; 5] = kernel_args![p_slot_bf, p_sho, p_shg, p_out, b_arg];
+            launch_pdl_if_supported(reduce_fn, (32, b as u32, 1), (64, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
+        }
+        Ok(())
+    }
+
     fn dispatch_moe_w4a4_prefill(ctx: &DenseCtx<'_>, moe: &MoeGpu, s: &ScratchGpu, b: i32) -> Result<()> {
         let k = ctx.k;
         let (Some(group_fn), Some(reduce_fn)) =
@@ -21412,6 +21976,13 @@ mod cuda_engine {
                 // truncating Qwen4's >65,504 SwiGLU spikes by ~400x!). Under V14 the shared down
                 // runs in F32 inside `moe_nvfp4_down_shared_reduce_v14_sm120` instead.
                 if !v14_moe_down
+                    && !launch_v28_shared_down_bf16_tc(
+                        ctx,
+                        &moe.shared_down_proj,
+                        s.sh_gate.device_ptr(),
+                        s.sh_out.device_ptr(),
+                        b,
+                    )?
                     && !launch_v13_shared_down_prefill(
                         ctx,
                         &moe.shared_down_proj,
@@ -21900,6 +22471,11 @@ mod cuda_engine {
                     && should_use_w4a4_prefill_moe(b, ctx.w4a4_prefill_min_b, ctx.use_sm120)
                 {
                     dispatch_moe_w4a4_prefill(ctx, moe, s, b)?;
+                } else if !shared_pre_gated
+                    && should_use_v28_w4a16_moe(ctx.v28.w4a16_moe, b, s.v28_max_tiles)
+                {
+                    // `ctx.v28.w4a16_moe` is false unless every kernel of the V28 path is loaded.
+                    dispatch_moe_w4a16_v28_prefill(ctx, moe, s, b)?;
                 } else if !shared_pre_gated
                     && should_use_v9_moe_tc_prefill(ctx.use_sm120, b, has_v9_moe_tc)
                     && let (Some(tc_gu_fn), Some(tc_dn_fn), Some(red_fn)) = (
@@ -22783,6 +23359,9 @@ mod cuda_engine {
         v14_chained_drafts: bool,
         /// `QWEN4_CONCURRENT_GRAPHS` (default on).
         concurrent_graphs_env: bool,
+        /// `QWEN4_CONCURRENT_SPEC_GRAPHS` (default on, needs CUDA graphs): captured verify
+        /// graphs for concurrent speculative rounds.
+        concurrent_spec_graphs_env: bool,
         /// FNV-1a of the `.q4bin` header, stamped into live-baked `.q4state` snapshots.
         weights_fingerprint: u64,
         /// DFlash2 drafter (`--dflash2-dir`), `None` keeps every V13 / V14.1 path unchanged.
@@ -22849,6 +23428,9 @@ mod cuda_engine {
         /// `QWEN4_PROFILE_VERIFY_LAYERS=1`: profiles the next concurrent verify forward's
         /// per-stage GPU time once, then drops to `None`.
         verify_layer_prof: Option<VerifyLayerProfiler>,
+        /// Non-blocking stream + event that run a speculative round's Engram lookup upload while
+        /// Layer 0 executes; `None` (creation failed) keeps the upload on the main stream.
+        spec_engram_overlap: Option<(CudaStream, CudaEvent)>,
         /// Wave 3C (V26 / V27) switches, QSA indexer and counters.
         wave3c: Wave3cState,
         /// Reused token buffer of the concurrent verify's Engram n-gram windows.
@@ -23102,6 +23684,15 @@ mod cuda_engine {
         /// Per-slot suffix drafter over the slot's prompt + accepted tokens (drafts 8..11 of a
         /// `K = 12` round), cleared on release.
         suffix_drafters: Vec<qwen4_cache::SuffixDrafter>,
+        /// Captured verify graphs per `(c, k, ple_active, w4a4_moe)` round shape.
+        spec_graphs: SpecGraphCache<SpecRoundGraphs>,
+    }
+
+    /// The [`CONCURRENT_SPEC_GRAPH_STAGES`] captured verify graphs of one round shape, plus the
+    /// host HC ping-pong state Layer 0 leaves (the later stages' kernel arguments depend on it).
+    struct SpecRoundGraphs {
+        stages: Vec<CapturedGraph>,
+        hc_after_l0: HcPingPongState,
     }
 
     impl ConcurrentSpecPool {
@@ -23191,6 +23782,7 @@ mod cuda_engine {
                 shortlist_ids,
                 shortlist_appendix: DynamicShortlistAppendix::new(base_shortlist),
                 suffix_drafters: (0..s).map(|_| qwen4_cache::SuffixDrafter::new()).collect(),
+                spec_graphs: SpecGraphCache::default(),
             })
         }
 
@@ -23521,6 +24113,7 @@ mod cuda_engine {
                 pos_t: &input.pos_t,
                 pos_h: &input.pos_h,
                 pos_w: &input.pos_w,
+                weights_fingerprint: engine.weights_fingerprint,
             };
             let bank = engine.tool_state_bank.as_mut()?;
             let tool_id = input.tool_hint.as_ref().map(|h| h.tool.as_tool_id());
@@ -23804,6 +24397,17 @@ mod cuda_engine {
             let resolved = config.resolve_runtime_settings(&hardware_profile);
             let mem_ops = CudaMemOps::load()?;
             let spec_stage_events = TimedEvents::new(&mem_ops, 4)?;
+            let spec_engram_overlap = match (backend.create_stream(), backend.create_event()) {
+                (Ok(stream), Ok(event)) => Some((stream, event)),
+                (stream, event) => {
+                    warn!(
+                        stream = ?stream.err(),
+                        event = ?event.err(),
+                        "no Engram overlap stream; speculative Engram uploads stay on the main stream"
+                    );
+                    None
+                }
+            };
             let verify_layer_prof = parse_default_off_env(
                 std::env::var("QWEN4_PROFILE_VERIFY_LAYERS").ok().as_deref(),
             )
@@ -24646,9 +25250,18 @@ mod cuda_engine {
                 },
                 v27_fused_lmhead,
                 v27_gdn_tc: wave3c_knobs.v27_gdn_tc && kernels.has_v27_gdn_tc(),
+                v28: V28Switches::resolve(
+                    &wave3c_knobs,
+                    kernels.v28_loaded(),
+                    use_sm120,
+                    kernels.moe_group_experts_sm120.is_some()
+                        && kernels.moe_reduce_8slots_shared_sm120.is_some()
+                        && kernels.f32_to_fp16_vec.is_some(),
+                ),
                 lm_head_ts,
                 qsa,
                 suffix_k12_rounds: 0,
+                concurrent_spec_graph_hits: 0,
             };
 
             // V10: Pin BOTH ping-pong SSM banks (60 MiB contiguous `ssm_pool_dual`) inside RTX 5090's
@@ -25006,6 +25619,9 @@ mod cuda_engine {
                 concurrent_graphs_env: parse_default_on_env(
                     std::env::var("QWEN4_CONCURRENT_GRAPHS").ok().as_deref(),
                 ),
+                concurrent_spec_graphs_env: parse_default_on_env(
+                    std::env::var("QWEN4_CONCURRENT_SPEC_GRAPHS").ok().as_deref(),
+                ),
                 weights_fingerprint,
                 dflash2,
                 cublaslt_min_b,
@@ -25038,6 +25654,7 @@ mod cuda_engine {
                 concurrent_spec_stats: ConcurrentSpecStats::default(),
                 spec_stage_events,
                 verify_layer_prof,
+                spec_engram_overlap,
                 wave3c,
                 engram_window_tokens: Vec::with_capacity(
                     MAX_CONCURRENT_SPEC_SLOTS * (qwen4_core::NGRAM_SIZE + CONCURRENT_SPEC_MAX_K),
@@ -25174,6 +25791,16 @@ mod cuda_engine {
                         .unwrap_or_default();
                     let mut uploaded = 0usize;
                     for (key, state) in snapshots {
+                        if !snapshot_weights_match(state.header(), self.weights_fingerprint) {
+                            warn!(
+                                tool = %key.tool_id,
+                                release = %key.release,
+                                stored = format_args!("{:#x}", state.header().weights_fingerprint),
+                                expected = format_args!("{:#x}", self.weights_fingerprint),
+                                "skipping .q4state baked from different weights"
+                            );
+                            continue;
+                        }
                         if state.header().kv_dtype == self.kv_cache_dtype
                             && state.header().prompt_token_len < self.config.max_seq_len
                             && self.ensure_tool_state_in_vram(&key, &state).is_ok()
@@ -26590,30 +27217,45 @@ mod cuda_engine {
             )
         }
 
-        /// Stage 3 of a speculative round: ONE 40-layer target forward over `B = c * 8` verify
-        /// rows (tokens in `spec.d_tokens`, mRoPE bases in `scratch.pos_*`, page tables and
-        /// pointer tables staged): embedding -> per layer HC read, V25 multi-slot GDN verify
-        /// (live SSM bank read-only, post-`K` state into the alt bank, conv / replay history
-        /// logged) or V25 paged attention verify (all `K` rows' FP8 K/V scattered), the same MoE
-        /// / dense path as prefill at `B` rows, DFlash2 taps captured at their layers into
-        /// `spec.dflash2_verify_taps` -> Layer-1 PLE verify after layer 0 -> final HC mix into
-        /// `scratch.x_in [B, 2048]`. Launch-only.
-        fn launch_concurrent_verify_forward(
+        /// Graph stage `g` of a speculative round's verify (see [`SpecVerifyStage::graph_stage`]):
+        /// `0` embed + Layer 0, `1` PLE + Layers 1..40 + final HC mix, `2` `lm_head` + stochastic
+        /// verify, `3` rollback. Launch-only; every kernel argument is a function of `(c, k_rows,
+        /// ple_active)` and `hc_state`, so a capture replays for any round of that shape. Returns
+        /// the HC ping-pong state the stage leaves.
+        fn launch_spec_graph_stage(
+            &self,
+            pool: &ConcurrentGpuPool,
+            spec: &ConcurrentSpecPool,
+            g: usize,
+            (c, k_rows): (usize, usize),
+            ple_active: bool,
+            hc_state: HcPingPongState,
+        ) -> Result<HcPingPongState> {
+            match g {
+                0 => self.launch_spec_verify_layer0(pool, spec, (c, k_rows), ple_active),
+                1 => self.launch_spec_verify_rest(pool, spec, (c, k_rows), ple_active, hc_state),
+                2 => self.launch_spec_lmhead_verify(spec, (c, k_rows)).map(|()| hc_state),
+                3 => self.launch_spec_rollback(pool, spec, (c, k_rows), ple_active).map(|()| hc_state),
+                _ => bail!("speculative verify has {CONCURRENT_SPEC_GRAPH_STAGES} graph stages, got {g}"),
+            }
+        }
+
+        /// Stage 3a of a speculative round: embedding of the `B = c * k_rows` verify tokens
+        /// (`spec.d_tokens`) into `hc_streams`, then Layer 0. Reads no Engram row, so the round's
+        /// Engram upload overlaps it. Launch-only.
+        fn launch_spec_verify_layer0(
             &self,
             pool: &ConcurrentGpuPool,
             spec: &ConcurrentSpecPool,
             (c, k_rows): (usize, usize),
             ple_active: bool,
-        ) -> Result<()> {
-            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
-            const LOG: usize = CONCURRENT_SPEC_REPLAY_ROWS;
+        ) -> Result<HcPingPongState> {
             let stream = self.backend.raw_stream();
             let b = c * k_rows;
-            let b_i32 = b as i32;
             let mut p_emb = self.embed_tokens.device_ptr();
             let mut p_tok = spec.d_tokens.device_ptr();
             let mut p_hc = self.scratch.hc_streams.device_ptr();
-            let mut b_arg = b_i32;
+            let mut b_arg = b as i32;
             // SAFETY: Kernel arguments match `embed_tokens_to_hc4` (`[B]` tokens -> `[B, 4, 2048]`).
             unsafe {
                 let mut args: [*mut c_void; 4] = kernel_args![p_emb, p_tok, p_hc, b_arg];
@@ -26623,108 +27265,136 @@ mod cuda_engine {
                 prof.start(stream)?;
             }
             let mut hc_state = HcPingPongState::primary();
-            let mut full_idx = 0usize;
-            for l in 0..self.layers.len() {
-                let next_hc = if l == 0 && ple_active {
-                    None
-                } else if l + 1 < self.layers.len() {
-                    Some(&self.layers[l + 1].attn_hc)
-                } else {
-                    Some(&self.final_hc)
-                };
-                let multi = match &self.layers[l].attn {
-                    AttnGpu::Linear(_) => {
-                        let lin = self.linear_layer_indices[l]
-                            .ok_or_else(|| anyhow!("layer {l} has no linear-state index"))?;
-                        MultiSlotLayer::GdnVerify(GdnVerifyLayer {
-                            conv_ptr_table: pool.conv_ptr_tables.device_ptr()
-                                + (lin * MAX_CONCURRENT_SLOTS * 8) as u64,
-                            ssm_live_table: spec.d_ssm_live_ptrs.device_ptr()
-                                + (lin * spec.spec_slots * 8) as u64,
-                            ssm_alt_table: spec.d_ssm_alt_ptrs.device_ptr()
-                                + (lin * spec.spec_slots * 8) as u64,
-                            // `[30, C, K + 3, 8192]` packed for this round's `c` and `k`: the
-                            // conv rollback indexes the same way.
-                            conv_hist: spec.gdn_conv_hist.device_ptr()
-                                + gdn_conv_hist_layer_offset_bytes(lin, c, k_rows) as u64,
-                            replay_kv: spec.gdn_replay_kv.device_ptr()
-                                + (lin * c * LOG * 48 * 128 * 2) as u64,
-                            replay_gb: spec.gdn_replay_gb.device_ptr() + (lin * c * LOG * 64 * 4) as u64,
-                            head_done: spec.head_done.device_ptr(),
-                            c: c as i32,
-                            k: k_rows as i32,
-                            max_log_steps: LOG as i32,
-                        })
-                    }
-                    AttnGpu::Full(_) => {
-                        let kv = &pool.kv_layers[full_idx];
-                        full_idx += 1;
-                        MultiSlotLayer::AttnVerify(AttnVerifyLayer {
-                            k_pages: kv.k_pages.device_ptr(),
-                            k_scales: kv.k_scales.device_ptr(),
-                            v_pages: kv.v_pages.device_ptr(),
-                            v_scales: kv.v_scales.device_ptr(),
-                            page_tables: pool.page_tables.device_ptr(),
-                            seq_lens: spec.d_base_pos.device_ptr(),
-                            max_pages_per_seq: pool.max_pages_per_seq as i32,
-                            c: c as i32,
-                            k: k_rows as i32,
-                        })
-                    }
-                };
-                let ctx = DenseCtx {
-                    multi_slot: Some(multi),
-                    dflash2_taps_bf16: spec.dflash2_verify_taps.device_ptr(),
-                    layer_prof: self.verify_layer_prof.as_ref(),
-                    ..self.dense_ctx()
-                };
-                dispatch_layer(&ctx, &self.layers[l], next_hc, &self.scratch, (b_i32, 0), None, &mut hc_state)?;
-                if l == 0
-                    && ple_active
-                    && let Some(ref ple) = self.ple_layer1
-                {
-                    debug_assert!(!hc_state.next_norm_down_done);
-                    let ctx = self.dense_ctx();
-                    let s = &self.scratch;
-                    launch_ple_projections(&ctx, ple, s, b_i32)?;
-                    let mut p_hc = s.hc_streams.device_ptr();
-                    let mut p_k = s.qkv_buf.device_ptr();
-                    let mut p_v = s.block_out.device_ptr();
-                    let mut p_nq = ple.norm_query.device_ptr();
-                    let mut p_nk = ple.norm_key.device_ptr();
-                    let mut p_nc = ple.norm_conv.device_ptr();
-                    let mut p_cw = ple.conv1d.device_ptr();
-                    let mut p_tbl = pool.ple_conv_ptrs.device_ptr();
-                    let mut p_hist = spec.ple_conv_hist.device_ptr();
-                    let mut eps = 1e-6f32;
-                    let (mut c_a, mut k_a) = (c as i32, k_rows as i32);
-                    launch_v25(
-                        &self.kernels,
-                        V25_PLE_VERIFY,
-                        ((4, c as u32, 1), (256, 1, 1)),
-                        stream,
-                        self.use_pdl,
-                        &mut kernel_args![p_hc, p_k, p_v, p_nq, p_nk, p_nc, p_cw, p_tbl, p_hist, eps, c_a, k_a],
-                    )?;
-                }
-            }
-            launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, b_i32, &mut hc_state)?;
-            Ok(())
+            self.launch_spec_verify_layer(pool, spec, (c, k_rows), ple_active, (0, 0), &mut hc_state)?;
+            Ok(hc_state)
         }
 
-        /// Stages 4 + 5.1 of a speculative round: batched `lm_head` Top-32 of the `c * 8` verify
-        /// rows, one lossless stochastic verify block per slot (`d_accepted_ids [c, 8]`,
-        /// `d_num_accepted [c]`), then the rollback of every slot's GDN SSM (replay into the alt
-        /// bank), GDN conv and PLE conv state to `num_accepted[c]`, read from the device: no
-        /// host sync between verify and rollback. Launch-only.
-        fn launch_spec_verify_and_rollback(
+        /// Stage 3b of a speculative round: the Layer-1 PLE over this round's Engram rows (after
+        /// Layer 0), Layers 1..40 and the final HC mix into `scratch.x_in [B, 2048]`.
+        /// Launch-only.
+        fn launch_spec_verify_rest(
             &self,
             pool: &ConcurrentGpuPool,
             spec: &ConcurrentSpecPool,
             (c, k_rows): (usize, usize),
             ple_active: bool,
+            mut hc_state: HcPingPongState,
+        ) -> Result<HcPingPongState> {
+            let stream = self.backend.raw_stream();
+            let b_i32 = (c * k_rows) as i32;
+            if ple_active && let Some(ref ple) = self.ple_layer1 {
+                debug_assert!(!hc_state.next_norm_down_done);
+                let ctx = self.dense_ctx();
+                let s = &self.scratch;
+                launch_ple_projections(&ctx, ple, s, b_i32)?;
+                let mut p_hc = s.hc_streams.device_ptr();
+                let mut p_k = s.qkv_buf.device_ptr();
+                let mut p_v = s.block_out.device_ptr();
+                let mut p_nq = ple.norm_query.device_ptr();
+                let mut p_nk = ple.norm_key.device_ptr();
+                let mut p_nc = ple.norm_conv.device_ptr();
+                let mut p_cw = ple.conv1d.device_ptr();
+                let mut p_tbl = pool.ple_conv_ptrs.device_ptr();
+                let mut p_hist = spec.ple_conv_hist.device_ptr();
+                let mut eps = 1e-6f32;
+                let (mut c_a, mut k_a) = (c as i32, k_rows as i32);
+                launch_v25(
+                    &self.kernels,
+                    V25_PLE_VERIFY,
+                    ((4, c as u32, 1), (256, 1, 1)),
+                    stream,
+                    self.use_pdl,
+                    &mut kernel_args![p_hc, p_k, p_v, p_nq, p_nk, p_nc, p_cw, p_tbl, p_hist, eps, c_a, k_a],
+                )?;
+            }
+            let mut full_idx = usize::from(matches!(self.layers[0].attn, AttnGpu::Full(_)));
+            for l in 1..self.layers.len() {
+                let is_full = matches!(self.layers[l].attn, AttnGpu::Full(_));
+                self.launch_spec_verify_layer(pool, spec, (c, k_rows), ple_active, (l, full_idx), &mut hc_state)?;
+                full_idx += usize::from(is_full);
+            }
+            launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, b_i32, &mut hc_state)?;
+            Ok(hc_state)
+        }
+
+        /// One verify layer `l` (`full_idx` = full-attention layers before it) over `B = c *
+        /// k_rows` rows: HC read, V25 multi-slot GDN verify (live SSM bank read-only, post-`K`
+        /// state into the alt bank, conv / replay history logged) or V25 paged attention verify
+        /// (all `K` rows' FP8 K/V scattered), the same MoE / dense path as prefill at `B` rows,
+        /// DFlash2 taps captured at their layers into `spec.dflash2_verify_taps`. Launch-only.
+        fn launch_spec_verify_layer(
+            &self,
+            pool: &ConcurrentGpuPool,
+            spec: &ConcurrentSpecPool,
+            (c, k_rows): (usize, usize),
+            ple_active: bool,
+            (l, full_idx): (usize, usize),
+            hc_state: &mut HcPingPongState,
         ) -> Result<()> {
             use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            const LOG: usize = CONCURRENT_SPEC_REPLAY_ROWS;
+            let b_i32 = (c * k_rows) as i32;
+            // The Layer-1 PLE runs between Layer 0 and Layer 1, so Layer 0 skips the fused
+            // next-layer HC read.
+            let next_hc = if l == 0 && ple_active {
+                None
+            } else if l + 1 < self.layers.len() {
+                Some(&self.layers[l + 1].attn_hc)
+            } else {
+                Some(&self.final_hc)
+            };
+            let multi = match &self.layers[l].attn {
+                AttnGpu::Linear(_) => {
+                    let lin = self.linear_layer_indices[l]
+                        .ok_or_else(|| anyhow!("layer {l} has no linear-state index"))?;
+                    MultiSlotLayer::GdnVerify(GdnVerifyLayer {
+                        conv_ptr_table: pool.conv_ptr_tables.device_ptr()
+                            + (lin * MAX_CONCURRENT_SLOTS * 8) as u64,
+                        ssm_live_table: spec.d_ssm_live_ptrs.device_ptr()
+                            + (lin * spec.spec_slots * 8) as u64,
+                        ssm_alt_table: spec.d_ssm_alt_ptrs.device_ptr()
+                            + (lin * spec.spec_slots * 8) as u64,
+                        // `[30, C, K + 3, 8192]` packed for this round's `c` and `k`: the
+                        // conv rollback indexes the same way.
+                        conv_hist: spec.gdn_conv_hist.device_ptr()
+                            + gdn_conv_hist_layer_offset_bytes(lin, c, k_rows) as u64,
+                        replay_kv: spec.gdn_replay_kv.device_ptr()
+                            + (lin * c * LOG * 48 * 128 * 2) as u64,
+                        replay_gb: spec.gdn_replay_gb.device_ptr() + (lin * c * LOG * 64 * 4) as u64,
+                        head_done: spec.head_done.device_ptr(),
+                        c: c as i32,
+                        k: k_rows as i32,
+                        max_log_steps: LOG as i32,
+                    })
+                }
+                AttnGpu::Full(_) => {
+                    let kv = &pool.kv_layers[full_idx];
+                    MultiSlotLayer::AttnVerify(AttnVerifyLayer {
+                        k_pages: kv.k_pages.device_ptr(),
+                        k_scales: kv.k_scales.device_ptr(),
+                        v_pages: kv.v_pages.device_ptr(),
+                        v_scales: kv.v_scales.device_ptr(),
+                        page_tables: pool.page_tables.device_ptr(),
+                        seq_lens: spec.d_base_pos.device_ptr(),
+                        max_pages_per_seq: pool.max_pages_per_seq as i32,
+                        c: c as i32,
+                        k: k_rows as i32,
+                    })
+                }
+            };
+            let ctx = DenseCtx {
+                multi_slot: Some(multi),
+                dflash2_taps_bf16: spec.dflash2_verify_taps.device_ptr(),
+                layer_prof: self.verify_layer_prof.as_ref(),
+                ..self.dense_ctx()
+            };
+            dispatch_layer(&ctx, &self.layers[l], next_hc, &self.scratch, (b_i32, 0), None, hc_state)
+        }
+
+        /// Stage 4 of a speculative round: batched `lm_head` Top-32 of the `c * k` verify rows,
+        /// then one lossless stochastic verify block per slot (`d_accepted_ids [c, k]`,
+        /// `d_num_accepted [c]`). Launch-only.
+        fn launch_spec_lmhead_verify(&self, spec: &ConcurrentSpecPool, (c, k_rows): (usize, usize)) -> Result<()> {
             let stream = self.backend.raw_stream();
             let k = &self.kernels;
             if !self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c * k_rows)? {
@@ -26765,9 +27435,24 @@ mod cuda_engine {
                     p_pv, p_pi, np, ptk, p_sf32, p_ru32, p_dtok, p_dids, p_dprobs, p_dlens, p_acc,
                     p_num, c_a, k_a, kd, dstride, astride
                 ],
-            )?;
-            self.spec_stage_events.record(SPEC_EV_AFTER_LMHEAD, stream)?;
+            )
+        }
 
+        /// Stage 5.1 of a speculative round: rollback of every slot's GDN SSM (replay into the
+        /// alt bank), GDN conv and PLE conv state to `num_accepted[c]`, read from the device: no
+        /// host sync between verify and rollback. Launch-only.
+        fn launch_spec_rollback(
+            &self,
+            pool: &ConcurrentGpuPool,
+            spec: &ConcurrentSpecPool,
+            (c, k_rows): (usize, usize),
+            ple_active: bool,
+        ) -> Result<()> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            let stream = self.backend.raw_stream();
+            let k = &self.kernels;
+            let mut p_num = spec.d_num_accepted.device_ptr();
+            let (mut c_a, mut k_a) = (c as i32, k_rows as i32);
             let mut p_live = spec.d_ssm_live_ptrs.device_ptr();
             let mut p_alt = spec.d_ssm_alt_ptrs.device_ptr();
             let mut p_rkv = spec.gdn_replay_kv.device_ptr();
@@ -26807,7 +27492,32 @@ mod cuda_engine {
                     &mut kernel_args![p_phist, p_ple, p_num, channels, c_a, k_a],
                 )?;
             }
-            self.spec_stage_events.record(SPEC_EV_AFTER_ROLLBACK, stream)
+            Ok(())
+        }
+
+        /// The round's Engram rows on `stream`: row `c * k + j`'s n-gram window is the slot's last
+        /// 3 history tokens (ending with the anchor) then drafts `0..j`, in the reused
+        /// `engram_window_tokens` buffer. Returns the host milliseconds spent.
+        fn upload_spec_engram_rows(
+            &mut self,
+            rows: &[DecodeRow<'_>],
+            drafts: &[i32],
+            k: usize,
+            stream: *mut c_void,
+        ) -> Result<f64> {
+            let t_engram = Instant::now();
+            let row_histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
+            let mut windows = std::mem::take(&mut self.engram_window_tokens);
+            let ranges = engram_verify_windows(&row_histories, drafts, k, &mut windows);
+            let histories: Vec<&[i32]> = ranges.iter().map(|r| &windows[r.clone()]).collect();
+            if let Some(ref rt) = self.ssd_engram {
+                let (prefetch, _) = self.engram_lookup_io(histories.len());
+                prefetch_engram_rows(rt, prefetch, &histories);
+            }
+            let uploaded = self.upload_engram_rows_on_stream(&histories, stream);
+            self.engram_window_tokens = windows;
+            uploaded?;
+            Ok(t_engram.elapsed().as_secs_f64() * 1e3)
         }
 
         /// Batched DFlash2 context ingest: compacts the tap rows of `runs` (`(src_row, dst_row,
@@ -27076,30 +27786,134 @@ mod cuda_engine {
                 .memcpy_htod_async(spec.d_tokens.device_ptr(), i32_slice_as_bytes(&tokens), stream)?;
             let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
 
-            let t_engram = Instant::now();
-            if ple_active {
-                // Row c * k + j's n-gram window: the slot's last 3 history tokens (ending with the
-                // anchor) then drafts 0..j, in the reused `engram_window_tokens` buffer.
-                let row_histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
-                let mut windows = std::mem::take(&mut self.engram_window_tokens);
-                let ranges = engram_verify_windows(&row_histories, &drafts, k, &mut windows);
-                let histories: Vec<&[i32]> = ranges.iter().map(|r| &windows[r.clone()]).collect();
-                if let Some(ref rt) = self.ssd_engram {
-                    let (prefetch, _) = self.engram_lookup_io(histories.len());
-                    prefetch_engram_rows(rt, prefetch, &histories);
-                }
-                let uploaded = self.upload_engram_rows(&histories);
-                self.engram_window_tokens = windows;
-                uploaded?;
-            }
-            let engram_host_ms = t_engram.elapsed().as_secs_f64() * 1e3;
-            let Some(spec) = pool.spec.as_ref() else {
-                bail!("concurrent speculative step without a speculative pool");
+            // Stages 3-5.1: embed + Layer 0, the Engram upload overlapping Layer 0, PLE + Layers
+            // 1..40, `lm_head` + verify, rollback, as captured graphs once this round shape ran
+            // eagerly (see `concurrent_spec_verify_plan`, `SpecGraphCache`).
+            let w4a4_moe = should_use_w4a4_prefill_moe(
+                (c * k) as i32,
+                self.wave3c.w4a4_prefill_min_b,
+                self.use_sm120,
+            );
+            let graph_key = concurrent_spec_graph_key(c, k, ple_active, w4a4_moe);
+            let action = {
+                let Some(spec) = pool.spec.as_mut() else {
+                    bail!("concurrent speculative step without a speculative pool");
+                };
+                spec.spec_graphs.action(
+                    graph_key,
+                    self.concurrent_spec_graphs_env,
+                    self.use_cuda_graphs,
+                    self.verify_layer_prof.is_some(),
+                )
             };
-            self.spec_stage_events.record(SPEC_EV_BEFORE_VERIFY, stream)?;
-            self.launch_concurrent_verify_forward(pool, spec, (c, k), ple_active)?;
-            self.spec_stage_events.record(SPEC_EV_AFTER_FORWARD, stream)?;
-            self.launch_spec_verify_and_rollback(pool, spec, (c, k), ple_active)?;
+            let side_stream = self.spec_engram_overlap.as_ref().map(|(s, _)| s.raw());
+            let mut captured: Vec<CapturedGraph> = Vec::with_capacity(CONCURRENT_SPEC_GRAPH_STAGES);
+            let mut capture_ok = action == SpecGraphAction::Capture;
+            let mut hc_state = HcPingPongState::primary();
+            let mut hc_after_l0 = hc_state;
+            let mut engram_host_ms = 0.0;
+            for stage in concurrent_spec_verify_plan(ple_active, side_stream.is_some()) {
+                match stage {
+                    SpecVerifyStage::RecordBeforeVerify => {
+                        self.spec_stage_events.record(SPEC_EV_BEFORE_VERIFY, stream)?;
+                    }
+                    SpecVerifyStage::EngramUploadMain => {
+                        engram_host_ms = self.upload_spec_engram_rows(rows, &drafts, k, stream)?;
+                    }
+                    SpecVerifyStage::EngramUploadSide => {
+                        let Some(side) = side_stream else {
+                            bail!("Engram overlap stage without an Engram stream");
+                        };
+                        engram_host_ms = self.upload_spec_engram_rows(rows, &drafts, k, side)?;
+                        let Some((_, ev)) = self.spec_engram_overlap.as_ref() else {
+                            bail!("Engram overlap stage without an Engram event");
+                        };
+                        // SAFETY: `side` is the live Engram stream in this context.
+                        unsafe { ev.record_on_raw(side)? };
+                    }
+                    SpecVerifyStage::WaitEngram => {
+                        let Some((_, ev)) = self.spec_engram_overlap.as_ref() else {
+                            bail!("Engram wait stage without an Engram event");
+                        };
+                        // SAFETY: `stream` is the engine's live main stream in this context.
+                        unsafe { ev.wait_on_raw_stream(stream)? };
+                    }
+                    SpecVerifyStage::VerifyLayer0
+                    | SpecVerifyStage::VerifyRest
+                    | SpecVerifyStage::LmHeadVerify
+                    | SpecVerifyStage::Rollback => {
+                        let Some(g) = stage.graph_stage() else {
+                            bail!("{stage:?} is not a graph stage");
+                        };
+                        let Some(spec) = pool.spec.as_ref() else {
+                            bail!("concurrent speculative step without a speculative pool");
+                        };
+                        let replay = match action {
+                            SpecGraphAction::Replay => spec.spec_graphs.get(graph_key),
+                            _ => None,
+                        };
+                        if let Some(graphs) = replay {
+                            graphs.stages[g].launch_on(&self.backend)?;
+                            if g == 0 {
+                                hc_state = graphs.hc_after_l0;
+                            }
+                        } else if capture_ok {
+                            let launched = match self.backend.begin_graph_capture() {
+                                Ok(()) => self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state),
+                                Err(err) => Err(anyhow!("begin graph capture: {err}")),
+                            };
+                            let graph = self.backend.end_graph_capture();
+                            match (launched, graph) {
+                                (Ok(next), Ok(graph)) => {
+                                    graph.launch_on(&self.backend)?;
+                                    captured.push(graph);
+                                    hc_state = next;
+                                }
+                                (launched, graph) => {
+                                    warn!(
+                                        c,
+                                        k,
+                                        stage = g,
+                                        capture = ?launched.err(),
+                                        instantiate = ?graph.err(),
+                                        "concurrent speculative graph capture failed; shape stays eager"
+                                    );
+                                    capture_ok = false;
+                                    hc_state =
+                                        self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state)?;
+                                }
+                            }
+                        } else {
+                            hc_state = self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state)?;
+                        }
+                        if g == 0 {
+                            hc_after_l0 = hc_state;
+                        }
+                    }
+                    SpecVerifyStage::RecordAfterForward => {
+                        self.spec_stage_events.record(SPEC_EV_AFTER_FORWARD, stream)?;
+                    }
+                    SpecVerifyStage::RecordAfterLmhead => {
+                        self.spec_stage_events.record(SPEC_EV_AFTER_LMHEAD, stream)?;
+                    }
+                    SpecVerifyStage::RecordAfterRollback => {
+                        self.spec_stage_events.record(SPEC_EV_AFTER_ROLLBACK, stream)?;
+                    }
+                }
+            }
+            match action {
+                SpecGraphAction::Replay => self.wave3c.concurrent_spec_graph_hits += 1,
+                SpecGraphAction::Capture => {
+                    if let Some(spec) = pool.spec.as_mut() {
+                        if capture_ok && captured.len() == CONCURRENT_SPEC_GRAPH_STAGES {
+                            spec.spec_graphs.insert(graph_key, SpecRoundGraphs { stages: captured, hc_after_l0 });
+                        } else {
+                            spec.spec_graphs.mark_failed(graph_key);
+                        }
+                    }
+                }
+                SpecGraphAction::Eager => {}
+            }
 
             // 5.2 + 5.3: flip every slot's bank (the alt bank now holds the committed state),
             // then the 1,152-byte accept readback.
@@ -28553,6 +29367,7 @@ mod cuda_engine {
                 sm_grid: self.sm_grid,
                 w4a4_prefill_min_b: self.wave3c.w4a4_prefill_min_b,
                 v27_gdn_tc: self.wave3c.v27_gdn_tc,
+                v28: self.wave3c.v28,
                 qsa: None,
                 layer_prof: None,
             }
@@ -30257,10 +31072,15 @@ mod cuda_engine {
         /// Looks up one SSD Engram row per history (`histories[r]` ends with row `r`'s token) and
         /// leaves them as F32 in `scratch.ple_engram_in` (`[rows, 2048]`), stream-ordered.
         fn upload_engram_rows(&mut self, histories: &[&[i32]]) -> Result<()> {
+            self.upload_engram_rows_on_stream(histories, self.backend.raw_stream())
+        }
+
+        /// [`Self::upload_engram_rows`] on `stream`. Writes only `scratch.ple_engram_fp8` and
+        /// `scratch.ple_engram_in`.
+        fn upload_engram_rows_on_stream(&mut self, histories: &[&[i32]], stream: *mut c_void) -> Result<()> {
             let Some(rt) = self.ssd_engram.clone() else {
                 return Ok(());
             };
-            let stream = self.backend.raw_stream();
             let needed = histories.len() * HIDDEN_SIZE;
             if let Some(ref deq_fn) = self.kernels.dequant_fp8_engram_to_f32 {
                 let _ = rt.lookup_batch_fp8(histories, &mut self.host_engram_fp8[..needed]);
@@ -32506,6 +33326,7 @@ mod cuda_engine {
                 pos_t: &input.pos_t,
                 pos_h: &input.pos_h,
                 pos_w: &input.pos_w,
+                weights_fingerprint: self.weights_fingerprint,
             };
             let matched_state = if let Some(ref mut bank) = self.tool_state_bank {
                 let tool_id = input.tool_hint.as_ref().map(|h| h.tool.as_tool_id());
@@ -33798,6 +34619,8 @@ mod cuda_engine {
                     w4a4_prefill_min_b: self.wave3c.w4a4_prefill_min_b,
                     v27_fused_lmhead_enabled: self.wave3c.v27_fused_lmhead,
                     v27_gdn_tc_enabled: self.use_sm120 && self.wave3c.v27_gdn_tc,
+                    v28_loaded: self.kernels.v28_loaded(),
+                    v28_enabled: self.wave3c.v28,
                     shared_prefix_pages_saved: scheduler
                         .map_or(0, ConcurrentScheduler::shared_prefix_pages_saved),
                     shared_prefix_pages_saved_peak: scheduler
@@ -33808,6 +34631,9 @@ mod cuda_engine {
                     interleaved_prefill_admissions: scheduler
                         .map_or(0, ConcurrentScheduler::interleaved_prefill_admissions),
                     cublaslt_fallbacks: CUBLASLT_FALLBACKS.load(Ordering::Relaxed),
+                    concurrent_spec_graphs_enabled: self.concurrent_spec_graphs_env
+                        && self.use_cuda_graphs,
+                    concurrent_spec_graph_hits: self.wave3c.concurrent_spec_graph_hits,
                 });
                 if let Some(out) = profile.as_object_mut() {
                     for extra in [scaling, v25_fields, spec_fields, wave3c_fields] {
@@ -36475,6 +37301,7 @@ mod tests {
                 pos_t: &pos,
                 pos_h: &pos,
                 pos_w: &pos,
+                weights_fingerprint: 0,
             },
         ));
         // But accepted when MTP is disabled.
@@ -36489,6 +37316,7 @@ mod tests {
                 pos_t: &pos,
                 pos_h: &pos,
                 pos_w: &pos,
+                weights_fingerprint: 0,
             },
         ));
 
@@ -36505,6 +37333,7 @@ mod tests {
                 pos_t: &pos,
                 pos_h: &pos,
                 pos_w: &pos,
+                weights_fingerprint: 0,
             },
         ));
 
@@ -36521,6 +37350,7 @@ mod tests {
                 pos_t: &pos,
                 pos_h: &pos,
                 pos_w: &pos,
+                weights_fingerprint: 0,
             },
         ));
 
@@ -36537,6 +37367,7 @@ mod tests {
                 pos_t: &pos,
                 pos_h: &pos,
                 pos_w: &pos,
+                weights_fingerprint: 0,
             },
         ));
     }
@@ -38707,6 +39538,7 @@ mod tests {
         let allowed = [
             "launch_dense_no_w4a4(",
             "launch_v13_shared_down_prefill(",
+            "launch_v28_shared_down_bf16_tc(",
             "DenseWeight::Nvfp4 {",
             "matches!(",
         ];
@@ -39448,6 +40280,7 @@ mod tests {
             pos_t: &pos_t,
             pos_h: &pos_h,
             pos_w: &pos_h,
+            weights_fingerprint: 0,
         };
         let good = hdr(KvCacheDType::FP8E4M3, true);
         assert!(!snapshot_is_compatible(&good, &ctx(KvCacheDType::FP8E4M3, true, false)));
@@ -44116,6 +44949,10 @@ mod tests {
             suffix_k12_rounds: 7,
             interleaved_prefill_admissions: 3,
             cublaslt_fallbacks: 5,
+            concurrent_spec_graphs_enabled: false,
+            concurrent_spec_graph_hits: 0,
+            v28_loaded: [false; 7],
+            v28_enabled: V28Switches::default(),
         };
         let f = wave3c_profile_fields(&p);
         assert_eq!(f["v26_kernels_loaded"], 7);
@@ -44146,6 +44983,10 @@ mod tests {
                 qsa_max_seq_len: None,
                 v27_fused_lmhead: true,
                 v27_gdn_tc: true,
+                v28_shared_down: true,
+                v28_w4a16_moe: true,
+                v28_gdn: true,
+                v28_qsa_union: true,
             }
         );
         let env: HashMap<&str, &str> = HashMap::from([
@@ -44190,6 +45031,252 @@ mod tests {
         assert!(!should_use_v27_gdn_tc(1024, true, true));
     }
 
+    // ========================================================================================
+    // V28 (Wave 4A): BF16 TC shared_down, M = 16 W4A16 routed MoE, full-warp GDN recurrence,
+    // block-union QSA sparse prefill.
+    // ========================================================================================
+
+    #[test]
+    fn v28_kernel_abi_matches_cuh_headers() {
+        let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
+            abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+        };
+        let mut v28 = wave3c_cuh_kernel_arg_counts(include_str!(
+            "../../qwen4-kernels/kernels/qwen4_sm120_v28_decode.cuh"
+        ));
+        v28.extend(wave3c_cuh_kernel_arg_counts(include_str!(
+            "../../qwen4-kernels/kernels/qwen4_sm120_v28_prefill.cuh"
+        )));
+        assert_eq!(v28, owned(&V28_KERNEL_ABI));
+        assert_eq!(V28_KERNEL_ABI[V28_SHARED_DOWN_BF16_TC], ("nvfp4_gemm_bf16_tc_v28_sm120", 8));
+        assert_eq!(V28_KERNEL_ABI[V28_MOE_PLAN_TILES_M16], ("moe_plan_tiles_m16_v28_sm120", 6));
+        assert_eq!(
+            V28_KERNEL_ABI[V28_MOE_GATE_UP_W4A16],
+            ("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120", 13)
+        );
+        assert_eq!(V28_KERNEL_ABI[V28_MOE_DOWN_W4A16], ("moe_nvfp4_down_w4a16_v28_sm120", 11));
+        assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR], ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12));
+        assert_eq!(
+            V28_KERNEL_ABI[V28_QSA_SCORE_TOPK_UNION],
+            ("qsa_indexer_score_topk_union_v28_sm120", 8)
+        );
+        assert_eq!(
+            V28_KERNEL_ABI[V28_QSA_UNION_PREFILL],
+            ("full_attn_flash_fp8_qsa_union_prefill_v28_sm120", 11)
+        );
+        // Drop-in ABIs: the V28 GDN recurrence and union attention take V27's / V26's arguments.
+        assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR].1, V27_KERNEL_ABI[V27_GDN_RECUR].1);
+        assert_eq!(V28_KERNEL_ABI[V28_QSA_UNION_PREFILL].1, V26_KERNEL_ABI[V26_QSA_SPARSE_PREFILL].1);
+        // The header's launch contract: (32, 4, 1) x (128, 1, 1), anything else returns early.
+        assert_eq!(V28_GDN_RECUR_DIMS, ((32, 4, 1), (128, 1, 1)));
+        // Header tile sizes.
+        let decode = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v28_decode.cuh");
+        let prefill = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v28_prefill.cuh");
+        assert!(decode.contains(&format!("#define V28_MOE_BM {V28_MOE_TILE_ROWS}")));
+        assert!(prefill.contains(&format!("#define V28_QT {V28_QSA_QUERY_TILE}")));
+        // `qwen4_sm120.cu` compiles both headers into the cubin the engine loads.
+        let cu = include_str!("../../qwen4-kernels/kernels/qwen4_sm120.cu");
+        assert!(cu.contains("#include \"qwen4_sm120_v28_decode.cuh\""));
+        assert!(cu.contains("#include \"qwen4_sm120_v28_prefill.cuh\""));
+    }
+
+    #[test]
+    fn v28_knobs_default_on_and_env_disables_cleanly() {
+        let none = Wave3cKnobs::from_lookup(|_| None);
+        assert!(none.v28_shared_down && none.v28_w4a16_moe && none.v28_gdn && none.v28_qsa_union);
+        for off in ["0", "off", "false"] {
+            let env: HashMap<&str, &str> = HashMap::from([
+                ("QWEN4_V28_SHARED_DOWN", off),
+                ("QWEN4_V28_W4A16_MOE", off),
+                ("QWEN4_V28_GDN", off),
+                ("QWEN4_V28_QSA_UNION", off),
+            ]);
+            let k = Wave3cKnobs::from_lookup(|key| env.get(key).map(|v| v.to_string()));
+            assert!(!k.v28_shared_down && !k.v28_w4a16_moe && !k.v28_gdn && !k.v28_qsa_union, "{off}");
+            // V28 switches never touch the V26 / V27 ones.
+            assert!(k.qsa_sparse && k.v27_gdn_tc && k.v27_fused_lmhead);
+            assert_eq!(k.w4a4_prefill_min_b, DEFAULT_W4A4_PREFILL_MIN_B);
+        }
+        // Each env var disables exactly its own path.
+        let only_gdn_off = Wave3cKnobs::from_lookup(|k| (k == "QWEN4_V28_GDN").then(|| "0".to_string()));
+        assert!(only_gdn_off.v28_shared_down && only_gdn_off.v28_w4a16_moe && only_gdn_off.v28_qsa_union);
+        assert!(!only_gdn_off.v28_gdn);
+
+        // Resolution against the loaded kernels and `use_sm120`.
+        let all = [true; 7];
+        let on = V28Switches::resolve(&none, all, true, true);
+        assert_eq!(on, V28Switches { shared_down: true, w4a16_moe: true, gdn: true, qsa_union: true });
+        assert_eq!(V28Switches::resolve(&none, all, false, true), V28Switches::default());
+        let mut no_down = all;
+        no_down[V28_MOE_DOWN_W4A16] = false;
+        let r = V28Switches::resolve(&none, no_down, true, true);
+        assert!(!r.w4a16_moe && r.shared_down && r.gdn && r.qsa_union);
+        assert!(!V28Switches::resolve(&none, all, true, false).w4a16_moe, "needs group / reduce / f32->fp16");
+        let mut no_union = all;
+        no_union[V28_QSA_SCORE_TOPK_UNION] = false;
+        assert!(!V28Switches::resolve(&none, no_union, true, true).qsa_union);
+        let mut no_gemm = all;
+        no_gemm[V28_SHARED_DOWN_BF16_TC] = false;
+        assert!(!V28Switches::resolve(&none, no_gemm, true, true).shared_down);
+        let mut no_gdn = all;
+        no_gdn[V28_GDN_RECUR] = false;
+        assert!(!V28Switches::resolve(&none, no_gdn, true, true).gdn);
+        let off_env: HashMap<&str, &str> = HashMap::from([("QWEN4_V28_SHARED_DOWN", "0")]);
+        let k = Wave3cKnobs::from_lookup(|key| off_env.get(key).map(|v| v.to_string()));
+        assert_eq!(
+            V28Switches::resolve(&k, all, true, true),
+            V28Switches { shared_down: false, ..on }
+        );
+
+        // Per-launch predicates.
+        assert!(should_use_v28_shared_down(true, 2, 2048, 512));
+        assert!(should_use_v28_shared_down(true, 8192, 2048, 512), "no 1024-row cap");
+        assert!(!should_use_v28_shared_down(true, 1, 2048, 512), "decode keeps its fused path");
+        assert!(!should_use_v28_shared_down(false, 64, 2048, 512));
+        assert!(!should_use_v28_shared_down(true, 64, 2040, 512), "N % 16");
+        assert!(!should_use_v28_shared_down(true, 64, 2048, 544), "K % 64");
+        assert!(should_use_v28_gdn(true, true, 64));
+        assert!(!should_use_v28_gdn(true, true, 63));
+        assert!(!should_use_v28_gdn(false, true, 1024));
+        assert!(!should_use_v28_gdn(true, false, 1024), "raw y needs the RMSNorm gate after it");
+
+        // Profile fields.
+        let mut loaded = [true; 7];
+        loaded[V28_QSA_UNION_PREFILL] = false;
+        let f = wave3c_profile_fields(&Wave3cProfile {
+            v28_loaded: loaded,
+            v28_enabled: V28Switches { shared_down: true, w4a16_moe: false, gdn: true, qsa_union: false },
+            ..Wave3cProfile::default()
+        });
+        assert_eq!(f["v28_kernels_loaded"], 6);
+        assert_eq!(f["v28_kernels_total"], 7);
+        assert_eq!(f["v28_shared_down_enabled"], true);
+        assert_eq!(f["v28_w4a16_moe_enabled"], false);
+        assert_eq!(f["v28_gdn_enabled"], true);
+        assert_eq!(f["v28_qsa_union_enabled"], false);
+    }
+
+    #[test]
+    fn v28_m16_moe_max_tiles_fits_scratch_budget_for_all_verify_and_prefill_batches() {
+        // The header's bound: (8 B + 15 min(256, 8 B) + 15) / 16.
+        assert_eq!(v28_moe_max_tiles(9), 72, "(72 + 15 x 72 + 15) / 16");
+        assert_eq!(v28_moe_max_tiles(32), 256, "(256 + 15 x 256 + 15) / 16");
+        assert_eq!(v28_moe_max_tiles(384), 432, "C = 32 x K = 12 verify");
+        assert_eq!(v28_moe_max_tiles(1023), 752);
+        assert_eq!(v28_moe_max_tiles(2048), 1264);
+        // Worst cases of sum_e ceil(c_e / 16) never exceed it: every active expert one row past
+        // a tile boundary, or the rows spread as evenly as possible.
+        for b in 1..=4096usize {
+            let rows = 8 * b;
+            let bound = v28_moe_max_tiles(b);
+            let active = rows.min(qwen4_core::NUM_EXPERTS);
+            let even: usize = (0..active)
+                .map(|e| (rows / active + usize::from(e < rows % active)).div_ceil(V28_MOE_TILE_ROWS))
+                .sum();
+            assert!(even <= bound, "b = {b}: even spread {even} > {bound}");
+            let ragged_experts = active.min(rows / (V28_MOE_TILE_ROWS + 1));
+            if ragged_experts > 0 {
+                let rest = rows - ragged_experts * (V28_MOE_TILE_ROWS + 1);
+                let ragged = 2 * ragged_experts + rest.div_ceil(V28_MOE_TILE_ROWS);
+                assert!(ragged <= bound, "b = {b}: ragged {ragged} > {bound}");
+            }
+        }
+        // The scratch sized for the largest prefill chunk covers every verify and prefill batch,
+        // and it stays tiny (3 tile arrays + the count, i32).
+        for max_chunk in [16usize, 256, 512, 1024, 2048, 4096] {
+            let max_b = cublaslt_nvfp4_bucket_m(max_chunk.max(MAX_DECODE_BATCH) as i32) as usize;
+            let cap = v28_moe_max_tiles(max_b);
+            for b in (MAX_DECODE_BATCH + 1)..=max_b {
+                assert!(should_use_v28_w4a16_moe(true, b as i32, cap), "max_b {max_b}, b {b}");
+            }
+            assert!(v28_moe_tile_scratch_bytes(max_b) <= 64 * 1024);
+        }
+        assert_eq!(v28_moe_tile_scratch_bytes(2048), (3 * 1264 + 1) * 4);
+        // Decode (B <= 8) stays on its fused paths; an over-capacity plan falls back to V9.
+        assert!(!should_use_v28_w4a16_moe(true, 8, 1264));
+        assert!(should_use_v28_w4a16_moe(true, 9, 1264));
+        assert!(!should_use_v28_w4a16_moe(false, 384, 1264));
+        assert!(!should_use_v28_w4a16_moe(true, 2049, v28_moe_max_tiles(2048)));
+        // W4A4 prefill (b >= 1024 by default) still wins; verify batches fall to V28.
+        for b in [32, 96, 256, 384, 1023] {
+            assert!(!should_use_w4a4_prefill_moe(b, DEFAULT_W4A4_PREFILL_MIN_B, true));
+            assert!(should_use_v28_w4a16_moe(true, b, v28_moe_max_tiles(2048)));
+        }
+    }
+
+    #[test]
+    fn v28_qsa_union_grid_and_score_scratch_bounds() {
+        for sm_count in [1usize, 20, 48, 84, 128, 170, 188] {
+            let score_grid = qsa_score_grid(sm_count);
+            assert!((1..=QSA_SCORE_MAX_GRID).contains(&score_grid));
+            assert_eq!(score_grid, (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID));
+            for b in 1..=4096i32 {
+                let tiles = v28_qsa_query_tiles(b);
+                assert_eq!(tiles as usize, (b as usize).div_ceil(V28_QSA_QUERY_TILE));
+                // `selected_blocks [tiles, 512]` / `num_selected [tiles]` fit the `[max_b, ..]`
+                // V26 buffers.
+                assert!(tiles as usize <= b as usize);
+                // The scorer's `[gridDim.x, max_blocks]` scratch rows fit the allocated grid.
+                let grid = v28_qsa_union_grid_x(b, score_grid as u32);
+                assert!(grid >= 1 && grid as usize <= score_grid, "sm {sm_count}, b {b}");
+                assert!(grid <= tiles);
+                assert_eq!(v28_qsa_union_attn_grid(b), (2, tiles, 4));
+            }
+        }
+        // 2 x 170 SMs = 340 CTAs would overrun the 128-row score scratch; the grid is capped.
+        assert_eq!(v28_qsa_union_grid_x(8192, qsa_score_grid(170) as u32), 128);
+        assert_eq!(v28_qsa_union_grid_x(2049, qsa_score_grid(170) as u32), 128);
+        assert_eq!(v28_qsa_union_grid_x(100, qsa_score_grid(20) as u32), 7);
+    }
+
+    #[test]
+    fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_v26_fallbacks() {
+        let src = include_str!("gpu_engine.rs");
+        let engine = &src[..src.find("\nmod tests {").expect("top-level tests module")];
+        let at = |needle: &str, from: usize| -> usize {
+            from + engine[from..].find(needle).unwrap_or_else(|| panic!("missing `{needle}`"))
+        };
+        // Every V28 kernel has a launch site (the index is the second argument of `launch_v28(`).
+        let launched: Vec<&str> = engine
+            .match_indices("launch_v28(\n")
+            .filter_map(|(i, _)| engine[i..].lines().nth(2).map(str::trim))
+            .collect();
+        for idx in [
+            "V28_SHARED_DOWN_BF16_TC,",
+            "V28_MOE_PLAN_TILES_M16,",
+            "V28_MOE_GATE_UP_W4A16,",
+            "V28_MOE_DOWN_W4A16,",
+            "V28_GDN_RECUR,",
+            "V28_QSA_SCORE_TOPK_UNION,",
+            "V28_QSA_UNION_PREFILL,",
+        ] {
+            assert!(launched.contains(&idx), "no launch_v28 of {idx}: {launched:?}");
+        }
+        // shared_down: V28 BF16 TC first, then the V13 per-token-scale GEMM, then the no-W4A4 GEMV.
+        let moe = at("fn dispatch_moe_block(", 0);
+        let v28_sd = at("launch_v28_shared_down_bf16_tc(", moe);
+        let v13_sd = at("launch_v13_shared_down_prefill(", moe);
+        let no_w4a4 = at("launch_dense_no_w4a4(", v13_sd);
+        assert!(v28_sd < v13_sd && v13_sd < no_w4a4);
+        // Grouped prefill MoE: W4A4 (b >= min_b), then V28 M = 16 W4A16, then V9 BM = 32.
+        let grouped = at("MoeDecodePath::GroupedPrefill => {", moe);
+        let w4a4 = at("dispatch_moe_w4a4_prefill(", grouped);
+        let v28_moe = at("dispatch_moe_w4a16_v28_prefill(", grouped);
+        let v9 = at("should_use_v9_moe_tc_prefill(", grouped);
+        assert!(w4a4 < v28_moe && v28_moe < v9);
+        // GDN: V28 inside the V27 chunk-16 block, V27 recurrence as its fallback.
+        let v27_block = at("should_use_v27_gdn_tc(b,", 0);
+        let v28_gdn = at("should_use_v28_gdn(", v27_block);
+        let v28_recur = at("V28_GDN_RECUR,", v27_block);
+        let v27_recur = at("V27_GDN_RECUR,", v27_block);
+        assert!(v28_gdn < v28_recur && v28_recur < v27_recur);
+        // QSA: union indexer and attention, V26 kernels as fallback.
+        let idx = at("fn dispatch_qsa_indexer(", 0);
+        assert!(at("V28_QSA_SCORE_TOPK_UNION,", idx) < at("V26_QSA_SCORE_TOPK,", idx));
+        let core = at("fn dispatch_full_attn_core(", 0);
+        assert!(at("V28_QSA_UNION_PREFILL,", core) < at("V26_QSA_SPARSE_PREFILL,", core));
+    }
+
     #[test]
     fn verify_layer_profile_sums_stages_across_layers() {
         use VerifyLayerStage::*;
@@ -44228,9 +45315,10 @@ mod tests {
         let body = &src[start..start + src[start..].find("fn decode_concurrent_step(").expect("end")];
         let order = [
             "record(SPEC_EV_BEFORE_VERIFY",
-            "launch_concurrent_verify_forward(",
+            "launch_spec_graph_stage(",
             "record(SPEC_EV_AFTER_FORWARD",
-            "launch_spec_verify_and_rollback(",
+            "record(SPEC_EV_AFTER_LMHEAD",
+            "record(SPEC_EV_AFTER_ROLLBACK",
             "self.backend.synchronize()",
             "elapsed_ms(SPEC_EV_BEFORE_VERIFY, SPEC_EV_AFTER_FORWARD)",
             "elapsed_ms(SPEC_EV_AFTER_FORWARD, SPEC_EV_AFTER_LMHEAD)",
@@ -44242,11 +45330,14 @@ mod tests {
             at += pos + needle.len();
         }
         assert!(!body.contains("- lmhead_ms - rollback_ms"), "verify_ms must not subtract host times");
-        let lr = &src[src.find("fn launch_spec_verify_and_rollback(").expect("verify fn")..];
-        let lr = &lr[..lr.find("\n        }\n").expect("fn end")];
-        assert!(lr.contains("record(SPEC_EV_AFTER_LMHEAD"));
-        assert!(lr.contains("record(SPEC_EV_AFTER_ROLLBACK"));
-        assert!(!lr.contains("Instant::now()"), "stage times are GPU events, not host enqueue");
+        // The graphed stages record no events (timing events stay outside capture) and take no
+        // host times.
+        for f in ["fn launch_spec_graph_stage(", "fn launch_spec_lmhead_verify(", "fn launch_spec_rollback("] {
+            let lr = &src[src.find(f).expect("stage fn")..];
+            let lr = &lr[..lr.find("\n        }\n").expect("fn end")];
+            assert!(!lr.contains("spec_stage_events"), "{f} records a timing event");
+            assert!(!lr.contains("Instant::now()"), "stage times are GPU events, not host enqueue");
+        }
     }
 
     #[test]
@@ -44328,7 +45419,7 @@ mod tests {
     }
 
     /// Kernel names `Kernels::load` passes to `get(..)` / `opt(..)`, string literals and
-    /// `&str` constants resolved, plus the V25 / V26 / V27 ABI tables.
+    /// `&str` constants resolved, plus the V25 / V26 / V27 / V28 ABI tables.
     fn engine_loaded_kernel_names() -> Vec<String> {
         let src = include_str!("gpu_engine.rs");
         let start = src
@@ -44361,6 +45452,7 @@ mod tests {
         names.extend(V25_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
         names.extend(V26_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
         names.extend(V27_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
+        names.extend(V28_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
         names.sort();
         names.dedup();
         names
@@ -44468,10 +45560,13 @@ mod tests {
         assert_eq!(select_adaptive_spec_k(&all_strong, 384, 32), 12);
         // 384 rows do not fit 383.
         assert_eq!(select_adaptive_spec_k(&all_strong, 383, 32), 8);
-        // Exactly half strong is enough, under half is not.
+        // A quarter strong (8 of 32) is enough, under a quarter is not.
         let half: Vec<_> = (0..16).flat_map(|_| [strong.clone(), weak.clone()]).collect();
         assert_eq!(select_adaptive_spec_k(&half, 1024, 32), 12);
-        let mut under = half.clone();
+        let mut quarter = vec![weak.clone(); 32];
+        quarter[..8].fill(strong.clone());
+        assert_eq!(select_adaptive_spec_k(&quarter, 1024, 32), 12);
+        let mut under = quarter.clone();
         under[0] = none.clone();
         assert_eq!(select_adaptive_spec_k(&under, 1024, 32), 8);
         // Prose: no match, low order or too short a continuation keeps K = 8.
@@ -45065,5 +46160,287 @@ mod tests {
         assert_eq!(qsa_forward_plan(8000, 8000, 512, max_tokens), None);
         // Re-prefilling over already indexed positions (rewind) is allowed.
         assert_eq!(qsa_forward_plan(4096, 0, 512, max_tokens), Some(false));
+    }
+
+    // ========================================================================================
+    // Agent 4A-3: concurrent speculative graphs, Layer-0 Engram overlap, K = 12 quorum,
+    // `.q4state` weights fingerprint validation.
+    // ========================================================================================
+
+    fn agent4a3_proposal(order: usize, continuation: usize, confidence: f32) -> qwen4_cache::SuffixProposal {
+        qwen4_cache::SuffixProposal {
+            tokens: (100..100 + continuation as i32).collect(),
+            match_order: order,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn agent4a3_k12_fires_on_a_quarter_quorum_for_c_1_4_8_16_32() {
+        let strong = agent4a3_proposal(4, 11, 0.5);
+        let none = qwen4_cache::SuffixProposal::default();
+        for c in [1usize, 4, 8, 16, 32] {
+            let quorum = adaptive_spec_k_quorum(c);
+            assert_eq!(quorum, c.div_ceil(4).max(1), "C = {c}");
+            let mut props = vec![none.clone(); c];
+            for p in props.iter_mut().take(quorum) {
+                *p = strong.clone();
+            }
+            assert_eq!(select_adaptive_spec_k(&props, 4096, c), 12, "C = {c}: {quorum} strong slots");
+            assert_eq!(round_spec_k(&props, 4096, c, true), 12, "C = {c}");
+            // KV room / context end still vetoes K = 12.
+            assert_eq!(round_spec_k(&props, 4096, c, false), 8, "C = {c}");
+            // One slot short of the quorum keeps K = 8.
+            props[quorum - 1] = none.clone();
+            assert_eq!(select_adaptive_spec_k(&props, 4096, c), 8, "C = {c}: {} strong", quorum - 1);
+        }
+        // C = 32: 8 of 32 slots is enough (the old rule needed 16), still 384 rows.
+        assert_eq!(adaptive_spec_k_quorum(32), 8);
+        assert_eq!(adaptive_spec_k_quorum(0), 1);
+    }
+
+    #[test]
+    fn agent4a3_k12_strong_slot_needs_order_4_or_confidence_half_and_a_full_extension() {
+        let c = 4;
+        let k12 = |p: qwen4_cache::SuffixProposal| select_adaptive_spec_k(&vec![p; c], 4096, c);
+        assert_eq!(k12(agent4a3_proposal(4, 11, 0.5)), 12, "order 4");
+        assert_eq!(k12(agent4a3_proposal(3, 11, 0.6)), 12, "confidence >= 0.5 alone");
+        assert_eq!(k12(agent4a3_proposal(3, 11, 0.375)), 8, "order 3, confidence 0.375");
+        // A suffix only lands drafts 8..11 when it covers DFlash2's 7 drafts plus one more
+        // (`merge_suffix_and_dflash2_drafts`), so fewer than 8 tokens can never extend.
+        assert_eq!(k12(agent4a3_proposal(8, 7, 1.0)), 8, "7 tokens cannot extend 7 drafts");
+        assert_eq!(k12(agent4a3_proposal(8, 8, 1.0)), 12, "8 tokens extend by one");
+        // Scratch rows and the 384-row MoE tile cliff still cap K = 12.
+        let strong = vec![agent4a3_proposal(8, 11, 1.0); 32];
+        assert_eq!(select_adaptive_spec_k(&strong, 383, 32), 8);
+        assert_eq!(select_adaptive_spec_k(&vec![agent4a3_proposal(8, 11, 1.0); 33], 4096, 33), 8);
+    }
+
+    #[test]
+    fn agent4a3_k12_round_pads_non_matching_slots_with_lossless_in_range_dirac_rows() {
+        let dflash2: Vec<i32> = (10..17).collect();
+        let k = CONCURRENT_SPEC_MAX_K;
+        // Slot 0 extends DFlash2 (agrees on all 7, offers 11); slots 1..3 have no usable suffix.
+        let extending = qwen4_cache::SuffixProposal {
+            tokens: (10..21).collect(),
+            match_order: 8,
+            confidence: 1.0,
+        };
+        let disagreeing = agent4a3_proposal(8, 11, 1.0);
+        let short = qwen4_cache::SuffixProposal { tokens: (10..14).collect(), match_order: 8, confidence: 1.0 };
+        let props = [extending, qwen4_cache::SuffixProposal::default(), disagreeing, short];
+        let merged: Vec<i32> = props.iter().flat_map(|p| concurrent_spec_k_drafts(&dflash2, p, k)).collect();
+        assert_eq!(merged.len(), props.len() * (k - 1));
+        assert_eq!(&merged[..11], &(10..21).collect::<Vec<_>>()[..]);
+        for row in merged.chunks_exact(k - 1).skip(1) {
+            // DFlash2's drafts kept, then the last one repeated: a deterministic choice.
+            assert_eq!(&row[..7], &dflash2[..]);
+            assert!(row[7..].iter().all(|&t| t == 16), "{row:?}");
+        }
+        let tail = concurrent_spec_suffix_tail(&merged, k);
+        assert_eq!(tail.len(), props.len() * (k - 1 - (CONCURRENT_SPEC_K - 1)));
+        let (ids, probs, lens) = dirac_draft_rows(&tail);
+        for (i, &t) in tail.iter().enumerate() {
+            assert!((0..qwen4_core::VOCAB_SIZE as i32).contains(&t));
+            let row = i * CONCURRENT_SPEC_DRAFT_TOPK..(i + 1) * CONCURRENT_SPEC_DRAFT_TOPK;
+            assert_eq!(ids[row.start], t);
+            assert_eq!(probs[row.start], 1.0);
+            assert!(probs[row.start + 1..row.end].iter().all(|&p| p == 0.0));
+            assert_eq!(lens[i], 1);
+        }
+    }
+
+    #[test]
+    fn agent4a3_concurrent_spec_graph_key_and_gate() {
+        assert_eq!(concurrent_spec_graph_key(32, 12, true, false), (32, 12, true, false));
+        assert_ne!(concurrent_spec_graph_key(32, 8, true, false), concurrent_spec_graph_key(32, 12, true, false));
+        assert_ne!(concurrent_spec_graph_key(4, 8, true, false), concurrent_spec_graph_key(4, 8, false, false));
+        assert!(should_use_concurrent_spec_graph(true, true, false, true));
+        assert!(!should_use_concurrent_spec_graph(false, true, false, true), "QWEN4_CONCURRENT_SPEC_GRAPHS=0");
+        assert!(!should_use_concurrent_spec_graph(true, false, false, true), "CUDA graphs off");
+        assert!(!should_use_concurrent_spec_graph(true, true, true, true), "layer profiler round");
+        assert!(!should_use_concurrent_spec_graph(true, true, false, false), "first sighting runs eager");
+    }
+
+    #[test]
+    fn agent4a3_spec_graph_cache_warms_then_captures_then_replays_and_stays_bounded() {
+        let mut cache: SpecGraphCache<u32> = SpecGraphCache::default();
+        let key = concurrent_spec_graph_key(8, 8, true, false);
+        let on = |cache: &mut SpecGraphCache<u32>, key| cache.action(key, true, true, false);
+        assert_eq!(on(&mut cache, key), SpecGraphAction::Eager, "1st round warms plans eagerly");
+        assert_eq!(on(&mut cache, key), SpecGraphAction::Capture, "2nd round captures");
+        cache.insert(key, 7);
+        assert_eq!(on(&mut cache, key), SpecGraphAction::Replay);
+        assert_eq!(cache.get(key), Some(&7));
+        // Profiling and disabled rounds bypass a captured graph.
+        assert_eq!(cache.action(key, true, true, true), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, false, true, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, true, false, false), SpecGraphAction::Eager);
+        // A failed capture keeps that key eager for good.
+        let bad = concurrent_spec_graph_key(16, 12, true, false);
+        assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
+        assert_eq!(on(&mut cache, bad), SpecGraphAction::Capture);
+        cache.mark_failed(bad);
+        assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
+        assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
+        // Bounded: the least recently replayed key is evicted past the cap.
+        for c in 2..2 + CONCURRENT_SPEC_GRAPH_CACHE_MAX {
+            let k2 = concurrent_spec_graph_key(c, 12, false, false);
+            cache.insert(k2, c as u32);
+            assert!(cache.len() <= CONCURRENT_SPEC_GRAPH_CACHE_MAX);
+            // Keep `key` hot.
+            assert_eq!(on(&mut cache, key), SpecGraphAction::Replay);
+        }
+        assert_eq!(cache.len(), CONCURRENT_SPEC_GRAPH_CACHE_MAX);
+        assert_eq!(cache.get(key), Some(&7), "hot key survives");
+        assert_eq!(cache.get(concurrent_spec_graph_key(2, 12, false, false)), None, "LRU evicted");
+    }
+
+    #[test]
+    fn agent4a3_verify_plan_overlaps_engram_upload_with_layer0() {
+        use SpecVerifyStage as S;
+        let pos = |plan: &[S], s: S| plan.iter().position(|&x| x == s);
+        let overlap = concurrent_spec_verify_plan(true, true);
+        assert_eq!(
+            overlap,
+            vec![
+                S::RecordBeforeVerify,
+                S::VerifyLayer0,
+                S::EngramUploadSide,
+                S::WaitEngram,
+                S::VerifyRest,
+                S::RecordAfterForward,
+                S::LmHeadVerify,
+                S::RecordAfterLmhead,
+                S::Rollback,
+                S::RecordAfterRollback,
+            ]
+        );
+        // No second stream: the upload stays on the main stream, still after Layer 0 (which never
+        // reads the Engram rows) and before the PLE that does.
+        let sync = concurrent_spec_verify_plan(true, false);
+        assert!(pos(&sync, S::VerifyLayer0) < pos(&sync, S::EngramUploadMain));
+        assert!(pos(&sync, S::EngramUploadMain) < pos(&sync, S::VerifyRest));
+        assert_eq!(pos(&sync, S::WaitEngram), None);
+        assert_eq!(pos(&sync, S::EngramUploadSide), None);
+        // No PLE: no Engram work at all.
+        for side in [true, false] {
+            let plan = concurrent_spec_verify_plan(false, side);
+            assert!(!plan.iter().any(|s| matches!(s, S::EngramUploadMain | S::EngramUploadSide | S::WaitEngram)));
+            assert_eq!(plan.len(), 8);
+        }
+        // Every graphed stage sits between the GPU timing events that bracket it.
+        for plan in [overlap, sync] {
+            assert!(pos(&plan, S::RecordBeforeVerify) < pos(&plan, S::VerifyLayer0));
+            assert!(pos(&plan, S::VerifyRest) < pos(&plan, S::RecordAfterForward));
+            assert!(pos(&plan, S::RecordAfterForward) < pos(&plan, S::LmHeadVerify));
+            assert!(pos(&plan, S::LmHeadVerify) < pos(&plan, S::RecordAfterLmhead));
+            assert!(pos(&plan, S::RecordAfterLmhead) < pos(&plan, S::Rollback));
+            assert!(pos(&plan, S::Rollback) < pos(&plan, S::RecordAfterRollback));
+        }
+        assert_eq!(SpecVerifyStage::VerifyLayer0.graph_stage(), Some(0));
+        assert_eq!(SpecVerifyStage::VerifyRest.graph_stage(), Some(1));
+        assert_eq!(SpecVerifyStage::LmHeadVerify.graph_stage(), Some(2));
+        assert_eq!(SpecVerifyStage::Rollback.graph_stage(), Some(3));
+        assert_eq!(SpecVerifyStage::WaitEngram.graph_stage(), None);
+    }
+
+    #[test]
+    fn agent4a3_engram_rows_buffer_is_disjoint_from_layer0_inputs() {
+        let src = include_str!("gpu_engine.rs");
+        let body = |name: &str| -> &str {
+            // The definition: the first match with only indentation before it on its line.
+            let (start, line) = src
+                .match_indices(name)
+                .map(|(i, _)| (i, src[..i].rfind('\n').map_or(0, |n| n + 1)))
+                .find(|&(i, line)| src[line..i].bytes().all(|b| b == b' '))
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let end = format!("\n{}}}\n", &src[line..start]);
+            let rest = &src[start..];
+            &rest[..rest.find(end.as_str()).expect("fn end")]
+        };
+        // The only reader of the F32 Engram rows is the PLE projection.
+        let reader = ["s.ple_engram", "_in.device_ptr()"].concat();
+        assert_eq!(src.matches(reader.as_str()).count(), 1);
+        assert!(body("fn launch_ple_projections(").contains(reader.as_str()));
+        // Layer dispatch and the verify's embed + Layer-0 stage never touch Engram or PLE.
+        let engram = ["ple_", "engram"].concat();
+        let ple = ["launch_ple", "_projections"].concat();
+        for f in ["fn dispatch_layer(", "fn launch_spec_verify_layer0("] {
+            let b = body(f);
+            assert!(!b.contains(engram.as_str()), "{f} reads Engram rows");
+            assert!(!b.contains(ple.as_str()), "{f} runs the PLE");
+        }
+        assert!(body("fn launch_spec_verify_rest(").contains(ple.as_str()));
+        // The upload writes only the Engram buffers.
+        let up = body("fn upload_engram_rows_on_stream(");
+        assert!(up.contains("ple_engram_fp8") && up.contains("ple_engram_in"));
+        assert!(!up.contains("hc_streams") && !up.contains("qkv_buf") && !up.contains("d_tokens"));
+    }
+
+    fn agent4a3_snapshot_header(weights_fingerprint: u64) -> qwen4_cache::StateSnapshotHeader {
+        use qwen4_cache::SectionSpan;
+        qwen4_cache::StateSnapshotHeader {
+            version: 1,
+            tool_id: "planner".to_string(),
+            release: "2.0.0".to_string(),
+            prompt_hash_fnv1a64: 0x1234,
+            weights_fingerprint,
+            prompt_token_len: 4,
+            next_rope_pos: 4,
+            kv_dtype: KvCacheDType::FP8E4M3,
+            num_full_layers: 10,
+            has_mtp_kv: false,
+            num_linear_layers: 30,
+            has_ple_conv: false,
+            full_k_bytes: SectionSpan::default(),
+            full_v_bytes: SectionSpan::default(),
+            mtp_k_bytes: SectionSpan::default(),
+            mtp_v_bytes: SectionSpan::default(),
+            mtp_last_hc_bytes: SectionSpan::default(),
+            ssm_bytes: SectionSpan::default(),
+            conv_bytes: SectionSpan::default(),
+            ple_conv_bytes: SectionSpan::default(),
+            prompt_tokens_bytes: SectionSpan::default(),
+            payload_checksum_fnv1a64: 0x5678,
+        }
+    }
+
+    #[test]
+    fn agent4a3_stale_q4state_from_other_weights_is_rejected() {
+        let pos = [0, 1, 2, 3, 4, 5];
+        let ctx = |weights_fingerprint| SnapshotCompatCtx {
+            prompt_len: 6,
+            kv_dtype: KvCacheDType::FP8E4M3,
+            mtp_active: false,
+            ple_active: false,
+            mm_slots: &[],
+            pos_t: &pos,
+            pos_h: &pos,
+            pos_w: &pos,
+            weights_fingerprint,
+        };
+        let engine_fp = 0xA11C_E5ED;
+        assert!(snapshot_is_compatible(&agent4a3_snapshot_header(engine_fp), &ctx(engine_fp)));
+        assert!(!snapshot_is_compatible(&agent4a3_snapshot_header(0xBAD), &ctx(engine_fp)), "stale weights");
+        // Legacy unfingerprinted files (and an unfingerprinted engine) keep loading.
+        assert!(snapshot_is_compatible(&agent4a3_snapshot_header(0), &ctx(engine_fp)));
+        assert!(snapshot_is_compatible(&agent4a3_snapshot_header(0xBAD), &ctx(0)));
+        // The VRAM pre-upload applies the same rule.
+        assert!(snapshot_weights_match(&agent4a3_snapshot_header(engine_fp), engine_fp));
+        assert!(!snapshot_weights_match(&agent4a3_snapshot_header(0xBAD), engine_fp));
+        assert!(snapshot_weights_match(&agent4a3_snapshot_header(0), engine_fp));
+    }
+
+    #[test]
+    fn agent4a3_profile_reports_concurrent_spec_graphs() {
+        let f = wave3c_profile_fields(&Wave3cProfile {
+            concurrent_spec_graphs_enabled: true,
+            concurrent_spec_graph_hits: 41,
+            ..Wave3cProfile::default()
+        });
+        assert_eq!(f["concurrent_spec_graphs_enabled"], true);
+        assert_eq!(f["concurrent_spec_graph_hits"], 41);
+        assert!(parse_default_on_env(None), "QWEN4_CONCURRENT_SPEC_GRAPHS defaults on");
     }
 }

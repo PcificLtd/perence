@@ -941,6 +941,69 @@ mod protocol {
         }
     }
 
+    /// Renders a minimal 1-line JSON shape skeleton from a JSON Schema node so models immediately
+    /// see nested object and array shapes (for example `{"summary":{"evidence":["<string>"],"text":"<string>"}}`)
+    /// without mistaking nested objects for plain strings. Pure generic JSON Schema recursion.
+    fn json_schema_skeleton(schema: &Value, depth: usize) -> Value {
+        if depth >= 6 {
+            return Value::String("...".to_string());
+        }
+        if let Some(first) = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            return first.clone();
+        }
+        let ty = schema.get("type").and_then(Value::as_str).or_else(|| {
+            if schema.get("properties").is_some() {
+                Some("object")
+            } else if schema.get("items").is_some() {
+                Some("array")
+            } else {
+                None
+            }
+        });
+        match ty {
+            Some("object") => {
+                let mut map = serde_json::Map::new();
+                if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                    for (k, v) in props {
+                        map.insert(k.clone(), json_schema_skeleton(v, depth + 1));
+                    }
+                } else if let Some(req) = schema.get("required").and_then(Value::as_array) {
+                    for k in req.iter().filter_map(Value::as_str) {
+                        map.insert(k.to_string(), Value::String("<value>".to_string()));
+                    }
+                }
+                Value::Object(map)
+            }
+            Some("array") => {
+                let elem = schema
+                    .get("items")
+                    .map(|item| json_schema_skeleton(item, depth + 1));
+                Value::Array(elem.into_iter().collect())
+            }
+            Some("string") => Value::String("<string>".to_string()),
+            Some("integer") => serde_json::json!(0),
+            Some("number") => serde_json::json!(0.0),
+            Some("boolean") => Value::Bool(true),
+            Some("null") => Value::Null,
+            _ => {
+                for key in ["anyOf", "oneOf"] {
+                    if let Some(branches) = schema.get(key).and_then(Value::as_array)
+                        && let Some(branch) = branches
+                            .iter()
+                            .find(|b| b.get("type").and_then(Value::as_str) != Some("null"))
+                    {
+                        return json_schema_skeleton(branch, depth + 1);
+                    }
+                }
+                Value::String("<value>".to_string())
+            }
+        }
+    }
+
     /// Appends a compact JSON-schema directive carrying `response_format.json_schema.schema` to
     /// the last `user` message when a request asks for strict JSON-schema output (e.g. Summary
     /// Pack `structured_summary`). Qwen4's chat template downweights a trailing `system` turn
@@ -964,8 +1027,16 @@ mod protocol {
         let Ok(compact) = serde_json::to_string(schema) else {
             return;
         };
+        let skeleton_line = if schema.get("properties").is_some() {
+            serde_json::to_string(&json_schema_skeleton(schema, 0))
+                .ok()
+                .map(|skel| format!("Required JSON shape: {skel}\n"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let directive = format!(
-            "Respond ONLY with a single raw JSON object that strictly validates against this JSON Schema (exact property names, nested object shapes, and required fields; no markdown fences or extra text):\n{compact}"
+            "Respond ONLY with a single raw JSON object that strictly validates against this JSON Schema (exact property names, nested object shapes, and required fields; no markdown fences or extra text):\n{skeleton_line}{compact}"
         );
         let Some(user) = messages.iter_mut().rev().find(|m| m.role == "user") else {
             messages.push(ChatMessage {
@@ -1280,21 +1351,33 @@ mod protocol {
                 .or_else(|| self.pop_next(&cancelled, |_| true))
         }
 
-        /// The next non-control item to admit into a running batch, or `None` while any control
-        /// item waits. The engine is borrowed for the whole batch, so a control job can only run
-        /// once the batch drains; refusing new admissions bounds that wait by the generations
-        /// already in flight instead of by how long arrivals keep coming.
-        pub fn pop_batch_admission(
+        /// Pops the first waiting control item matching `is_control` (interactive lane first),
+        /// leaving queued `Generate` items untouched so inline-safe control work (`/v1/prewarm`,
+        /// cache eviction, trace dumps) runs between decode ticks without draining active slots.
+        pub fn pop_control_only(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
             is_control: impl Fn(&T) -> bool,
         ) -> Option<T> {
-            let control_waiting = self
+            self.pop_next(cancelled, is_control)
+        }
+
+        /// The next non-control item to admit into a running batch, or `None` only while a
+        /// drain-required control item (`is_drain_control`, such as `DebugProfile`) waits.
+        /// Inline-safe control jobs (`Prewarm`, `RecentTraces`, `EvictExpiredCaches`) run between
+        /// decode ticks via [`Self::pop_control_only`] and never halt `Generate` admissions.
+        pub fn pop_batch_admission(
+            &mut self,
+            cancelled: impl Fn(&T) -> bool,
+            is_control: impl Fn(&T) -> bool,
+            is_drain_control: impl Fn(&T) -> bool,
+        ) -> Option<T> {
+            let drain_waiting = self
                 .interactive
                 .iter()
                 .chain(&self.background)
-                .any(|item| !cancelled(item) && is_control(item));
-            if control_waiting {
+                .any(|item| !cancelled(item) && is_drain_control(item));
+            if drain_waiting {
                 return None;
             }
             self.pop_next(cancelled, |item| !is_control(item))
@@ -2596,7 +2679,7 @@ mod live_server {
         cfg: LiveEngineConfig,
         max_concurrent_slots_override: Option<usize>,
         ready_tx: oneshot::Sender<Result<WorkerReady>>,
-        mut job_rx: mpsc::Receiver<GpuJob>,
+        job_rx: mpsc::Receiver<GpuJob>,
     ) {
         let mut engine = match LiveQwen4Engine::load(cfg) {
             Ok(e) => e,
@@ -2664,14 +2747,20 @@ mod live_server {
         let mut warmup_step = next_step;
         let mut warmup_done = false;
         // Every ready job is drained from the channel into two lanes, so an interactive request
-        // that arrives behind queued background work still starts first. A control job (prewarm,
-        // eviction, traces) that arrives during a batch stops further admissions so the batch
-        // drains, then runs before any queued generation.
-        let mut queued: PriorityLanes<GpuJob> = PriorityLanes::default();
+        // that arrives behind queued background work still starts first. Inline-safe control jobs
+        // (`Prewarm`, `RecentTraces`, `EvictExpiredCaches`) execute between concurrent decode
+        // ticks without draining active slots; only `DebugProfile` pauses admissions until idle.
+        let worker_queue = std::cell::RefCell::new((job_rx, PriorityLanes::<GpuJob>::default()));
         let mut next_job_id: u64 = 1;
         loop {
-            let connected = drain_ready_jobs(&mut job_rx, &mut queued);
-            let Some(job) = queued.pop_control_first(gpu_job_cancelled, is_control_job) else {
+            let (connected, maybe_job) = {
+                let mut q = worker_queue.borrow_mut();
+                let (ref mut rx, ref mut queued) = *q;
+                let connected = drain_ready_jobs(rx, queued);
+                let job = queued.pop_control_first(gpu_job_cancelled, is_control_job);
+                (connected, job)
+            };
+            let Some(job) = maybe_job else {
                 if !connected {
                     break;
                 }
@@ -2680,11 +2769,17 @@ mod live_server {
                         warmup_done = true;
                     }
                     warmup_step = warmup_step.saturating_add(1);
-                } else if let Some(job) = job_rx.blocking_recv() {
-                    let interactive = gpu_job_is_interactive(&job);
-                    queued.push(job, interactive);
                 } else {
-                    break;
+                    let next_incoming = {
+                        let mut q = worker_queue.borrow_mut();
+                        q.0.blocking_recv()
+                    };
+                    if let Some(job) = next_incoming {
+                        let interactive = gpu_job_is_interactive(&job);
+                        worker_queue.borrow_mut().1.push(job, interactive);
+                    } else {
+                        break;
+                    }
                 }
                 continue;
             };
@@ -2694,22 +2789,43 @@ mod live_server {
                     let mut initial = Vec::with_capacity(max_concurrent_slots);
                     initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *first));
                     while initial.len() < max_concurrent_slots {
-                        let Some(GpuJob::Generate(more)) =
-                            queued.pop_batch_admission(gpu_job_cancelled, is_control_job)
-                        else {
+                        let maybe_more = worker_queue.borrow_mut().1.pop_batch_admission(
+                            gpu_job_cancelled,
+                            is_control_job,
+                            is_drain_control_job,
+                        );
+                        let Some(GpuJob::Generate(more)) = maybe_more else {
                             break;
                         };
                         initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *more));
                     }
-                    engine.run_concurrent_batch(initial, || {
-                        drain_ready_jobs(&mut job_rx, &mut queued);
-                        let Some(GpuJob::Generate(more)) =
-                            queued.pop_batch_admission(gpu_job_cancelled, is_control_job)
-                        else {
-                            return None;
-                        };
-                        Some(into_concurrent_job(take_job_id(&mut next_job_id), *more))
-                    });
+                    engine.run_concurrent_batch_with_control(
+                        initial,
+                        || {
+                            let mut q = worker_queue.borrow_mut();
+                            let (ref mut rx, ref mut queued) = *q;
+                            drain_ready_jobs(rx, queued);
+                            let Some(GpuJob::Generate(more)) = queued.pop_batch_admission(
+                                gpu_job_cancelled,
+                                is_control_job,
+                                is_drain_control_job,
+                            ) else {
+                                return None;
+                            };
+                            Some(into_concurrent_job(take_job_id(&mut next_job_id), *more))
+                        },
+                        |eng| {
+                            let ctrl = {
+                                let mut q = worker_queue.borrow_mut();
+                                let (ref mut rx, ref mut queued) = *q;
+                                drain_ready_jobs(rx, queued);
+                                queued.pop_control_only(gpu_job_cancelled, is_inline_control_job)
+                            };
+                            if let Some(ctrl) = ctrl {
+                                process_gpu_job(eng, ctrl);
+                            }
+                        },
+                    );
                 }
                 other => process_gpu_job(&mut engine, other),
             }
@@ -2753,6 +2869,19 @@ mod live_server {
 
     fn is_control_job(job: &GpuJob) -> bool {
         !matches!(job, GpuJob::Generate(_))
+    }
+
+    /// Control jobs that do not touch `engine.concurrent` and can run safely between decode ticks.
+    fn is_inline_control_job(job: &GpuJob) -> bool {
+        matches!(
+            job,
+            GpuJob::Prewarm { .. } | GpuJob::RecentTraces { .. } | GpuJob::EvictExpiredCaches
+        )
+    }
+
+    /// Control jobs that require `engine.concurrent` to be restored before running.
+    fn is_drain_control_job(job: &GpuJob) -> bool {
+        matches!(job, GpuJob::DebugProfile { .. })
     }
 
     fn take_job_id(next_job_id: &mut u64) -> u64 {
@@ -6347,9 +6476,11 @@ mod tests {
         enum Job {
             Generate(u32),
             Prewarm,
-            DeleteRun,
+            DebugProfile,
         }
         let is_control = |j: &Job| !matches!(j, Job::Generate(_));
+        let is_inline_control = |j: &Job| matches!(j, Job::Prewarm);
+        let is_drain_control = |j: &Job| matches!(j, Job::DebugProfile);
         let never_cancelled = |_: &Job| false;
         let mut lanes = crate::protocol::PriorityLanes::default();
         let mut next = 0u32;
@@ -6358,35 +6489,44 @@ mod tests {
         for _ in 0..32 {
             lanes.push(Job::Generate(next), true);
             next += 1;
-            assert!(lanes.pop_batch_admission(never_cancelled, is_control).is_some());
+            assert!(
+                lanes
+                    .pop_batch_admission(never_cancelled, is_control, is_drain_control)
+                    .is_some()
+            );
             admitted += 1;
         }
-        // A background prewarm lands while interactive arrivals keep coming.
-        lanes.push(Job::Prewarm, false);
-        for _ in 0..100 {
-            lanes.push(Job::Generate(next), true);
-            next += 1;
-            // The batch stops admitting so it drains and the worker reaches the control job.
-            assert_eq!(lanes.pop_batch_admission(never_cancelled, is_control), None);
-        }
         assert_eq!(admitted, 32);
-        // Once the batch drains, the worker serves the control job before any queued Generate.
+        // A background prewarm lands while interactive arrivals keep coming: it is serviced inline
+        // between decode ticks via `pop_control_only` WITHOUT blocking `Generate` admissions!
+        lanes.push(Job::Prewarm, false);
+        lanes.push(Job::Generate(next), true);
+        next += 1;
         assert_eq!(
-            lanes.pop_control_first(never_cancelled, is_control),
-            Some(Job::Prewarm)
-        );
-        lanes.push(Job::DeleteRun, true);
-        assert_eq!(
-            lanes.pop_control_first(never_cancelled, is_control),
-            Some(Job::DeleteRun)
-        );
-        // With no control job waiting, Generates are admitted again in arrival order.
-        assert_eq!(
-            lanes.pop_batch_admission(never_cancelled, is_control),
+            lanes.pop_batch_admission(never_cancelled, is_control, is_drain_control),
             Some(Job::Generate(32))
         );
         assert_eq!(
+            lanes.pop_control_only(never_cancelled, is_inline_control),
+            Some(Job::Prewarm)
+        );
+        // A drain-only control job (DebugProfile) still pauses new admissions so the batch drains.
+        lanes.push(Job::DebugProfile, true);
+        for _ in 0..10 {
+            lanes.push(Job::Generate(next), true);
+            next += 1;
+            assert_eq!(
+                lanes.pop_batch_admission(never_cancelled, is_control, is_drain_control),
+                None
+            );
+        }
+        assert_eq!(
             lanes.pop_control_first(never_cancelled, is_control),
+            Some(Job::DebugProfile)
+        );
+        // With no drain-only control job waiting, Generates are admitted again in arrival order.
+        assert_eq!(
+            lanes.pop_batch_admission(never_cancelled, is_control, is_drain_control),
             Some(Job::Generate(33))
         );
     }
@@ -6687,5 +6827,50 @@ mod tests {
         let text = msg_text(&msgs[1]);
         assert!(text.starts_with("Respond ONLY with a single raw JSON object"), "got: {text}");
         assert!(text.contains("\"required\":[\"summary\"]"), "got: {text}");
+    }
+
+    #[test]
+    fn w8_json_schema_directive_includes_compact_nested_shape_skeleton() {
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_summary",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "required": ["summary", "items"],
+                    "properties": {
+                        "summary": {
+                            "type": "object",
+                            "required": ["text", "evidence"],
+                            "properties": {
+                                "text": { "type": "string" },
+                                "evidence": { "type": "array", "items": { "type": "string" } }
+                            }
+                        },
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["score", "ok"],
+                                "properties": {
+                                    "score": { "type": "integer" },
+                                    "ok": { "type": "boolean" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut msgs = vec![chat_msg("system", "sys0"), chat_msg("user", "case")];
+        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&rf));
+        let text = msg_text(&msgs[1]);
+        assert!(
+            text.contains(
+                "Required JSON shape: {\"items\":[{\"ok\":true,\"score\":0}],\"summary\":{\"evidence\":[\"<string>\"],\"text\":\"<string>\"}}"
+            ),
+            "expected compact nested JSON skeleton in directive, got: {text}"
+        );
     }
 }

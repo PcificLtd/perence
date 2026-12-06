@@ -3324,6 +3324,9 @@ pub(crate) enum SingleServeOutcome {
 #[cfg(any(feature = "cuda", test))]
 pub(crate) trait ConcurrentSlotBackend {
     fn max_seq_len(&self) -> usize;
+    /// Services one non-blocking control step (e.g. a queued `/v1/prewarm` image encode) between
+    /// concurrent decode ticks without draining active slots. Default: no-op.
+    fn service_control(&mut self) {}
     /// Serves a job alone on the single-stream path, calling its `on_token` / `on_done`.
     fn serve_single(&mut self, job: ConcurrentJob);
     /// [`Self::serve_single`] that may hand the job to a concurrent slot mid-decode: at every
@@ -3958,6 +3961,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
     loop {
+        backend.service_control();
         if live.len() < sched.capacity_slots()
             && let Some(job) = poll_new_jobs()
         {
@@ -7260,7 +7264,7 @@ fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -
 /// Graphs kept per speculative pool, one entry per `(c, k, ple_active, w4a4_moe, splits)` round
 /// shape: `C = 1..=32` x `K` in `{8, 12, 16}` is about 51 live shapes on multi-turn traffic, which
 /// a 16-entry cache evicted and re-captured constantly.
-pub const CONCURRENT_SPEC_GRAPH_CACHE_MAX: usize = 64;
+pub const CONCURRENT_SPEC_GRAPH_CACHE_MAX: usize = 128;
 /// Captured graphs per round shape: embed + Layer 0, PLE + Layers 1..40 + final HC mix,
 /// `lm_head` + stochastic verify, rollback. GPU timing events sit between them, outside capture.
 pub const CONCURRENT_SPEC_GRAPH_STAGES: usize = 4;
@@ -10186,13 +10190,15 @@ pub struct V30Switches {
 
 impl V30Switches {
     /// `v28_plan_loaded`: `moe_plan_tiles_m16_v28_sm120`, which builds the 16-row tile table.
+    /// Live RTX 5090 A/B proved V26 `m32` MoE, V28 4-warp GDN, and V29 32-row LM head beat these
+    /// three V30 experimental kernels at `b = 2048` and `C = 8..32`, so they stay opt-in via env.
     pub fn resolve(
         get: impl Fn(&str) -> Option<String>,
         loaded: [bool; 12],
         v28_plan_loaded: bool,
         use_sm120: bool,
     ) -> Self {
-        let on = |key: &str| use_sm120 && parse_default_on_env(get(key).as_deref());
+        let on = |key: &str| use_sm120 && parse_default_off_env(get(key).as_deref());
         Self {
             moe_m16: on("QWEN4_V30_MOE_M16")
                 && v28_plan_loaded
@@ -10224,8 +10230,7 @@ pub fn choose_paged_verify_splits(max_kv_len: usize, env: Option<&str>) -> usize
         Some(1) => 1,
         Some(2 | 3) => 2,
         Some(n) if n >= 4 => CONCURRENT_VERIFY_MAX_SPLITS,
-        _ if max_kv_len >= 6144 => 4,
-        _ if max_kv_len >= 2048 => 2,
+        _ if max_kv_len >= 4096 => 4,
         _ => 1,
     }
 }
@@ -26280,6 +26285,8 @@ mod cuda_engine {
         samplers: Vec<Option<TokenSampler>>,
         /// Hybrid grammar / JSON / suffix drafter state per slot (speculative slots only).
         slot_drafts: Vec<Option<SlotDraftState>>,
+        /// Optional inter-tick control callback (services `/v1/prewarm` without draining active slots).
+        on_control: Option<&'a mut dyn FnMut(&mut LiveQwen4Engine)>,
     }
 
     impl EngineSlotBackend<'_> {
@@ -26312,6 +26319,12 @@ mod cuda_engine {
     impl ConcurrentSlotBackend for EngineSlotBackend<'_> {
         fn max_seq_len(&self) -> usize {
             self.engine.config.max_seq_len
+        }
+
+        fn service_control(&mut self) {
+            if let Some(cb) = self.on_control.as_deref_mut() {
+                cb(self.engine);
+            }
         }
 
         fn serve_single(&mut self, job: ConcurrentJob) {
@@ -28869,6 +28882,21 @@ mod cuda_engine {
         where
             F: FnMut() -> Option<ConcurrentJob>,
         {
+            self.run_concurrent_batch_with_control(initial_jobs, poll_new_jobs, |_| {});
+        }
+
+        /// Like [`Self::run_concurrent_batch`], plus `on_control` invoked once per decode tick
+        /// so short control work (`/v1/prewarm`, cache eviction) executes without draining active
+        /// `C = 16..32` decoding slots.
+        pub fn run_concurrent_batch_with_control<F, C>(
+            &mut self,
+            initial_jobs: Vec<ConcurrentJob>,
+            poll_new_jobs: F,
+            mut on_control: C,
+        ) where
+            F: FnMut() -> Option<ConcurrentJob>,
+            C: FnMut(&mut LiveQwen4Engine),
+        {
             self.concurrent_telemetry_snapshot = self.concurrent_telemetry();
             let mut cb = self.concurrent.take();
             let (scheduler, pool) = match cb.as_mut() {
@@ -28882,6 +28910,7 @@ mod cuda_engine {
                 decoders: (0..slots).map(|_| None).collect(),
                 samplers: (0..slots).map(|_| None).collect(),
                 slot_drafts: (0..slots).map(|_| None).collect(),
+                on_control: Some(&mut on_control),
             };
             run_concurrent_batch_with(&mut backend, scheduler, initial_jobs, poll_new_jobs);
             self.concurrent = cb;
@@ -33870,7 +33899,27 @@ mod cuda_engine {
             };
             let needed = histories.len() * HIDDEN_SIZE;
             if let Some(ref deq_fn) = self.kernels.dequant_fp8_engram_to_f32 {
-                let _ = rt.lookup_batch_fp8(histories, &mut self.host_engram_fp8[..needed]);
+                if let Some(ref mut hot) = self.hot_engram_cache {
+                    let keys: Vec<[i32; 3]> = histories
+                        .iter()
+                        .map(|h| normalized_ngram_key_v18(h))
+                        .collect();
+                    let out = &mut self.host_engram_fp8[..needed];
+                    let misses = fill_hits_from_hot_engram_cache(hot, &keys, out);
+                    if !misses.is_empty() {
+                        let miss_histories: Vec<&[i32]> =
+                            misses.iter().map(|&(t, _)| histories[t]).collect();
+                        let mut miss_rows = vec![0u8; misses.len() * HIDDEN_SIZE];
+                        let _ = rt.lookup_batch_fp8(&miss_histories, &mut miss_rows);
+                        for (i, &(t, key)) in misses.iter().enumerate() {
+                            let row = &miss_rows[i * HIDDEN_SIZE..(i + 1) * HIDDEN_SIZE];
+                            out[t * HIDDEN_SIZE..(t + 1) * HIDDEN_SIZE].copy_from_slice(row);
+                            hot.insert(key, row);
+                        }
+                    }
+                } else {
+                    let _ = rt.lookup_batch_fp8(histories, &mut self.host_engram_fp8[..needed]);
+                }
                 self.mem_ops.memcpy_htod_async(
                     self.scratch.ple_engram_fp8.device_ptr(),
                     &self.host_engram_fp8[..needed],
@@ -50631,25 +50680,28 @@ mod tests {
     #[test]
     fn w7e_v30_switches_default_on_and_need_their_kernels() {
         let all = [true; 12];
-        let on = V30Switches::resolve(|_| None, all, true, true);
+        // V30 experimental MoE/GDN/LM-head paths default off (opt-in via env) after RTX 5090 A/B.
+        assert_eq!(V30Switches::resolve(|_| None, all, true, true), V30Switches::default());
+        let all_on = |_: &str| Some("1".to_string());
+        let on = V30Switches::resolve(all_on, all, true, true);
         assert_eq!(on, V30Switches { moe_m16: true, gdn_2warp: true, lmhead: true });
-        assert_eq!(V30Switches::resolve(|_| None, all, true, false), V30Switches::default(), "sm_120a only");
-        assert!(!V30Switches::resolve(|_| None, all, false, true).moe_m16, "needs the V28 tile planner");
+        assert_eq!(V30Switches::resolve(all_on, all, true, false), V30Switches::default(), "sm_120a only");
+        assert!(!V30Switches::resolve(all_on, all, false, true).moe_m16, "needs the V28 tile planner");
         let mut no_down = all;
         no_down[V30_MOE_DOWN_W4A4_M16] = false;
-        assert!(!V30Switches::resolve(|_| None, no_down, true, true).moe_m16);
+        assert!(!V30Switches::resolve(all_on, no_down, true, true).moe_m16);
         let mut no_gdn = all;
         no_gdn[V30_GDN_RECUR_2WARP] = false;
-        let r = V30Switches::resolve(|_| None, no_gdn, true, true);
+        let r = V30Switches::resolve(all_on, no_gdn, true, true);
         assert!(r.moe_m16 && !r.gdn_2warp && r.lmhead);
         let mut no_lm = all;
         no_lm[V30_LMHEAD_W4A4_TOPK32] = false;
-        assert!(!V30Switches::resolve(|_| None, no_lm, true, true).lmhead);
-        let off = |key: &'static str| move |k: &str| (k == key).then(|| "0".to_string());
-        assert!(!V30Switches::resolve(off("QWEN4_V30_MOE_M16"), all, true, true).moe_m16);
-        assert!(V30Switches::resolve(off("QWEN4_V30_MOE_M16"), all, true, true).gdn_2warp);
-        assert!(!V30Switches::resolve(off("QWEN4_V30_GDN_2WARP"), all, true, true).gdn_2warp);
-        assert!(!V30Switches::resolve(off("QWEN4_V30_LMHEAD"), all, true, true).lmhead);
+        assert!(!V30Switches::resolve(all_on, no_lm, true, true).lmhead);
+        let only_one = |key: &'static str| move |k: &str| (k == key).then(|| "1".to_string());
+        assert!(V30Switches::resolve(only_one("QWEN4_V30_MOE_M16"), all, true, true).moe_m16);
+        assert!(!V30Switches::resolve(only_one("QWEN4_V30_MOE_M16"), all, true, true).gdn_2warp);
+        assert!(V30Switches::resolve(only_one("QWEN4_V30_GDN_2WARP"), all, true, true).gdn_2warp);
+        assert!(V30Switches::resolve(only_one("QWEN4_V30_LMHEAD"), all, true, true).lmhead);
         assert_eq!(v30_lmhead_dims(256, 32), ((32, 4, 1), (128, 1, 1)));
         assert_eq!(v30_lmhead_dims(384, 32), ((32, 6, 1), (128, 1, 1)));
     }
@@ -50691,12 +50743,10 @@ mod tests {
     #[test]
     fn w7e_paged_verify_splits_follow_the_longest_slot() {
         assert_eq!(choose_paged_verify_splits(0, None), 1);
-        assert_eq!(choose_paged_verify_splits(2047, None), 1);
-        assert_eq!(choose_paged_verify_splits(2048, None), 2);
-        assert_eq!(choose_paged_verify_splits(6143, None), 2);
-        assert_eq!(choose_paged_verify_splits(6144, None), 4);
+        assert_eq!(choose_paged_verify_splits(4095, None), 1);
+        assert_eq!(choose_paged_verify_splits(4096, None), 4);
         assert_eq!(choose_paged_verify_splits(24_576, None), 4);
-        // `QWEN4_PAGED_VERIFY_SPLITS` pins one of the three split counts graphs are captured at.
+        // `QWEN4_PAGED_VERIFY_SPLITS` pins one of the split counts graphs are captured at.
         assert_eq!(choose_paged_verify_splits(24_576, Some("1")), 1);
         assert_eq!(choose_paged_verify_splits(100, Some("4")), 4);
         assert_eq!(choose_paged_verify_splits(100, Some("3")), 2);
@@ -50721,7 +50771,7 @@ mod tests {
 
     #[test]
     fn w7e_graph_key_carries_the_split_count_and_the_cache_holds_64_shapes() {
-        assert_eq!(CONCURRENT_SPEC_GRAPH_CACHE_MAX, 64);
+        assert_eq!(CONCURRENT_SPEC_GRAPH_CACHE_MAX, 128);
         assert_ne!(
             concurrent_spec_graph_key(32, 12, true, false, 1),
             concurrent_spec_graph_key(32, 12, true, false, 4),
@@ -50729,16 +50779,21 @@ mod tests {
         );
         let mut cache = SpecGraphCache::<u32>::default();
         let mut evictions = 0;
-        for c in 1..=32 {
-            for k in [8, 12] {
-                evictions += usize::from(cache.insert(concurrent_spec_graph_key(c, k, false, false, 1), c as u32));
+        for splits in [1usize, 4] {
+            for c in 1..=32 {
+                for k in [8, 12] {
+                    evictions += usize::from(cache.insert(
+                        concurrent_spec_graph_key(c, k, false, false, splits),
+                        c as u32,
+                    ));
+                }
             }
         }
-        assert_eq!((cache.len(), evictions), (64, 0), "C = 1..=32 x K = 8 / 12 never thrashes");
+        assert_eq!((cache.len(), evictions), (128, 0), "C = 1..=32 x K = 8/12 x splits = 1/4 never thrashes");
         let extra = concurrent_spec_graph_key(1, 16, false, false, 1);
-        assert!(cache.insert(extra, 0), "the 65th shape evicts the LRU one");
+        assert!(cache.insert(extra, 0), "the 129th shape evicts the LRU one");
         assert!(!cache.insert(extra, 1), "re-inserting a cached shape evicts nothing");
-        assert_eq!(cache.len(), 64);
+        assert_eq!(cache.len(), 128);
     }
 
     #[test]
@@ -50762,7 +50817,7 @@ mod tests {
         assert_eq!(f["concurrent_spec_graph_captures"], 3);
         assert_eq!(f["concurrent_spec_graph_eager"], 5);
         assert_eq!(f["concurrent_spec_graph_evictions"], 1);
-        assert_eq!(f["concurrent_spec_graph_cache_max"], 64);
+        assert_eq!(f["concurrent_spec_graph_cache_max"], 128);
         assert_eq!(f["decode_stall_ms_total"], 12.5);
         assert_eq!(f["decode_stall_count"], 2);
         assert_eq!(f["kv_oom_truncations"], 0);

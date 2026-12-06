@@ -427,7 +427,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_nvfp4_w4a4_gate_up_swig
 // A rows are the NVFP4-quantized SwiGLU rows mid_packed[ts] (indexed by tok * 8 + slot). Epilogue
 // multiplies by topk_weights[ts] * mid_gs[ts] * down_ts[e] and stores BF16
 // slot_out_bf[ts * 2048 + col], the exact input of `moe_reduce_8slots_shared_sm120`.
-// Static SMEM: 17,152 B.
+// Static SMEM: 15,104 B.
 // Grid: (32, B * 8 / 32 + 256, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120(
     const uint8_t* __restrict__ down_u8,         // [256, 2048, 256] e2m1

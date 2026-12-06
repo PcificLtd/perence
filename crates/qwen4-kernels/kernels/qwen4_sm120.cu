@@ -14207,6 +14207,9 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_decode_multi_slot_v13_s
         s_q_wsq[warp_id] = q_wsq;
         s_k_wsq[warp_id] = k_wsq;
     }
+    // Barrier before taking the conv-state ticket: guarantees all 4 warps have finished
+    // reading `st[ch_q*3..]` / `st[ch_k*3..]` before `tid == 0` signals another block to overwrite.
+    __syncthreads();
     if (tid == 0) {
         __threadfence();
         s_last_reader = (atomicAdd(conv_tickets + c * 16 + kh, 1u) == 15u) ? 1 : 0;

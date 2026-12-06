@@ -33027,6 +33027,7 @@ mod cuda_engine {
             };
             let mut num_partials = CONCURRENT_SPEC_LMHEAD_BLOCKS as i32;
             if tail_rows >= 16
+                && tail_rows <= self.scratch.max_b
                 && self.wave3c.v29.dflash2_dynlen
                 && let (Some(ts_buf), Some(q16_fn), Some(w4a4_fn)) = (
                     self.wave3c.lm_head_ts.as_ref(),

@@ -4,7 +4,7 @@
 // Included at the bottom of `qwen4_sm120.cu` (after `qwen4_sm120_v32.cuh`).
 //
 // Driven directly by `ncu` GB10 sysmem sector counters (`lts__d_sectors_fill_sysmem.sum`):
-//   1. `gdn_verify_pingpong_multi_slot_v33_sm120` & `gdn_replay_all30_multi_slot_v33_sm120`:
+//   1. `gdn_verify_pingpong_multi_slot_v33_sm120`:
 //      16-BF16 (32 B = 1 full LPDDR5X sector) state tiles (Grid `32 x 8 x C`), eliminating the
 //      50% partial-sector waste (`Sec/Ld = 3.15`, `124 GB/s`) of V25's 8-BF16 (16 B) tiles.
 //   2. `moe_nvfp4_down_atomic_v32_sm120`:
@@ -461,6 +461,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B) return;
 
     const int slen = d_short_len[0];
+    if (slen <= 0) {
+        pdl_launch_dependents();
+        return;
+    }
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -658,11 +662,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
 }
 
 // ============================================================================
-// V33-5: Coalesced 32-token-tile HC up + sigmoid mix (replaces V29 16-token uncoalesced mix).
+// V33-5: Coalesced 16-token-tile HC up + sigmoid mix (replaces V29 uncoalesced mix).
 // Eliminates 87-94% partial-sector waste on `normed` / `out` / `out_fp16` (`Sec/Ld = 4.45`,
-// `40.9 GB/s` in V29) by coalescing all 8 columns into warp 0 (32 B exact sector per stream),
-// and halves `W_up_u8` weight reads at `B >= 32` via 32-token tiles (20.6 KiB SMEM -> 4 CTAs/SM).
-// Grid: (256, (B + 31) / 32, 1), Block: (256, 1, 1). Exact 8-arg ABI of V29.
+// `40.9 GB/s` in V29) via a 2-phase barrier-free sigmoid buffer (`s_sig[16][4][8]`) and
+// all-8-warps coalesced 32-byte sector Phase 2 (~12.3 KiB SMEM -> 6 CTAs/SM).
+// Grid: (256, (B + 15) / 16, 1), Block: (256, 1, 1). Exact 8-arg ABI of V29.
 // ============================================================================
 #define V33_HC_BM 16
 extern "C" __global__ __launch_bounds__(256, 6) void fused_hc_up_mix_nvfp4_wide_v33_sm120(

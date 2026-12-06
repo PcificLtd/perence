@@ -419,15 +419,16 @@ fn v26_kernels_keep_only_compile_time_indexed_register_arrays() {
 
 #[test]
 fn v26_static_smem_fits_three_moe_ctas_per_sm() {
-    // gate_up: A 2x32x80 + 2 weights 2x64x80 + scales 2x32x8 + 2x(2x64x8) + 3 x 32 x 4 B.
+    // gate_up (80B padded budget check) + down (64B XOR-swizzled + 1-shot s_sw_all[64][32] = 15,104 B -> 6 CTAs/SM).
     let gate_up = 2 * 32 * 80 + 2 * (2 * 64 * 80) + 2 * 32 * 8 + 2 * (2 * 64 * 8) + 3 * 32 * 4;
-    let down = 2 * 32 * 80 + 2 * 64 * 80 + 2 * 32 * 8 + 2 * 64 * 8 + 2 * 32 * 4;
+    let down = 2 * 32 * 64 + 2 * 64 * 64 + 2 * 32 * 8 + 64 * 32 + 2 * 32 * 4;
     assert_eq!(gate_up, 28_544);
-    assert_eq!(down, 17_152);
+    assert_eq!(down, 15_104);
     assert!(3 * gate_up <= 99 * 1024, "3 gate_up CTAs per 99 KiB SM");
+    assert!(6 * down <= 99 * 1024, "6 down CTAs per 99 KiB SM");
     let src = kernel_source(CUH);
     assert!(src.contains("Static SMEM: 28,544 B"));
-    assert!(src.contains("Static SMEM: 17,152 B"));
+    assert!(src.contains("Static SMEM: 15,104 B"));
     assert!(src.contains("#define V26_SMEM_ROW 80"));
 }
 

@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
-/// Maximum tokens retained after compaction per session pattern ring (~16 KiB per session).
+/// Maximum tokens retained after compaction per session pattern ring (~16 KiB retained, up to
+/// ~32 KiB pre-compaction at `COMPACT_TRIGGER_TOKENS`).
 pub const MAX_SESSION_PATTERN_TOKENS: usize = 4096;
 /// Compaction watermark (`2x` cap) so single-token decode appends are amortized O(1) instead of
 /// rebuilding the index on every token once the ring reaches `MAX_SESSION_PATTERN_TOKENS`.
@@ -542,18 +543,19 @@ mod tests {
         let now = Instant::now();
         let key = store.derive_key(Some("tenant-a"), "long-session");
         store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
-        // Fill past MAX_SESSION_PATTERN_TOKENS, then ingest 1,500 individual decode tokens.
+        // Fill to MAX_SESSION_PATTERN_TOKENS, then ingest 5,000 individual decode tokens so we
+        // cross COMPACT_TRIGGER_TOKENS (8,192) and verify amortized O(1) compaction preserves recent patterns.
         let initial: Vec<i32> = (0..MAX_SESSION_PATTERN_TOKENS as i32).collect();
         store.ingest(key, &initial, now);
         let start = Instant::now();
-        for i in 0..1_500i32 {
+        for i in 0..5_000i32 {
             let tok = 100_000 + (i % 97);
             store.ingest(key, &[tok], now);
         }
         let elapsed = start.elapsed();
         assert!(
-            elapsed.as_millis() < 200,
-            "1,500 single-token ingests past cap took {elapsed:?} (must be amortized O(1), not O(N) rebuild per token)"
+            elapsed.as_millis() < 250,
+            "5,000 single-token ingests across compaction took {elapsed:?} (must be amortized O(1), not O(N) rebuild per token)"
         );
         // Recent repeating sequence must still be proposed accurately.
         let prop = store.propose(key, &[100_000, 100_001, 100_002, 100_003], 3, now);

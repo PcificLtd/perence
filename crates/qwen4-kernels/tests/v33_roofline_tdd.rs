@@ -178,16 +178,26 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
     assert!(v26.contains("s_sw_all[64][32]"));
     assert!(v26.contains("__launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120("));
 
-    // gdn_decode_multi_slot_v13_sm120 uses separate s_red_y to eliminate redundant barriers.
+    // gdn_decode_multi_slot_v13_sm120 uses separate s_red_y to eliminate redundant barriers while
+    // keeping the pre-ticket barrier so all 4 warps finish conv reads before `atomicAdd`.
     let v13_start = cu
         .find("void gdn_decode_multi_slot_v13_sm120(")
         .expect("gdn_decode_v13");
     let v13_end = cu[v13_start..].find("#include \"qwen4_sm120_prefill.cu\"").unwrap() + v13_start;
     let v13_body = &cu[v13_start..v13_end];
     assert!(v13_body.contains("s_red_y[4][16]"));
+    let first_sync = v13_body.find("__syncthreads()").expect("first sync in gdn_decode_v13");
+    let ticket_atomic = v13_body.find("atomicAdd(conv_tickets").expect("conv_tickets atomicAdd");
+    assert!(
+        first_sync < ticket_atomic,
+        "gdn_decode_v13 must call __syncthreads() before tid 0 takes conv_tickets"
+    );
     assert!(
         v13_body.matches("__syncthreads()").count() <= 5,
         "gdn_decode_v13 should use <= 5 barriers (down from 8), found {}",
         v13_body.matches("__syncthreads()").count()
     );
+
+    // V33 W4A4 shortlist matches V29 early-return behavior when d_short_len == 0.
+    assert!(v33.contains("if (slen <= 0) {"));
 }

@@ -164,10 +164,9 @@ impl TokenSampler {
 
         let use_rep = has_repetition_penalty(params.repetition_penalty);
         let use_pres = has_presence_penalty(params.presence_penalty);
-        let apply_penalties = (use_rep || use_pres) && !generated_tokens.is_empty();
 
         self.seen_tokens.clear();
-        if apply_penalties {
+        if penalties_active(params, generated_tokens) {
             collect_seen_tokens(generated_tokens, logits.len(), &mut self.seen_tokens);
         }
 
@@ -220,7 +219,7 @@ impl TokenSampler {
         let use_rep = has_repetition_penalty(params.repetition_penalty);
         let use_pres = has_presence_penalty(params.presence_penalty);
         let mut seen = HashSet::new();
-        if (use_rep || use_pres) && !generated_tokens.is_empty() {
+        if penalties_active(params, generated_tokens) {
             collect_seen_tokens(generated_tokens, logits.len(), &mut seen);
         }
 
@@ -277,6 +276,17 @@ impl TokenSampler {
         self.rng_state = x;
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
+}
+
+/// `true` when [`TokenSampler::sample`] adjusts scores for this request's history: a non-neutral
+/// `repetition_penalty` or `presence_penalty` and at least one generated token. A penalty can
+/// promote a token from anywhere in the vocabulary or demote every leading one, so any path that
+/// keeps only the top raw scores before sampling matches the full sampler only when this is
+/// `false`.
+pub fn penalties_active(params: &SamplingParams, generated_tokens: &[i32]) -> bool {
+    (has_repetition_penalty(params.repetition_penalty)
+        || has_presence_penalty(params.presence_penalty))
+        && !generated_tokens.is_empty()
 }
 
 #[inline]

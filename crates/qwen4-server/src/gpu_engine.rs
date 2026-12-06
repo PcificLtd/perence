@@ -4251,8 +4251,9 @@ pub fn merge_lmhead_topk_partials(vals: &[f32], ids: &[i32], k: usize) -> Vec<(i
 /// Samples one token from the top candidates with the slot's own sampler and parameters, using
 /// [`crate::qwen4_sampler::TokenSampler::sample`] on the compact candidate logits. For
 /// `top_k <= candidates` this equals sampling the full vocabulary; `top_k = 0` keeps every
-/// candidate (the same top-32 truncation as the single-stream GPU sampler). Penalties apply to
-/// generated tokens that are among the candidates.
+/// candidate (the same top-32 truncation as the single-stream GPU sampler). Penalties only see
+/// generated tokens that are among the candidates, so rows with active penalties sample from
+/// full logits instead ([`concurrent_full_logits_rows`]).
 /// Samples from top-k candidates after filtering out any token forbidden by `allowed_mask`.
 /// If all top-k candidates are masked out (fallback when the GPU kernel was unmasked), returns the
 /// first allowed token ID in `allowed_mask` (typically EOS or a structural token) so invalid tokens
@@ -4305,6 +4306,56 @@ pub fn sample_from_topk_candidates(
     cands[idx.min(cands.len() - 1)].0
 }
 
+/// Indices (ascending) of the rows of a concurrent plain step that must sample from
+/// full-vocabulary logits instead of the raw top-32 candidates: rows whose history penalties are
+/// active ([`crate::qwen4_sampler::penalties_active`]). A penalty can lift a token from outside
+/// the raw top-32 or push every one of them below the 33rd, and a token dropped by truncation
+/// cannot be restored afterwards. Every other row keeps the top-32 path, which is exact for it.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn concurrent_full_logits_rows(rows: &[DecodeRow<'_>]) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter(|(_, r)| crate::qwen4_sampler::penalties_active(r.sampling, r.generated))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// `(first_row, rows)` full-logits `lm_head` launches covering the ascending row indices `rows`:
+/// one per [`MAX_DECODE_BATCH`]-row chunk that holds any of them, from its first such row to its
+/// last, so a step sweeps the 286 MB head at most once per chunk and reads back only that span.
+pub fn full_logits_row_spans(rows: &[usize]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for &r in rows {
+        match spans.last_mut() {
+            Some((first, n)) if *first / MAX_DECODE_BATCH == r / MAX_DECODE_BATCH => {
+                *n = r - *first + 1;
+            }
+            _ => spans.push((r, 1)),
+        }
+    }
+    spans
+}
+
+/// Samples one row from its full `[VOCAB_SIZE]` logits exactly like single-stream decode
+/// ([`crate::qwen4_sampler::TokenSampler::sample`] over every token, penalties included), after
+/// forbidding every token outside `allowed_mask`.
+pub fn sample_full_logits_row(
+    sampler: &mut crate::qwen4_sampler::TokenSampler,
+    logits: &mut [f32],
+    params: &SamplingParams,
+    generated: &[i32],
+    allowed_mask: Option<&[u32]>,
+) -> i32 {
+    if let Some(mask) = allowed_mask {
+        for (id, logit) in logits.iter_mut().enumerate() {
+            if !crate::json_grammar::mask_is_allowed(mask, id) {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+    sampler.sample(logits, params, generated)
+}
+
 /// Readback of the GPU-reduced concurrent `lm_head`: `[8, 32]` i32 ids + `[8, 32]` f32 probs per
 /// <= 8-row chunk (2 KiB instead of the 1 MiB of raw `[8, 510, 32]` partials).
 pub const CONCURRENT_TOPK_READBACK_BYTES: usize = MAX_DECODE_BATCH * 32 * 8;
@@ -4322,20 +4373,6 @@ pub fn concurrent_topk_reduce_sampling() -> SamplingParams {
         repetition_penalty: 1.0,
         seed: 0,
     }
-}
-
-/// The GPU reduce returns `softmax(top-32 logits)`, i.e. the logits minus one per-row constant.
-/// Temperature, top-k / top-p / min-p and the additive presence penalty are shift-invariant;
-/// the multiplicative repetition penalty is not, so rows using it keep the raw-logit merge.
-pub fn concurrent_rows_allow_gpu_topk_reduce<'a, I>(params: I) -> bool
-where
-    I: IntoIterator<Item = &'a SamplingParams>,
-{
-    // Same predicate as the sampler's `has_repetition_penalty`.
-    params.into_iter().all(|p| {
-        let r = p.repetition_penalty;
-        !(r.is_finite() && r > 0.0 && (r - 1.0).abs() > 1e-6)
-    })
 }
 
 /// `(id, ln p)` candidates from one GPU-reduced row (`len` valid entries): logits up to a constant.
@@ -13324,8 +13361,8 @@ mod cuda_engine {
         V14KernelsLoaded, VramVisionKey, cache_snap_with_pool, parse_default_off_env,
         should_use_v14_small_n_k8192_b8, select_v14_moe_down_shared_gated, v14_ple_multi_slot_launch,
         v14_point_mass_mask, host_round_rec, initial_adaptive_mtp_steps,
-        CONCURRENT_PLE_PTR_TABLE_BYTES, concurrent_rows_allow_gpu_topk_reduce,
-        concurrent_topk_reduce_sampling, gpu_topk_probs_to_candidates, CONCURRENT_TOPK_READBACK_BYTES,
+        CONCURRENT_PLE_PTR_TABLE_BYTES, concurrent_full_logits_rows, full_logits_row_spans,
+        sample_full_logits_row, concurrent_topk_reduce_sampling, gpu_topk_probs_to_candidates, CONCURRENT_TOPK_READBACK_BYTES,
         BackgroundSessionSaver, CaptureSizes, CaptureSpans, RawCapturedSessionState,
         SESSION_PINNED_POOL_MAX_IDLE, SessionSaveJob, lock_session_caches, plan_capture_spans,
         push_pinned_buf_capped, run_session_save_job,
@@ -34413,8 +34450,8 @@ mod cuda_engine {
 
             // 6. Fused NVFP4 lm_head top-32 per <= 8-row chunk (eager: the chunks reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
-            // (2 KiB pinned readback instead of 1 MiB pageable) unless a row uses the
-            // repetition penalty, which needs raw logits; then sampled per slot on the host.
+            // (2 KiB pinned readback instead of 1 MiB pageable), then sampled per slot on the host.
+            // Rows with active history penalties skip the top-32 and sample from full logits (6c).
             // 6a. Batched Stage-1 Top-32 path: used whenever `C >= 16` with `128x4` scales, OR
             // whenever any row has an active non-thinking JSON grammar (pre-top-32 GPU masking!).
             let has_active_grammar = rows.iter().any(|r| {
@@ -34441,7 +34478,10 @@ mod cuda_engine {
                 matches!(self.lm_head, DenseWeight::Nvfp4 { scales_128x4: Some(_), .. });
             let use_batched_lmhead = (c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
                 || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some());
-            if use_batched_lmhead
+            let mut full_rows = concurrent_full_logits_rows(rows);
+            let mut next = vec![0i32; c];
+            if full_rows.len() < c
+                && use_batched_lmhead
                 && let Some(spec) = pool.spec.as_ref()
                 && let Some(num_partials) = self.launch_batched_lmhead_stage1_v25_masked(
                     spec,
@@ -34458,8 +34498,10 @@ mod cuda_engine {
                 self.mem_ops
                     .memcpy_dtoh_async(&mut ids, spec.lmhead_stage1_ids.device_ptr(), stream)?;
                 self.backend.synchronize()?;
-                let mut next = Vec::with_capacity(c);
                 for (i, row) in rows.iter().enumerate() {
+                    if full_rows.contains(&i) {
+                        continue;
+                    }
                     let span = i * per_row * 4..(i + 1) * per_row * 4;
                     let v: Vec<f32> = vals[span.clone()]
                         .chunks_exact(4)
@@ -34473,65 +34515,70 @@ mod cuda_engine {
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
                     let mask_ref = row_masks.as_ref().map(|m| m[i].as_slice());
-                    next.push(sample_from_topk_candidates_masked(
+                    next[i] = sample_from_topk_candidates_masked(
                         sampler,
                         &cands,
                         row.sampling,
                         row.generated,
                         mask_ref,
-                    ));
+                    );
                 }
-                return Ok(next);
+            } else if row_masks.is_some() || full_rows.len() == c {
+                // Every row samples from full logits: an active JSON grammar without the V31
+                // masked Stage-1 kernel or spec pool (NEVER fall through to unmasked fused
+                // top-32!), or penalties active on every row (the top-32 would go unused).
+                full_rows = (0..c).collect();
+            } else {
+                self.sample_concurrent_rows_fused_top32(
+                    pool,
+                    rows,
+                    samplers,
+                    final_x_fp16,
+                    &full_rows,
+                    &mut next,
+                )?;
             }
 
-            // Fallback hard-constrained logits path when any row has an active JSON grammar but
-            // the V31 masked Stage-1 kernel or spec pool is unavailable: NEVER fall through to
-            // unmasked fused top-32!
-            if let Some(ref masks) = row_masks {
-                let x_f32 = self.scratch.x_in.device_ptr();
-                let mut next = Vec::with_capacity(c);
-                for r0 in (0..c).step_by(MAX_DECODE_BATCH) {
-                    let n = (c - r0).min(MAX_DECODE_BATCH);
-                    {
-                        let ctx = self.dense_ctx();
-                        launch_dense(
-                            &ctx,
-                            &self.lm_head,
-                            x_f32 + (r0 * HIDDEN_SIZE * 4) as u64,
-                            self.scratch.logits.device_ptr(),
-                            n as i32,
-                        )?;
-                    }
-                    self.sync_and_read_logits(n)?;
-                    for i in 0..n {
-                        let row = &rows[r0 + i];
-                        let row_logits =
-                            &mut self.host_logits[i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE];
-                        let row_mask = &masks[r0 + i];
-                        for (id, logit) in row_logits.iter_mut().enumerate() {
-                            if !crate::json_grammar::mask_is_allowed(row_mask, id) {
-                                *logit = f32::NEG_INFINITY;
-                            }
-                        }
-                        let sampler = samplers[row.slot]
-                            .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                        next.push(sampler.sample(row_logits, row.sampling, row.generated));
-                    }
-                }
-                return Ok(next);
+            // 6c. Full-vocabulary logits for the remaining rows, sampled exactly like
+            // single-stream decode (penalties over every token, then the grammar mask's veto).
+            if !full_rows.is_empty() {
+                self.sample_concurrent_rows_full_logits(
+                    rows,
+                    samplers,
+                    &full_rows,
+                    row_masks.as_deref(),
+                    &mut next,
+                )?;
             }
+            Ok(next)
+        }
 
-            let gpu_reduce = self.kernels.gpu_topk_softmax_filter_reduce.is_some()
-                && concurrent_rows_allow_gpu_topk_reduce(rows.iter().map(|r| r.sampling));
+        /// Samples every row of a concurrent plain step not in `skip_rows` from the fused NVFP4
+        /// `lm_head` top-32 of its `<= 8`-row chunk, GPU-reduced to a 2 KiB pinned readback when
+        /// the reduce kernel is loaded, raw partials merged on the host otherwise.
+        fn sample_concurrent_rows_fused_top32(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            final_x_fp16: Option<u64>,
+            skip_rows: &[usize],
+            next: &mut [i32],
+        ) -> Result<()> {
+            let c = rows.len();
+            let stream = self.backend.raw_stream();
+            let gpu_reduce = self.kernels.gpu_topk_softmax_filter_reduce.is_some();
             if gpu_reduce {
                 self.upload_gpu_sample_ctrl(0, &concurrent_topk_reduce_sampling(), 0, 0)?;
             }
             let ctx = self.dense_ctx();
             let x_f32 = self.scratch.x_in.device_ptr();
             let partials = ctx.sm_grid.full_lmhead_partials as usize * LMHEAD_TOPK_MAX_K;
-            let mut next = Vec::with_capacity(c);
             for r0 in (0..c).step_by(MAX_DECODE_BATCH) {
                 let n = (c - r0).min(MAX_DECODE_BATCH);
+                if (r0..r0 + n).all(|r| skip_rows.contains(&r)) {
+                    continue;
+                }
                 let fp16 = final_x_fp16.map(|p| p + (r0 * HIDDEN_SIZE * 2) as u64);
                 if !dispatch_fused_lmhead_topk(
                     &ctx,
@@ -34581,6 +34628,9 @@ mod cuda_engine {
                     let rb = pool.topk_readback.as_slice();
                     let word = |off: usize| [rb[off], rb[off + 1], rb[off + 2], rb[off + 3]];
                     for i in 0..n {
+                        if skip_rows.contains(&(r0 + i)) {
+                            continue;
+                        }
                         let row = &rows[r0 + i];
                         let ids: Vec<i32> = (0..K)
                             .map(|j| i32::from_le_bytes(word((i * K + j) * 4)))
@@ -34592,12 +34642,12 @@ mod cuda_engine {
                         let cands = gpu_topk_probs_to_candidates(&ids, &probs, len);
                         let sampler = samplers[row.slot]
                             .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                        next.push(sample_from_topk_candidates(
+                        next[r0 + i] = sample_from_topk_candidates(
                             sampler,
                             &cands,
                             row.sampling,
                             row.generated,
-                        ));
+                        );
                     }
                     continue;
                 }
@@ -34615,6 +34665,9 @@ mod cuda_engine {
                 )?;
                 self.backend.synchronize()?;
                 for i in 0..n {
+                    if skip_rows.contains(&(r0 + i)) {
+                        continue;
+                    }
                     let row = &rows[r0 + i];
                     let span = i * partials * 4..(i + 1) * partials * 4;
                     let v: Vec<f32> = vals[span.clone()]
@@ -34628,15 +34681,57 @@ mod cuda_engine {
                     let cands = merge_lmhead_topk_partials(&v, &d, LMHEAD_TOPK_MAX_K);
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                    next.push(sample_from_topk_candidates(
+                    next[r0 + i] = sample_from_topk_candidates(
                         sampler,
                         &cands,
                         row.sampling,
                         row.generated,
-                    ));
+                    );
                 }
             }
-            Ok(next)
+            Ok(())
+        }
+
+        /// Samples `full_rows` (ascending) of a concurrent plain step from full `[VOCAB_SIZE]`
+        /// logits of the final hidden rows in `scratch.x_in` ([`full_logits_row_spans`]: one
+        /// dense `lm_head` launch and readback per 8-row chunk holding any of them), each through
+        /// [`sample_full_logits_row`] with its grammar mask when the step has one.
+        fn sample_concurrent_rows_full_logits(
+            &mut self,
+            rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            full_rows: &[usize],
+            masks: Option<&[Vec<u32>]>,
+            next: &mut [i32],
+        ) -> Result<()> {
+            let x_f32 = self.scratch.x_in.device_ptr();
+            for (r0, n) in full_logits_row_spans(full_rows) {
+                {
+                    let ctx = self.dense_ctx();
+                    launch_dense(
+                        &ctx,
+                        &self.lm_head,
+                        x_f32 + (r0 * HIDDEN_SIZE * 4) as u64,
+                        self.scratch.logits.device_ptr(),
+                        n as i32,
+                    )?;
+                }
+                self.sync_and_read_logits(n)?;
+                for &r in full_rows.iter().filter(|&&r| (r0..r0 + n).contains(&r)) {
+                    let row = &rows[r];
+                    let i = r - r0;
+                    let sampler = samplers[row.slot]
+                        .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
+                    next[r] = sample_full_logits_row(
+                        sampler,
+                        &mut self.host_logits[i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE],
+                        row.sampling,
+                        row.generated,
+                        masks.map(|m| m[r].as_slice()),
+                    );
+                }
+            }
+            Ok(())
         }
 
         /// Admits a request into a free slot (requires [`Self::enable_concurrent_batching`]).
@@ -48424,14 +48519,7 @@ mod tests {
     }
 
     #[test]
-    fn wave4b_gpu_topk_reduce_only_without_repetition_penalty() {
-        let plain = SamplingParams::default();
-        let rep = SamplingParams {
-            repetition_penalty: 1.1,
-            ..SamplingParams::default()
-        };
-        assert!(concurrent_rows_allow_gpu_topk_reduce([&plain, &plain]));
-        assert!(!concurrent_rows_allow_gpu_topk_reduce([&plain, &rep]));
+    fn wave4b_gpu_topk_reduce_uses_neutral_params() {
         // The reduce runs with neutral params: `T = 1`, no top-p / min-p, all 32 candidates.
         let (f, u) = pack_gpu_sample_ctrl(&concurrent_topk_reduce_sampling(), 0, 0);
         assert_eq!(f, [1.0, 1.0, 0.0]);
@@ -55353,6 +55441,197 @@ mod tests {
         cov.advance(4300, 2200);
         assert!(cov.is_valid(DFLASH2_SLIDING_WINDOW, 6500));
         assert_eq!(cov.ctx_from(DFLASH2_SLIDING_WINDOW, 6500), 6500 - DFLASH2_SLIDING_WINDOW);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Concurrent sampling applies history penalties before any vocabulary truncation.
+    // ---------------------------------------------------------------------------------------
+
+    fn penalty_test_row<'a>(slot: usize, generated: &'a [i32], sampling: &'a SamplingParams) -> DecodeRow<'a> {
+        DecodeRow {
+            slot,
+            token: generated.last().copied().unwrap_or(0),
+            rope_pos: 0,
+            kv_len: 1,
+            page_table: &[],
+            history: generated,
+            generated,
+            sampling,
+        }
+    }
+
+    /// Host half of one concurrent plain step with `TokenSampler::new(seed)` per row: the rows
+    /// [`concurrent_full_logits_rows`] selects sample from full logits, the rest from the merged
+    /// raw top-32 (one partial block holding the whole test vocabulary).
+    fn concurrent_step_tokens(rows: &[DecodeRow<'_>], logits: &[f32], seed: u64) -> Vec<i32> {
+        let full = concurrent_full_logits_rows(rows);
+        let ids: Vec<i32> = (0..logits.len() as i32).collect();
+        rows.iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut sampler = TokenSampler::new(seed);
+                if full.contains(&i) {
+                    let mut row_logits = logits.to_vec();
+                    sample_full_logits_row(&mut sampler, &mut row_logits, r.sampling, r.generated, None)
+                } else {
+                    let cands = merge_lmhead_topk_partials(logits, &ids, 32);
+                    sample_from_topk_candidates(&mut sampler, &cands, r.sampling, r.generated)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn area2_penalized_greedy_matches_full_sampler() {
+        // Tokens 0..31 score 0.5, token 32 scores 0.25 and is the only generated token: a
+        // presence penalty of -1 lifts it to 1.25, outside the raw top-32.
+        let mut logits = vec![0.5f32; 40];
+        logits[32] = 0.25;
+        for l in &mut logits[33..] {
+            *l = -1.0;
+        }
+        let generated = [32];
+        let p = SamplingParams { temperature: 0.0, presence_penalty: -1.0, ..SamplingParams::default() };
+        let expected = TokenSampler::new(11).sample(&logits, &p, &generated);
+        assert_eq!(expected, 32);
+
+        // Truncating raw scores first loses token 32 for good.
+        let ids: Vec<i32> = (0..40).collect();
+        let cands = merge_lmhead_topk_partials(&logits, &ids, 32);
+        assert!(cands.iter().all(|c| c.0 != 32));
+        assert_eq!(sample_from_topk_candidates(&mut TokenSampler::new(11), &cands, &p, &generated), 0);
+
+        let rows = [penalty_test_row(0, &generated, &p)];
+        assert_eq!(concurrent_step_tokens(&rows, &logits, 11), vec![expected]);
+    }
+
+    #[test]
+    fn concurrent_positive_penalties_demoting_all_raw_top32_select_token_32() {
+        // Tokens 0..31 score 1.0 and were all generated; token 32 scores 0.9. Any penalty that
+        // pushes the leaders below 0.9 must make token 32 win.
+        let mut logits = vec![0.0f32; 48];
+        for l in &mut logits[..32] {
+            *l = 1.0;
+        }
+        logits[32] = 0.9;
+        let generated: Vec<i32> = (0..32).collect();
+        let cases = [
+            SamplingParams { temperature: 0.0, presence_penalty: 0.5, ..SamplingParams::default() },
+            SamplingParams { temperature: 0.0, repetition_penalty: 2.0, ..SamplingParams::default() },
+            SamplingParams {
+                temperature: 0.0,
+                repetition_penalty: 1.5,
+                presence_penalty: 0.2,
+                ..SamplingParams::default()
+            },
+        ];
+        for p in &cases {
+            let expected = TokenSampler::new(5).sample(&logits, p, &generated);
+            assert_eq!(expected, 32, "{p:?}");
+            let rows = [penalty_test_row(3, &generated, p)];
+            assert_eq!(concurrent_step_tokens(&rows, &logits, 5), vec![expected], "{p:?}");
+        }
+
+        // Stochastic sampling draws from the same penalized full distribution, seed for seed.
+        let stochastic = SamplingParams {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.9,
+            presence_penalty: 0.5,
+            ..SamplingParams::default()
+        };
+        for seed in 1..=64u64 {
+            let expected = TokenSampler::new(seed).sample(&logits, &stochastic, &generated);
+            let rows = [penalty_test_row(0, &generated, &stochastic)];
+            assert_eq!(concurrent_step_tokens(&rows, &logits, seed), vec![expected], "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn concurrent_neutral_penalties_stay_on_top32_and_match_full_sampler() {
+        let logits: Vec<f32> = (0..300).map(|i| (((i * 7919) % 1009) as f32 / 97.0) - 5.0).collect();
+        let generated = [17, 250, 3];
+        let greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+        let sampled = SamplingParams { temperature: 0.7, top_k: 20, ..SamplingParams::default() };
+        // A penalty with no generated history adjusts nothing, so top-32 stays exact.
+        let rep_no_history = SamplingParams { repetition_penalty: 1.3, ..greedy.clone() };
+        let rows = [
+            penalty_test_row(0, &generated, &greedy),
+            penalty_test_row(1, &generated, &sampled),
+            penalty_test_row(2, &[], &rep_no_history),
+        ];
+        assert!(concurrent_full_logits_rows(&rows).is_empty());
+        for seed in 1..=32u64 {
+            let want: Vec<i32> = rows
+                .iter()
+                .map(|r| TokenSampler::new(seed).sample(&logits, r.sampling, r.generated))
+                .collect();
+            assert_eq!(concurrent_step_tokens(&rows, &logits, seed), want, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn concurrent_full_logits_routing_selects_only_penalized_rows() {
+        let plain = SamplingParams::default();
+        let neg_presence = SamplingParams { presence_penalty: -0.5, ..SamplingParams::default() };
+        let rep_up = SamplingParams { repetition_penalty: 1.1, ..SamplingParams::default() };
+        let rep_down = SamplingParams { repetition_penalty: 0.9, ..SamplingParams::default() };
+        let history = [7, 9];
+        let mut rows: Vec<DecodeRow<'_>> = (0..16).map(|s| penalty_test_row(s, &history, &plain)).collect();
+        assert!(concurrent_full_logits_rows(&rows).is_empty());
+        rows[5] = penalty_test_row(5, &history, &rep_up);
+        rows[12] = penalty_test_row(12, &history, &neg_presence);
+        rows[13] = penalty_test_row(13, &history, &rep_down);
+        assert_eq!(concurrent_full_logits_rows(&rows), vec![5, 12, 13]);
+
+        // One `lm_head` launch per 8-row chunk holding penalized rows, from its first to its last.
+        assert_eq!(full_logits_row_spans(&[]), vec![]);
+        assert_eq!(full_logits_row_spans(&[5, 12, 13]), vec![(5, 1), (12, 2)]);
+        assert_eq!(full_logits_row_spans(&[1, 6, 9, 20, 23]), vec![(1, 6), (9, 1), (20, 4)]);
+        let all: Vec<usize> = (0..16).collect();
+        assert_eq!(full_logits_row_spans(&all), vec![(0, 8), (8, 8)]);
+    }
+
+    #[test]
+    fn concurrent_full_logits_row_applies_grammar_mask_before_penalties() {
+        let mut logits = vec![0.5f32; 64];
+        logits[32] = 0.25;
+        let generated = [32];
+        let p = SamplingParams { temperature: 0.0, presence_penalty: -1.0, ..SamplingParams::default() };
+        // Allow only tokens 32..64.
+        let mask = [0u32, u32::MAX];
+        let mut sampler = TokenSampler::new(1);
+        assert_eq!(sample_full_logits_row(&mut sampler, &mut logits.clone(), &p, &generated, Some(&mask)), 32);
+        // Forbid token 32: the best allowed token is 33.
+        let mask = [0u32, !1u32];
+        assert_eq!(sample_full_logits_row(&mut sampler, &mut logits, &p, &generated, Some(&mask)), 33);
+    }
+
+    #[test]
+    fn penalized_rows_never_enter_concurrent_spec_verify() {
+        let greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+        let penalized = [
+            SamplingParams { presence_penalty: -1.0, ..greedy.clone() },
+            SamplingParams { presence_penalty: 0.5, ..greedy.clone() },
+            SamplingParams { repetition_penalty: 1.1, ..greedy.clone() },
+            SamplingParams { repetition_penalty: 0.9, ..greedy.clone() },
+        ];
+        let view = |slot: usize, sampling| ConcurrentSpecRowView {
+            slot,
+            kv_len: 5000,
+            reserved_kv_rows: 5024,
+            coverage: Dflash2Coverage { from: 0, end: 4999 },
+            sampling,
+        };
+        for p in &penalized {
+            let views = vec![view(0, &greedy), view(1, p), view(2, &greedy)];
+            assert!(!can_run_concurrent_spec(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K), "{p:?}");
+            for partial in [false, true] {
+                let part = partition_concurrent_spec_slots(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K, partial);
+                assert_eq!(part.spec_indices, vec![0, 2], "{p:?}");
+                assert_eq!(part.plain_vetoes, vec![(1, SpecRowVeto::Sampling)], "{p:?}");
+            }
+        }
     }
 
     #[test]

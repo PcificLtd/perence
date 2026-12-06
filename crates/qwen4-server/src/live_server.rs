@@ -2470,6 +2470,9 @@ mod server_impl {
         RecentTraces {
             reply_tx: oneshot::Sender<serde_json::Value>,
         },
+        EcuTelemetry {
+            reply_tx: oneshot::Sender<serde_json::Value>,
+        },
         EvictExpiredCaches,
     }
 
@@ -3041,7 +3044,9 @@ mod server_impl {
             GpuJob::Prewarm { contract, .. } => contract
                 .as_deref()
                 .is_some_and(RequestContract::interactive_priority),
-            GpuJob::DebugProfile { .. } | GpuJob::RecentTraces { .. } => true,
+            GpuJob::DebugProfile { .. }
+            | GpuJob::RecentTraces { .. }
+            | GpuJob::EcuTelemetry { .. } => true,
             GpuJob::EvictExpiredCaches => false,
         }
     }
@@ -3059,7 +3064,10 @@ mod server_impl {
     fn is_inline_control_job(job: &GpuJob) -> bool {
         matches!(
             job,
-            GpuJob::Prewarm { .. } | GpuJob::RecentTraces { .. } | GpuJob::EvictExpiredCaches
+            GpuJob::Prewarm { .. }
+            | GpuJob::RecentTraces { .. }
+            | GpuJob::EcuTelemetry { .. }
+            | GpuJob::EvictExpiredCaches
         )
     }
 
@@ -3151,6 +3159,9 @@ mod server_impl {
             }
             GpuJob::RecentTraces { reply_tx } => {
                 let _ = reply_tx.send(engine.recent_traces_json());
+            }
+            GpuJob::EcuTelemetry { reply_tx } => {
+                let _ = reply_tx.send(engine.ecu_telemetry_json());
             }
             GpuJob::EvictExpiredCaches => match engine.evict_expired_session_caches() {
                 Ok(0) => {}
@@ -3337,6 +3348,39 @@ mod server_impl {
                     return Ok(());
                 };
                 handle_prewarm(&mut stream, &state, &req.headers, &req.body).await?;
+            }
+            ("GET", "/debug/ecu") => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let sent = state
+                    .job_tx
+                    .send(GpuJob::EcuTelemetry { reply_tx })
+                    .await
+                    .is_ok();
+                match (sent, reply_rx.await) {
+                    (true, Ok(ecu)) => {
+                        let body = serde_json::to_string(&ecu).expect("serialize ecu telemetry");
+                        write_json_response(&mut stream, 200, "OK", &body).await?;
+                    }
+                    _ => {
+                        write_error_json(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            "GPU worker is not accepting requests",
+                        )
+                        .await?;
+                    }
+                }
             }
             ("GET", "/debug/traces/recent") => {
                 let Some(state) = readiness.get_ready().await else {

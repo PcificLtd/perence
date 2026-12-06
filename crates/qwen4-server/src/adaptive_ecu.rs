@@ -41,6 +41,16 @@ pub enum SchedMode {
 }
 
 impl SchedMode {
+    /// Canonical lowercase label for observability endpoints and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wave9 => "wave9",
+            Self::AlwaysPlain => "plain",
+            Self::AlwaysSpec => "always-spec",
+            Self::EcuAdaptive => "ecu-adaptive",
+        }
+    }
+
     /// Parses `QWEN4_SCHED_MODE` (`wave9`, `plain`, `always-spec`, `ecu-adaptive`).
     pub fn from_env_str(raw: Option<&str>) -> Self {
         Self::resolve_for_hardware(raw, true)
@@ -85,6 +95,14 @@ pub enum EcuPressureState {
 }
 
 impl EcuPressureState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Yellow => "yellow",
+            Self::Red => "red",
+        }
+    }
+
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Yellow,
@@ -441,9 +459,9 @@ pub fn cliff_aware_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> O
 pub struct OnlineStepTimers {
     /// EWMA of plain decode step wall time (ms) bucketed by `c` (`0..=64`).
     plain_ms: [f32; 65],
-    /// EWMA of speculative verify round wall time (ms) bucketed by `c` (`0..=64`).
-    verify_ms: [f32; 65],
-    /// Rolling overhead ratio `rho` (draft + lm_head + rollback + Engram relative to verify).
+    /// EWMA of complete speculative round wall time (ms) bucketed by `(c, k)` (`0..=64`, `0..=16`).
+    verify_ms: [[f32; 17]; 65],
+    /// Cold-prior overhead ratio `rho` applied ONLY before live complete-round timings exist.
     overhead_rho: f32,
     /// Consecutive `C == 1` steps observed since last concurrent batch (L2 re-pin dwell).
     single_stream_dwell: u32,
@@ -453,7 +471,7 @@ impl Default for OnlineStepTimers {
     fn default() -> Self {
         Self {
             plain_ms: [0.0; 65],
-            verify_ms: [0.0; 65],
+            verify_ms: [[0.0; 17]; 65],
             overhead_rho: 0.20,
             single_stream_dwell: ECU_L2_REPIN_DWELL_STEPS,
         }
@@ -480,14 +498,21 @@ impl OnlineStepTimers {
         }
     }
 
-    /// Updates rolling speculative verify round latency for concurrency `c`.
+    /// Updates rolling complete speculative round latency for `(c, k = 8)`.
     pub fn record_verify_round(&mut self, c: usize, elapsed_ms: f32) {
+        self.record_verify_round_k(c, 8, elapsed_ms);
+    }
+
+    /// Updates rolling complete speculative round latency for `(c, k)` (`EWMA alpha = 0.25`).
+    /// `elapsed_ms` must measure the full round (draft + verify + rollback + ingest).
+    pub fn record_verify_round_k(&mut self, c: usize, k: usize, elapsed_ms: f32) {
         if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
             return;
         }
         let idx = c.min(64);
-        let cur = self.verify_ms[idx];
-        self.verify_ms[idx] = if cur <= 0.0 {
+        let kb = k.min(16);
+        let cur = self.verify_ms[idx][kb];
+        self.verify_ms[idx][kb] = if cur <= 0.0 {
             elapsed_ms
         } else {
             0.75 * cur + 0.25 * elapsed_ms
@@ -509,14 +534,17 @@ impl OnlineStepTimers {
         active_c <= 1 && self.single_stream_dwell >= ECU_L2_REPIN_DWELL_STEPS
     }
 
-    /// Computes the live speculative breakeven `e*(C)` from measured step timers, falling back
-    /// to the parametric hardware cost model before both plain and verify timers are populated.
+    /// Computes the live speculative breakeven `e*(C, K)` from measured complete-round timers,
+    /// falling back to the parametric hardware cost model before both timers are populated.
+    /// Because `verify_ms[c][k]` already times the complete round (draft + verify + rollback +
+    /// ingest), the live ratio is `tv / tp` directly with no double-counted overhead factor.
     pub fn online_breakeven_emit(&self, c: usize, k: usize, model: &BlackwellCostModel) -> f32 {
         let idx = c.min(64);
+        let kb = k.min(16);
         let tp = self.plain_ms[idx];
-        let tv = self.verify_ms[idx];
+        let tv = self.verify_ms[idx][kb];
         if tp > 0.0 && tv > 0.0 {
-            return ((1.0 + self.overhead_rho) * (tv / tp)).clamp(1.3, 6.0);
+            return (tv / tp).clamp(1.2, 6.0);
         }
         // Cold prior from expert-union byte model until both plain and verify timers exist.
         let p_est = model.predict_step_ms(c.max(1), 0, 0).max(0.5);
@@ -698,6 +726,7 @@ pub fn next_pressure_state(
 /// Background 100 ms Tier-1 ECU supervisor publishing lock-free [`EcuSnapshot`]s.
 pub struct EcuSupervisor {
     packed: Arc<AtomicU64>,
+    pressure_transitions: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -716,15 +745,18 @@ impl EcuSupervisor {
             request_page_cache_trim: false,
         };
         let packed = Arc::new(AtomicU64::new(initial.pack()));
+        let pressure_transitions = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         if !unified_memory {
             return Self {
                 packed,
+                pressure_transitions,
                 stop,
                 handle: None,
             };
         }
         let packed_bg = Arc::clone(&packed);
+        let transitions_bg = Arc::clone(&pressure_transitions);
         let stop_bg = Arc::clone(&stop);
 
         let handle = std::thread::Builder::new()
@@ -746,6 +778,7 @@ impl EcuSupervisor {
                     if next != state {
                         state = next;
                         last_change = Instant::now();
+                        transitions_bg.fetch_add(1, Ordering::Relaxed);
                     }
                     let snap = EcuSnapshot {
                         pressure: state,
@@ -767,6 +800,7 @@ impl EcuSupervisor {
 
         Self {
             packed,
+            pressure_transitions,
             stop,
             handle,
         }
@@ -775,6 +809,123 @@ impl EcuSupervisor {
     /// Lock-free ~10 ns snapshot read on the hot decode path.
     pub fn snapshot(&self) -> EcuSnapshot {
         EcuSnapshot::unpack(self.packed.load(Ordering::Relaxed))
+    }
+
+    /// Number of memory-pressure state transitions observed since engine startup.
+    pub fn pressure_transitions(&self) -> u64 {
+        self.pressure_transitions.load(Ordering::Relaxed)
+    }
+}
+
+/// Lock-free scheduler transition and cache-window counters exposed via `GET /debug/ecu`
+/// with zero GPU synchronization or worker queue stalls.
+#[derive(Debug)]
+pub struct EcuTelemetryAtomics {
+    sched_mode: SchedMode,
+    /// `0` = none yet, `1` = plain, `2` = spec.
+    last_concurrent_mode: AtomicU64,
+    plain_steps: AtomicU64,
+    spec_rounds: AtomicU64,
+    spec_mode_switches: AtomicU64,
+    active_v25_splits: AtomicU64,
+    active_spec_k: AtomicU64,
+    l2_persist_active: AtomicBool,
+    l2_persist_releases: AtomicU64,
+    l2_persist_restores: AtomicU64,
+    engram_pressure_trims: AtomicU64,
+}
+
+/// Serializable point-in-time snapshot returned by `GET /debug/ecu`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EcuTelemetrySnapshot {
+    pub sched_mode: &'static str,
+    pub pressure_state: &'static str,
+    pub pressure_transitions: u64,
+    pub avail_mib: u32,
+    pub temp_c: u16,
+    pub plain_steps: u64,
+    pub spec_rounds: u64,
+    pub spec_mode_switches: u64,
+    pub active_v25_splits: u64,
+    pub active_spec_k: u64,
+    pub l2_persist_active: bool,
+    pub l2_persist_releases: u64,
+    pub l2_persist_restores: u64,
+    pub engram_pressure_trims: u64,
+}
+
+impl EcuTelemetryAtomics {
+    pub fn new(sched_mode: SchedMode) -> Self {
+        Self {
+            sched_mode,
+            last_concurrent_mode: AtomicU64::new(0),
+            plain_steps: AtomicU64::new(0),
+            spec_rounds: AtomicU64::new(0),
+            spec_mode_switches: AtomicU64::new(0),
+            active_v25_splits: AtomicU64::new(0),
+            active_spec_k: AtomicU64::new(0),
+            l2_persist_active: AtomicBool::new(false),
+            l2_persist_releases: AtomicU64::new(0),
+            l2_persist_restores: AtomicU64::new(0),
+            engram_pressure_trims: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_concurrent_step(&self, is_spec: bool, v25_splits: usize, spec_k: usize) {
+        let mode = if is_spec { 2u64 } else { 1u64 };
+        let prev = self.last_concurrent_mode.swap(mode, Ordering::Relaxed);
+        if prev != 0 && prev != mode {
+            self.spec_mode_switches.fetch_add(1, Ordering::Relaxed);
+        }
+        if is_spec {
+            self.spec_rounds.fetch_add(1, Ordering::Relaxed);
+            if spec_k > 0 {
+                self.active_spec_k.store(spec_k as u64, Ordering::Relaxed);
+            }
+        } else {
+            self.plain_steps.fetch_add(1, Ordering::Relaxed);
+            if v25_splits > 0 {
+                self.active_v25_splits.store(v25_splits as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn set_l2_persist_active(&self, active: bool) {
+        self.l2_persist_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn record_l2_release(&self) {
+        self.l2_persist_active.store(false, Ordering::Relaxed);
+        self.l2_persist_releases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_l2_restore(&self) {
+        self.l2_persist_active.store(true, Ordering::Relaxed);
+        self.l2_persist_restores.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_engram_pressure_trim(&self) {
+        self.engram_pressure_trims.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, supervisor: &EcuSupervisor) -> EcuTelemetrySnapshot {
+        let sup = supervisor.snapshot();
+        EcuTelemetrySnapshot {
+            sched_mode: self.sched_mode.as_str(),
+            pressure_state: sup.pressure.as_str(),
+            pressure_transitions: supervisor.pressure_transitions(),
+            avail_mib: sup.avail_mib,
+            temp_c: sup.temp_c,
+            plain_steps: self.plain_steps.load(Ordering::Relaxed),
+            spec_rounds: self.spec_rounds.load(Ordering::Relaxed),
+            spec_mode_switches: self.spec_mode_switches.load(Ordering::Relaxed),
+            active_v25_splits: self.active_v25_splits.load(Ordering::Relaxed),
+            active_spec_k: self.active_spec_k.load(Ordering::Relaxed),
+            l2_persist_active: self.l2_persist_active.load(Ordering::Relaxed),
+            l2_persist_releases: self.l2_persist_releases.load(Ordering::Relaxed),
+            l2_persist_restores: self.l2_persist_restores.load(Ordering::Relaxed),
+            engram_pressure_trims: self.engram_pressure_trims.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -883,18 +1034,18 @@ mod tests {
     fn online_schmitt_trigger_adapts_to_measured_timers_and_avoids_flapping() {
         let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
         let mut timers = OnlineStepTimers::default();
-        // Measured GB10 C=8: plain=34.2 ms, verify=91.9 ms -> e* = 1.2 * 91.9 / 34.2 = 3.22.
+        // Measured GB10 C=8: plain=34.2 ms, complete spec round (K=8)=91.9 ms -> e* = 91.9 / 34.2 = 2.69.
         timers.record_plain_step(8, 34.2);
         timers.record_verify_round(8, 91.9);
         let e_star = timers.online_breakeven_emit(8, 8, &gb10);
-        assert!((e_star - 3.22).abs() < 0.05, "got e*={e_star}");
+        assert!((e_star - 2.69).abs() < 0.05, "got e*={e_star}");
 
-        // Prose (2.49 emit/rd) stays off; structured JSON (4.5 emit/rd) enters cleanly.
-        assert!(!timers.schmitt_allow_spec(8, 8, 2.49, false, &gb10));
+        // Low-acceptance prose (2.20 emit/rd) stays off; structured JSON (4.50 emit/rd) enters cleanly.
+        assert!(!timers.schmitt_allow_spec(8, 8, 2.20, false, &gb10));
         assert!(timers.schmitt_allow_spec(8, 8, 4.50, false, &gb10));
-        // Inside hysteresis band [0.9*e*, 1.1*e*] (~[2.90, 3.54]): stays in current state (no flap).
-        assert!(timers.schmitt_allow_spec(8, 8, 3.10, true, &gb10));
-        assert!(!timers.schmitt_allow_spec(8, 8, 3.10, false, &gb10));
+        // Inside hysteresis band [0.9*e*, 1.1*e*] (~[2.42, 2.96]): stays in current state (no flap).
+        assert!(timers.schmitt_allow_spec(8, 8, 2.65, true, &gb10));
+        assert!(!timers.schmitt_allow_spec(8, 8, 2.65, false, &gb10));
         // C=1 always allows spec.
         assert!(timers.schmitt_allow_spec(1, 8, 1.5, false, &gb10));
 
@@ -1000,5 +1151,51 @@ mod tests {
         });
         // Reserves explicit graph headroom so pages (~21.8K) stay strictly below the 22,382 OOM level.
         assert!(pages > 20_000 && pages < 22_200, "got pages={pages}");
+    }
+
+    #[test]
+    fn astra_p1_online_breakeven_no_double_count_and_keyed_by_k() {
+        let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
+        let mut timers = OnlineStepTimers::default();
+        // Complete round timing already includes draft + verify + rollback + ingest:
+        // plain = 25 ms, complete spec round (K=8) = 50 ms -> true breakeven is 2.0 (NOT 2.4!).
+        timers.record_plain_step(8, 25.0);
+        timers.record_verify_round_k(8, 8, 50.0);
+        let e8 = timers.online_breakeven_emit(8, 8, &gb10);
+        assert!((e8 - 2.0).abs() < 0.05, "expected ~2.0 without double-counting overhead, got {e8}");
+
+        // Compact K=4 has its own independent timer bucket and must not overwrite K=8.
+        timers.record_verify_round_k(8, 4, 35.0);
+        let e4 = timers.online_breakeven_emit(8, 4, &gb10);
+        let e8_after = timers.online_breakeven_emit(8, 8, &gb10);
+        assert!((e4 - 1.4).abs() < 0.05, "expected ~1.4 for K=4, got {e4}");
+        assert!((e8_after - 2.0).abs() < 0.05, "K=8 bucket must stay ~2.0, got {e8_after}");
+    }
+
+    #[test]
+    fn astra_p2_ecu_telemetry_atomics_track_mode_switches_l2_and_pressure() {
+        let tel = EcuTelemetryAtomics::new(SchedMode::EcuAdaptive);
+        tel.record_concurrent_step(false, 4, 0);
+        tel.record_concurrent_step(false, 4, 0);
+        tel.record_concurrent_step(true, 1, 4);
+        tel.record_concurrent_step(true, 1, 4);
+        tel.record_concurrent_step(false, 2, 0);
+        tel.record_l2_release();
+        tel.record_l2_restore();
+        tel.record_engram_pressure_trim();
+
+        let sup = EcuSupervisor::start(false, 8 * 1024 * 1024 * 1024);
+        let snap = tel.snapshot(&sup);
+        assert_eq!(snap.sched_mode, "ecu-adaptive");
+        assert_eq!(snap.plain_steps, 3);
+        assert_eq!(snap.spec_rounds, 2);
+        assert_eq!(snap.spec_mode_switches, 2);
+        assert_eq!(snap.active_v25_splits, 2);
+        assert_eq!(snap.active_spec_k, 4);
+        assert_eq!(snap.l2_persist_releases, 1);
+        assert_eq!(snap.l2_persist_restores, 1);
+        assert_eq!(snap.engram_pressure_trims, 1);
+        assert_eq!(snap.pressure_transitions, 0);
+        assert_eq!(snap.pressure_state, "green");
     }
 }

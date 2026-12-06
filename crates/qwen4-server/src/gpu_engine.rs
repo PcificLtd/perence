@@ -577,6 +577,20 @@ pub struct ResolvedEngineSettings {
 /// memory on GB10 Spark (leaving ~60 GiB free; ECU slow supervisor trims on Yellow/Red pressure).
 pub const ENGRAM_RETAIN_MIN_UMA_RAM_BYTES: u64 = 96 * 1024 * 1024 * 1024;
 
+/// Combines host RAM (`MemTotal`) with any finite Linux cgroup v2 memory headroom so a
+/// containerised process on a 128 GiB host never retains the 20.48 GB Engram table in RAM.
+pub fn effective_host_ram_for_engram(
+    host_ram_bytes: Option<u64>,
+    cgroup_avail_bytes: Option<u64>,
+) -> Option<u64> {
+    match (host_ram_bytes, cgroup_avail_bytes) {
+        (Some(h), Some(c)) => Some(h.min(c)),
+        (Some(h), None) => Some(h),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
+}
+
 /// Resolves the Engram page-cache retention policy from hardware profile and detected host RAM.
 /// Retains hot Engram pages in dedicated host DDR5 RAM on discrete GPUs with >= 64 GiB RAM, and
 /// on high-RAM unified-memory hosts (>= 96 GiB, e.g. 128 GiB GB10 Spark where ~79 GiB stays free
@@ -628,7 +642,14 @@ impl LiveEngineConfig {
                 verify_checksum: flat_stream_options.verify_checksum,
             }
         };
-        let host_ram = detect_host_ram_bytes();
+        let host_ram = if profile.unified_memory {
+            effective_host_ram_for_engram(
+                detect_host_ram_bytes(),
+                crate::adaptive_ecu::read_own_cgroup_v2_available_bytes().map(|v| v as u64),
+            )
+        } else {
+            detect_host_ram_bytes()
+        };
         ResolvedEngineSettings {
             kv_cache_dtype: self.kv_cache_dtype.unwrap_or(profile.default_kv_dtype),
             use_cuda_graphs: self.use_cuda_graphs.unwrap_or(profile.use_cuda_graphs),
@@ -1656,6 +1677,20 @@ pub fn resolve_v25_plain_attn_for_hw(
 /// discrete GPUs.
 pub const MAX_CONCURRENT_DECODE_GRAPHS: usize = 64;
 
+/// Evicts the least-recently-used key from `lru` BEFORE capturing/uploading a new graph when
+/// `key` is absent and the cache is already at `cap`, so memory-constrained cards never
+/// transiently hold `cap + 1` instantiated graphs.
+pub fn lru_evict_before_insert<K: Copy + Eq>(
+    lru: &mut std::collections::VecDeque<K>,
+    key: K,
+    cap: usize,
+) -> Option<K> {
+    if cap == 0 || lru.contains(&key) || lru.len() < cap {
+        return None;
+    }
+    lru.pop_front()
+}
+
 /// Pure LRU helper for bounding a `(bucket, attn_splits)` decode graph key queue at `cap`.
 /// Returns the evicted key (if any) when `key` is newly inserted at capacity.
 pub fn lru_touch_decode_graph_key<K: Copy + Eq>(
@@ -2031,7 +2066,8 @@ pub const UMA_OS_RESERVE_BYTES: usize = 8 * 1024 * 1024 * 1024;
 /// Computes effective free memory for concurrent KV/spec pool planning.
 /// On discrete GPUs, trusts `cuda_free` (`cuMemGetInfo`). On unified-memory systems (GB10 Spark),
 /// `cuMemGetInfo` excludes reclaimable Linux page cache, so we recover
-/// `min(proc_mem_available, cgroup_avail) - UMA_OS_RESERVE_BYTES` (never below `cuda_free`).
+/// `max(cuda_free, proc_mem_available - UMA_OS_RESERVE_BYTES)`. When a finite Linux cgroup v2
+/// memory limit applies, it hard-clamps the result to `cgroup_avail - UMA_OS_RESERVE_BYTES`.
 pub fn uma_effective_free_vram_bytes(
     unified_memory: bool,
     cuda_free: usize,
@@ -2041,13 +2077,14 @@ pub fn uma_effective_free_vram_bytes(
     if !unified_memory {
         return cuda_free;
     }
-    let os_avail = match (proc_mem_available, cgroup_avail) {
-        (Some(p), Some(c)) => p.min(c),
-        (Some(p), None) => p,
-        (None, Some(c)) => c,
-        (None, None) => 0,
+    let host_recovered = match proc_mem_available {
+        Some(p) => cuda_free.max(p.saturating_sub(UMA_OS_RESERVE_BYTES)),
+        None => cuda_free,
     };
-    cuda_free.max(os_avail.saturating_sub(UMA_OS_RESERVE_BYTES))
+    match cgroup_avail {
+        Some(cg) => host_recovered.min(cg.saturating_sub(UMA_OS_RESERVE_BYTES)),
+        None => host_recovered,
+    }
 }
 
 /// Reads Linux `/proc/meminfo` `MemAvailable` in bytes when running on Linux.
@@ -2092,6 +2129,13 @@ pub struct SlotSpecTracker {
     pub ema_emit: f32,
     pub rounds: u32,
     pub cooldown: u32,
+    /// Actual prior execution mode of this slot (feeds asymmetric Schmitt trigger hysteresis).
+    pub last_was_spec: bool,
+    /// Armed once when cooldown reaches `0` (or after `SLOT_SPEC_COOLDOWN_TICKS_UMA` plain ticks
+    /// for an unproven plain-first slot) so the slot always gets a real speculative trial round.
+    pub probe_pending: bool,
+    /// Consecutive plain ticks elapsed while `rounds == 0 && cooldown == 0`.
+    pub plain_ticks_unprobed: u32,
 }
 
 impl Default for SlotSpecTracker {
@@ -2100,6 +2144,9 @@ impl Default for SlotSpecTracker {
             ema_emit: 4.0,
             rounds: 0,
             cooldown: 0,
+            last_was_spec: false,
+            probe_pending: false,
+            plain_ticks_unprobed: 0,
         }
     }
 }
@@ -2161,7 +2208,11 @@ impl SlotSpecTracker {
         unified_memory: bool,
     ) {
         let e = emitted.max(1) as f32;
-        if self.rounds == 0 {
+        let was_probe = self.probe_pending;
+        self.probe_pending = false;
+        self.plain_ticks_unprobed = 0;
+        self.last_was_spec = true;
+        if self.rounds == 0 || (was_probe && e >= breakeven) {
             self.ema_emit = e;
         } else {
             self.ema_emit = 0.75 * self.ema_emit + 0.25 * e;
@@ -2172,7 +2223,8 @@ impl SlotSpecTracker {
         } else {
             SLOT_SPEC_WARMUP_ROUNDS
         };
-        if self.rounds >= warmup && self.ema_emit < breakeven {
+        let failed_probe = unified_memory && was_probe && e < breakeven;
+        if failed_probe || (self.rounds >= warmup && self.ema_emit < breakeven) {
             self.cooldown = if unified_memory {
                 SLOT_SPEC_COOLDOWN_TICKS_UMA
             } else {
@@ -2188,22 +2240,67 @@ impl SlotSpecTracker {
     }
 
     pub fn record_plain_tick_for_hw(&mut self, unified_memory: bool) {
+        self.last_was_spec = false;
         if self.cooldown > 0 {
             self.cooldown -= 1;
             if self.cooldown == 0 {
                 if unified_memory {
-                    // Single re-probe round without wiping EMA history back to 4.0.
+                    // Single explicit re-probe round without wiping EMA history back to 4.0.
                     self.rounds = SLOT_SPEC_WARMUP_ROUNDS.saturating_sub(1);
+                    self.probe_pending = true;
                 } else {
+                    // Discrete GPUs preserve the legacy 3-round warmup after cooldown.
                     self.rounds = 0;
                     self.ema_emit = 4.0;
+                    self.probe_pending = false;
                 }
+            }
+        } else if unified_memory && self.rounds == 0 && !self.probe_pending {
+            self.plain_ticks_unprobed = self.plain_ticks_unprobed.saturating_add(1);
+            if self.plain_ticks_unprobed >= SLOT_SPEC_COOLDOWN_TICKS_UMA {
+                self.plain_ticks_unprobed = 0;
+                self.probe_pending = true;
             }
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+}
+
+/// Pure ECU-adaptive speculative admission decision for one slot at concurrency `active_c` and
+/// verify width `k`. Ensures:
+/// 1. Slots in active cooldown stay plain.
+/// 2. Slots with `probe_pending` earn one real trial round after cooldown (or periodic plain-first
+///    dwell) so slots can never get permanently trapped in plain mode.
+/// 3. Proven slots use asymmetric Schmitt hysteresis keyed by `tr.last_was_spec` and `k`.
+pub fn ecu_slot_allow_spec(
+    tr: &SlotSpecTracker,
+    active_c: usize,
+    k: usize,
+    has_grammar: bool,
+    unified: bool,
+    timers: &crate::adaptive_ecu::OnlineStepTimers,
+    model: &crate::adaptive_ecu::BlackwellCostModel,
+) -> bool {
+    if active_c <= 1 {
+        return true;
+    }
+    if tr.cooldown > 0 {
+        return false;
+    }
+    if tr.probe_pending {
+        return true;
+    }
+    if tr.rounds == 0 {
+        if unified && active_c >= 4 && !has_grammar {
+            timers.online_breakeven_emit(active_c, k, model) <= 2.6
+        } else {
+            true
+        }
+    } else {
+        timers.schmitt_allow_spec(active_c, k, tr.ema_emit, tr.last_was_spec, model)
     }
 }
 
@@ -2429,9 +2526,7 @@ pub(crate) fn partition_concurrent_spec_slots(
     part
 }
 
-/// Adaptive verify width selector: caps `C >= 8` concurrent batches at `K = 8` rows per slot by
-/// default (avoiding 384-row MoE verify bloat when acceptance averages 3 to 5 tokens/slot), while
-/// preserving `K = 12..16` for low concurrency (`C < 8`) or explicit `max_k_override` A/B runs.
+/// Adaptive verify width selector (discrete default: `K = 8` for `C >= 8`, `K = 16` for `C < 8`).
 pub fn select_adaptive_spec_k(
     lens: &[usize],
     max_rows: usize,
@@ -2439,6 +2534,32 @@ pub fn select_adaptive_spec_k(
     k_fit: usize,
     max_k_override: Option<usize>,
 ) -> usize {
+    select_adaptive_spec_k_for_hw(lens, max_rows, c, k_fit, max_k_override, false)
+}
+
+/// Hardware-aware adaptive verify width selector:
+/// - Explicit `QWEN4_CONCURRENT_SPEC_MAX_K` override (`2..=16`) always wins.
+/// - On unified-memory GB10 Spark (`unified_memory == true`), defaults to compact `K = 4` for
+///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 `V31 M64` MoE stays active while
+///   eliminating `B = 128..256` verify bloat; `+15%..+25%` over `K = 8`) and `K = 8` for `C < 4`.
+/// - On discrete GPUs (`unified_memory == false`), preserves `K = 8` for `C >= 8` and `K = 16`
+///   for `C < 8`.
+pub fn select_adaptive_spec_k_for_hw(
+    lens: &[usize],
+    max_rows: usize,
+    c: usize,
+    k_fit: usize,
+    max_k_override: Option<usize>,
+    unified_memory: bool,
+) -> usize {
+    if let Some(v) = max_k_override
+        && v < CONCURRENT_SPEC_K
+    {
+        return v.clamp(2, CONCURRENT_SPEC_K).min(k_fit.max(2));
+    }
+    if max_k_override.is_none() && unified_memory && c >= 4 {
+        return 4usize.min(k_fit.max(2));
+    }
     let cap = match max_k_override {
         Some(v) => v.clamp(CONCURRENT_SPEC_K, CONCURRENT_SPEC_MAX_K),
         None if c >= 8 => CONCURRENT_SPEC_K,
@@ -11162,7 +11283,7 @@ impl Wave3cKnobs {
             v28_gdn: parse_default_on_env(get("QWEN4_V28_GDN").as_deref()),
             v28_qsa_union: parse_default_on_env(get("QWEN4_V28_QSA_UNION").as_deref()),
             concurrent_spec_max_k: num("QWEN4_CONCURRENT_SPEC_MAX_K")
-                .filter(|&k| k == 8 || k == 12 || k == 16),
+                .filter(|&k| (2..=CONCURRENT_SPEC_MAX_K).contains(&k)),
         }
     }
 }
@@ -12592,7 +12713,7 @@ mod cuda_engine {
         V26_QSA_SPARSE_PREFILL, V27_GDN_CHUNK, V27_GDN_PREP, V27_GDN_RECUR, V27_LMHEAD_TOPK32,
         Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
         V27_KERNEL_ABI, qsa_indexer_cache_bytes, choose_paged_decode_splits,
-        resolve_v25_plain_attn_for_hw, lru_touch_decode_graph_key, MAX_CONCURRENT_DECODE_GRAPHS,
+        resolve_v25_plain_attn_for_hw, lru_evict_before_insert, lru_touch_decode_graph_key, MAX_CONCURRENT_DECODE_GRAPHS,
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
         v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
         V28_SHARED_DOWN_BF16_TC, V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16,
@@ -12841,8 +12962,8 @@ mod cuda_engine {
         ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, StaticPrefixStateCache,
         auto_system_prefix_tokens, can_run_concurrent_spec, concurrent_spec_ingest_rows,
         concurrent_spec_tap_runs, concurrent_spec_verify_tokens, flip_ssm_bank,
-        partition_concurrent_spec_slots, sample_from_topk_candidates_masked,
-        select_adaptive_spec_k, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
+        ecu_slot_allow_spec, partition_concurrent_spec_slots, sample_from_topk_candidates_masked,
+        select_adaptive_spec_k_for_hw, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
     use super::{
         L1BakePlan, L1StateFacts, MTP_NUM_ACCEPTED_BYTE_OFF, MTP_VERIFY_READBACK_BYTES,
@@ -27339,6 +27460,8 @@ mod cuda_engine {
         ecu_timers: crate::adaptive_ecu::OnlineStepTimers,
         /// Background 100 ms slow ECU supervisor publishing lock-free memory/thermal snapshots.
         ecu_supervisor: crate::adaptive_ecu::EcuSupervisor,
+        /// Lock-free ECU transition and L2-window telemetry counters for `GET /debug/ecu`.
+        ecu_telemetry: crate::adaptive_ecu::EcuTelemetryAtomics,
         /// Emitted concurrent tokens since the last host Engram page-cache trim.
         concurrent_engram_tokens_since_trim: usize,
         /// Rate-limiter for ECU pressure-triggered Engram trims (at most once every 10 s).
@@ -28535,15 +28658,12 @@ mod cuda_engine {
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             if self.engine.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_K) {
-                let t_round = std::time::Instant::now();
                 let res = self.engine.decode_concurrent_spec_step(
                     pool,
                     rows,
                     &mut self.slot_drafts,
                     &self.slot_grammars,
                 );
-                let round_ms = t_round.elapsed().as_secs_f32() * 1000.0;
-                self.engine.ecu_timers.record_verify_round(rows.len(), round_ms);
                 if let Ok(ref emitted) = res {
                     let tot: usize = emitted.iter().map(Vec::len).sum();
                     self.engine.maybe_trim_concurrent_engram(tot);
@@ -30024,6 +30144,9 @@ mod cuda_engine {
                 hardware_profile.unified_memory,
                 super::UMA_OS_RESERVE_BYTES,
             );
+            let l2_pinned_at_boot = pin_ssm_l2_mb > 0.0 || hc_l2_pinned_at_boot;
+            let ecu_telemetry = crate::adaptive_ecu::EcuTelemetryAtomics::new(sched_mode);
+            ecu_telemetry.set_l2_persist_active(l2_pinned_at_boot);
             let mut engine = Self {
                 config,
                 hardware_profile,
@@ -30180,6 +30303,7 @@ mod cuda_engine {
                 ecu_model,
                 ecu_timers: crate::adaptive_ecu::OnlineStepTimers::default(),
                 ecu_supervisor,
+                ecu_telemetry,
                 concurrent_engram_tokens_since_trim: 0,
                 last_ecu_engram_trim: None,
                 v25_plain_attn_enabled,
@@ -30601,6 +30725,13 @@ mod cuda_engine {
         /// never recorded).
         pub fn recent_traces_json(&self) -> serde_json::Value {
             self.trace_ring.recent_json()
+        }
+
+        /// Lock-free ECU scheduler transition, L2 window, V25 split, and pressure telemetry for
+        /// `GET /debug/ecu` (zero GPU sync).
+        pub fn ecu_telemetry_json(&self) -> serde_json::Value {
+            serde_json::to_value(self.ecu_telemetry.snapshot(&self.ecu_supervisor))
+                .unwrap_or_else(|_| serde_json::json!({}))
         }
 
         /// Latest NVML hardware sample (`None` without `libnvidia-ml.so.1`).
@@ -32048,6 +32179,14 @@ mod cuda_engine {
                 use crate::adaptive_ecu::SchedMode;
                 let active_c = rows.len();
                 let unified = self.hardware_profile.unified_memory;
+                let eff_k = select_adaptive_spec_k_for_hw(
+                    &[CONCURRENT_SPEC_K - 1],
+                    self.scratch.max_b,
+                    active_c,
+                    k,
+                    self.wave3c.concurrent_spec_max_k,
+                    unified,
+                );
                 let mut kept = Vec::with_capacity(part.spec_indices.len());
                 for idx in part.spec_indices {
                     let slot = rows[idx].slot;
@@ -32062,36 +32201,17 @@ mod cuda_engine {
                             .slot_spec_trackers
                             .get(slot)
                             .is_none_or(|tr| tr.allow_spec(active_c)),
-                        SchedMode::EcuAdaptive => {
-                            if active_c <= 1 {
-                                true
-                            } else if let Some(tr) = sp.slot_spec_trackers.get(slot) {
-                                if tr.cooldown > 0 {
-                                    false
-                                } else if tr.rounds == 0 {
-                                    // Unproven arrival during a concurrent batch on unified memory:
-                                    // structured grammar slots speculate immediately; unconstrained
-                                    // prose starts plain-first whenever online breakeven e* > 2.6.
-                                    if unified && active_c >= 4 && !has_grammar {
-                                        self.ecu_timers
-                                            .online_breakeven_emit(active_c, k, &self.ecu_model)
-                                            <= 2.6
-                                    } else {
-                                        true
-                                    }
-                                } else {
-                                    self.ecu_timers.schmitt_allow_spec(
-                                        active_c,
-                                        k,
-                                        tr.ema_emit,
-                                        true,
-                                        &self.ecu_model,
-                                    )
-                                }
-                            } else {
-                                true
-                            }
-                        }
+                        SchedMode::EcuAdaptive => sp.slot_spec_trackers.get(slot).is_none_or(|tr| {
+                            ecu_slot_allow_spec(
+                                tr,
+                                active_c,
+                                eff_k,
+                                has_grammar,
+                                unified,
+                                &self.ecu_timers,
+                                &self.ecu_model,
+                            )
+                        }),
                     };
                     if allow {
                         kept.push(idx);
@@ -32934,10 +33054,11 @@ mod cuda_engine {
                     (spec.d_lens.device_ptr(), 4),
                 ]
             };
-            if k > CONCURRENT_SPEC_K && dflash2_ran {
+            if k != CONCURRENT_SPEC_K && dflash2_ran {
+                let copy_d = kd.min(D);
                 for ((dst, w), src) in targets.into_iter().zip(selector) {
                     self.mem_ops.memcpy_dtod_2d_async(
-                        &CuMemcpy2D::device(dst, kd * w, src, D * w, D * w, c),
+                        &CuMemcpy2D::device(dst, kd * w, src, D * w, copy_d * w, c),
                         stream,
                     )?;
                 }
@@ -33002,6 +33123,7 @@ mod cuda_engine {
                 self.verify_layer_prof = self.verify_layer_prof_pending.take().map(|(prof, _)| prof);
             }
             self.release_single_stream_l2_persist();
+            let t_round_total = Instant::now();
             let t_draft = Instant::now();
             // Widest K every slot has KV pages and context room for.
             let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
@@ -33179,7 +33301,14 @@ mod cuda_engine {
                 })
                 .collect();
             let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
-            let k = select_adaptive_spec_k(&lens, max_rows, c, k_fit, self.wave3c.concurrent_spec_max_k);
+            let k = select_adaptive_spec_k_for_hw(
+                &lens,
+                max_rows,
+                c,
+                k_fit,
+                self.wave3c.concurrent_spec_max_k,
+                self.hardware_profile.unified_memory,
+            );
             let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
             if dflash2_drafts.as_deref() != Some(drafts.as_slice()) {
                 self.mem_ops
@@ -33493,6 +33622,9 @@ mod cuda_engine {
                     ingest_ms,
                 ],
             );
+            let round_ms = t_round_total.elapsed().as_secs_f32() * 1000.0;
+            self.ecu_timers.record_verify_round_k(c, k, round_ms);
+            self.ecu_telemetry.record_concurrent_step(true, 0, k);
             Ok(accepted)
         }
 
@@ -33557,6 +33689,7 @@ mod cuda_engine {
             } else {
                 0
             };
+            self.ecu_telemetry.record_concurrent_step(false, plain_attn_splits, 0);
             {
                 let ctrl = pool.step_ctrl_pinned.as_mut_slice();
                 for (i, r) in rows.iter().enumerate() {
@@ -33637,6 +33770,15 @@ mod cuda_engine {
                         });
                     if !reusable {
                         pool.decode_graphs.remove(&gkey);
+                        // Evict oldest graph BEFORE capturing/uploading the replacement so a
+                        // memory-constrained card never transiently holds MAX + 1 graphs.
+                        if let Some(evicted) = lru_evict_before_insert(
+                            &mut pool.decode_graph_lru,
+                            gkey,
+                            MAX_CONCURRENT_DECODE_GRAPHS,
+                        ) {
+                            pool.decode_graphs.remove(&evicted);
+                        }
                         self.backend.begin_graph_capture()?;
                         let captured = self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits);
                         let graph = self.backend.end_graph_capture();
@@ -34033,10 +34175,32 @@ mod cuda_engine {
         fn release_single_stream_l2_persist(&mut self) {
             let any_pinned = self.ssm_l2_pinned_at_boot || self.hc_l2_pinned_at_boot;
             if l2_persist_transition(self.l2_persist_active, any_pinned, true) == Some(false) {
-                if let Err(err) = self.backend.reset_stream_l2_persist_window() {
-                    warn!(error = %err, "failed to release the single-stream L2 persisting window");
+                match self.backend.reset_stream_l2_persist_window() {
+                    Ok(()) => self.ecu_telemetry.record_l2_release(),
+                    Err(err) => warn!(error = %err, "failed to release the single-stream L2 persisting window"),
                 }
                 self.l2_persist_active = false;
+            }
+        }
+
+        /// Pressure-only rate-limited (10 s) Engram page-cache trim safe to call from single-stream
+        /// decode without double-counting the normal 256-token interval trim.
+        fn maybe_trim_engram_on_pressure(&mut self) -> bool {
+            let ecu_trim = self.ecu_supervisor.snapshot().request_page_cache_trim;
+            let ecu_trim_due = ecu_trim
+                && self
+                    .last_ecu_engram_trim
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+            if ecu_trim_due {
+                self.concurrent_engram_tokens_since_trim = 0;
+                self.last_ecu_engram_trim = Some(Instant::now());
+                self.ecu_telemetry.record_engram_pressure_trim();
+                if let Some(ref rt) = self.ssd_engram {
+                    let _ = rt.maybe_trim_page_cache(EngramCachePolicy::TrimHostRss);
+                }
+                true
+            } else {
+                false
             }
         }
 
@@ -34046,18 +34210,10 @@ mod cuda_engine {
             self.concurrent_engram_tokens_since_trim = self
                 .concurrent_engram_tokens_since_trim
                 .saturating_add(emitted_tokens);
-            let ecu_trim = self.ecu_supervisor.snapshot().request_page_cache_trim;
-            let ecu_trim_due = ecu_trim
-                && self
-                    .last_ecu_engram_trim
-                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
-            if ecu_trim_due {
-                self.concurrent_engram_tokens_since_trim = 0;
-                self.last_ecu_engram_trim = Some(Instant::now());
-                if let Some(ref rt) = self.ssd_engram {
-                    let _ = rt.maybe_trim_page_cache(EngramCachePolicy::TrimHostRss);
-                }
-            } else if self.concurrent_engram_tokens_since_trim >= ENGRAM_TRIM_INTERVAL {
+            if self.maybe_trim_engram_on_pressure() {
+                return;
+            }
+            if self.concurrent_engram_tokens_since_trim >= ENGRAM_TRIM_INTERVAL {
                 self.concurrent_engram_tokens_since_trim = 0;
                 if let Some(ref rt) = self.ssd_engram {
                     let _ = rt.maybe_trim_page_cache(self.engram_cache_policy);
@@ -34094,7 +34250,10 @@ mod cuda_engine {
                     self.backend.set_stream_l2_window(l2_win).map(|_| ())
                 };
                 match res {
-                    Ok(()) => self.l2_persist_active = true,
+                    Ok(()) => {
+                        self.l2_persist_active = true;
+                        self.ecu_telemetry.record_l2_restore();
+                    }
                     Err(err) => warn!(error = %err, "failed to re-pin the single-stream L2 persisting window"),
                 }
             }
@@ -36731,6 +36890,7 @@ mod cuda_engine {
             if !self.l2_persist_active && self.ecu_timers.should_repin_single_stream_l2(1) {
                 self.restore_single_stream_l2_persist();
             }
+            let _ = self.maybe_trim_engram_on_pressure();
             let b = tokens.len();
             let want_gpu_output = out_mode != DecodeOutputMode::LogitsOnly;
             let mode = plan_decode_graph_mode(
@@ -54737,11 +54897,136 @@ mod tests {
             uma_effective_free_vram_bytes(true, 2 * gib, Some(80 * gib), Some(40 * gib)),
             32 * gib
         );
-        // Never drops below cuda_free when OS reserve exceeds MemAvailable.
+        // Never drops below cuda_free when OS reserve exceeds MemAvailable (no cgroup cap).
         assert_eq!(
             uma_effective_free_vram_bytes(true, 5 * gib, Some(6 * gib), None),
             5 * gib
         );
+        // Astra P1 #2: finite cgroup v2 cap MUST hard-clamp even when cuda_free is larger!
+        assert_eq!(
+            uma_effective_free_vram_bytes(true, 40 * gib, Some(80 * gib), Some(12 * gib)),
+            4 * gib
+        );
+        // And Engram retention must respect finite cgroup headroom so a 12 GiB container never
+        // retains the 20.48 GB Engram table in RAM.
+        let gib_u64 = 1024 * 1024 * 1024u64;
+        assert_eq!(
+            effective_host_ram_for_engram(Some(128 * gib_u64), Some(12 * gib_u64)),
+            Some(12 * gib_u64)
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(
+                &qwen4_core::HardwareProfile::gb10_spark(),
+                effective_host_ram_for_engram(Some(128 * gib_u64), Some(12 * gib_u64)),
+            ),
+            qwen4_weights::EngramCachePolicy::TrimHostRss
+        );
+    }
+
+    #[test]
+    fn astra_p1_slot_recovers_after_cooldown_and_tracks_last_was_spec() {
+        use crate::adaptive_ecu::{BlackwellCostModel, OnlineStepTimers};
+        let gb10 = BlackwellCostModel::from_profile(&qwen4_core::HardwareProfile::gb10_spark(), 8);
+        let mut timers = OnlineStepTimers::default();
+        timers.record_plain_step(8, 25.0);
+        timers.record_verify_round_k(8, 8, 50.0); // true e* = 2.0
+
+        // Reproduce Astra's exact stuck-slot probe: 2 one-token rounds -> 48 cooldown ticks.
+        let mut tr = SlotSpecTracker::default();
+        let e_star = timers.online_breakeven_emit(8, 8, &gb10);
+        tr.record_spec_round_with_breakeven(1, 8, e_star, true);
+        tr.record_spec_round_with_breakeven(1, 8, e_star, true);
+        assert_eq!(tr.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS_UMA {
+            tr.record_plain_tick_for_hw(true);
+        }
+        assert_eq!(tr.cooldown, 0);
+        assert!(tr.probe_pending, "cooldown completion must arm one explicit post-cooldown probe");
+        assert!(!tr.last_was_spec, "plain ticks must clear last_was_spec");
+        assert!(
+            ecu_slot_allow_spec(&tr, 8, 8, false, true, &timers, &gb10),
+            "post-cooldown probe must be admitted for a real measurement"
+        );
+
+        // If the probe still emits 1 token, it immediately re-enters cooldown (no flapping).
+        tr.record_spec_round_with_breakeven(1, 8, e_star, true);
+        assert!(!tr.probe_pending);
+        assert_eq!(tr.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
+        assert!(!ecu_slot_allow_spec(&tr, 8, 8, false, true, &timers, &gb10));
+
+        // After another cooldown, if the slot shifted into high-acceptance output (4 tok),
+        // the probe succeeds and keeps speculating with last_was_spec == true.
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS_UMA {
+            tr.record_plain_tick_for_hw(true);
+        }
+        assert!(ecu_slot_allow_spec(&tr, 8, 8, false, true, &timers, &gb10));
+        tr.record_spec_round_with_breakeven(4, 8, e_star, true);
+        assert_eq!(tr.cooldown, 0);
+        assert!(tr.last_was_spec);
+        assert!(!tr.probe_pending);
+
+        // Newly admitted unproven prose slot (`rounds == 0`) starting plain-first when e* > 2.6
+        // must also earn a probe after SLOT_SPEC_COOLDOWN_TICKS_UMA plain ticks so it can
+        // discover predictable spans rather than remaining plain forever.
+        let mut timers_hi = OnlineStepTimers::default();
+        timers_hi.record_plain_step(4, 18.0);
+        timers_hi.record_verify_round_k(4, 8, 60.0); // e* = 3.33 > 2.6
+        let mut fresh = SlotSpecTracker::default();
+        assert!(!ecu_slot_allow_spec(&fresh, 4, 8, false, true, &timers_hi, &gb10));
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS_UMA {
+            fresh.record_plain_tick_for_hw(true);
+        }
+        assert!(
+            ecu_slot_allow_spec(&fresh, 4, 8, false, true, &timers_hi, &gb10),
+            "plain-first slot must get a periodic trial after 48 plain ticks"
+        );
+        // Opus 5.5 P1 regression guard: discrete GPUs keep the legacy 3-round warmup after
+        // cooldown (a single low-emit round does NOT immediately re-enter cooldown).
+        let mut disc = SlotSpecTracker::default();
+        for _ in 0..SLOT_SPEC_WARMUP_ROUNDS {
+            disc.record_spec_round_for_hw(1, 8, false);
+        }
+        assert_eq!(disc.cooldown, SLOT_SPEC_COOLDOWN_TICKS);
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS {
+            disc.record_plain_tick_for_hw(false);
+        }
+        assert_eq!(disc.cooldown, 0);
+        assert!(!disc.probe_pending, "discrete GPUs must not arm single-shot failed_probe");
+        assert_eq!(disc.rounds, 0);
+        disc.record_spec_round_for_hw(1, 8, false);
+        assert_eq!(disc.cooldown, 0, "discrete GPU must allow 3-round warmup after cooldown");
+    }
+
+    #[test]
+    fn astra_p2_lru_evicts_before_insert_at_cap() {
+        let mut lru = std::collections::VecDeque::from([(4usize, 1usize), (8, 1)]);
+        // Key already present -> no eviction needed before capture.
+        assert_eq!(lru_evict_before_insert(&mut lru, (4, 1), 2), None);
+        assert_eq!(lru.len(), 2);
+        // New key at capacity -> evicts oldest BEFORE allocation/upload.
+        assert_eq!(lru_evict_before_insert(&mut lru, (16, 2), 2), Some((4, 1)));
+        assert_eq!(lru.len(), 1);
+        assert_eq!(lru[0], (8, 1));
+    }
+
+    #[test]
+    fn v7_compact_spec_k_for_unified_memory_and_discrete_untouched() {
+        // Discrete GPUs (RTX 5090 / PRO 6000) stay 100% unchanged: K=8 for C>=8, K=16 for C<8.
+        assert_eq!(select_adaptive_spec_k_for_hw(&[15; 4], 4096, 4, 16, None, false), 16);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[11; 8], 4096, 8, 16, None, false), 8);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[11; 32], 4096, 32, 16, None, false), 8);
+
+        // Unified memory (GB10 Spark): compact K=4 at C>=4 keeps C*K >= 16 (W4A4 V31 M64 active)
+        // while avoiding B=128/256 verify bloat; C<4 preserves select_hybrid_spec_k widening.
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 2], 4096, 2, 16, None, true), 8);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[15; 2], 4096, 2, 16, None, true), 16);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 4], 4096, 4, 16, None, true), 4);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 8], 4096, 8, 16, None, true), 4);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 16], 4096, 16, 16, None, true), 4);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 32], 4096, 32, 16, None, true), 4);
+        // Explicit override always wins on both topologies.
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 32], 4096, 32, 16, Some(3), true), 3);
+        assert_eq!(select_adaptive_spec_k_for_hw(&[7; 16], 4096, 16, 16, Some(8), true), 8);
     }
 
     #[test]
@@ -55043,8 +55328,11 @@ mod tests {
         assert_eq!(select_adaptive_spec_k(&[11; 8], 4096, 8, 16, None), 8);
         // Low concurrency C<8 still allows wider hybrid bursts up to 16.
         assert_eq!(select_adaptive_spec_k(&[15; 4], 4096, 4, 16, None), 16);
-        // Explicit override lets benchmarks A/B K=12 at C=32.
+        // Explicit override lets benchmarks A/B K=12 at C=32 and compact K=2..7 verify rounds.
         assert_eq!(select_adaptive_spec_k(&[11; 32], 4096, 32, 16, Some(12)), 12);
+        assert_eq!(select_adaptive_spec_k(&[7; 32], 4096, 32, 16, Some(4)), 4);
+        assert_eq!(select_adaptive_spec_k(&[7; 4], 4096, 4, 16, Some(3)), 3);
+        assert_eq!(select_adaptive_spec_k(&[7; 4], 4096, 4, 16, Some(2)), 2);
     }
 
     #[test]

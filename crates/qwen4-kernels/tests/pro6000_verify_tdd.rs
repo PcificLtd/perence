@@ -240,6 +240,29 @@ fn v25_has_64_slot_and_16_token_caps_and_no_16_slot_caps() {
     }
 }
 
+/// The engine uploads one explicit mRoPE position per verify row (`[C * K]`, row `c * K + k`),
+/// the same per-row layout every other attention prep kernel reads. With slot bases `[0, 64]` and
+/// `K = 4` that is `[0, 1, 2, 3, 64, 65, 66, 67]`; slot 1 must rotate at `64..=67`. Reading a
+/// per-slot base (`pos_t[c] + k`) from that layout would rotate slot 1 at `1..=4`.
+#[test]
+fn v25_prep_rotates_every_verify_row_at_its_own_uploaded_position() {
+    let prep = parse_kernels(&kernel_source(CUH))
+        .into_iter()
+        .find(|k| k.name == "full_attn_prep_mrope_kv_paged_verify_v25_sm120")
+        .expect("V25 prep kernel");
+    let body: String = prep.body.split_whitespace().collect();
+    for axis in ["pos_t", "pos_h", "pos_w"] {
+        assert!(
+            body.contains(&format!("{axis}[row_idx]")),
+            "{axis}: verify row must read its own uploaded position"
+        );
+        assert!(
+            !body.contains(&format!("{axis}[c]")),
+            "{axis}: a per-slot base read mis-rotates every slot after the first"
+        );
+    }
+}
+
 #[test]
 fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
     let cuh = strip_comments(&kernel_source(CUH));

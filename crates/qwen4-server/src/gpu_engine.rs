@@ -3202,6 +3202,15 @@ pub fn concurrent_spec_verify_tokens(anchors: &[i32], drafts: &[i32], k: usize) 
         .collect()
 }
 
+/// `[C * K]` verify-row mRoPE positions: row `c * K + j` holds `bases[c] + j`, the per-row layout
+/// `full_attn_prep_mrope_kv_paged_verify_v25_sm120` reads as `pos_axis[row]`.
+pub fn concurrent_spec_verify_positions(bases: impl IntoIterator<Item = i32>, k: usize) -> Vec<i32> {
+    bases
+        .into_iter()
+        .flat_map(|base| (0..k as i32).map(move |j| base + j))
+        .collect()
+}
+
 /// Indices into [`V25_KERNEL_ABI`] (and `Kernels::v25_multi_slot`).
 pub const V25_DFLASH2_EMBED: usize = 0;
 pub const V25_DFLASH2_GEMM_FP8: usize = 1;
@@ -13331,8 +13340,9 @@ mod cuda_engine {
         V31_NVFP4_GEMV_B16,
         ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, StaticPrefixStateCache,
         auto_system_prefix_tokens, can_run_concurrent_spec, concurrent_spec_ingest_rows,
-        concurrent_spec_tap_runs, concurrent_spec_verify_tokens, flip_ssm_bank,
-        ecu_slot_allow_spec, partition_concurrent_spec_slots, sample_from_topk_candidates_masked,
+        concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
+        flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
+        sample_from_topk_candidates_masked,
         select_adaptive_spec_k_for_hw, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
     use super::{
@@ -33953,11 +33963,8 @@ mod cuda_engine {
                 plans.iter().map(|p| p.grammar).sum(),
                 plans.iter().map(|p| p.suffix).sum(),
             );
-            // mRoPE base of verify row c * k + j (text decode: t = h = w).
-            let rope: Vec<i32> = rows
-                .iter()
-                .flat_map(|r| (0..k as i32).map(move |j| r.rope_pos + j))
-                .collect();
+            // Text decode: t = h = w.
+            let rope = concurrent_spec_verify_positions(rows.iter().map(|r| r.rope_pos), k);
             for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
                 self.mem_ops
                     .memcpy_htod_async(dst.device_ptr(), i32_slice_as_bytes(&rope), stream)?;
@@ -53182,6 +53189,18 @@ mod tests {
         let toks = concurrent_spec_verify_tokens(&[100, 200], &drafts, 12);
         assert_eq!(toks.len(), 24);
         assert_eq!((toks[0], toks[11], toks[12], toks[23]), (100, 11, 200, 22));
+    }
+
+    /// The V25 verify prep rotates row `c * K + k` at uploaded position `[c * K + k]`, so the
+    /// upload must hold every row's own position: slot bases `[0, 64]` at `K = 4` rotate slot 0 at
+    /// `0..=3` and slot 1 at `64..=67`. At `K = 1` the layout is the per-slot bases.
+    #[test]
+    fn concurrent_spec_verify_positions_give_each_row_its_own_slot_position() {
+        let k = 4;
+        let pos = concurrent_spec_verify_positions([0, 64], k);
+        let per_slot: Vec<&[i32]> = pos.chunks(k).collect();
+        assert_eq!(per_slot, [&[0, 1, 2, 3][..], &[64, 65, 66, 67][..]]);
+        assert_eq!(concurrent_spec_verify_positions([7, 300, 12], 1), [7, 300, 12]);
     }
 
     #[test]

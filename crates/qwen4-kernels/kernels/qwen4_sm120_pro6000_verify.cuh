@@ -419,8 +419,9 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_multi_slot
 // ============================================================================
 // Row r = blockIdx.y = c * K + k. seq_lens[c] is the length BEFORE these K tokens, so token k
 // writes KV position p = seq_lens[c] + k into page row
-// (page_table[c, p >> page_shift] << page_shift) + (p & page_mask). pos_t / pos_h / pos_w are base
-// mRoPE positions (token k uses base + k); nullable -> p. Math is
+// (page_table[c, p >> page_shift] << page_shift) + (p & page_mask). pos_t / pos_h / pos_w hold one
+// mRoPE position per verify row (row r rotates at pos_axis[r], the layout of every other attention
+// prep kernel); nullable -> p. Math is
 // `full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120` per row.
 // Grid: (16, C * K, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void full_attn_prep_mrope_kv_paged_verify_v25_sm120(
@@ -429,9 +430,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void full_attn_prep_mrope_kv_pag
     const float* __restrict__ v_in,             // [C * K, 2, 256]
     const __nv_bfloat16* __restrict__ q_norm_w, // [256] bf16
     const __nv_bfloat16* __restrict__ k_norm_w, // [256] bf16
-    const int32_t* __restrict__ pos_t,          // [C] base (nullable)
-    const int32_t* __restrict__ pos_h,          // [C] base (nullable)
-    const int32_t* __restrict__ pos_w,          // [C] base (nullable)
+    const int32_t* __restrict__ pos_t,          // [C * K] per row (nullable)
+    const int32_t* __restrict__ pos_h,          // [C * K] per row (nullable)
+    const int32_t* __restrict__ pos_w,          // [C * K] per row (nullable)
     const int32_t* __restrict__ page_table,     // [C, max_pages_per_seq]
     const int32_t* __restrict__ seq_lens,       // [C] tokens BEFORE these K
     float* __restrict__ q_rot_out,              // [C * K, 16, 256] f32
@@ -487,10 +488,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void full_attn_prep_mrope_kv_pag
     if (tid < 32) {
         const int rem3 = tid % 3;
         const int32_t rp = (rem3 == 1)
-            ? ((pos_h != nullptr) ? pos_h[c] + k : p)
+            ? ((pos_h != nullptr) ? pos_h[row_idx] : p)
             : ((rem3 == 2 && tid < 30)
-                ? ((pos_w != nullptr) ? pos_w[c] + k : p)
-                : ((pos_t != nullptr) ? pos_t[c] + k : p));
+                ? ((pos_w != nullptr) ? pos_w[row_idx] : p)
+                : ((pos_t != nullptr) ? pos_t[row_idx] : p));
         mrope_sincos_d64(rp, tid, rot_c, rot_s);
         const float q0 = s_q[tid];
         const float q1 = s_q[tid + 32];

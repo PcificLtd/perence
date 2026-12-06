@@ -159,13 +159,51 @@ __device__ __forceinline__ uint64_t v9p_make_evict_first_policy() {
     return policy;
 }
 
-// Streaming MoE weights keep the L2::evict_first policy so the 96 MiB L2 stays hot for KV/SSM.
+// Streaming MoE weights keep L1 bypass + L2::evict_first on Blackwell (without L2::256B
+// overfetch on 64-byte K-tile rows) so L2 stays hot for KV/SSM.
 __device__ __forceinline__ void v9p_cp_async_ca_16_evict_first(void* smem_dst, const void* gmem_src, uint64_t policy) {
     const uint32_t dst = (uint32_t)__cvta_generic_to_shared(smem_dst);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+        :: "r"(dst), "l"(gmem_src), "l"(policy) : "memory"
+    );
+#else
     asm volatile(
         "cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(dst), "l"(gmem_src), "l"(policy) : "memory"
     );
+#endif
+}
+
+// Zero-fill 16-byte streaming copy with L1 bypass + L2::evict_first
+// (used by 286 MB/step lm_head kernels so streaming vocab weights never evict KV/SSM from L2).
+__device__ __forceinline__ void v9p_cp_async_cg_16_zfill_evict_first(
+    void* smem_dst, const void* gmem_src, uint32_t src_bytes, uint64_t policy
+) {
+    const uint32_t dst = (uint32_t)__cvta_generic_to_shared(smem_dst);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+        :: "r"(dst), "l"(gmem_src), "r"(src_bytes), "l"(policy) : "memory"
+    );
+#else
+    asm volatile(
+        "cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+        :: "r"(dst), "l"(gmem_src), "r"(src_bytes), "l"(policy) : "memory"
+    );
+#endif
+}
+
+// Zero-extra-SMEM XOR swizzles for GDN chunk64 prefill tiles (eliminates ~1.9M bank conflicts/layer).
+__device__ __forceinline__ int v9p_swz_bf16(int row, int col) {
+    return col ^ ((row & 7) << 3);
+}
+__device__ __forceinline__ int v9p_swz_f32_m(int row, int col) {
+    return col ^ ((row & 7) << 2);
+}
+__device__ __forceinline__ int v9p_swz_f32_s(int ki, int dv) {
+    return dv ^ ((ki & 15) << 1);
 }
 
 __device__ __forceinline__ void v9p_cp_async_ca_4_evict_first(void* smem_dst, const void* gmem_src, uint64_t policy) {
@@ -795,7 +833,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
             __nv_bfloat162 kb[2];
             kb[0] = __floats2bfloat162_rn(kr.x * inv_k, kr.y * inv_k);
             kb[1] = __floats2bfloat162_rn(kr.z * inv_k, kr.w * inv_k);
-            *reinterpret_cast<uint2*>(&s_kv[i][lane << 2]) = *reinterpret_cast<const uint2*>(kb);
+            *reinterpret_cast<uint2*>(&s_kv[i][v9p_swz_bf16(i, lane << 2)]) = *reinterpret_cast<const uint2*>(kb);
             if (write_kq) {
                 *reinterpret_cast<uint2*>(ws_k + kq_base + (size_t)i * 128 + (lane << 2)) =
                     *reinterpret_cast<const uint2*>(kb);
@@ -811,7 +849,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
                     *reinterpret_cast<const uint2*>(qb);
             }
         } else {
-            *reinterpret_cast<uint2*>(&s_kv[i][lane << 2]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&s_kv[i][v9p_swz_bf16(i, lane << 2)]) = make_uint2(0u, 0u);
             if (write_kq) {
                 *reinterpret_cast<uint2*>(ws_k + kq_base + (size_t)i * 128 + (lane << 2)) =
                     make_uint2(0u, 0u);
@@ -842,15 +880,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
         if (n_col_base < m_base + 15) {
             #pragma unroll
             for (int k0 = 0; k0 < 128; k0 += 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_kv[r_lo][k0 + tid_in_grp * 2]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_kv[r_hi][k0 + tid_in_grp * 2]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_kv[r_lo][k0 + 8 + tid_in_grp * 2]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_kv[r_hi][k0 + 8 + tid_in_grp * 2]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_kv[r_lo][v9p_swz_bf16(r_lo, k0 + tid_in_grp * 2)]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_kv[r_hi][v9p_swz_bf16(r_hi, k0 + tid_in_grp * 2)]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_kv[r_lo][v9p_swz_bf16(r_lo, k0 + 8 + tid_in_grp * 2)]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_kv[r_hi][v9p_swz_bf16(r_hi, k0 + 8 + tid_in_grp * 2)]);
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int nr = n_col_base + nt * 8 + group_id;
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_kv[nr][k0 + tid_in_grp * 2]);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_kv[nr][k0 + 8 + tid_in_grp * 2]);
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_kv[nr][v9p_swz_bf16(nr, k0 + tid_in_grp * 2)]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_kv[nr][v9p_swz_bf16(nr, k0 + 8 + tid_in_grp * 2)]);
                     v9p_mma_m16n8k16_bf16(
                         a0, a1, a2, a3, b0, b1,
                         acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]
@@ -864,10 +902,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
             const int c1 = c0 + 1;
             const float gc0 = s_g_cum[c0];
             const float gc1 = s_g_cum[c1];
-            s_M[r_lo][c0] = (r_lo < c_len && r_lo > c0) ? (b_lo * __expf(g_lo - gc0) * acc[nt][0]) : 0.0f;
-            s_M[r_lo][c1] = (r_lo < c_len && r_lo > c1) ? (b_lo * __expf(g_lo - gc1) * acc[nt][1]) : 0.0f;
-            s_M[r_hi][c0] = (r_hi < c_len && r_hi > c0) ? (b_hi * __expf(g_hi - gc0) * acc[nt][2]) : 0.0f;
-            s_M[r_hi][c1] = (r_hi < c_len && r_hi > c1) ? (b_hi * __expf(g_hi - gc1) * acc[nt][3]) : 0.0f;
+            s_M[r_lo][v9p_swz_f32_m(r_lo, c0)] = (r_lo < c_len && r_lo > c0) ? (b_lo * __expf(g_lo - gc0) * acc[nt][0]) : 0.0f;
+            s_M[r_lo][v9p_swz_f32_m(r_lo, c1)] = (r_lo < c_len && r_lo > c1) ? (b_lo * __expf(g_lo - gc1) * acc[nt][1]) : 0.0f;
+            s_M[r_hi][v9p_swz_f32_m(r_hi, c0)] = (r_hi < c_len && r_hi > c0) ? (b_hi * __expf(g_hi - gc0) * acc[nt][2]) : 0.0f;
+            s_M[r_hi][v9p_swz_f32_m(r_hi, c1)] = (r_hi < c_len && r_hi > c1) ? (b_hi * __expf(g_hi - gc1) * acc[nt][3]) : 0.0f;
         }
     }
     __syncthreads();
@@ -875,18 +913,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     // 4. In-place FP32 forward substitution: T = (I + A)^{-1} across 64 parallel threads/row.
     for (int i = 0; i < 64; ++i) {
         if (tid < 64) {
-            s_row[tid] = s_M[i][tid];
+            s_row[tid] = s_M[i][v9p_swz_f32_m(i, tid)];
         }
         __syncthreads();
         if (tid < 64) {
             if (tid == i) {
-                s_M[i][i] = (i < c_len) ? 1.0f : 0.0f;
+                s_M[i][v9p_swz_f32_m(i, i)] = (i < c_len) ? 1.0f : 0.0f;
             } else if (tid < i && i < c_len) {
                 float sum = s_row[tid];
                 for (int m = tid + 1; m < i; ++m) {
-                    sum = fmaf(s_row[m], s_M[m][tid], sum);
+                    sum = fmaf(s_row[m], s_M[m][v9p_swz_f32_m(m, tid)], sum);
                 }
-                s_M[i][tid] = -sum;
+                s_M[i][v9p_swz_f32_m(i, tid)] = -sum;
             }
         }
         __syncthreads();
@@ -896,16 +934,17 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
     for (int idx = tid; idx < 4096; idx += 128) {
         const int r = idx >> 6;
         const int c = idx & 63;
-        s_T_bf[r][c] = __float2bfloat16(s_M[r][c]);
+        s_T_bf[r][v9p_swz_bf16(r, c)] = __float2bfloat16(s_M[r][v9p_swz_f32_m(r, c)]);
     }
 
     // 5. Scale s_kv in-place by beta[i] * exp(g_cum[i]) -> compute W = T @ (diag(beta*exp(g_cum)) @ K).
     for (int idx = tid; idx < 4096; idx += 128) {
         const int r = idx >> 6;          // 0..63
         const int d2 = (idx & 63) << 1;  // 0, 2, ..., 126
+        const int d2s = v9p_swz_bf16(r, d2);
         const float sc = (r < c_len) ? (s_beta[r] * __expf(s_g_cum[r])) : 0.0f;
-        const float2 kv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_kv[r][d2]));
-        *reinterpret_cast<__nv_bfloat162*>(&s_kv[r][d2]) = __floats2bfloat162_rn(kv.x * sc, kv.y * sc);
+        const float2 kv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&s_kv[r][d2s]));
+        *reinterpret_cast<__nv_bfloat162*>(&s_kv[r][d2s]) = __floats2bfloat162_rn(kv.x * sc, kv.y * sc);
     }
     __syncthreads();
 
@@ -921,18 +960,20 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
         #pragma unroll
         for (int k0 = 0; k0 < 64; k0 += 16) {
             if (k0 < m_base + 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][k0 + tid_in_grp * 2]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][k0 + tid_in_grp * 2]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][k0 + 8 + tid_in_grp * 2]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][k0 + 8 + tid_in_grp * 2]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][v9p_swz_bf16(r_lo, k0 + tid_in_grp * 2)]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][v9p_swz_bf16(r_hi, k0 + tid_in_grp * 2)]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][v9p_swz_bf16(r_lo, k0 + 8 + tid_in_grp * 2)]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][v9p_swz_bf16(r_hi, k0 + 8 + tid_in_grp * 2)]);
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int dc = d_base + nt * 8 + group_id;
+                    const int k_a = k0 + tid_in_grp * 2;
+                    const int k_b = k0 + 8 + tid_in_grp * 2;
                     const uint32_t b0 = v9p_pack_2bf_u32(
-                        s_kv[k0 + tid_in_grp * 2][dc], s_kv[k0 + tid_in_grp * 2 + 1][dc]
+                        s_kv[k_a][v9p_swz_bf16(k_a, dc)], s_kv[k_a + 1][v9p_swz_bf16(k_a + 1, dc)]
                     );
                     const uint32_t b1 = v9p_pack_2bf_u32(
-                        s_kv[k0 + 8 + tid_in_grp * 2][dc], s_kv[k0 + 8 + tid_in_grp * 2 + 1][dc]
+                        s_kv[k_b][v9p_swz_bf16(k_b, dc)], s_kv[k_b + 1][v9p_swz_bf16(k_b + 1, dc)]
                     );
                     v9p_mma_m16n8k16_bf16(
                         a0, a1, a2, a3, b0, b1,
@@ -962,9 +1003,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
             __nv_bfloat162 vb[2];
             vb[0] = __floats2bfloat162_rn(vr.x * bv, vr.y * bv);
             vb[1] = __floats2bfloat162_rn(vr.z * bv, vr.w * bv);
-            *reinterpret_cast<uint2*>(&s_kv[i][lane << 2]) = *reinterpret_cast<const uint2*>(vb);
+            *reinterpret_cast<uint2*>(&s_kv[i][v9p_swz_bf16(i, lane << 2)]) = *reinterpret_cast<const uint2*>(vb);
         } else {
-            *reinterpret_cast<uint2*>(&s_kv[i][lane << 2]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&s_kv[i][v9p_swz_bf16(i, lane << 2)]) = make_uint2(0u, 0u);
         }
     }
     __syncthreads();
@@ -979,18 +1020,20 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_prep
         #pragma unroll
         for (int k0 = 0; k0 < 64; k0 += 16) {
             if (k0 < m_base + 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][k0 + tid_in_grp * 2]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][k0 + tid_in_grp * 2]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][k0 + 8 + tid_in_grp * 2]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][k0 + 8 + tid_in_grp * 2]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][v9p_swz_bf16(r_lo, k0 + tid_in_grp * 2)]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][v9p_swz_bf16(r_hi, k0 + tid_in_grp * 2)]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_lo][v9p_swz_bf16(r_lo, k0 + 8 + tid_in_grp * 2)]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_T_bf[r_hi][v9p_swz_bf16(r_hi, k0 + 8 + tid_in_grp * 2)]);
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int dc = d_base + nt * 8 + group_id;
+                    const int k_a = k0 + tid_in_grp * 2;
+                    const int k_b = k0 + 8 + tid_in_grp * 2;
                     const uint32_t b0 = v9p_pack_2bf_u32(
-                        s_kv[k0 + tid_in_grp * 2][dc], s_kv[k0 + tid_in_grp * 2 + 1][dc]
+                        s_kv[k_a][v9p_swz_bf16(k_a, dc)], s_kv[k_a + 1][v9p_swz_bf16(k_a + 1, dc)]
                     );
                     const uint32_t b1 = v9p_pack_2bf_u32(
-                        s_kv[k0 + 8 + tid_in_grp * 2][dc], s_kv[k0 + 8 + tid_in_grp * 2 + 1][dc]
+                        s_kv[k_b][v9p_swz_bf16(k_b, dc)], s_kv[k_b + 1][v9p_swz_bf16(k_b + 1, dc)]
                     );
                     v9p_mma_m16n8k16_bf16(
                         a0, a1, a2, a3, b0, b1,
@@ -1072,8 +1115,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
             const float2 f = __bfloat1622float2(b2[p]);
-            s_S_f32[ki][c8 + p * 2]     = f.x;
-            s_S_f32[ki][c8 + p * 2 + 1] = f.y;
+            const int d0 = v9p_swz_f32_s(ki, c8 + p * 2);
+            s_S_f32[ki][d0]     = f.x;
+            s_S_f32[ki][d0 + 1] = f.y;
         }
     }
     __syncthreads();
@@ -1099,14 +1143,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         for (int idx = tid; idx < 4096; idx += 128) {
             const int ki = idx >> 5;  // 0..127
             const int dv = idx & 31;  // 0..31
-            s_aux.s_bf[dv][ki] = __float2bfloat16(s_S_f32[ki][dv]);
+            s_aux.s_bf[dv][v9p_swz_bf16(dv, ki)] = __float2bfloat16(s_S_f32[ki][v9p_swz_f32_s(ki, dv)]);
         }
 
         // Load ws_w [64, 128] -> s_A.a64x128 [64, 128] via uint4.
         for (int idx = tid; idx < 1024; idx += 128) {
             const int r = idx >> 4;
             const int c8 = (idx & 15) << 3;
-            *reinterpret_cast<uint4*>(&s_A.a64x128[r][c8]) =
+            *reinterpret_cast<uint4*>(&s_A.a64x128[r][v9p_swz_bf16(r, c8)]) =
                 *reinterpret_cast<const uint4*>(ws_w + wu_base + (size_t)r * 128 + c8);
         }
         __syncthreads();
@@ -1120,15 +1164,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
             }
             #pragma unroll
             for (int k0 = 0; k0 < 128; k0 += 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][k0 + tid_in_grp * 2]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][k0 + tid_in_grp * 2]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][k0 + 8 + tid_in_grp * 2]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][k0 + 8 + tid_in_grp * 2]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][v9p_swz_bf16(r_lo, k0 + tid_in_grp * 2)]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][v9p_swz_bf16(r_hi, k0 + tid_in_grp * 2)]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][v9p_swz_bf16(r_lo, k0 + 8 + tid_in_grp * 2)]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][v9p_swz_bf16(r_hi, k0 + 8 + tid_in_grp * 2)]);
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int dv = nt * 8 + group_id;
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][k0 + tid_in_grp * 2]);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][k0 + 8 + tid_in_grp * 2]);
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][v9p_swz_bf16(dv, k0 + tid_in_grp * 2)]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][v9p_swz_bf16(dv, k0 + 8 + tid_in_grp * 2)]);
                     v9p_mma_m16n8k16_bf16(
                         a0, a1, a2, a3, b0, b1,
                         acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]
@@ -1145,10 +1189,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
                 const float2 uhi = __bfloat1622float2(
                     *reinterpret_cast<const __nv_bfloat162*>(ws_u + wu_base + (size_t)r_hi * 128 + dv_base + dc0)
                 );
-                s_Ucorr_T[dc0][r_lo] = (r_lo < c_len) ? __float2bfloat16(ulo.x - acc[nt][0]) : __float2bfloat16(0.0f);
-                s_Ucorr_T[dc1][r_lo] = (r_lo < c_len) ? __float2bfloat16(ulo.y - acc[nt][1]) : __float2bfloat16(0.0f);
-                s_Ucorr_T[dc0][r_hi] = (r_hi < c_len) ? __float2bfloat16(uhi.x - acc[nt][2]) : __float2bfloat16(0.0f);
-                s_Ucorr_T[dc1][r_hi] = (r_hi < c_len) ? __float2bfloat16(uhi.y - acc[nt][3]) : __float2bfloat16(0.0f);
+                s_Ucorr_T[dc0][v9p_swz_bf16(dc0, r_lo)] = (r_lo < c_len) ? __float2bfloat16(ulo.x - acc[nt][0]) : __float2bfloat16(0.0f);
+                s_Ucorr_T[dc1][v9p_swz_bf16(dc1, r_lo)] = (r_lo < c_len) ? __float2bfloat16(ulo.y - acc[nt][1]) : __float2bfloat16(0.0f);
+                s_Ucorr_T[dc0][v9p_swz_bf16(dc0, r_hi)] = (r_hi < c_len) ? __float2bfloat16(uhi.x - acc[nt][2]) : __float2bfloat16(0.0f);
+                s_Ucorr_T[dc1][v9p_swz_bf16(dc1, r_hi)] = (r_hi < c_len) ? __float2bfloat16(uhi.y - acc[nt][3]) : __float2bfloat16(0.0f);
             }
         }
         __syncthreads();
@@ -1157,7 +1201,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         for (int idx = tid; idx < 1024; idx += 128) {
             const int r = idx >> 4;
             const int c8 = (idx & 15) << 3;
-            *reinterpret_cast<uint4*>(&s_A.a64x128[r][c8]) =
+            *reinterpret_cast<uint4*>(&s_A.a64x128[r][v9p_swz_bf16(r, c8)]) =
                 *reinterpret_cast<const uint4*>(ws_q + kq_base + (size_t)r * 128 + c8);
         }
         __syncthreads();
@@ -1169,15 +1213,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         }
         #pragma unroll
         for (int k0 = 0; k0 < 128; k0 += 16) {
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][k0 + tid_in_grp * 2]);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][k0 + tid_in_grp * 2]);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][k0 + 8 + tid_in_grp * 2]);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][k0 + 8 + tid_in_grp * 2]);
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][v9p_swz_bf16(r_lo, k0 + tid_in_grp * 2)]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][v9p_swz_bf16(r_hi, k0 + tid_in_grp * 2)]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][v9p_swz_bf16(r_lo, k0 + 8 + tid_in_grp * 2)]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][v9p_swz_bf16(r_hi, k0 + 8 + tid_in_grp * 2)]);
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int dv = nt * 8 + group_id;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][k0 + tid_in_grp * 2]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][k0 + 8 + tid_in_grp * 2]);
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][v9p_swz_bf16(dv, k0 + tid_in_grp * 2)]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_aux.s_bf[dv][v9p_swz_bf16(dv, k0 + 8 + tid_in_grp * 2)]);
                 v9p_mma_m16n8k16_bf16(
                     a0, a1, a2, a3, b0, b1,
                     o_inter[nt][0], o_inter[nt][1], o_inter[nt][2], o_inter[nt][3]
@@ -1211,22 +1255,22 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
                 for (int idx = tid; idx < 512; idx += 128) {
                     const int r = idx >> 3;
                     const int c8 = (idx & 7) << 3;
-                    *reinterpret_cast<uint4*>(&s_aux.k_half[r][c8]) =
+                    *reinterpret_cast<uint4*>(&s_aux.k_half[r][v9p_swz_bf16(r, c8)]) =
                         *reinterpret_cast<const uint4*>(ws_k + kq_base + (size_t)r * 128 + d_off + c8);
                 }
                 __syncthreads();
                 #pragma unroll
                 for (int k0 = 0; k0 < 64; k0 += 16) {
-                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][d_off + k0 + tid_in_grp * 2]);
-                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][d_off + k0 + tid_in_grp * 2]);
-                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][d_off + k0 + 8 + tid_in_grp * 2]);
-                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][d_off + k0 + 8 + tid_in_grp * 2]);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][v9p_swz_bf16(r_lo, d_off + k0 + tid_in_grp * 2)]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][v9p_swz_bf16(r_hi, d_off + k0 + tid_in_grp * 2)]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_lo][v9p_swz_bf16(r_lo, d_off + k0 + 8 + tid_in_grp * 2)]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.a64x128[r_hi][v9p_swz_bf16(r_hi, d_off + k0 + 8 + tid_in_grp * 2)]);
                     #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
                         if (nt * 8 <= m_base + 15) {
                             const int nr = nt * 8 + group_id;
-                            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_aux.k_half[nr][k0 + tid_in_grp * 2]);
-                            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_aux.k_half[nr][k0 + 8 + tid_in_grp * 2]);
+                            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_aux.k_half[nr][v9p_swz_bf16(nr, k0 + tid_in_grp * 2)]);
+                            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_aux.k_half[nr][v9p_swz_bf16(nr, k0 + 8 + tid_in_grp * 2)]);
                             v9p_mma_m16n8k16_bf16(
                                 a0, a1, a2, a3, b0, b1,
                                 acc_m[nt][0], acc_m[nt][1], acc_m[nt][2], acc_m[nt][3]
@@ -1250,8 +1294,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
                 const float m1 = (r_lo >= c1) ? (acc_m[nt][1] * __expf(g_lo - gc1)) : 0.0f;
                 const float m2 = (r_hi >= c0) ? (acc_m[nt][2] * __expf(g_hi - gc0)) : 0.0f;
                 const float m3 = (r_hi >= c1) ? (acc_m[nt][3] * __expf(g_hi - gc1)) : 0.0f;
-                *reinterpret_cast<__nv_bfloat162*>(&s_aux.m_bf[r_lo][c0]) = __floats2bfloat162_rn(m0, m1);
-                *reinterpret_cast<__nv_bfloat162*>(&s_aux.m_bf[r_hi][c0]) = __floats2bfloat162_rn(m2, m3);
+                *reinterpret_cast<__nv_bfloat162*>(&s_aux.m_bf[r_lo][v9p_swz_bf16(r_lo, c0)]) = __floats2bfloat162_rn(m0, m1);
+                *reinterpret_cast<__nv_bfloat162*>(&s_aux.m_bf[r_hi][v9p_swz_bf16(r_hi, c0)]) = __floats2bfloat162_rn(m2, m3);
             }
             __syncthreads();
 
@@ -1259,15 +1303,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
             #pragma unroll
             for (int k0 = 0; k0 < 64; k0 += 16) {
                 if (k0 < m_base + 16) {
-                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_lo][k0 + tid_in_grp * 2]);
-                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_hi][k0 + tid_in_grp * 2]);
-                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_lo][k0 + 8 + tid_in_grp * 2]);
-                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_hi][k0 + 8 + tid_in_grp * 2]);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_lo][v9p_swz_bf16(r_lo, k0 + tid_in_grp * 2)]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_hi][v9p_swz_bf16(r_hi, k0 + tid_in_grp * 2)]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_lo][v9p_swz_bf16(r_lo, k0 + 8 + tid_in_grp * 2)]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_aux.m_bf[r_hi][v9p_swz_bf16(r_hi, k0 + 8 + tid_in_grp * 2)]);
                     #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
                         const int dv = nt * 8 + group_id;
-                        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][k0 + tid_in_grp * 2]);
-                        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][k0 + 8 + tid_in_grp * 2]);
+                        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][v9p_swz_bf16(dv, k0 + tid_in_grp * 2)]);
+                        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][v9p_swz_bf16(dv, k0 + 8 + tid_in_grp * 2)]);
                         v9p_mma_m16n8k16_bf16(
                             a0, a1, a2, a3, b0, b1,
                             o_inter[nt][0], o_inter[nt][1], o_inter[nt][2], o_inter[nt][3]
@@ -1304,11 +1348,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
                 const float2 kv = __bfloat1622float2(
                     *reinterpret_cast<const __nv_bfloat162*>(ws_k + kq_base + (size_t)t_l * 128 + d2)
                 );
-                s_A.at128x64[d2][t_l]     = __float2bfloat16(kv.x * fac);
-                s_A.at128x64[d2 + 1][t_l] = __float2bfloat16(kv.y * fac);
+                s_A.at128x64[d2][v9p_swz_bf16(d2, t_l)]         = __float2bfloat16(kv.x * fac);
+                s_A.at128x64[d2 + 1][v9p_swz_bf16(d2 + 1, t_l)] = __float2bfloat16(kv.y * fac);
             } else {
-                s_A.at128x64[d2][t_l]     = __float2bfloat16(0.0f);
-                s_A.at128x64[d2 + 1][t_l] = __float2bfloat16(0.0f);
+                s_A.at128x64[d2][v9p_swz_bf16(d2, t_l)]         = __float2bfloat16(0.0f);
+                s_A.at128x64[d2 + 1][v9p_swz_bf16(d2 + 1, t_l)] = __float2bfloat16(0.0f);
             }
         }
         __syncthreads();
@@ -1325,15 +1369,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
             }
             #pragma unroll
             for (int k0 = 0; k0 < 64; k0 += 16) {
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_lo][k0 + tid_in_grp * 2]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_hi][k0 + tid_in_grp * 2]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_lo][k0 + 8 + tid_in_grp * 2]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_hi][k0 + 8 + tid_in_grp * 2]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_lo][v9p_swz_bf16(ki_lo, k0 + tid_in_grp * 2)]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_hi][v9p_swz_bf16(ki_hi, k0 + tid_in_grp * 2)]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_lo][v9p_swz_bf16(ki_lo, k0 + 8 + tid_in_grp * 2)]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_A.at128x64[ki_hi][v9p_swz_bf16(ki_hi, k0 + 8 + tid_in_grp * 2)]);
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int dv = nt * 8 + group_id;
-                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][k0 + tid_in_grp * 2]);
-                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][k0 + 8 + tid_in_grp * 2]);
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][v9p_swz_bf16(dv, k0 + tid_in_grp * 2)]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Ucorr_T[dv][v9p_swz_bf16(dv, k0 + 8 + tid_in_grp * 2)]);
                     v9p_mma_m16n8k16_bf16(
                         a0, a1, a2, a3, b0, b1,
                         acc_s[nt][0], acc_s[nt][1], acc_s[nt][2], acc_s[nt][3]
@@ -1343,10 +1387,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int dc0 = nt * 8 + tid_in_grp * 2;
-                s_S_f32[ki_lo][dc0]     = fmaf(s_S_f32[ki_lo][dc0],     dec_last, acc_s[nt][0]);
-                s_S_f32[ki_lo][dc0 + 1] = fmaf(s_S_f32[ki_lo][dc0 + 1], dec_last, acc_s[nt][1]);
-                s_S_f32[ki_hi][dc0]     = fmaf(s_S_f32[ki_hi][dc0],     dec_last, acc_s[nt][2]);
-                s_S_f32[ki_hi][dc0 + 1] = fmaf(s_S_f32[ki_hi][dc0 + 1], dec_last, acc_s[nt][3]);
+                const int s_lo = v9p_swz_f32_s(ki_lo, dc0);
+                const int s_hi = v9p_swz_f32_s(ki_hi, dc0);
+                s_S_f32[ki_lo][s_lo]     = fmaf(s_S_f32[ki_lo][s_lo],     dec_last, acc_s[nt][0]);
+                s_S_f32[ki_lo][s_lo + 1] = fmaf(s_S_f32[ki_lo][s_lo + 1], dec_last, acc_s[nt][1]);
+                s_S_f32[ki_hi][s_hi]     = fmaf(s_S_f32[ki_hi][s_hi],     dec_last, acc_s[nt][2]);
+                s_S_f32[ki_hi][s_hi + 1] = fmaf(s_S_f32[ki_hi][s_hi + 1], dec_last, acc_s[nt][3]);
             }
         }
         __syncthreads();
@@ -1359,7 +1405,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void gdn_prefill_wy_chunk64_recu
         __nv_bfloat162 b2[4];
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            b2[p] = __floats2bfloat162_rn(s_S_f32[ki][c8 + p * 2], s_S_f32[ki][c8 + p * 2 + 1]);
+            const int d0 = v9p_swz_f32_s(ki, c8 + p * 2);
+            b2[p] = __floats2bfloat162_rn(s_S_f32[ki][d0], s_S_f32[ki][d0 + 1]);
         }
         *reinterpret_cast<uint4*>(head_state + (size_t)ki * 128 + dv_base + c8) =
             *reinterpret_cast<const uint4*>(b2);

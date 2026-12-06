@@ -9643,6 +9643,7 @@ pub const DFLASH2_RING_SNAPSHOTS: usize = 16;
 pub const V16_DFLASH2_GEMV_FP8_B8: &str = "dflash2_gemv_fp8_b8_v16_sm120";
 pub const V16_SHORTLIST_LMHEAD_TOPK_B8: &str = "gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120";
 pub const V16_MOE_DOWN_BF16_SLOT: &str = "moe_nvfp4_down_reduce_bf16slot_v16_sm120";
+pub const V32_MOE_DOWN_BF16_SLOT: &str = "moe_nvfp4_down_reduce_bf16slot_v32_sm120";
 pub const V16_MOE_REDUCE_BF16_SLOT: &str = "moe_reduce_8slots_shared_bf16_v16_sm120";
 
 /// Frozen V16 kernel ABI: `(name, parameter count)`.
@@ -9670,6 +9671,11 @@ pub fn v16_shortlist_lmhead_launch() -> LaunchDims {
 
 pub fn v16_moe_down_bf16slot_launch(b: i32) -> LaunchDims {
     ((256, (8 * b.max(1) as u32).min(128), 1), (256, 1, 1))
+}
+
+/// Wave V9 (`V32`) 16-lane half-warp `uint4` + SMEM-cached MoE down_proj: 64 rows/CTA -> 32 x-tiles.
+pub fn v32_moe_down_bf16slot_launch(b: i32) -> LaunchDims {
+    ((32, (8 * b.max(1) as u32).min(128), 1), (256, 1, 1))
 }
 
 pub fn v16_moe_reduce_bf16slot_launch(b: i32) -> LaunchDims {
@@ -14905,6 +14911,7 @@ mod cuda_engine {
         dflash2_gemv_fp8_b8_v16_sm120: Option<CudaFunction>,
         gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120: Option<CudaFunction>,
         moe_nvfp4_down_reduce_bf16slot_v16_sm120: Option<CudaFunction>,
+        moe_nvfp4_down_reduce_bf16slot_v32_sm120: Option<CudaFunction>,
         moe_reduce_8slots_shared_bf16_v16_sm120: Option<CudaFunction>,
         // V17 (all optional; frozen ABI in `V17_KERNEL_ABI`):
         gemv_nvfp4_tc_b8_v17_sm120: Option<CudaFunction>,
@@ -15223,6 +15230,7 @@ mod cuda_engine {
                 dflash2_gemv_fp8_b8_v16_sm120: opt(V16_DFLASH2_GEMV_FP8_B8),
                 gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120: opt(V16_SHORTLIST_LMHEAD_TOPK_B8),
                 moe_nvfp4_down_reduce_bf16slot_v16_sm120: opt(V16_MOE_DOWN_BF16_SLOT),
+                moe_nvfp4_down_reduce_bf16slot_v32_sm120: opt(super::V32_MOE_DOWN_BF16_SLOT),
                 moe_reduce_8slots_shared_bf16_v16_sm120: opt(V16_MOE_REDUCE_BF16_SLOT),
                 gemv_nvfp4_tc_b8_v17_sm120: opt(V17_TC_GEMV_B8),
                 fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120: opt(V17_GDN_4WAY_CONV_TC_B8),
@@ -24294,13 +24302,20 @@ mod cuda_engine {
                 ((512, groups, 1), (128, 1, 1)),
             ),
         };
-        // V16 BF16 slots share the 10 / 5 argument ABIs and write `[B, 8, 2048]` BF16 into the
-        // f32-sized `slot_out` (half its capacity).
+        // V16/V32 BF16 slots share the 10 / 5 argument ABIs and write `[B, 8, 2048]` BF16 into the
+        // f32-sized `slot_out` (half its capacity). Prefer V32 (64 rows/CTA, 16-lane uint4
+        // L2::256B evict_first + SMEM-cached mid_in_bf) when present in the cubin.
         let (down_fn, down_dims, reduce_fn, reduce_dims) = match (
+            k.moe_nvfp4_down_reduce_bf16slot_v32_sm120.as_ref(),
             k.moe_nvfp4_down_reduce_bf16slot_v16_sm120.as_ref(),
             k.moe_reduce_8slots_shared_bf16_v16_sm120.as_ref(),
         ) {
-            (Some(dn), Some(rd))
+            (Some(dn32), _, Some(rd))
+                if should_use_v16_moe_bf16_slot(v15.is_some(), ctx.v13.v16_moe_bf16_slot, true, true) =>
+            {
+                (dn32, super::v32_moe_down_bf16slot_launch(b), rd, v16_moe_reduce_bf16slot_launch(b))
+            }
+            (None, Some(dn), Some(rd))
                 if should_use_v16_moe_bf16_slot(v15.is_some(), ctx.v13.v16_moe_bf16_slot, true, true) =>
             {
                 (dn, v16_moe_down_bf16slot_launch(b), rd, v16_moe_reduce_bf16slot_launch(b))

@@ -20517,3 +20517,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 //               and single-pass B <= 16 NVFP4 dense GEMV
 // ============================================================================
 #include "qwen4_sm120_v31.cuh"
+
+// ============================================================================
+// Wave V9 (V32): Roofline 16-lane uint4 + SMEM-cached B <= 8 MoE down_proj
+// ============================================================================
+#include "qwen4_sm120_v32.cuh"

@@ -82,14 +82,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         if (tid < V27_LM_BM) {
             cp_async_8_zfill_v26(&s_sa[stage][tid][0], act_scales + (size_t)sa_row * 128 + kt * 8, sa_bytes);
         }
+        const uint64_t w_policy = v9p_make_evict_first_policy();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int idx = tid + pass * 128;
             const int r = idx >> 2;
             const int c = (idx & 3) << 4;
             const bool ok = vt + r < v_end;
-            v9p_cp_async_ca_16(
-                &s_w[stage][r][c], w_packed + (size_t)(ok ? vt + r : v_beg) * 1024 + kt * 64 + c, ok ? 16u : 0u
+            v9p_cp_async_cg_16_zfill_evict_first(
+                &s_w[stage][r][c], w_packed + (size_t)(ok ? vt + r : v_beg) * 1024 + kt * 64 + c, ok ? 16u : 0u, w_policy
             );
         }
         const bool ok_s = vt + tid < v_end;

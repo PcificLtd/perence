@@ -1842,14 +1842,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 row < B ? 8u : 0u
             );
         }
+        const uint64_t w_policy = v9p_make_evict_first_policy();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int r = (tid >> 2) + pass * 32;
             const bool valid = vt + r < v_end;
-            v9p_cp_async_ca_16(
+            v9p_cp_async_cg_16_zfill_evict_first(
                 &s_w[stage][r][col],
                 w_packed + (size_t)(valid ? vt + r : v_beg) * 1024 + kt * 64 + col,
-                valid ? 16u : 0u
+                valid ? 16u : 0u,
+                w_policy
             );
         }
         const bool valid = vt + tid < v_end;

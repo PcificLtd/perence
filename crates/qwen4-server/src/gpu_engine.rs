@@ -9549,10 +9549,16 @@ pub fn should_use_v29_shared_gate(enabled: bool, b: i32, n: i32, k: i32) -> bool
     enabled && b >= 2 && n == 1 && k > 0 && k % 4 == 0
 }
 
-/// `true` when a `b`-row HC boundary runs a wide V29 kernel: `b > 8`, where the V7 / V14 / V18
-/// fused kernels stop and the old path ran unfused launches.
+/// `true` when a `b`-row HC boundary runs the wide V29 inject+RMSNorm kernel: `b > 8`, where the
+/// V7 / V14 / V18 fused kernels stop and the old path ran unfused launches.
 pub fn should_use_v29_hc_wide(enabled: bool, b: i32) -> bool {
     enabled && b > MAX_DECODE_BATCH as i32
+}
+
+/// `true` when a `b`-row NVFP4 `hc.up` + 4-stream mix runs the V29 SIMT-tiled kernel (`b = 9..=512`).
+/// At `b > 512` (2K prefill chunks), `cuBLASLt` FP4 Tensor Core GEMM beats the SIMT loop by ~2x+.
+pub fn should_use_v29_hc_up_mix(enabled: bool, b: i32) -> bool {
+    enabled && b > MAX_DECODE_BATCH as i32 && b <= 512
 }
 
 /// Launch shape of `shared_gate_bf16_dot_v29_sm120`: one warp per row, 4 rows per CTA.
@@ -10317,7 +10323,7 @@ mod cuda_engine {
         V29_KERNEL_ABI, V29Switches, v29_profile_fields, cublaslt_prewarm_buckets,
         hc_stream0_gather_2d, l1_prefix_is_text_only, should_run_mtp_prefill_chunk,
         WarmupPauseGuard, single_stream_spec_active, VerifyProfileArm, PREFILL_PROFILE_MIN_ROWS, prefill_layer_profile_line, V29_DFLASH2_SHORTLIST_DYNLEN, V29_STOCH_VERIFY, V29_LMHEAD_TOPK32, v29_lmhead_dims, concurrent_verify_lmhead_blocks,
-        V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, v29_hc_inject_dims,
+        V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, should_use_v29_hc_up_mix, v29_hc_inject_dims,
         V29_SHARED_GATE_DOT, should_use_v29_shared_gate, v29_shared_gate_dims,
     };
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -18057,7 +18063,7 @@ mod cuda_engine {
             tensor_scale,
             ..
         } = &hc.up
-            && should_use_v29_hc_wide(ctx.v29.hc_up_mix_wide, b)
+            && should_use_v29_hc_up_mix(ctx.v29.hc_up_mix_wide, b)
         {
             let mut pw = w.device_ptr();
             let mut ps = scales.device_ptr();
@@ -48352,11 +48358,17 @@ mod tests {
         assert!(!should_use_v29_shared_gate(false, 16, 1, 2048));
         assert_eq!(v29_shared_gate_dims(2048), ((512, 1, 1), (128, 1, 1)));
         assert_eq!(v29_shared_gate_dims(9), ((3, 1, 1), (128, 1, 1)));
-        // Wide HC: B = 9..=2048 (B <= 8 keeps the V7 / V14 / V18 kernels).
+        // Wide HC inject: B = 9..=2048; SIMT HC up-mix caps at 512 so 2K prefill uses cuBLASLt TC.
         assert!(!should_use_v29_hc_wide(true, 8));
         assert!(should_use_v29_hc_wide(true, 9));
         assert!(should_use_v29_hc_wide(true, 2048));
         assert!(!should_use_v29_hc_wide(false, 2048));
+        assert!(!should_use_v29_hc_up_mix(true, 8));
+        assert!(should_use_v29_hc_up_mix(true, 9));
+        assert!(should_use_v29_hc_up_mix(true, 384));
+        assert!(should_use_v29_hc_up_mix(true, 512));
+        assert!(!should_use_v29_hc_up_mix(true, 513));
+        assert!(!should_use_v29_hc_up_mix(true, 2048));
         assert_eq!(v29_hc_inject_dims(2048), ((4, 2048, 1), (256, 1, 1)));
         assert_eq!(v29_hc_up_mix_dims(9), ((256, 1, 1), (256, 1, 1)));
         assert_eq!(v29_hc_up_mix_dims(2048), ((256, 128, 1), (256, 1, 1)));

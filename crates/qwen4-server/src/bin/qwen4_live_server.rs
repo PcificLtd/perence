@@ -852,25 +852,56 @@ mod protocol {
             let interactive = contract
                 .as_ref()
                 .map_or(privacy.interactive_priority, RequestContract::interactive_priority);
-            let deleted = contract.as_ref().is_some_and(|c| {
-                matches!((&c.tenant_id, &c.run_id), (Some(t), Some(r)) if run_deleted(t, r))
-            });
+            let header_pairs: Vec<(&str, &str)> = headers.into_iter().collect();
+            let hdr_tenant = header_value(header_pairs.iter().copied(), "x-perence-tenant-id");
+            let hdr_run = header_value(header_pairs.iter().copied(), "x-perence-run-id");
+            let eff_tenant = contract
+                .as_ref()
+                .and_then(|c| c.tenant_id.as_deref())
+                .or(hdr_tenant.as_deref());
+            let eff_run = contract
+                .as_ref()
+                .and_then(|c| c.run_id.as_deref())
+                .or(hdr_run.as_deref());
+            let deleted = matches!((eff_tenant, eff_run), (Some(t), Some(r)) if run_deleted(t, r));
             let cache_read = privacy.allows_cache_read() && !deleted;
             let cache_write = cache_read && privacy.allows_cache_write();
             let cache_turn = privacy.cache_turn.map(u64::from);
             let final_turn = privacy.final_turn;
             let cache_key = if cache_read { privacy.cache_key } else { None };
             let contract = if cache_write {
-                contract.map(|mut c| {
-                    c.cache_ttl_secs = c.cache_ttl_secs.min(privacy.cache_ttl_secs);
-                    c
-                })
+                match contract {
+                    Some(mut c) => {
+                        c.cache_ttl_secs = c.cache_ttl_secs.min(privacy.cache_ttl_secs);
+                        Some(c)
+                    }
+                    None if cache_key.is_some()
+                        && hdr_tenant.is_some()
+                        && hdr_run.is_some() =>
+                    {
+                        Some(RequestContract {
+                            tool: ToolId::Custom(String::new()),
+                            release: String::new(),
+                            run_id: hdr_run,
+                            tenant_id: hdr_tenant,
+                            priority: if interactive {
+                                RequestPriority::Interactive
+                            } else {
+                                RequestPriority::Background
+                            },
+                            zdr: false,
+                            cache_ttl_secs: privacy.cache_ttl_secs,
+                            schema_hints: None,
+                        })
+                    }
+                    None => None,
+                }
             } else {
                 let mut c = contract.unwrap_or_else(|| RequestContract {
                     tool: ToolId::Custom(String::new()),
                     release: String::new(),
-                    run_id: None,
-                    tenant_id: header_value(headers, "x-perence-tenant-id"),
+                    run_id: hdr_run,
+                    tenant_id: hdr_tenant,
                     priority: RequestPriority::Interactive,
                     zdr: false,
                     cache_ttl_secs: 0,
@@ -906,6 +937,38 @@ mod protocol {
                 .as_ref()
                 .map_or(MAX_EPHEMERAL_CACHE_TTL_SECS, |c| c.cache_ttl_secs);
             (self.cache_write && secs > 0).then(|| std::time::Duration::from_secs(secs))
+        }
+    }
+
+    /// Appends a compact trailing `system` instruction carrying `response_format.json_schema.schema`
+    /// when a request asks for strict JSON-schema output (e.g. Doc Summary `structured_summary`).
+    /// Placed at the tail so leading L1 `.q4state` prefixes remain byte-identical.
+    pub fn append_json_schema_instruction(
+        messages: &mut Vec<qwen4_server::qwen4_chat::ChatMessage>,
+        response_format: Option<&Value>,
+    ) {
+        let Some(rf) = response_format else {
+            return;
+        };
+        if rf.get("type").and_then(Value::as_str) != Some("json_schema") {
+            return;
+        }
+        let Some(schema) = rf.get("json_schema").and_then(|js| js.get("schema")) else {
+            return;
+        };
+        if let Ok(compact) = serde_json::to_string(schema) {
+            messages.push(qwen4_server::qwen4_chat::ChatMessage {
+                role: "system".to_string(),
+                content: Some(qwen4_server::qwen4_chat::MessageContent::Text(format!(
+                    "Respond ONLY with a single valid JSON object matching this exact JSON Schema (no markdown fences, no commentary, no extra keys):\n{compact}"
+                ))),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                id: None,
+                name: None,
+            });
         }
     }
 
@@ -3205,7 +3268,8 @@ mod live_server {
         // GPU worker thread. Images are only hashed here; pixels are decoded after the cache probe.
         let vision_enabled = state.vision_enabled;
         let url_policy = state.url_policy.clone();
-        let messages_for_prep = req.messages;
+        let mut messages_for_prep = req.messages;
+        crate::protocol::append_json_schema_instruction(&mut messages_for_prep, req.response_format.as_ref());
         let tools_for_prep = active_tools.clone();
         let resolved = tokio::task::spawn_blocking(move || {
             let t_template = Instant::now();
@@ -6273,5 +6337,80 @@ mod tests {
         let response = format_no_content_response();
         assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"));
         assert!(response.contains("Cache-Control: no-store\r\n"));
+    }
+
+    #[test]
+    fn track_g_blind_key_without_tool_synthesizes_contract_and_honors_delete() {
+        let key_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let headers = [
+            ("x-perence-tenant-id", "tenant-raw"),
+            ("x-perence-run-id", "run-raw-1"),
+            ("x-perence-cache-key", key_b64),
+            ("x-perence-cache-ttl-sec", "120"),
+            ("x-perence-cache-write", "true"),
+            ("x-perence-zdr", "false"),
+        ];
+        let body = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
+        let env = crate::protocol::parse_request_envelope(headers, body);
+        let adm = crate::protocol::EngineAdmission::new(env, headers, |_, _| false);
+        assert!(adm.cache_read && adm.cache_write);
+        assert!(adm.cache_key.is_some());
+        let c = adm.contract.as_ref().expect("synthetic blind contract");
+        assert_eq!(c.tenant_id.as_deref(), Some("tenant-raw"));
+        assert_eq!(c.run_id.as_deref(), Some("run-raw-1"));
+        assert_eq!(c.cache_ttl_secs, 120);
+        assert!(!c.zdr);
+
+        // Once tombstoned, the exact same untooled headers must be served as ZDR.
+        let env2 = crate::protocol::parse_request_envelope(headers, body);
+        let adm2 = crate::protocol::EngineAdmission::new(env2, headers, |t, r| {
+            t == "tenant-raw" && r == "run-raw-1"
+        });
+        assert!(!adm2.cache_read && !adm2.cache_write);
+        assert!(adm2.cache_key.is_none());
+        assert!(adm2.contract.as_ref().expect("zdr contract").zdr);
+    }
+
+    #[test]
+    fn json_schema_response_format_appends_trailing_system_instruction() {
+        let mut msgs = vec![
+            qwen4_server::qwen4_chat::ChatMessage {
+                role: "system".to_string(),
+                content: Some(qwen4_server::qwen4_chat::MessageContent::Text("sys0".to_string())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                id: None,
+                name: None,
+            },
+            qwen4_server::qwen4_chat::ChatMessage {
+                role: "user".to_string(),
+                content: Some(qwen4_server::qwen4_chat::MessageContent::Text("case".to_string())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                id: None,
+                name: None,
+            },
+        ];
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_summary",
+                "strict": true,
+                "schema": {"type": "object", "required": ["summary"]}
+            }
+        });
+        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&rf));
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[2].role, "system");
+        let text = match msgs[2].content.as_ref() {
+            Some(qwen4_server::qwen4_chat::MessageContent::Text(t)) => t.as_str(),
+            _ => "",
+        };
+        assert!(text.contains("\"required\":[\"summary\"]"), "got: {text}");
     }
 }

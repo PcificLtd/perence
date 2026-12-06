@@ -1070,15 +1070,24 @@ struct RecurOut {
     state_bf16: Vec<f32>, // [k][v] stored BF16
 }
 
-/// Exact model of `gdn_prefill_tc_chunk16_recur_v27_sm120` for head vh (S^T kept in FP32).
-fn gdn_recur(c: &GdnCase, vh: usize, prec: Prec) -> RecurOut {
+/// Raw (un-normalized) output of one column tile: what a `gridDim.y > 1` block with
+/// `norm_w == nullptr` writes. Only the tile's columns of `y` / the state are filled.
+struct RecurTile {
+    y_raw: Vec<f32>,     // [B, 128] of head vh
+    state_f32: Vec<f32>, // [k][v] FP32 registers after the last chunk
+}
+
+/// Exact model of one `gdn_prefill_tc_chunk16_recur_v27_sm120` block (head vh, value columns
+/// `cols`) with S^T kept in FP32. Every value column runs the same per-column instruction
+/// sequence whatever the tiling, so tiles compose to the untiled result bit for bit.
+fn gdn_recur_cols(c: &GdnCase, vh: usize, prec: Prec, cols: std::ops::Range<usize>) -> RecurTile {
     let num_chunks = c.b.div_ceil(CK);
     let mut s: Vec<f32> = c.state[vh * D * D..(vh + 1) * D * D]
         .iter()
         .map(|x| x.to_f32())
         .collect();
     let q_scale = 1.0 / 128f32.sqrt();
-    let mut out = vec![0.0f32; c.b * D];
+    let mut y_raw = vec![0.0f32; c.b * D];
     for chunk in 0..num_chunks {
         let p = gdn_prep(c, chunk, vh);
         let t0 = chunk * CK;
@@ -1086,9 +1095,8 @@ fn gdn_recur(c: &GdnCase, vh: usize, prec: Prec) -> RecurOut {
         let g_last = p.g[CK - 1];
         let pre: Vec<f32> = p.g.iter().map(|g| g.exp()).collect();
         let suf: Vec<f32> = p.g.iter().map(|g| (g_last - g).exp()).collect();
-        let mut y = vec![0.0f32; CK * D]; // [t][v]
         let mut ds = vec![[0.0f32; CK]; D]; // Delta^T diag(suffix), [v][t]
-        for v in 0..D {
+        for v in cols.clone() {
             let s_col: Vec<f32> = (0..D).map(|k| s[k * D + v]).collect();
             let mut r = [0.0f32; CK];
             let mut qs = [0.0f32; CK];
@@ -1109,33 +1117,71 @@ fn gdn_recur(c: &GdnCase, vh: usize, prec: Prec) -> RecurOut {
             }
             let delta: [f32; CK] = std::array::from_fn(|t| mma_step(prec, 0.0, &r, &p.solve[t]));
             for t in 0..CK {
-                y[t * D + v] = mma_step(prec, pre[t] * qs[t], &delta, &p.mqk[t]) * q_scale;
+                let yv = mma_step(prec, pre[t] * qs[t], &delta, &p.mqk[t]) * q_scale;
+                if t < c_len {
+                    y_raw[(t0 + t) * D + v] = yv;
+                }
                 ds[v][t] = suf[t] * delta[t];
             }
         }
         let dec_last = g_last.exp();
         for k in 0..D {
             let k_col: Vec<f32> = (0..CK).map(|t| p.k[t * D + k]).collect();
-            for (v, dsv) in ds.iter().enumerate() {
-                s[k * D + v] = mma_step(prec, s[k * D + v] * dec_last, dsv, &k_col);
-            }
-        }
-        for t in 0..c_len {
-            let yt = &y[t * D..(t + 1) * D];
-            let ss: f32 = yt.iter().map(|v| v * v).sum();
-            let inv = 1.0 / (ss / 128.0 + 1e-6).sqrt();
-            for v in 0..D {
-                let zi = c.z[(t0 + t) * 4096 + vh * D + v];
-                out[(t0 + t) * D + v] = yt[v] * inv * c.norm_w[v].to_f32() * sigmoid(zi);
+            for v in cols.clone() {
+                s[k * D + v] = mma_step(prec, s[k * D + v] * dec_last, &ds[v], &k_col);
             }
         }
     }
-    let state_bf16 = s.iter().map(|&x| rbf(x)).collect();
+    RecurTile {
+        y_raw,
+        state_f32: s,
+    }
+}
+
+/// Exact model of the `gridDim.y == 1` launch with `norm_w != nullptr`: one block per head and
+/// the fused RMSNorm * norm_w * sigmoid(z) finalize.
+fn gdn_recur(c: &GdnCase, vh: usize, prec: Prec) -> RecurOut {
+    let tile = gdn_recur_cols(c, vh, prec, 0..D);
+    let mut out = vec![0.0f32; c.b * D];
+    for t in 0..c.b {
+        let yt = &tile.y_raw[t * D..(t + 1) * D];
+        let ss: f32 = yt.iter().map(|v| v * v).sum();
+        let inv = 1.0 / (ss / 128.0 + 1e-6).sqrt();
+        for v in 0..D {
+            let zi = c.z[t * 4096 + vh * D + v];
+            out[t * D + v] = yt[v] * inv * c.norm_w[v].to_f32() * sigmoid(zi);
+        }
+    }
+    let state_bf16 = tile.state_f32.iter().map(|&x| rbf(x)).collect();
     RecurOut {
         out,
-        state_f32: s,
+        state_f32: tile.state_f32,
         state_bf16,
     }
+}
+
+/// Exact model of a `(32, grid_y, 1)` launch with `norm_w == nullptr`: block `blockIdx.y` owns
+/// value columns `[blockIdx.y * dv_tile, (blockIdx.y + 1) * dv_tile)` and writes raw y there.
+fn gdn_recur_tiled(c: &GdnCase, vh: usize, prec: Prec, grid_y: usize) -> RecurTile {
+    assert_eq!(D % grid_y, 0);
+    let dv_tile = D / grid_y;
+    let mut y_raw = vec![0.0f32; c.b * D];
+    let mut state_f32 = vec![0.0f32; D * D];
+    for by in 0..grid_y {
+        let cols = by * dv_tile..(by + 1) * dv_tile;
+        let tile = gdn_recur_cols(c, vh, prec, cols.clone());
+        for row in 0..c.b.max(D) {
+            for v in cols.clone() {
+                if row < c.b {
+                    y_raw[row * D + v] = tile.y_raw[row * D + v];
+                }
+                if row < D {
+                    state_f32[row * D + v] = tile.state_f32[row * D + v];
+                }
+            }
+        }
+    }
+    RecurTile { y_raw, state_f32 }
 }
 
 const GDN_B: usize = 37;
@@ -1230,4 +1276,86 @@ fn v27_gdn_split_bf16_is_what_buys_the_1e3_parity() {
     // Plain BF16 operands miss the 1e-3 target after RMSNorm.
     assert!(x1_out > 1e-3, "bf16x1 out err {x1_out:.3e}");
     assert!(x1_out > 10.0 * x3_out);
+}
+
+// ============================================================================
+// V27-3 parallel-V column tiling: (32, gridDim.y, 1) with gridDim.y in {1, 2, 4, 8}
+// ============================================================================
+
+const GDN_GRID_Y: [usize; 4] = [1, 2, 4, 8];
+
+#[test]
+fn v27_gdn_column_tiles_reproduce_the_untiled_recurrence_bit_for_bit() {
+    let c = gdn_case(GDN_B);
+    for vh in GDN_HEADS {
+        let full = gdn_recur_cols(&c, vh, Prec::Bf16x3, 0..D);
+        for grid_y in GDN_GRID_Y {
+            let tiled = gdn_recur_tiled(&c, vh, Prec::Bf16x3, grid_y);
+            assert_eq!(tiled.y_raw, full.y_raw, "vh{vh} gridDim.y {grid_y}: raw y");
+            assert_eq!(
+                tiled.state_f32, full.state_f32,
+                "vh{vh} gridDim.y {grid_y}: final state"
+            );
+        }
+    }
+}
+
+#[test]
+fn v27_gdn_column_tiled_raw_y_plus_rmsnorm_gate_matches_fused_and_sequential() {
+    let c = gdn_case(GDN_B);
+    for vh in GDN_HEADS {
+        let (ref_out, _) = gdn_sequential(&c, vh);
+        let fused = gdn_recur(&c, vh, Prec::Bf16x3);
+        for grid_y in [4, 8] {
+            let tiled = gdn_recur_tiled(&c, vh, Prec::Bf16x3, grid_y);
+            // Second launch: gdn_rmsnorm_silu_gate_d128 over [B, 32, 128] (head vh populated).
+            let mut raw = vec![0.0f32; GDN_B * 4096];
+            for t in 0..GDN_B {
+                raw[t * 4096 + vh * D..t * 4096 + (vh + 1) * D]
+                    .copy_from_slice(&tiled.y_raw[t * D..(t + 1) * D]);
+            }
+            let mut gated = vec![0.0f32; GDN_B * 4096];
+            qwen4_kernels::gdn_rmsnorm_silu_gate_d128_ref(&raw, &c.z, &c.norm_w, &mut gated, GDN_B)
+                .unwrap();
+            let got: Vec<f32> = (0..GDN_B)
+                .flat_map(|t| gated[t * 4096 + vh * D..t * 4096 + (vh + 1) * D].to_vec())
+                .collect();
+            assert_eq!(
+                got, fused.out,
+                "vh{vh} gridDim.y {grid_y}: raw y + gdn_rmsnorm_silu_gate == fused (bitwise)"
+            );
+            let e = max_abs_diff(&got, &ref_out);
+            assert!(e < 1e-3, "vh{vh} gridDim.y {grid_y}: vs sequential {e:.3e}");
+        }
+    }
+}
+
+#[test]
+fn v27_gdn_recur_implements_the_documented_column_tile_contract() {
+    let src = kernel_source(CUH);
+    for doc in [
+        "Grid: (32, gridDim.y, 1) with gridDim.y in {1, 2, 4, 8}",
+        "dv_tile = 128 / gridDim.y",
+        "norm_w == nullptr",
+        "gdn_rmsnorm_silu_gate_d128",
+    ] {
+        assert!(src.contains(doc), "contract doc: {doc}");
+    }
+    let recur = &parse_kernels(&src)[2].body;
+    for code in [
+        "const int dv_tile = 128 / (int)gridDim.y;",
+        "const int dv_off = (int)blockIdx.y * dv_tile;",
+        "const bool fused_norm = norm_w != nullptr;",
+        "if (vh >= 32 || B <= 0 || num_chunks <= 0 || (128 % (int)gridDim.y) != 0 || gridDim.y > 8 || (gridDim.y > 1 && fused_norm)) return;",
+        "const int v_lo = dv_off + warp * 16 + g;",
+        "const bool mma_warp = warp < (dv_tile >> 4);",
+    ] {
+        assert!(recur.contains(code), "recur body: {code}");
+    }
+    // Only the fused path dereferences norm_w and z; the raw path reads neither.
+    let guard = recur.find("if (fused_norm) {").expect("fused-only branch");
+    for read in ["norm_w + (lane << 2)", "z + o"] {
+        let at = recur.find(read).unwrap_or_else(|| panic!("{read}"));
+        assert!(at > guard, "{read} must sit behind `if (fused_norm)`");
+    }
 }

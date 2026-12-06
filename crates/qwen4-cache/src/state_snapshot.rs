@@ -2123,6 +2123,29 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_snapshot_from_different_weights_fingerprint() {
+        let dir = TempDir::new("fingerprint_mismatch");
+        let path = dir.path().join("planner_v2.0.0.q4state");
+        let fingerprint_a = 0xAAAA_0000_0000_0001;
+        let fingerprint_b = 0xBBBB_0000_0000_0002;
+        make_sample_state("planner", "2.0.0", 11, 4000)
+            .with_weights_fingerprint(fingerprint_a)
+            .save_atomic(&path)
+            .unwrap();
+
+        // Header-only discovery and full load must both refuse an engine built on weights B.
+        let header = FrozenToolState::load_header_only(&path).unwrap();
+        assert!(matches!(
+            header.validate_fingerprint(fingerprint_b),
+            Err(StateSnapshotError::FingerprintMismatch { stored, expected })
+                if stored == fingerprint_a && expected == fingerprint_b
+        ));
+        let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
+        assert!(loaded.header().validate_fingerprint(fingerprint_b).is_err());
+        assert!(loaded.header().validate_fingerprint(fingerprint_a).is_ok());
+    }
+
+    #[test]
     fn save_or_register_in_memory_resolves_even_when_disk_save_fails() {
         let dir = TempDir::new("readonly_bank");
         // Point the bank at a path under a regular file so `create_dir_all` / write fails cleanly.

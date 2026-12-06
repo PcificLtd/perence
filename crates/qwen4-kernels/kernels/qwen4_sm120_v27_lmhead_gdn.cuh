@@ -464,8 +464,25 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
 }
 
 // ============================================================================
-// V27-3: chunk-16 GDN prefill recurrence + fused RMSNorm + sigmoid(z) gate (one block per head).
+// V27-3: chunk-16 GDN prefill recurrence + fused RMSNorm + sigmoid(z) gate, with optional
+// parallel-V column tiling over gridDim.y.
 // ============================================================================
+// Launch contract (the 12-argument ABI is unchanged):
+//   Grid: (32, gridDim.y, 1) with gridDim.y in {1, 2, 4, 8}, Block: (256, 1, 1).
+//   Block (vh, by) owns value columns [dv_off, dv_off + dv_tile) of head vh, where
+//   dv_tile = 128 / gridDim.y and dv_off = blockIdx.y * dv_tile: its columns of S (state), V, Y
+//   and out. Warps 0 .. dv_tile / 16 - 1 run the recurrence (16 value rows each, the same
+//   per-column instruction sequence as gridDim.y == 1, so every column is bit-identical across
+//   tilings); the remaining warps only help stage K / Q / solve / mqk.
+//   - norm_w != nullptr (requires gridDim.y == 1): out = RMSNorm(y) * norm_w * sigmoid(z), fused
+//     in place exactly as before (the RMS needs all 128 columns of the head).
+//   - norm_w == nullptr (any gridDim.y): out = raw y for the block's columns; z is not read.
+//     Follow with `gdn_rmsnorm_silu_gate_d128` (grid (32, B, 1), block 32, in place on out) to
+//     apply the per-head RMSNorm * norm_w * sigmoid(z). No inter-block barriers or atomics.
+//   Any other configuration (gridDim.y not in {1, 2, 4, 8}, or gridDim.y > 1 with norm_w set)
+//   returns without writing.
+//   Recommended prefill launch: (32, 4, 1) x 256 with norm_w = nullptr (128 CTAs), then
+//   gdn_rmsnorm_silu_gate_d128.
 // The head's state lives transposed in FP32 registers for the whole prefill: warp w owns value
 // rows v = 16w + g, 16w + g + 8 and every key column, s_acc[n][0..3] = S[8n + 2tq (+1)][v_lo / v_hi]
 // (64 registers, the m16n8 accumulator layout of S^T). That layout is also the m16n8k16 A-operand
@@ -478,7 +495,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_prefill_tc_chunk16_prep
 // all in split-BF16 (3 MMAs each), then 16 rows of y / sqrt(128) -> RMSNorm * norm_w * sigmoid(z)
 // with float4 loads / stores (warp w finalizes rows 2w, 2w + 1). The final state is stored as BF16.
 // Static SMEM: 41,280 B.
-// Grid: (32, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recur_v27_sm120(
     const float* __restrict__ ws_q,            // [num_chunks, 16, 16, 128]
     const float* __restrict__ ws_k,            // [num_chunks, 16, 16, 128]
@@ -487,7 +503,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recu
     const float* __restrict__ ws_mqk,          // [num_chunks, 32, 16, 16]
     const float* __restrict__ qkv,             // [B, 8192] (V at 4096 + vh * 128)
     const float* __restrict__ z,               // [B, 32, 128]
-    const __nv_bfloat16* __restrict__ norm_w,  // [128] (non-shifted)
+    const __nv_bfloat16* __restrict__ norm_w,  // [128] (non-shifted), nullptr -> raw y out
     __nv_bfloat16* __restrict__ ssm_state,     // [32, 128, 128] bf16 [k][v] (in / out)
     float* __restrict__ out,                   // [B, 32, 128]
     int B,
@@ -509,31 +525,41 @@ extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recu
     pdl_wait_primary();
 
     const int vh = blockIdx.x;
-    if (vh >= 32 || B <= 0 || num_chunks <= 0) return;
+    const bool fused_norm = norm_w != nullptr;
+    if (vh >= 32 || B <= 0 || num_chunks <= 0 || (128 % (int)gridDim.y) != 0 || gridDim.y > 8 || (gridDim.y > 1 && fused_norm)) return;
 
+    const int dv_tile = 128 / (int)gridDim.y;
+    const int dv_off = (int)blockIdx.y * dv_tile;
     const int kh = vh >> 1;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int tq = lane & 3;
-    const int v_lo = warp * 16 + g;
+    const bool mma_warp = warp < (dv_tile >> 4);
+    const int v_lo = dv_off + warp * 16 + g;
     const int v_hi = v_lo + 8;
     const float q_scale = rsqrtf(128.0f);
     __nv_bfloat16* head_state = ssm_state + (size_t)vh * (128 * 128);
 
     float s_acc[16][4];
-    #pragma unroll
-    for (int n = 0; n < 16; ++n) {
-        const int k0 = n * 8 + (tq << 1);
-        s_acc[n][0] = __bfloat162float(head_state[(size_t)k0 * 128 + v_lo]);
-        s_acc[n][1] = __bfloat162float(head_state[(size_t)(k0 + 1) * 128 + v_lo]);
-        s_acc[n][2] = __bfloat162float(head_state[(size_t)k0 * 128 + v_hi]);
-        s_acc[n][3] = __bfloat162float(head_state[(size_t)(k0 + 1) * 128 + v_hi]);
+    if (mma_warp) {
+        #pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            const int k0 = n * 8 + (tq << 1);
+            s_acc[n][0] = __bfloat162float(head_state[(size_t)k0 * 128 + v_lo]);
+            s_acc[n][1] = __bfloat162float(head_state[(size_t)(k0 + 1) * 128 + v_lo]);
+            s_acc[n][2] = __bfloat162float(head_state[(size_t)k0 * 128 + v_hi]);
+            s_acc[n][3] = __bfloat162float(head_state[(size_t)(k0 + 1) * 128 + v_hi]);
+        }
     }
-    const uint2 nw_raw = *reinterpret_cast<const uint2*>(norm_w + (lane << 2));
-    const float2 nw01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nw_raw.x));
-    const float2 nw23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nw_raw.y));
+    float2 nw01 = make_float2(0.0f, 0.0f);
+    float2 nw23 = nw01;
+    if (fused_norm) {
+        const uint2 nw_raw = *reinterpret_cast<const uint2*>(norm_w + (lane << 2));
+        nw01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nw_raw.x));
+        nw23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nw_raw.y));
+    }
 
     #pragma unroll 1
     for (int c = 0; c < num_chunks; ++c) {
@@ -545,13 +571,15 @@ extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recu
 
         // V^T in the accumulator layout: vr[nt][e] = V[t = 8nt + 2tq + (e & 1)][e < 2 ? v_lo : v_hi].
         float vr[2][4];
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
+        if (mma_warp) {
             #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int t = nt * 8 + (tq << 1) + (e & 1);
-                const int v = (e < 2) ? v_lo : v_hi;
-                vr[nt][e] = (t < c_len) ? qkv[(size_t)(t0 + t) * 8192 + 4096 + vh * 128 + v] : 0.0f;
+            for (int nt = 0; nt < 2; ++nt) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int t = nt * 8 + (tq << 1) + (e & 1);
+                    const int v = (e < 2) ? v_lo : v_hi;
+                    vr[nt][e] = (t < c_len) ? qkv[(size_t)(t0 + t) * 8192 + 4096 + vh * 128 + v] : 0.0f;
+                }
             }
         }
 
@@ -585,144 +613,161 @@ extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recu
         if (tid < V27_CK) s_G[tid] = ws_g[hb * V27_CK + tid];
         __syncthreads();
 
-        // P^T = S^T K^T and (Q S)^T = S^T Q^T.
-        float pacc[2][4];
-        float qacc[2][4];
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
+        if (mma_warp) {
+            // P^T = S^T K^T and (Q S)^T = S^T Q^T.
+            float pacc[2][4];
+            float qacc[2][4];
             #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                pacc[nt][e] = 0.0f;
-                qacc[nt][e] = 0.0f;
+            for (int nt = 0; nt < 2; ++nt) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    pacc[nt][e] = 0.0f;
+                    qacc[nt][e] = 0.0f;
+                }
             }
-        }
-        #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t ah[4];
+                uint32_t al[4];
+                split_pack_bf16x2_v27(s_acc[2 * ks][0], s_acc[2 * ks][1], ah[0], al[0]);
+                split_pack_bf16x2_v27(s_acc[2 * ks][2], s_acc[2 * ks][3], ah[1], al[1]);
+                split_pack_bf16x2_v27(s_acc[2 * ks + 1][0], s_acc[2 * ks + 1][1], ah[2], al[2]);
+                split_pack_bf16x2_v27(s_acc[2 * ks + 1][2], s_acc[2 * ks + 1][3], ah[3], al[3]);
+                const int kc = ks * 16 + (tq << 1);
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int t = nt * 8 + g;
+                    mma_bf16x3_v27(ah, al,
+                                   ld_bf16x2_v27(&s_kh[t][kc]), ld_bf16x2_v27(&s_kh[t][kc + 8]),
+                                   ld_bf16x2_v27(&s_kl[t][kc]), ld_bf16x2_v27(&s_kl[t][kc + 8]), pacc[nt]);
+                    mma_bf16x3_v27(ah, al,
+                                   ld_bf16x2_v27(&s_qh[t][kc]), ld_bf16x2_v27(&s_qh[t][kc + 8]),
+                                   ld_bf16x2_v27(&s_ql[t][kc]), ld_bf16x2_v27(&s_ql[t][kc + 8]), qacc[nt]);
+                }
+            }
+
+            const float g_last = s_G[V27_CK - 1];
+            float pre[2][2];
+            float suf[2][2];
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const float gt = s_G[nt * 8 + (tq << 1) + h];
+                    pre[nt][h] = __expf(gt);
+                    suf[nt][h] = __expf(g_last - gt);
+                }
+            }
+
+            // R^T = V^T - P^T diag(exp(G)), Delta^T = R^T solve^T.
             uint32_t ah[4];
             uint32_t al[4];
-            split_pack_bf16x2_v27(s_acc[2 * ks][0], s_acc[2 * ks][1], ah[0], al[0]);
-            split_pack_bf16x2_v27(s_acc[2 * ks][2], s_acc[2 * ks][3], ah[1], al[1]);
-            split_pack_bf16x2_v27(s_acc[2 * ks + 1][0], s_acc[2 * ks + 1][1], ah[2], al[2]);
-            split_pack_bf16x2_v27(s_acc[2 * ks + 1][2], s_acc[2 * ks + 1][3], ah[3], al[3]);
-            const int kc = ks * 16 + (tq << 1);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) pacc[nt][e] = vr[nt][e] - pre[nt][e & 1] * pacc[nt][e];
+            }
+            split_pack_bf16x2_v27(pacc[0][0], pacc[0][1], ah[0], al[0]);
+            split_pack_bf16x2_v27(pacc[0][2], pacc[0][3], ah[1], al[1]);
+            split_pack_bf16x2_v27(pacc[1][0], pacc[1][1], ah[2], al[2]);
+            split_pack_bf16x2_v27(pacc[1][2], pacc[1][3], ah[3], al[3]);
+            float dacc[2][4];
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int t = nt * 8 + g;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) dacc[nt][e] = 0.0f;
                 mma_bf16x3_v27(ah, al,
-                               ld_bf16x2_v27(&s_kh[t][kc]), ld_bf16x2_v27(&s_kh[t][kc + 8]),
-                               ld_bf16x2_v27(&s_kl[t][kc]), ld_bf16x2_v27(&s_kl[t][kc + 8]), pacc[nt]);
+                               ld_bf16x2_v27(&s_solh[t][tq << 1]), ld_bf16x2_v27(&s_solh[t][(tq << 1) + 8]),
+                               ld_bf16x2_v27(&s_soll[t][tq << 1]), ld_bf16x2_v27(&s_soll[t][(tq << 1) + 8]), dacc[nt]);
+            }
+
+            // Y^T = QS^T diag(exp(G)) + Delta^T mqk^T -> s_y[t][v] (scaled by 1 / sqrt(128)).
+            split_pack_bf16x2_v27(dacc[0][0], dacc[0][1], ah[0], al[0]);
+            split_pack_bf16x2_v27(dacc[0][2], dacc[0][3], ah[1], al[1]);
+            split_pack_bf16x2_v27(dacc[1][0], dacc[1][1], ah[2], al[2]);
+            split_pack_bf16x2_v27(dacc[1][2], dacc[1][3], ah[3], al[3]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int t = nt * 8 + g;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) qacc[nt][e] *= pre[nt][e & 1];
                 mma_bf16x3_v27(ah, al,
-                               ld_bf16x2_v27(&s_qh[t][kc]), ld_bf16x2_v27(&s_qh[t][kc + 8]),
-                               ld_bf16x2_v27(&s_ql[t][kc]), ld_bf16x2_v27(&s_ql[t][kc + 8]), qacc[nt]);
+                               ld_bf16x2_v27(&s_mqkh[t][tq << 1]), ld_bf16x2_v27(&s_mqkh[t][(tq << 1) + 8]),
+                               ld_bf16x2_v27(&s_mqkl[t][tq << 1]), ld_bf16x2_v27(&s_mqkl[t][(tq << 1) + 8]), qacc[nt]);
+                const int ty = nt * 8 + (tq << 1);
+                s_y[ty][v_lo] = qacc[nt][0] * q_scale;
+                s_y[ty + 1][v_lo] = qacc[nt][1] * q_scale;
+                s_y[ty][v_hi] = qacc[nt][2] * q_scale;
+                s_y[ty + 1][v_hi] = qacc[nt][3] * q_scale;
             }
-        }
 
-        const float g_last = s_G[V27_CK - 1];
-        float pre[2][2];
-        float suf[2][2];
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
+            // S^T = exp(G_15) S^T + (Delta^T diag(exp(G_15 - G))) K.
             #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const float gt = s_G[nt * 8 + (tq << 1) + h];
-                pre[nt][h] = __expf(gt);
-                suf[nt][h] = __expf(g_last - gt);
+            for (int nt = 0; nt < 2; ++nt) {
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) dacc[nt][e] *= suf[nt][e & 1];
             }
-        }
-
-        // R^T = V^T - P^T diag(exp(G)), Delta^T = R^T solve^T.
-        uint32_t ah[4];
-        uint32_t al[4];
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
+            split_pack_bf16x2_v27(dacc[0][0], dacc[0][1], ah[0], al[0]);
+            split_pack_bf16x2_v27(dacc[0][2], dacc[0][3], ah[1], al[1]);
+            split_pack_bf16x2_v27(dacc[1][0], dacc[1][1], ah[2], al[2]);
+            split_pack_bf16x2_v27(dacc[1][2], dacc[1][3], ah[3], al[3]);
+            const float dec_last = __expf(g_last);
             #pragma unroll
-            for (int e = 0; e < 4; ++e) pacc[nt][e] = vr[nt][e] - pre[nt][e & 1] * pacc[nt][e];
-        }
-        split_pack_bf16x2_v27(pacc[0][0], pacc[0][1], ah[0], al[0]);
-        split_pack_bf16x2_v27(pacc[0][2], pacc[0][3], ah[1], al[1]);
-        split_pack_bf16x2_v27(pacc[1][0], pacc[1][1], ah[2], al[2]);
-        split_pack_bf16x2_v27(pacc[1][2], pacc[1][3], ah[3], al[3]);
-        float dacc[2][4];
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int t = nt * 8 + g;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) dacc[nt][e] = 0.0f;
-            mma_bf16x3_v27(ah, al,
-                           ld_bf16x2_v27(&s_solh[t][tq << 1]), ld_bf16x2_v27(&s_solh[t][(tq << 1) + 8]),
-                           ld_bf16x2_v27(&s_soll[t][tq << 1]), ld_bf16x2_v27(&s_soll[t][(tq << 1) + 8]), dacc[nt]);
-        }
-
-        // Y^T = QS^T diag(exp(G)) + Delta^T mqk^T -> s_y[t][v] (scaled by 1 / sqrt(128)).
-        split_pack_bf16x2_v27(dacc[0][0], dacc[0][1], ah[0], al[0]);
-        split_pack_bf16x2_v27(dacc[0][2], dacc[0][3], ah[1], al[1]);
-        split_pack_bf16x2_v27(dacc[1][0], dacc[1][1], ah[2], al[2]);
-        split_pack_bf16x2_v27(dacc[1][2], dacc[1][3], ah[3], al[3]);
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int t = nt * 8 + g;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) qacc[nt][e] *= pre[nt][e & 1];
-            mma_bf16x3_v27(ah, al,
-                           ld_bf16x2_v27(&s_mqkh[t][tq << 1]), ld_bf16x2_v27(&s_mqkh[t][(tq << 1) + 8]),
-                           ld_bf16x2_v27(&s_mqkl[t][tq << 1]), ld_bf16x2_v27(&s_mqkl[t][(tq << 1) + 8]), qacc[nt]);
-            const int ty = nt * 8 + (tq << 1);
-            s_y[ty][v_lo] = qacc[nt][0] * q_scale;
-            s_y[ty + 1][v_lo] = qacc[nt][1] * q_scale;
-            s_y[ty][v_hi] = qacc[nt][2] * q_scale;
-            s_y[ty + 1][v_hi] = qacc[nt][3] * q_scale;
-        }
-
-        // S^T = exp(G_15) S^T + (Delta^T diag(exp(G_15 - G))) K.
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) dacc[nt][e] *= suf[nt][e & 1];
-        }
-        split_pack_bf16x2_v27(dacc[0][0], dacc[0][1], ah[0], al[0]);
-        split_pack_bf16x2_v27(dacc[0][2], dacc[0][3], ah[1], al[1]);
-        split_pack_bf16x2_v27(dacc[1][0], dacc[1][1], ah[2], al[2]);
-        split_pack_bf16x2_v27(dacc[1][2], dacc[1][3], ah[3], al[3]);
-        const float dec_last = __expf(g_last);
-        #pragma unroll
-        for (int n = 0; n < 16; ++n) {
-            const int kr = n * 8 + g;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) s_acc[n][e] *= dec_last;
-            mma_bf16x3_v27(ah, al,
-                           ld_bf16x2_v27(&s_kth[kr][tq << 1]), ld_bf16x2_v27(&s_kth[kr][(tq << 1) + 8]),
-                           ld_bf16x2_v27(&s_ktl[kr][tq << 1]), ld_bf16x2_v27(&s_ktl[kr][(tq << 1) + 8]), s_acc[n]);
+            for (int n = 0; n < 16; ++n) {
+                const int kr = n * 8 + g;
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) s_acc[n][e] *= dec_last;
+                mma_bf16x3_v27(ah, al,
+                               ld_bf16x2_v27(&s_kth[kr][tq << 1]), ld_bf16x2_v27(&s_kth[kr][(tq << 1) + 8]),
+                               ld_bf16x2_v27(&s_ktl[kr][tq << 1]), ld_bf16x2_v27(&s_ktl[kr][(tq << 1) + 8]), s_acc[n]);
+            }
         }
         __syncthreads();
 
         // The next chunk rewrites s_y only after its staging barrier, which every warp reaches
         // after finishing these rows.
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int t = warp * 2 + h;
-            if (t < c_len) {
-                const float4 y = *reinterpret_cast<const float4*>(&s_y[t][lane << 2]);
-                const float ss = warp_reduce_sum_all_sm120(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
-                const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + 1e-6f);
-                const size_t o = (size_t)(t0 + t) * 4096 + (size_t)vh * 128 + (lane << 2);
-                const float4 zv = *reinterpret_cast<const float4*>(z + o);
-                float4 res;
-                res.x = y.x * inv_rms * nw01.x * sigmoid_f(zv.x);
-                res.y = y.y * inv_rms * nw01.y * sigmoid_f(zv.y);
-                res.z = y.z * inv_rms * nw23.x * sigmoid_f(zv.z);
-                res.w = y.w * inv_rms * nw23.y * sigmoid_f(zv.w);
-                *reinterpret_cast<float4*>(out + o) = res;
+        if (fused_norm) {
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int t = warp * 2 + h;
+                if (t < c_len) {
+                    const float4 y = *reinterpret_cast<const float4*>(&s_y[t][lane << 2]);
+                    const float ss = warp_reduce_sum_all_sm120(fmaf(y.x, y.x, fmaf(y.y, y.y, fmaf(y.z, y.z, y.w * y.w))));
+                    const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + 1e-6f);
+                    const size_t o = (size_t)(t0 + t) * 4096 + (size_t)vh * 128 + (lane << 2);
+                    const float4 zv = *reinterpret_cast<const float4*>(z + o);
+                    float4 res;
+                    res.x = y.x * inv_rms * nw01.x * sigmoid_f(zv.x);
+                    res.y = y.y * inv_rms * nw01.y * sigmoid_f(zv.y);
+                    res.z = y.z * inv_rms * nw23.x * sigmoid_f(zv.z);
+                    res.w = y.w * inv_rms * nw23.y * sigmoid_f(zv.w);
+                    *reinterpret_cast<float4*>(out + o) = res;
+                }
+            }
+        } else {
+            // Raw y for this block's columns: dv_tile / 4 float4 per row, 16 rows.
+            const int row_f4 = dv_tile >> 2;
+            for (int idx = tid; idx < V27_CK * row_f4; idx += 256) {
+                const int t = idx / row_f4;
+                const int v = dv_off + ((idx - t * row_f4) << 2);
+                if (t < c_len) {
+                    *reinterpret_cast<float4*>(out + (size_t)(t0 + t) * 4096 + (size_t)vh * 128 + v) =
+                        *reinterpret_cast<const float4*>(&s_y[t][v]);
+                }
             }
         }
     }
 
-    #pragma unroll
-    for (int n = 0; n < 16; ++n) {
-        const int k0 = n * 8 + (tq << 1);
-        head_state[(size_t)k0 * 128 + v_lo] = __float2bfloat16_rn(s_acc[n][0]);
-        head_state[(size_t)(k0 + 1) * 128 + v_lo] = __float2bfloat16_rn(s_acc[n][1]);
-        head_state[(size_t)k0 * 128 + v_hi] = __float2bfloat16_rn(s_acc[n][2]);
-        head_state[(size_t)(k0 + 1) * 128 + v_hi] = __float2bfloat16_rn(s_acc[n][3]);
+    if (mma_warp) {
+        #pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            const int k0 = n * 8 + (tq << 1);
+            head_state[(size_t)k0 * 128 + v_lo] = __float2bfloat16_rn(s_acc[n][0]);
+            head_state[(size_t)(k0 + 1) * 128 + v_lo] = __float2bfloat16_rn(s_acc[n][1]);
+            head_state[(size_t)k0 * 128 + v_hi] = __float2bfloat16_rn(s_acc[n][2]);
+            head_state[(size_t)(k0 + 1) * 128 + v_hi] = __float2bfloat16_rn(s_acc[n][3]);
+        }
     }
 
     pdl_launch_dependents();

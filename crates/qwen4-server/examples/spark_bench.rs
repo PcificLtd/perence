@@ -552,7 +552,9 @@ async fn main() {
     let mut model_dir =
         PathBuf::from("/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4");
     let mut vault_dir = PathBuf::from("/home/maximillan/.cache/qwen4-bench-vault");
+    #[cfg(feature = "rdma")]
     let mut bind_addr = "10.10.2.1:19896".to_string();
+    #[cfg(feature = "rdma")]
     let mut peer_addr = "10.10.2.1:19896".to_string();
 
     let mut i = 1;
@@ -570,10 +572,12 @@ async fn main() {
                 i += 1;
                 vault_dir = PathBuf::from(&args[i]);
             }
+            #[cfg(feature = "rdma")]
             "--bind" => {
                 i += 1;
                 bind_addr = args[i].clone();
             }
+            #[cfg(feature = "rdma")]
             "--peer" => {
                 i += 1;
                 peer_addr = args[i].clone();

@@ -19834,13 +19834,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_hc_down_up_mix_tc_b8_
     const uint8_t* __restrict__ W_down_u8,    // [256, 4096] packed NVFP4 (K = 8192)
     const uint8_t* __restrict__ W_down_scale, // [256, 512] FP8 E4M3
     float down_tensor_scale,
-    const __half* __restrict__ X_fp16,        // [B, 8192]
+    const __half* X_fp16,                     // [B, 8192] (aliases out_fp16: no __restrict__)
     const uint8_t* __restrict__ W_up_u8,      // [8192, 128] packed NVFP4 (K = 256)
     const uint8_t* __restrict__ W_up_scale,   // [8192, 16] FP8 E4M3
     float up_tensor_scale,
     const float* __restrict__ normed,         // [B, 8192] f32
     float* __restrict__ out,                  // [B, 2048] f32
-    __half* __restrict__ out_fp16,            // [B, 2048] fp16 (nullable)
+    __half* out_fp16,                         // [B, 2048] fp16 (nullable, aliases X_fp16)
     float* __restrict__ partials_f32,         // [8, 8, 256] f32 split-K scratch
     __half* __restrict__ x_low_fp16,          // [B, 256] fp16 silu(0.25 * x_low) hand-off
     uint32_t* __restrict__ done_u32,          // [18] u32: [0, 16) split counts, [16] tiles closed, [17] exits

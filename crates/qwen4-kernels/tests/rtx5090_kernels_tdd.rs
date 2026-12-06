@@ -5772,13 +5772,13 @@ fn tdd_v13_hc_norm_down_batched_weight_resident_matches_per_token_ref_b1_to_b16(
         assert_eq!(low_v13, low_ref, "v13 hc_low diverged at B={batch}");
     }
 
-    // B must be in 1..=16 (weight-resident loop bound).
-    let mut n = vec![0.0f32; 17 * 8192];
-    let mut l = vec![0.0f32; 17 * 256];
-    let s17 = deterministic_vec(17 * 8192, 13_004, 1.0);
+    // B must be in 1..=64 (the kernel guards `B > 64`).
+    let mut n = vec![0.0f32; 65 * 8192];
+    let mut l = vec![0.0f32; 65 * 256];
+    let s65 = deterministic_vec(65 * 8192, 13_004, 1.0);
     assert!(
         fused_ops::fused_hc_norm_down_nvfp4_batched_v13_ref(
-            &s17, &norm_w, &down.as_view(), 1e-6, 17, &mut n, &mut l
+            &s65, &norm_w, &down.as_view(), 1e-6, 65, &mut n, &mut l
         )
         .is_err()
     );
@@ -5825,6 +5825,11 @@ fn tdd_v13_moe_build_expert_groups_deterministic_unique_list_b1_to_b16() {
         assert!(g.group_entries[batch * 8..].iter().all(|&x| x == -1));
     }
 
+    // The expert-group builder keeps its own 16-token cap: `moe_build_expert_groups_v13_sm120`
+    // stages `B * 8 <= 128` entries in `s_ids[128]`, independent of the 64-slot decode cap.
+    assert_eq!(fused_ops::MOE_V13_MAX_BATCH, 16);
+    assert_eq!(fused_ops::MOE_V13_MAX_ENTRIES, 128);
+    assert!(fused_ops::moe_build_expert_groups_v13_ref(&[0; 16 * 8], 16).is_ok());
     assert!(fused_ops::moe_build_expert_groups_v13_ref(&[0; 17 * 8], 17).is_err());
     assert!(fused_ops::moe_build_expert_groups_v13_ref(&[0, 1, 2, 3, 4, 5, 6, 256], 1).is_err());
     assert!(fused_ops::moe_build_expert_groups_v13_ref(&[0; 7], 1).is_err());
@@ -6030,7 +6035,7 @@ fn tdd_v13_paged_fp8_multi_slot_decode_attention_matches_contiguous_causal_ref()
     let nkv = NUM_KV_HEADS;
     let nq = NUM_ATTENTION_HEADS;
     for page_size in [16usize, 64] {
-        for num_slots in [1usize, 8, 16] {
+        for num_slots in [1usize, 8, 16, 64] {
             let max_pages = 4usize;
             let num_pages = num_slots * max_pages + 3;
             let seq_lens: Vec<i32> = (0..num_slots)
@@ -6114,13 +6119,14 @@ fn tdd_v13_paged_fp8_multi_slot_decode_attention_matches_contiguous_causal_ref()
         }
     }
 
-    // Rejects C > 16, unsupported page size, and out-of-range page ids.
-    let bad = fused_ops::PagedFp8MultiSlotV13Params { num_slots: 17, page_size: 16, max_pages_per_seq: 1, scale: 1.0 };
-    let mut o = vec![0.0f32; 17 * nq * hd];
-    let z = vec![0.0f32; 17 * nq * hd];
+    // Rejects C > 64 (the 64-slot CUDA guard), unsupported page size, and out-of-range page ids.
+    assert_eq!(fused_ops::V13_MAX_DECODE_BATCH, 64);
+    let bad = fused_ops::PagedFp8MultiSlotV13Params { num_slots: 65, page_size: 16, max_pages_per_seq: 1, scale: 1.0 };
+    let mut o = vec![0.0f32; 65 * nq * hd];
+    let z = vec![0.0f32; 65 * nq * hd];
     let mut io = fused_ops::PagedFp8MultiSlotV13Io {
         q: &z, gate: &z, k_pages: &[], k_scales: &[], v_pages: &[], v_scales: &[],
-        page_table: &[0; 17], seq_lens: &[1; 17], out: &mut o,
+        page_table: &[0; 65], seq_lens: &[1; 65], out: &mut o,
     };
     assert!(fused_ops::full_attn_paged_fp8_decode_multi_slot_v13_ref(&bad, &mut io).is_err());
     let bad_ps = fused_ops::PagedFp8MultiSlotV13Params { num_slots: 1, page_size: 32, max_pages_per_seq: 1, scale: 1.0 };
@@ -6894,28 +6900,28 @@ fn tdd_v14_moe_down_shared_reduce_matches_staged_down_plus_gated_shared_b1_to_b1
         }
     }
 
-    // B must be in 1..=16; expert ids in range.
-    let mut out = vec![0.0f32; 17 * HIDDEN_SIZE];
-    let ids17 = vec![0i32; 17 * 8];
-    let tw17 = vec![0.1f32; 17 * 8];
-    let mid17 = vec![bf16::ZERO; 17 * 8 * MID];
-    let sh17 = vec![0.0f32; 17 * MID];
+    // B must be in 1..=64 (one block row per token); expert ids in range.
+    let mut out = vec![0.0f32; 65 * HIDDEN_SIZE];
+    let ids65 = vec![0i32; 65 * 8];
+    let tw65 = vec![0.1f32; 65 * 8];
+    let mid65 = vec![bf16::ZERO; 65 * 8 * MID];
+    let sh65 = vec![0.0f32; 65 * MID];
     let mut io = fused_ops::MoeDownSharedReduceV14Io {
-        topk_ids: &ids17,
-        topk_weights: &tw17,
-        mid_bf16: &mid17,
-        shared_mid: &sh17,
+        topk_ids: &ids65,
+        topk_weights: &tw65,
+        mid_bf16: &mid65,
+        shared_mid: &sh65,
         shared_gate: None,
         out: &mut out,
     };
-    assert!(fused_ops::moe_nvfp4_down_shared_reduce_v14_ref(&w, &shared_down.as_view(), 17, &mut io).is_err());
+    assert!(fused_ops::moe_nvfp4_down_shared_reduce_v14_ref(&w, &shared_down.as_view(), 65, &mut io).is_err());
     let bad_ids = vec![0, 1, 2, 3, 4, 5, 6, 99];
     let mut out1 = vec![0.0f32; HIDDEN_SIZE];
     let mut io = fused_ops::MoeDownSharedReduceV14Io {
         topk_ids: &bad_ids,
-        topk_weights: &tw17[..8],
-        mid_bf16: &mid17[..8 * MID],
-        shared_mid: &sh17[..MID],
+        topk_weights: &tw65[..8],
+        mid_bf16: &mid65[..8 * MID],
+        shared_mid: &sh65[..MID],
         shared_gate: None,
         out: &mut out1,
     };
@@ -10537,13 +10543,15 @@ fn tdd_v21_qwen4_sm120_kernels_exported_with_frozen_abi() {
         "const uint8_t* __restrict__ W_down_u8",
         "const uint8_t* __restrict__ W_down_scale",
         "float down_tensor_scale",
-        "const __half* __restrict__ X_fp16",
+        // X_fp16 and out_fp16 both point at the engine's `s.x_bf16_tmp`, so neither may be
+        // `__restrict__` (two restrict pointers to one object that is written is UB).
+        "const __half* X_fp16",
         "const uint8_t* __restrict__ W_up_u8",
         "const uint8_t* __restrict__ W_up_scale",
         "float up_tensor_scale",
         "const float* __restrict__ normed",
         "float* __restrict__ out",
-        "__half* __restrict__ out_fp16",
+        "__half* out_fp16",
         "float* __restrict__ partials_f32",
         "__half* __restrict__ x_low_fp16",
         "uint32_t* __restrict__ done_u32",
@@ -10947,4 +10955,98 @@ fn tdd_v21_conv_proj_and_grouped_conv_ref_is_bit_identical_to_v18_gemv_plus_v15_
     let x1 = v15_bf16_vec(H, 2, 1.0);
     let mut io1 = fused_ops::DFlash2ConvProjV21Io { coeffs_all: &mut co[..512], conv_out: &mut cv[..H], conv_done: &mut c };
     assert!(fused_ops::dflash2_conv_proj_and_grouped_conv_v21_ref(&w_proj, &x1, &base, 1, 2, 8, &mut io1).is_err(), "side 2 rejected");
+}
+
+#[test]
+fn v13_multi_slot_kernels_guard_64_not_16() {
+    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu")).unwrap();
+    for (name, guard) in [
+        ("full_attn_paged_fp8_decode_multi_slot_v13_sm120", "if (qh >= 16 || c >= C || c >= 64) return;"),
+        ("full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120", "if (qh >= 16 || c >= C || c >= 64) return;"),
+        ("gdn_decode_multi_slot_v13_sm120", "if (vh >= 32 || col_tile >= 8 || c >= C || c >= 64) return;"),
+    ] {
+        let body = v13_body_of(&src, &format!("void {name}("));
+        assert!(body.contains(guard), "{name}: slot guard must be `{guard}`");
+        assert!(!body.contains("c >= 16"), "{name}: stale 16-slot guard");
+    }
+    assert_eq!(fused_ops::V13_MAX_DECODE_BATCH, 64, "CPU references cover every slot the kernels accept");
+}
+
+/// The top-8 softmax router kernels keep the block max in a dedicated `__shared__ float s_max`
+/// (never in a reduction scratch slot that a later reduction overwrites).
+#[test]
+fn router_kernels_declare_dedicated_s_max() {
+    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu")).unwrap();
+    let routers: Vec<String> = extract_global_kernel_names(&src)
+        .into_iter()
+        .filter(|n| n.starts_with("moe_router_top8") || n.starts_with("fused_top8_"))
+        .collect();
+    assert_eq!(routers.len(), 8, "top-8 router kernels: {routers:?}");
+    for name in &routers {
+        let body = v13_body_of(&src, &format!("void {name}("));
+        assert!(
+            body.contains("__shared__ float s_max;"),
+            "{name}: must declare a dedicated `__shared__ float s_max;`"
+        );
+    }
+}
+
+/// Every V25 / V26 / V27 kernel compiles for sm_120a with zero spill stores and zero spill loads.
+/// Needs `nvcc`; on hosts without it (macOS) the test prints a note and returns.
+#[test]
+fn v25_v26_v27_ptxas_zero_spill_gate() {
+    let Ok(probe) = std::process::Command::new("nvcc").arg("--version").output() else {
+        eprintln!("note: nvcc not on PATH; skipping the V25/V26/V27 ptxas zero-spill gate");
+        return;
+    };
+    assert!(probe.status.success(), "nvcc --version failed");
+
+    let tu = kernel_file_path("qwen4_sm120.cu");
+    let sources: String = [
+        "qwen4_sm120.cu",
+        "qwen4_sm120_pro6000_dflash2.cuh",
+        "qwen4_sm120_pro6000_verify.cuh",
+        "qwen4_sm120_prefill_v26.cuh",
+        "qwen4_sm120_v27_lmhead_gdn.cuh",
+    ]
+    .iter()
+    .map(|f| std::fs::read_to_string(kernel_file_path(f)).unwrap())
+    .collect();
+    let gated: Vec<String> = extract_global_kernel_names(&sources)
+        .into_iter()
+        .filter(|n| n.contains("_v25_") || n.contains("_v26_") || n.contains("_v27_"))
+        .collect();
+    assert!(gated.len() >= 3, "V25/V26/V27 kernels found: {gated:?}");
+
+    let cubin = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen4_sm120_spill_gate.cubin");
+    let out = std::process::Command::new("nvcc")
+        .args(["-O3", "-gencode", "arch=compute_120a,code=sm_120a", "--use_fast_math"])
+        .args(["-DQWEN4_ENABLE_PDL", "-cubin", "-Xptxas", "-v", "-o"])
+        .arg(&cubin)
+        .arg(&tu)
+        .output()
+        .expect("run nvcc");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "nvcc failed:\n{log}");
+
+    // ptxas -v: "Function properties for NAME" then
+    // "    N bytes stack frame, S bytes spill stores, L bytes spill loads".
+    let lines: Vec<&str> = log.lines().collect();
+    for name in &gated {
+        let header = format!("Function properties for {name}");
+        let at = lines
+            .iter()
+            .position(|l| l.trim_end().ends_with(&header))
+            .unwrap_or_else(|| panic!("{name}: no ptxas properties in the -v log"));
+        let props = lines.get(at + 1).copied().unwrap_or_default();
+        assert!(
+            props.contains(" 0 bytes spill stores") && props.contains(" 0 bytes spill loads"),
+            "{name}: register spills: `{}`",
+            props.trim()
+        );
+    }
 }

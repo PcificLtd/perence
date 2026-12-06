@@ -3978,6 +3978,34 @@ mod tests {
     }
 
     #[test]
+    fn default_max_pixels_caps_photo_at_1024_tokens() {
+        // Same min/max derivation `preprocess_image_bytes` uses when the caller passes 0.
+        let (h, w) = smart_resize(
+            3024,
+            4032,
+            VIT_SMART_RESIZE_FACTOR,
+            VIT_DEFAULT_MIN_PIXELS.min(VIT_DEFAULT_MAX_PIXELS),
+            VIT_DEFAULT_MAX_PIXELS,
+        );
+        let merged = VIT_PATCH_SIZE * VIT_SPATIAL_MERGE_SIZE;
+        let vision_tokens = (h as usize / merged) * (w as usize / merged);
+        assert!(vision_tokens <= 1024, "{h}x{w} -> {vision_tokens} tokens");
+        assert!(w > h, "landscape aspect must survive: {h}x{w}");
+    }
+
+    #[test]
+    fn image_url_accepts_https_scheme() {
+        // The allowlist rejects the host, so no fetch happens; the error proves the `https://`
+        // scheme itself was accepted and the request moved past scheme validation.
+        let policy = VisionUrlPolicy::from_env_values(Some("1"), Some("media.example"));
+        let err = resolve_image_input("https://not-allowed.example/photo.webp", &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("unsupported image URL scheme"), "{err}");
+        assert!(err.contains("allowlist"), "{err}");
+    }
+
+    #[test]
     fn vit_dims_are_32_aligned_and_bf16_embedding_roundtrip_is_compact() {
         assert_eq!(VIT_SMART_RESIZE_FACTOR, 32);
         for (h, w) in [(1080, 1920), (1, 1), (4000, 30), (333, 777), (2048, 2048)] {

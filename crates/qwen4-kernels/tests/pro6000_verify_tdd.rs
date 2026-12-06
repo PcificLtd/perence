@@ -697,7 +697,9 @@ fn v25_gdn_verify_replay_on_reject_and_bank_flip_on_full_accept_match_sequential
         };
         let v = gdn_verify_multi_slot_model(&inp, &ssm_in, cfg.k, cfg.max_log_steps);
 
-        // Fused V14 per-head RMSNorm + SiLU(z) gate over all C * K rows.
+        // Fused V14 per-head RMSNorm + sigmoid(z) gate over all C * K rows. Convention: the
+        // Qwen4 GDN output gate is out = RMSNorm(y) * norm_w * sigmoid(z) (no extra `z *`
+        // factor, so not SiLU); `gdn_rmsnorm_silu_gate_d128` keeps the historical "silu" name.
         let mut gated = vec![0.0f32; rows * 4096];
         gdn_rmsnorm_silu_gate_d128_ref(&v.raw_out, &z, &norm_w, &mut gated, rows).unwrap();
         for c in 0..cfg.c_count {

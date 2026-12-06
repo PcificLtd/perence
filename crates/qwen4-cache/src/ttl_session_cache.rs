@@ -580,7 +580,13 @@ impl ConversationCheckpointStore {
                 Residence::Ram(bytes) => self.ram_bytes -= bytes.len(),
                 Residence::Ssd { path, len } => {
                     self.ssd_bytes -= len;
-                    fs::remove_file(path)?;
+                    // A file someone else already deleted is the end state we want.
+                    match fs::remove_file(path) {
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(err.into());
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1317,6 +1323,28 @@ mod tests {
         assert_eq!(s.evict_expired(t(100)).unwrap(), 1);
         assert!(dir.files().is_empty());
         assert_eq!(s.ssd_bytes(), 0);
+    }
+
+    #[test]
+    fn evict_expired_cleans_every_expired_ssd_checkpoint_even_if_one_file_vanished() {
+        let dir = TempDir::new("evict_vanished");
+        let mut s = store(256, Some(&dir));
+        let tokens: Vec<i32> = (0..40).collect();
+        let prefix = text(b"t", &tokens);
+        put(&mut s, ttl(100), ("a", "r"), &prefix, 10, &[1; 200], t(0));
+        put(&mut s, ttl(100), ("a", "r"), &prefix, 20, &[2; 200], t(1));
+        put(&mut s, ttl(1000), ("a", "r"), &prefix, 30, &[3; 200], t(2));
+        assert_eq!(s.ssd_bytes(), 400);
+        let files = dir.files();
+        assert_eq!(files.len(), 2, "{files:?}");
+        // An external cleaner (tmpfs reaper, operator) already removed one spilled file.
+        fs::remove_file(dir.0.join(&files[0])).unwrap();
+
+        assert_eq!(s.evict_expired(t(200)).unwrap(), 2);
+        assert!(dir.files().is_empty(), "{:?}", dir.files());
+        assert_eq!(s.ssd_bytes(), 0);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.ram_bytes(), 200);
     }
 
     #[test]

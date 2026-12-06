@@ -580,6 +580,34 @@ fn v26_nvfp4_quantize_handles_zero_rows_and_bf16_inputs() {
     assert!(rel_l2(&q.row_values(0), &via_f32) < 0.12);
 }
 
+/// Per-row amax: a 60,000 outlier in row 0 must not leak into row 1's global scale.
+#[test]
+fn v26_w4a4_row_amax_quant_handles_outlier_row() {
+    let k = 2048;
+    let mut x = vec![0.0f32; 2 * k];
+    for (i, v) in rand_vec(2 * k, 31, 0.005).into_iter().enumerate() {
+        x[i] = 1.0 + v;
+    }
+    x[123] = 60_000.0;
+    let q = quantize_rows_v26(&x, k);
+
+    // Row 0: the outlier saturates its block scale; nothing turns into NaN / Inf.
+    let row0 = q.row_values(0);
+    assert!(row0.iter().all(|v| v.is_finite()), "row 0 NaN / Inf");
+    assert_eq!(q.scales[123 / 16], 0x7E, "outlier block scale saturates at 448");
+    assert!((row0[123] - 60_000.0).abs() <= 60_000.0 / 6.0, "outlier kept: {}", row0[123]);
+
+    // Row 1: its scale comes from its own amax, identical to quantizing it alone.
+    let alone = quantize_rows_v26(&x[k..], k);
+    assert_eq!(q.gs[1].to_bits(), alone.gs[0].to_bits(), "row 1 gs");
+    assert_eq!(&q.scales[k / 16..], &alone.scales[..], "row 1 block scales");
+    assert_eq!(&q.packed[k / 2..], &alone.packed[..], "row 1 nibbles");
+    let row1 = q.row_values(1);
+    assert!(row1.iter().all(|v| v.is_finite()));
+    let e = rel_l2(&row1, &x[k..]);
+    assert!(e < 2e-2, "row 1 rel_l2 {e:.3e}");
+}
+
 // ============================================================================
 // m16n8k64 fragment / scale mapping (PTX semantics vs the kernel's SMEM indexing)
 // ============================================================================

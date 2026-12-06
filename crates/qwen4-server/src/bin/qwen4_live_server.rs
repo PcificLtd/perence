@@ -5000,6 +5000,129 @@ mod tests {
         assert!(!rendered.contains("Köln"));
     }
 
+    /// O1: a client that omits `reasoning_effort` gets High (the OpenAI contract pinned by
+    /// `qwen4_chat::reasoning_effort_mapping_and_conflicts`). A `/v1/prewarm` that also omits it
+    /// bakes the same High prefix, while the Low-baked `--bake-state` snapshot is deliberately a
+    /// different prefix, so such a client misses the L1 state instead of reusing the wrong one.
+    #[test]
+    fn omitted_reasoning_effort_prefix_contract_between_bake_and_live() {
+        use qwen4_server::qwen4_chat::{ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort};
+
+        let tok = byte_level_test_tokenizer();
+        let system = "System prompt: tool-alpha. Return valid JSON.";
+        let tools = serde_json::to_value(weather_tools()).expect("tools json");
+        let live_tokens = |reasoning_effort: Option<&str>| {
+            let mut body = serde_json::json!({
+                "model": "qwen4",
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": "Weather in Köln for 3 days?"}
+                ],
+                "tools": tools,
+            });
+            if let Some(effort) = reasoning_effort {
+                body["reasoning_effort"] = serde_json::json!(effort);
+            }
+            let live: OpenAiChatRequest = serde_json::from_value(body).expect("live request");
+            let opts = ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: live.effective_enable_thinking(),
+                reasoning_effort: live.effective_reasoning_effort(),
+                preserve_thinking: live.effective_preserve_thinking(),
+            };
+            Qwen4ChatEncoder::encode_segments(&live.messages, live.tools.as_deref(), &opts)
+                .expect("encode live request")
+                .to_tokens(&tok)
+        };
+        let prewarm_tokens = |reasoning_effort: Option<&str>| {
+            let mut body = serde_json::json!({
+                "tool": "planner",
+                "bake_l1": true,
+                "messages": [{"role": "system", "content": system}],
+                "tools": tools,
+            });
+            if let Some(effort) = reasoning_effort {
+                body["reasoning_effort"] = serde_json::json!(effort);
+            }
+            let req: crate::protocol::PrewarmRequest =
+                serde_json::from_value(body).expect("prewarm body");
+            crate::protocol::prepare_prewarm_bake_tokens(&req, &tok)
+                .expect("render bake prefix")
+                .expect("bake tokens")
+        };
+
+        let live_omitted = live_tokens(None);
+        assert_eq!(live_omitted, live_tokens(Some("high")));
+        assert!(live_omitted.starts_with(&prewarm_tokens(None)));
+
+        let live_low = live_tokens(Some("low"));
+        let prewarm_low = prewarm_tokens(Some("low"));
+        assert!(live_low.starts_with(&prewarm_low));
+        assert!(!live_omitted.starts_with(&prewarm_low));
+
+        let offline_low = crate::protocol::encode_bake_state_prompt_tokens(
+            &tok,
+            system,
+            crate::protocol::ServerCli::default().bake_reasoning_effort,
+        )
+        .expect("encode offline bake");
+        let offline_high =
+            crate::protocol::encode_bake_state_prompt_tokens(&tok, system, ReasoningEffort::High)
+                .expect("encode offline high bake");
+        assert_ne!(offline_low, offline_high);
+        assert!(!offline_high.starts_with(&offline_low));
+    }
+
+    /// `--bake-state` writes to its own `OUT_PATH`, never to `--state-dir`, so a missing
+    /// `--state-dir` cannot make the bake skip; an unwritable `OUT_PATH` fails the exact
+    /// `save_atomic` call `LiveQwen4Engine::bake_tool_state` propagates with `?`.
+    #[test]
+    fn bake_state_without_writable_state_dir_errors() {
+        use qwen4_cache::{FrozenToolState, FrozenToolStateInput};
+        use qwen4_core::KvCacheDType;
+
+        let scratch = std::env::temp_dir().join(format!("qwen4_bake_out_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let blocker = scratch.join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let out_path = blocker.join("planner_v2.0.0.q4state");
+
+        let spec = format!("planner:2.0.0:/prompts/planner.txt:{}", out_path.display());
+        let args: Vec<String> = ["--bake-state", spec.as_str()]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let cli = crate::protocol::parse_cli_with_env(&args, |_| None)
+            .expect("--bake-state parses without --state-dir")
+            .expect("not help");
+        assert_eq!(cli.state_dir, None);
+        assert_eq!(cli.bake_states.len(), 1);
+        assert_eq!(cli.bake_states[0].out_path, out_path);
+
+        let state = FrozenToolState::build(FrozenToolStateInput {
+            tool_id: "planner".to_string(),
+            release: "2.0.0".to_string(),
+            prompt_tokens: &[1, 2, 3],
+            next_rope_pos: 3,
+            kv_dtype: KvCacheDType::BF16,
+            num_full_layers: 1,
+            num_linear_layers: 1,
+            full_k: &[1; 8],
+            full_v: &[2; 8],
+            mtp_k: None,
+            mtp_v: None,
+            mtp_last_hc: None,
+            ssm: &[3; 8],
+            conv: &[4; 8],
+            ple_conv: None,
+        })
+        .expect("build state");
+        assert!(state.save_atomic(&cli.bake_states[0].out_path).is_err());
+        assert!(!out_path.exists());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     #[test]
     fn v13_cached_image_placeholder_from_grid_supports_hash_only_refs_without_bytes() {
         let sha = [0xABu8; 32];

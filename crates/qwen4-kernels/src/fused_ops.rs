@@ -4684,16 +4684,29 @@ pub fn gdn_replay_all30_sm120_ref(
 // and 16-slot continuous-batching decode (paged FP8 attention + Gated DeltaNet).
 // ============================================================================
 
-/// Maximum decode batch (`B`) or concurrent sequences (`C`) handled by the V13 decode kernels.
-pub const V13_MAX_DECODE_BATCH: usize = 16;
+/// Maximum decode batch (`B`) or concurrent sequences (`C`) handled by the V13 decode kernels
+/// (the multi-slot CUDA kernels guard `c >= 64`).
+pub const V13_MAX_DECODE_BATCH: usize = 64;
+
+/// Maximum tokens in a V13 expert map: `moe_build_expert_groups_v13_sm120` stages `B * 8`
+/// entries in `s_ids[128]`, so the expert-major MoE path stays at 16 tokens.
+pub const MOE_V13_MAX_BATCH: usize = 16;
 
 /// Maximum `tok * 8 + slot` entries in a V13 expert map (`16 tokens x top-8`).
-pub const MOE_V13_MAX_ENTRIES: usize = V13_MAX_DECODE_BATCH * 8;
+pub const MOE_V13_MAX_ENTRIES: usize = MOE_V13_MAX_BATCH * 8;
 
 fn check_v13_batch(name: &'static str, batch: usize) -> Result<()> {
-    if batch == 0 || batch > V13_MAX_DECODE_BATCH {
+    check_batch_in(name, batch, V13_MAX_DECODE_BATCH)
+}
+
+fn check_moe_v13_batch(name: &'static str, batch: usize) -> Result<()> {
+    check_batch_in(name, batch, MOE_V13_MAX_BATCH)
+}
+
+fn check_batch_in(name: &'static str, batch: usize, max: usize) -> Result<()> {
+    if batch == 0 || batch > max {
         return Err(KernelError::InvalidArgument(format!(
-            "{name} must be in 1..={V13_MAX_DECODE_BATCH}, got {batch}"
+            "{name} must be in 1..={max}, got {batch}"
         )));
     }
     Ok(())
@@ -4742,7 +4755,7 @@ pub fn moe_build_expert_groups_v13_ref(
     topk_ids: &[i32],
     batch_size: usize,
 ) -> Result<MoeExpertGroupsV13> {
-    check_v13_batch("batch_size", batch_size)?;
+    check_moe_v13_batch("batch_size", batch_size)?;
     let total = batch_size * 8;
     check_len("topk_ids", total, topk_ids.len())?;
     if let Some(&bad) = topk_ids.iter().find(|&&e| !(0..256).contains(&e)) {
@@ -4858,7 +4871,7 @@ pub fn moe_nvfp4_gate_up_swiglu_expert_major_v13_ref(
     batch_size: usize,
     mid_out: &mut [bf16],
 ) -> Result<()> {
-    check_v13_batch("batch_size", batch_size)?;
+    check_moe_v13_batch("batch_size", batch_size)?;
     check_moe_v13_weights(weights)?;
     check_moe_v13_groups(groups, batch_size, weights.num_experts)?;
     check_len("x_f32", batch_size * HIDDEN_SIZE, x_f32.len())?;
@@ -4935,7 +4948,7 @@ pub fn moe_nvfp4_down_reduce_expert_major_v13_ref(
     batch_size: usize,
     slot_out: &mut [f32],
 ) -> Result<()> {
-    check_v13_batch("batch_size", batch_size)?;
+    check_moe_v13_batch("batch_size", batch_size)?;
     check_moe_v13_weights(weights)?;
     check_moe_v13_groups(groups, batch_size, weights.num_experts)?;
     check_len("topk_weights", batch_size * 8, topk_weights.len())?;
@@ -6573,7 +6586,7 @@ pub fn moe_expert_major_v15_parity_ref(
 ) -> Result<()> {
     const ROWS_PER_BLOCK: usize = 8;
     const TOKEN_CHUNK: usize = 4;
-    check_v13_batch("batch_size", batch_size)?;
+    check_moe_v13_batch("batch_size", batch_size)?;
     check_moe_v13_weights(weights)?;
     check_moe_v13_groups(groups, batch_size, weights.num_experts)?;
     check_len("x_f32", batch_size * HIDDEN_SIZE, x_f32.len())?;

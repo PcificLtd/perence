@@ -1,5 +1,6 @@
 //! Async overlap scheduler and OpenAI-compatible 1P1D server (`--role prefill|decode|router|hybrid`).
 
+pub mod adaptive_ecu;
 pub mod backend;
 pub mod cli;
 pub mod engine_backend;

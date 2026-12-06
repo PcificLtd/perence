@@ -573,15 +573,23 @@ pub struct ResolvedEngineSettings {
     pub json_lookahead_active: bool,
 }
 
+/// Minimum unified host RAM (96 GiB) required to retain the 19.1 GiB Engram table in unified
+/// memory on GB10 Spark (leaving ~60 GiB free; ECU slow supervisor trims on Yellow/Red pressure).
+pub const ENGRAM_RETAIN_MIN_UMA_RAM_BYTES: u64 = 96 * 1024 * 1024 * 1024;
+
 /// Resolves the Engram page-cache retention policy from hardware profile and detected host RAM.
-/// Retains hot Engram pages in dedicated host DDR5 RAM only on discrete GPUs with >= 64 GiB RAM.
+/// Retains hot Engram pages in dedicated host DDR5 RAM on discrete GPUs with >= 64 GiB RAM, and
+/// on high-RAM unified-memory hosts (>= 96 GiB, e.g. 128 GiB GB10 Spark where ~79 GiB stays free
+/// post-boot and the ECU slow supervisor enforces Yellow/Red page-cache trimming).
 pub fn resolve_engram_cache_policy(
     profile: &HardwareProfile,
     host_ram_bytes: Option<u64>,
 ) -> EngramCachePolicy {
-    if !profile.trim_engram_page_cache
-        && host_ram_bytes.is_none_or(|b| b >= ENGRAM_RETAIN_MIN_HOST_RAM_BYTES)
-    {
+    let discrete_retain = !profile.trim_engram_page_cache
+        && host_ram_bytes.is_none_or(|b| b >= ENGRAM_RETAIN_MIN_HOST_RAM_BYTES);
+    let uma_retain = profile.unified_memory
+        && host_ram_bytes.is_some_and(|b| b >= ENGRAM_RETAIN_MIN_UMA_RAM_BYTES);
+    if discrete_retain || uma_retain {
         EngramCachePolicy::RetainInHostRam
     } else {
         EngramCachePolicy::TrimHostRss
@@ -1543,11 +1551,132 @@ pub fn resolve_bg_prefill_chunk(
     base_chunk: usize,
     env_override: Option<usize>,
 ) -> usize {
+    resolve_active_prefill_chunk(active_decode_slots, base_chunk, false, env_override)
+}
+
+/// Hardware-aware active prefill chunk width while `active_decode_slots` streams are decoding:
+/// - Idle (`0` decoding): full `base_chunk` (`2048` on GB10, `1024` on RTX 5090).
+/// - Decoding (`> 0`): `256` tokens on unified-memory GB10 (`237 GB/s`, cutting 3.5K prompt stalls
+///   from `~997 ms` down to `~130 ms`) vs `1024` tokens on discrete high-bandwidth GPUs (`1.8 TB/s`).
+pub fn resolve_active_prefill_chunk(
+    active_decode_slots: usize,
+    base_chunk: usize,
+    unified_memory: bool,
+    env_override: Option<usize>,
+) -> usize {
     if active_decode_slots == 0 {
         return base_chunk.max(64);
     }
-    let raw = env_override.unwrap_or(1024);
-    raw.clamp(256, base_chunk.max(256))
+    let default_chunk = if unified_memory { 256 } else { 1024 };
+    let raw = env_override.unwrap_or(default_chunk);
+    raw.clamp(64, base_chunk.max(256))
+}
+
+/// Maximum number of newly arriving short requests to prefill in a single scheduler tick while
+/// `decoding` slots are already live. On unified-memory GB10 (`237 GB/s`), every separate prefill
+/// call streams `~40-55 ms` of model weights, so admitting 5-8 short prompts in one tick causes a
+/// `~440 ms` p99 ITL spike during burst ramps; ramping up to 4 for `decoding < 4` and capping to
+/// `1` once `decoding >= 4` keeps ramp ITL bounded while discrete high-bandwidth GPUs keep the
+/// full token budget.
+pub fn resolve_max_new_admits_per_tick(decoding: usize, unified_memory: bool) -> usize {
+    if !unified_memory || decoding == 0 {
+        usize::MAX
+    } else if decoding < 4 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Adaptive `(chunk_tokens, decode_ticks_per_chunk)` cadence for an in-flight chunked prefill:
+/// - Idle (`decoding == 0`): full `base_chunk` every tick.
+/// - Discrete GPUs (`!unified_memory`): full `resolve_active_prefill_chunk` every tick (`1024`).
+/// - Unified-memory GB10 with multiple long prompts queued (`pending_long_count >= 1`, e.g.
+///   concurrent multi-tool workflows): `1024`-token chunks `1:1` to halve weight-streaming
+///   overhead and slash TTFT while still yielding every `~280 ms`.
+/// - Unified-memory GB10 with a lone long prompt arriving into `decoding >= 2` active short streams:
+///   starts at `128`-token chunks every `20` decode ticks (`<= +20%` ITL impact on short streams),
+///   then ages to `(256, 4)` after `5,000 ms` and `(512, 1)` after `10,000 ms` so no long prompt
+///   can ever starve.
+pub fn resolve_chunked_prefill_cadence(
+    decoding: usize,
+    pending_long_count: usize,
+    base_chunk: usize,
+    unified_memory: bool,
+    waited_ms: f64,
+    env_override: Option<usize>,
+) -> (usize, usize) {
+    if decoding == 0 {
+        return (base_chunk.max(64), 1);
+    }
+    if !unified_memory {
+        return (resolve_active_prefill_chunk(decoding, base_chunk, false, env_override), 1);
+    }
+    if let Some(ov) = env_override {
+        return (ov.clamp(64, base_chunk.max(256)), 1);
+    }
+    if pending_long_count >= 1 {
+        (1024usize.min(base_chunk.max(256)), 1)
+    } else if decoding >= 2 {
+        if waited_ms >= 10_000.0 {
+            (512usize.min(base_chunk.max(256)), 1)
+        } else if waited_ms >= 5_000.0 {
+            (256, 4)
+        } else {
+            (128, 20)
+        }
+    } else {
+        (256, 4)
+    }
+}
+
+/// Hardware-gated default for routing concurrent plain decode (`K = 1`) through the `8:1`
+/// GQA-shared V25 FP16 Tensor Core kernel + Split-K (`QWEN4_V25_PLAIN_ATTN`):
+/// - Unified-memory GB10 (`unified_memory && use_sm120`): defaults ON (`+36%` to `+67%` on 8K
+///   long-context decode; `QWEN4_V25_PLAIN_ATTN=0` opts out).
+/// - Discrete GPUs (`!unified_memory`): opt-in (`QWEN4_V25_PLAIN_ATTN=1`) until benchmarked on
+///   RTX 5090 / RTX PRO 6000 so discrete behavior stays untouched by default.
+pub fn resolve_v25_plain_attn_for_hw(
+    use_sm120: bool,
+    unified_memory: bool,
+    env: Option<&str>,
+) -> bool {
+    if !use_sm120 {
+        return false;
+    }
+    if unified_memory {
+        parse_default_on_env(env)
+    } else {
+        parse_default_off_env(env)
+    }
+}
+
+/// Maximum number of cached `(bucket, attn_splits)` concurrent plain-decode CUDA Graphs held in
+/// [`ConcurrentGpuPool`] so long-running processes cannot grow unbounded graph VRAM on 32 GiB
+/// discrete GPUs.
+pub const MAX_CONCURRENT_DECODE_GRAPHS: usize = 64;
+
+/// Pure LRU helper for bounding a `(bucket, attn_splits)` decode graph key queue at `cap`.
+/// Returns the evicted key (if any) when `key` is newly inserted at capacity.
+pub fn lru_touch_decode_graph_key<K: Copy + Eq>(
+    lru: &mut std::collections::VecDeque<K>,
+    key: K,
+    cap: usize,
+) -> Option<K> {
+    if let Some(pos) = lru.iter().position(|&k| k == key) {
+        lru.remove(pos);
+        lru.push_back(key);
+        return None;
+    }
+    let evicted = if cap > 0 && lru.len() >= cap {
+        lru.pop_front()
+    } else {
+        None
+    };
+    if cap > 0 {
+        lru.push_back(key);
+    }
+    evicted
 }
 
 /// Workload-aware prefill chunk selector: uses up to 4,096 tokens when idle (`active_decode_slots
@@ -1893,6 +2022,62 @@ pub struct ConcurrentSpecPartition {
 
 /// Number of plain decode ticks a low-acceptance slot waits before re-probing speculation.
 pub const SLOT_SPEC_COOLDOWN_TICKS: u32 = 16;
+/// Extended cooldown on unified-memory Spark (`273 GB/s` bus) so prose batches stay in plain
+/// decode rather than burning slow `B = C * K` verify probes every 16 tokens.
+pub const SLOT_SPEC_COOLDOWN_TICKS_UMA: u32 = 48;
+/// OS headroom reserved when planning unified-memory GPU pools from Linux `MemAvailable`.
+pub const UMA_OS_RESERVE_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
+/// Computes effective free memory for concurrent KV/spec pool planning.
+/// On discrete GPUs, trusts `cuda_free` (`cuMemGetInfo`). On unified-memory systems (GB10 Spark),
+/// `cuMemGetInfo` excludes reclaimable Linux page cache, so we recover
+/// `min(proc_mem_available, cgroup_avail) - UMA_OS_RESERVE_BYTES` (never below `cuda_free`).
+pub fn uma_effective_free_vram_bytes(
+    unified_memory: bool,
+    cuda_free: usize,
+    proc_mem_available: Option<usize>,
+    cgroup_avail: Option<usize>,
+) -> usize {
+    if !unified_memory {
+        return cuda_free;
+    }
+    let os_avail = match (proc_mem_available, cgroup_avail) {
+        (Some(p), Some(c)) => p.min(c),
+        (Some(p), None) => p,
+        (None, Some(c)) => c,
+        (None, None) => 0,
+    };
+    cuda_free.max(os_avail.saturating_sub(UMA_OS_RESERVE_BYTES))
+}
+
+/// Reads Linux `/proc/meminfo` `MemAvailable` in bytes when running on Linux.
+#[cfg(feature = "cuda")]
+fn read_proc_mem_available_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        qwen4_weights::flat_image::parse_proc_meminfo_available_bytes(&content)
+            .and_then(|v| usize::try_from(v).ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Reads finite cgroup v2 memory headroom (`memory.max - memory.current + inactive_file`) from
+/// the process's own cgroup hierarchy on Linux.
+#[cfg(feature = "cuda")]
+fn read_cgroup_v2_available_bytes() -> Option<usize> {
+    crate::adaptive_ecu::read_own_cgroup_v2_available_bytes()
+}
+
+/// Returns `true` when a plain concurrent decode step on unified memory should skip per-tick
+/// DFlash2 ring ingest (saving `~26.2 MB/tick` of LPDDR5X traffic and host staging while every
+/// slot is in sustained low-acceptance plain prose; V31 partial-ring attention resumes cleanly).
+pub fn should_skip_plain_ring_ingest(unified_memory: bool, all_slots_in_cooldown: bool) -> bool {
+    unified_memory && all_slots_in_cooldown
+}
 /// Minimum speculative rounds before acceptance gating can pause a slot.
 pub const SLOT_SPEC_WARMUP_ROUNDS: u32 = 3;
 /// Non-ZDR host-RAM DFlash2 ring snapshots (zero GPU VRAM; ~0.4 ms H2D restore on GPU-LRU miss).
@@ -1922,7 +2107,26 @@ impl Default for SlotSpecTracker {
 impl SlotSpecTracker {
     /// Minimum expected emitted tokens per round for speculative verify to beat plain decode.
     pub fn breakeven_emit(active_slots: usize) -> f32 {
-        if active_slots >= 16 { 2.0 } else { 3.2 }
+        Self::breakeven_emit_for_hardware(active_slots, false)
+    }
+
+    /// Hardware-aware speculative breakeven: discrete high-bandwidth GPUs keep `2.0` at `C >= 16`,
+    /// while `273 GB/s` unified-memory GB10 requires higher acceptance (`3.4` at `C = 8..15`,
+    /// `3.5` at `C >= 16`) because wider verify batches pull far more MoE experts over LPDDR5X.
+    pub fn breakeven_emit_for_hardware(active_slots: usize, unified_memory: bool) -> f32 {
+        if unified_memory {
+            if active_slots >= 16 {
+                3.5
+            } else if active_slots >= 8 {
+                3.4
+            } else {
+                3.2
+            }
+        } else if active_slots >= 16 {
+            2.0
+        } else {
+            3.2
+        }
     }
 
     pub fn allow_spec(&self, _active_slots: usize) -> bool {
@@ -1930,10 +2134,32 @@ impl SlotSpecTracker {
     }
 
     pub fn record_spec_round(&mut self, emitted: usize) {
-        self.record_spec_round_for_c(emitted, 16);
+        self.record_spec_round_for_hw(emitted, 16, false);
     }
 
     pub fn record_spec_round_for_c(&mut self, emitted: usize, active_slots: usize) {
+        self.record_spec_round_for_hw(emitted, active_slots, false);
+    }
+
+    pub fn record_spec_round_for_hw(
+        &mut self,
+        emitted: usize,
+        active_slots: usize,
+        unified_memory: bool,
+    ) {
+        let breakeven = Self::breakeven_emit_for_hardware(active_slots, unified_memory);
+        self.record_spec_round_with_breakeven(emitted, active_slots, breakeven, unified_memory);
+    }
+
+    /// Updates this slot's acceptance EMA against an explicit `breakeven` emission threshold
+    /// (typically measured live by `OnlineStepTimers` as `T_verify(C) / T_plain(C)`).
+    pub fn record_spec_round_with_breakeven(
+        &mut self,
+        emitted: usize,
+        active_slots: usize,
+        breakeven: f32,
+        unified_memory: bool,
+    ) {
         let e = emitted.max(1) as f32;
         if self.rounds == 0 {
             self.ema_emit = e;
@@ -1941,21 +2167,37 @@ impl SlotSpecTracker {
             self.ema_emit = 0.75 * self.ema_emit + 0.25 * e;
         }
         self.rounds = self.rounds.saturating_add(1);
-        if self.rounds >= SLOT_SPEC_WARMUP_ROUNDS
-            && self.ema_emit < Self::breakeven_emit(active_slots)
-        {
-            self.cooldown = SLOT_SPEC_COOLDOWN_TICKS;
+        let warmup = if unified_memory && active_slots >= 8 {
+            2
+        } else {
+            SLOT_SPEC_WARMUP_ROUNDS
+        };
+        if self.rounds >= warmup && self.ema_emit < breakeven {
+            self.cooldown = if unified_memory {
+                SLOT_SPEC_COOLDOWN_TICKS_UMA
+            } else {
+                SLOT_SPEC_COOLDOWN_TICKS
+            };
         } else {
             self.cooldown = 0;
         }
     }
 
     pub fn record_plain_tick(&mut self) {
+        self.record_plain_tick_for_hw(false);
+    }
+
+    pub fn record_plain_tick_for_hw(&mut self, unified_memory: bool) {
         if self.cooldown > 0 {
             self.cooldown -= 1;
             if self.cooldown == 0 {
-                self.rounds = 0;
-                self.ema_emit = 4.0;
+                if unified_memory {
+                    // Single re-probe round without wiping EMA history back to 4.0.
+                    self.rounds = SLOT_SPEC_WARMUP_ROUNDS.saturating_sub(1);
+                } else {
+                    self.rounds = 0;
+                    self.ema_emit = 4.0;
+                }
             }
         }
     }
@@ -3277,6 +3519,17 @@ impl ConcurrentScheduler {
     /// a long prompt still progresses), so live streams wait for at most about one chunk of
     /// prefill per decode round.
     pub fn admit_chunked_prefill_budget(&self, decoding: usize, pending_prompt_lens: &[usize]) -> usize {
+        self.admit_chunked_prefill_budget_with_limit(decoding, pending_prompt_lens, self.prefill_chunk)
+    }
+
+    /// Like [`Self::admit_chunked_prefill_budget`], using `chunk_limit` (e.g. hardware-aware
+    /// tail-safe `256` tokens on GB10 while decoding) to bound inter-token latency spikes.
+    pub fn admit_chunked_prefill_budget_with_limit(
+        &self,
+        decoding: usize,
+        pending_prompt_lens: &[usize],
+        chunk_limit: usize,
+    ) -> usize {
         let free = self.capacity_slots().saturating_sub(self.active_slots());
         if decoding == 0 {
             return pending_prompt_lens.len().min(free);
@@ -3288,7 +3541,7 @@ impl ConcurrentScheduler {
             .take_while(|&&len| {
                 let first = tokens == 0;
                 tokens = tokens.saturating_add(len.max(1));
-                first || tokens <= self.prefill_chunk
+                first || tokens <= chunk_limit
             })
             .count()
     }
@@ -3859,9 +4112,34 @@ pub(crate) trait ConcurrentSlotBackend {
         shared_prefix_rows: usize,
         job: &mut ConcurrentJob,
     ) -> anyhow::Result<SlotPrefillOutcome>;
-    /// Whether `job` can prefill incrementally in chunks (`<= 1024` tokens) so active decode
-    /// slots interleave between chunks and Interactive arrivals can preempt mid-prefill.
+    /// Whether `job` can prefill incrementally in chunks so active decode slots interleave
+    /// between chunks and short Interactive arrivals can preempt mid-prefill.
     fn supports_chunked_bg_prefill(&self, _job: &ConcurrentJob) -> bool {
+        false
+    }
+    /// Hardware-aware active prefill chunk size while `decoding` slots are live.
+    fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {
+        resolve_bg_prefill_chunk(decoding, base_chunk, None)
+    }
+    /// Maximum number of newly arriving short requests to admit in one tick while `decoding`
+    /// slots are live.
+    fn max_new_admits_per_tick(&self, _decoding: usize) -> usize {
+        usize::MAX
+    }
+    /// Adaptive `(chunk_tokens, decode_ticks_per_chunk)` cadence for an in-flight chunked prefill.
+    fn chunked_prefill_cadence(
+        &self,
+        decoding: usize,
+        _pending_long_count: usize,
+        base_chunk: usize,
+        _waited_ms: f64,
+    ) -> (usize, usize) {
+        (self.active_prefill_chunk(decoding, base_chunk), 1)
+    }
+    /// Whether long Interactive prompts (`> active_prefill_chunk`) should also be chunked while
+    /// active decode slots are running (`true` on bandwidth-bound unified memory, `false` on
+    /// high-bandwidth discrete GPUs to preserve Wave 9 behavior).
+    fn chunk_interactive_prompts(&self) -> bool {
         false
     }
     /// Runs at most `chunk_limit` prompt tokens starting at `cursor` for a background job.
@@ -3989,6 +4267,52 @@ fn concurrent_admission_order(pending: &std::collections::VecDeque<ConcurrentJob
         .chain(pending.iter().filter(|j| !interactive(j)))
         .map(|j| j.input.prompt_tokens.len())
         .collect()
+}
+
+/// Picks the next job from `pending` with Interactive priority and Shortest-Remaining-Prefill
+/// fairness: within each priority lane, prefers short prompts (`<= short_limit`) ahead of huge
+/// prompts so a 4K-16K prompt never starves short interactive bursts, unless the oldest huge prompt
+/// has waited `>= 1,500 ms` (anti-starvation aging).
+#[cfg(any(feature = "cuda", test))]
+fn take_next_concurrent_job_fair(
+    pending: &mut std::collections::VecDeque<ConcurrentJob>,
+    short_limit: usize,
+    waiting_since: &std::collections::HashMap<u64, f64>,
+    now_ms: f64,
+) -> Option<ConcurrentJob> {
+    use qwen4_cache::paged_slot_pool::SlotPriority;
+    let pick_in_lane = |lane: SlotPriority| -> Option<usize> {
+        let mut first_in_lane: Option<usize> = None;
+        let mut first_short: Option<usize> = None;
+        for (i, j) in pending.iter().enumerate() {
+            if concurrent_job_priority(j) != lane {
+                continue;
+            }
+            if first_in_lane.is_none() {
+                first_in_lane = Some(i);
+            }
+            if first_short.is_none() && j.input.prompt_tokens.len() <= short_limit {
+                first_short = Some(i);
+                break;
+            }
+        }
+        let first_idx = first_in_lane?;
+        if let Some(short_idx) = first_short
+            && short_idx != first_idx
+        {
+            let oldest_waited = waiting_since
+                .get(&pending[first_idx].job_id)
+                .map_or(0.0, |&t| now_ms - t);
+            if oldest_waited < 1_500.0 {
+                return Some(short_idx);
+            }
+        }
+        Some(first_idx)
+    };
+    let idx = pick_in_lane(SlotPriority::Interactive)
+        .or_else(|| pick_in_lane(SlotPriority::Background))
+        .unwrap_or(0);
+    pending.remove(idx)
 }
 
 /// Oldest `Interactive` job, else the oldest job.
@@ -4354,6 +4678,8 @@ struct PendingBgPrefill {
     job: ConcurrentJob,
     cursor: usize,
     parked_in_slot: bool,
+    is_interactive: bool,
+    started_ms: f64,
 }
 
 /// Reserves a slot for `job` and starts its chunked background prefill (running chunk 0).
@@ -4414,6 +4740,9 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
     ) {
         Ok(BgPrefillStep::InProgress { next_cursor }) => {
             sched.record_chunked_prefill_chunk(true);
+            let is_interactive =
+                concurrent_job_priority(&job) == qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+            let started_ms = backend.now_ms();
             Ok(Some(Box::new(PendingBgPrefill {
                 slot,
                 page_table,
@@ -4423,6 +4752,8 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
                 job,
                 cursor: next_cursor,
                 parked_in_slot: false,
+                is_interactive,
+                started_ms,
             })))
         }
         Ok(BgPrefillStep::Finished(out)) => {
@@ -4511,7 +4842,7 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
             for idx in part.spec_indices {
                 spec_slots.push(kv_ready_slots[idx]);
             }
-            if !spec_slots.is_empty() {
+            if !spec_slots.is_empty() && hard_plain_slots.is_empty() {
                 spec_slots.extend(low_acc_slots);
             } else {
                 plain_slots.extend(low_acc_slots);
@@ -4731,12 +5062,16 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
     let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
+    let mut bg_decode_cooldown: usize = 0;
     let mut interactive_blocked = false;
     loop {
         if bg_prefill.as_ref().is_none_or(|b| b.parked_in_slot) {
             backend.service_control();
         }
-        if live.len() + usize::from(bg_prefill.is_some()) < sched.capacity_slots()
+        // Drain EVERY newly arrived job up to pool capacity before scheduling this tick so bursts
+        // (e.g. C=32 simultaneous arrivals) do not suffer 1-job-per-tick queue starvation and
+        // Interactive short prompts waiting behind Background jobs are seen immediately.
+        while live.len() + pending.len() + usize::from(bg_prefill.is_some()) < sched.capacity_slots()
             && let Some(job) = poll_new_jobs()
         {
             pending.push_back(job);
@@ -4746,9 +5081,17 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         for job in &pending {
             waiting_since.entry(job.job_id).or_insert(now);
         }
-        let has_interactive_waiting = pending
-            .iter()
-            .any(|j| concurrent_job_priority(j) == qwen4_cache::paged_slot_pool::SlotPriority::Interactive);
+        let active_chunk_now = backend.active_prefill_chunk(live.len(), sched.prefill_chunk());
+        // Interactive ALWAYS preempts an in-flight Background chunked prefill (zero priority
+        // inversion on any GPU). When an Interactive prompt itself is mid-chunked-prefill, only a
+        // short Interactive prompt (`<= active_chunk_now`) preempts it to avoid park/resume thrash.
+        let bg_is_interactive = bg_prefill.as_ref().is_some_and(|b| b.is_interactive);
+        let has_interactive_waiting = pending.iter().any(|j| {
+            concurrent_job_priority(j) == qwen4_cache::paged_slot_pool::SlotPriority::Interactive
+                && (!bg_is_interactive
+                    || j.input.prompt_tokens.len() <= active_chunk_now
+                    || !backend.supports_chunked_bg_prefill(j))
+        });
         let interactive_can_preempt = has_interactive_waiting && !interactive_blocked;
 
         // If an Interactive request arrived while a Background prompt is mid-chunked-prefill,
@@ -4777,11 +5120,27 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         // is waiting (if Interactive is blocked on KV pages held by this bg prefill, let bg finish
         // and release its pages instead of livelocking!).
         let mut ran_bg_chunk_this_tick = false;
+        let bg_ready_this_tick = if live.is_empty() || bg_decode_cooldown == 0 {
+            true
+        } else {
+            bg_decode_cooldown -= 1;
+            false
+        };
         if !interactive_can_preempt
+            && bg_ready_this_tick
             && let Some(mut bg) = bg_prefill.take()
         {
             let decoding = live.len();
-            let chunk_limit = resolve_bg_prefill_chunk(decoding, sched.prefill_chunk(), None);
+            let pending_long_count = pending
+                .iter()
+                .filter(|j| j.input.prompt_tokens.len() > 256)
+                .count();
+            let (chunk_limit, decode_stride) = backend.chunked_prefill_cadence(
+                decoding,
+                pending_long_count,
+                sched.prefill_chunk(),
+                (now - bg.started_ms).max(0.0),
+            );
             let t0 = backend.now_ms();
             let resume_res = if bg.parked_in_slot {
                 backend
@@ -4811,10 +5170,12 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 Ok(BgPrefillStep::InProgress { next_cursor }) => {
                     bg.cursor = next_cursor;
                     sched.record_chunked_prefill_chunk(true);
+                    bg_decode_cooldown = decode_stride.saturating_sub(1);
                     bg_prefill = Some(bg);
                 }
                 Ok(BgPrefillStep::Finished(out)) => {
                     sched.record_chunked_prefill_chunk(false);
+                    bg_decode_cooldown = 0;
                     interactive_blocked = false;
                     finalize_admitted_slot(
                         backend,
@@ -4826,6 +5187,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     );
                 }
                 Err(err) => {
+                    bg_decode_cooldown = 0;
                     let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
                     (bg.job.on_done)(Err(err));
@@ -4839,16 +5201,31 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         // background chunk this tick so active decode slots always get a turn next.
         if !ran_bg_chunk_this_tick {
             let decoding = live.len();
+            let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
             let order = concurrent_admission_order(&pending);
-            let budget = sched.admit_chunked_prefill_budget(decoding, &order);
+            // When <= 1 slot is decoding (initial burst ramp), allow up to `prefill_chunk` to
+            // fill the batch quickly; once >= 2 slots decode, bound per-tick admissions to
+            // `bg_chunk` and `max_new_admits_per_tick` so p99 ITL stays tight.
+            let admit_limit = if decoding >= 2 { bg_chunk } else { sched.prefill_chunk() };
+            let budget = sched
+                .admit_chunked_prefill_budget_with_limit(decoding, &order, admit_limit)
+                .min(backend.max_new_admits_per_tick(decoding));
             let mut background_admitted = 0usize;
             for _ in 0..budget.max(1) {
-                let Some(job) = take_next_concurrent_job(&mut pending) else {
+                let Some(job) =
+                    take_next_concurrent_job_fair(&mut pending, bg_chunk, &waiting_since, now)
+                else {
                     break;
                 };
                 let priority = concurrent_job_priority(&job);
-                if bg_prefill.is_some()
-                    && priority == qwen4_cache::paged_slot_pool::SlotPriority::Background
+                let chunk_interactive = backend.chunk_interactive_prompts();
+                if let Some(ref bg) = bg_prefill
+                    && (priority == qwen4_cache::paged_slot_pool::SlotPriority::Background
+                        || (bg.is_interactive
+                            && chunk_interactive
+                            && decoding > 0
+                            && job.input.prompt_tokens.len() > bg_chunk
+                            && backend.supports_chunked_bg_prefill(&job)))
                 {
                     pending.push_front(job);
                     break;
@@ -4864,9 +5241,13 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                 }
                 let job_id = job.job_id;
-                let bg_chunk = resolve_bg_prefill_chunk(decoding, sched.prefill_chunk(), None);
+                // Tail-latency protection: on unified-memory GPUs while decode slots are active,
+                // chunk long Interactive prompts too so one 4K-16K prompt never stalls short
+                // streams; discrete GPUs chunk Background prompts only.
+                let needs_chunking = (chunk_interactive && decoding > 0)
+                    || priority == qwen4_cache::paged_slot_pool::SlotPriority::Background;
                 if bg_prefill.is_none()
-                    && priority == qwen4_cache::paged_slot_pool::SlotPriority::Background
+                    && needs_chunking
                     && job.input.max_tokens > 0
                     && job.input.prompt_tokens.len() > bg_chunk
                     && backend.supports_chunked_bg_prefill(&job)
@@ -9870,10 +10251,13 @@ pub fn prefill_slot_forces_dflash2(spec_active: bool, requested_max_tokens: usiz
     spec_active && requested_max_tokens > 1
 }
 
-/// `true` when the engine runs the `sm_120a` kernels: a discrete GPU with `>= 96` SMs (RTX 5090,
-/// RTX PRO 6000), or `QWEN4_FORCE_SM120=1` (`force`).
+/// `true` when the engine runs the Blackwell `sm_120`/`sm_121` Tensor Core kernels:
+/// discrete Blackwell GPUs with `>= 96` SMs (RTX 5090, RTX PRO 6000), unified-memory Blackwell
+/// SoCs with `>= 48` SMs (GB10 DGX Spark), or explicit `QWEN4_FORCE_SM120=1` (`force`).
 pub fn resolve_use_sm120(unified_memory: bool, sm_count: usize, force: bool) -> bool {
-    (!unified_memory && sm_count >= 96) || force
+    (!unified_memory && sm_count >= 96)
+        || (unified_memory && sm_count >= qwen4_core::GB10_SM_COUNT)
+        || force
 }
 
 /// `true` when Engram lookups still need FUSE `posix_fadvise(WILLNEED)` + parallel thread overlap
@@ -10792,15 +11176,37 @@ pub const W4A4_WIDE_GPU_MIN_SMS: usize = 120;
 /// chunks (`B >= 512`) run native W4A4 FP4 tensor cores.
 pub const W4A4_WIDE_GPU_MIN_B: usize = 512;
 
+/// W4A4 FP4 Tensor Core MoE threshold on unified-memory Blackwell SoCs (`GB10 sm_121a`, 48 SMs):
+/// W4A16 register dequantization is MIO-throttled at ~109 GB/s on 48 SMs, whereas native Blackwell
+/// FP4 Tensor Cores (`V31 M64 W4A4`) eliminate the dequant bottleneck for `B >= 16` (`C = 16/32`
+/// plain decode, concurrent verify rounds, and prefill).
+pub const W4A4_UMA_GB10_MIN_B: usize = 16;
+
 /// `QWEN4_W4A4_PREFILL_MIN_B` when set, else [`W4A4_WIDE_GPU_MIN_B`] on `sm_120a` GPUs with at
-/// least [`W4A4_WIDE_GPU_MIN_SMS`] SMs and [`DEFAULT_W4A4_PREFILL_MIN_B`] elsewhere (GB10 and
-/// smaller GPUs). It gates every routed MoE forward of at least that many rows, including
-/// concurrent verify rounds of `C * K >= min_b` rows.
+/// least [`W4A4_WIDE_GPU_MIN_SMS`] SMs and [`DEFAULT_W4A4_PREFILL_MIN_B`] elsewhere.
 pub fn resolve_w4a4_prefill_min_b(env: Option<usize>, use_sm120: bool, sm_count: usize) -> usize {
     env.unwrap_or(if use_sm120 && sm_count >= W4A4_WIDE_GPU_MIN_SMS {
         W4A4_WIDE_GPU_MIN_B
     } else {
         DEFAULT_W4A4_PREFILL_MIN_B
+    })
+}
+
+/// Hardware-aware variant of [`resolve_w4a4_prefill_min_b`]: keeps discrete `sm_120a` identical
+/// (`512` on `>= 120` SMs), while enabling native W4A4 FP4 Tensor Core MoE at `B >= 16` on
+/// unified-memory Blackwell SoCs (`GB10 sm_121a`, `>= 48` SMs).
+pub fn resolve_w4a4_prefill_min_b_for_hw(
+    env: Option<usize>,
+    use_sm120: bool,
+    sm_count: usize,
+    unified_memory: bool,
+) -> usize {
+    env.unwrap_or_else(|| {
+        if use_sm120 && unified_memory && sm_count >= qwen4_core::GB10_SM_COUNT {
+            W4A4_UMA_GB10_MIN_B
+        } else {
+            resolve_w4a4_prefill_min_b(None, use_sm120, sm_count)
+        }
     })
 }
 
@@ -11145,14 +11551,35 @@ impl V30Switches {
         v28_plan_loaded: bool,
         use_sm120: bool,
     ) -> Self {
+        Self::resolve_for_hardware(get, loaded, v28_plan_loaded, use_sm120, false)
+    }
+
+    /// Hardware-aware V30 kernel switch resolution:
+    /// - Discrete `sm_120a` GPUs (RTX 5090 / RTX PRO 6000): all three stay opt-in (`V29` wins).
+    /// - Unified-memory GB10 (`unified_memory && use_sm120`): `lmhead` (64-row slab retiled W4A4)
+    ///   defaults ON because halving the `286 MiB` vocab weight rereads on the `237 GB/s` bus
+    ///   boosted `C=1` (`+3.8%` -> `97.2 tok/s`) and `C=16` JSON (`+7.3%`). Override via
+    ///   `QWEN4_V30_LMHEAD=0|1`.
+    pub fn resolve_for_hardware(
+        get: impl Fn(&str) -> Option<String>,
+        loaded: [bool; 12],
+        v28_plan_loaded: bool,
+        use_sm120: bool,
+        unified_memory: bool,
+    ) -> Self {
         let on = |key: &str| use_sm120 && parse_default_off_env(get(key).as_deref());
+        let lmhead_on = if unified_memory {
+            use_sm120 && parse_default_on_env(get("QWEN4_V30_LMHEAD").as_deref())
+        } else {
+            on("QWEN4_V30_LMHEAD")
+        };
         Self {
             moe_m16: on("QWEN4_V30_MOE_M16")
                 && v28_plan_loaded
                 && loaded[V30_MOE_GATE_UP_W4A4_M16]
                 && loaded[V30_MOE_DOWN_W4A4_M16],
             gdn_2warp: on("QWEN4_V30_GDN_2WARP") && loaded[V30_GDN_RECUR_2WARP],
-            lmhead: on("QWEN4_V30_LMHEAD") && loaded[V30_LMHEAD_W4A4_TOPK32],
+            lmhead: lmhead_on && loaded[V30_LMHEAD_W4A4_TOPK32],
         }
     }
 }
@@ -11230,6 +11657,33 @@ pub fn choose_paged_verify_splits(max_kv_len: usize, env: Option<&str>) -> usize
         _ if max_kv_len >= 4096 => 4,
         _ => 1,
     }
+}
+
+/// Parametric split-KV partition count for concurrent plain decode (`K = 1`) running through the
+/// `8:1` GQA-shared FP16 Tensor Core kernel (`full_attn_paged_fp8_verify_tc_v25_sm120`).
+/// - Short contexts (`max_kv_len < 512`): `1` split (zero reduce overhead, still `8x` less KV
+///   traffic than the per-query-head scalar V13 kernel).
+/// - Long contexts (`>= 512`): smallest power of two in `{1, 2, 4, 8}` satisfying
+///   `2 * c * splits >= sm_count`, capped to `max_splits_fit` and `max_kv_len / 256` so every SM
+///   stays saturated on both 48-SM GB10 and 170-SM RTX 5090.
+pub fn choose_paged_decode_splits(
+    c: usize,
+    max_kv_len: usize,
+    sm_count: usize,
+    max_splits_fit: usize,
+) -> usize {
+    if c == 0 || max_kv_len < 512 || max_splits_fit <= 1 {
+        return 1;
+    }
+    let cap = max_splits_fit
+        .min(8)
+        .min((max_kv_len / 256).max(1));
+    let mut splits = 1usize;
+    let target_ctas = sm_count.max(1);
+    while splits * 2 <= cap && 2 * c * splits < target_ctas {
+        splits *= 2;
+    }
+    splits
 }
 
 /// `true` when the `[B_max, 16, splits, 256]` F32 verify partials and their `[B_max, 16, splits]`
@@ -11866,6 +12320,20 @@ pub fn should_alloc_hot_engram_cache(
     env_override.unwrap_or(on_network_fs || policy == EngramCachePolicy::RetainInHostRam)
 }
 
+/// Hardware-aware Engram RAM row cache policy: keeps discrete GPUs unchanged and enables the
+/// bounded 256 MiB in-RAM FP8 row cache on unified-memory GB10 (`~81 GiB` free post-boot) so
+/// hot n-gram lookups stop hitting Linux page-cache stalls without bloating OS page cache.
+pub fn should_alloc_hot_engram_cache_for_hw(
+    env_override: Option<bool>,
+    on_network_fs: bool,
+    policy: EngramCachePolicy,
+    unified_memory: bool,
+) -> bool {
+    env_override.unwrap_or(
+        on_network_fs || policy == EngramCachePolicy::RetainInHostRam || unified_memory,
+    )
+}
+
 /// The path whose filesystem backs the Engram shards: the canonical target of the first
 /// (sorted) `.safetensors` file in `checkpoint_dir`, because a model view such as
 /// `/tmp/qwen4_model_view` is a `tmpfs` directory of symlinks into a FUSE volume, and probing the
@@ -12123,7 +12591,8 @@ mod cuda_engine {
         V26_MOE_W4A4_DOWN, V26_MOE_W4A4_GATE_UP, V26_QSA_PREP_POOL, V26_QSA_SCORE_TOPK,
         V26_QSA_SPARSE_PREFILL, V27_GDN_CHUNK, V27_GDN_PREP, V27_GDN_RECUR, V27_LMHEAD_TOPK32,
         Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
-        V27_KERNEL_ABI, qsa_indexer_cache_bytes,
+        V27_KERNEL_ABI, qsa_indexer_cache_bytes, choose_paged_decode_splits,
+        resolve_v25_plain_attn_for_hw, lru_touch_decode_graph_key, MAX_CONCURRENT_DECODE_GRAPHS,
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
         v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
         V28_SHARED_DOWN_BF16_TC, V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16,
@@ -12291,7 +12760,7 @@ mod cuda_engine {
         V18_LMHEAD_TOPK_TC_B8, V18_ROUTER_SHARED_GU_TC_B8, V18_SHORTLIST_LMHEAD_TOPK_TC_B8,
         V18_TOP8_SHARED_DOWN, V18KernelsLoaded, Wave8bKnobs,
         fill_hits_from_hot_engram_cache, need_network_engram_io, normalized_ngram_key_v18,
-        should_alloc_hot_engram_cache, engram_fs_probe_path,
+        should_alloc_hot_engram_cache_for_hw, engram_fs_probe_path,
         should_use_v18_dflash2_bf16, should_use_v18_hc_down, should_use_v18_hc_up_mix,
         should_use_v18_lmhead_topk, should_use_v18_router_shared_pair,
         should_use_v18_shortlist_lmhead, v18_dflash2_gemv_bf16_launch, v18_hc_down_splitk_launch,
@@ -12355,10 +12824,12 @@ mod cuda_engine {
     use super::{
         BlindPrefix, EngineBlindCache, SharedBlindCache, run_blind_session_save_job,
         session_checkpoint_save_allowed, unix_now_secs, safe_session_checkpoint_depth, mrope_next_pos,
-        resolve_w4a4_prefill_min_b, qsa_chunk_eligible, qsa_chunk_positions,
+        resolve_w4a4_prefill_min_b_for_hw, qsa_chunk_eligible, qsa_chunk_positions,
         adaptive_think_shrink_ema, dflash2_pacing_sample, should_save_mtp_verify_hc,
         CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecPartition,
         ConcurrentSpecRowView, DFLASH2_HOST_RING_SNAPSHOTS, SlotSpecTracker, SpecIngestRow,
+        read_cgroup_v2_available_bytes, read_proc_mem_available_bytes,
+        should_skip_plain_ring_ingest, uma_effective_free_vram_bytes,
         SpecRowVeto, V21_DFLASH2_SPLITKV_SPLITS, V25_DFLASH2_ATTN, V25_DFLASH2_EMBED,
         V25_DFLASH2_GATHER_TAIL, V25_DFLASH2_GEMM_BF16, V25_DFLASH2_GEMM_FP8,
         V25_DFLASH2_QK_NORM_ROPE, V25_DFLASH2_SELECTOR, V25_FULL_ATTN_PREP, V25_FULL_ATTN_VERIFY,
@@ -26853,9 +27324,29 @@ mod cuda_engine {
         engram_window_tokens: Vec<i32>,
         /// `ssm_pool_dual` was pinned in the persisting L2 window at boot.
         ssm_l2_pinned_at_boot: bool,
-        /// The SSM persisting L2 window is currently set on the stream (released while
+        /// `8 MiB` `hc_streams` was pinned in the persisting L2 window at boot (GB10).
+        hc_l2_pinned_at_boot: bool,
+        /// A single-stream persisting L2 window is currently set on the stream (released while
         /// concurrent batches run, see [`l2_persist_transition`]).
         l2_persist_active: bool,
+        /// Reusable page-locked host staging buffer for pre-top-32 grammar vocab bitmasks.
+        vocab_mask_pinned: Option<PinnedHostBuffer>,
+        /// Active scheduling mode (`QWEN4_SCHED_MODE`: `wave9`, `plain`, `always-spec`, `ecu-adaptive`).
+        sched_mode: crate::adaptive_ecu::SchedMode,
+        /// Parametric Blackwell hardware cost model derived from `hardware_profile`.
+        ecu_model: crate::adaptive_ecu::BlackwellCostModel,
+        /// Online step-wall EWMA timers driving Schmitt-triggered speculative breakeven `e*(C)`.
+        ecu_timers: crate::adaptive_ecu::OnlineStepTimers,
+        /// Background 100 ms slow ECU supervisor publishing lock-free memory/thermal snapshots.
+        ecu_supervisor: crate::adaptive_ecu::EcuSupervisor,
+        /// Emitted concurrent tokens since the last host Engram page-cache trim.
+        concurrent_engram_tokens_since_trim: usize,
+        /// Rate-limiter for ECU pressure-triggered Engram trims (at most once every 10 s).
+        last_ecu_engram_trim: Option<Instant>,
+        /// Boot-resolved `QWEN4_V25_PLAIN_ATTN` toggle (avoids per-step env locks).
+        v25_plain_attn_enabled: bool,
+        /// Boot-resolved `QWEN4_BG_PREFILL_CHUNK` override (avoids per-tick env locks).
+        bg_prefill_chunk_env: Option<usize>,
     }
 
     /// Per-request DFlash2 pacing, reset at the start of every speculative decode.
@@ -27008,22 +27499,27 @@ mod cuda_engine {
         page_tables: DeviceBuffer,
         /// `[64]` i32 KV rows per batch row (including this step's token).
         seq_lens: DeviceBuffer,
+        /// `[64]` i32 KV rows BEFORE this step's token (`kv_len - 1`) for the `8:1` GQA-shared
+        /// V25 Tensor Core paged decode kernel (`K = 1`).
+        base_seq_lens: DeviceBuffer,
         max_pages_per_seq: usize,
         /// `(slot, live SSM bank)` of each batch row the pointer tables were last built for.
         row_slots: Vec<(usize, u8)>,
         /// Page table last uploaded for each batch row.
         row_tables: Vec<Vec<u32>>,
-        /// `C`-slot decode graphs (`C = 2..=64`), captured lazily on the first `C`-row step.
-        decode_graphs: HashMap<usize, ConcurrentDecodeGraph>,
-        /// Buckets whose capture failed; they keep the eager path.
-        graph_failed: HashSet<usize>,
+        /// `(C, attn_splits)` decode graphs (`C = 2..=64`), bounded to [`MAX_CONCURRENT_DECODE_GRAPHS`].
+        decode_graphs: HashMap<(usize, usize), ConcurrentDecodeGraph>,
+        /// LRU order for [`Self::decode_graphs`] so long-running servers stay memory-bounded.
+        decode_graph_lru: std::collections::VecDeque<(usize, usize)>,
+        /// `(C, attn_splits)` buckets whose capture failed; they keep the eager path.
+        graph_failed: HashSet<(usize, usize)>,
         /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
         /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
         ple_conv_ptrs: DeviceBuffer,
         /// Pinned readback of the GPU-reduced `lm_head`: `[8, 32]` ids, `[8, 32]` probs, `[8]` lens.
         topk_readback: PinnedHostBuffer,
         /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
-        /// `[768..1280)` ple_conv_ptrs (1,280 bytes total, avoids 6 pageable HtoD copies per tick).
+        /// `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs (1,536 bytes total).
         step_ctrl_pinned: PinnedHostBuffer,
         /// Concurrent speculative buffers, `None` unless DFlash2 FP8, all 18 V25 kernels and
         /// enough VRAM are present (see [`plan_concurrent_pool_with_spec`]).
@@ -27371,10 +27867,12 @@ mod cuda_engine {
                 conv_tickets: backend.alloc_device_bytes(MAX_CONCURRENT_SLOTS * 16 * 4)?,
                 page_tables: backend.alloc_device_bytes(MAX_CONCURRENT_SLOTS * max_pages_per_seq * 4)?,
                 seq_lens: backend.alloc_device_bytes(MAX_CONCURRENT_SLOTS * 4)?,
+                base_seq_lens: backend.alloc_device_bytes(MAX_CONCURRENT_SLOTS * 4)?,
                 max_pages_per_seq,
                 row_slots: Vec::new(),
                 row_tables: Vec::new(),
                 decode_graphs: HashMap::new(),
+                decode_graph_lru: std::collections::VecDeque::new(),
                 graph_failed: HashSet::new(),
                 ple_conv_ptrs: backend.alloc_device_bytes(CONCURRENT_PLE_PTR_TABLE_BYTES)?,
                 topk_readback: backend
@@ -27382,7 +27880,7 @@ mod cuda_engine {
                     .context("alloc pinned concurrent top-k readback")?,
                 step_ctrl_pinned: backend
                     .alloc_pinned_host_bytes(
-                        MAX_CONCURRENT_SLOTS * 4 * 3 + CONCURRENT_PLE_PTR_TABLE_BYTES,
+                        MAX_CONCURRENT_SLOTS * 4 * 4 + CONCURRENT_PLE_PTR_TABLE_BYTES,
                     )
                     .context("alloc pinned concurrent step ctrl")?,
                 spec: None,
@@ -27449,6 +27947,39 @@ mod cuda_engine {
                 seq_lens: self.seq_lens.device_ptr(),
                 max_pages_per_seq: self.max_pages_per_seq as i32,
             }
+        }
+
+        /// `8:1` GQA-shared FP16 Tensor Core paged decode (`K = 1`) via the V25 verify attention
+        /// kernels + optional split-KV partials borrowed from `self.spec`. Cuts long-context KV
+        /// memory traffic by `8x` across both GB10 Spark and RTX 5090.
+        fn attn_layer_v25_decode(&self, full_idx: usize, c: usize, splits: usize) -> MultiSlotLayer {
+            let kv = &self.kv_layers[full_idx];
+            let (partial_out, partial_m, partial_l) = if splits > 1 {
+                self.spec.as_ref().map_or((0, 0, 0), |sp| {
+                    (
+                        sp.dflash2_splitkv_out.device_ptr(),
+                        sp.dflash2_splitkv_m.device_ptr(),
+                        sp.dflash2_splitkv_l.device_ptr(),
+                    )
+                })
+            } else {
+                (0, 0, 0)
+            };
+            MultiSlotLayer::AttnVerify(AttnVerifyLayer {
+                k_pages: kv.k_pages.device_ptr(),
+                k_scales: kv.k_scales.device_ptr(),
+                v_pages: kv.v_pages.device_ptr(),
+                v_scales: kv.v_scales.device_ptr(),
+                page_tables: self.page_tables.device_ptr(),
+                seq_lens: self.base_seq_lens.device_ptr(),
+                max_pages_per_seq: self.max_pages_per_seq as i32,
+                c: c as i32,
+                k: 1,
+                splits: splits as u32,
+                partial_out,
+                partial_m,
+                partial_l,
+            })
         }
     }
 
@@ -27724,6 +28255,43 @@ mod cuda_engine {
                 && !job.input.prompt_tokens.is_empty()
         }
 
+        fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {
+            super::resolve_active_prefill_chunk(
+                decoding,
+                base_chunk,
+                self.engine.hardware_profile.unified_memory,
+                self.engine.bg_prefill_chunk_env,
+            )
+        }
+
+        fn max_new_admits_per_tick(&self, decoding: usize) -> usize {
+            super::resolve_max_new_admits_per_tick(
+                decoding,
+                self.engine.hardware_profile.unified_memory,
+            )
+        }
+
+        fn chunked_prefill_cadence(
+            &self,
+            decoding: usize,
+            pending_long_count: usize,
+            base_chunk: usize,
+            waited_ms: f64,
+        ) -> (usize, usize) {
+            super::resolve_chunked_prefill_cadence(
+                decoding,
+                pending_long_count,
+                base_chunk,
+                self.engine.hardware_profile.unified_memory,
+                waited_ms,
+                self.engine.bg_prefill_chunk_env,
+            )
+        }
+
+        fn chunk_interactive_prompts(&self) -> bool {
+            self.engine.hardware_profile.unified_memory
+        }
+
         fn step_bg_prefill_chunk(
             &mut self,
             slot: usize,
@@ -27897,7 +28465,9 @@ mod cuda_engine {
                 }
                 return part;
             };
-            let part = self.engine.partition_concurrent_spec_rows(pool, rows, k);
+            let part = self
+                .engine
+                .partition_concurrent_spec_rows(pool, rows, k, &self.slot_grammars);
             for &(_, veto) in &part.plain_vetoes {
                 self.engine.concurrent_spec_stats.record_veto(veto);
             }
@@ -27921,15 +28491,34 @@ mod cuda_engine {
                 .pool
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+            let unified = self.engine.hardware_profile.unified_memory;
+            let all_low_acc = pool.spec.as_ref().is_some_and(|sp| {
+                !rows.is_empty()
+                    && rows.iter().all(|r| {
+                        sp.slot_spec_trackers
+                            .get(r.slot)
+                            .is_some_and(|tr| tr.cooldown > 0)
+                    })
+            });
             if let Some(spec) = pool.spec.as_mut() {
                 for r in rows {
                     if let Some(tr) = spec.slot_spec_trackers.get_mut(r.slot) {
-                        tr.record_plain_tick();
+                        tr.record_plain_tick_for_hw(unified);
                     }
                 }
             }
-            self.engine
-                .decode_concurrent_step(pool, rows, &mut self.samplers, &self.slot_grammars)
+            let t_step = std::time::Instant::now();
+            let res = self.engine.decode_concurrent_step(
+                pool,
+                rows,
+                &mut self.samplers,
+                &self.slot_grammars,
+                should_skip_plain_ring_ingest(unified, all_low_acc),
+            );
+            let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
+            self.engine.ecu_timers.record_plain_step(rows.len(), step_ms);
+            self.engine.maybe_trim_concurrent_engram(rows.len());
+            res
         }
 
         fn spec_lookahead(&self) -> usize {
@@ -27946,16 +28535,30 @@ mod cuda_engine {
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             if self.engine.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_K) {
-                return self.engine.decode_concurrent_spec_step(
+                let t_round = std::time::Instant::now();
+                let res = self.engine.decode_concurrent_spec_step(
                     pool,
                     rows,
                     &mut self.slot_drafts,
                     &self.slot_grammars,
                 );
+                let round_ms = t_round.elapsed().as_secs_f32() * 1000.0;
+                self.engine.ecu_timers.record_verify_round(rows.len(), round_ms);
+                if let Ok(ref emitted) = res {
+                    let tot: usize = emitted.iter().map(Vec::len).sum();
+                    self.engine.maybe_trim_concurrent_engram(tot);
+                }
+                return res;
             }
-            self.engine
-                .decode_concurrent_step(pool, rows, &mut self.samplers, &self.slot_grammars)
-                .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
+            let t_step = std::time::Instant::now();
+            let res = self
+                .engine
+                .decode_concurrent_step(pool, rows, &mut self.samplers, &self.slot_grammars, false)
+                .map(|toks| toks.into_iter().map(|t| vec![t]).collect());
+            let step_ms = t_step.elapsed().as_secs_f32() * 1000.0;
+            self.engine.ecu_timers.record_plain_step(rows.len(), step_ms);
+            self.engine.maybe_trim_concurrent_engram(rows.len());
+            res
         }
 
         fn token_text(&mut self, slot: usize, token: i32) -> String {
@@ -29083,10 +29686,11 @@ mod cuda_engine {
             };
             let wave3c = Wave3cState {
                 w4a4_prefill_min_b: if w4a4_moe_loaded {
-                    resolve_w4a4_prefill_min_b(
+                    resolve_w4a4_prefill_min_b_for_hw(
                         wave3c_knobs.w4a4_prefill_min_b,
                         use_sm120,
                         hardware_profile.sm_count,
+                        hardware_profile.unified_memory,
                     )
                 } else {
                     0
@@ -29102,11 +29706,12 @@ mod cuda_engine {
                         && kernels.f32_to_fp16_vec.is_some(),
                 ),
                 v29,
-                v30: V30Switches::resolve(
+                v30: V30Switches::resolve_for_hardware(
                     |key| std::env::var(key).ok(),
                     kernels.v30_loaded(),
                     kernels.v28_loaded()[V28_MOE_PLAN_TILES_M16],
                     use_sm120,
+                    hardware_profile.unified_memory,
                 ),
                 v31_moe_m64: use_sm120
                     && kernels.has_v31_moe_m64()
@@ -29132,6 +29737,7 @@ mod cuda_engine {
             // 64 MiB persisting L2 window so `ReplaySSM` + ping-pong reads hit L2; fall back to 8 MiB
             // HC pinning on GB10.
             let mut l2_pin_error = None;
+            let mut hc_l2_pinned_at_boot = false;
             let pin_ssm_l2_mb = if resolved.pin_ssm_in_l2 {
                 let attempt = backend.set_stream_l2_persist_window(
                     ssm_pool_dual.device_ptr(),
@@ -29150,9 +29756,12 @@ mod cuda_engine {
                     8 * 1024 * 1024,
                     1.0,
                 );
-                if let Err(err) = backend.set_stream_l2_window(l2_win) {
-                    warn!(error = %err, "failed to set the HC-stream L2 persisting window");
-                    l2_pin_error = Some(err.to_string());
+                match backend.set_stream_l2_window(l2_win) {
+                    Ok(_) => hc_l2_pinned_at_boot = true,
+                    Err(err) => {
+                        warn!(error = %err, "failed to set the HC-stream L2 persisting window");
+                        l2_pin_error = Some(err.to_string());
+                    }
                 }
                 0.0
             };
@@ -29195,10 +29804,11 @@ mod cuda_engine {
             let wave11b = Wave11bKnobs::from_lookup(|name| std::env::var(name).ok());
             let wave12b = Wave12bKnobs::from_lookup(|name| std::env::var(name).ok());
             let hot_engram_cache = (ssd_engram.is_some()
-                && should_alloc_hot_engram_cache(
+                && should_alloc_hot_engram_cache_for_hw(
                     wave8b.engram_ram_cache,
                     engram_on_network_fs,
                     resolved.engram_cache_policy,
+                    hardware_profile.unified_memory,
                 ))
             .then(|| HotEngramFp8Cache::new(HOT_ENGRAM_CACHE_SLOTS, HIDDEN_SIZE));
             let weights_fingerprint = qwen4_cache::fnv1a64_bytes(
@@ -29395,6 +30005,25 @@ mod cuda_engine {
                 "LiveQwen4Engine ready"
             );
 
+            let sched_mode = crate::adaptive_ecu::SchedMode::from_env_for_hardware(
+                hardware_profile.unified_memory,
+            );
+            let v25_plain_attn_enabled = resolve_v25_plain_attn_for_hw(
+                use_sm120,
+                hardware_profile.unified_memory,
+                std::env::var("QWEN4_V25_PLAIN_ATTN").ok().as_deref(),
+            );
+            let bg_prefill_chunk_env = std::env::var("QWEN4_BG_PREFILL_CHUNK")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let ecu_model = crate::adaptive_ecu::BlackwellCostModel::from_profile(
+                &hardware_profile,
+                MAX_DECODE_BATCH,
+            );
+            let ecu_supervisor = crate::adaptive_ecu::EcuSupervisor::start(
+                hardware_profile.unified_memory,
+                super::UMA_OS_RESERVE_BYTES,
+            );
             let mut engine = Self {
                 config,
                 hardware_profile,
@@ -29544,7 +30173,17 @@ mod cuda_engine {
                     MAX_CONCURRENT_SPEC_SLOTS * (qwen4_core::NGRAM_SIZE + CONCURRENT_SPEC_MAX_K),
                 ),
                 ssm_l2_pinned_at_boot: pin_ssm_l2_mb > 0.0,
-                l2_persist_active: pin_ssm_l2_mb > 0.0,
+                hc_l2_pinned_at_boot,
+                l2_persist_active: pin_ssm_l2_mb > 0.0 || hc_l2_pinned_at_boot,
+                vocab_mask_pinned: None,
+                sched_mode,
+                ecu_model,
+                ecu_timers: crate::adaptive_ecu::OnlineStepTimers::default(),
+                ecu_supervisor,
+                concurrent_engram_tokens_since_trim: 0,
+                last_ecu_engram_trim: None,
+                v25_plain_attn_enabled,
+                bg_prefill_chunk_env,
             };
             if engine.use_cuda_graphs {
                 engine.ensure_dflash2_graph(false);
@@ -30225,7 +30864,30 @@ mod cuda_engine {
                 return Ok(None);
             }
             self.backend.make_current()?;
-            let (free, _) = self.mem_ops.mem_get_info()?;
+            let (cuda_free, _) = self.mem_ops.mem_get_info()?;
+            let proc_mem_avail = if self.hardware_profile.unified_memory {
+                read_proc_mem_available_bytes()
+            } else {
+                None
+            };
+            let cgroup_avail = if self.hardware_profile.unified_memory {
+                read_cgroup_v2_available_bytes()
+            } else {
+                None
+            };
+            let free = uma_effective_free_vram_bytes(
+                self.hardware_profile.unified_memory,
+                cuda_free,
+                proc_mem_avail,
+                cgroup_avail,
+            );
+            if self.hardware_profile.unified_memory && free > cuda_free {
+                info!(
+                    cuda_free_mib = cuda_free / (1024 * 1024),
+                    effective_free_mib = free / (1024 * 1024),
+                    "recovered reclaimable Linux page cache into unified-memory pool budget"
+                );
+            }
             let defaults = vram_capacity_defaults(self.total_vram_bytes);
             let max_slots = max_slots_override
                 .map_or(defaults.max_concurrent_slots, |n| {
@@ -30995,6 +31657,7 @@ mod cuda_engine {
             pool: &ConcurrentGpuPool,
             c: usize,
             ple_states: &[u64],
+            plain_attn_splits: usize,
         ) -> Result<Option<u64>> {
             let dflash2_taps_bf16 = self.concurrent_ring_taps(pool);
             let stream = self.backend.raw_stream();
@@ -31038,7 +31701,11 @@ mod cuda_engine {
                     ),
                     AttnGpu::Full(_) => {
                         full_idx += 1;
-                        pool.attn_layer(full_idx - 1)
+                        if plain_attn_splits >= 1 {
+                            pool.attn_layer_v25_decode(full_idx - 1, c, plain_attn_splits)
+                        } else {
+                            pool.attn_layer(full_idx - 1)
+                        }
                     }
                 };
                 let ctx = DenseCtx {
@@ -31096,7 +31763,8 @@ mod cuda_engine {
         }
 
         /// Builds and uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained
-        /// decoding. Returns `None` when no row has an active non-thinking grammar.
+        /// decoding using a reusable page-locked host staging buffer (eliminates per-step heap
+        /// allocation and CUDA pageable staging-buffer synchronization).
         fn upload_grammar_masks(
             &mut self,
             row_masks: Vec<Vec<u32>>,
@@ -31104,13 +31772,33 @@ mod cuda_engine {
         ) -> Result<(u64, usize)> {
             let b = row_masks.len();
             let (mask_ptr, mask_words) = self.ensure_vocab_mask_buf(b)?;
-            let mut flat = Vec::with_capacity(b * mask_words * 4);
+            let byte_len = b * mask_words * 4;
+            let need_pinned = self
+                .vocab_mask_pinned
+                .as_ref()
+                .is_none_or(|p| p.len() < byte_len);
+            if need_pinned {
+                let cap_bytes = (b.max(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)) * mask_words * 4;
+                let buf = self
+                    .backend
+                    .alloc_pinned_host_bytes(cap_bytes)
+                    .context("alloc pinned grammar vocab bitmask staging")?;
+                self.vocab_mask_pinned = Some(buf);
+            }
+            // Safe to reuse one pinned staging buffer across steps because every concurrent plain
+            // or speculative step synchronizes on the GPU top-k / accepted-id readback before the
+            // next step writes `vocab_mask_pinned`.
+            let pinned = self.vocab_mask_pinned.as_mut().expect("allocated");
+            let dst = &mut pinned.as_mut_slice()[..byte_len];
+            let mut off = 0usize;
             for m in &row_masks {
                 for &w in m {
-                    flat.extend_from_slice(&w.to_le_bytes());
+                    dst[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                    off += 4;
                 }
             }
-            self.mem_ops.memcpy_htod_async(mask_ptr, &flat, stream)?;
+            self.mem_ops
+                .memcpy_htod_async(mask_ptr, &pinned.as_slice()[..byte_len], stream)?;
             Ok((mask_ptr, mask_words))
         }
 
@@ -31320,12 +32008,13 @@ mod cuda_engine {
 
         /// Partitions `rows` into speculative-eligible indices and plain-only `(index, veto)` pairs,
         /// allowing partial-ring drafting when the V31 kernel is loaded and gating low-acceptance
-        /// slots via `SlotSpecTracker`.
+        /// slots via `SlotSpecTracker` and the active [`crate::adaptive_ecu::SchedMode`].
         fn partition_concurrent_spec_rows(
             &self,
             pool: &ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
             k: usize,
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
         ) -> ConcurrentSpecPartition {
             let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
                 && self.kernels.dflash2_kernels().is_some()
@@ -31356,14 +32045,54 @@ mod cuda_engine {
                 allow_partial,
             );
             if let Some(sp) = spec {
+                use crate::adaptive_ecu::SchedMode;
                 let active_c = rows.len();
+                let unified = self.hardware_profile.unified_memory;
                 let mut kept = Vec::with_capacity(part.spec_indices.len());
                 for idx in part.spec_indices {
                     let slot = rows[idx].slot;
-                    let allow = sp
-                        .slot_spec_trackers
+                    let has_grammar = slot_grammars
                         .get(slot)
-                        .is_none_or(|tr| tr.allow_spec(active_c));
+                        .and_then(|g| g.as_ref())
+                        .is_some();
+                    let allow = match self.sched_mode {
+                        SchedMode::AlwaysPlain => active_c <= 1,
+                        SchedMode::AlwaysSpec => true,
+                        SchedMode::Wave9 => sp
+                            .slot_spec_trackers
+                            .get(slot)
+                            .is_none_or(|tr| tr.allow_spec(active_c)),
+                        SchedMode::EcuAdaptive => {
+                            if active_c <= 1 {
+                                true
+                            } else if let Some(tr) = sp.slot_spec_trackers.get(slot) {
+                                if tr.cooldown > 0 {
+                                    false
+                                } else if tr.rounds == 0 {
+                                    // Unproven arrival during a concurrent batch on unified memory:
+                                    // structured grammar slots speculate immediately; unconstrained
+                                    // prose starts plain-first whenever online breakeven e* > 2.6.
+                                    if unified && active_c >= 4 && !has_grammar {
+                                        self.ecu_timers
+                                            .online_breakeven_emit(active_c, k, &self.ecu_model)
+                                            <= 2.6
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    self.ecu_timers.schmitt_allow_spec(
+                                        active_c,
+                                        k,
+                                        tr.ema_emit,
+                                        true,
+                                        &self.ecu_model,
+                                    )
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                    };
                     if allow {
                         kept.push(idx);
                     } else {
@@ -32734,10 +33463,16 @@ mod cuda_engine {
             let Some(spec) = pool.spec.as_mut() else {
                 bail!("concurrent speculative step without a speculative pool");
             };
+            let unified = self.hardware_profile.unified_memory;
+            let live_breakeven = if self.sched_mode == crate::adaptive_ecu::SchedMode::Wave9 {
+                SlotSpecTracker::breakeven_emit_for_hardware(c, unified)
+            } else {
+                self.ecu_timers.online_breakeven_emit(c, k, &self.ecu_model)
+            };
             for ((&slot, &pos), &n) in slots.iter().zip(&base_pos).zip(&counts) {
                 spec.dflash2_coverage[slot].advance(pos as usize, n);
                 if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
-                    tr.record_spec_round_for_c(n, c);
+                    tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
                 }
             }
             // One rebuild for every slot's accepted tokens; the next round's single upload (or a
@@ -32767,6 +33502,7 @@ mod cuda_engine {
             rows: &[DecodeRow<'_>],
             samplers: &mut [Option<TokenSampler>],
             slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+            skip_ring_ingest: bool,
         ) -> Result<Vec<i32>> {
             use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
             let c = rows.len();
@@ -32783,7 +33519,8 @@ mod cuda_engine {
             const TOKS_OFF: usize = 0;
             const POS_OFF: usize = MAX_CONCURRENT_SLOTS * 4;
             const LENS_OFF: usize = MAX_CONCURRENT_SLOTS * 8;
-            const PLE_OFF: usize = MAX_CONCURRENT_SLOTS * 12;
+            const BASE_LENS_OFF: usize = MAX_CONCURRENT_SLOTS * 12;
+            const PLE_OFF: usize = MAX_CONCURRENT_SLOTS * 16;
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
             let ple_states: Vec<u64> = if ple_active {
                 rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect()
@@ -32792,6 +33529,34 @@ mod cuda_engine {
             };
             let ple_ptrs_indirect = !ple_states.is_empty()
                 && self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some();
+            let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0);
+            let v25_loaded = self.kernels.v25_loaded();
+            let can_v25_plain_attn = self.v25_plain_attn_enabled
+                && v25_loaded[V25_FULL_ATTN_PREP]
+                && v25_loaded[V25_FULL_ATTN_VERIFY];
+            let max_splits_fit = if can_v25_plain_attn
+                && self.kernels.full_attn_splitkv_reduce_fp16_d256.is_some()
+                && let Some(ref sp) = pool.spec
+            {
+                let out_b = sp.dflash2_splitkv_out.bytes();
+                let ml_b = sp.dflash2_splitkv_m.bytes();
+                [8usize, 4, 2, 1]
+                    .into_iter()
+                    .find(|&s| s == 1 || verify_split_partials_fit(c, out_b, ml_b, s))
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            let plain_attn_splits = if can_v25_plain_attn {
+                choose_paged_decode_splits(
+                    c,
+                    max_kv_len,
+                    self.hardware_profile.sm_count,
+                    max_splits_fit,
+                )
+            } else {
+                0
+            };
             {
                 let ctrl = pool.step_ctrl_pinned.as_mut_slice();
                 for (i, r) in rows.iter().enumerate() {
@@ -32801,6 +33566,8 @@ mod cuda_engine {
                         .copy_from_slice(&r.rope_pos.to_le_bytes());
                     ctrl[LENS_OFF + i * 4..LENS_OFF + (i + 1) * 4]
                         .copy_from_slice(&(r.kv_len as i32).to_le_bytes());
+                    ctrl[BASE_LENS_OFF + i * 4..BASE_LENS_OFF + (i + 1) * 4]
+                        .copy_from_slice(&(r.kv_len.saturating_sub(1) as i32).to_le_bytes());
                 }
                 if ple_ptrs_indirect {
                     for (i, &ptr) in ple_states.iter().enumerate() {
@@ -32827,6 +33594,13 @@ mod cuda_engine {
                 &ctrl[LENS_OFF..LENS_OFF + c * 4],
                 stream,
             )?;
+            if plain_attn_splits >= 1 {
+                self.mem_ops.memcpy_htod_async(
+                    pool.base_seq_lens.device_ptr(),
+                    &ctrl[BASE_LENS_OFF..BASE_LENS_OFF + c * 4],
+                    stream,
+                )?;
+            }
             if ple_active {
                 let histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
                 if let Some(ref rt) = self.ssd_engram {
@@ -32847,28 +33621,36 @@ mod cuda_engine {
             }
 
             // 4. + 5. Embedding, 40 layers at B = C, final HC mix: one graph launch per step once
-            // bucket `C` is captured, eager otherwise.
+            // `(bucket, plain_attn_splits)` is captured, eager otherwise.
             let final_x_fp16 = match concurrent_graph_bucket(
                 c,
                 self.use_cuda_graphs,
                 self.concurrent_graphs_env,
             ) {
-                Some(bucket) if !pool.graph_failed.contains(&bucket) => {
+                Some(bucket) if !pool.graph_failed.contains(&(bucket, plain_attn_splits)) => {
+                    let gkey = (bucket, plain_attn_splits);
                     let reusable = pool
                         .decode_graphs
-                        .get(&bucket)
+                        .get(&gkey)
                         .is_some_and(|g| {
                             concurrent_graph_reusable(&g.ple_states, &ple_states, ple_ptrs_indirect)
                         });
                     if !reusable {
-                        pool.decode_graphs.remove(&bucket);
+                        pool.decode_graphs.remove(&gkey);
                         self.backend.begin_graph_capture()?;
-                        let captured = self.launch_concurrent_forward(pool, c, &ple_states);
+                        let captured = self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits);
                         let graph = self.backend.end_graph_capture();
                         match (captured, graph) {
                             (Ok(final_x_fp16), Ok(graph)) => {
+                                if let Some(evicted) = lru_touch_decode_graph_key(
+                                    &mut pool.decode_graph_lru,
+                                    gkey,
+                                    MAX_CONCURRENT_DECODE_GRAPHS,
+                                ) {
+                                    pool.decode_graphs.remove(&evicted);
+                                }
                                 pool.decode_graphs.insert(
-                                    bucket,
+                                    gkey,
                                     ConcurrentDecodeGraph {
                                         graph,
                                         ple_states: ple_states.clone(),
@@ -32879,24 +33661,33 @@ mod cuda_engine {
                             (cap, graph) => {
                                 warn!(
                                     c,
+                                    plain_attn_splits,
                                     capture = ?cap.err(),
                                     instantiate = ?graph.err(),
                                     "concurrent decode graph capture failed; bucket stays eager"
                                 );
-                                pool.graph_failed.insert(bucket);
+                                pool.graph_failed.insert(gkey);
                             }
                         }
+                    } else {
+                        let _ = lru_touch_decode_graph_key(
+                            &mut pool.decode_graph_lru,
+                            gkey,
+                            MAX_CONCURRENT_DECODE_GRAPHS,
+                        );
                     }
-                    if let Some(g) = pool.decode_graphs.get(&bucket) {
+                    if let Some(g) = pool.decode_graphs.get(&gkey) {
                         g.graph.launch_on(&self.backend)?;
                         g.final_x_fp16
                     } else {
-                        self.launch_concurrent_forward(pool, c, &ple_states)?
+                        self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?
                     }
                 }
-                _ => self.launch_concurrent_forward(pool, c, &ple_states)?,
+                _ => self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?,
             };
-            self.ingest_concurrent_ring_rows(pool, rows)?;
+            if !skip_ring_ingest {
+                self.ingest_concurrent_ring_rows(pool, rows)?;
+            }
 
             // 6. Fused NVFP4 lm_head top-32 per <= 8-row chunk (eager: the chunks reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
@@ -33240,25 +34031,71 @@ mod cuda_engine {
         /// transition, so a concurrent batch gets the whole L2 (the window pins memory only the
         /// single-stream decode reads). Best effort: a failed reset only costs L2 hit rate.
         fn release_single_stream_l2_persist(&mut self) {
-            if l2_persist_transition(self.l2_persist_active, self.ssm_l2_pinned_at_boot, true) == Some(false) {
+            let any_pinned = self.ssm_l2_pinned_at_boot || self.hc_l2_pinned_at_boot;
+            if l2_persist_transition(self.l2_persist_active, any_pinned, true) == Some(false) {
                 if let Err(err) = self.backend.reset_stream_l2_persist_window() {
-                    warn!(error = %err, "failed to release the SSM persisting L2 window");
+                    warn!(error = %err, "failed to release the single-stream L2 persisting window");
                 }
                 self.l2_persist_active = false;
             }
         }
 
-        /// Re-pins `ssm_pool_dual` in the persisting L2 window when single-stream decode resumes
-        /// after a concurrent batch released it.
+        /// Trims Linux page cache for Engram shards during continuous batching whenever the
+        /// emitted-token interval is reached or the slow ECU supervisor signals memory pressure.
+        fn maybe_trim_concurrent_engram(&mut self, emitted_tokens: usize) {
+            self.concurrent_engram_tokens_since_trim = self
+                .concurrent_engram_tokens_since_trim
+                .saturating_add(emitted_tokens);
+            let ecu_trim = self.ecu_supervisor.snapshot().request_page_cache_trim;
+            let ecu_trim_due = ecu_trim
+                && self
+                    .last_ecu_engram_trim
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+            if ecu_trim_due {
+                self.concurrent_engram_tokens_since_trim = 0;
+                self.last_ecu_engram_trim = Some(Instant::now());
+                if let Some(ref rt) = self.ssd_engram {
+                    let _ = rt.maybe_trim_page_cache(EngramCachePolicy::TrimHostRss);
+                }
+            } else if self.concurrent_engram_tokens_since_trim >= ENGRAM_TRIM_INTERVAL {
+                self.concurrent_engram_tokens_since_trim = 0;
+                if let Some(ref rt) = self.ssd_engram {
+                    let _ = rt.maybe_trim_page_cache(self.engram_cache_policy);
+                }
+            }
+        }
+
+        /// Re-pins the single-stream L2 persisting window (`ssm_pool_dual` on high-L2 discrete
+        /// GPUs, or `8 MiB` `hc_streams` on GB10) when single-stream decode resumes. Discrete GPUs
+        /// restore immediately; unified-memory ECU mode applies a 32-step single-stream dwell so
+        /// brief concurrency gaps do not thrash L2 policies.
         fn restore_single_stream_l2_persist(&mut self) {
-            if l2_persist_transition(self.l2_persist_active, self.ssm_l2_pinned_at_boot, false) == Some(true) {
-                match self.backend.set_stream_l2_persist_window(
-                    self.ssm_pool_dual.device_ptr(),
-                    self.ssm_pool_dual.bytes(),
-                    1.0,
-                ) {
+            if self.hardware_profile.unified_memory
+                && self.sched_mode == crate::adaptive_ecu::SchedMode::EcuAdaptive
+                && !self.ecu_timers.should_repin_single_stream_l2(1)
+            {
+                return;
+            }
+            let any_pinned = self.ssm_l2_pinned_at_boot || self.hc_l2_pinned_at_boot;
+            if l2_persist_transition(self.l2_persist_active, any_pinned, false) == Some(true) {
+                let res = if self.ssm_l2_pinned_at_boot {
+                    self.backend.set_stream_l2_persist_window(
+                        self.ssm_pool_dual.device_ptr(),
+                        self.ssm_pool_dual.bytes(),
+                        1.0,
+                    )
+                } else {
+                    let l2_win = L2PersistenceWindow::for_profile(
+                        &self.hardware_profile,
+                        self.scratch.hc_streams.device_ptr(),
+                        8 * 1024 * 1024,
+                        1.0,
+                    );
+                    self.backend.set_stream_l2_window(l2_win).map(|_| ())
+                };
+                match res {
                     Ok(()) => self.l2_persist_active = true,
-                    Err(err) => warn!(error = %err, "failed to re-pin the SSM persisting L2 window"),
+                    Err(err) => warn!(error = %err, "failed to re-pin the single-stream L2 persisting window"),
                 }
             }
         }
@@ -35711,11 +36548,11 @@ mod cuda_engine {
                     }
                     let misses = fill_hits_from_hot_engram_cache(hot, &keys[..b], out);
                     if !misses.is_empty() {
-                        let need_net_io = need_network_engram_io(
-                            self.engram_on_network_fs,
-                            self.engram_warm_done.load(std::sync::atomic::Ordering::Acquire),
-                        );
-                        if need_net_io {
+                        let warm_done = self.engram_warm_done.load(std::sync::atomic::Ordering::Acquire);
+                        let need_net_io = need_network_engram_io(self.engram_on_network_fs, warm_done);
+                        // Always batch-prefetch cold NVMe or network misses via WILLNEED before
+                        // faulting pages so local NVMe never serializes 128 cold 4 KiB reads.
+                        if need_net_io || !warm_done {
                             let mut miss_buf: [&[i32]; MAX_DECODE_BATCH] = [&[]; MAX_DECODE_BATCH];
                             for (slot, &(t, _)) in miss_buf.iter_mut().zip(&misses) {
                                 *slot = histories[t];
@@ -35890,6 +36727,10 @@ mod cuda_engine {
             engram_prefix_len: usize,
             out_mode: DecodeOutputMode,
         ) -> Result<u64> {
+            self.ecu_timers.record_single_stream_step();
+            if !self.l2_persist_active && self.ecu_timers.should_repin_single_stream_l2(1) {
+                self.restore_single_stream_l2_persist();
+            }
             let b = tokens.len();
             let want_gpu_output = out_mode != DecodeOutputMode::LogitsOnly;
             let mode = plan_decode_graph_mode(
@@ -36129,6 +36970,12 @@ mod cuda_engine {
                     if !misses.is_empty() {
                         let miss_histories: Vec<&[i32]> =
                             misses.iter().map(|&(t, _)| histories[t]).collect();
+                        if !self.engram_warm_done.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = rt.prefetch_for_tokens_with_policy(
+                                &miss_histories,
+                                EngramCachePolicy::TrimHostRss,
+                            );
+                        }
                         let mut miss_rows = vec![0u8; misses.len() * HIDDEN_SIZE];
                         let _ = rt.lookup_batch_fp8(&miss_histories, &mut miss_rows);
                         for (i, &(t, key)) in misses.iter().enumerate() {
@@ -42567,7 +43414,7 @@ mod tests {
         let gb10 = cfg.resolve_runtime_settings(&HardwareProfile::gb10_spark());
         assert_eq!(gb10.kv_cache_dtype, KvCacheDType::BF16);
         // GB10 unified memory keeps its 256-token default even with 121 GiB.
-        assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::gb10_spark(), 121 << 30), 256);
+        assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::gb10_spark(), 121 << 30), 2048);
         assert!(gb10.use_cuda_graphs);
         assert!(!gb10.pin_ssm_in_l2);
         assert_eq!(gb10.engram_cache_policy, EngramCachePolicy::TrimHostRss);
@@ -43037,7 +43884,7 @@ mod tests {
         assert_eq!(sm120_gemv_split_k(256, 4096), 4);
         assert_eq!(sm120_gemv_split_k(256, 8192), 4);
 
-        // PDL is enabled exclusively on sm_120a (RTX 5090).
+        // PDL is enabled exclusively on sm_120a (RTX 5090); GB10 sm_121a regressed -7.7% at C=1.
         assert!(should_enable_pdl(&HardwareProfile::rtx_5090()));
         assert!(!should_enable_pdl(&HardwareProfile::gb10_spark()));
 
@@ -44105,6 +44952,13 @@ mod tests {
             resolve_engram_cache_policy(
                 &HardwareProfile::gb10_spark(),
                 Some(128 * 1024 * 1024 * 1024)
+            ),
+            EngramCachePolicy::RetainInHostRam
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(
+                &HardwareProfile::gb10_spark(),
+                Some(64 * 1024 * 1024 * 1024)
             ),
             EngramCachePolicy::TrimHostRss
         );
@@ -51069,9 +51923,10 @@ mod tests {
         assert!(resolve_use_sm120(false, 188, false), "RTX PRO 6000");
         assert!(resolve_use_sm120(false, 96, false));
         assert!(!resolve_use_sm120(false, 95, false));
-        assert!(!resolve_use_sm120(true, 48, false), "GB10 Spark stays on sm_121");
-        assert!(!resolve_use_sm120(true, 170, false), "unified memory never auto-selects");
-        assert!(resolve_use_sm120(true, 48, true), "QWEN4_FORCE_SM120=1 forces it");
+        assert!(resolve_use_sm120(true, 48, false), "GB10 Spark (48 SMs) auto-enables sm_120/121 kernels");
+        assert!(!resolve_use_sm120(true, 24, false), "small unified iGPU stays off without force");
+        assert!(resolve_use_sm120(true, 170, false), "large unified GPU auto-enables");
+        assert!(resolve_use_sm120(true, 24, true), "QWEN4_FORCE_SM120=1 forces it");
         assert!(resolve_use_sm120(false, 20, true));
     }
 
@@ -51628,6 +52483,16 @@ mod tests {
         assert_eq!(resolve_w4a4_prefill_min_b(None, false, 48), DEFAULT_W4A4_PREFILL_MIN_B, "GB10");
         assert_eq!(resolve_w4a4_prefill_min_b(Some(1024), true, 170), 1024);
         assert_eq!(resolve_w4a4_prefill_min_b(Some(0), true, 170), 0);
+        // Hardware-aware W4A4 threshold: GB10 unified memory uses native FP4 Tensor Cores at B>=16,
+        // while discrete RTX 5090 / RTX PRO 6000 stay strictly at 512.
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(None, true, 48, true), W4A4_UMA_GB10_MIN_B);
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(None, true, 170, false), 512);
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(None, true, 188, false), 512);
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(Some(64), true, 48, true), 64);
+        // Hardware-aware HotEngramFp8Cache: enabled on GB10 unified memory; discrete NVMe TrimHostRss off.
+        assert!(should_alloc_hot_engram_cache_for_hw(None, false, EngramCachePolicy::TrimHostRss, true));
+        assert!(!should_alloc_hot_engram_cache_for_hw(None, false, EngramCachePolicy::TrimHostRss, false));
+        assert!(!should_alloc_hot_engram_cache_for_hw(Some(false), false, EngramCachePolicy::TrimHostRss, true));
         let k = Wave3cKnobs::from_lookup(|key| (key == "QWEN4_W4A4_PREFILL_MIN_B").then(|| "256".to_string()));
         assert_eq!(k.w4a4_prefill_min_b, Some(256));
     }
@@ -53854,6 +54719,324 @@ mod tests {
     }
 
     #[test]
+    fn spark_rank1_uma_effective_free_vram_recovers_reclaimable_page_cache() {
+        let gib = 1024 * 1024 * 1024usize;
+        // Discrete GPU ignores host MemAvailable and trusts cuMemGetInfo.
+        assert_eq!(
+            uma_effective_free_vram_bytes(false, 2 * gib, Some(90 * gib), None),
+            2 * gib
+        );
+        // Unified-memory Spark recovers MemAvailable minus 8 GiB OS reserve when page cache
+        // depresses cuMemGetInfo below 3 GiB (the live spark-0799 49,152 -> 2,225 collapse).
+        assert_eq!(
+            uma_effective_free_vram_bytes(true, 2 * gib, Some(80 * gib), None),
+            72 * gib
+        );
+        // Respects finite cgroup v2 memory limit when tighter than host MemAvailable.
+        assert_eq!(
+            uma_effective_free_vram_bytes(true, 2 * gib, Some(80 * gib), Some(40 * gib)),
+            32 * gib
+        );
+        // Never drops below cuda_free when OS reserve exceeds MemAvailable.
+        assert_eq!(
+            uma_effective_free_vram_bytes(true, 5 * gib, Some(6 * gib), None),
+            5 * gib
+        );
+    }
+
+    #[test]
+    fn spark_rank2_uma_slot_spec_tracker_uses_higher_breakeven_and_single_reprobe() {
+        // Discrete GPU preserves Wave 9 thresholds (2.0 at C>=16).
+        assert_eq!(SlotSpecTracker::breakeven_emit_for_hardware(16, false), 2.0);
+        // Spark unified memory (273 GB/s) requires >=3.4 at C=8 and >=3.5 at C>=16.
+        assert!(SlotSpecTracker::breakeven_emit_for_hardware(8, true) >= 3.4);
+        assert!(SlotSpecTracker::breakeven_emit_for_hardware(16, true) >= 3.5);
+        assert!(SlotSpecTracker::breakeven_emit_for_hardware(32, true) >= 3.5);
+
+        let mut tracker = SlotSpecTracker::default();
+        // Prose emitting 2 tokens/round at C=16 must enter cooldown on Spark unified memory.
+        for _ in 0..SLOT_SPEC_WARMUP_ROUNDS {
+            tracker.record_spec_round_for_hw(2, 16, true);
+        }
+        assert!(!tracker.allow_spec(16));
+        assert_eq!(tracker.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
+
+        // After UMA cooldown expires, it allows ONE re-probe round (not 3 blind warmup rounds!)
+        // and immediately re-enters cooldown if that single probe still emits 2 tokens.
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS_UMA {
+            tracker.record_plain_tick_for_hw(true);
+        }
+        assert!(tracker.allow_spec(16));
+        tracker.record_spec_round_for_hw(2, 16, true);
+        assert!(
+            !tracker.allow_spec(16),
+            "single low-acceptance re-probe on UMA must immediately re-enter cooldown"
+        );
+        // Skipping parasitic plain-tick DFlash2 ring ingest activates only on unified memory
+        // when every slot in the plain step is in low-acceptance cooldown.
+        assert!(should_skip_plain_ring_ingest(true, true));
+        assert!(!should_skip_plain_ring_ingest(true, false));
+        assert!(!should_skip_plain_ring_ingest(false, true));
+    }
+
+    #[test]
+    fn v2_scheduler_active_prefill_chunk_and_srp_fairness_with_aging() {
+        // Idle gets full chunk on both Spark (2048) and 5090 (1024).
+        assert_eq!(resolve_active_prefill_chunk(0, 2048, true, None), 2048);
+        assert_eq!(resolve_active_prefill_chunk(0, 1024, false, None), 1024);
+        // Active decode uses 256-token tail-safe chunks on Spark unified memory and 1024 on discrete.
+        assert_eq!(resolve_active_prefill_chunk(4, 2048, true, None), 256);
+        assert_eq!(resolve_active_prefill_chunk(4, 1024, false, None), 1024);
+        assert_eq!(resolve_active_prefill_chunk(4, 2048, true, Some(512)), 512);
+
+        // Shortest-Remaining-Prefill picks short Interactive prompt ahead of huge waiting Interactive
+        // prompt, until the huge prompt ages past 1,500 ms (anti-starvation).
+        let mk_job = |id: u64, prompt_len: usize| ConcurrentJob {
+            job_id: id,
+            input: GenerateInput {
+                prompt_tokens: vec![1; prompt_len],
+                pos_t: vec![0; prompt_len],
+                pos_h: vec![0; prompt_len],
+                pos_w: vec![0; prompt_len],
+                images: Vec::new(),
+                max_tokens: 32,
+                sampling: SamplingParams::default(),
+                tool_hint: None,
+                json_lookahead: None,
+                json_schema: None,
+            },
+            ext: GenerateRequestExt::default(),
+            on_token: Box::new(|_, _| true),
+            on_done: Box::new(|_| {}),
+        };
+        let mut q = std::collections::VecDeque::from([mk_job(1, 3500), mk_job(2, 48)]);
+        let mut waited = std::collections::HashMap::new();
+        waited.insert(1u64, 0.0);
+        waited.insert(2u64, 100.0);
+        // At now=500ms, huge job #1 waited only 500ms < 1500ms, so short job #2 goes first.
+        let picked = take_next_concurrent_job_fair(&mut q, 256, &waited, 500.0).expect("job");
+        assert_eq!(picked.job_id, 2);
+
+        // At now=2000ms, huge job #1 waited 2000ms >= 1500ms, so aging promotes it ahead of short job #3.
+        q.push_back(mk_job(3, 48));
+        waited.insert(3u64, 1900.0);
+        let picked_aged = take_next_concurrent_job_fair(&mut q, 256, &waited, 2000.0).expect("job");
+        assert_eq!(picked_aged.job_id, 1);
+    }
+
+    #[test]
+    fn v4_paged_decode_splits_parametric_across_blackwell() {
+        // Short contexts skip split-K reduce overhead (still get 8:1 GQA sharing + FP16 TC).
+        assert_eq!(choose_paged_decode_splits(4, 256, 48, 8), 1);
+        assert_eq!(choose_paged_decode_splits(8, 511, 170, 8), 1);
+        // GB10 Spark (48 SMs): 2 * C * splits >= 48 so all 48 SMs stay busy without wasted reduce.
+        assert_eq!(choose_paged_decode_splits(1, 8192, 48, 8), 8);
+        assert_eq!(choose_paged_decode_splits(4, 8192, 48, 8), 8);
+        assert_eq!(choose_paged_decode_splits(8, 8192, 48, 8), 4);
+        assert_eq!(choose_paged_decode_splits(16, 8192, 48, 8), 2);
+        assert_eq!(choose_paged_decode_splits(32, 8192, 48, 8), 1);
+        // RTX 5090 (170 SMs): saturates wider SM grid.
+        assert_eq!(choose_paged_decode_splits(8, 8192, 170, 8), 8);
+        assert_eq!(choose_paged_decode_splits(16, 8192, 170, 8), 8);
+        assert_eq!(choose_paged_decode_splits(32, 8192, 170, 8), 4);
+        // Respects partial-buffer fit cap and minimum 256 tokens per split.
+        assert_eq!(choose_paged_decode_splits(4, 8192, 48, 2), 2);
+        assert_eq!(choose_paged_decode_splits(4, 600, 48, 8), 2);
+    }
+
+    #[test]
+    fn v4_slot_spec_tracker_uses_live_online_breakeven() {
+        // Under W4A4 M64 at C=16, measured T_verify / T_plain is ~1.9, so avg_emit=2.5 MUST stay
+        // in speculative decode instead of cooling down against the stale pre-W4A4 3.5 constant.
+        let mut tracker = SlotSpecTracker::default();
+        for _ in 0..4 {
+            tracker.record_spec_round_with_breakeven(3, 16, 1.9, true);
+        }
+        assert!(tracker.allow_spec(16));
+
+        // At C=8 where plain uses DirectL2Batched (breakeven ~3.2), avg_emit=2.5 MUST cool down.
+        let mut t8 = SlotSpecTracker::default();
+        for _ in 0..3 {
+            t8.record_spec_round_with_breakeven(2, 8, 3.2, true);
+        }
+        assert!(!t8.allow_spec(8));
+        assert_eq!(t8.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
+    }
+
+    #[test]
+    fn v4_v30_lmhead_defaults_on_only_for_uma() {
+        let all = [true; 12];
+        // GB10 unified memory defaults V30 64-row LM head ON (halves 286 MB vocab rereads on 237 GB/s bus).
+        let uma = V30Switches::resolve_for_hardware(|_| None, all, true, true, true);
+        assert!(uma.lmhead);
+        assert!(!uma.moe_m16);
+        assert!(!uma.gdn_2warp);
+        // Env opt-out still works on UMA.
+        let uma_off = V30Switches::resolve_for_hardware(
+            |k| (k == "QWEN4_V30_LMHEAD").then(|| "0".to_string()),
+            all,
+            true,
+            true,
+            true,
+        );
+        assert!(!uma_off.lmhead);
+        // Discrete RTX 5090 / RTX PRO 6000 keeps V29 default (V30 opt-in only).
+        let discrete = V30Switches::resolve_for_hardware(|_| None, all, true, true, false);
+        assert!(!discrete.lmhead);
+    }
+
+    #[test]
+    fn v4_tail_admit_cap_and_chunked_prefill_cadence() {
+        // Unified memory ramps quickly for decoding 1..3, then caps to 1 admit/tick at >=4 to
+        // bound ramp p99 ITL without slowing initial burst fill.
+        assert_eq!(resolve_max_new_admits_per_tick(0, true), usize::MAX);
+        assert_eq!(resolve_max_new_admits_per_tick(1, true), 4);
+        assert_eq!(resolve_max_new_admits_per_tick(3, true), 4);
+        assert_eq!(resolve_max_new_admits_per_tick(4, true), 1);
+        assert_eq!(resolve_max_new_admits_per_tick(16, true), 1);
+        // Discrete GPUs keep full token-budget admission.
+        assert_eq!(resolve_max_new_admits_per_tick(8, false), usize::MAX);
+
+        // Adaptive chunked-prefill cadence on UMA with anti-starvation aging:
+        // Idle -> full 2048-tok chunk, 1:1.
+        assert_eq!(resolve_chunked_prefill_cadence(0, 0, 2048, true, 0.0, None), (2048, 1));
+        // Lone long prompt arriving into active short decode streams -> 128-tok chunk every 20 decode ticks (<=20% ITL rise).
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 1000.0, None), (128, 20));
+        // Aging prevents starvation: steps up at 5 s -> (256, 4) and at 10 s -> (512, 1).
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 5500.0, None), (256, 4));
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 10_500.0, None), (512, 1));
+        // Multi-long-prompt batch (like 4-tool agentic concurrency) -> 1024-tok chunk 1:1 for fast TTFT!
+        assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (1024, 1));
+        // Discrete GPU unchanged.
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 1024, false, 0.0, None), (1024, 1));
+    }
+
+    #[test]
+    fn v6_opus_review_gates_lru_and_v25_k1_vs_v13_numerical_parity() {
+        // 1. Hardware gate for V25 plain attention: default ON on UMA, opt-in on discrete GPUs.
+        assert!(resolve_v25_plain_attn_for_hw(true, true, None));
+        assert!(!resolve_v25_plain_attn_for_hw(true, true, Some("0")));
+        assert!(!resolve_v25_plain_attn_for_hw(true, false, None));
+        assert!(resolve_v25_plain_attn_for_hw(true, false, Some("1")));
+        assert!(!resolve_v25_plain_attn_for_hw(false, true, Some("1")));
+
+        // 2. Bounded decode graph LRU cache evicts oldest key at capacity (prevents 32 GB OOM).
+        let mut lru = std::collections::VecDeque::new();
+        assert_eq!(lru_touch_decode_graph_key(&mut lru, (4usize, 1usize), 2), None);
+        assert_eq!(lru_touch_decode_graph_key(&mut lru, (8, 4), 2), None);
+        // Touching (4, 1) refreshes it so (8, 4) becomes LRU and is evicted next.
+        assert_eq!(lru_touch_decode_graph_key(&mut lru, (4, 1), 2), None);
+        assert_eq!(lru_touch_decode_graph_key(&mut lru, (16, 2), 2), Some((8, 4)));
+
+        // 3. Exact CPU-reference numerical parity between V13 scalar paged decode (16 Q heads,
+        //    8:1 GQA, `len = base_len + 1`) and V25 GQA-8 Split-K at `K = 1` (`splits = 1` & `4`).
+        let kv_len = 73usize;
+        let base_len = kv_len - 1;
+        let head_dim = 16usize; // representative subspace matching exact online softmax math
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut q = vec![0.0f32; 16 * head_dim];
+        let mut gate = vec![0.0f32; 16 * head_dim];
+        let mut k = vec![0.0f32; kv_len * 2 * head_dim];
+        let mut v = vec![0.0f32; kv_len * 2 * head_dim];
+        for (i, x) in q.iter_mut().enumerate() {
+            *x = (((i * 37 + 13) % 97) as f32 - 48.0) * 0.02 * scale;
+        }
+        for (i, x) in gate.iter_mut().enumerate() {
+            *x = (((i * 19 + 7) % 53) as f32 - 26.0) * 0.05;
+        }
+        for (i, x) in k.iter_mut().enumerate() {
+            *x = (((i * 29 + 5) % 89) as f32 - 44.0) * 0.03;
+        }
+        for (i, x) in v.iter_mut().enumerate() {
+            *x = (((i * 41 + 11) % 83) as f32 - 41.0) * 0.03;
+        }
+        let sigmoid = |x: f32| 1.0f32 / (1.0f32 + (-x).exp());
+
+        // V13 scalar reference over 0..kv_len per query head.
+        let mut out_v13 = vec![0.0f32; 16 * head_dim];
+        for qh in 0..16 {
+            let kvh = qh >> 3;
+            let mut m = f32::NEG_INFINITY;
+            let mut l = 0.0f32;
+            let mut o = vec![0.0f32; head_dim];
+            for kp in 0..kv_len {
+                let mut dot = 0.0f32;
+                for d in 0..head_dim {
+                    dot += q[qh * head_dim + d] * k[(kp * 2 + kvh) * head_dim + d];
+                }
+                let new_m = if l > 0.0 { m.max(dot) } else { dot };
+                let e_old = if l > 0.0 { (m - new_m).exp() } else { 0.0 };
+                let e_cur = (dot - new_m).exp();
+                for d in 0..head_dim {
+                    o[d] = o[d] * e_old + e_cur * v[(kp * 2 + kvh) * head_dim + d];
+                }
+                l = l * e_old + e_cur;
+                m = new_m;
+            }
+            for d in 0..head_dim {
+                out_v13[qh * head_dim + d] = (o[d] / l) * sigmoid(gate[qh * head_dim + d]);
+            }
+        }
+
+        // V25 GQA-8 Split-K reference with `K = 1`, `max_kv_len = base_len + 1`, `splits = 4`.
+        let splits = 4usize;
+        let max_kv_len = base_len + 1;
+        assert_eq!(max_kv_len, kv_len);
+        let mut max_err = 0.0f32;
+        for kvh in 0..2 {
+            let mut part_m = [[f32::NEG_INFINITY; 4]; 8];
+            let mut part_l = [[0.0f32; 4]; 8];
+            let mut part_o = vec![vec![vec![0.0f32; head_dim]; splits]; 8];
+            for sp in 0..splits {
+                let kp_start = (max_kv_len * sp) / splits;
+                let kp_end = (max_kv_len * (sp + 1)) / splits;
+                for g in 0..8 {
+                    let qh = kvh * 8 + g;
+                    let mut m = f32::NEG_INFINITY;
+                    let mut l = 0.0f32;
+                    for kp in kp_start..kp_end {
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += q[qh * head_dim + d] * k[(kp * 2 + kvh) * head_dim + d];
+                        }
+                        let new_m = if l > 0.0 { m.max(dot) } else { dot };
+                        let e_old = if l > 0.0 { (m - new_m).exp() } else { 0.0 };
+                        let e_cur = (dot - new_m).exp();
+                        for d in 0..head_dim {
+                            part_o[g][sp][d] =
+                                part_o[g][sp][d] * e_old + e_cur * v[(kp * 2 + kvh) * head_dim + d];
+                        }
+                        l = l * e_old + e_cur;
+                        m = new_m;
+                    }
+                    part_m[g][sp] = m;
+                    part_l[g][sp] = l;
+                }
+            }
+            for g in 0..8 {
+                let qh = kvh * 8 + g;
+                let gm = part_m[g].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut gl = 0.0f32;
+                let mut go = vec![0.0f32; head_dim];
+                for sp in 0..splits {
+                    if part_l[g][sp] > 0.0 {
+                        let w = (part_m[g][sp] - gm).exp();
+                        gl += part_l[g][sp] * w;
+                        for d in 0..head_dim {
+                            go[d] += part_o[g][sp][d] * w;
+                        }
+                    }
+                }
+                for d in 0..head_dim {
+                    let got = (go[d] / gl) * sigmoid(gate[qh * head_dim + d]);
+                    max_err = max_err.max((got - out_v13[qh * head_dim + d]).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-5, "V25 K=1 Split-K must match V13 scalar within 1e-5, got {max_err}");
+    }
+
+    #[test]
     fn lever1_adaptive_spec_k_respects_override_and_concurrency_cap() {
         // Default C>=8 cap keeps verify rows compact (K=8) when max_k_override is None.
         assert_eq!(select_adaptive_spec_k(&[11; 32], 4096, 32, 16, None), 8);
@@ -53950,6 +55133,16 @@ mod tests {
         // Explicit env override still works.
         assert_eq!(resolve_w4a4_prefill_min_b(Some(1024), true, 170), 1024);
         assert_eq!(resolve_w4a4_prefill_min_b(Some(0), true, 170), 0);
+        // Hardware-aware W4A4 threshold: GB10 unified memory uses native FP4 Tensor Cores at B>=16,
+        // while discrete RTX 5090 / RTX PRO 6000 stay strictly at 512.
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(None, true, 48, true), W4A4_UMA_GB10_MIN_B);
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(None, true, 170, false), 512);
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(None, true, 188, false), 512);
+        assert_eq!(resolve_w4a4_prefill_min_b_for_hw(Some(64), true, 48, true), 64);
+        // Hardware-aware HotEngramFp8Cache: enabled on GB10 unified memory; discrete NVMe TrimHostRss off.
+        assert!(should_alloc_hot_engram_cache_for_hw(None, false, EngramCachePolicy::TrimHostRss, true));
+        assert!(!should_alloc_hot_engram_cache_for_hw(None, false, EngramCachePolicy::TrimHostRss, false));
+        assert!(!should_alloc_hot_engram_cache_for_hw(Some(false), false, EngramCachePolicy::TrimHostRss, true));
     }
 
     #[test]
@@ -54154,10 +55347,12 @@ mod tests {
             make_job(1, 128, 12, SlotPriority::Interactive, Arc::clone(&done)),
             make_job(2, 128, 12, SlotPriority::Interactive, Arc::clone(&done)),
         ];
-        // Poll 1: a 3,200-token Background job arrives (needs 3-4 chunks at 1,024 tokens/chunk).
-        // After decode ticks lower stall share and chunk 0 runs, Interactive job 4 arrives mid-prefill!
+        // Poll 1: a 3,200-token Background job arrives (needs 3-4 chunks at 1,024 tokens/chunk),
+        // followed by None to end the burst, then two quiet ticks so chunk 0 starts before
+        // Interactive job 4 arrives mid-prefill!
         let mut arrivals: std::collections::VecDeque<Option<ConcurrentJob>> = [
             Some(make_job(3, 3200, 3, SlotPriority::Background, Arc::clone(&done))),
+            None,
             None,
             None,
             Some(make_job(4, 256, 2, SlotPriority::Interactive, Arc::clone(&done))),

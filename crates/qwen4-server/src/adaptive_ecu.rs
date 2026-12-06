@@ -1,0 +1,1004 @@
+//! Two-tier hierarchical Engine Control Unit (ECU) and request-aware adaptive scheduler.
+//!
+//! All policy thresholds derive parametrically from startup-probed [`HardwareProfile`] fields
+//! (`sm_count`, `l2_bytes`, `mem_bw_gbps`, `unified_memory`, `target_arch`) so one implementation
+//! adapts across NVIDIA Blackwell GPUs (`sm_121a` GB10 Spark, `sm_120a` RTX 5090 / RTX PRO 6000,
+//! and future `sm_100a` B200/B300) without hardcoded per-card magic numbers. Per-arch gates are
+//! used only where hardware capabilities genuinely differ (unified vs discrete memory, PDL,
+//! Green Context SM splitting, and host-DDR5 swap).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use qwen4_core::HardwareProfile;
+
+/// Number of routed MoE experts per layer in Qwen4-35B-A3B.
+pub const MOE_NUM_EXPERTS: f64 = 256.0;
+/// Active routed experts selected per token.
+pub const MOE_TOP_K: f64 = 8.0;
+/// Total routed NVFP4 expert weight bytes across all 40 layers (~18.1 GB).
+pub const MOE_TOTAL_EXPERT_BYTES: f64 = 18.1e9;
+/// Minimum dwell duration in seconds between slow-loop memory pressure transitions.
+pub const ECU_PRESSURE_DWELL_SECS: u64 = 2;
+/// Minimum dwell steps at `C == 1` before re-pinning the single-stream L2 persisting window.
+pub const ECU_L2_REPIN_DWELL_STEPS: u32 = 32;
+/// Hysteresis margin around online speculative breakeven `e*` (`+-10%` Schmitt trigger).
+pub const SPEC_SCHMITT_HYSTERESIS: f32 = 0.10;
+
+/// Selectable scheduling mode for controlled A/B benchmarking (`QWEN4_SCHED_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchedMode {
+    /// Legacy Wave 9 fixed-threshold adaptive scheduler (baseline control).
+    Wave9,
+    /// Fixed always-plain concurrent decode (`C >= 2`; single-stream spec unchanged).
+    AlwaysPlain,
+    /// Fixed always-speculative concurrent decode (diagnostic upper-bound for structured JSON).
+    AlwaysSpec,
+    /// Unified online-`e*` Schmitt-trigger + ECU byte-ledger adaptive scheduler (default).
+    #[default]
+    EcuAdaptive,
+}
+
+impl SchedMode {
+    /// Parses `QWEN4_SCHED_MODE` (`wave9`, `plain`, `always-spec`, `ecu-adaptive`).
+    pub fn from_env_str(raw: Option<&str>) -> Self {
+        Self::resolve_for_hardware(raw, true)
+    }
+
+    /// Resolves `QWEN4_SCHED_MODE` with hardware-safe default:
+    /// - Explicit env override always wins (`wave9`, `plain`, `always-spec`, `ecu-adaptive`).
+    /// - When unset: defaults to `EcuAdaptive` on unified-memory GPUs (`sm_121a` GB10 Spark)
+    ///   and preserves `Wave9` on discrete GPUs (`!unified_memory`) until benchmarked there.
+    pub fn resolve_for_hardware(raw: Option<&str>, unified_memory: bool) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("wave9" | "legacy") => Self::Wave9,
+            Some("plain" | "always-plain" | "always_plain") => Self::AlwaysPlain,
+            Some("spec" | "always-spec" | "always_spec") => Self::AlwaysSpec,
+            Some("ecu" | "ecu-adaptive" | "ecu_adaptive" | "adaptive") => Self::EcuAdaptive,
+            None | Some(_) => {
+                if unified_memory {
+                    Self::EcuAdaptive
+                } else {
+                    Self::Wave9
+                }
+            }
+        }
+    }
+
+    pub fn from_env_for_hardware(unified_memory: bool) -> Self {
+        Self::resolve_for_hardware(std::env::var("QWEN4_SCHED_MODE").ok().as_deref(), unified_memory)
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_str(std::env::var("QWEN4_SCHED_MODE").ok().as_deref())
+    }
+}
+
+/// Global memory/bus pressure state published by the slow ECU supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EcuPressureState {
+    Green = 0,
+    Yellow = 1,
+    Red = 2,
+}
+
+impl EcuPressureState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Yellow,
+            2 => Self::Red,
+            _ => Self::Green,
+        }
+    }
+}
+
+/// Storage operating mode published by the slow ECU supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EcuStorageMode {
+    Boot = 0,
+    Warm = 1,
+    ServeHot = 2,
+    ServePrefill = 3,
+    Idle = 4,
+}
+
+impl EcuStorageMode {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Boot,
+            1 => Self::Warm,
+            2 => Self::ServeHot,
+            3 => Self::ServePrefill,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Unpacked lock-free snapshot published by the slow supervisor and read in ~10 ns per step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EcuSnapshot {
+    pub pressure: EcuPressureState,
+    pub storage_mode: EcuStorageMode,
+    /// Available host/unified RAM in MiB (`MemAvailable` capped by own-cgroup when tighter).
+    pub avail_mib: u32,
+    /// Peak SoC/GPU thermal zone temperature in degrees Celsius (0 if unavailable).
+    pub temp_c: u16,
+    /// Whether background I/O (such as Engram prefill) is permitted right now.
+    pub allow_bg_io: bool,
+    /// Whether host page-cache trim should run at the next safe step boundary.
+    pub request_page_cache_trim: bool,
+}
+
+impl EcuSnapshot {
+    pub fn pack(self) -> u64 {
+        (self.pressure as u64 & 0x3)
+            | ((self.storage_mode as u64 & 0x7) << 2)
+            | ((u64::from(self.allow_bg_io)) << 5)
+            | ((u64::from(self.request_page_cache_trim)) << 6)
+            | ((u64::from(self.temp_c) & 0x3ff) << 7)
+            | (u64::from(self.avail_mib) << 17)
+    }
+
+    pub fn unpack(bits: u64) -> Self {
+        Self {
+            pressure: EcuPressureState::from_u8((bits & 0x3) as u8),
+            storage_mode: EcuStorageMode::from_u8(((bits >> 2) & 0x7) as u8),
+            allow_bg_io: ((bits >> 5) & 1) != 0,
+            request_page_cache_trim: ((bits >> 6) & 1) != 0,
+            temp_c: ((bits >> 7) & 0x3ff) as u16,
+            avail_mib: (bits >> 17) as u32,
+        }
+    }
+}
+
+/// Parametric Blackwell hardware cost model derived from startup-probed [`HardwareProfile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlackwellCostModel {
+    pub unified_memory: bool,
+    pub sm_count: u32,
+    pub l2_bytes: usize,
+    /// Sustained effective streaming bandwidth in GB/s (e.g. 237 GB/s GB10, 1790 GB/s 5090).
+    pub sustained_bw_gbps: f64,
+    /// Full 40-layer routed expert sweep floor (`18.1 GB / BW`) in milliseconds.
+    pub full_sweep_floor_ms: f64,
+    /// Per-token prefill compute slope `c_tok` in ms/token.
+    pub prefill_ms_per_tok: f64,
+    /// Batch size `B_cliff` above which MoE switches from union-streaming (`DirectL2Batched`)
+    /// to grouped full-sweep (`GroupedPrefill`).
+    pub moe_direct_b_cliff: usize,
+    /// Whether CUDA Green Context SM splitting is hardware-eligible (`!unified && sm_count >= 96`).
+    pub supports_green_sm_split: bool,
+    /// Whether discrete host-DDR5 KV swap beats recompute (`!unified`).
+    pub supports_host_kv_swap: bool,
+    /// Background storage bandwidth cap in GB/s (`0.02 * BW` on unified, uncapped on discrete).
+    pub bg_io_bw_cap_gbps: f64,
+}
+
+/// Inputs for [`BlackwellCostModel::plan_kv_page_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvBudgetInputs {
+    pub effective_free_bytes: usize,
+    pub total_mem_bytes: usize,
+    pub n_graph_buckets: usize,
+    pub bytes_per_graph_shape: usize,
+    pub max_slots: usize,
+    pub slot_state_bytes: usize,
+    pub spec_pool_bytes: usize,
+    pub page_bytes: usize,
+    pub max_seq_len: usize,
+}
+
+impl BlackwellCostModel {
+    /// Derives all hardware cost parameters from a probed [`HardwareProfile`] and optional
+    /// startup-measured streaming bandwidth (`measured_bw_gbps`).
+    pub fn from_profile(profile: &HardwareProfile, moe_direct_b_cliff: usize) -> Self {
+        Self::from_profile_with_bw(profile, moe_direct_b_cliff, None)
+    }
+
+    /// Derives all hardware cost parameters with an optional measured streaming bandwidth probe.
+    pub fn from_profile_with_bw(
+        profile: &HardwareProfile,
+        moe_direct_b_cliff: usize,
+        measured_bw_gbps: Option<f64>,
+    ) -> Self {
+        let sustained_bw_gbps = measured_bw_gbps.unwrap_or_else(|| {
+            if profile.unified_memory {
+                // GB10 measured cuMemAlloc streaming bandwidth is 237.03 GB/s (~87% of 273 GB/s nominal).
+                237.0
+            } else if profile.target_arch.starts_with("sm_100") {
+                8000.0
+            } else {
+                // RTX 5090 / RTX PRO 6000 GDDR7 nominal ~1,792 GB/s.
+                1792.0
+            }
+        });
+        let full_sweep_floor_ms = (MOE_TOTAL_EXPERT_BYTES / (sustained_bw_gbps * 1e9)) * 1000.0;
+        // Measured GB10 slope: 0.218 ms/tok on 48 SMs; scales inversely with SM count across Blackwell.
+        let sm_count = (profile.sm_count.max(1)) as u32;
+        let prefill_ms_per_tok = 0.218 * (48.0 / sm_count as f64);
+        let supports_green_sm_split = !profile.unified_memory && sm_count >= 96;
+        let supports_host_kv_swap = !profile.unified_memory;
+        let bg_io_bw_cap_gbps = if profile.unified_memory {
+            0.02 * sustained_bw_gbps
+        } else {
+            16.0
+        };
+        Self {
+            unified_memory: profile.unified_memory,
+            sm_count,
+            l2_bytes: profile.l2_cache_bytes,
+            sustained_bw_gbps,
+            full_sweep_floor_ms,
+            prefill_ms_per_tok,
+            moe_direct_b_cliff: moe_direct_b_cliff.max(2),
+            supports_green_sm_split,
+            supports_host_kv_swap,
+            bg_io_bw_cap_gbps,
+        }
+    }
+
+    /// Expected number of distinct MoE experts touched per layer by a batch of `b` rows:
+    /// `U(B) = 256 * (1 - (248 / 256)^B)`.
+    pub fn distinct_experts(b: usize) -> f64 {
+        if b == 0 {
+            return 0.0;
+        }
+        MOE_NUM_EXPERTS * (1.0 - ((MOE_NUM_EXPERTS - MOE_TOP_K) / MOE_NUM_EXPERTS).powi(b as i32))
+    }
+
+    /// Predicted routed-MoE weight bytes across all 40 layers for a batch of `b` rows.
+    pub fn moe_weight_bytes(&self, b: usize) -> f64 {
+        if b == 0 {
+            return 0.0;
+        }
+        if b > self.moe_direct_b_cliff {
+            MOE_TOTAL_EXPERT_BYTES
+        } else {
+            (Self::distinct_experts(b) / MOE_NUM_EXPERTS) * MOE_TOTAL_EXPERT_BYTES
+        }
+    }
+
+    /// Predicted decode step duration in ms including context-length KV cache traffic `sum_kv_tokens`.
+    pub fn predict_step_ms(
+        &self,
+        b_rows: usize,
+        sum_kv_tokens: usize,
+        kv_bytes_per_token: usize,
+    ) -> f64 {
+        let moe_bytes = self.moe_weight_bytes(b_rows);
+        // Direct union path reaches ~47% effective bus efficiency on GB10; grouped reaches ~100%.
+        let eff = if b_rows <= self.moe_direct_b_cliff {
+            0.47
+        } else {
+            1.0
+        };
+        let moe_ms = (moe_bytes / (self.sustained_bw_gbps * eff * 1e9)) * 1000.0;
+        // Beyond B=32, W4A4 Tensor Core GEMM + verify lm_head + rollback add compute latency
+        // scaling with `prefill_ms_per_tok` (inversely proportional to SM count across Blackwell).
+        let compute_ms = if b_rows > 32 {
+            ((b_rows - 32) as f64) * self.prefill_ms_per_tok * 2.2
+        } else {
+            0.0
+        };
+        let kv_ms =
+            ((sum_kv_tokens * kv_bytes_per_token) as f64 / (self.sustained_bw_gbps * 1e9)) * 1000.0;
+        moe_ms + compute_ms + kv_ms
+    }
+
+    /// Computes stall-budget prefill chunk size `P` (multiple of 16, clamped `[256, 4096]`) and
+    /// whether prefill rows may piggyback onto the current decode step without crossing `B_cliff`.
+    pub fn plan_prefill_chunk(
+        &self,
+        active_decode_c: usize,
+        sum_kv_tokens: usize,
+        kv_bytes_per_token: usize,
+        stall_budget_ms: f64,
+        max_scratch_rows: usize,
+    ) -> (usize, bool) {
+        let cap = max_scratch_rows.min(4096);
+        if active_decode_c == 0 {
+            return (cap.max(256), false);
+        }
+        let kv_overhead_ms =
+            ((sum_kv_tokens * kv_bytes_per_token) as f64 / (self.sustained_bw_gbps * 1e9)) * 1000.0;
+        // Piggybacking onto decode is only safe when decode is ALREADY past the direct-MoE cliff,
+        // so adding prefill rows pays only the compute slope `c_tok` instead of triggering a 2.3x cliff.
+        if active_decode_c > self.moe_direct_b_cliff {
+            let plain_ms = self.predict_step_ms(active_decode_c, sum_kv_tokens, kv_bytes_per_token);
+            let budget_rows = ((0.5 * plain_ms) / self.prefill_ms_per_tok).floor() as usize;
+            let aligned = ((budget_rows / 16) * 16).clamp(16, 240).min(cap);
+            return (aligned, true);
+        }
+        let avail_ms = (stall_budget_ms - self.full_sweep_floor_ms - kv_overhead_ms).max(0.0);
+        let raw_rows = (avail_ms / self.prefill_ms_per_tok).floor() as usize;
+        let aligned = ((raw_rows / 16) * 16).clamp(256, cap.max(256));
+        (aligned, false)
+    }
+
+    /// Computes explicit CUDA Graph reserve and safe KV page budget for any Blackwell card.
+    pub fn plan_kv_page_budget(&self, inp: &KvBudgetInputs) -> usize {
+        let r_graph = inp.n_graph_buckets.saturating_mul(inp.bytes_per_graph_shape);
+        let r_lazy = 512 * 1024 * 1024usize;
+        let r_safe = (256 * 1024 * 1024usize).max(inp.total_mem_bytes / 100);
+        let fixed = r_graph
+            .saturating_add(r_lazy)
+            .saturating_add(r_safe)
+            .saturating_add(inp.max_slots.saturating_mul(inp.slot_state_bytes))
+            .saturating_add(inp.spec_pool_bytes);
+        let kv_bytes = inp.effective_free_bytes.saturating_sub(fixed);
+        let useful_cap = inp.max_slots.saturating_mul(inp.max_seq_len.div_ceil(16));
+        (kv_bytes / inp.page_bytes.max(1)).min(useful_cap)
+    }
+}
+
+/// Request-level cost and KV credit estimate (Max dimensions #1 and #2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCostEstimate {
+    /// Prompt tokens that still require prefill compute (`prompt - prefix_hit`).
+    pub effective_prefill_tokens: usize,
+    /// Expected output tokens accounting for thinking budget and structured output constraints.
+    pub expected_output_tokens: usize,
+    /// Immediate prompt KV pages + decaying output-growth credit pages (`ceil(r * out / 16)`).
+    pub kv_credit_pages: usize,
+}
+
+/// Estimates per-request prefill work, expected output length, and KV credit pages.
+pub fn estimate_request_cost(
+    prompt_tokens: usize,
+    prefix_hit_tokens: usize,
+    max_tokens: usize,
+    reasoning_effort: Option<&str>,
+    has_structured_schema: bool,
+    output_credit_ratio: f32,
+) -> RequestCostEstimate {
+    let effective_prefill_tokens = prompt_tokens.saturating_sub(prefix_hit_tokens);
+    let prior_out = match reasoning_effort
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("none" | "off") => {
+            if has_structured_schema {
+                192
+            } else {
+                256
+            }
+        }
+        Some("low") => {
+            if has_structured_schema {
+                384
+            } else {
+                512
+            }
+        }
+        Some("medium" | "high") => 1536,
+        _ => {
+            if has_structured_schema {
+                256
+            } else {
+                512
+            }
+        }
+    };
+    let expected_output_tokens = max_tokens.min(prior_out).max(1);
+    let r = output_credit_ratio.clamp(0.3, 1.0);
+    let prompt_pages = effective_prefill_tokens.div_ceil(16);
+    let out_credit_pages = ((expected_output_tokens as f32 * r) / 16.0).ceil() as usize;
+    RequestCostEstimate {
+        effective_prefill_tokens,
+        expected_output_tokens,
+        kv_credit_pages: prompt_pages.saturating_add(out_credit_pages),
+    }
+}
+
+/// Cost-aware prefix eviction score: higher score means more valuable to keep in KV cache.
+/// Accounts for hit frequency, full-sweep floor + compute recompute time, and GDN state cost.
+pub fn prefix_eviction_value(
+    hit_count: u64,
+    cached_tokens: usize,
+    page_count: usize,
+    floor_ms: f64,
+    prefill_ms_per_tok: f64,
+    has_gdn_checkpoint: bool,
+) -> f64 {
+    if page_count == 0 {
+        return 0.0;
+    }
+    let gdn_bonus_ms = if has_gdn_checkpoint { 25.0 } else { 0.0 };
+    let recompute_ms = floor_ms + prefill_ms_per_tok * cached_tokens as f64 + gdn_bonus_ms;
+    ((hit_count.max(1) as f64) * recompute_ms) / page_count as f64
+}
+
+/// Cliff-aware CUDA Graph bucket selection (Max dimension #9): never pads a batch from `<= b_cliff`
+/// to `> b_cliff` (which would trigger a 2.3x MoE slowdown for dummy padding rows).
+pub fn cliff_aware_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> Option<usize> {
+    if c == 0 || c > max_slots {
+        return None;
+    }
+    const CANDIDATES: [usize; 11] = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32];
+    for &b in &CANDIDATES {
+        if b < c || b > max_slots {
+            continue;
+        }
+        if c <= b_cliff && b > b_cliff {
+            return Some(c);
+        }
+        // Reject padding waste > 25% of real batch size when c >= 4; run exact-C instead.
+        if c >= 4 && (b - c) * 4 > c {
+            return Some(c);
+        }
+        return Some(b);
+    }
+    Some(c)
+}
+
+/// Rolling online timer tracker for the fast step-boundary ECU planner.
+/// Automatically recalibrates `e*(C, K)` when clock/thermal throttling shifts GPU step latency.
+#[derive(Debug, Clone)]
+pub struct OnlineStepTimers {
+    /// EWMA of plain decode step wall time (ms) bucketed by `c` (`0..=64`).
+    plain_ms: [f32; 65],
+    /// EWMA of speculative verify round wall time (ms) bucketed by `c` (`0..=64`).
+    verify_ms: [f32; 65],
+    /// Rolling overhead ratio `rho` (draft + lm_head + rollback + Engram relative to verify).
+    overhead_rho: f32,
+    /// Consecutive `C == 1` steps observed since last concurrent batch (L2 re-pin dwell).
+    single_stream_dwell: u32,
+}
+
+impl Default for OnlineStepTimers {
+    fn default() -> Self {
+        Self {
+            plain_ms: [0.0; 65],
+            verify_ms: [0.0; 65],
+            overhead_rho: 0.20,
+            single_stream_dwell: ECU_L2_REPIN_DWELL_STEPS,
+        }
+    }
+}
+
+impl OnlineStepTimers {
+    /// Updates rolling plain decode step latency for concurrency `c` (`EWMA alpha = 0.25`).
+    pub fn record_plain_step(&mut self, c: usize, elapsed_ms: f32) {
+        if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
+            return;
+        }
+        let idx = c.min(64);
+        let cur = self.plain_ms[idx];
+        self.plain_ms[idx] = if cur <= 0.0 {
+            elapsed_ms
+        } else {
+            0.75 * cur + 0.25 * elapsed_ms
+        };
+        if c <= 1 {
+            self.single_stream_dwell = self.single_stream_dwell.saturating_add(1);
+        } else {
+            self.single_stream_dwell = 0;
+        }
+    }
+
+    /// Updates rolling speculative verify round latency for concurrency `c`.
+    pub fn record_verify_round(&mut self, c: usize, elapsed_ms: f32) {
+        if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
+            return;
+        }
+        let idx = c.min(64);
+        let cur = self.verify_ms[idx];
+        self.verify_ms[idx] = if cur <= 0.0 {
+            elapsed_ms
+        } else {
+            0.75 * cur + 0.25 * elapsed_ms
+        };
+        if c > 1 {
+            self.single_stream_dwell = 0;
+        }
+    }
+
+    /// Increments the single-stream L2 dwell counter from the single-stream decode loop so
+    /// `should_repin_single_stream_l2` actually restores the persisting window after a concurrent
+    /// batch drains back to `C == 1`.
+    pub fn record_single_stream_step(&mut self) {
+        self.single_stream_dwell = self.single_stream_dwell.saturating_add(1);
+    }
+
+    /// Returns whether the single-stream L2 persisting window may be re-pinned after dwell.
+    pub fn should_repin_single_stream_l2(&self, active_c: usize) -> bool {
+        active_c <= 1 && self.single_stream_dwell >= ECU_L2_REPIN_DWELL_STEPS
+    }
+
+    /// Computes the live speculative breakeven `e*(C)` from measured step timers, falling back
+    /// to the parametric hardware cost model before both plain and verify timers are populated.
+    pub fn online_breakeven_emit(&self, c: usize, k: usize, model: &BlackwellCostModel) -> f32 {
+        let idx = c.min(64);
+        let tp = self.plain_ms[idx];
+        let tv = self.verify_ms[idx];
+        if tp > 0.0 && tv > 0.0 {
+            return ((1.0 + self.overhead_rho) * (tv / tp)).clamp(1.3, 6.0);
+        }
+        // Cold prior from expert-union byte model until both plain and verify timers exist.
+        let p_est = model.predict_step_ms(c.max(1), 0, 0).max(0.5);
+        let v_est = model.predict_step_ms(c.saturating_mul(k).max(1), 0, 0).max(p_est);
+        let prior = (1.0 + f64::from(self.overhead_rho)) * (v_est / p_est);
+        (prior as f32).clamp(1.4, 4.5)
+    }
+
+    /// Schmitt-trigger decision for whether a slot with `ema_emit` should run speculative decode.
+    /// - `currently_spec == true`: stays in spec unless `ema_emit < (1 - 0.10) * e*`
+    /// - `currently_spec == false`: enters spec only when `ema_emit > (1 + 0.10) * e*`
+    pub fn schmitt_allow_spec(
+        &self,
+        c: usize,
+        k: usize,
+        ema_emit: f32,
+        currently_spec: bool,
+        model: &BlackwellCostModel,
+    ) -> bool {
+        if c <= 1 {
+            return true;
+        }
+        let e_star = self.online_breakeven_emit(c, k, model);
+        if currently_spec {
+            ema_emit >= e_star * (1.0 - SPEC_SCHMITT_HYSTERESIS)
+        } else {
+            ema_emit > e_star * (1.0 + SPEC_SCHMITT_HYSTERESIS)
+        }
+    }
+}
+
+/// Parses Linux `/proc/self/cgroup` (v2 unified hierarchy `0::<path>`) and returns the
+/// process's own cgroup directory path under `/sys/fs/cgroup`.
+pub fn parse_self_cgroup_v2_path(proc_self_cgroup: &str) -> Option<String> {
+    for line in proc_self_cgroup.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed == "/" {
+                return Some("/sys/fs/cgroup".to_string());
+            }
+            return Some(format!("/sys/fs/cgroup/{}", trimmed.trim_start_matches('/')));
+        }
+    }
+    None
+}
+
+/// Parses Linux PSI (`/proc/pressure/memory` or `/proc/pressure/io`) returning `(some_avg10, full_avg10)`.
+pub fn parse_psi_avg10(content: &str) -> (f32, f32) {
+    let mut some_avg10 = 0.0f32;
+    let mut full_avg10 = 0.0f32;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let kind = parts.next();
+        for tok in parts {
+            if let Some(v) = tok.strip_prefix("avg10=")
+                && let Ok(parsed) = v.parse::<f32>()
+            {
+                if kind == Some("some") {
+                    some_avg10 = parsed;
+                } else if kind == Some("full") {
+                    full_avg10 = parsed;
+                }
+            }
+        }
+    }
+    (some_avg10, full_avg10)
+}
+
+/// Reads finite cgroup v2 available headroom (`memory.max - memory.current + inactive_file`)
+/// from the process's OWN cgroup path (walking ancestors up to `/sys/fs/cgroup` if needed).
+pub fn read_own_cgroup_v2_available_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let self_cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let mut dir = std::path::PathBuf::from(parse_self_cgroup_v2_path(&self_cg)?);
+        let root = std::path::Path::new("/sys/fs/cgroup");
+        let mut tightest: Option<usize> = None;
+        loop {
+            if let Ok(max_str) = std::fs::read_to_string(dir.join("memory.max")) {
+                let max_trimmed = max_str.trim();
+                if max_trimmed != "max"
+                    && let Ok(max_bytes) = max_trimmed.parse::<usize>()
+                    && let Ok(cur_str) = std::fs::read_to_string(dir.join("memory.current"))
+                    && let Ok(cur_bytes) = cur_str.trim().parse::<usize>()
+                {
+                    let inactive_file: usize = std::fs::read_to_string(dir.join("memory.stat"))
+                        .ok()
+                        .and_then(|s| {
+                            s.lines().find_map(|line| {
+                                let mut parts = line.split_whitespace();
+                                (parts.next()? == "inactive_file")
+                                    .then(|| parts.next()?.parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    let avail = max_bytes.saturating_sub(cur_bytes).saturating_add(inactive_file);
+                    tightest = Some(tightest.map_or(avail, |prev| prev.min(avail)));
+                }
+            }
+            if dir == root || !dir.pop() {
+                break;
+            }
+        }
+        tightest
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Reads peak thermal zone temperature in degrees Celsius on Linux (returns 0 on non-Linux).
+fn read_peak_thermal_c() -> u16 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut peak_mc: i64 = 0;
+        if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+            for ent in entries.flatten() {
+                let p = ent.path().join("temp");
+                if let Ok(s) = std::fs::read_to_string(p)
+                    && let Ok(mc) = s.trim().parse::<i64>()
+                    && mc > peak_mc
+                    && mc < 150_000
+                {
+                    peak_mc = mc;
+                }
+            }
+        }
+        (peak_mc / 1000).clamp(0, 1023) as u16
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Pure pressure state-machine transition with hysteresis and minimum dwell (`>= 2 s`).
+pub fn next_pressure_state(
+    current: EcuPressureState,
+    mem_psi_some: f32,
+    mem_psi_full: f32,
+    avail_bytes: usize,
+    os_reserve_bytes: usize,
+    dwell_elapsed: bool,
+) -> EcuPressureState {
+    let red_entry = mem_psi_full > 2.0 || avail_bytes < os_reserve_bytes;
+    let yellow_entry =
+        mem_psi_some > 5.0 || avail_bytes < os_reserve_bytes.saturating_add(4 * 1024 * 1024 * 1024);
+    let green_exit = mem_psi_some < 1.0
+        && mem_psi_full < 0.5
+        && avail_bytes >= os_reserve_bytes.saturating_add(6 * 1024 * 1024 * 1024);
+
+    if red_entry {
+        return EcuPressureState::Red;
+    }
+    if !dwell_elapsed {
+        return current;
+    }
+    match current {
+        EcuPressureState::Green => {
+            if yellow_entry {
+                EcuPressureState::Yellow
+            } else {
+                EcuPressureState::Green
+            }
+        }
+        EcuPressureState::Yellow => {
+            if green_exit {
+                EcuPressureState::Green
+            } else {
+                EcuPressureState::Yellow
+            }
+        }
+        EcuPressureState::Red => EcuPressureState::Yellow,
+    }
+}
+
+/// Background 100 ms Tier-1 ECU supervisor publishing lock-free [`EcuSnapshot`]s.
+pub struct EcuSupervisor {
+    packed: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EcuSupervisor {
+    /// Starts the slow 100 ms supervisor loop on a background thread for unified-memory GPUs.
+    /// On discrete GPUs (`!unified_memory`), publishes a static Green snapshot with zero
+    /// background threads or `/proc` polling.
+    pub fn start(unified_memory: bool, os_reserve_bytes: usize) -> Self {
+        let initial = EcuSnapshot {
+            pressure: EcuPressureState::Green,
+            storage_mode: EcuStorageMode::ServeHot,
+            avail_mib: 0,
+            temp_c: 0,
+            allow_bg_io: true,
+            request_page_cache_trim: false,
+        };
+        let packed = Arc::new(AtomicU64::new(initial.pack()));
+        let stop = Arc::new(AtomicBool::new(false));
+        if !unified_memory {
+            return Self {
+                packed,
+                stop,
+                handle: None,
+            };
+        }
+        let packed_bg = Arc::clone(&packed);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::Builder::new()
+            .name("perence-ecu-slow".into())
+            .spawn(move || {
+                let mut state = EcuPressureState::Green;
+                let mut last_change = Instant::now();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let (avail_bytes, mem_some, mem_full, io_some) = sample_linux_pressure();
+                    let dwell_ok = last_change.elapsed() >= Duration::from_secs(ECU_PRESSURE_DWELL_SECS);
+                    let next = next_pressure_state(
+                        state,
+                        mem_some,
+                        mem_full,
+                        avail_bytes,
+                        os_reserve_bytes,
+                        dwell_ok,
+                    );
+                    if next != state {
+                        state = next;
+                        last_change = Instant::now();
+                    }
+                    let snap = EcuSnapshot {
+                        pressure: state,
+                        storage_mode: if io_some > 5.0 || state != EcuPressureState::Green {
+                            EcuStorageMode::ServePrefill
+                        } else {
+                            EcuStorageMode::ServeHot
+                        },
+                        avail_mib: (avail_bytes / (1024 * 1024)).min(u32::MAX as usize) as u32,
+                        temp_c: read_peak_thermal_c(),
+                        allow_bg_io: state == EcuPressureState::Green && io_some <= 5.0,
+                        request_page_cache_trim: state != EcuPressureState::Green,
+                    };
+                    packed_bg.store(snap.pack(), Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+            .ok();
+
+        Self {
+            packed,
+            stop,
+            handle,
+        }
+    }
+
+    /// Lock-free ~10 ns snapshot read on the hot decode path.
+    pub fn snapshot(&self) -> EcuSnapshot {
+        EcuSnapshot::unpack(self.packed.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for EcuSupervisor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn sample_linux_pressure() -> (usize, f32, f32, f32) {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_avail = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| qwen4_weights::flat_image::parse_proc_meminfo_available_bytes(&s))
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(usize::MAX);
+        let cg_avail = read_own_cgroup_v2_available_bytes().unwrap_or(usize::MAX);
+        let avail = proc_avail.min(cg_avail);
+        let (mem_some, mem_full) = std::fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .map(|s| parse_psi_avg10(&s))
+            .unwrap_or((0.0, 0.0));
+        let (io_some, _) = std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .map(|s| parse_psi_avg10(&s))
+            .unwrap_or((0.0, 0.0));
+        // If neither `/proc/meminfo` nor cgroup memory limits can be read, fail open (Green)
+        // rather than synthesizing 0 available bytes and triggering permanent Red pressure.
+        (avail, mem_some, mem_full, io_some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (64 * 1024 * 1024 * 1024, 0.0, 0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blackwell_cost_model_matches_measured_gb10_and_scales_to_5090_and_pro6000() {
+        let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
+        assert!(gb10.unified_memory);
+        assert!(!gb10.supports_green_sm_split);
+        assert!(!gb10.supports_host_kv_swap);
+        // Full sweep floor on GB10 (~237.5 GB/s): 18.1 GB / 237.5 GB/s ~= 76.2 ms.
+        assert!((gb10.full_sweep_floor_ms - 76.2).abs() < 2.0);
+        // Distinct experts law: U(1)=8, U(8)~=57.4, U(16)~=102, U(32)~=163.
+        assert!((BlackwellCostModel::distinct_experts(1) - 8.0).abs() < 0.01);
+        assert!((BlackwellCostModel::distinct_experts(8) - 57.4).abs() < 0.5);
+        assert!((BlackwellCostModel::distinct_experts(16) - 102.0).abs() < 0.8);
+        assert!((BlackwellCostModel::distinct_experts(32) - 163.0).abs() < 1.0);
+        // Step-time jump across B_cliff=8 on GB10 matches measured 34 ms -> 76 ms cliff.
+        let t8 = gb10.predict_step_ms(8, 0, 0);
+        let t16 = gb10.predict_step_ms(16, 0, 0);
+        assert!(t8 > 30.0 && t8 < 42.0, "expected ~36 ms at B=8, got {t8}");
+        assert!(t16 > 72.0 && t16 < 82.0, "expected ~76 ms at B=16, got {t16}");
+        // W4A4 compute slope past B=32 separates C=16 verify (B=128, e* < 2.2) from C=32 verify
+        // (B=256, e* >= 2.8) so C=16 unlocks spec while C=32 prose stays in fast plain decode.
+        let cold = OnlineStepTimers::default();
+        let e16 = cold.online_breakeven_emit(16, 8, &gb10);
+        let e32 = cold.online_breakeven_emit(32, 8, &gb10);
+        assert!(e16 < 2.2, "C=16 cold breakeven must allow spec (got {e16})");
+        assert!(e32 >= 2.8, "C=32 cold breakeven must protect plain decode on prose (got {e32})");
+
+        let rtx5090 = BlackwellCostModel::from_profile(&HardwareProfile::rtx_5090(), 8);
+        assert!(!rtx5090.unified_memory);
+        assert!(rtx5090.supports_green_sm_split);
+        assert!(rtx5090.supports_host_kv_swap);
+        assert!(rtx5090.full_sweep_floor_ms < 12.0);
+
+        let pro6000 = BlackwellCostModel::from_profile(&HardwareProfile::rtx_pro_6000(), 8);
+        assert!(pro6000.supports_green_sm_split);
+        assert!(pro6000.prefill_ms_per_tok < rtx5090.prefill_ms_per_tok);
+    }
+
+    #[test]
+    fn context_length_kv_traffic_increases_step_time_and_tightens_prefill_chunk() {
+        let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
+        let short_t = gb10.predict_step_ms(8, 8 * 1024, 11_264);
+        let long_t = gb10.predict_step_ms(8, 8 * 16_384, 11_264);
+        assert!(long_t > short_t + 5.0, "8x16K context must measurably raise step time");
+
+        // At C=8 (<= B_cliff), never piggyback prefill onto decode; keep separate chunks.
+        let (chunk_c8, piggy_c8) = gb10.plan_prefill_chunk(8, 8 * 2048, 11_264, 100.0, 2048);
+        assert!(!piggy_c8);
+        assert_eq!(chunk_c8, 256);
+
+        // At C=16 (> B_cliff), piggybacking is permitted because all experts are already read.
+        let (chunk_c16, piggy_c16) = gb10.plan_prefill_chunk(16, 16 * 2048, 11_264, 100.0, 2048);
+        assert!(piggy_c16);
+        assert!((16..=240).contains(&chunk_c16));
+
+        // Idle (C=0) gets full chunk up to scratch cap.
+        let (chunk_idle, piggy_idle) = gb10.plan_prefill_chunk(0, 0, 11_264, 100.0, 2048);
+        assert!(!piggy_idle);
+        assert_eq!(chunk_idle, 2048);
+    }
+
+    #[test]
+    fn online_schmitt_trigger_adapts_to_measured_timers_and_avoids_flapping() {
+        let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
+        let mut timers = OnlineStepTimers::default();
+        // Measured GB10 C=8: plain=34.2 ms, verify=91.9 ms -> e* = 1.2 * 91.9 / 34.2 = 3.22.
+        timers.record_plain_step(8, 34.2);
+        timers.record_verify_round(8, 91.9);
+        let e_star = timers.online_breakeven_emit(8, 8, &gb10);
+        assert!((e_star - 3.22).abs() < 0.05, "got e*={e_star}");
+
+        // Prose (2.49 emit/rd) stays off; structured JSON (4.5 emit/rd) enters cleanly.
+        assert!(!timers.schmitt_allow_spec(8, 8, 2.49, false, &gb10));
+        assert!(timers.schmitt_allow_spec(8, 8, 4.50, false, &gb10));
+        // Inside hysteresis band [0.9*e*, 1.1*e*] (~[2.90, 3.54]): stays in current state (no flap).
+        assert!(timers.schmitt_allow_spec(8, 8, 3.10, true, &gb10));
+        assert!(!timers.schmitt_allow_spec(8, 8, 3.10, false, &gb10));
+        // C=1 always allows spec.
+        assert!(timers.schmitt_allow_spec(1, 8, 1.5, false, &gb10));
+
+        // P0 #1 regression guard: concurrent batch resets dwell, then single-stream steps restore it.
+        timers.record_plain_step(4, 17.5);
+        assert!(!timers.should_repin_single_stream_l2(1));
+        for _ in 0..ECU_L2_REPIN_DWELL_STEPS {
+            timers.record_single_stream_step();
+        }
+        assert!(timers.should_repin_single_stream_l2(1));
+
+        // P1 #2: hardware-safe SchedMode defaults (EcuAdaptive on UMA, Wave9 on discrete unless overridden).
+        assert_eq!(SchedMode::resolve_for_hardware(None, true), SchedMode::EcuAdaptive);
+        assert_eq!(SchedMode::resolve_for_hardware(None, false), SchedMode::Wave9);
+        assert_eq!(SchedMode::resolve_for_hardware(Some("ecu-adaptive"), false), SchedMode::EcuAdaptive);
+        assert_eq!(SchedMode::resolve_for_hardware(Some("wave9"), true), SchedMode::Wave9);
+
+        // P2: discrete EcuSupervisor spawns no background thread and stays Green.
+        let discrete_sup = EcuSupervisor::start(false, 4 * 1024 * 1024 * 1024);
+        assert!(discrete_sup.handle.is_none());
+        assert_eq!(discrete_sup.snapshot().pressure, EcuPressureState::Green);
+    }
+
+    #[test]
+    fn cliff_aware_graph_bucket_never_pads_across_moe_cliff() {
+        assert_eq!(cliff_aware_graph_bucket(1, 8, 32), Some(1));
+        assert_eq!(cliff_aware_graph_bucket(4, 8, 32), Some(4));
+        assert_eq!(cliff_aware_graph_bucket(8, 8, 32), Some(8));
+        // 9 requests pads to dense bucket 10 (11% waste) instead of 16 (78% waste).
+        assert_eq!(cliff_aware_graph_bucket(9, 8, 32), Some(10));
+        // 13 requests with bucket 16 (23% waste <= 25%) pads to 16; 17 with 20 (17.6%) pads to 20.
+        assert_eq!(cliff_aware_graph_bucket(13, 8, 32), Some(16));
+        // 7 requests with B_cliff=8 pads at most to 8 (14% waste), never past 8.
+        assert_eq!(cliff_aware_graph_bucket(7, 8, 32), Some(8));
+        // With B_cliff=7, 7 stays at 7 and NEVER crosses to 8.
+        assert_eq!(cliff_aware_graph_bucket(7, 7, 32), Some(7));
+    }
+
+    #[test]
+    fn request_cost_and_own_cgroup_and_psi_parsers_work() {
+        let short_json = estimate_request_cost(1024, 512, 2048, Some("none"), true, 0.7);
+        assert_eq!(short_json.effective_prefill_tokens, 512);
+        assert_eq!(short_json.expected_output_tokens, 192);
+        let med_think = estimate_request_cost(1024, 0, 2048, Some("medium"), false, 0.7);
+        assert!(med_think.kv_credit_pages > short_json.kv_credit_pages * 2);
+
+        let cg = "0::/user.slice/user-1000.slice/session-1464.scope\n";
+        assert_eq!(
+            parse_self_cgroup_v2_path(cg).as_deref(),
+            Some("/sys/fs/cgroup/user.slice/user-1000.slice/session-1464.scope")
+        );
+        let psi = "some avg10=4.25 avg60=1.00 avg300=0.50 total=123\nfull avg10=0.75 avg60=0.10 avg300=0.00 total=10\n";
+        let (s, f) = parse_psi_avg10(psi);
+        assert!((s - 4.25).abs() < 1e-4);
+        assert!((f - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ecu_snapshot_roundtrip_and_pressure_hysteresis() {
+        let snap = EcuSnapshot {
+            pressure: EcuPressureState::Yellow,
+            storage_mode: EcuStorageMode::ServePrefill,
+            avail_mib: 81_920,
+            temp_c: 68,
+            allow_bg_io: false,
+            request_page_cache_trim: true,
+        };
+        assert_eq!(EcuSnapshot::unpack(snap.pack()), snap);
+
+        let gib = 1024 * 1024 * 1024usize;
+        // Without dwell elapsed, Yellow does not bounce back to Green.
+        assert_eq!(
+            next_pressure_state(EcuPressureState::Yellow, 0.2, 0.0, 40 * gib, 8 * gib, false),
+            EcuPressureState::Yellow
+        );
+        // Once dwell elapsed and headroom recovered, transitions cleanly back to Green.
+        assert_eq!(
+            next_pressure_state(EcuPressureState::Yellow, 0.2, 0.0, 40 * gib, 8 * gib, true),
+            EcuPressureState::Green
+        );
+        // Immediate emergency transition to Red even before dwell expires.
+        assert_eq!(
+            next_pressure_state(EcuPressureState::Green, 1.0, 3.0, 40 * gib, 8 * gib, false),
+            EcuPressureState::Red
+        );
+    }
+
+    #[test]
+    fn rtx5090_graph_reserve_prevents_32gb_oom() {
+        let rtx5090 = BlackwellCostModel::from_profile(&HardwareProfile::rtx_5090(), 8);
+        let mib = 1024 * 1024usize;
+        // Measured RTX 5090 post-weight free: 8,046 MiB; 24 graph buckets x 28 MiB = 672 MiB reserve.
+        let pages = rtx5090.plan_kv_page_budget(&KvBudgetInputs {
+            effective_free_bytes: 8046 * mib,
+            total_mem_bytes: 32_607 * mib,
+            n_graph_buckets: 24,
+            bytes_per_graph_shape: 28 * mib,
+            max_slots: 32,
+            slot_state_bytes: 33 * mib,
+            spec_pool_bytes: 2015 * mib,
+            page_bytes: 166_400,
+            max_seq_len: 32_768,
+        });
+        // Reserves explicit graph headroom so pages (~21.8K) stay strictly below the 22,382 OOM level.
+        assert!(pages > 20_000 && pages < 22_200, "got pages={pages}");
+    }
+}

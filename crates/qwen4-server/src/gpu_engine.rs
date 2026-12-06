@@ -1921,13 +1921,16 @@ pub struct HybridSlotDraft {
     pub suffix: usize,
 }
 
-/// Merges a slot's DFlash2 drafts (`None` when Stage A skipped the draft) with its Stage A burst:
+/// Merges a slot's DFlash2 drafts (`None` when Stage A skipped the draft) with its Stage A burst.
+/// Which rule applies depends only on the committed prefix (the burst), never on DFlash2's
+/// sampled tokens, because picking a row's proposal from its own sample biases the verify
+/// (a grammar token both models give `0.5` would be emitted with `0.75`):
 /// - a burst of [`HYBRID_STAGE_A_MIN_TOKENS`] (or no DFlash2 at all) replaces DFlash2 entirely;
-/// - a shorter grammar burst that disagrees with DFlash2 at position `p` splices there (rows
-///   `0..p` keep DFlash2's distributions, the grammar tokens follow on Dirac rows), since the
-///   grammar's structural syntax is forced while DFlash2 only guesses it;
-/// - otherwise DFlash2's drafts stay, and `extend(base)` (grammar + suffix on the virtual tail
-///   ending in `base`) fills the rows past them.
+/// - a shorter burst with a grammar prefix owns rows `0..grammar` on Dirac rows, even where
+///   DFlash2 sampled the same token, and DFlash2's rows are dropped (they were conditioned on
+///   DFlash2's own prefix, not the forced one); `extend` fills the rows behind the prefix;
+/// - otherwise DFlash2's drafts and distributions stay, and `extend(base)` (grammar + suffix
+///   on the virtual tail ending in `base`) fills the rows past them on Dirac rows.
 ///
 /// `extend` returns the tokens to append and how many of them came from the grammar. The result
 /// holds at most `cap` drafts.
@@ -1954,17 +1957,14 @@ where
             };
         }
     };
-    let d = &dflash2[..dflash2.len().min(cap)];
-    let g = &burst.tokens[..grammar_len];
-    let p = d.iter().zip(g).take_while(|(a, b)| a == b).count();
-    let (mut drafts, dirac_from, mut grammar) = if p < g.len() && p < d.len() {
-        let mut v = d[..p].to_vec();
-        v.extend_from_slice(&g[p..]);
-        v.truncate(cap);
-        let spliced = v.len() - p;
-        (v, p, spliced)
+    let (mut drafts, dirac_from, mut grammar) = if grammar_len > 0 {
+        let g = burst.tokens[..grammar_len.min(cap)].to_vec();
+        let n = g.len();
+        (g, 0, n)
     } else {
-        (d.to_vec(), d.len(), 0)
+        let d = dflash2[..dflash2.len().min(cap)].to_vec();
+        let n = d.len();
+        (d, n, 0)
     };
     let mut suffix = 0;
     if drafts.len() < cap {
@@ -4013,6 +4013,38 @@ pub fn blind_cache_bytes_from_env(raw: Option<&str>) -> usize {
 /// not the final turn.
 pub fn session_checkpoint_save_allowed(ext: &GenerateRequestExt) -> bool {
     should_save_session_checkpoint(ext.contract.as_ref()) && !ext.final_turn
+}
+
+/// Next 1D text RoPE position: strictly after every 3D mRoPE position (`0` when empty).
+pub fn mrope_next_pos(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> i32 {
+    pos_t
+        .iter()
+        .zip(pos_h)
+        .zip(pos_w)
+        .map(|((&t, &h), &w)| t.max(h).max(w))
+        .max()
+        .unwrap_or(-1)
+        + 1
+}
+
+/// Shortest L2 checkpoint worth sealing at a turn boundary: a shorter one saves less prefill
+/// than its capture sync costs.
+pub const MIN_SESSION_CHECKPOINT_TOKENS: usize = 32;
+
+/// Depth of the L2 checkpoint a prompt can seal so the next turn of the conversation hits it:
+/// right after the prompt's last `<|im_end|>`. Everything behind it is the generation cue
+/// (`\n<|im_start|>assistant\n<think>` plus `</think>` with effort off), which the next turn
+/// renders differently (the historical reply replaces the cue), so a checkpoint of the whole
+/// prompt never matches the next turn. Every chat template turn ends with `<|im_end|>`, so the
+/// tokens up to it are byte-identical in the next turn. `None` without an `<|im_end|>`, when
+/// the boundary is the prompt's end, or when the checkpoint is shorter than
+/// [`MIN_SESSION_CHECKPOINT_TOKENS`].
+pub fn safe_session_checkpoint_depth(prompt_tokens: &[i32]) -> Option<usize> {
+    let idx = prompt_tokens
+        .iter()
+        .rposition(|&t| t == crate::qwen4_tokenizer::IM_END_ID)?;
+    let depth = idx + 1;
+    (depth >= MIN_SESSION_CHECKPOINT_TOKENS && depth < prompt_tokens.len()).then_some(depth)
 }
 
 /// Shared by the engine (seal / open around prefill) and the HTTP task (run deletion, stats),
@@ -8347,9 +8379,9 @@ pub struct Wave8bKnobs {
     /// `QWEN4_V18_LMHEAD_TC` (default off: live RTX 5090 measured V16 batched lm_head faster at
     /// 239/339 us vs 353/371 us, while V18 shortlist lm_head stays gated by `v18_tc`).
     pub v18_lmhead_tc: bool,
-    /// `QWEN4_ENGRAM_RAM_CACHE` (default on): in-RAM FP8 Engram row cache, allocated only on a
-    /// network filesystem with `RetainInHostRam` (see [`should_alloc_hot_engram_cache`]).
-    pub engram_ram_cache: bool,
+    /// `QWEN4_ENGRAM_RAM_CACHE` (`None` when unset): forces the in-RAM FP8 Engram row cache on or
+    /// off; unset, it follows the filesystem and policy (see [`should_alloc_hot_engram_cache`]).
+    pub engram_ram_cache: Option<bool>,
 }
 
 impl Wave8bKnobs {
@@ -8361,7 +8393,7 @@ impl Wave8bKnobs {
             v14_gdn_fuse: off("QWEN4_V14_GDN_FUSE"),
             v18_tc: on("QWEN4_V18_TC"),
             v18_lmhead_tc: off("QWEN4_V18_LMHEAD_TC"),
-            engram_ram_cache: on("QWEN4_ENGRAM_RAM_CACHE"),
+            engram_ram_cache: get("QWEN4_ENGRAM_RAM_CACHE").map(|v| parse_default_on_env(Some(&v))),
         }
     }
 }
@@ -9234,10 +9266,14 @@ pub const V27_GDN_CHUNK: usize = 16;
 /// Wave 3C environment switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wave3cKnobs {
-    /// `QWEN4_W4A4_PREFILL_MIN_B` (default 1024, `0` disables).
-    pub w4a4_prefill_min_b: usize,
+    /// `QWEN4_W4A4_PREFILL_MIN_B` (`None` when unset, see [`resolve_w4a4_prefill_min_b`];
+    /// `0` disables).
+    pub w4a4_prefill_min_b: Option<usize>,
     /// `QWEN4_QSA_SPARSE` (default on).
     pub qsa_sparse: bool,
+    /// `QWEN4_QSA_MULTIMODAL` (default on): prefill chunks holding image tokens run the QSA
+    /// indexer too, so a multimodal prompt never leaves a gap in the indexed keys.
+    pub qsa_multimodal: bool,
     /// `QWEN4_QSA_MAX_SEQ_LEN` (default the engine `max_seq_len`): tokens covered by the
     /// single-stream QSA indexer cache.
     pub qsa_max_seq_len: Option<usize>,
@@ -9259,8 +9295,9 @@ impl Wave3cKnobs {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
         let num = |key: &str| get(key).and_then(|v| v.trim().parse::<usize>().ok());
         Self {
-            w4a4_prefill_min_b: num("QWEN4_W4A4_PREFILL_MIN_B").unwrap_or(DEFAULT_W4A4_PREFILL_MIN_B),
+            w4a4_prefill_min_b: num("QWEN4_W4A4_PREFILL_MIN_B"),
             qsa_sparse: parse_default_on_env(get("QWEN4_QSA_SPARSE").as_deref()),
+            qsa_multimodal: parse_default_on_env(get("QWEN4_QSA_MULTIMODAL").as_deref()),
             qsa_max_seq_len: num("QWEN4_QSA_MAX_SEQ_LEN").filter(|&n| n > 0),
             v27_fused_lmhead: parse_default_on_env(get("QWEN4_V27_FUSED_LMHEAD").as_deref()),
             v27_gdn_tc: parse_default_on_env(get("QWEN4_V27_GDN_TC").as_deref()),
@@ -9270,6 +9307,37 @@ impl Wave3cKnobs {
             v28_qsa_union: parse_default_on_env(get("QWEN4_V28_QSA_UNION").as_deref()),
         }
     }
+}
+
+/// Smallest SM count at which W4A4 MoE pays off from `B = 64` rows (RTX 5090 has 170 SMs,
+/// RTX PRO 6000 188): enough SMs that the 16-bit activation traffic, not the tensor cores, bounds
+/// a 64-row routed MoE.
+pub const W4A4_WIDE_GPU_MIN_SMS: usize = 120;
+/// W4A4 MoE threshold on GPUs with at least [`W4A4_WIDE_GPU_MIN_SMS`] SMs.
+pub const W4A4_WIDE_GPU_MIN_B: usize = 64;
+
+/// `QWEN4_W4A4_PREFILL_MIN_B` when set, else [`W4A4_WIDE_GPU_MIN_B`] on `sm_120a` GPUs with at
+/// least [`W4A4_WIDE_GPU_MIN_SMS`] SMs and [`DEFAULT_W4A4_PREFILL_MIN_B`] elsewhere (GB10 and
+/// smaller GPUs). It gates every routed MoE forward of at least that many rows, including
+/// concurrent verify rounds of `C * K >= min_b` rows.
+pub fn resolve_w4a4_prefill_min_b(env: Option<usize>, use_sm120: bool, sm_count: usize) -> usize {
+    env.unwrap_or(if use_sm120 && sm_count >= W4A4_WIDE_GPU_MIN_SMS {
+        W4A4_WIDE_GPU_MIN_B
+    } else {
+        DEFAULT_W4A4_PREFILL_MIN_B
+    })
+}
+
+/// `true` when a prefill chunk runs the QSA indexer: always for text-only chunks, and for
+/// chunks holding image tokens when `QWEN4_QSA_MULTIMODAL` is on.
+pub fn qsa_chunk_eligible(qsa_multimodal: bool, has_mm: bool) -> bool {
+    qsa_multimodal || !has_mm
+}
+
+/// KV positions the QSA indexer records for a `b`-row chunk at `start_pos`: contiguous for text
+/// and image chunks alike (the indexer keys by KV row, not by mRoPE position).
+pub fn qsa_chunk_positions(start_pos: i32, b: i32) -> Vec<i32> {
+    (start_pos..start_pos + b).collect()
 }
 
 /// `true` when the routed MoE of a `b`-row prefill chunk runs the V26 W4A4 kernels: all four
@@ -9517,6 +9585,45 @@ impl V29Switches {
             dflash2_dynlen: on("QWEN4_V29_DFLASH2_DYNLEN", V29_DFLASH2_SHORTLIST_DYNLEN),
         }
     }
+}
+
+/// Frozen V30 kernel ABI of `qwen4_sm120_v30.cuh` (Track W6-K): `(name, parameter count)`.
+/// The `b16` kernels take the same arguments as the `B <= 8` kernels they widen (V17 / V18 /
+/// V20 / V21 / V28). All optional; loaded for `/debug/profile` only, because the single-stream
+/// `B = 9..=16` verify also needs a GDN verify that logs per-step replay rows and a `K <= 15`
+/// stochastic verify, and every current one stops at `B = 8`.
+pub const V30_KERNEL_ABI: [(&str, usize); 11] = [
+    ("ple_conv_record_history_v30_sm120", 5),
+    ("ple_conv_commit_history_v30_sm120", 4),
+    ("full_attn_decode_fp8_batched4_v30_sm120", 13),
+    ("fused_hc_down_up_mix_b16_v30_sm120", 15),
+    ("gdn_in_proj_4way_conv_b16_v30_sm120", 24),
+    ("fused_router_and_shared_gate_up_b16_v30_sm120", 16),
+    ("fused_top8_and_shared_down_b16_v30_sm120", 10),
+    ("lmhead_nvfp4_topk_b16_v30_sm120", 10),
+    ("gdn_recur_2warp_v30_sm120", 12),
+    ("moe_gate_up_w4a4_m16_v30_sm120", 15),
+    ("moe_down_w4a4_m16_v30_sm120", 13),
+];
+
+/// V30 / Wave 6 fields of `/debug/profile`. `v30_b16_enabled` stays `false` and the
+/// single-stream verify stays at `B <= MAX_DECODE_BATCH` until the `B = 9..=16` verify path has
+/// all of its kernels (see [`V30_KERNEL_ABI`]).
+pub fn v30_profile_fields(loaded: &[bool; 11], qsa_multimodal: bool) -> serde_json::Value {
+    let missing: Vec<&str> = V30_KERNEL_ABI
+        .iter()
+        .zip(loaded)
+        .filter(|(_, ok)| !**ok)
+        .map(|((name, _), _)| *name)
+        .collect();
+    serde_json::json!({
+        "v30_kernels_loaded": V30_KERNEL_ABI.len() - missing.len(),
+        "v30_kernels_total": V30_KERNEL_ABI.len(),
+        "v30_kernels_missing": missing,
+        "v30_b16_enabled": false,
+        "single_stream_max_verify_b": MAX_DECODE_BATCH,
+        "qsa_multimodal_enabled": qsa_multimodal,
+    })
 }
 
 /// V29 fields of `/debug/profile`.
@@ -10089,11 +10196,34 @@ pub fn normalized_ngram_key_v18(history: &[i32]) -> [i32; 3] {
     [prev2, prev1, tok_t]
 }
 
-/// The RAM cache exists only where warm rows are expensive (a FUSE / NFS mount, where every
-/// lookup pays a `posix_fadvise` + thread spawn) and host RAM is not shared with the GPU
-/// (`RetainInHostRam`); GB10 and local NVMe allocate nothing.
-pub fn should_alloc_hot_engram_cache(enabled: bool, on_network_fs: bool, policy: EngramCachePolicy) -> bool {
-    enabled && on_network_fs && policy == EngramCachePolicy::RetainInHostRam
+/// Unless `QWEN4_ENGRAM_RAM_CACHE` forces it, the RAM cache exists wherever warm rows are
+/// expensive (a FUSE / NFS mount, where every lookup pays a `pread` round trip) or the host keeps
+/// Engram in RAM anyway (`RetainInHostRam`, so the 256 MiB cache is affordable); GB10 on local
+/// NVMe (`TrimHostRss`) allocates nothing.
+pub fn should_alloc_hot_engram_cache(
+    env_override: Option<bool>,
+    on_network_fs: bool,
+    policy: EngramCachePolicy,
+) -> bool {
+    env_override.unwrap_or(on_network_fs || policy == EngramCachePolicy::RetainInHostRam)
+}
+
+/// The path whose filesystem backs the Engram shards: the canonical target of the first
+/// (sorted) `.safetensors` file in `checkpoint_dir`, because a model view such as
+/// `/tmp/qwen4_model_view` is a `tmpfs` directory of symlinks into a FUSE volume, and probing the
+/// directory itself reports `tmpfs`. Falls back to the canonical directory, then to the path as
+/// given.
+pub fn engram_fs_probe_path(checkpoint_dir: &std::path::Path) -> std::path::PathBuf {
+    let first_shard = std::fs::read_dir(checkpoint_dir).ok().and_then(|entries| {
+        entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+            .min()
+    });
+    first_shard
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .or_else(|| std::fs::canonicalize(checkpoint_dir).ok())
+        .unwrap_or_else(|| checkpoint_dir.to_path_buf())
 }
 
 /// Direct-mapped in-RAM cache of FP8 Engram rows keyed by [`normalized_ngram_key_v18`]. A slot
@@ -10207,18 +10337,52 @@ impl AdaptiveDflash2State {
 /// shallower `B = 4` verify (`4.00 ms`) beats `B = 8` (`5.54 ms`). `B = 5` (`4.78 ms`) is not
 /// offered: it pays 87% of `B = 8`'s latency for 57% of its drafts.
 /// The draft graph still writes all 7 drafts; verifying only the first `n` reads the same
-/// `draft_topk_*` slots `0..n`, so the output distribution is unchanged.
+/// `draft_topk_*` slots `0..n`, so the output distribution is unchanged. The shrink happens
+/// below `think_shrink_ema` accepted drafts per round (see [`adaptive_think_shrink_ema`]).
 pub fn select_adaptive_dflash2_draft_len(
     state: &AdaptiveDflash2State,
     enabled: bool,
     max_draft_len: usize,
     committed_text: &str,
     think_open_at_start: bool,
+    think_shrink_ema: f32,
 ) -> usize {
     if !enabled || max_draft_len != 7 || !is_in_think_prose(committed_text, think_open_at_start) {
         return max_draft_len;
     }
-    if state.ema_accept < 2.8 { 3 } else { max_draft_len }
+    if state.ema_accept < think_shrink_ema { 3 } else { max_draft_len }
+}
+
+/// Accepted-drafts EMA below which `<think>` rounds shrink to `B = 4` on GB10-class GPUs.
+pub const DEFAULT_THINK_SHRINK_EMA: f32 = 2.8;
+/// The same threshold on GPUs with at least [`W4A4_WIDE_GPU_MIN_SMS`] SMs: there `B = 8` costs
+/// only +23% over `B = 4`, so shrinking at `2.8` threw away 45-54% of `<think>` drafts that
+/// would still have paid for themselves.
+pub const WIDE_GPU_THINK_SHRINK_EMA: f32 = 1.4;
+
+/// `<think>` shrink threshold of [`select_adaptive_dflash2_draft_len`] for `sm_count` SMs.
+pub fn adaptive_think_shrink_ema(sm_count: usize) -> f32 {
+    if sm_count >= W4A4_WIDE_GPU_MIN_SMS {
+        WIDE_GPU_THINK_SHRINK_EMA
+    } else {
+        DEFAULT_THINK_SHRINK_EMA
+    }
+}
+
+/// `(rows, accepted)` the shortlist guard observes for a verified round: only the DFlash2 rows
+/// (`dflash2_rows`, the rows before the first Dirac row) of the `verified` drafts, and only
+/// the accepts among them, so deterministic suffix / schema rows behind DFlash2 never make a
+/// short DFlash2 round look like a full one.
+pub fn dflash2_pacing_sample(dflash2_rows: usize, verified: usize, accepted: usize) -> (usize, usize) {
+    let rows = dflash2_rows.min(verified);
+    (rows, accepted.min(rows))
+}
+
+/// `true` when the verified Layer-39 HC rows must be preserved in `mtp_saved_hc`: any loaded
+/// MTP head may read them (the next round's MTP KV sync or MTP drafting, which still runs while
+/// the DFlash2 ring is invalid or DFlash2 returns no drafts).
+pub fn should_save_mtp_verify_hc(mtp_loaded: bool) -> bool {
+    mtp_loaded
 }
 
 /// [`select_dflash2_round`] plus grammar backing: `>= 3` guaranteed schema / tool-call tokens
@@ -10320,7 +10484,7 @@ mod cuda_engine {
         VerifyLayerStage, VERIFY_LAYER_PROFILE_EVENTS, sum_verify_layer_stages,
         verify_layer_profile_line, SpecGraphAction, SpecGraphCache, SpecVerifyStage,
         concurrent_spec_graph_key, concurrent_spec_verify_plan, CONCURRENT_SPEC_GRAPH_STAGES,
-        V29_KERNEL_ABI, V29Switches, v29_profile_fields, cublaslt_prewarm_buckets,
+        V29_KERNEL_ABI, V29Switches, v29_profile_fields, V30_KERNEL_ABI, v30_profile_fields, cublaslt_prewarm_buckets,
         hc_stream0_gather_2d, l1_prefix_is_text_only, should_run_mtp_prefill_chunk,
         WarmupPauseGuard, single_stream_spec_active, VerifyProfileArm, PREFILL_PROFILE_MIN_ROWS, prefill_layer_profile_line, V29_DFLASH2_SHORTLIST_DYNLEN, V29_STOCH_VERIFY, V29_LMHEAD_TOPK32, v29_lmhead_dims, concurrent_verify_lmhead_blocks,
         V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, should_use_v29_hc_up_mix, v29_hc_inject_dims,
@@ -10464,7 +10628,7 @@ mod cuda_engine {
         V18_LMHEAD_TOPK_TC_B8, V18_ROUTER_SHARED_GU_TC_B8, V18_SHORTLIST_LMHEAD_TOPK_TC_B8,
         V18_TOP8_SHARED_DOWN, V18KernelsLoaded, Wave8bKnobs,
         fill_hits_from_hot_engram_cache, need_network_engram_io, normalized_ngram_key_v18,
-        should_alloc_hot_engram_cache,
+        should_alloc_hot_engram_cache, engram_fs_probe_path,
         should_use_v18_dflash2_bf16, should_use_v18_hc_down, should_use_v18_hc_up_mix,
         should_use_v18_lmhead_topk, should_use_v18_router_shared_pair,
         should_use_v18_shortlist_lmhead, v18_dflash2_gemv_bf16_launch, v18_hc_down_splitk_launch,
@@ -10527,7 +10691,9 @@ mod cuda_engine {
     };
     use super::{
         BlindPrefix, EngineBlindCache, SharedBlindCache, run_blind_session_save_job,
-        session_checkpoint_save_allowed, unix_now_secs,
+        session_checkpoint_save_allowed, unix_now_secs, safe_session_checkpoint_depth, mrope_next_pos,
+        resolve_w4a4_prefill_min_b, qsa_chunk_eligible, qsa_chunk_positions,
+        adaptive_think_shrink_ema, dflash2_pacing_sample, should_save_mtp_verify_hc,
         CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecRowView, SpecIngestRow,
         V21_DFLASH2_SPLITKV_SPLITS, V25_DFLASH2_ATTN, V25_DFLASH2_EMBED, V25_DFLASH2_GATHER_TAIL,
         V25_DFLASH2_GEMM_BF16, V25_DFLASH2_GEMM_FP8, V25_DFLASH2_QK_NORM_ROPE,
@@ -11879,6 +12045,8 @@ mod cuda_engine {
         /// One F32 holding the NVFP4 `lm_head` tensor scale (the V27 kernel reads it by pointer).
         lm_head_ts: Option<DeviceBuffer>,
         qsa: Option<QsaGpu>,
+        /// `QWEN4_QSA_MULTIMODAL`: image prefill chunks run the QSA indexer.
+        qsa_multimodal: bool,
         /// Concurrent speculative rounds that verified `K = 12` rows per slot.
         suffix_k12_rounds: u64,
         /// Concurrent speculative rounds that replayed captured verify graphs.
@@ -12406,6 +12574,8 @@ mod cuda_engine {
         v28: [Option<CudaFunction>; 7],
         /// V29 kernels in [`V29_KERNEL_ABI`] order.
         v29: [Option<CudaFunction>; 6],
+        /// V30 kernels in [`V30_KERNEL_ABI`] order.
+        v30: [Option<CudaFunction>; 11],
     }
 
     impl Kernels {
@@ -12712,6 +12882,7 @@ mod cuda_engine {
                 v27: V27_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v28: V28_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v29: V29_KERNEL_ABI.map(|(name, _)| opt(name)),
+                v30: V30_KERNEL_ABI.map(|(name, _)| opt(name)),
                 module,
             })
         }
@@ -12894,6 +13065,10 @@ mod cuda_engine {
 
         fn v29_loaded(&self) -> [bool; 6] {
             self.v29.each_ref().map(Option::is_some)
+        }
+
+        fn v30_loaded(&self) -> [bool; 11] {
+            self.v30.each_ref().map(Option::is_some)
         }
 
         /// The quantizer, tile planner and both W4A4 MoE GEMMs of V26.
@@ -24727,8 +24902,9 @@ mod cuda_engine {
         shortlist: Dflash2ShortlistGuard,
         /// The prompt ended with an open `<think>`.
         think_open_at_start: bool,
-        /// The drafts now being verified came from the DFlash2 draft graph.
-        round_pending: bool,
+        /// The drafts now being verified came from the DFlash2 draft graph: how many of them
+        /// are DFlash2's own rows (the rest are deterministic Dirac rows).
+        round_pending: Option<usize>,
     }
 
     impl Dflash2Pacing {
@@ -24737,7 +24913,7 @@ mod cuda_engine {
                 adaptive: AdaptiveDflash2State::default(),
                 shortlist: Dflash2ShortlistGuard::new(true),
                 think_open_at_start,
-                round_pending: false,
+                round_pending: None,
             }
         }
     }
@@ -25495,8 +25671,11 @@ mod cuda_engine {
                 )?;
                 self.engine
                     .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
-                // L2 TTL checkpoint of the prompt state (never for ZDR or zero TTL).
-                if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| sp.save) {
+                // L2 TTL checkpoint of the prompt state (never for ZDR or zero TTL), unless the
+                // prefill already sealed one at the prompt's last turn boundary.
+                if let Some(sp) = session_prefix_for(&job.input, &job.ext)
+                    .filter(|sp| sp.save && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none())
+                {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
@@ -26693,7 +26872,11 @@ mod cuda_engine {
             };
             let wave3c = Wave3cState {
                 w4a4_prefill_min_b: if w4a4_moe_loaded {
-                    wave3c_knobs.w4a4_prefill_min_b
+                    resolve_w4a4_prefill_min_b(
+                        wave3c_knobs.w4a4_prefill_min_b,
+                        use_sm120,
+                        hardware_profile.sm_count,
+                    )
                 } else {
                     0
                 },
@@ -26710,6 +26893,7 @@ mod cuda_engine {
                 v29,
                 lm_head_ts,
                 qsa,
+                qsa_multimodal: wave3c_knobs.qsa_multimodal,
                 suffix_k12_rounds: 0,
                 concurrent_spec_graph_hits: 0,
                 concurrent_spec_draft_graph_hits: 0,
@@ -26773,18 +26957,20 @@ mod cuda_engine {
                 qwen4_weights::flat_image::probe_flat_filesystem(path).describe()
             });
             let engram_on_network_fs = ssd_engram.is_some()
-                && qwen4_weights::flat_image::probe_flat_filesystem(&config.checkpoint_dir).mode
+                && qwen4_weights::flat_image::probe_flat_filesystem(&engram_fs_probe_path(&config.checkpoint_dir))
+                    .mode
                     == FlatLoadMode::Network;
             let wave7b = Wave7bKnobs::from_lookup(|name| std::env::var(name).ok());
             let wave8b = Wave8bKnobs::from_lookup(|name| std::env::var(name).ok());
             let wave10b = Wave10bKnobs::from_lookup(|name| std::env::var(name).ok());
             let wave11b = Wave11bKnobs::from_lookup(|name| std::env::var(name).ok());
             let wave12b = Wave12bKnobs::from_lookup(|name| std::env::var(name).ok());
-            let hot_engram_cache = should_alloc_hot_engram_cache(
-                wave8b.engram_ram_cache,
-                engram_on_network_fs,
-                resolved.engram_cache_policy,
-            )
+            let hot_engram_cache = (ssd_engram.is_some()
+                && should_alloc_hot_engram_cache(
+                    wave8b.engram_ram_cache,
+                    engram_on_network_fs,
+                    resolved.engram_cache_policy,
+                ))
             .then(|| HotEngramFp8Cache::new(HOT_ENGRAM_CACHE_SLOTS, HIDDEN_SIZE));
             let weights_fingerprint = qwen4_cache::fnv1a64_bytes(
                 format!(
@@ -29205,8 +29391,8 @@ mod cuda_engine {
         ///   skipped and every row is a Dirac row;
         /// - Stage B: otherwise the batched DFlash2 draft (7 drafts per slot, one 896-byte
         ///   readback);
-        /// - Stage C: per slot, a Stage A burst overrides DFlash2, a short disagreeing grammar
-        ///   burst splices in, or grammar + suffix on the virtual tail behind DFlash2's drafts
+        /// - Stage C: per slot, a Stage A burst overrides DFlash2, a short grammar prefix owns
+        ///   its rows on Dirac rows, or grammar + suffix on the virtual tail behind DFlash2's drafts
         ///   extends them, up to `K - 1 = 15` (see [`hybrid_slot_drafts`]).
         ///
         /// Then ONE 40-layer verify forward over `B = C * k` rows (`k = 8 / 12 / 16`, see
@@ -30903,8 +31089,14 @@ mod cuda_engine {
                     num_linear_layers: self.layers.len() - num_full_layers,
                 },
                 contract: sp.contract.clone(),
-                image_hashes: sp.image_hashes.clone(),
-                mrope: sp.mrope.clone(),
+                // A turn-boundary checkpoint is shorter than the prompt: key it on its own rows.
+                image_hashes: sp
+                    .image_hashes
+                    .iter()
+                    .filter(|(pos, _)| *pos < tokens.len())
+                    .cloned()
+                    .collect(),
+                mrope: sp.mrope[..tokens.len().min(sp.mrope.len())].to_vec(),
             };
             let caches = Arc::clone(&self.session_caches);
             let blind = sp
@@ -33021,14 +33213,16 @@ mod cuda_engine {
                 }
             }
 
-            // QSA indexer for prefill chunks contiguous with the indexed keys (text positions only):
-            // positions upload, then `Some(sparse)` for the full-attention layers.
+            // QSA indexer for prefill chunks contiguous with the indexed keys (image chunks too
+            // with `QWEN4_QSA_MULTIMODAL`): positions upload, then `Some(sparse)` for the
+            // full-attention layers.
+            let qsa_multimodal = self.wave3c.qsa_multimodal;
             let qsa_sparse = match self.wave3c.qsa.as_mut() {
-                Some(q) if step.mm_slots.is_none() => {
+                Some(q) if qsa_chunk_eligible(qsa_multimodal, step.mm_slots.is_some()) => {
                     let start = step.start_pos as usize;
                     let plan = qsa_forward_plan(q.valid_len, start, b, q.max_tokens);
                     if plan.is_some() {
-                        let positions: Vec<i32> = (step.start_pos..step.start_pos + b_i32).collect();
+                        let positions = qsa_chunk_positions(step.start_pos, b_i32);
                         self.mem_ops.memcpy_htod_async(
                             q.positions.device_ptr(),
                             i32_slice_as_bytes(&positions),
@@ -35297,15 +35491,7 @@ mod cuda_engine {
             }
 
             // Compute next 1D text RoPE position strictly after all 3D mRoPE prompt positions.
-            let max_mrope = input
-                .pos_t
-                .iter()
-                .zip(&input.pos_h)
-                .zip(&input.pos_w)
-                .map(|((&t, &h), &w)| t.max(h).max(w))
-                .max()
-                .unwrap_or(-1);
-            self.next_rope_pos = max_mrope + 1;
+            self.next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
 
             // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
             // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
@@ -35366,8 +35552,18 @@ mod cuda_engine {
                     rt.pause_warmup(paused);
                 }
             });
+            // L2 checkpoint at the last turn boundary (see [`safe_session_checkpoint_depth`]):
+            // the prefill stops there, seals the state, then runs the generation cue, so the
+            // next turn (which renders this cue differently) still hits the checkpoint.
+            let mut checkpoint_split = session
+                .filter(|sp| sp.save)
+                .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
+                .filter(|&d| d > start);
+            let split_saved = checkpoint_split.is_some();
             while start < prompt_len {
-                let end = (start + self.max_prefill_chunk).min(prompt_len);
+                let end = (start + self.max_prefill_chunk)
+                    .min(prompt_len)
+                    .min(checkpoint_split.unwrap_or(usize::MAX));
                 let b = end - start;
                 let is_last = end == prompt_len;
                 let chunk_mm_slots = if !mm_slots_all.is_empty()
@@ -35439,6 +35635,25 @@ mod cuda_engine {
                             lm_head_mode: LmHeadMode::Skip,
                         })?;
                     }
+                }
+
+                if checkpoint_split == Some(end)
+                    && let Some(sp) = session
+                {
+                    checkpoint_split = None;
+                    if need_speculative && mtp_active {
+                        // The checkpoint's MTP boundary hidden is row `end - 1`.
+                        self.mem_ops.memcpy_dtod_async(
+                            self.scratch.last_hc_streams.device_ptr(),
+                            self.scratch.hc_streams.device_ptr() + ((b - 1) * HC_STREAM_BYTES) as u64,
+                            HC_STREAM_BYTES,
+                            stream,
+                        )?;
+                    }
+                    let full_rope_pos = self.next_rope_pos;
+                    self.next_rope_pos = mrope_next_pos(&input.pos_t[..end], &input.pos_h[..end], &input.pos_w[..end]);
+                    self.save_session_state(sp, &input.prompt_tokens[..end]);
+                    self.next_rope_pos = full_rope_pos;
                 }
 
                 start = end;
@@ -35564,8 +35779,9 @@ mod cuda_engine {
                     })?;
                 }
                 // L2 checkpoint of the prompt state, after `tok0` streamed and before decode
-                // mutates SSM state. ZDR / zero TTL never reach here (`save == false`).
-                if let Some(sp) = session.filter(|sp| sp.save) {
+                // mutates SSM state, unless the prefill already sealed one at the turn boundary.
+                // ZDR / zero TTL never reach here (`save == false`).
+                if !split_saved && let Some(sp) = session.filter(|sp| sp.save) {
                     self.save_session_state(sp, &input.prompt_tokens);
                 }
 
@@ -35862,12 +36078,14 @@ mod cuda_engine {
                         )?;
 
                         // Preserve verified Layer-39 HC streams before any MTP launch.
-                        self.mem_ops.memcpy_dtod_async(
-                            self.scratch.mtp_saved_hc.device_ptr(),
-                            self.scratch.hc_streams.device_ptr(),
-                            verify_b * HC_STREAM_BYTES,
-                            stream,
-                        )?;
+                        if should_save_mtp_verify_hc(self.mtp.is_some()) {
+                            self.mem_ops.memcpy_dtod_async(
+                                self.scratch.mtp_saved_hc.device_ptr(),
+                                self.scratch.hc_streams.device_ptr(),
+                                verify_b * HC_STREAM_BYTES,
+                                stream,
+                            )?;
+                        }
 
                         let mut accepted = 0usize;
                         let mut rejected_corr: Option<i32> = None;
@@ -35988,12 +36206,13 @@ mod cuda_engine {
                             accepted,
                             !round_had_mtp_drafts,
                         ));
-                        if std::mem::take(&mut self.dflash2_pacing.round_pending) {
+                        if let Some(dflash2_rows) = self.dflash2_pacing.round_pending.take() {
                             let pacing = &mut self.dflash2_pacing;
                             let in_think =
                                 is_in_think_prose(&lookahead_text, pacing.think_open_at_start);
                             pacing.adaptive.observe(k, accepted);
-                            pacing.shortlist.observe(k, accepted, in_think);
+                            let (rows, rows_accepted) = dflash2_pacing_sample(dflash2_rows, k, accepted);
+                            pacing.shortlist.observe(rows, rows_accepted, in_think);
                         }
                         if stopped_early {
                             decode_stats.decode_rounds += 1;
@@ -36515,7 +36734,8 @@ mod cuda_engine {
                         &self.wave3c.v29,
                         self.wave3c.concurrent_spec_draft_graph_hits,
                     );
-                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields, v29_fields] {
+                    let v30_fields = v30_profile_fields(&self.kernels.v30_loaded(), self.wave3c.qsa_multimodal);
+                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields, v29_fields, v30_fields] {
                         if let serde_json::Value::Object(fields) = extra {
                             out.extend(fields);
                         }
@@ -38661,6 +38881,7 @@ mod cuda_engine {
                 self.dflash2.as_ref().map_or(0, |d| d.draft_len),
                 plan_ctx.lookahead_text,
                 self.dflash2_pacing.think_open_at_start,
+                adaptive_think_shrink_ema(self.sm_grid.sm_count),
             );
             let drafts = self.dflash2_draft(
                 plan_ctx.cur_tok,
@@ -38674,10 +38895,9 @@ mod cuda_engine {
             }
             decode_stats.dflash2_rounds += 1;
             decode_stats.dflash2_draft_tokens += drafts.len();
-            self.dflash2_pacing.round_pending = true;
-            // Hybrid: a short grammar burst that disagrees with DFlash2 splices in, and grammar
-            // + suffix tokens on the virtual tail behind DFlash2's drafts fill the round up to
-            // `B = 8`, all on Dirac rows (DFlash2's own rows keep their distributions).
+            // Hybrid: a short grammar prefix owns its rows (Dirac, DFlash2's rows dropped), and
+            // grammar + suffix tokens on the virtual tail fill the round up to `cap`, all on
+            // Dirac rows (DFlash2's own rows, when kept, keep their distributions).
             let cap = plan_ctx.max_total_drafts.min(MAX_VERIFY_DRAFTS);
             let burst = HybridBurst {
                 tokens: plan.draft_tokens.clone(),
@@ -38695,9 +38915,13 @@ mod cuda_engine {
             });
             decode_stats.json_draft_tokens += hybrid.grammar;
             decode_stats.suffix_draft_tokens += hybrid.suffix;
-            if hybrid.drafts != drafts {
+            // DFlash2's own rows are the ones before the first Dirac row.
+            self.dflash2_pacing.round_pending = Some(hybrid.dirac_from);
+            // A Dirac row whose token equals DFlash2's sample still needs its `p = 1.0` staged.
+            let pm_mask = hybrid_point_mass_mask(&hybrid);
+            if pm_mask != 0 || hybrid.drafts != drafts {
                 let is_stochastic = plan_ctx.out_mode == DecodeOutputMode::GpuStochasticTop32;
-                self.sync_draft_overrides_to_dev(&drafts, &hybrid.drafts, hybrid_point_mass_mask(&hybrid), is_stochastic)?;
+                self.sync_draft_overrides_to_dev(&drafts, &hybrid.drafts, pm_mask, is_stochastic)?;
             }
             // GPU verify reads `draft_topk_*` written by the selector (and the Dirac overrides
             // above); these host-side point masses are never consulted on this path.
@@ -44397,35 +44621,88 @@ mod tests {
     }
 
     #[test]
+    fn w6e_wide_gpus_shrink_think_drafts_only_below_ema_1_4() {
+        assert_eq!(DEFAULT_THINK_SHRINK_EMA, 2.8);
+        assert_eq!(adaptive_think_shrink_ema(170), 1.4, "RTX 5090");
+        assert_eq!(adaptive_think_shrink_ema(188), 1.4, "RTX PRO 6000");
+        assert_eq!(adaptive_think_shrink_ema(48), DEFAULT_THINK_SHRINK_EMA, "GB10");
+        let think = "Let me reconsider the boundary";
+        let at = |ema: f32, sms: usize| {
+            select_adaptive_dflash2_draft_len(
+                &AdaptiveDflash2State { ema_accept: ema },
+                true,
+                7,
+                think,
+                true,
+                adaptive_think_shrink_ema(sms),
+            )
+        };
+        assert_eq!(at(2.0, 170), 7, "B = 8 costs only +23% over B = 4 on RTX 5090");
+        assert_eq!(at(1.39, 170), 3);
+        assert_eq!(at(1.4, 170), 7);
+        assert_eq!(at(2.0, 48), 3);
+    }
+
+    #[test]
+    fn w6e_shortlist_pacing_counts_only_verified_dflash2_rows() {
+        // 3 DFlash2 rows + 4 suffix rows verified, 1 accepted: not a full DFlash2 round.
+        assert_eq!(dflash2_pacing_sample(3, 7, 1), (3, 1));
+        let mut g = Dflash2ShortlistGuard::new(true);
+        for _ in 0..8 {
+            let (rows, acc) = dflash2_pacing_sample(3, 7, 1);
+            g.observe(rows, acc, false);
+        }
+        assert!(g.use_shortlist(), "suffix-extended short rounds never trip the guard");
+        // A full 7-row DFlash2 round extended to 15 rows: acceptance counts DFlash2 rows only.
+        assert_eq!(dflash2_pacing_sample(7, 15, 12), (7, 7));
+        assert_eq!(dflash2_pacing_sample(7, 15, 1), (7, 1));
+        // Grammar prefix owned the round (no DFlash2 rows), or the verify was shorter.
+        assert_eq!(dflash2_pacing_sample(0, 6, 6), (0, 0));
+        assert_eq!(dflash2_pacing_sample(7, 4, 2), (4, 2));
+        let mut g = Dflash2ShortlistGuard::new(true);
+        for _ in 0..4 {
+            let (rows, acc) = dflash2_pacing_sample(7, 15, 1);
+            g.observe(rows, acc, false);
+        }
+        assert!(!g.use_shortlist());
+    }
+
+    #[test]
+    fn w6e_mtp_saved_hc_copy_only_when_an_mtp_head_can_read_it() {
+        assert!(should_save_mtp_verify_hc(true));
+        assert!(!should_save_mtp_verify_hc(false));
+    }
+
+    #[test]
     fn wave7b_adaptive_dflash2_draft_len_shrinks_only_inside_think_prose() {
         let think = "Checking the seller's photos";
         let json = "ok</think>\n\n{\n  \"category\": \"";
         let mut st = AdaptiveDflash2State::default();
         assert_eq!(st.ema_accept, 5.0);
         // Fresh state: full depth everywhere.
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true), 7);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true, DEFAULT_THINK_SHRINK_EMA), 7);
 
         // Low acceptance in think prose: ema 5.0 -> 3.6 -> 2.69 -> 2.1. Only `B = 4` (3 drafts)
         // and `B = 8` (7 drafts) remain: `B = 5` was strictly dominated (Wave 9B).
         st.observe(7, 1);
         assert!((st.ema_accept - 3.6).abs() < 1e-4);
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true), 7);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true, DEFAULT_THINK_SHRINK_EMA), 7);
         st.observe(7, 1);
         assert!((st.ema_accept - 2.69).abs() < 1e-4);
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true), 3);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true, DEFAULT_THINK_SHRINK_EMA), 3);
         st.observe(7, 1);
         assert!(st.ema_accept < 2.6);
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true), 3);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true, DEFAULT_THINK_SHRINK_EMA), 3);
         // Outside think (JSON / tool call / answer) always uses the full depth.
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, json, true), 7);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, json, true, DEFAULT_THINK_SHRINK_EMA), 7);
         // Disabled knob or a non-default draft length never changes depth.
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, false, 7, think, true), 7);
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 5, think, true), 5);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, false, 7, think, true, DEFAULT_THINK_SHRINK_EMA), 7);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 5, think, true, DEFAULT_THINK_SHRINK_EMA), 5);
 
         // A fully accepted round promotes straight back to `B = 8`.
         st.observe(3, 3);
         assert_eq!(st.ema_accept, 5.5);
-        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true), 7);
+        assert_eq!(select_adaptive_dflash2_draft_len(&st, true, 7, think, true, DEFAULT_THINK_SHRINK_EMA), 7);
         // Zero drafts verified is not a full accept.
         let mut z = AdaptiveDflash2State { ema_accept: 2.0 };
         z.observe(0, 0);
@@ -44618,12 +44895,40 @@ mod tests {
     }
 
     #[test]
-    fn wave8b_hot_engram_cache_only_on_network_fs_with_retain_in_host_ram() {
+    fn w6e_hot_engram_cache_on_network_fs_or_retain_in_host_ram_unless_overridden() {
         use EngramCachePolicy::*;
-        assert!(should_alloc_hot_engram_cache(true, true, RetainInHostRam));
-        assert!(!should_alloc_hot_engram_cache(false, true, RetainInHostRam), "knob off");
-        assert!(!should_alloc_hot_engram_cache(true, false, RetainInHostRam), "local SSD");
-        assert!(!should_alloc_hot_engram_cache(true, true, TrimHostRss), "GB10");
+        assert!(should_alloc_hot_engram_cache(None, true, RetainInHostRam));
+        assert!(should_alloc_hot_engram_cache(None, false, RetainInHostRam), "local SSD, RAM retained");
+        assert!(should_alloc_hot_engram_cache(None, true, TrimHostRss), "network FS");
+        assert!(!should_alloc_hot_engram_cache(None, false, TrimHostRss), "GB10 local NVMe");
+        assert!(!should_alloc_hot_engram_cache(Some(false), true, RetainInHostRam), "env off");
+        assert!(should_alloc_hot_engram_cache(Some(true), false, TrimHostRss), "env on");
+    }
+
+    #[test]
+    fn w6e_engram_fs_probe_path_follows_symlinked_model_views() {
+        let root = wave2a_unique_dir("w6e-engram");
+        let volume = root.join("volume");
+        let view = root.join("view");
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::create_dir_all(&view).unwrap();
+        std::fs::write(volume.join("model-00007-of-00011.safetensors"), b"x").unwrap();
+        std::fs::write(view.join("config.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(
+            volume.join("model-00007-of-00011.safetensors"),
+            view.join("model-00007-of-00011.safetensors"),
+        )
+        .unwrap();
+        let real = std::fs::canonicalize(volume.join("model-00007-of-00011.safetensors")).unwrap();
+        assert_eq!(engram_fs_probe_path(&view), real);
+        // No shard file: the canonical checkpoint directory.
+        assert_eq!(engram_fs_probe_path(&volume.join("..").join("volume")), std::fs::canonicalize(&volume).unwrap().join("model-00007-of-00011.safetensors"));
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(engram_fs_probe_path(&empty), std::fs::canonicalize(&empty).unwrap());
+        // Missing directory: the path as given.
+        assert_eq!(engram_fs_probe_path(&root.join("missing")), root.join("missing"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -44670,13 +44975,14 @@ mod tests {
         assert!(!none.v14_gdn_fuse);
         assert!(!none.v18_lmhead_tc);
         assert!(none.v18_tc);
-        assert!(none.engram_ram_cache);
+        assert_eq!(none.engram_ram_cache, None);
         assert_eq!(none.v17_tc_min_b, 5);
         assert!(!knobs(&[("QWEN4_V14_MEGA_FUSION", "1")]).v14_gdn_fuse);
         assert!(knobs(&[("QWEN4_V14_GDN_FUSE", "1"), ("QWEN4_V14_MEGA_FUSION", "0")]).v14_gdn_fuse);
         assert!(knobs(&[("QWEN4_V18_LMHEAD_TC", "1")]).v18_lmhead_tc);
         assert!(!knobs(&[("QWEN4_V18_TC", "0")]).v18_tc);
-        assert!(!knobs(&[("QWEN4_ENGRAM_RAM_CACHE", "off")]).engram_ram_cache);
+        assert_eq!(knobs(&[("QWEN4_ENGRAM_RAM_CACHE", "off")]).engram_ram_cache, Some(false));
+        assert_eq!(knobs(&[("QWEN4_ENGRAM_RAM_CACHE", "1")]).engram_ram_cache, Some(true));
         assert_eq!(knobs(&[("QWEN4_V17_TC_MIN_B", "3")]).v17_tc_min_b, 3);
         // The V14 GDN verify selector itself only sees the GDN knob.
         assert!(select_v14_gdn_verify(
@@ -44820,7 +45126,7 @@ mod tests {
     fn wave9b_adaptive_dflash2_draft_len_drops_the_dominated_b5_tier() {
         let think = "Let me reconsider the boundary";
         let at = |ema: f32| {
-            select_adaptive_dflash2_draft_len(&AdaptiveDflash2State { ema_accept: ema }, true, 7, think, true)
+            select_adaptive_dflash2_draft_len(&AdaptiveDflash2State { ema_accept: ema }, true, 7, think, true, DEFAULT_THINK_SHRINK_EMA)
         };
         assert_eq!(at(0.0), 3);
         assert_eq!(at(2.79), 3);
@@ -46894,8 +47200,9 @@ mod tests {
         assert_eq!(
             none,
             Wave3cKnobs {
-                w4a4_prefill_min_b: 1024,
+                w4a4_prefill_min_b: None,
                 qsa_sparse: true,
+                qsa_multimodal: true,
                 qsa_max_seq_len: None,
                 v27_fused_lmhead: true,
                 v27_gdn_tc: true,
@@ -46913,10 +47220,11 @@ mod tests {
             ("QWEN4_V27_GDN_TC", "false"),
         ]);
         let off = Wave3cKnobs::from_lookup(|k| env.get(k).map(|v| v.to_string()));
-        assert_eq!(off.w4a4_prefill_min_b, 0);
+        assert_eq!(off.w4a4_prefill_min_b, Some(0));
         assert!(!off.qsa_sparse && !off.v27_fused_lmhead && !off.v27_gdn_tc);
         assert_eq!(off.qsa_max_seq_len, Some(32_768));
-        assert!(!should_use_w4a4_prefill_moe(4096, off.w4a4_prefill_min_b, true));
+        let min_b = resolve_w4a4_prefill_min_b(off.w4a4_prefill_min_b, true, 170);
+        assert!(!should_use_w4a4_prefill_moe(4096, min_b, true));
     }
 
     #[test]
@@ -47011,7 +47319,7 @@ mod tests {
             assert!(!k.v28_shared_down && !k.v28_w4a16_moe && !k.v28_gdn && !k.v28_qsa_union, "{off}");
             // V28 switches never touch the V26 / V27 ones.
             assert!(k.qsa_sparse && k.v27_gdn_tc && k.v27_fused_lmhead);
-            assert_eq!(k.w4a4_prefill_min_b, DEFAULT_W4A4_PREFILL_MIN_B);
+            assert_eq!(k.w4a4_prefill_min_b, None);
         }
         // Each env var disables exactly its own path.
         let only_gdn_off = Wave3cKnobs::from_lookup(|k| (k == "QWEN4_V28_GDN").then(|| "0".to_string()));
@@ -47977,6 +48285,51 @@ mod tests {
     }
 
     #[test]
+    fn w6e_w4a4_prefill_min_b_defaults_to_64_on_large_blackwell_and_env_wins() {
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 170), 64, "RTX 5090");
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 188), 64, "RTX PRO 6000");
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 120), 64);
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 119), DEFAULT_W4A4_PREFILL_MIN_B);
+        assert_eq!(resolve_w4a4_prefill_min_b(None, false, 170), DEFAULT_W4A4_PREFILL_MIN_B, "no sm_120a path");
+        assert_eq!(resolve_w4a4_prefill_min_b(None, false, 48), DEFAULT_W4A4_PREFILL_MIN_B, "GB10");
+        assert_eq!(resolve_w4a4_prefill_min_b(Some(1024), true, 170), 1024);
+        assert_eq!(resolve_w4a4_prefill_min_b(Some(0), true, 170), 0);
+        let k = Wave3cKnobs::from_lookup(|key| (key == "QWEN4_W4A4_PREFILL_MIN_B").then(|| "256".to_string()));
+        assert_eq!(k.w4a4_prefill_min_b, Some(256));
+    }
+
+    #[test]
+    fn w6e_qsa_multimodal_switch_indexes_image_chunks_without_gaps() {
+        assert!(Wave3cKnobs::from_lookup(|_| None).qsa_multimodal);
+        let off = Wave3cKnobs::from_lookup(|k| (k == "QWEN4_QSA_MULTIMODAL").then(|| "0".to_string()));
+        assert!(!off.qsa_multimodal && off.qsa_sparse);
+        assert!(qsa_chunk_eligible(true, true));
+        assert!(qsa_chunk_eligible(true, false));
+        assert!(qsa_chunk_eligible(false, false));
+        assert!(!qsa_chunk_eligible(false, true));
+        // Text, image, text chunks of one 6K prompt: with the switch on every chunk indexes
+        // contiguous positions, so `valid_len` never gaps and the chunks past 2K go sparse.
+        let run = |qsa_multimodal: bool| {
+            let mut valid_len = 0usize;
+            let mut plans = Vec::new();
+            for (start, has_mm) in [(0usize, false), (2048, true), (4096, false)] {
+                let plan = qsa_chunk_eligible(qsa_multimodal, has_mm)
+                    .then(|| qsa_forward_plan(valid_len, start, 2048, 8192))
+                    .flatten();
+                if plan.is_some() {
+                    assert_eq!(qsa_chunk_positions(start as i32, 2048), (start as i32..start as i32 + 2048).collect::<Vec<_>>());
+                    valid_len = start + 2048;
+                }
+                plans.push(plan);
+            }
+            (plans, valid_len)
+        };
+        assert_eq!(run(true), (vec![Some(false), Some(true), Some(true)], 6144));
+        // Off: the image chunk leaves a gap, so the text chunk after it stays dense too.
+        assert_eq!(run(false), (vec![Some(false), None, None], 2048));
+    }
+
+    #[test]
     fn wave3c_qsa_runs_only_on_contiguous_prefill_chunks_and_goes_sparse_past_2048() {
         let max_tokens = 8192;
         // First chunk of a fresh prompt: indexer on, dense selection (<= 2048 tokens).
@@ -48246,6 +48599,43 @@ mod tests {
     // ---------------------------------------------------------------------------------------
     // Track E2 (V29)
     // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn w6e_v30_abi_matches_the_kernel_header_and_its_predecessor_abis() {
+        let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
+            abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+        };
+        let v30 = wave3c_cuh_kernel_arg_counts(include_str!(
+            "../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh"
+        ));
+        assert_eq!(v30, owned(&V30_KERNEL_ABI));
+        let count = |abi: &[(&str, usize)], name: &str| abi.iter().find(|(n, _)| *n == name).unwrap().1;
+        assert_eq!(V30_KERNEL_ABI[0], ("ple_conv_record_history_v30_sm120", 5));
+        assert_eq!(V30_KERNEL_ABI[1], ("ple_conv_commit_history_v30_sm120", 4));
+        assert_eq!(V30_KERNEL_ABI[2].1, count(&V20_KERNEL_ABI, V20_FULL_ATTN_DECODE_FP8_TC_B8));
+        assert_eq!(V30_KERNEL_ABI[3].1, count(&V21_KERNEL_ABI, V21_HC_DOWN_UP_MIX_TC_B8));
+        assert_eq!(V30_KERNEL_ABI[4].1, count(&V17_KERNEL_ABI, V17_GDN_4WAY_CONV_TC_B8));
+        assert_eq!(V30_KERNEL_ABI[5].1, count(&V18_KERNEL_ABI, V18_ROUTER_SHARED_GU_TC_B8));
+        assert_eq!(V30_KERNEL_ABI[6].1, count(&V18_KERNEL_ABI, V18_TOP8_SHARED_DOWN));
+        assert_eq!(V30_KERNEL_ABI[7].1, count(&V18_KERNEL_ABI, V18_LMHEAD_TOPK_TC_B8));
+        assert_eq!(V30_KERNEL_ABI[8].1, count(&V28_KERNEL_ABI, "gdn_prefill_tc_chunk16_recur_v28_sm120"));
+        assert_eq!(V30_KERNEL_ABI[9].0, "moe_gate_up_w4a4_m16_v30_sm120");
+        assert_eq!(V30_KERNEL_ABI[10].0, "moe_down_w4a4_m16_v30_sm120");
+    }
+
+    #[test]
+    fn w6e_v30_profile_reports_loaded_kernels_and_keeps_single_stream_at_b8() {
+        let mut loaded = [true; 11];
+        loaded[10] = false;
+        let f = v30_profile_fields(&loaded, true);
+        assert_eq!(f["v30_kernels_loaded"], 10);
+        assert_eq!(f["v30_kernels_total"], 11);
+        assert_eq!(f["v30_kernels_missing"][0], "moe_down_w4a4_m16_v30_sm120");
+        assert_eq!(f["v30_b16_enabled"], false, "B = 9..=16 verify still lacks its GDN / verify kernels");
+        assert_eq!(f["single_stream_max_verify_b"], MAX_DECODE_BATCH);
+        assert_eq!(f["qsa_multimodal_enabled"], true);
+        assert_eq!(v30_profile_fields(&[false; 11], false)["qsa_multimodal_enabled"], false);
+    }
 
     #[test]
     fn v29_abi_matches_the_kernel_header() {
@@ -48603,13 +48993,13 @@ mod tests {
         // No extension: the slot stops at DFlash2's 7 drafts.
         let plain = hybrid_slot_drafts(Some(&dflash2), &burst(Vec::new(), 0), 15, |_| (Vec::new(), 0));
         assert_eq!((plain.drafts.len(), plain.dirac_from), (7, 7));
-        // A short grammar burst that disagrees with DFlash2 at position 1 splices there: row 0
-        // keeps DFlash2's distribution, rows 1.. are Dirac rows.
+        // A short grammar burst owns its rows on Dirac rows from row 0, even where DFlash2's
+        // sample agrees (row 0), and DFlash2's rows behind it are dropped.
         let splice = hybrid_slot_drafts(Some(&dflash2), &burst(vec![10, 99, 98], 3), 15, |base| {
             assert_eq!(base, &[10, 99, 98]);
             (vec![97], 0)
         });
-        assert_eq!((splice.drafts, splice.dirac_from, splice.grammar, splice.suffix), (vec![10, 99, 98, 97], 1, 2, 1));
+        assert_eq!((splice.drafts, splice.dirac_from, splice.grammar, splice.suffix), (vec![10, 99, 98, 97], 0, 3, 1));
         // A suffix-only burst never overrides DFlash2 (only grammar is structural).
         let sfx = hybrid_slot_drafts(Some(&dflash2), &burst(vec![99, 98], 0), 15, |_| (Vec::new(), 0));
         assert_eq!((sfx.drafts, sfx.dirac_from), (dflash2.to_vec(), 7));
@@ -48622,6 +49012,142 @@ mod tests {
         // Point-mass mask of the single-stream verify: rows `dirac_from..len`.
         assert_eq!(hybrid_point_mass_mask(&capped), 0b0111_1000);
         assert_eq!(hybrid_point_mass_mask(&plain), 0);
+    }
+
+    /// Token stream of a chat prompt as the live `chatcmpl-1` repro rendered it: every turn is
+    /// `<|im_start|>role\n ... <|im_end|>\n`, a historical assistant turn has no think block,
+    /// and the generation cue is `<|im_start|>assistant\n<think>` (plus `\n\n</think>\n`
+    /// when effort is off).
+    fn w6e_chat(effort_off: bool, turns: &[(&str, &[i32])]) -> Vec<i32> {
+        use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID};
+        const NL: i32 = 198;
+        const THINK_OPEN: i32 = 248_068;
+        const THINK_CLOSE: i32 = 248_069;
+        let role = |r: &str| match r {
+            "system" => 8_948,
+            "user" => 872,
+            _ => 77_091,
+        };
+        let effort_tok = if effort_off { 1_001 } else { 1_002 };
+        let mut out = vec![IM_START_ID, role("system"), NL, 3_000, 3_001, effort_tok];
+        out.extend((0..40).map(|i| 4_000 + i));
+        out.extend([IM_END_ID, NL]);
+        for (r, body) in turns {
+            out.extend([IM_START_ID, role(r), NL]);
+            out.extend_from_slice(body);
+            out.extend([IM_END_ID, NL]);
+        }
+        out.extend([IM_START_ID, role("assistant"), NL, THINK_OPEN]);
+        if effort_off {
+            out.extend([271, THINK_CLOSE, NL]);
+        }
+        out
+    }
+
+    #[test]
+    fn w6e_mrope_next_pos_of_a_checkpoint_prefix_ignores_the_rows_behind_it() {
+        // Text rows 0..3, a 2x2 image at t = 3 (h / w up to 4), text resumes at 5.
+        let t = [0, 1, 2, 3, 3, 3, 3, 5, 6];
+        let h = [0, 1, 2, 3, 3, 4, 4, 5, 6];
+        let w = [0, 1, 2, 3, 4, 3, 4, 5, 6];
+        assert_eq!(mrope_next_pos(&t, &h, &w), 7);
+        assert_eq!(mrope_next_pos(&t[..7], &h[..7], &w[..7]), 5);
+        assert_eq!(mrope_next_pos(&[], &[], &[]), 0);
+    }
+
+    #[test]
+    fn w6e_safe_session_checkpoint_depth_ends_at_the_last_turn_boundary() {
+        use crate::qwen4_tokenizer::IM_END_ID;
+        let user1: Vec<i32> = (5_000..5_100).collect();
+        let user2: Vec<i32> = (6_000..6_020).collect();
+        // `enable_thinking: false` multi-turn: turn 1 seals before its generation cue, and turn
+        // 2 (which renders turn 1's reply without the cue's think block) shares every token of
+        // that checkpoint.
+        let t1 = w6e_chat(true, &[("user", &user1)]);
+        let d1 = safe_session_checkpoint_depth(&t1).expect("turn boundary");
+        assert_eq!(t1[d1 - 1], IM_END_ID);
+        assert_eq!(t1.len() - d1, 8, "newline + `<|im_start|>assistant\n<think>\n\n</think>\n`");
+        let t2 = w6e_chat(true, &[("user", &user1), ("assistant", &[7_000]), ("user", &user2)]);
+        assert_eq!(&t2[..d1], &t1[..d1], "turn 2 extends turn 1's checkpoint");
+        let full_len_shared = t1.iter().zip(&t2).take_while(|(a, b)| a == b).count();
+        assert!(full_len_shared < t1.len(), "a full-prompt checkpoint would miss");
+        let d2 = safe_session_checkpoint_depth(&t2).unwrap();
+        assert!(d2 > d1 && t2[d2 - 1] == IM_END_ID);
+        // Thinking on: same boundary rule, the cue is one token shorter.
+        let t1_on = w6e_chat(false, &[("user", &user1)]);
+        let d1_on = safe_session_checkpoint_depth(&t1_on).unwrap();
+        assert_eq!(t1_on.len() - d1_on, 5);
+        let t2_on = w6e_chat(false, &[("user", &user1), ("assistant", &[7_000]), ("user", &user2)]);
+        assert_eq!(&t2_on[..d1_on], &t1_on[..d1_on]);
+        // `reasoning_effort` flips change only what follows the boundary when the system turn
+        // is the same (`enable_thinking: false` and `reasoning_effort: "none"` both render
+        // effort off), so the cue difference never breaks the hit.
+        assert_eq!(&t1[..d1], &w6e_chat(true, &[("user", &user1)])[..d1]);
+        // A `low` <-> `none` flip rewrites the system turn ("Reasoning effort is set to ..."),
+        // so the two prompts diverge before any turn boundary: no checkpoint depth can hit.
+        let diverge = t1.iter().zip(&t1_on).take_while(|(a, b)| a == b).count();
+        assert!(diverge < d1.min(d1_on));
+        // `None`: no `<|im_end|>`, a boundary at the very end, or a checkpoint too short.
+        assert_eq!(safe_session_checkpoint_depth(&[1, 2, 3]), None);
+        assert_eq!(safe_session_checkpoint_depth(&t1[..d1]), None);
+        let short = [1, IM_END_ID, 198, 5];
+        assert_eq!(safe_session_checkpoint_depth(&short), None);
+        assert!(MIN_SESSION_CHECKPOINT_TOKENS > short.len());
+    }
+
+    /// Exact probability that one speculative row emits `tok` when the drafter samples from
+    /// `q`, the target is `p`, and the row's proposal is DFlash2's `q` (rows `< dirac_from`) or a
+    /// Dirac point mass at the staged draft (rows `>= dirac_from`), enumerated over every
+    /// DFlash2 sample (accept `min(1, p / q_row)`, else resample `norm(max(0, p - q_row))`).
+    fn w6e_emit_prob(p: &[f64], q: &[f64], grammar_tok: i32, tok: usize) -> f64 {
+        let burst = HybridBurst { tokens: vec![grammar_tok], grammar: 1 };
+        let mut total = 0.0;
+        for (x, &qx) in q.iter().enumerate() {
+            let plan = hybrid_slot_drafts(Some(&[x as i32]), &burst, 1, |_| (Vec::new(), 0));
+            let d = plan.drafts[0] as usize;
+            let q_row: Vec<f64> = if plan.dirac_from == 0 {
+                (0..p.len()).map(|v| if v == d { 1.0 } else { 0.0 }).collect()
+            } else {
+                q.to_vec()
+            };
+            let accept = (p[d] / q_row[d]).min(1.0);
+            let resid: Vec<f64> = p.iter().zip(&q_row).map(|(a, b)| (a - b).max(0.0)).collect();
+            let z: f64 = resid.iter().sum();
+            let reject_to_tok = if z > 0.0 { resid[tok] / z } else { 0.0 };
+            total += qx * ((if d == tok { accept } else { 0.0 }) + (1.0 - accept) * reject_to_tok);
+        }
+        total
+    }
+
+    #[test]
+    fn w6e_grammar_rows_are_dirac_regardless_of_the_dflash2_sample() {
+        // Target and DFlash2 both put 0.5 on the grammar token 0. Choosing the proposal by
+        // whether DFlash2's sample matched emitted token 0 with probability 0.75.
+        let (p, q) = ([0.5, 0.5], [0.5, 0.5]);
+        assert!((w6e_emit_prob(&p, &q, 0, 0) - 0.5).abs() < 1e-12);
+        assert!((w6e_emit_prob(&p, &q, 0, 1) - 0.5).abs() < 1e-12);
+        // Any other target / drafter pair also reproduces the target exactly.
+        let (p, q) = ([0.2, 0.3, 0.5], [0.6, 0.1, 0.3]);
+        for tok in 0..3 {
+            assert!((w6e_emit_prob(&p, &q, 2, tok) - p[tok]).abs() < 1e-12);
+        }
+        // A matching DFlash2 sample still stages the grammar prefix on Dirac rows and drops the
+        // DFlash2 rows behind it (they were conditioned on DFlash2's own prefix).
+        let burst = HybridBurst { tokens: vec![10, 11], grammar: 2 };
+        let plan = hybrid_slot_drafts(Some(&[10, 11, 12, 13]), &burst, 15, |base| {
+            assert_eq!(base, &[10, 11]);
+            (vec![40, 41], 1)
+        });
+        assert_eq!((plan.drafts, plan.dirac_from, plan.grammar, plan.suffix), (vec![10, 11, 40, 41], 0, 3, 1));
+        // Without a grammar prefix DFlash2's rows and distributions stay untouched.
+        let none = HybridBurst { tokens: Vec::new(), grammar: 0 };
+        let plan = hybrid_slot_drafts(Some(&[10, 11]), &none, 15, |_| (vec![7], 0));
+        assert_eq!(hybrid_point_mass_mask(&plan), 0b100);
+        assert_eq!((plan.drafts, plan.dirac_from, plan.suffix), (vec![10, 11, 7], 2, 1));
+        // The grammar prefix is capped at `cap`.
+        let long = HybridBurst { tokens: vec![1, 2, 3], grammar: 3 };
+        let plan = hybrid_slot_drafts(Some(&[9]), &long, 2, |_| unreachable!());
+        assert_eq!((plan.drafts, plan.dirac_from, plan.grammar), (vec![1, 2], 0, 2));
     }
 
     #[test]

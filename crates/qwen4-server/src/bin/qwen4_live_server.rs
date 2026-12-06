@@ -940,13 +940,17 @@ mod protocol {
         }
     }
 
-    /// Appends a compact trailing `system` instruction carrying `response_format.json_schema.schema`
-    /// when a request asks for strict JSON-schema output (e.g. Doc Summary `structured_summary`).
-    /// Placed at the tail so leading L1 `.q4state` prefixes remain byte-identical.
+    /// Appends a compact JSON-schema directive carrying `response_format.json_schema.schema` to
+    /// the last `user` message when a request asks for strict JSON-schema output (e.g. Summary
+    /// Pack `structured_summary`). Qwen4's chat template downweights a trailing `system` turn
+    /// after `user`, so the directive rides on the user turn instead; every earlier message stays
+    /// byte-identical, keeping L1 `.q4state` and L2 prefixes intact. A `user` message is pushed
+    /// only when none exists.
     pub fn append_json_schema_instruction(
         messages: &mut Vec<qwen4_server::qwen4_chat::ChatMessage>,
         response_format: Option<&Value>,
     ) {
+        use qwen4_server::qwen4_chat::{ChatMessage, ContentPart, MessageContent};
         let Some(rf) = response_format else {
             return;
         };
@@ -956,12 +960,16 @@ mod protocol {
         let Some(schema) = rf.get("json_schema").and_then(|js| js.get("schema")) else {
             return;
         };
-        if let Ok(compact) = serde_json::to_string(schema) {
-            messages.push(qwen4_server::qwen4_chat::ChatMessage {
-                role: "system".to_string(),
-                content: Some(qwen4_server::qwen4_chat::MessageContent::Text(format!(
-                    "Respond ONLY with a single valid JSON object matching this exact JSON Schema (no markdown fences, no commentary, no extra keys):\n{compact}"
-                ))),
+        let Ok(compact) = serde_json::to_string(schema) else {
+            return;
+        };
+        let directive = format!(
+            "Respond ONLY with a single raw JSON object that strictly validates against this JSON Schema (exact property names, nested object shapes, and required fields; no markdown fences or extra text):\n{compact}"
+        );
+        let Some(user) = messages.iter_mut().rev().find(|m| m.role == "user") else {
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: Some(MessageContent::Text(directive)),
                 reasoning_content: None,
                 reasoning: None,
                 tool_calls: None,
@@ -969,6 +977,27 @@ mod protocol {
                 id: None,
                 name: None,
             });
+            return;
+        };
+        match user.content.as_mut() {
+            Some(MessageContent::Text(text)) => {
+                text.push_str("\n\n");
+                text.push_str(&directive);
+            }
+            Some(MessageContent::Parts(parts)) => {
+                let last_text = parts.iter_mut().rev().find_map(|p| match p {
+                    ContentPart::Text { text } => Some(text),
+                    _ => None,
+                });
+                match last_text {
+                    Some(text) => {
+                        text.push_str("\n\n");
+                        text.push_str(&directive);
+                    }
+                    None => parts.push(ContentPart::Text { text: directive }),
+                }
+            }
+            None => user.content = Some(MessageContent::Text(directive)),
         }
     }
 
@@ -6372,46 +6401,102 @@ mod tests {
         assert!(adm2.contract.as_ref().expect("zdr contract").zdr);
     }
 
-    #[test]
-    fn json_schema_response_format_appends_trailing_system_instruction() {
-        let mut msgs = vec![
-            qwen4_server::qwen4_chat::ChatMessage {
-                role: "system".to_string(),
-                content: Some(qwen4_server::qwen4_chat::MessageContent::Text("sys0".to_string())),
-                reasoning_content: None,
-                reasoning: None,
-                tool_calls: None,
-                tool_call_id: None,
-                id: None,
-                name: None,
-            },
-            qwen4_server::qwen4_chat::ChatMessage {
-                role: "user".to_string(),
-                content: Some(qwen4_server::qwen4_chat::MessageContent::Text("case".to_string())),
-                reasoning_content: None,
-                reasoning: None,
-                tool_calls: None,
-                tool_call_id: None,
-                id: None,
-                name: None,
-            },
-        ];
-        let rf = serde_json::json!({
+    fn chat_msg(role: &str, text: &str) -> qwen4_server::qwen4_chat::ChatMessage {
+        qwen4_server::qwen4_chat::ChatMessage {
+            role: role.to_string(),
+            content: Some(qwen4_server::qwen4_chat::MessageContent::Text(text.to_string())),
+            reasoning_content: None,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            id: None,
+            name: None,
+        }
+    }
+
+    fn msg_text(m: &qwen4_server::qwen4_chat::ChatMessage) -> String {
+        match m.content.as_ref() {
+            Some(qwen4_server::qwen4_chat::MessageContent::Text(t)) => t.clone(),
+            Some(qwen4_server::qwen4_chat::MessageContent::Parts(parts)) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    qwen4_server::qwen4_chat::ContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+            None => String::new(),
+        }
+    }
+
+    fn summary_schema_rf() -> serde_json::Value {
+        serde_json::json!({
             "type": "json_schema",
             "json_schema": {
                 "name": "structured_summary",
                 "strict": true,
                 "schema": {"type": "object", "required": ["summary"]}
             }
-        });
-        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&rf));
-        assert_eq!(msgs.len(), 3);
+        })
+    }
+
+    #[test]
+    fn json_schema_directive_appends_to_last_user_message_not_trailing_system() {
+        let mut msgs = vec![
+            chat_msg("system", "sys0"),
+            chat_msg("user", "first"),
+            chat_msg("assistant", "ack"),
+            chat_msg("user", "case"),
+        ];
+        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&summary_schema_rf()));
+        assert_eq!(msgs.len(), 4, "no message may be pushed when a user turn exists");
+        assert!(msgs.iter().filter(|m| m.role == "system").count() == 1);
+        assert_eq!(msgs[3].role, "user");
+        let text = msg_text(&msgs[3]);
+        assert!(text.starts_with("case\n\nRespond ONLY with a single raw JSON object that strictly validates"), "got: {text}");
+        assert!(text.ends_with(":\n{\"required\":[\"summary\"],\"type\":\"object\"}"), "got: {text}");
+    }
+
+    #[test]
+    fn json_schema_directive_leaves_earlier_messages_byte_identical() {
+        let original = vec![
+            chat_msg("system", "sys0 prefix"),
+            chat_msg("user", "first"),
+            chat_msg("assistant", "ack"),
+            chat_msg("user", "case"),
+        ];
+        let mut msgs = original.clone();
+        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&summary_schema_rf()));
+        for (i, (after, before)) in msgs.iter().zip(&original).take(3).enumerate() {
+            assert_eq!(
+                serde_json::to_string(after).expect("ser"),
+                serde_json::to_string(before).expect("ser"),
+                "message {i} changed"
+            );
+        }
+    }
+
+    #[test]
+    fn json_schema_directive_appends_to_last_text_part_of_multipart_user() {
+        let mut msgs = vec![chat_msg("system", "sys0"), chat_msg("user", "")];
+        msgs[1].content = Some(qwen4_server::qwen4_chat::MessageContent::Parts(vec![
+            qwen4_server::qwen4_chat::ContentPart::Text { text: "case".to_string() },
+        ]));
+        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&summary_schema_rf()));
+        assert_eq!(msgs.len(), 2);
+        assert!(msg_text(&msgs[1]).starts_with("case\n\nRespond ONLY"), "got: {}", msg_text(&msgs[1]));
+    }
+
+    #[test]
+    fn json_schema_directive_pushes_user_message_when_none_exists() {
+        let mut msgs = vec![chat_msg("system", "sys0")];
+        crate::protocol::append_json_schema_instruction(&mut msgs, Some(&summary_schema_rf()));
+        assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0].role, "system");
-        assert_eq!(msgs[2].role, "system");
-        let text = match msgs[2].content.as_ref() {
-            Some(qwen4_server::qwen4_chat::MessageContent::Text(t)) => t.as_str(),
-            _ => "",
-        };
+        assert_eq!(msg_text(&msgs[0]), "sys0");
+        assert_eq!(msgs[1].role, "user");
+        let text = msg_text(&msgs[1]);
+        assert!(text.starts_with("Respond ONLY with a single raw JSON object"), "got: {text}");
         assert!(text.contains("\"required\":[\"summary\"]"), "got: {text}");
     }
 }

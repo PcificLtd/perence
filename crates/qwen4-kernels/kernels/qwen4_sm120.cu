@@ -20505,3 +20505,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 //                + K <= 16 multi-slot stochastic verify + device-length shortlist lm_head
 // ============================================================================
 #include "qwen4_sm120_v29.cuh"
+
+// ============================================================================
+// Track W6-K (V30): B <= 16 decode / verify kernels (two-slab NVFP4 Tensor Core tiles, 4-token
+//                   FP8 attention CTAs, PLE conv history, 2-warp GDN recurrence, W4A4 m16 MoE)
+// ============================================================================
+#include "qwen4_sm120_v30.cuh"

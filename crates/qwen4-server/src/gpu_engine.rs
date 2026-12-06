@@ -2295,7 +2295,11 @@ pub fn ecu_slot_allow_spec(
     }
     if tr.rounds == 0 {
         if unified && active_c >= 4 && !has_grammar {
-            timers.online_breakeven_emit(active_c, k, model) <= 2.6
+            // At C = 4..=8 on GB10 UMA, plain decode runs the fast v15+v32 B<=8 MoE path
+            // (~355 tok/s) while spec (B=16..32) crosses into W4A4; start plain-first unless
+            // measured breakeven is <= 2.15 (still earns a single-shot probe after 48 ticks).
+            let max_start_breakeven = if active_c <= 8 { 2.15 } else { 2.6 };
+            timers.online_breakeven_emit(active_c, k, model) <= max_start_breakeven
         } else {
             true
         }
@@ -2568,6 +2572,57 @@ pub fn select_adaptive_spec_k_for_hw(
     select_hybrid_spec_k(lens, max_rows, c, k_fit.min(cap))
 }
 
+/// Wave V10 adaptive per-round verify width selector (`K in {3, 4, 6, 8, 12, 16}`):
+/// - Explicit `QWEN4_CONCURRENT_SPEC_MAX_K` always wins.
+/// - On unified-memory GB10 (`unified_memory == true`) at `c >= 4`:
+///   - Expands smoothly to `6 / 8 / 12 / 16` when the cohort quorum holds a deterministic
+///     grammar / suffix / session-pattern burst longer than 3 tokens (`burst_need > 4`).
+///   - Expands to `K = 6` when the cohort's mean observed acceptance EMA is high (`>= 4.2`).
+///   - Shrinks to `K = 3` on low-acceptance chatty cohorts (`avg_ema < 2.2`) when `c >= 8`
+///     (preserving the `c * K >= 16` W4A4 floor while cutting verify compute 25%).
+///   - Defaults to compact `K = 4` on normal prose (`c * 4 >= 16`).
+/// - On discrete GPUs (`unified_memory == false`), preserves `select_adaptive_spec_k_for_hw`.
+pub fn select_adaptive_spec_k_v10(
+    burst_lens: &[usize],
+    lens: &[usize],
+    slot_emas: &[f32],
+    (max_rows, c, k_fit): (usize, usize, usize),
+    max_k_override: Option<usize>,
+    unified_memory: bool,
+) -> usize {
+    if max_k_override.is_some() || !unified_memory || c < 4 {
+        return select_adaptive_spec_k_for_hw(lens, max_rows, c, k_fit, max_k_override, unified_memory);
+    }
+    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(2));
+    let n = c.min(burst_lens.len());
+    if n > 0 {
+        let mut sorted_bursts = burst_lens[..n].to_vec();
+        sorted_bursts.sort_unstable_by(|a, b| b.cmp(a));
+        let burst_need = sorted_bursts[adaptive_spec_k_quorum(n).min(n) - 1] + 1;
+        if burst_need > 4 {
+            return [6usize, CONCURRENT_SPEC_K, CONCURRENT_SPEC_MID_K, CONCURRENT_SPEC_MAX_K]
+                .into_iter()
+                .find(|&k| k >= burst_need && k <= widest)
+                .unwrap_or(widest);
+        }
+    }
+    let avg_ema = if slot_emas.is_empty() {
+        2.5f32
+    } else {
+        slot_emas.iter().copied().sum::<f32>() / slot_emas.len() as f32
+    };
+    if avg_ema >= 4.2 {
+        let k6 = 6usize.min(widest);
+        if c * k6 <= max_rows {
+            return k6;
+        }
+    }
+    if avg_ema < 2.2 && c >= 8 && c * 3 >= 16 {
+        return 3usize.min(k_fit.max(2));
+    }
+    4usize.min(k_fit.max(2))
+}
+
 /// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
 /// one-token-per-slot decode. `spec_slots` is `None` without a speculative pool or DFlash2.
 /// Every slot must sit inside the pool, have a ring that ends at its fed token's position and
@@ -2687,6 +2742,14 @@ pub fn hybrid_stage_a_burst(
 /// the round skips the DFlash2 draft and its readback.
 pub fn hybrid_all_covered(burst_lens: &[usize]) -> bool {
     !burst_lens.is_empty() && burst_lens.iter().all(|&n| n >= HYBRID_STAGE_A_MIN_TOKENS)
+}
+
+/// Verify-width-aware Stage A coverage check: skips the `~6.6 ms` DFlash2 pass whenever every
+/// slot already holds at least `(target_k - 1).min(HYBRID_STAGE_A_MIN_TOKENS)` deterministic
+/// grammar / suffix / session-pattern tokens (e.g. `>= 3` tokens at `K = 4`).
+pub fn hybrid_all_covered_for_k(burst_lens: &[usize], target_k: usize) -> bool {
+    let min_needed = target_k.saturating_sub(1).clamp(1, HYBRID_STAGE_A_MIN_TOKENS);
+    !burst_lens.is_empty() && burst_lens.iter().all(|&n| n >= min_needed)
 }
 
 /// One slot's drafts of a hybrid round. Rows `0..dirac_from` keep DFlash2's own draft
@@ -2825,7 +2888,12 @@ pub struct SlotDraftState {
     /// Decoded completion text, tok0 onward.
     pub committed_text: String,
     matcher: crate::tool_routing::SuffixDraftMatcher,
-    /// History tokens in `matcher`: everything but the fed token, which the lookups append.
+    /// 16-token, 32-candidate per-slot suffix drafter (wiped on release).
+    suffix_v10: qwen4_cache::SuffixDrafter,
+    /// Keyed-SHA256 handle into the RAM-only [`qwen4_cache::SessionPatternStore`].
+    session_key: Option<qwen4_cache::SessionPatternKey>,
+    session_final_turn: bool,
+    /// History tokens in `matcher` / `suffix_v10`: everything but the fed token.
     pushed: usize,
 }
 
@@ -2860,15 +2928,39 @@ impl SlotDraftState {
             json_lookahead,
             committed_text: String::new(),
             matcher,
+            suffix_v10: qwen4_cache::SuffixDrafter::new(),
+            session_key: None,
+            session_final_turn: false,
             pushed: 0,
         }
     }
 
-    /// Pushes the history tokens the matcher does not hold yet (all but the fed token).
+    /// Binds this slot to a keyed RAM-only session pattern ring (wiped on `release_slot` when
+    /// ZDR-ephemeral or `final_turn`).
+    pub fn attach_session_pattern(
+        &mut self,
+        key: qwen4_cache::SessionPatternKey,
+        final_turn: bool,
+    ) {
+        self.session_key = Some(key);
+        self.session_final_turn = final_turn;
+    }
+
+    pub fn session_pattern_binding(&self) -> Option<(qwen4_cache::SessionPatternKey, bool)> {
+        self.session_key.map(|k| (k, self.session_final_turn))
+    }
+
+    pub fn suffix_v10(&self) -> &qwen4_cache::SuffixDrafter {
+        &self.suffix_v10
+    }
+
+    /// Pushes the history tokens the matchers do not hold yet (all but the fed token).
     pub fn sync(&mut self, history: &[i32]) {
         let live = history.len().saturating_sub(1);
         if live > self.pushed {
-            self.matcher.push_slice(&history[self.pushed..live]);
+            let delta = &history[self.pushed..live];
+            self.matcher.push_slice(delta);
+            self.suffix_v10.ingest_tokens(delta);
             self.pushed = live;
         }
     }
@@ -2890,12 +2982,80 @@ impl SlotDraftState {
         chained_literal_after(self.tool_grammar.as_ref(), self.json_lookahead.as_ref(), text)
     }
 
-    /// Zeroes the decoded text before dropping it (zero data retention).
+    /// Zeroes the decoded text and suffix token ring before dropping (zero data retention).
     pub fn wipe(&mut self) {
         let mut bytes = std::mem::take(&mut self.committed_text).into_bytes();
         bytes.fill(0);
         std::hint::black_box(&bytes);
+        self.suffix_v10.clear();
+        self.session_key = None;
     }
+}
+
+/// Extends `drafts` up to `cap` using the 16-token per-slot [`qwen4_cache::SuffixDrafter`] and
+/// the ZDR-safe RAM-only [`qwen4_cache::SessionPatternStore`], choosing the higher-order match
+/// (`>= 4`, or `>= 3` behind grammar tokens). Every appended token is verified losslessly on a
+/// Dirac row (`p = 1.0`).
+pub fn extend_drafts_with_v10_patterns(
+    drafts: &mut Vec<i32>,
+    history: &[i32],
+    cur_tok: i32,
+    st: &SlotDraftState,
+    session_patterns: Option<&qwen4_cache::SessionPatternStore>,
+    (cap, grammar_ctx): (usize, bool),
+    now: std::time::Instant,
+) -> usize {
+    let remaining = cap.saturating_sub(drafts.len());
+    if remaining == 0 {
+        return 0;
+    }
+    let min_order = if grammar_ctx { 3 } else { 4 };
+    let mut best_order = 0usize;
+    let mut best_tokens: Vec<i32> = Vec::new();
+
+    if drafts.is_empty() {
+        let prop = st.suffix_v10().propose(remaining);
+        if prop.match_order >= min_order && !prop.tokens.is_empty() {
+            best_order = prop.match_order;
+            best_tokens = prop.tokens;
+        }
+    }
+
+    if let (Some(store), Some((key, _))) = (session_patterns, st.session_pattern_binding()) {
+        // Build the last up-to-16 tokens of `[history_without_last, cur_tok, drafts]` on the stack.
+        let mut tail = [0i32; 16];
+        let mut tlen = 0usize;
+        let hist_prefix = if history.last().copied() == Some(cur_tok) {
+            &history[..history.len().saturating_sub(1)]
+        } else {
+            history
+        };
+        let total = hist_prefix.len() + 1 + drafts.len();
+        let skip = total.saturating_sub(16);
+        for (idx, &tok) in hist_prefix
+            .iter()
+            .chain(std::iter::once(&cur_tok))
+            .chain(drafts.iter())
+            .enumerate()
+        {
+            if idx >= skip && tlen < 16 {
+                tail[tlen] = tok;
+                tlen += 1;
+            }
+        }
+        let prop = store.propose(key, &tail[..tlen], remaining, now);
+        if prop.match_order >= min_order
+            && !prop.tokens.is_empty()
+            && (prop.match_order > best_order
+                || (prop.match_order == best_order && prop.tokens.len() > best_tokens.len()))
+        {
+            best_tokens = prop.tokens;
+        }
+    }
+
+    let take = best_tokens.len().min(remaining);
+    drafts.extend_from_slice(&best_tokens[..take]);
+    take
 }
 
 /// Entries per draft distribution row the stochastic verify reads (`[.., 32]` ids / probs).
@@ -12823,7 +12983,7 @@ mod cuda_engine {
         v28_qsa_union_grid_x, v28_qsa_union_attn_grid,
         wave3c_profile_fields, kv_page_copy_plan_after_shared,
         l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k,
-        hybrid_stage_a_burst, hybrid_all_covered, hybrid_slot_drafts, chain_grammar_and_suffix,
+        hybrid_stage_a_burst, hybrid_slot_drafts, chain_grammar_and_suffix,
         pack_hybrid_round, dirac_row_runs, HybridBurst, HybridSlotDraft, SlotDraftState,
         chained_literal_after, hybrid_point_mass_mask, coalesce_page_runs, single_stream_can_yield,
         should_scrub_slot_vram, parse_scrub_vram_env, SingleServeOutcome, SingleYieldSlot,
@@ -27410,6 +27570,8 @@ mod cuda_engine {
         single_thinking_closures: u64,
         /// Auto-captured non-secret static system+tools prefix continuations (compute-skipping Auto-L1).
         static_prefix_cache: StaticPrefixStateCache<Arc<FrozenToolState>>,
+        /// Strictly in-memory, ZDR-safe per-session n-gram/pattern drafter (never persisted).
+        session_patterns: qwen4_cache::SessionPatternStore,
         /// Requests that skipped leading system+tools prefill via `static_prefix_cache`.
         static_prefix_hits: u64,
         /// Active resumable background chunked prefill cursor (Lever 3).
@@ -28233,7 +28395,7 @@ mod cuda_engine {
         /// Hybrid drafter state of a speculative slot (`None` outside the speculative pool):
         /// the request's tool-call grammar and JSON Schema lookahead, with the suffix matcher
         /// seeded by the tool's static boilerplate and both drafters' seed fragments.
-        fn new_slot_draft_state(&self, slot: usize, job: &ConcurrentJob) -> Option<SlotDraftState> {
+        fn new_slot_draft_state(&mut self, slot: usize, job: &ConcurrentJob) -> Option<SlotDraftState> {
             self.pool
                 .as_deref()
                 .and_then(|p| p.spec.as_ref())
@@ -28242,7 +28404,7 @@ mod cuda_engine {
             let boilerplate: &[&str] = job.input.tool_hint.as_ref().map_or(&[], |h| {
                 static_tool_json_boilerplate_with_ext(&h.tool, &*self.engine.extension)
             });
-            Some(SlotDraftState::new(
+            let mut st = SlotDraftState::new(
                 build_tool_call_drafter(&job.ext),
                 job.input
                     .json_lookahead
@@ -28250,7 +28412,37 @@ mod cuda_engine {
                     .filter(|_| self.engine.config.enable_json_lookahead),
                 boilerplate,
                 |frag| tok.tokenize_segment(frag, false),
-            ))
+            );
+            let now = Instant::now();
+            let contract = job.ext.contract.as_ref();
+            let zdr = contract.is_some_and(|c| c.zdr)
+                || job.ext.blind_cache_key.is_some()
+                || (contract.is_none() && job.ext.generic_prefix_cache_ttl_secs.is_none());
+            let (tenant, session_id, ttl, zdr_ephemeral) = if !zdr
+                && let Some(c) = contract
+                && let Some(run_id) = c.run_id.as_deref()
+                && c.cache_ttl_secs > 0
+            {
+                (
+                    c.tenant_id.as_deref(),
+                    run_id.to_string(),
+                    Some(std::time::Duration::from_secs(c.cache_ttl_secs.min(600))),
+                    false,
+                )
+            } else {
+                // ZDR or anonymous single-turn request: ephemeral per-request key wiped immediately
+                // when `release_slot` drops its refcount to 0.
+                (None, format!("ephem-{}", job.job_id), Some(std::time::Duration::from_secs(300)), true)
+            };
+            let key = self.engine.session_patterns.derive_key(tenant, &session_id);
+            self.engine
+                .session_patterns
+                .begin_turn(key, ttl, zdr_ephemeral, now);
+            self.engine
+                .session_patterns
+                .ingest(key, &job.input.prompt_tokens, now);
+            st.attach_session_pattern(key, job.ext.final_turn || zdr_ephemeral);
+            Some(st)
         }
     }
 
@@ -28797,6 +28989,11 @@ mod cuda_engine {
                 .unwrap_or_default();
             if let Some(st) = self.slot_drafts[slot].as_mut() {
                 st.push_text(&text);
+                if let Some((key, _)) = st.session_pattern_binding() {
+                    self.engine
+                        .session_patterns
+                        .ingest(key, &[token], Instant::now());
+                }
             }
             if let Some(gram) = self.slot_grammars[slot].as_mut() {
                 let is_eos = token == ENDOFTEXT_ID || token == IM_END_ID;
@@ -28814,6 +29011,9 @@ mod cuda_engine {
             self.samplers[slot] = None;
             self.slot_grammars[slot] = None;
             if let Some(mut st) = self.slot_drafts[slot].take() {
+                if let Some((key, final_turn)) = st.session_pattern_binding() {
+                    self.engine.session_patterns.end_turn(key, final_turn);
+                }
                 st.wipe();
             }
             if let Some(spec) = self.pool.as_deref_mut().and_then(|p| p.spec.as_mut()) {
@@ -30315,6 +30515,7 @@ mod cuda_engine {
                         Some(total_vram_bytes as u64),
                     ),
                 ),
+                session_patterns: qwen4_cache::SessionPatternStore::default(),
                 static_prefix_hits: 0,
                 bg_prefill: None,
                 scrub_vram_on_release: parse_scrub_vram_env(
@@ -33254,7 +33455,9 @@ mod cuda_engine {
             let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit) - 1;
             // Stage A: every slot's deterministic burst (hard grammar forced span, then legacy
             // lookahead literal, then suffix tokens).
+            let now_pat = Instant::now();
             let tok = Arc::clone(&self.tokenizer);
+            let session_patterns_ref = &self.session_patterns;
             let bursts: Vec<HybridBurst> = rows
                 .iter()
                 .map(|r| match slot_drafts.get_mut(r.slot).and_then(Option::as_mut) {
@@ -33273,13 +33476,47 @@ mod cuda_engine {
                                 .map(|lit| tok.tokenize_segment(&lit, false))
                                 .unwrap_or_default()
                         });
-                        hybrid_stage_a_burst(literal, st.matcher(), r.token, cap)
+                        let mut burst = hybrid_stage_a_burst(literal, st.matcher(), r.token, cap);
+                        if burst.tokens.len() < cap {
+                            let grammar_ctx = burst.grammar > 0;
+                            super::extend_drafts_with_v10_patterns(
+                                &mut burst.tokens,
+                                r.history,
+                                r.token,
+                                st,
+                                Some(session_patterns_ref),
+                                (cap, grammar_ctx),
+                                now_pat,
+                            );
+                        }
+                        burst
                     }
                     None => HybridBurst::default(),
                 })
                 .collect();
             let burst_lens: Vec<usize> = bursts.iter().map(|b| b.tokens.len()).collect();
-            let skip_draft = hybrid_all_covered(&burst_lens);
+            let slot_emas: Vec<f32> = pool
+                .spec
+                .as_ref()
+                .map(|sp| {
+                    rows.iter()
+                        .map(|r| {
+                            sp.slot_spec_trackers
+                                .get(r.slot)
+                                .map_or(2.5, |tr| tr.ema_emit)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let initial_target_k = super::select_adaptive_spec_k_v10(
+                &burst_lens,
+                &burst_lens,
+                &slot_emas,
+                (max_rows, c, k_fit),
+                self.wave3c.concurrent_spec_max_k,
+                self.hardware_profile.unified_memory,
+            );
+            let skip_draft = super::hybrid_all_covered_for_k(&burst_lens, initial_target_k);
             self.stage_concurrent_slot_tables(pool, rows)?;
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
             let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
@@ -33411,6 +33648,17 @@ mod cuda_engine {
                             let mut ext = base.to_vec();
                             let (grammar, _) =
                                 chain_grammar_and_suffix(&mut ext, &literal, st.matcher(), r.token, cap, false);
+                            if ext.len() < cap {
+                                super::extend_drafts_with_v10_patterns(
+                                    &mut ext,
+                                    r.history,
+                                    r.token,
+                                    st,
+                                    Some(&self.session_patterns),
+                                    (cap, grammar > 0),
+                                    now_pat,
+                                );
+                            }
                             (ext.split_off(base.len()), grammar)
                         }
                         None => (Vec::new(), 0),
@@ -33418,11 +33666,11 @@ mod cuda_engine {
                 })
                 .collect();
             let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
-            let k = select_adaptive_spec_k_for_hw(
+            let k = super::select_adaptive_spec_k_v10(
+                &burst_lens,
                 &lens,
-                max_rows,
-                c,
-                k_fit,
+                &slot_emas,
+                (max_rows, c, k_fit),
                 self.wave3c.concurrent_spec_max_k,
                 self.hardware_profile.unified_memory,
             );
@@ -55117,6 +55365,109 @@ mod tests {
         // Explicit override always wins on both topologies.
         assert_eq!(select_adaptive_spec_k_for_hw(&[7; 32], 4096, 32, 16, Some(3), true), 3);
         assert_eq!(select_adaptive_spec_k_for_hw(&[7; 16], 4096, 16, 16, Some(8), true), 8);
+    }
+
+    #[test]
+    fn v10_adaptive_spec_k_expands_on_structured_bursts_and_high_ema_stays_compact_on_prose() {
+        // Normal prose on GB10 UMA: stays at compact K = 4 (C*4 >= 16 W4A4 floor).
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[2.5; 16], (4096, 16, 16), None, true),
+            4
+        );
+        // Low-EMA chatty prose at C = 16: shrinks to K = 3 (16*3 = 48 >= 16, saves 25% verify).
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[1.8; 16], (4096, 16, 16), None, true),
+            3
+        );
+        // At C = 4, K = 3 would hit B = 12 < 16 W4A4 cliff, so MUST stay >= 4.
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 4], &[7; 4], &[1.8; 4], (4096, 4, 16), None, true),
+            4
+        );
+        // High-EMA repetitive / code cohort on GB10 UMA: expands to K = 6.
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[4.6; 16], (4096, 16, 16), None, true),
+            6
+        );
+        // Structured JSON / tool-call / session-pattern burst (11 forced tokens): expands to K = 12!
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[11; 16], &[11; 16], &[3.0; 16], (4096, 16, 16), None, true),
+            12
+        );
+        // 15 forced tokens at C = 8: expands to K = 16!
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[15; 8], &[15; 8], &[3.0; 8], (4096, 8, 16), None, true),
+            16
+        );
+        // Discrete GPU preserves Wave 9 K = 8 / 12 / 16 behavior.
+        assert_eq!(
+            select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[2.4; 16], (4096, 16, 16), None, false),
+            8
+        );
+    }
+
+    #[test]
+    fn v10_hybrid_all_covered_for_k_skips_dflash2_at_k4_with_3_forced_tokens() {
+        assert!(hybrid_all_covered_for_k(&[3, 4, 3], 4));
+        assert!(!hybrid_all_covered_for_k(&[3, 2, 3], 4));
+        assert!(!hybrid_all_covered_for_k(&[5, 5], 8));
+        assert!(hybrid_all_covered_for_k(&[6, 7], 8));
+        assert!(!hybrid_all_covered_for_k(&[], 4));
+    }
+
+    #[test]
+    fn v10_ecu_slot_allow_spec_starts_plain_first_at_c4_to_c8_on_uma_without_blocking_probes() {
+        let profile = qwen4_core::HardwareProfile::gb10_spark();
+        let model = crate::adaptive_ecu::BlackwellCostModel::from_profile(&profile, 8);
+        let mut timers = crate::adaptive_ecu::OnlineStepTimers::default();
+        // Real GB10 timings: C = 8 plain = 22.5 ms (v15+v32 = 355 tok/s), C = 8 spec K=4 = 54 ms -> breakeven = 2.40 > 2.15.
+        for _ in 0..8 {
+            timers.record_plain_step(8, 22.5);
+            timers.record_verify_round_k(8, 4, 54.0);
+        }
+        let mut tr = SlotSpecTracker::default();
+        // Fresh prose slot at C = 8 starts plain-first instead of burning 3 warmup spec rounds.
+        assert!(!ecu_slot_allow_spec(&tr, 8, 4, false, true, &timers, &model));
+        // Grammar-constrained request at C = 8 STILL starts spec-first immediately!
+        assert!(ecu_slot_allow_spec(&tr, 8, 4, true, true, &timers, &model));
+        // Periodic single-shot probe after 48 plain ticks still works to discover predictable spans.
+        tr.probe_pending = true;
+        assert!(ecu_slot_allow_spec(&tr, 8, 4, false, true, &timers, &model));
+        // Discrete GPU unaffected.
+        tr.probe_pending = false;
+        assert!(ecu_slot_allow_spec(&tr, 8, 8, false, false, &timers, &model));
+    }
+
+    #[test]
+    fn v10_slot_draft_state_extends_with_suffix_v10_and_session_patterns_and_wipes_zdr() {
+        let mut store = qwen4_cache::SessionPatternStore::default();
+        let now = std::time::Instant::now();
+        let key = store.derive_key(Some("acme"), "session-1");
+        store.begin_turn(key, None, false, now);
+        store.ingest(key, &[10, 20, 30, 40, 50, 60, 70, 80], now);
+        store.end_turn(key, false);
+
+        let mut st = SlotDraftState::new(None, None, &[], |_| Vec::new());
+        st.attach_session_pattern(key, false);
+        let history = [10, 20, 30, 40];
+        st.sync(&history);
+
+        let mut drafts = Vec::new();
+        let added = extend_drafts_with_v10_patterns(
+            &mut drafts,
+            &history,
+            40,
+            &st,
+            Some(&store),
+            (4, false),
+            now,
+        );
+        assert_eq!(added, 4);
+        assert_eq!(drafts, vec![50, 60, 70, 80]);
+
+        // Wipe clears both committed text and suffix_v10 cleanly.
+        st.wipe();
+        assert!(st.suffix_v10().is_empty());
     }
 
     #[test]

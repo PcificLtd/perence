@@ -5,6 +5,7 @@ pub mod ephemeral_blind_cache;
 pub mod kv_pool;
 pub mod paged_slot_pool;
 pub mod radix;
+pub mod session_patterns;
 pub mod ssd_vault;
 pub mod ssm_pool;
 pub mod state_snapshot;
@@ -22,6 +23,10 @@ pub use state_snapshot::{
     PAYLOAD_SECTION_ALIGN, STATE_SNAPSHOT_MAGIC, STATE_SNAPSHOT_VERSION, SectionSpan,
     StateSnapshotError, StateSnapshotHeader, ToolStateBank, ToolStateKey, fnv1a64_bytes,
     fnv1a64_tokens,
+};
+pub use session_patterns::{
+    DEFAULT_MAX_PATTERN_SESSIONS, DEFAULT_SESSION_PATTERN_TTL, MAX_SESSION_PATTERN_TOKENS,
+    SessionPatternKey, SessionPatternProposal, SessionPatternStore,
 };
 pub use suffix_drafter::{SuffixDrafter, SuffixProposal, merge_suffix_and_dflash2_drafts};
 

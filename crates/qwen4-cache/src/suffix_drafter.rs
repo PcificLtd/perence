@@ -29,7 +29,7 @@ pub struct SuffixProposal {
     pub confidence: f32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SuffixDrafter {
     tokens: Vec<i32>,
     /// Gram hash -> end positions `p` with `tokens[p - n..p]` equal to the gram.

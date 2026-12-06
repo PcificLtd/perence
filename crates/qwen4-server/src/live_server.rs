@@ -979,22 +979,69 @@ mod protocol {
         }
     }
 
+    fn resolve_schema_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+        let ptr = ref_str.strip_prefix('#')?;
+        if ptr.is_empty() {
+            return Some(root);
+        }
+        let mut cur = root;
+        for seg in ptr.split('/').skip(1) {
+            let unescaped = seg.replace("~1", "/").replace("~0", "~");
+            cur = cur.get(&unescaped)?;
+        }
+        Some(cur)
+    }
+
     /// Renders a minimal 1-line JSON shape skeleton from a JSON Schema node so models immediately
-    /// see nested object and array shapes (for example `{"summary":{"evidence":["<string>"],"text":"<string>"}}`)
+    /// see nested object and array shapes, `$ref`/`$defs`, multi-value enums, and nullable unions
     /// without mistaking nested objects for plain strings. Pure generic JSON Schema recursion.
-    fn json_schema_skeleton(schema: &Value, depth: usize) -> Value {
-        if depth >= 6 {
+    fn json_schema_skeleton(root: &Value, schema: &Value, depth: usize) -> Value {
+        if depth >= 8 {
             return Value::String("...".to_string());
         }
-        if let Some(first) = schema
-            .get("enum")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
+        if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str)
+            && let Some(target) = resolve_schema_ref(root, ref_str)
         {
-            return first.clone();
+            return json_schema_skeleton(root, target, depth + 1);
+        }
+        if let Some(c) = schema.get("const") {
+            return c.clone();
+        }
+        if let Some(arr) = schema.get("enum").and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            if arr.len() == 1 {
+                return arr[0].clone();
+            }
+            if arr.iter().all(Value::is_string) && arr.len() <= 6 {
+                let choices: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                return Value::String(format!("<{}>", choices.join("|")));
+            }
+            return arr[0].clone();
+        }
+        if let Some(types) = schema.get("type").and_then(Value::as_array) {
+            let non_null: Vec<&str> = types
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|&t| t != "null")
+                .collect();
+            let nullable = types.iter().any(|v| v.as_str() == Some("null"));
+            if let Some(&primary) = non_null.first() {
+                if nullable && non_null.len() == 1 {
+                    return match primary {
+                        "string" => Value::String("<string|null>".to_string()),
+                        "integer" => Value::String("<integer|null>".to_string()),
+                        "number" => Value::String("<number|null>".to_string()),
+                        "boolean" => Value::String("<boolean|null>".to_string()),
+                        _ => json_schema_skeleton_typed(root, schema, primary, depth),
+                    };
+                }
+                return json_schema_skeleton_typed(root, schema, primary, depth);
+            }
+            return Value::Null;
         }
         let ty = schema.get("type").and_then(Value::as_str).or_else(|| {
-            if schema.get("properties").is_some() {
+            if schema.get("properties").is_some() || schema.get("required").is_some() {
                 Some("object")
             } else if schema.get("items").is_some() {
                 Some("array")
@@ -1003,11 +1050,29 @@ mod protocol {
             }
         });
         match ty {
-            Some("object") => {
+            Some(t) => json_schema_skeleton_typed(root, schema, t, depth),
+            None => {
+                for key in ["anyOf", "oneOf"] {
+                    if let Some(branches) = schema.get(key).and_then(Value::as_array)
+                        && let Some(branch) = branches
+                            .iter()
+                            .find(|b| b.get("type").and_then(Value::as_str) != Some("null"))
+                    {
+                        return json_schema_skeleton(root, branch, depth + 1);
+                    }
+                }
+                Value::String("<value>".to_string())
+            }
+        }
+    }
+
+    fn json_schema_skeleton_typed(root: &Value, schema: &Value, ty: &str, depth: usize) -> Value {
+        match ty {
+            "object" => {
                 let mut map = serde_json::Map::new();
                 if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                     for (k, v) in props {
-                        map.insert(k.clone(), json_schema_skeleton(v, depth + 1));
+                        map.insert(k.clone(), json_schema_skeleton(root, v, depth + 1));
                     }
                 } else if let Some(req) = schema.get("required").and_then(Value::as_array) {
                     for k in req.iter().filter_map(Value::as_str) {
@@ -1016,29 +1081,52 @@ mod protocol {
                 }
                 Value::Object(map)
             }
-            Some("array") => {
+            "array" => {
                 let elem = schema
                     .get("items")
-                    .map(|item| json_schema_skeleton(item, depth + 1));
+                    .map(|item| json_schema_skeleton(root, item, depth + 1));
                 Value::Array(elem.into_iter().collect())
             }
-            Some("string") => Value::String("<string>".to_string()),
-            Some("integer") => serde_json::json!(0),
-            Some("number") => serde_json::json!(0.0),
-            Some("boolean") => Value::Bool(true),
-            Some("null") => Value::Null,
-            _ => {
-                for key in ["anyOf", "oneOf"] {
-                    if let Some(branches) = schema.get(key).and_then(Value::as_array)
-                        && let Some(branch) = branches
-                            .iter()
-                            .find(|b| b.get("type").and_then(Value::as_str) != Some("null"))
-                    {
-                        return json_schema_skeleton(branch, depth + 1);
-                    }
-                }
-                Value::String("<value>".to_string())
+            "string" => Value::String("<string>".to_string()),
+            "integer" => serde_json::json!(0),
+            "number" => serde_json::json!(0.0),
+            "boolean" => Value::Bool(true),
+            "null" => Value::Null,
+            _ => Value::String("<value>".to_string()),
+        }
+    }
+
+    /// Extracts and compiles a hard-enforcement [`crate::json_grammar::SchemaNode`] from an
+    /// OpenAI `response_format` object (`json_schema` or `json_object`).
+    pub fn extract_response_format_schema(
+        response_format: Option<&Value>,
+    ) -> Option<std::sync::Arc<crate::json_grammar::SchemaNode>> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<crate::json_grammar::JsonGrammarCache>> =
+            std::sync::OnceLock::new();
+        let rf = response_format?;
+        match rf.get("type").and_then(Value::as_str)? {
+            "json_schema" => {
+                let schema = rf.get("json_schema").and_then(|js| js.get("schema"))?;
+                let cache = CACHE.get_or_init(|| {
+                    std::sync::Mutex::new(crate::json_grammar::JsonGrammarCache::default())
+                });
+                let compiled = match cache.lock() {
+                    Ok(mut guard) => guard.get_or_compile(schema),
+                    Err(poisoned) => poisoned.into_inner().get_or_compile(schema),
+                };
+                Some(compiled)
             }
+            "json_object" => Some(std::sync::Arc::new(
+                crate::json_grammar::SchemaNode::Object(std::sync::Arc::new(
+                    crate::json_grammar::ObjectSpec {
+                        properties: std::collections::BTreeMap::new(),
+                        ordered_keys: Vec::new(),
+                        required: Vec::new(),
+                        additional_properties: true,
+                    },
+                )),
+            )),
+            _ => None,
         }
     }
 
@@ -1065,8 +1153,8 @@ mod protocol {
         let Ok(compact) = serde_json::to_string(schema) else {
             return;
         };
-        let skeleton_line = if schema.get("properties").is_some() {
-            serde_json::to_string(&json_schema_skeleton(schema, 0))
+        let skeleton_line = if schema.get("properties").is_some() || schema.get("$ref").is_some() {
+            serde_json::to_string(&json_schema_skeleton(schema, schema, 0))
                 .ok()
                 .map(|skel| format!("Required JSON shape: {skel}\n"))
                 .unwrap_or_default()
@@ -3571,6 +3659,7 @@ mod server_impl {
         );
         let tool_hint = req.resolve_tool_hint_with_ext(header_pairs(), &*state.extension);
         let json_lookahead = req.json_schema_lookahead_with_ext(&*state.extension);
+        let json_schema = super::protocol::extract_response_format_schema(req.response_format.as_ref());
         let header_thinking_budget =
             match parse_thinking_budget_header_with_ext(header_pairs(), &*state.extension) {
             Ok(budget) => budget,
@@ -3707,6 +3796,7 @@ mod server_impl {
                     max_tokens,
                     tool_hint,
                     json_lookahead,
+                    json_schema,
                 },
                 image_hashes,
                 fresh_grids,
@@ -7020,5 +7110,39 @@ mod tests {
             ),
             "expected compact nested JSON skeleton in directive, got: {text}"
         );
+    }
+
+    #[test]
+    fn lever2_json_schema_skeleton_resolves_refs_enums_and_nullable_unions() {
+        let rf = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "writeup",
+                "strict": true,
+                "schema": {
+                    "$defs": {
+                        "Severity": { "type": "string", "enum": ["low", "high"] }
+                    },
+                    "type": "object",
+                    "required": ["severity", "note"],
+                    "properties": {
+                        "severity": { "$ref": "#/$defs/Severity" },
+                        "note": { "type": ["string", "null"] }
+                    }
+                }
+            }
+        });
+        let mut msgs = vec![chat_msg("user", "write")];
+        super::protocol::append_json_schema_instruction(&mut msgs, Some(&rf));
+        let text = msg_text(&msgs[0]);
+        assert!(
+            text.contains("\"severity\":\"<low|high>\""),
+            "expected resolved $ref enum choices, got: {text}"
+        );
+        assert!(
+            text.contains("\"note\":\"<string|null>\""),
+            "expected nullable union type, got: {text}"
+        );
+        assert!(super::protocol::extract_response_format_schema(Some(&rf)).is_some());
     }
 }

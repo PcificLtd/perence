@@ -949,6 +949,8 @@ pub struct GenerateInput {
     pub tool_hint: Option<RequestToolHint>,
     /// Optional lossless JSON Schema structural lookahead planner for speculative verification.
     pub json_lookahead: Option<JsonSchemaLookahead>,
+    /// Optional compiled JSON Schema for hard per-slot constrained decoding across all streams.
+    pub json_schema: Option<std::sync::Arc<crate::json_grammar::SchemaNode>>,
 }
 
 /// Telemetry and termination summary returned by [`LiveQwen4Engine::generate_stream`].
@@ -1422,7 +1424,7 @@ impl ConcurrentSpecLayout {
         let s = spec_slots.min(MAX_CONCURRENT_SPEC_SLOTS);
         let b = (s * CONCURRENT_SPEC_MAX_K).min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
         let gdn = CONCURRENT_GDN_LAYERS;
-        let control = s * 4 * 3 // slot ids, base pos, anchors
+        let control = s * 4 * 4 // slot ids, base pos, ctx_from, anchors
             + b * 4 // tokens
             + s * CONCURRENT_SPEC_REPLAY_ROWS * 4 // draft ids
             + b * 4 // accepted ids
@@ -1528,6 +1530,179 @@ pub struct SpecLmHead {
     pub fused: bool,
 }
 
+/// Upper KV page cap once the speculative pool has already been reserved from free VRAM, letting
+/// 32 GiB+ GPUs claim all actual remaining free VRAM (past the 1.5 GiB headroom) as paged KV
+/// instead of stopping at the old 20,000-page cap.
+pub const DYNAMIC_SPEC_KV_PAGE_CAP: usize = HIGH_VRAM_TARGET_CONCURRENT_KV_PAGES;
+
+/// Resolves the background prefill chunk width in tokens: yields every 1,024 tokens while live
+/// slots decode (cutting 26K prompt pauses from ~1.17 s to ~50 ms), uses full `base_chunk` when
+/// no slots are actively decoding, and respects explicit `QWEN4_BG_PREFILL_CHUNK` overrides.
+pub fn resolve_bg_prefill_chunk(
+    active_decode_slots: usize,
+    base_chunk: usize,
+    env_override: Option<usize>,
+) -> usize {
+    if active_decode_slots == 0 {
+        return base_chunk.max(64);
+    }
+    let raw = env_override.unwrap_or(1024);
+    raw.clamp(256, base_chunk.max(256))
+}
+
+/// Workload-aware prefill chunk selector: uses up to 4,096 tokens when idle (`active_decode_slots
+/// == 0`, halving routed-expert weight streaming on long prompts) and yields every 1,024 tokens
+/// while concurrent slots are decoding.
+pub fn workload_aware_prefill_chunk(
+    active_decode_slots: usize,
+    base_chunk: usize,
+    max_scratch_b: usize,
+    prompt_len: usize,
+) -> usize {
+    if active_decode_slots > 0 {
+        return resolve_bg_prefill_chunk(active_decode_slots, base_chunk, None);
+    }
+    if prompt_len >= 4096 {
+        max_scratch_b.min(4096).max(base_chunk)
+    } else {
+        base_chunk.max(64)
+    }
+}
+
+/// Bounded LRU cache of static, non-secret system+tool prefix continuation states (full GDN SSM,
+/// conv, PLE, and KV rows at the Auto-L1 system boundary). Never stores user or customer turns,
+/// preserving strict ZDR isolation while skipping redundant Turn-1 prefill compute.
+#[derive(Debug)]
+struct StaticPrefixEntry<T> {
+    tenant_id: Option<String>,
+    key: (usize, u64),
+    tokens: Vec<i32>,
+    value: T,
+    expires_at: std::time::Instant,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+pub struct StaticPrefixStateCache<T> {
+    cap: usize,
+    tick: u64,
+    entries: Vec<StaticPrefixEntry<T>>,
+}
+
+impl<T> StaticPrefixStateCache<T> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            tick: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn key(tokens: &[i32]) -> (usize, u64) {
+        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        (tokens.len(), qwen4_cache::fnv1a64_bytes(&bytes))
+    }
+
+    fn prune_expired(&mut self, now: std::time::Instant) {
+        self.entries.retain(|e| e.expires_at > now);
+    }
+
+    pub fn insert(
+        &mut self,
+        tenant_id: Option<&str>,
+        prefix_tokens: &[i32],
+        value: T,
+        now: std::time::Instant,
+        ttl_secs: u64,
+    ) {
+        if prefix_tokens.is_empty() || ttl_secs == 0 {
+            return;
+        }
+        self.prune_expired(now);
+        self.tick = self.tick.wrapping_add(1);
+        let k = Self::key(prefix_tokens);
+        let expires_at = now + std::time::Duration::from_secs(ttl_secs);
+        if let Some(slot) = self.entries.iter_mut().find(|e| {
+            e.tenant_id.as_deref() == tenant_id
+                && e.key == k
+                && e.tokens.as_slice() == prefix_tokens
+        }) {
+            slot.value = value;
+            slot.expires_at = expires_at;
+            slot.last_used = self.tick;
+            return;
+        }
+        if self.entries.len() >= self.cap
+            && let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(evict_idx);
+        }
+        self.entries.push(StaticPrefixEntry {
+            tenant_id: tenant_id.map(ToString::to_string),
+            key: k,
+            tokens: prefix_tokens.to_vec(),
+            value,
+            expires_at,
+            last_used: self.tick,
+        });
+    }
+
+    pub fn contains(
+        &self,
+        tenant_id: Option<&str>,
+        prefix_tokens: &[i32],
+        now: std::time::Instant,
+    ) -> bool {
+        if prefix_tokens.is_empty() {
+            return false;
+        }
+        let k = Self::key(prefix_tokens);
+        self.entries.iter().any(|e| {
+            e.expires_at > now
+                && e.tenant_id.as_deref() == tenant_id
+                && e.key == k
+                && e.tokens.as_slice() == prefix_tokens
+        })
+    }
+
+    pub fn lookup_prefix(
+        &mut self,
+        tenant_id: Option<&str>,
+        prompt_tokens: &[i32],
+        prefix_len: usize,
+        now: std::time::Instant,
+    ) -> Option<&T> {
+        if prefix_len == 0 || prompt_tokens.len() <= prefix_len {
+            return None;
+        }
+        self.prune_expired(now);
+        let prefix = &prompt_tokens[..prefix_len];
+        let k = Self::key(prefix);
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let idx = self.entries.iter().position(|e| {
+            e.expires_at > now
+                && e.tenant_id.as_deref() == tenant_id
+                && e.key == k
+                && e.tokens.as_slice() == prefix
+        })?;
+        self.entries[idx].last_used = tick;
+        Some(&self.entries[idx].value)
+    }
+}
+
 /// [`plan_concurrent_slot_capacity_with_limits`] with the speculative pool reserved first: when
 /// `spec` is wanted and it fits ([`concurrent_spec_pool_fits`]), its bytes leave
 /// `free_vram_bytes` before the KV pages are sized, and the plan must still hold
@@ -1547,12 +1722,13 @@ pub fn plan_concurrent_pool_with_spec(
         && concurrent_spec_pool_fits(free_vram_bytes, kv_dtype, spec_slots, vocab_size, fused_lmhead)
     {
         let reserved = concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead);
+        let effective_kv_cap = target_kv_pages.max(DYNAMIC_SPEC_KV_PAGE_CAP);
         if let Some(plan) = plan_concurrent_slot_capacity_with_limits(
             free_vram_bytes - reserved,
             kv_dtype,
             ssm_slot_bytes,
             max_slots,
-            target_kv_pages,
+            effective_kv_cap,
         )
         .filter(|p| p.kv_pages >= CONCURRENT_SPEC_MIN_KV_PAGES)
         {
@@ -1694,6 +1870,101 @@ impl DynamicShortlistAppendix {
     }
 }
 
+/// Exact reason a single slot was excluded from a concurrent speculative verify round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum SpecRowVeto {
+    NoPool,
+    BatchBounds,
+    RowCap,
+    RingCoverage,
+    Sampling,
+    SeqLimit,
+    KvPages,
+    LowAcceptance,
+}
+
+/// Partition of a concurrent decode tick into speculative-eligible row indices and plain rows
+/// with their per-row veto reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConcurrentSpecPartition {
+    pub spec_indices: Vec<usize>,
+    pub plain_vetoes: Vec<(usize, SpecRowVeto)>,
+}
+
+/// Number of plain decode ticks a low-acceptance slot waits before re-probing speculation.
+pub const SLOT_SPEC_COOLDOWN_TICKS: u32 = 16;
+/// Minimum speculative rounds before acceptance gating can pause a slot.
+pub const SLOT_SPEC_WARMUP_ROUNDS: u32 = 3;
+/// Non-ZDR host-RAM DFlash2 ring snapshots (zero GPU VRAM; ~0.4 ms H2D restore on GPU-LRU miss).
+pub const DFLASH2_HOST_RING_SNAPSHOTS: usize = 64;
+/// Partial-ring multi-slot DFlash2 attention kernel name (14 args, clamps context lower bound).
+pub const V31_DFLASH2_ATTN_PARTIAL: &str = "dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120";
+
+/// Rolling per-slot acceptance tracker that pauses speculation when expected emissions drop below
+/// the memory-bandwidth breakeven and periodically re-probes so predictable spans re-enter spec.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlotSpecTracker {
+    pub ema_emit: f32,
+    pub rounds: u32,
+    pub cooldown: u32,
+}
+
+impl Default for SlotSpecTracker {
+    fn default() -> Self {
+        Self {
+            ema_emit: 4.0,
+            rounds: 0,
+            cooldown: 0,
+        }
+    }
+}
+
+impl SlotSpecTracker {
+    /// Minimum expected emitted tokens per round for speculative verify to beat plain decode.
+    pub fn breakeven_emit(active_slots: usize) -> f32 {
+        if active_slots >= 16 { 2.0 } else { 3.2 }
+    }
+
+    pub fn allow_spec(&self, _active_slots: usize) -> bool {
+        self.cooldown == 0
+    }
+
+    pub fn record_spec_round(&mut self, emitted: usize) {
+        self.record_spec_round_for_c(emitted, 16);
+    }
+
+    pub fn record_spec_round_for_c(&mut self, emitted: usize, active_slots: usize) {
+        let e = emitted.max(1) as f32;
+        if self.rounds == 0 {
+            self.ema_emit = e;
+        } else {
+            self.ema_emit = 0.75 * self.ema_emit + 0.25 * e;
+        }
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds >= SLOT_SPEC_WARMUP_ROUNDS
+            && self.ema_emit < Self::breakeven_emit(active_slots)
+        {
+            self.cooldown = SLOT_SPEC_COOLDOWN_TICKS;
+        } else {
+            self.cooldown = 0;
+        }
+    }
+
+    pub fn record_plain_tick(&mut self) {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            if self.cooldown == 0 {
+                self.rounds = 0;
+                self.ema_emit = 4.0;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Concurrent speculative decode telemetry (`/debug/profile` `concurrent_spec`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub struct ConcurrentSpecStats {
@@ -1713,6 +1984,22 @@ pub struct ConcurrentSpecStats {
     pub json_draft_tokens: u64,
     /// Draft tokens from the seeded suffix matcher (Dirac rows).
     pub suffix_draft_tokens: u64,
+    /// Per-predicate row vetoes (Phase 0 diagnostic counters).
+    pub veto_no_pool: u64,
+    pub veto_batch_bounds: u64,
+    pub veto_row_cap: u64,
+    pub veto_ring_coverage: u64,
+    pub veto_sampling: u64,
+    pub veto_seq_limit: u64,
+    pub veto_kv_pages: u64,
+    pub veto_low_acceptance: u64,
+    /// Plain concurrent one-token decode steps and emitted tokens.
+    pub plain_decode_steps: u64,
+    pub plain_decode_tokens: u64,
+    /// Ticks where eligible slots speculated while ineligible slots ran plain in the same tick.
+    pub split_spec_ticks: u64,
+    /// Per-slot emitted-token histogram across verify rounds (bucket 16 collects >=16).
+    pub emit_hist: [u64; 17],
 }
 
 impl ConcurrentSpecStats {
@@ -1735,6 +2022,34 @@ impl ConcurrentSpecStats {
         self.lmhead_ms += lmhead;
         self.rollback_ms += rollback;
         self.ingest_ms += ingest;
+    }
+
+    pub fn record_veto(&mut self, veto: SpecRowVeto) {
+        match veto {
+            SpecRowVeto::NoPool => self.veto_no_pool += 1,
+            SpecRowVeto::BatchBounds => self.veto_batch_bounds += 1,
+            SpecRowVeto::RowCap => self.veto_row_cap += 1,
+            SpecRowVeto::RingCoverage => self.veto_ring_coverage += 1,
+            SpecRowVeto::Sampling => self.veto_sampling += 1,
+            SpecRowVeto::SeqLimit => self.veto_seq_limit += 1,
+            SpecRowVeto::KvPages => self.veto_kv_pages += 1,
+            SpecRowVeto::LowAcceptance => self.veto_low_acceptance += 1,
+        }
+    }
+
+    pub fn record_plain_step(&mut self, tokens: usize) {
+        self.plain_decode_steps += 1;
+        self.plain_decode_tokens += tokens as u64;
+    }
+
+    pub fn record_split_tick(&mut self) {
+        self.split_spec_ticks += 1;
+    }
+
+    pub fn record_slot_emissions(&mut self, counts: &[usize]) {
+        for &n in counts {
+            self.emit_hist[n.min(16)] += 1;
+        }
     }
 
     pub fn mean_emitted_per_round(&self) -> f64 {
@@ -1767,6 +2082,20 @@ pub fn concurrent_spec_profile_fields(
             "stage_a_rounds": stats.stage_a_rounds,
             "json_draft_tokens": stats.json_draft_tokens,
             "suffix_draft_tokens": stats.suffix_draft_tokens,
+            "plain_decode_steps": stats.plain_decode_steps,
+            "plain_decode_tokens": stats.plain_decode_tokens,
+            "split_spec_ticks": stats.split_spec_ticks,
+            "emit_hist": stats.emit_hist,
+            "vetoes": {
+                "no_pool": stats.veto_no_pool,
+                "batch_bounds": stats.veto_batch_bounds,
+                "row_cap": stats.veto_row_cap,
+                "ring_coverage": stats.veto_ring_coverage,
+                "sampling": stats.veto_sampling,
+                "seq_limit": stats.veto_seq_limit,
+                "kv_pages": stats.veto_kv_pages,
+                "low_acceptance": stats.veto_low_acceptance,
+            },
         }
     })
 }
@@ -1787,6 +2116,93 @@ pub(crate) struct ConcurrentSpecRowView<'a> {
     /// The slot's pooled DFlash2 ring coverage.
     pub coverage: Dflash2Coverage,
     pub sampling: &'a SamplingParams,
+}
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn classify_concurrent_spec_row(
+    spec_slots: usize,
+    max_seq_len: usize,
+    row: &ConcurrentSpecRowView<'_>,
+    k: usize,
+    allow_partial_ring: bool,
+) -> Result<(), SpecRowVeto> {
+    let Some(pos) = row.kv_len.checked_sub(1) else {
+        return Err(SpecRowVeto::RingCoverage);
+    };
+    if row.slot >= spec_slots {
+        return Err(SpecRowVeto::BatchBounds);
+    }
+    let ring_ok = if allow_partial_ring {
+        row.coverage.is_partial_valid(pos)
+    } else {
+        row.coverage.is_valid(DFLASH2_SLIDING_WINDOW, pos)
+    };
+    if !ring_ok {
+        return Err(SpecRowVeto::RingCoverage);
+    }
+    if !can_use_gpu_stochastic_sampling(row.sampling, true) {
+        return Err(SpecRowVeto::Sampling);
+    }
+    if pos + k >= max_seq_len {
+        return Err(SpecRowVeto::SeqLimit);
+    }
+    if row.reserved_kv_rows < pos + k {
+        return Err(SpecRowVeto::KvPages);
+    }
+    Ok(())
+}
+
+/// Partitions `rows` into speculative-eligible indices and ineligible `(index, veto)` pairs so one
+/// ineligible slot (e.g., a resumed session without a full drafter ring or a penalized sampler)
+/// never forces the rest of the concurrent batch onto plain one-token decode.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn partition_concurrent_spec_slots(
+    spec_slots: Option<usize>,
+    max_seq_len: usize,
+    max_rows: usize,
+    rows: &[ConcurrentSpecRowView<'_>],
+    k: usize,
+    allow_partial_ring: bool,
+) -> ConcurrentSpecPartition {
+    let mut part = ConcurrentSpecPartition::default();
+    let Some(spec_slots) = spec_slots else {
+        for i in 0..rows.len() {
+            part.plain_vetoes.push((i, SpecRowVeto::NoPool));
+        }
+        return part;
+    };
+    let max_spec_c = spec_slots.min(max_rows / k.max(1));
+    for (i, r) in rows.iter().enumerate() {
+        match classify_concurrent_spec_row(spec_slots, max_seq_len, r, k, allow_partial_ring) {
+            Ok(()) if part.spec_indices.len() < max_spec_c => part.spec_indices.push(i),
+            Ok(()) => part.plain_vetoes.push((i, SpecRowVeto::RowCap)),
+            Err(veto) => part.plain_vetoes.push((i, veto)),
+        }
+    }
+    // Concurrent verify requires at least 2 slots (a lone slot uses single-stream promotion or plain).
+    if part.spec_indices.len() == 1 {
+        let lone = part.spec_indices.pop().expect("len == 1");
+        part.plain_vetoes.push((lone, SpecRowVeto::BatchBounds));
+    }
+    part
+}
+
+/// Adaptive verify width selector: caps `C >= 8` concurrent batches at `K = 8` rows per slot by
+/// default (avoiding 384-row MoE verify bloat when acceptance averages 3 to 5 tokens/slot), while
+/// preserving `K = 12..16` for low concurrency (`C < 8`) or explicit `max_k_override` A/B runs.
+pub fn select_adaptive_spec_k(
+    lens: &[usize],
+    max_rows: usize,
+    c: usize,
+    k_fit: usize,
+    max_k_override: Option<usize>,
+) -> usize {
+    let cap = match max_k_override {
+        Some(v) => v.clamp(CONCURRENT_SPEC_K, CONCURRENT_SPEC_MAX_K),
+        None if c >= 8 => CONCURRENT_SPEC_K,
+        None => CONCURRENT_SPEC_MAX_K,
+    };
+    select_hybrid_spec_k(lens, max_rows, c, k_fit.min(cap))
 }
 
 /// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
@@ -2461,26 +2877,44 @@ pub const AUTO_PREFIX_MIN_TOKENS: usize = 256;
 /// Free KV pages the pool must still hold for a request to pin its system prefix.
 pub const AUTO_PREFIX_PIN_MIN_FREE_PAGES: usize = 2048;
 
-/// Rows of `prompt`'s leading `system` block worth pinning: the prompt holds at least
-/// [`AUTO_PREFIX_MIN_PROMPT_TOKENS`], opens with `<|im_start|>` + `system_role` tokens, and its
-/// first `<|im_end|>` (the end of that block, before any user turn) closes at least
-/// [`AUTO_PREFIX_MIN_TOKENS`] rows; the block is rounded down to whole 16-token pages so later
-/// requests alias it without a boundary copy. Image tokens inside it rule it out. `None`
-/// otherwise.
+/// Rows of `prompt`'s leading `system` block(s) worth pinning: the prompt holds at least
+/// [`AUTO_PREFIX_MIN_PROMPT_TOKENS`], opens with one or more consecutive `<|im_start|>` +
+/// `system_role` turns (including Qwen4's prepended reasoning-effort system block), and their
+/// combined closing `<|im_end|>` covers at least [`AUTO_PREFIX_MIN_TOKENS`] rows; rounded down
+/// to whole 16-token pages so later requests alias it without a boundary copy. Image tokens
+/// inside it rule it out. `None` otherwise.
 pub fn auto_system_prefix_tokens(prompt: &[i32], system_role: &[i32]) -> Option<usize> {
     use crate::qwen4_tokenizer::{IMAGE_PAD_ID, IM_END_ID, IM_START_ID};
-    let role_end = 1 + system_role.len();
-    if system_role.is_empty()
-        || prompt.len() < AUTO_PREFIX_MIN_PROMPT_TOKENS
-        || prompt.first() != Some(&IM_START_ID)
-        || prompt.get(1..role_end) != Some(system_role)
-    {
+    if system_role.is_empty() || prompt.len() < AUTO_PREFIX_MIN_PROMPT_TOKENS {
         return None;
     }
-    let block = prompt.iter().position(|&t| t == IM_END_ID)? + 1;
-    let tokens = block / qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS
+    let mut pos = 0usize;
+    let mut last_block_end = 0usize;
+    while pos < prompt.len() {
+        // Allow up to 1 separator token (typically `\n`) between consecutive leading system turns.
+        if last_block_end > 0 && prompt[pos] != IM_START_ID {
+            if pos + 1 < prompt.len() && prompt[pos + 1] == IM_START_ID {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        let role_end = pos + 1 + system_role.len();
+        if prompt.get(pos) != Some(&IM_START_ID) || prompt.get(pos + 1..role_end) != Some(system_role) {
+            break;
+        }
+        let rel_end = prompt[role_end..].iter().position(|&t| t == IM_END_ID)?;
+        last_block_end = role_end + rel_end + 1;
+        pos = last_block_end;
+    }
+    if last_block_end == 0 {
+        return None;
+    }
+    let tokens = last_block_end / qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS
         * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
-    (block >= AUTO_PREFIX_MIN_TOKENS && tokens < prompt.len() && !prompt[..tokens].contains(&IMAGE_PAD_ID))
+    (last_block_end >= AUTO_PREFIX_MIN_TOKENS
+        && tokens < prompt.len()
+        && !prompt[..tokens].contains(&IMAGE_PAD_ID))
         .then_some(tokens)
 }
 
@@ -2549,6 +2983,10 @@ pub struct ConcurrentScheduler {
     /// Decayed recent prefill stall and decode tick time (see [`Self::recent_stall_share`]).
     recent_stall_ms: f64,
     recent_decode_ms: f64,
+    /// Resumable chunked background prefill telemetry (Lever 3).
+    chunked_prefill_chunks: u64,
+    chunked_prefill_yields: u64,
+    chunked_prefill_preemptions: u64,
 }
 
 impl ConcurrentScheduler {
@@ -2579,6 +3017,9 @@ impl ConcurrentScheduler {
             decode_stall_ms_total: 0.0,
             recent_stall_ms: 0.0,
             recent_decode_ms: 0.0,
+            chunked_prefill_chunks: 0,
+            chunked_prefill_yields: 0,
+            chunked_prefill_preemptions: 0,
         })
     }
 
@@ -2786,6 +3227,33 @@ impl ConcurrentScheduler {
 
     pub fn decode_stall_ms_total(&self) -> f64 {
         self.decode_stall_ms_total
+    }
+
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+
+    pub fn record_chunked_prefill_chunk(&mut self, yielded: bool) {
+        self.chunked_prefill_chunks += 1;
+        if yielded {
+            self.chunked_prefill_yields += 1;
+        }
+    }
+
+    pub fn record_chunked_prefill_preemption(&mut self) {
+        self.chunked_prefill_preemptions += 1;
+    }
+
+    pub fn chunked_prefill_chunks(&self) -> u64 {
+        self.chunked_prefill_chunks
+    }
+
+    pub fn chunked_prefill_yields(&self) -> u64 {
+        self.chunked_prefill_yields
+    }
+
+    pub fn chunked_prefill_preemptions(&self) -> u64 {
+        self.chunked_prefill_preemptions
     }
 
     /// KV pages saved by slots aliasing pinned prefix pages (live gauge: drops as slots release).
@@ -3140,6 +3608,36 @@ pub fn merge_lmhead_topk_partials(vals: &[f32], ids: &[i32], k: usize) -> Vec<(i
 /// `top_k <= candidates` this equals sampling the full vocabulary; `top_k = 0` keeps every
 /// candidate (the same top-32 truncation as the single-stream GPU sampler). Penalties apply to
 /// generated tokens that are among the candidates.
+/// Samples from top-k candidates after filtering out any token forbidden by `allowed_mask`.
+/// If all top-k candidates are masked out (fallback when the GPU kernel was unmasked), returns the
+/// first allowed token ID in `allowed_mask` (typically EOS or a structural token) so invalid tokens
+/// are never emitted.
+pub fn sample_from_topk_candidates_masked(
+    sampler: &mut crate::qwen4_sampler::TokenSampler,
+    cands: &[(i32, f32)],
+    params: &SamplingParams,
+    generated: &[i32],
+    allowed_mask: Option<&[u32]>,
+) -> i32 {
+    let Some(mask) = allowed_mask else {
+        return sample_from_topk_candidates(sampler, cands, params, generated);
+    };
+    let filtered: Vec<(i32, f32)> = cands
+        .iter()
+        .copied()
+        .filter(|&(id, _)| id >= 0 && crate::json_grammar::mask_is_allowed(mask, id as usize))
+        .collect();
+    if !filtered.is_empty() {
+        return sample_from_topk_candidates(sampler, &filtered, params, generated);
+    }
+    for (word_idx, &w) in mask.iter().enumerate() {
+        if w != 0 {
+            return (word_idx * 32 + w.trailing_zeros() as usize) as i32;
+        }
+    }
+    sample_from_topk_candidates(sampler, cands, params, generated)
+}
+
 pub fn sample_from_topk_candidates(
     sampler: &mut crate::qwen4_sampler::TokenSampler,
     cands: &[(i32, f32)],
@@ -3321,6 +3819,15 @@ pub(crate) enum SingleServeOutcome {
 }
 
 /// GPU side of continuous batching.
+/// Progress of one resumable chunk of a long background prompt's prefill (Lever 3).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) enum BgPrefillStep {
+    /// More prompt tokens remain; decode ticks may interleave before the next chunk.
+    InProgress { next_cursor: usize },
+    /// Final chunk completed, `tok0` sampled, and prompt state handed off to the slot.
+    Finished(Box<SlotPrefillOutcome>),
+}
+
 #[cfg(any(feature = "cuda", test))]
 pub(crate) trait ConcurrentSlotBackend {
     fn max_seq_len(&self) -> usize;
@@ -3352,6 +3859,47 @@ pub(crate) trait ConcurrentSlotBackend {
         shared_prefix_rows: usize,
         job: &mut ConcurrentJob,
     ) -> anyhow::Result<SlotPrefillOutcome>;
+    /// Whether `job` can prefill incrementally in chunks (`<= 1024` tokens) so active decode
+    /// slots interleave between chunks and Interactive arrivals can preempt mid-prefill.
+    fn supports_chunked_bg_prefill(&self, _job: &ConcurrentJob) -> bool {
+        false
+    }
+    /// Runs at most `chunk_limit` prompt tokens starting at `cursor` for a background job.
+    /// Defaults to single-shot [`Self::prefill_slot`].
+    fn step_bg_prefill_chunk(
+        &mut self,
+        slot: usize,
+        page_table: &[u32],
+        shared_prefix_rows: usize,
+        job: &mut ConcurrentJob,
+        _cursor: usize,
+        _chunk_limit: usize,
+    ) -> anyhow::Result<BgPrefillStep> {
+        self.prefill_slot(slot, page_table, shared_prefix_rows, job)
+            .map(|out| BgPrefillStep::Finished(Box::new(out)))
+    }
+    /// Parks an in-flight background prefill's `0..prefilled_rows` single-stream state into its
+    /// reserved slot so an arriving Interactive request can use the single-stream prefill path
+    /// immediately without waiting for the rest of the background prompt.
+    fn park_bg_prefill_to_slot(
+        &mut self,
+        _slot: usize,
+        _page_table: &[u32],
+        _prefilled_rows: usize,
+        _shared_prefix_rows: usize,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// Restores a parked background prefill's `0..prefilled_rows` state from its slot back to
+    /// the single-stream prefill buffers so chunked prefill can resume seamlessly.
+    fn resume_bg_prefill_from_slot(
+        &mut self,
+        _slot: usize,
+        _page_table: &[u32],
+        _prefilled_rows: usize,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// The L1 `.q4state` prefix `job`'s prefill will restore, when it is certain to (the KV pages
     /// of that prefix can then be shared across slots). Default: none.
     fn l1_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<L1PrefixHint> {
@@ -3375,6 +3923,22 @@ pub(crate) trait ConcurrentSlotBackend {
     fn spec_lookahead(&self) -> usize {
         0
     }
+    /// Partition `rows` into speculative-eligible indices and plain-only `(index, veto)` pairs so
+    /// one ineligible slot never forces the rest of the concurrent batch onto plain decode.
+    /// Default: all rows eligible when `rows.len() >= 2` (or lone row when `rows.len() == 1`,
+    /// preserving mock-backend behavior).
+    fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], _k: usize) -> ConcurrentSpecPartition {
+        ConcurrentSpecPartition {
+            spec_indices: (0..rows.len()).collect(),
+            plain_vetoes: Vec::new(),
+        }
+    }
+    /// Telemetry hook called when a plain one-token concurrent step executes.
+    fn record_plain_decode_step(&mut self, _tokens: usize) {}
+    /// Telemetry hook called when a tick splits slots across speculative and plain groups.
+    fn record_split_spec_tick(&mut self) {}
+    /// Telemetry hook called when a slot fails KV page reservation for speculation.
+    fn record_spec_kv_veto(&mut self) {}
     /// One speculative step over `rows`: `1..=spec_lookahead()` accepted tokens per row, in
     /// order. Defaults to [`Self::decode_step`] (one token per row).
     fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
@@ -3714,6 +4278,29 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             return None;
         }
     };
+    finalize_admitted_slot(
+        backend,
+        sched,
+        live,
+        (slot, l1_hint, auto_hint),
+        job,
+        out,
+    );
+    None
+}
+
+/// Finalizes a slot whose prompt prefill just completed (either single-shot or chunked).
+#[cfg(any(feature = "cuda", test))]
+fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    slot_hints: (usize, Option<L1PrefixHint>, Option<L1PrefixHint>),
+    job: ConcurrentJob,
+    out: SlotPrefillOutcome,
+) {
+    let (slot, l1_hint, auto_hint) = slot_hints;
+    let prompt_len = job.input.prompt_tokens.len();
     if let Some(h) = l1_hint
         && let Err(err) = sched.pin_l1_prefix(slot, h)
     {
@@ -3731,7 +4318,7 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
         (Err(err), _) => {
             release_concurrent_slot(backend, sched, slot, ls.zdr());
             (ls.job.on_done)(Err(anyhow::anyhow!("complete prefill: {err}")));
-            return None;
+            return;
         }
         (Ok(()), None) => {
             // tok0 was EOS: the prefill summary (and its trace) is already final.
@@ -3740,7 +4327,7 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
                 backend.record_turn_trace(std::sync::Arc::clone(trace), ls.zdr());
             }
             (ls.job.on_done)(Ok(ls.prefill));
-            return None;
+            return;
         }
         (Ok(()), Some(tok0)) => {
             let tok0 = ls.enforce_thinking_budget(sched, tok0);
@@ -3753,7 +4340,103 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             live.insert(slot, ls);
         }
     }
-    None
+}
+
+/// One in-flight resumable background prefill whose prompt is being stepped in chunks between
+/// decode ticks, and which can park into its reserved slot when an Interactive job arrives.
+#[cfg(any(feature = "cuda", test))]
+struct PendingBgPrefill {
+    slot: usize,
+    page_table: Vec<u32>,
+    shared_rows: usize,
+    l1_hint: Option<L1PrefixHint>,
+    auto_hint: Option<L1PrefixHint>,
+    job: ConcurrentJob,
+    cursor: usize,
+    parked_in_slot: bool,
+}
+
+/// Reserves a slot for `job` and starts its chunked background prefill (running chunk 0).
+/// Returns `Ok(Some(pending))` if more chunks remain, `Ok(None)` if it finished in one chunk or
+/// failed cleanly, or `Err(job)` if no slot/pages are free right now.
+#[cfg(any(feature = "cuda", test))]
+fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    mut job: ConcurrentJob,
+    chunk_limit: usize,
+) -> Result<Option<Box<PendingBgPrefill>>, Box<ConcurrentJob>> {
+    use qwen4_cache::paged_slot_pool::SlotPoolError;
+    let prompt_len = job.input.prompt_tokens.len();
+    let l1_hint = backend.l1_prefix_hint(&job);
+    let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(&job) } else { None };
+    let hint = l1_hint.or(auto_hint);
+    let admit = |sched: &mut ConcurrentScheduler| {
+        sched.admit_with_shared_prefix(
+            job.job_id,
+            concurrent_job_priority(&job),
+            prompt_len,
+            job.input.max_tokens,
+            hint,
+        )
+    };
+    let admitted = loop {
+        match admit(sched) {
+            Err(SlotPoolError::OutOfKvPages { .. }) if sched.evict_lru_shared_prefix() => {}
+            other => break other,
+        }
+    };
+    let admission = match admitted {
+        Ok(admission) => admission,
+        Err(
+            SlotPoolError::OutOfSlots
+            | SlotPoolError::OutOfSsmSlots
+            | SlotPoolError::OutOfKvPages { .. },
+        ) => return Err(Box::new(job)),
+        Err(err) => {
+            (job.on_done)(Err(anyhow::anyhow!("admit bg chunked slot: {err}")));
+            return Ok(None);
+        }
+    };
+    let slot = admission.slot;
+    let page_table = sched
+        .slot_state(slot)
+        .map(|s| s.page_table.clone())
+        .unwrap_or_default();
+    match backend.step_bg_prefill_chunk(
+        slot,
+        &page_table,
+        admission.shared_rows,
+        &mut job,
+        0,
+        chunk_limit,
+    ) {
+        Ok(BgPrefillStep::InProgress { next_cursor }) => {
+            sched.record_chunked_prefill_chunk(true);
+            Ok(Some(Box::new(PendingBgPrefill {
+                slot,
+                page_table,
+                shared_rows: admission.shared_rows,
+                l1_hint,
+                auto_hint,
+                job,
+                cursor: next_cursor,
+                parked_in_slot: false,
+            })))
+        }
+        Ok(BgPrefillStep::Finished(out)) => {
+            sched.record_chunked_prefill_chunk(false);
+            finalize_admitted_slot(backend, sched, live, (slot, l1_hint, auto_hint), job, *out);
+            Ok(None)
+        }
+        Err(err) => {
+            let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+            release_concurrent_slot(backend, sched, slot, zdr);
+            (job.on_done)(Err(err));
+            Ok(None)
+        }
+    }
 }
 
 /// One iteration-level decode step over every live slot. With a speculative backend each slot
@@ -3767,23 +4450,88 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     sched: &mut ConcurrentScheduler,
     live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
 ) {
+    let _nvtx = crate::nvtx::range(c"scheduler_tick");
     let k = backend.spec_lookahead();
     let max_seq_len = backend.max_seq_len();
-    let (mut spec_slots, mut plain_slots) = (Vec::new(), Vec::new());
+    let (mut kv_ready_slots, mut plain_slots) = (Vec::new(), Vec::new());
     for (&slot, ls) in live.iter() {
         let rows = (ls.history.len() + k).min(max_seq_len);
         let reserved = k > 0
             && (sched.reserve_ahead(slot, rows).is_ok()
                 || (sched.evict_lru_shared_prefix() && sched.reserve_ahead(slot, rows).is_ok()));
-        if reserved { spec_slots.push(slot) } else { plain_slots.push(slot) }
+        if reserved {
+            kv_ready_slots.push(slot);
+        } else {
+            if k > 0 {
+                backend.record_spec_kv_veto();
+            }
+            plain_slots.push(slot);
+        }
+    }
+    let mut spec_slots = Vec::new();
+    if k > 0 && !kv_ready_slots.is_empty() {
+        let kv_rows: Vec<DecodeRow<'_>> = kv_ready_slots
+            .iter()
+            .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
+            .map(|(slot, ls)| DecodeRow {
+                slot,
+                token: ls.next_token,
+                rope_pos: ls.rope_pos,
+                kv_len: ls.history.len(),
+                page_table: sched
+                    .slot_state(slot)
+                    .map_or(&[][..], |s| s.page_table.as_slice()),
+                history: &ls.history,
+                generated: &ls.generated,
+                sampling: &ls.job.input.sampling,
+            })
+            .collect();
+        let part = backend.partition_spec_rows(&kv_rows, CONCURRENT_SPEC_K);
+        // Never pay for TWO 40-layer forward passes in one tick solely because some slots are
+        // in `LowAcceptance` cooldown: if at least half of the otherwise-eligible slots are in
+        // `LowAcceptance`, run ONE single plain pass over all of them; otherwise keep them
+        // inside the single speculative pass (marginal cost near zero vs a second 40-layer pass).
+        let mut low_acc_slots = Vec::new();
+        let mut hard_plain_slots = Vec::new();
+        for (idx, veto) in part.plain_vetoes {
+            if veto == SpecRowVeto::LowAcceptance {
+                low_acc_slots.push(kv_ready_slots[idx]);
+            } else {
+                hard_plain_slots.push(kv_ready_slots[idx]);
+            }
+        }
+        let spec_eligible_total = part.spec_indices.len() + low_acc_slots.len();
+        if !low_acc_slots.is_empty() && low_acc_slots.len() * 2 >= spec_eligible_total {
+            for idx in part.spec_indices {
+                plain_slots.push(kv_ready_slots[idx]);
+            }
+            plain_slots.extend(low_acc_slots);
+            plain_slots.extend(hard_plain_slots);
+        } else {
+            for idx in part.spec_indices {
+                spec_slots.push(kv_ready_slots[idx]);
+            }
+            if !spec_slots.is_empty() {
+                spec_slots.extend(low_acc_slots);
+            } else {
+                plain_slots.extend(low_acc_slots);
+            }
+            plain_slots.extend(hard_plain_slots);
+        }
+    } else {
+        spec_slots = kv_ready_slots;
     }
     if k > 0 && !plain_slots.is_empty() {
         sched.record_spec_fallback_tick();
+    }
+    if !spec_slots.is_empty() && !plain_slots.is_empty() {
+        backend.record_split_spec_tick();
     }
     if !spec_slots.is_empty() {
         concurrent_decode_group(backend, sched, live, &spec_slots, k);
     }
     if !plain_slots.is_empty() {
+        backend.record_plain_decode_step(plain_slots.len());
         concurrent_decode_group(backend, sched, live, &plain_slots, 1);
     }
 }
@@ -3893,6 +4641,19 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             pending.push_back(job);
             break;
         }
+        // Long Background prompts chunk through `PendingBgPrefill` even on an idle server so an
+        // Interactive request arriving mid-prefill preempts within one chunk (~1,024 tokens).
+        if let Some(sched) = scheduler.as_deref()
+            && pending.front().is_some_and(|j| {
+                concurrent_job_priority(j) == qwen4_cache::paged_slot_pool::SlotPriority::Background
+                    && j.input.max_tokens > 0
+                    && j.input.prompt_tokens.len()
+                        > resolve_bg_prefill_chunk(0, sched.prefill_chunk(), None)
+                    && backend.supports_chunked_bg_prefill(j)
+            })
+        {
+            break;
+        }
         let Some(job) = pending.pop_front() else {
             return;
         };
@@ -3946,6 +4707,15 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
 
     while let Some(job) = take_next_concurrent_job(&mut pending) {
         let decoding = !live.is_empty();
+        if concurrent_job_priority(&job) == qwen4_cache::paged_slot_pool::SlotPriority::Background
+            && job.input.max_tokens > 0
+            && job.input.prompt_tokens.len()
+                > resolve_bg_prefill_chunk(live.len(), sched.prefill_chunk(), None)
+            && backend.supports_chunked_bg_prefill(&job)
+        {
+            pending.push_front(job);
+            break;
+        }
         let t0 = backend.now_ms();
         let rejected = admit_concurrent_job(backend, sched, &mut live, job);
         if decoding {
@@ -3960,66 +4730,206 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
 
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
+    let mut interactive_blocked = false;
     loop {
-        backend.service_control();
-        if live.len() < sched.capacity_slots()
+        if bg_prefill.as_ref().is_none_or(|b| b.parked_in_slot) {
+            backend.service_control();
+        }
+        if live.len() + usize::from(bg_prefill.is_some()) < sched.capacity_slots()
             && let Some(job) = poll_new_jobs()
         {
             pending.push_back(job);
+            interactive_blocked = false;
         }
         let now = backend.now_ms();
         for job in &pending {
             waiting_since.entry(job.job_id).or_insert(now);
         }
-        // Interleaved admission: at most about one prefill chunk of prompts per decode round,
-        // within the stall budget while slots decode.
-        let decoding = live.len();
-        let order = concurrent_admission_order(&pending);
-        let budget = sched.admit_chunked_prefill_budget(decoding, &order);
-        let mut background_admitted = 0usize;
-        for _ in 0..budget.max(1) {
-            let Some(job) = take_next_concurrent_job(&mut pending) else {
-                break;
-            };
-            if decoding > 0 {
-                let priority = concurrent_job_priority(&job);
-                let waited = waiting_since.get(&job.job_id).map_or(0.0, |&t| now - t);
-                if !stall_budget_admits(priority, sched.recent_stall_share(), waited, background_admitted) {
-                    pending.push_front(job);
-                    break;
+        let has_interactive_waiting = pending
+            .iter()
+            .any(|j| concurrent_job_priority(j) == qwen4_cache::paged_slot_pool::SlotPriority::Interactive);
+        let interactive_can_preempt = has_interactive_waiting && !interactive_blocked;
+
+        // If an Interactive request arrived while a Background prompt is mid-chunked-prefill,
+        // park the partial background prefill into its already-reserved slot (~0.3 ms DtoD) so
+        // Interactive gets immediate TTFT without waiting for the rest of the background prompt.
+        if interactive_can_preempt
+            && let Some(ref mut bg) = bg_prefill
+            && !bg.parked_in_slot
+        {
+            match backend.park_bg_prefill_to_slot(bg.slot, &bg.page_table, bg.cursor, bg.shared_rows) {
+                Ok(()) => {
+                    bg.parked_in_slot = true;
+                    sched.record_chunked_prefill_preemption();
                 }
-                if priority == qwen4_cache::paged_slot_pool::SlotPriority::Background {
-                    background_admitted += 1;
+                Err(err) => {
+                    let bg = bg_prefill.take().expect("bg present");
+                    let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                    release_concurrent_slot(backend, sched, bg.slot, zdr);
+                    (bg.job.on_done)(Err(err));
+                    interactive_blocked = false;
                 }
             }
-            let job_id = job.job_id;
+        }
+
+        // Advance one chunk of an in-flight background prefill when no unblocked Interactive job
+        // is waiting (if Interactive is blocked on KV pages held by this bg prefill, let bg finish
+        // and release its pages instead of livelocking!).
+        let mut ran_bg_chunk_this_tick = false;
+        if !interactive_can_preempt
+            && let Some(mut bg) = bg_prefill.take()
+        {
+            let decoding = live.len();
+            let chunk_limit = resolve_bg_prefill_chunk(decoding, sched.prefill_chunk(), None);
             let t0 = backend.now_ms();
-            let rejected = admit_concurrent_job(backend, sched, &mut live, job);
+            let resume_res = if bg.parked_in_slot {
+                backend
+                    .resume_bg_prefill_from_slot(bg.slot, &bg.page_table, bg.cursor)
+                    .map(|()| {
+                        bg.parked_in_slot = false;
+                    })
+            } else {
+                Ok(())
+            };
+            let step_res = resume_res.and_then(|()| {
+                backend.step_bg_prefill_chunk(
+                    bg.slot,
+                    &bg.page_table,
+                    bg.shared_rows,
+                    &mut bg.job,
+                    bg.cursor,
+                    chunk_limit,
+                )
+            });
             if decoding > 0 {
                 let ms = backend.now_ms() - t0;
                 sched.record_decode_stall(ms);
             }
-            match rejected {
-                None => {
-                    waiting_since.remove(&job_id);
-                    if decoding > 0 {
-                        sched.record_interleaved_admissions(1);
+            ran_bg_chunk_this_tick = true;
+            match step_res {
+                Ok(BgPrefillStep::InProgress { next_cursor }) => {
+                    bg.cursor = next_cursor;
+                    sched.record_chunked_prefill_chunk(true);
+                    bg_prefill = Some(bg);
+                }
+                Ok(BgPrefillStep::Finished(out)) => {
+                    sched.record_chunked_prefill_chunk(false);
+                    interactive_blocked = false;
+                    finalize_admitted_slot(
+                        backend,
+                        sched,
+                        &mut live,
+                        (bg.slot, bg.l1_hint, bg.auto_hint),
+                        bg.job,
+                        *out,
+                    );
+                }
+                Err(err) => {
+                    let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                    release_concurrent_slot(backend, sched, bg.slot, zdr);
+                    (bg.job.on_done)(Err(err));
+                    interactive_blocked = false;
+                }
+            }
+        }
+
+        // Interleaved admission: at most about one prefill chunk of prompts per decode round,
+        // within the stall budget while slots decode. Skip new admissions when we already ran a
+        // background chunk this tick so active decode slots always get a turn next.
+        if !ran_bg_chunk_this_tick {
+            let decoding = live.len();
+            let order = concurrent_admission_order(&pending);
+            let budget = sched.admit_chunked_prefill_budget(decoding, &order);
+            let mut background_admitted = 0usize;
+            for _ in 0..budget.max(1) {
+                let Some(job) = take_next_concurrent_job(&mut pending) else {
+                    break;
+                };
+                let priority = concurrent_job_priority(&job);
+                if bg_prefill.is_some()
+                    && priority == qwen4_cache::paged_slot_pool::SlotPriority::Background
+                {
+                    pending.push_front(job);
+                    break;
+                }
+                if decoding > 0 {
+                    let waited = waiting_since.get(&job.job_id).map_or(0.0, |&t| now - t);
+                    if !stall_budget_admits(priority, sched.recent_stall_share(), waited, background_admitted) {
+                        pending.push_front(job);
+                        break;
+                    }
+                    if priority == qwen4_cache::paged_slot_pool::SlotPriority::Background {
+                        background_admitted += 1;
                     }
                 }
-                Some(job) => {
-                    if live.is_empty() {
-                        // Larger than the whole page pool: the contiguous single-stream cache
-                        // serves it.
-                        waiting_since.remove(&job_id);
-                        backend.serve_single(job);
-                    } else {
-                        pending.push_front(job);
+                let job_id = job.job_id;
+                let bg_chunk = resolve_bg_prefill_chunk(decoding, sched.prefill_chunk(), None);
+                if bg_prefill.is_none()
+                    && priority == qwen4_cache::paged_slot_pool::SlotPriority::Background
+                    && job.input.max_tokens > 0
+                    && job.input.prompt_tokens.len() > bg_chunk
+                    && backend.supports_chunked_bg_prefill(&job)
+                {
+                    let t0 = backend.now_ms();
+                    let started = start_chunked_bg_prefill(backend, sched, &mut live, job, bg_chunk);
+                    let ms = backend.now_ms() - t0;
+                    sched.record_decode_stall(ms);
+                    match started {
+                        Ok(Some(pending_bg)) => {
+                            waiting_since.remove(&job_id);
+                            sched.record_interleaved_admissions(1);
+                            bg_prefill = Some(pending_bg);
+                            break;
+                        }
+                        Ok(None) => {
+                            waiting_since.remove(&job_id);
+                            sched.record_interleaved_admissions(1);
+                            continue;
+                        }
+                        Err(job) => {
+                            pending.push_front(*job);
+                            break;
+                        }
                     }
-                    break;
+                }
+                let t0 = backend.now_ms();
+                let rejected = admit_concurrent_job(backend, sched, &mut live, job);
+                if decoding > 0 {
+                    let ms = backend.now_ms() - t0;
+                    sched.record_decode_stall(ms);
+                }
+                match rejected {
+                    None => {
+                        waiting_since.remove(&job_id);
+                        if decoding > 0 {
+                            sched.record_interleaved_admissions(1);
+                        }
+                    }
+                    Some(job) => {
+                        if live.is_empty() && bg_prefill.is_none() {
+                            // Larger than the whole page pool: the contiguous single-stream cache
+                            // serves it.
+                            waiting_since.remove(&job_id);
+                            backend.serve_single(job);
+                        } else {
+                            if priority
+                                == qwen4_cache::paged_slot_pool::SlotPriority::Interactive
+                                && bg_prefill.is_some()
+                            {
+                                interactive_blocked = true;
+                            }
+                            pending.push_front(job);
+                        }
+                        break;
+                    }
                 }
             }
         }
         if live.is_empty() {
+            if bg_prefill.is_some() {
+                continue;
+            }
             if pending.is_empty() {
                 match poll_new_jobs() {
                     Some(job) => pending.push_back(job),
@@ -4028,7 +4938,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             }
             continue;
         }
-        if live.len() == 1 && pending.is_empty() {
+        if live.len() == 1 && pending.is_empty() && bg_prefill.is_none() {
             let (&slot, ls_ref) = live.iter().next().expect("live.len() == 1");
             let remaining = ls_ref
                 .job
@@ -4059,7 +4969,11 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             }
         }
         let t0 = backend.now_ms();
+        let before_live = live.len();
         concurrent_decode_tick(backend, sched, &mut live);
+        if live.len() < before_live {
+            interactive_blocked = false;
+        }
         let ms = backend.now_ms() - t0;
         sched.record_decode_tick(ms);
     }
@@ -7835,6 +8749,17 @@ impl Dflash2Coverage {
         self.end == cur_pos && self.from <= self.end.saturating_sub(window)
     }
 
+    /// Partial ring validity: the ring ends cleanly at `cur_pos` and covers at least one token
+    /// (`[from, end)`), safe when the attention kernel clamps its context start to [`Self::ctx_from`].
+    pub fn is_partial_valid(&self, cur_pos: usize) -> bool {
+        self.end == cur_pos && self.from < self.end
+    }
+
+    /// Lower bound of valid context positions inside `[cur_pos - window, cur_pos)`.
+    pub fn ctx_from(&self, window: usize, cur_pos: usize) -> usize {
+        self.from.max(cur_pos.saturating_sub(window))
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -7886,6 +8811,15 @@ impl<T> Dflash2RingLru<T> {
     /// Removes and returns the payload `key` would overwrite: its own entry, else the least
     /// recently used one when full. The caller refills it, so VRAM is reused.
     pub fn take_for_overwrite(&mut self, key: &Dflash2RingKey) -> Option<T> {
+        self.take_for_overwrite_with_meta(key).map(|(_, v, _)| v)
+    }
+
+    /// Like [`Self::take_for_overwrite`], also returning the evicted entry's key and coverage so
+    /// callers can spill the evicted ring to host RAM under its original key before reusing VRAM.
+    pub fn take_for_overwrite_with_meta(
+        &mut self,
+        key: &Dflash2RingKey,
+    ) -> Option<(Dflash2RingKey, T, Dflash2Coverage)> {
         let idx = self.entries.iter().position(|e| e.0 == *key).or_else(|| {
             (self.entries.len() >= self.cap).then(|| {
                 self.entries
@@ -7895,7 +8829,8 @@ impl<T> Dflash2RingLru<T> {
                     .map_or(0, |(i, _)| i)
             })
         })?;
-        Some(self.entries.swap_remove(idx).1)
+        let (old_key, val, cov, _) = self.entries.swap_remove(idx);
+        Some((old_key, val, cov))
     }
 
     /// Inserts `payload` for `key`; returns the payload it replaced or evicted.
@@ -9780,9 +10715,15 @@ pub const QSA_BLOCK_TOKENS: usize = 4;
 pub const QSA_INDEX_QK_DIM: usize = 640;
 /// QSA indexer head dimension.
 pub const QSA_HEAD_DIM: usize = 128;
-/// Upper bound on the grid of `qsa_indexer_score_topk_v26_sm120` (it grid-strides over rows;
-/// the score scratch is `[grid, max_blocks]` u32, 8 MiB at 64K context).
-pub const QSA_SCORE_MAX_GRID: usize = 128;
+/// Upper bound on the grid of `qsa_indexer_score_topk_v26_sm120` (2x SMs up to 170-SM RTX 5090 =
+/// 340 CTAs; score scratch is `[grid, max_blocks]` u32, ~22 MiB at 64K context).
+pub const QSA_SCORE_MAX_GRID: usize = 340;
+
+/// Grid width for QSA indexer scoring at chunk size `b` on a GPU with `sm_count` SMs.
+pub fn qsa_score_grid_for_sm(sm_count: usize, b: usize) -> usize {
+    let tiles = b.div_ceil(16).max(1);
+    tiles.min((2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID))
+}
 /// Vocab slices of `lmhead_nvfp4_w4a4_topk32_v27_sm120`, equal to the Stage-1 blocks the
 /// stochastic verify reads.
 pub const V27_LMHEAD_V_BLOCKS: usize = CONCURRENT_SPEC_LMHEAD_BLOCKS;
@@ -9818,6 +10759,8 @@ pub struct Wave3cKnobs {
     pub v28_gdn: bool,
     /// `QWEN4_V28_QSA_UNION` (default on): 16-query block-union QSA sparse prefill.
     pub v28_qsa_union: bool,
+    /// `QWEN4_CONCURRENT_SPEC_MAX_K` (`None` = adaptive: 8 at `C >= 8`, 16 at `C < 8`).
+    pub concurrent_spec_max_k: Option<usize>,
 }
 
 impl Wave3cKnobs {
@@ -9834,6 +10777,8 @@ impl Wave3cKnobs {
             v28_w4a16_moe: parse_default_on_env(get("QWEN4_V28_W4A16_MOE").as_deref()),
             v28_gdn: parse_default_on_env(get("QWEN4_V28_GDN").as_deref()),
             v28_qsa_union: parse_default_on_env(get("QWEN4_V28_QSA_UNION").as_deref()),
+            concurrent_spec_max_k: num("QWEN4_CONCURRENT_SPEC_MAX_K")
+                .filter(|&k| k == 8 || k == 12 || k == 16),
         }
     }
 }
@@ -9842,8 +10787,10 @@ impl Wave3cKnobs {
 /// RTX PRO 6000 188): enough SMs that the 16-bit activation traffic, not the tensor cores, bounds
 /// a 64-row routed MoE.
 pub const W4A4_WIDE_GPU_MIN_SMS: usize = 120;
-/// W4A4 MoE threshold on GPUs with at least [`W4A4_WIDE_GPU_MIN_SMS`] SMs.
-pub const W4A4_WIDE_GPU_MIN_B: usize = 64;
+/// W4A4 MoE threshold on GPUs with at least [`W4A4_WIDE_GPU_MIN_SMS`] SMs: routes `B = 9..=384`
+/// verify and plain concurrent decode batches to V28's exact 16-row W4A16 MoE while large prefill
+/// chunks (`B >= 512`) run native W4A4 FP4 tensor cores.
+pub const W4A4_WIDE_GPU_MIN_B: usize = 512;
 
 /// `QWEN4_W4A4_PREFILL_MIN_B` when set, else [`W4A4_WIDE_GPU_MIN_B`] on `sm_120a` GPUs with at
 /// least [`W4A4_WIDE_GPU_MIN_SMS`] SMs and [`DEFAULT_W4A4_PREFILL_MIN_B`] elsewhere (GB10 and
@@ -10208,6 +11155,56 @@ impl V30Switches {
             lmhead: on("QWEN4_V30_LMHEAD") && loaded[V30_LMHEAD_W4A4_TOPK32],
         }
     }
+}
+
+/// Frozen V31 kernel ABI of `qwen4_sm120_v31.cuh` (Wave 9): `(name, parameter count)`. All optional.
+pub const V31_KERNEL_ABI: [(&str, usize); 8] = [
+    ("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120", 13),
+    ("apply_vocab_bitmask_f32_v31_sm120", 5),
+    ("moe_plan_tiles_m64_v31_sm120", 2),
+    ("moe_nvfp4_w4a4_gate_up_swiglu_m64_v31_sm120", 14),
+    ("moe_nvfp4_w4a4_down_m64_v31_sm120", 12),
+    ("nvfp4_gemv_batched_b16_v31_sm120", 8),
+    ("moe_nvfp4_gate_up_swiglu_w4a16_v31_sm120", 11),
+    ("moe_nvfp4_down_w4a16_v31_sm120", 9),
+];
+
+pub const V31_LMHEAD_MASKED: usize = 0;
+pub const V31_APPLY_VOCAB_BITMASK: usize = 1;
+pub const V31_MOE_PLAN_M64: usize = 2;
+pub const V31_MOE_GATE_UP_M64: usize = 3;
+pub const V31_MOE_DOWN_M64: usize = 4;
+pub const V31_NVFP4_GEMV_B16: usize = 5;
+pub const V31_MOE_GATE_UP_W4A16: usize = 6;
+pub const V31_MOE_DOWN_W4A16: usize = 7;
+
+/// V31 kernel availability and switch telemetry reported in `/debug/profile`.
+pub fn v31_profile_fields(
+    loaded: &[bool; 8],
+    v31_moe_m64_enabled: bool,
+    v31_moe_w4a16_enabled: bool,
+    dflash2_attn_partial_v31_loaded: bool,
+) -> serde_json::Value {
+    let missing: Vec<&str> = V31_KERNEL_ABI
+        .iter()
+        .zip(loaded)
+        .filter(|(_, ok)| !**ok)
+        .map(|((name, _), _)| *name)
+        .collect();
+    serde_json::json!({
+        "v31_kernels_loaded": V31_KERNEL_ABI.len() - missing.len(),
+        "v31_kernels_total": V31_KERNEL_ABI.len(),
+        "v31_kernels_missing": missing,
+        "v31_moe_m64_enabled": v31_moe_m64_enabled,
+        "v31_moe_w4a16_enabled": v31_moe_w4a16_enabled,
+        "dflash2_attn_partial_v31_loaded": dflash2_attn_partial_v31_loaded,
+    })
+}
+
+/// `true` when a `b`-row W4A4 routed MoE runs the V31 64-row-tile (256-thread, 8-warp) kernel
+/// (halving routed-expert weight streaming traffic on `B >= 512` prefill chunks).
+pub fn should_use_v31_moe_m64(enabled: bool, b: i32, loaded: bool) -> bool {
+    enabled && loaded && b >= 512
 }
 
 /// `true` when a `b`-row W4A4 routed MoE runs the V30 16-row tiles: the switch is on and the
@@ -11134,7 +12131,7 @@ mod cuda_engine {
         should_use_v28_shared_down, should_use_v28_w4a16_moe, should_use_v28_gdn, v28_moe_max_tiles,
         v28_qsa_union_grid_x, v28_qsa_union_attn_grid,
         wave3c_profile_fields, kv_page_copy_plan_after_shared,
-        l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k, select_hybrid_spec_k,
+        l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k,
         hybrid_stage_a_burst, hybrid_all_covered, hybrid_slot_drafts, chain_grammar_and_suffix,
         pack_hybrid_round, dirac_row_runs, HybridBurst, HybridSlotDraft, SlotDraftState,
         chained_literal_after, hybrid_point_mass_mask, coalesce_page_runs, single_stream_can_yield,
@@ -11360,14 +12357,21 @@ mod cuda_engine {
         session_checkpoint_save_allowed, unix_now_secs, safe_session_checkpoint_depth, mrope_next_pos,
         resolve_w4a4_prefill_min_b, qsa_chunk_eligible, qsa_chunk_positions,
         adaptive_think_shrink_ema, dflash2_pacing_sample, should_save_mtp_verify_hc,
-        CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecRowView, SpecIngestRow,
-        V21_DFLASH2_SPLITKV_SPLITS, V25_DFLASH2_ATTN, V25_DFLASH2_EMBED, V25_DFLASH2_GATHER_TAIL,
-        V25_DFLASH2_GEMM_BF16, V25_DFLASH2_GEMM_FP8, V25_DFLASH2_QK_NORM_ROPE,
-        V25_DFLASH2_SELECTOR, V25_FULL_ATTN_PREP, V25_FULL_ATTN_VERIFY, V25_GDN_CONV,
-        V25_GDN_CONV_ROLLBACK, V25_GDN_PINGPONG, V25_GDN_REPLAY, V25_PLE_ROLLBACK,
-        V25_PLE_VERIFY, V25_SHORTLIST_LMHEAD, V25_STOCH_VERIFY, can_run_concurrent_spec,
-        concurrent_spec_ingest_rows, concurrent_spec_tap_runs, concurrent_spec_verify_tokens,
-        flip_ssm_bank, spec_ssm_bank_ptrs,
+        CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecPartition,
+        ConcurrentSpecRowView, DFLASH2_HOST_RING_SNAPSHOTS, SlotSpecTracker, SpecIngestRow,
+        SpecRowVeto, V21_DFLASH2_SPLITKV_SPLITS, V25_DFLASH2_ATTN, V25_DFLASH2_EMBED,
+        V25_DFLASH2_GATHER_TAIL, V25_DFLASH2_GEMM_BF16, V25_DFLASH2_GEMM_FP8,
+        V25_DFLASH2_QK_NORM_ROPE, V25_DFLASH2_SELECTOR, V25_FULL_ATTN_PREP, V25_FULL_ATTN_VERIFY,
+        V25_GDN_CONV, V25_GDN_CONV_ROLLBACK, V25_GDN_PINGPONG, V25_GDN_REPLAY, V25_PLE_ROLLBACK,
+        V25_PLE_VERIFY, V25_SHORTLIST_LMHEAD, V25_STOCH_VERIFY, V31_APPLY_VOCAB_BITMASK,
+        V31_DFLASH2_ATTN_PARTIAL, V31_KERNEL_ABI, V31_LMHEAD_MASKED, V31_MOE_DOWN_M64,
+        V31_MOE_DOWN_W4A16, V31_MOE_GATE_UP_M64, V31_MOE_GATE_UP_W4A16, V31_MOE_PLAN_M64,
+        V31_NVFP4_GEMV_B16,
+        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, StaticPrefixStateCache,
+        auto_system_prefix_tokens, can_run_concurrent_spec, concurrent_spec_ingest_rows,
+        concurrent_spec_tap_runs, concurrent_spec_verify_tokens, flip_ssm_bank,
+        partition_concurrent_spec_slots, sample_from_topk_candidates_masked,
+        select_adaptive_spec_k, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
     use super::{
         L1BakePlan, L1StateFacts, MTP_NUM_ACCEPTED_BYTE_OFF, MTP_VERIFY_READBACK_BYTES,
@@ -12710,6 +13714,10 @@ mod cuda_engine {
         v29: V29Switches,
         /// V30 paths (already gated on `use_sm120` and the loaded kernels).
         v30: V30Switches,
+        /// `QWEN4_V31_MOE_M64` (default on when `use_sm120` and all 3 V31 M64 MoE kernels loaded).
+        v31_moe_m64: bool,
+        /// `QWEN4_V31_MOE_W4A16` (default on when `use_sm120` and both V31 register-direct W4A16 MoE kernels loaded).
+        v31_moe_w4a16: bool,
         /// One F32 holding the NVFP4 `lm_head` tensor scale (the V27 kernel reads it by pointer).
         lm_head_ts: Option<DeviceBuffer>,
         qsa: Option<QsaGpu>,
@@ -12731,6 +13739,8 @@ mod cuda_engine {
         paged_verify_splits_env: Option<String>,
         /// Concurrent speculative rounds that replayed a captured draft graph (Graph A).
         concurrent_spec_draft_graph_hits: u64,
+        /// Optional `QWEN4_CONCURRENT_SPEC_MAX_K` override for adaptive verify width.
+        concurrent_spec_max_k: Option<usize>,
     }
 
     enum AttnGpu {
@@ -13254,6 +14264,10 @@ mod cuda_engine {
         v29: [Option<CudaFunction>; 6],
         /// V30 kernels in [`V30_KERNEL_ABI`] order.
         v30: [Option<CudaFunction>; 12],
+        /// Optional V31 partial-ring multi-slot DFlash2 sliding attention kernel (14 args).
+        dflash2_attn_partial_v31: Option<CudaFunction>,
+        /// V31 kernels in [`V31_KERNEL_ABI`] order (all optional).
+        v31: [Option<CudaFunction>; 8],
     }
 
     impl Kernels {
@@ -13561,6 +14575,8 @@ mod cuda_engine {
                 v28: V28_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v29: V29_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v30: V30_KERNEL_ABI.map(|(name, _)| opt(name)),
+                dflash2_attn_partial_v31: opt(V31_DFLASH2_ATTN_PARTIAL),
+                v31: V31_KERNEL_ABI.map(|(name, _)| opt(name)),
                 module,
             })
         }
@@ -13747,6 +14763,20 @@ mod cuda_engine {
 
         fn v30_loaded(&self) -> [bool; 12] {
             self.v30.each_ref().map(Option::is_some)
+        }
+
+        fn v31_loaded(&self) -> [bool; 8] {
+            self.v31.each_ref().map(Option::is_some)
+        }
+
+        fn has_v31_moe_m64(&self) -> bool {
+            self.v31[V31_MOE_PLAN_M64].is_some()
+                && self.v31[V31_MOE_GATE_UP_M64].is_some()
+                && self.v31[V31_MOE_DOWN_M64].is_some()
+        }
+
+        fn has_v31_moe_w4a16(&self) -> bool {
+            self.v31[V31_MOE_GATE_UP_W4A16].is_some() && self.v31[V31_MOE_DOWN_W4A16].is_some()
         }
 
         /// The quantizer, tile planner and both W4A4 MoE GEMMs of V26.
@@ -14140,6 +15170,8 @@ mod cuda_engine {
         ingest_graphs_failed: [bool; DFLASH2_BLOCK_SIZE],
         coverage: Dflash2Coverage,
         ring_snapshots: Dflash2RingLru<DeviceBuffer>,
+        /// Non-ZDR host-RAM spillover tier for DFlash2 ring snapshots (zero GPU VRAM).
+        host_ring_snapshots: Dflash2RingLru<Vec<u8>>,
         draft_len: usize,
     }
 
@@ -14494,6 +15526,7 @@ mod cuda_engine {
                 ingest_graphs_failed: [false; DFLASH2_BLOCK_SIZE],
                 coverage: Dflash2Coverage::default(),
                 ring_snapshots: Dflash2RingLru::new(DFLASH2_RING_SNAPSHOTS),
+                host_ring_snapshots: Dflash2RingLru::new(DFLASH2_HOST_RING_SNAPSHOTS),
                 draft_len,
             })
         }
@@ -17168,6 +18201,10 @@ mod cuda_engine {
         v29: V29Switches,
         /// V30 paths resolved at boot.
         v30: V30Switches,
+        /// `QWEN4_V31_MOE_M64` (default on when V31 64-row-tile W4A4 MoE kernels loaded).
+        v31_moe_m64: bool,
+        /// `QWEN4_V31_MOE_W4A16` (default on when V31 register-direct W4A16 MoE kernels loaded).
+        v31_moe_w4a16: bool,
         /// Per-layer QSA indexer state, set by the single-stream prefill layer loop only.
         qsa: Option<QsaLayerCtx<'a>>,
         /// Stage marks of the one profiled concurrent verify forward
@@ -17419,6 +18456,27 @@ mod cuda_engine {
         }
         // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
         // `qwen4_sm120_v30.cuh` (count checked against `V30_KERNEL_ABI` above), with device
+        // pointers sized for the launch grid.
+        unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
+    }
+
+    fn launch_v31(
+        k: &Kernels,
+        idx: usize,
+        dims: LaunchDims,
+        stream: *mut c_void,
+        use_pdl: bool,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let (name, n_args) = V31_KERNEL_ABI[idx];
+        let Some(func) = k.v31[idx].as_ref() else {
+            bail!("missing V31 kernel `{name}`");
+        };
+        if args.len() != n_args {
+            bail!("`{name}` takes {n_args} arguments, got {}", args.len());
+        }
+        // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
+        // `qwen4_sm120_v31.cuh` (count checked against `V31_KERNEL_ABI` above), with device
         // pointers sized for the launch grid.
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
@@ -18658,6 +19716,24 @@ mod cuda_engine {
                                 .launch(grid, (256, 1, 1), 0, stream, &mut args)?;
                         }
                     }
+                    return Ok(());
+                }
+                if ctx.use_sm120
+                    && (9..=15).contains(&b)
+                    && k_arg % 16 == 0
+                    && k.v31[V31_NVFP4_GEMV_B16].is_some()
+                {
+                    let mut c_xp = x_ptr;
+                    let mut c_yp = y_ptr;
+                    let mut b_arg = b;
+                    launch_v31(
+                        k,
+                        V31_NVFP4_GEMV_B16,
+                        (((n_arg as u32).div_ceil(4), 1, 1), (128, 1, 1)),
+                        stream,
+                        ctx.use_pdl,
+                        &mut kernel_args![wp, sp, ts, c_xp, c_yp, b_arg, n_arg, k_arg],
+                    )?;
                     return Ok(());
                 }
                 let mut dst_bf16 = ctx.x_bf16_tmp;
@@ -23247,18 +24323,6 @@ mod cuda_engine {
             let mut args: [*mut c_void; 6] = kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, b_arg];
             launch_pdl_if_supported(group_fn, (1, 1, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
-        let mut p_te = s.v28_tile_expert.device_ptr();
-        let mut p_tst = s.v28_tile_start.device_ptr();
-        let mut p_tl = s.v28_tile_len.device_ptr();
-        let mut p_nt = s.v28_num_tiles.device_ptr();
-        launch_v28(
-            k,
-            V28_MOE_PLAN_TILES_M16,
-            ((1, 1, 1), (256, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![p_cnt, p_off, p_te, p_tst, p_tl, p_nt],
-        )?;
         let mut p_gu8 = moe.gate_u8.device_ptr();
         let mut p_gsc = moe.gate_sc.device_ptr();
         let mut p_gts = moe.gate_ts.device_ptr();
@@ -23267,30 +24331,67 @@ mod cuda_engine {
         let mut p_uts = moe.up_ts.device_ptr();
         let mut p_x_fp16 = s.x_bf16_tmp.device_ptr();
         let mut p_mid = s.moe_mid.device_ptr();
-        launch_v28(
-            k,
-            V28_MOE_GATE_UP_W4A16,
-            ((8, max_tiles as u32, 1), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![
-                p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_te, p_tst, p_tl, p_nt, p_srt, p_x_fp16,
-                p_mid
-            ],
-        )?;
         let mut p_du8 = moe.down_u8.device_ptr();
         let mut p_dsc = moe.down_sc.device_ptr();
         let mut p_dts = moe.down_ts.device_ptr();
         let mut p_w = s.topk_weights.device_ptr();
         let mut p_slot_bf = s.moe_slot_out_bf.device_ptr();
-        launch_v28(
-            k,
-            V28_MOE_DOWN_W4A16,
-            ((32, max_tiles as u32, 1), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![p_du8, p_dsc, p_dts, p_te, p_tst, p_tl, p_nt, p_srt, p_w, p_mid, p_slot_bf],
-        )?;
+        if ctx.v31_moe_w4a16 && k.has_v31_moe_w4a16() {
+            launch_v31(
+                k,
+                V31_MOE_GATE_UP_W4A16,
+                ((8, 256, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_srt, p_x_fp16, p_mid
+                ],
+            )?;
+            launch_v31(
+                k,
+                V31_MOE_DOWN_W4A16,
+                ((32, 256, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_srt, p_w, p_mid, p_slot_bf
+                ],
+            )?;
+        } else {
+            let mut p_te = s.v28_tile_expert.device_ptr();
+            let mut p_tst = s.v28_tile_start.device_ptr();
+            let mut p_tl = s.v28_tile_len.device_ptr();
+            let mut p_nt = s.v28_num_tiles.device_ptr();
+            launch_v28(
+                k,
+                V28_MOE_PLAN_TILES_M16,
+                ((1, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_cnt, p_off, p_te, p_tst, p_tl, p_nt],
+            )?;
+            launch_v28(
+                k,
+                V28_MOE_GATE_UP_W4A16,
+                ((8, max_tiles as u32, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_te, p_tst, p_tl, p_nt, p_srt,
+                    p_x_fp16, p_mid
+                ],
+            )?;
+            launch_v28(
+                k,
+                V28_MOE_DOWN_W4A16,
+                ((32, max_tiles as u32, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_du8, p_dsc, p_dts, p_te, p_tst, p_tl, p_nt, p_srt, p_w, p_mid, p_slot_bf
+                ],
+            )?;
+        }
         let mut p_sho = s.sh_out.device_ptr();
         let mut p_shg = s.sh_gate_scalar.device_ptr();
         let mut p_out = s.block_out.device_ptr();
@@ -23311,10 +24412,17 @@ mod cuda_engine {
             bail!("W4A4 MoE prefill needs `moe_group_experts_sm120` and `moe_reduce_8slots_shared_sm120`");
         };
         let rows = b as usize;
-        // V30: 16-row tiles from the V28 planner (bounded by the `s.v28_max_tiles` plan buffers);
-        // otherwise the V26 32-row tiles.
-        let m16 = should_use_v30_moe_m16(ctx.v30.moe_m16, b, s.v28_max_tiles);
-        let tiles_y = if m16 { v28_moe_max_tiles(rows) } else { rows * 8 / 32 + 256 } as u32;
+        // V31: 64-row tiles (256 threads = 8 warps) halve routed-expert weight streaming traffic on
+        // large prefill chunks (`B >= 512`). Otherwise V30 16-row tiles or V26 32-row tiles.
+        let m64 = should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v31_moe_m64());
+        let m16 = !m64 && should_use_v30_moe_m16(ctx.v30.moe_m16, b, s.v28_max_tiles);
+        let tiles_y = if m64 {
+            rows * 8 / 64 + 256
+        } else if m16 {
+            v28_moe_max_tiles(rows)
+        } else {
+            rows * 8 / 32 + 256
+        } as u32;
         launch_v26_quantize_rows(
             ctx,
             (s.x_in.device_ptr(), 0),
@@ -23339,7 +24447,16 @@ mod cuda_engine {
         let mut p_tst = s.v28_tile_start.device_ptr();
         let mut p_tl = s.v28_tile_len.device_ptr();
         let mut p_nt = s.v28_num_tiles.device_ptr();
-        if m16 {
+        if m64 {
+            launch_v31(
+                k,
+                V31_MOE_PLAN_M64,
+                ((1, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_cnt, p_tiles],
+            )?;
+        } else if m16 {
             launch_v28(
                 k,
                 V28_MOE_PLAN_TILES_M16,
@@ -23368,7 +24485,19 @@ mod cuda_engine {
         let mut p_xsc = s.v26_x_scales.device_ptr();
         let mut p_xgs = s.v26_x_gs.device_ptr();
         let mut p_mid = s.moe_mid.device_ptr();
-        if m16 {
+        if m64 {
+            launch_v31(
+                k,
+                V31_MOE_GATE_UP_M64,
+                ((8, tiles_y, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
+                    p_xsc, p_xgs, p_mid
+                ],
+            )?;
+        } else if m16 {
             launch_v30(
                 k,
                 V30_MOE_GATE_UP_W4A4_M16,
@@ -23408,7 +24537,19 @@ mod cuda_engine {
         let mut p_msc = s.v26_mid_scales.device_ptr();
         let mut p_mgs = s.v26_mid_gs.device_ptr();
         let mut p_slot_bf = s.moe_slot_out_bf.device_ptr();
-        if m16 {
+        if m64 {
+            launch_v31(
+                k,
+                V31_MOE_DOWN_M64,
+                ((32, tiles_y, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
+                    p_slot_bf
+                ],
+            )?;
+        } else if m16 {
             launch_v30(
                 k,
                 V30_MOE_DOWN_W4A4_M16,
@@ -25490,6 +26631,24 @@ mod cuda_engine {
         rope_pos: i32,
     }
 
+    struct BgPrefillCursor {
+        slot: usize,
+        start: usize,
+        prompt_len: usize,
+        next_rope_pos: i32,
+        prefix_reused_tokens: usize,
+        session_cache_reused_tokens: usize,
+        state_restore_ms: f64,
+        prefill_breakdown: PrefillBreakdown,
+        t_start: Instant,
+        t_prefill_us: u64,
+        need_dflash2_prefill: bool,
+        static_prefix_split: Option<usize>,
+        checkpoint_split: Option<usize>,
+        req_seed: u64,
+        gpu_rng_step: u32,
+    }
+
     /// Live GPU-resident 40-layer Qwen4-35B-A3B-NVFP4 inference engine (GB10 `sm_121` & RTX 5090 `sm_120a`).
     pub struct LiveQwen4Engine {
         config: LiveEngineConfig,
@@ -25549,6 +26708,12 @@ mod cuda_engine {
         single_think: Option<ThinkingBudgetTracker>,
         /// Thinking blocks the single-stream path closed on a thinking budget.
         single_thinking_closures: u64,
+        /// Auto-captured non-secret static system+tools prefix continuations (compute-skipping Auto-L1).
+        static_prefix_cache: StaticPrefixStateCache<Arc<FrozenToolState>>,
+        /// Requests that skipped leading system+tools prefill via `static_prefix_cache`.
+        static_prefix_hits: u64,
+        /// Active resumable background chunked prefill cursor (Lever 3).
+        bg_prefill: Option<BgPrefillCursor>,
         /// `QWEN4_SCRUB_VRAM_ON_RELEASE=1`: zero released slot / finished single-stream state
         /// for every request, not only ZDR ones.
         scrub_vram_on_release: bool,
@@ -25559,6 +26724,10 @@ mod cuda_engine {
         vision_cache: VecDeque<VisionCacheEntry>,
         vision_cache_bytes: usize,
         tokenizer: Arc<Qwen4Tokenizer>,
+        /// Pre-indexed vocabulary metadata for fast per-slot JSON Schema bitmask generation.
+        grammar_vocab: Arc<crate::json_grammar::GrammarVocab>,
+        /// Lazily allocated `[384, ceil(VOCAB_SIZE/32)]` u32 device bitmask for constrained decoding.
+        d_vocab_mask: Option<DeviceBuffer>,
         scratch: ScratchGpu,
         host_engram: Vec<f32>,
         host_engram_fp8: Vec<u8>,
@@ -25915,6 +27084,7 @@ mod cuda_engine {
         lmhead_stage1_ids: DeviceBuffer,
         d_slot_ids: DeviceBuffer,        // [spec_slots] i32 pool slot (= ring slot) per row
         d_base_pos: DeviceBuffer,        // [spec_slots] i32 fed token position per row
+        d_ctx_from: DeviceBuffer,        // [spec_slots] i32 min valid ring pos per row (V31 partial)
         d_anchors: DeviceBuffer,         // [spec_slots] i32 fed token per row
         d_tokens: DeviceBuffer,          // [B_max] i32 verify tokens
         d_draft_ids: DeviceBuffer,       // [spec_slots * 15] i32
@@ -25935,6 +27105,8 @@ mod cuda_engine {
         d_lens: DeviceBuffer,
         /// Per slot `(seed, next Philox step)`, set on the slot's first speculative round.
         rng: Vec<Option<(u64, u32)>>,
+        /// Per-slot rolling acceptance trackers for breakeven gating.
+        slot_spec_trackers: Vec<SlotSpecTracker>,
         /// 4 KiB: 896-byte draft readback or 1,152-byte accept readback.
         pinned_readback: PinnedHostBuffer,
         /// `[base_len + 1024]` i32: the static shortlist, then the live appendix.
@@ -26026,6 +27198,7 @@ mod cuda_engine {
                 lmhead_stage1_ids: raw(lay.lmhead_stage1, "lm_head stage-1 ids")?,
                 d_slot_ids: zeroed(s * 4, "slot ids")?,
                 d_base_pos: zeroed(s * 4, "base pos")?,
+                d_ctx_from: zeroed(s * 4, "ctx from")?,
                 d_anchors: zeroed(s * 4, "anchors")?,
                 d_tokens: zeroed(b * 4, "tokens")?,
                 d_draft_ids: zeroed(s * super::CONCURRENT_SPEC_REPLAY_ROWS * 4, "draft ids")?,
@@ -26040,6 +27213,7 @@ mod cuda_engine {
                 d_row_slots: zeroed(b * 4, "row slots")?,
                 d_lens: zeroed(2 * b * 4, "top-k lens")?,
                 rng: vec![None; s],
+                slot_spec_trackers: vec![SlotSpecTracker::default(); s],
                 pinned_readback: backend
                     .alloc_pinned_host_bytes(CONCURRENT_SPEC_PINNED_READBACK_BYTES)
                     .context("alloc concurrent spec pinned readback")?,
@@ -26084,6 +27258,7 @@ mod cuda_engine {
                 &self.lmhead_stage1_ids,
                 &self.d_slot_ids,
                 &self.d_base_pos,
+                &self.d_ctx_from,
                 &self.d_anchors,
                 &self.d_tokens,
                 &self.d_draft_ids,
@@ -26286,6 +27461,8 @@ mod cuda_engine {
         samplers: Vec<Option<TokenSampler>>,
         /// Hybrid grammar / JSON / suffix drafter state per slot (speculative slots only).
         slot_drafts: Vec<Option<SlotDraftState>>,
+        /// Per-slot hard-constrained JSON Schema grammar state (all concurrent slots).
+        slot_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>>,
         /// Optional inter-tick control callback (services `/v1/prewarm` without draining active slots).
         on_control: Option<&'a mut dyn FnMut(&mut LiveQwen4Engine)>,
     }
@@ -26420,7 +27597,34 @@ mod cuda_engine {
             }
             self.engine.vram_state_clean_key = None;
             self.engine.vram_kv_prefix_sig = None;
-            self.slot_drafts[res.slot] = self.new_slot_draft_state(res.slot, &job);
+                let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
+                    let close = self.engine.tokenizer.think_close_id();
+                    let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
+                    let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
+                    match (open_pos, close_pos) {
+                        (Some(o), Some(c)) => o > c,
+                        (Some(_), None) => true,
+                        _ => false,
+                    }
+                });
+                let mut g = job.input.json_schema.as_ref().map(|schema| {
+                    crate::json_grammar::JsonGrammarState::new(
+                        (**schema).clone(),
+                        start_in_think,
+                        self.engine.tokenizer.think_close_id(),
+                    )
+                });
+                if let Some(ref mut gram) = g {
+                    for &tok in &generated {
+                        let is_eos = tok == ENDOFTEXT_ID || tok == IM_END_ID;
+                        let raw = self.engine.grammar_vocab.raw_piece(tok);
+                        if !gram.advance_bytes(tok, raw, is_eos) {
+                            warn!(slot = res.slot, token = tok, "grammar replay rejected yielded token");
+                        }
+                    }
+                }
+                self.slot_grammars[res.slot] = g;
+                self.slot_drafts[res.slot] = self.new_slot_draft_state(res.slot, &job);
             if let Some(st) = self.slot_drafts[res.slot].as_mut() {
                 st.push_text(&self.engine.tokenizer.decode(&generated));
             }
@@ -26486,6 +27690,23 @@ mod cuda_engine {
                 // outlive it.
                 self.engine.scrub_single_stream_state()?;
             }
+            let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
+                let close = self.engine.tokenizer.think_close_id();
+                let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
+                let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
+                match (open_pos, close_pos) {
+                    (Some(o), Some(c)) => o > c,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            });
+            self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
+                crate::json_grammar::JsonGrammarState::new(
+                    (**schema).clone(),
+                    start_in_think,
+                    self.engine.tokenizer.think_close_id(),
+                )
+            });
             self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
@@ -26494,6 +27715,133 @@ mod cuda_engine {
                 summary,
                 rope_pos: self.engine.next_rope_pos,
             })
+        }
+
+        fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
+            self.pool.is_some()
+                && job.input.images.is_empty()
+                && job.input.max_tokens > 0
+                && !job.input.prompt_tokens.is_empty()
+        }
+
+        fn step_bg_prefill_chunk(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &mut ConcurrentJob,
+            cursor: usize,
+            chunk_limit: usize,
+        ) -> anyhow::Result<BgPrefillStep> {
+            let pool = self
+                .pool
+                .as_deref_mut()
+                .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+            let force_dflash2_prefill =
+                prefill_slot_forces_dflash2(pool.spec.is_some(), job.input.max_tokens);
+            let is_zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+            let step = match self.engine.step_bg_prefill_chunk(
+                slot,
+                &job.input,
+                &job.ext,
+                cursor,
+                chunk_limit,
+                force_dflash2_prefill,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    if is_zdr {
+                        let _ = self.engine.scrub_single_stream_state();
+                    }
+                    return Err(err);
+                }
+            };
+            let Some((tok0, summary)) = step else {
+                let next_cursor = self
+                    .engine
+                    .bg_prefill
+                    .as_ref()
+                    .map_or(job.input.prompt_tokens.len(), |c| c.start);
+                return Ok(BgPrefillStep::InProgress { next_cursor });
+            };
+            if tok0.is_some() {
+                self.engine.copy_prefill_state_to_slot(
+                    pool,
+                    slot,
+                    page_table,
+                    job.input.prompt_tokens.len(),
+                    shared_prefix_rows,
+                )?;
+                self.engine
+                    .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
+                if let Some(sp) = session_prefix_for(&job.input, &job.ext)
+                    .filter(|sp| sp.save && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none())
+                {
+                    self.engine.save_session_state(&sp, &job.input.prompt_tokens);
+                }
+            }
+            if job.ext.contract.as_ref().is_some_and(|c| c.zdr) {
+                self.engine.scrub_single_stream_state()?;
+            }
+            let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
+                let close = self.engine.tokenizer.think_close_id();
+                let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
+                let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
+                match (open_pos, close_pos) {
+                    (Some(o), Some(c)) => o > c,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            });
+            self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
+                crate::json_grammar::JsonGrammarState::new(
+                    (**schema).clone(),
+                    start_in_think,
+                    self.engine.tokenizer.think_close_id(),
+                )
+            });
+            self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
+            self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
+            self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
+            Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
+                tok0,
+                summary,
+                rope_pos: self.engine.next_rope_pos,
+            })))
+        }
+
+        fn park_bg_prefill_to_slot(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            prefilled_rows: usize,
+            shared_prefix_rows: usize,
+        ) -> anyhow::Result<()> {
+            let pool = self
+                .pool
+                .as_deref_mut()
+                .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+            self.engine.park_bg_prefill_to_slot(
+                pool,
+                slot,
+                page_table,
+                prefilled_rows,
+                shared_prefix_rows,
+            )
+        }
+
+        fn resume_bg_prefill_from_slot(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            prefilled_rows: usize,
+        ) -> anyhow::Result<()> {
+            let pool = self
+                .pool
+                .as_deref()
+                .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+            self.engine
+                .resume_bg_prefill_from_slot(pool, slot, page_table, prefilled_rows)
         }
 
         /// The L1 `.q4state` prefix this job's prefill will restore: a compatible ToolBank
@@ -26540,12 +27888,48 @@ mod cuda_engine {
             auto_system_prefix_hint(&job.input.prompt_tokens, &job.ext, &role)
         }
 
+        fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], k: usize) -> ConcurrentSpecPartition {
+            let Some(pool) = self.pool.as_deref() else {
+                let mut part = ConcurrentSpecPartition::default();
+                for i in 0..rows.len() {
+                    self.engine.concurrent_spec_stats.record_veto(SpecRowVeto::NoPool);
+                    part.plain_vetoes.push((i, SpecRowVeto::NoPool));
+                }
+                return part;
+            };
+            let part = self.engine.partition_concurrent_spec_rows(pool, rows, k);
+            for &(_, veto) in &part.plain_vetoes {
+                self.engine.concurrent_spec_stats.record_veto(veto);
+            }
+            part
+        }
+
+        fn record_plain_decode_step(&mut self, tokens: usize) {
+            self.engine.concurrent_spec_stats.record_plain_step(tokens);
+        }
+
+        fn record_split_spec_tick(&mut self) {
+            self.engine.concurrent_spec_stats.record_split_tick();
+        }
+
+        fn record_spec_kv_veto(&mut self) {
+            self.engine.concurrent_spec_stats.record_veto(SpecRowVeto::KvPages);
+        }
+
         fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
             let pool = self
                 .pool
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
-            self.engine.decode_concurrent_step(pool, rows, &mut self.samplers)
+            if let Some(spec) = pool.spec.as_mut() {
+                for r in rows {
+                    if let Some(tr) = spec.slot_spec_trackers.get_mut(r.slot) {
+                        tr.record_plain_tick();
+                    }
+                }
+            }
+            self.engine
+                .decode_concurrent_step(pool, rows, &mut self.samplers, &self.slot_grammars)
         }
 
         fn spec_lookahead(&self) -> usize {
@@ -26562,10 +27946,15 @@ mod cuda_engine {
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             if self.engine.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_K) {
-                return self.engine.decode_concurrent_spec_step(pool, rows, &mut self.slot_drafts);
+                return self.engine.decode_concurrent_spec_step(
+                    pool,
+                    rows,
+                    &mut self.slot_drafts,
+                    &self.slot_grammars,
+                );
             }
             self.engine
-                .decode_concurrent_step(pool, rows, &mut self.samplers)
+                .decode_concurrent_step(pool, rows, &mut self.samplers, &self.slot_grammars)
                 .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
         }
 
@@ -26577,23 +27966,35 @@ mod cuda_engine {
             if let Some(st) = self.slot_drafts[slot].as_mut() {
                 st.push_text(&text);
             }
+            if let Some(gram) = self.slot_grammars[slot].as_mut() {
+                let is_eos = token == ENDOFTEXT_ID || token == IM_END_ID;
+                let raw = self.engine.grammar_vocab.raw_piece(token);
+                let bytes = if raw.is_empty() { text.as_bytes() } else { raw };
+                if !gram.advance_bytes(token, bytes, is_eos) {
+                    warn!(slot, token, "grammar rejected committed concurrent token");
+                }
+            }
             text
         }
 
         fn release_slot(&mut self, slot: usize) {
             self.decoders[slot] = None;
             self.samplers[slot] = None;
+            self.slot_grammars[slot] = None;
             if let Some(mut st) = self.slot_drafts[slot].take() {
                 st.wipe();
             }
-            if let Some(spec) = self.pool.as_deref_mut().and_then(|p| p.spec.as_mut())
-                && let Err(err) = spec.release_slot(
+            if let Some(spec) = self.pool.as_deref_mut().and_then(|p| p.spec.as_mut()) {
+                if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
+                    tr.reset();
+                }
+                if let Err(err) = spec.release_slot(
                     slot,
                     &self.engine.mem_ops,
                     self.engine.backend.raw_stream(),
-                )
-            {
-                warn!(slot, error = %err, "failed to wipe the slot's DFlash2 shortlist appendix");
+                ) {
+                    warn!(slot, error = %err, "failed to wipe the slot's DFlash2 shortlist appendix");
+                }
             }
         }
 
@@ -27707,6 +29108,12 @@ mod cuda_engine {
                     kernels.v28_loaded()[V28_MOE_PLAN_TILES_M16],
                     use_sm120,
                 ),
+                v31_moe_m64: use_sm120
+                    && kernels.has_v31_moe_m64()
+                    && parse_default_on_env(std::env::var("QWEN4_V31_MOE_M64").ok().as_deref()),
+                v31_moe_w4a16: use_sm120
+                    && kernels.has_v31_moe_w4a16()
+                    && parse_default_on_env(std::env::var("QWEN4_V31_MOE_W4A16").ok().as_deref()),
                 lm_head_ts,
                 qsa,
                 qsa_multimodal: wave3c_knobs.qsa_multimodal,
@@ -27718,6 +29125,7 @@ mod cuda_engine {
                 paged_verify_splits: 1,
                 paged_verify_splits_env: std::env::var("QWEN4_PAGED_VERIFY_SPLITS").ok(),
                 concurrent_spec_draft_graph_hits: 0,
+                concurrent_spec_max_k: wave3c_knobs.concurrent_spec_max_k,
             };
 
             // V10: Pin BOTH ping-pong SSM banks (60 MiB contiguous `ssm_pool_dual`) inside RTX 5090's
@@ -28039,6 +29447,9 @@ mod cuda_engine {
                 single_yield: None,
                 single_think: None,
                 single_thinking_closures: 0,
+                static_prefix_cache: StaticPrefixStateCache::new(4),
+                static_prefix_hits: 0,
+                bg_prefill: None,
                 scrub_vram_on_release: parse_scrub_vram_env(
                     std::env::var("QWEN4_SCRUB_VRAM_ON_RELEASE").ok().as_deref(),
                 ),
@@ -28048,6 +29459,10 @@ mod cuda_engine {
                 ssd_engram,
                 vision_cache: VecDeque::with_capacity(VISION_VRAM_CACHE_MAX_ENTRIES),
                 vision_cache_bytes: 0,
+                grammar_vocab: Arc::new(crate::json_grammar::GrammarVocab::from_tokenizer(
+                    &tokenizer,
+                )),
+                d_vocab_mask: None,
                 tokenizer,
                 scratch,
                 host_engram: vec![0.0f32; max_prefill_chunk * HIDDEN_SIZE],
@@ -28910,6 +30325,7 @@ mod cuda_engine {
                 decoders: (0..slots).map(|_| None).collect(),
                 samplers: (0..slots).map(|_| None).collect(),
                 slot_drafts: (0..slots).map(|_| None).collect(),
+                slot_grammars: (0..slots).map(|_| None).collect(),
                 on_control: Some(&mut on_control),
             };
             run_concurrent_batch_with(&mut backend, scheduler, initial_jobs, poll_new_jobs);
@@ -29040,6 +30456,415 @@ mod cuda_engine {
             Ok(())
         }
 
+        /// Parks an in-flight background prefill's `0..prefilled_rows` single-stream state into
+        /// its reserved slot so an arriving Interactive request can prefill immediately.
+        fn park_bg_prefill_to_slot(
+            &self,
+            pool: &mut ConcurrentGpuPool,
+            slot: usize,
+            page_table: &[u32],
+            prefilled_rows: usize,
+            shared_prefix_rows: usize,
+        ) -> Result<()> {
+            self.copy_prefill_state_to_slot(
+                pool,
+                slot,
+                page_table,
+                prefilled_rows,
+                shared_prefix_rows,
+            )?;
+            if let (Some(spec), Some(d)) = (
+                pool.spec.as_mut().filter(|s| slot < s.spec_slots),
+                self.dflash2.as_ref(),
+            ) && d.ring.bytes() == CONCURRENT_SPEC_RING_BYTES
+            {
+                self.mem_ops.memcpy_dtod_async(
+                    spec.ring_ptr(slot),
+                    d.ring.device_ptr(),
+                    CONCURRENT_SPEC_RING_BYTES,
+                    self.backend.raw_stream(),
+                )?;
+                spec.dflash2_coverage[slot] = d.coverage;
+            }
+            Ok(())
+        }
+
+        /// Restores a parked background prefill's `0..prefilled_rows` state from its slot back to
+        /// the single-stream buffers so chunked prefill can resume seamlessly.
+        fn resume_bg_prefill_from_slot(
+            &mut self,
+            pool: &ConcurrentGpuPool,
+            slot: usize,
+            page_table: &[u32],
+            prefilled_rows: usize,
+        ) -> Result<()> {
+            self.copy_slot_state_to_single_stream(pool, slot, page_table, prefilled_rows)?;
+            self.cur_pos = prefilled_rows as i32;
+            if let Some(ref cur) = self.bg_prefill
+                && cur.slot == slot
+            {
+                self.next_rope_pos = cur.next_rope_pos;
+            }
+            self.active_ssm_bank = 0;
+            self.vram_state_clean_key = None;
+            self.vram_kv_prefix_sig = None;
+            if let (Some(spec), Some(d)) = (
+                pool.spec.as_ref().filter(|s| slot < s.spec_slots),
+                self.dflash2.as_mut(),
+            ) && d.ring.bytes() == CONCURRENT_SPEC_RING_BYTES
+            {
+                self.mem_ops.memcpy_dtod_async(
+                    d.ring.device_ptr(),
+                    spec.ring_ptr(slot),
+                    CONCURRENT_SPEC_RING_BYTES,
+                    self.backend.raw_stream(),
+                )?;
+                d.coverage = spec.dflash2_coverage[slot];
+            }
+            Ok(())
+        }
+
+        /// Advances a text-only background prompt's prefill by at most `chunk_limit` tokens on the
+        /// single-stream buffers, returning `Ok(None)` when more chunks remain or
+        /// `Ok(Some((tok0, summary)))` on the final chunk.
+        fn step_bg_prefill_chunk(
+            &mut self,
+            slot: usize,
+            input: &GenerateInput,
+            ext: &GenerateRequestExt,
+            expected_cursor: usize,
+            chunk_limit: usize,
+            force_dflash2_prefill: bool,
+        ) -> Result<Option<(Option<i32>, GenerateSummary)>> {
+            let prompt_len = input.prompt_tokens.len();
+            if prompt_len == 0 || prompt_len > self.config.max_seq_len {
+                bail!(
+                    "prompt length {prompt_len} out of bounds (max {})",
+                    self.config.max_seq_len
+                );
+            }
+            self.backend.make_current()?;
+            let session = session_prefix_for(input, ext);
+            let now_inst = Instant::now();
+            // Strict contract/tenant/TTL gate matching `auto_prefix_pin_allowed`:
+            // only non-ZDR, non-blind contracts with positive TTL may read/write static prefix cache.
+            let static_prefix_policy = session
+                .as_ref()
+                .filter(|sp| !sp.contract.zdr && sp.blind_key.is_none() && sp.contract.cache_ttl_secs > 0)
+                .map(|sp| (sp.contract.tenant_id.as_deref(), sp.contract.cache_ttl_secs, sp.save));
+
+            // First chunk initializes single-stream state (including L1 / L2 / static system prefix restore).
+            if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
+                self.bg_prefill = None;
+                let t_start = now_inst;
+                let mut prefill_breakdown = PrefillBreakdown::default();
+                let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;
+                let ple_active = self.ple_layer1.is_some();
+                let compat_ctx = SnapshotCompatCtx {
+                    prompt_len,
+                    kv_dtype: self.kv_cache_dtype,
+                    mtp_active,
+                    ple_active,
+                    mm_slots: &[],
+                    pos_t: &input.pos_t,
+                    pos_h: &input.pos_h,
+                    pos_w: &input.pos_w,
+                    weights_fingerprint: self.weights_fingerprint,
+                };
+                let matched_state = if let Some(ref mut bank) = self.tool_state_bank {
+                    let tool_id = input.tool_hint.as_ref().map(|h| h.tool.as_tool_id());
+                    let release = input.tool_hint.as_ref().map(|h| h.release.as_str());
+                    bank.resolve_for_request(tool_id, release, &input.prompt_tokens)
+                        .filter(|st| snapshot_is_compatible(st.header(), &compat_ctx))
+                } else {
+                    None
+                };
+                let session_state = session
+                    .as_ref()
+                    .and_then(|sp| self.lookup_session_state(sp, &input.prompt_tokens, &compat_ctx));
+                let static_prefix_depth = static_prefix_policy.and_then(|_| {
+                    let role = self.tokenizer.tokenize_segment("system", false);
+                    auto_system_prefix_tokens(&input.prompt_tokens, &role)
+                });
+                let static_prefix_state = match (static_prefix_policy, static_prefix_depth) {
+                    (Some((tenant_id, _, _)), Some(d)) => self
+                        .static_prefix_cache
+                        .lookup_prefix(tenant_id, &input.prompt_tokens, d, now_inst)
+                        .cloned()
+                        .filter(|st| snapshot_is_compatible(st.header(), &compat_ctx)),
+                    _ => None,
+                };
+                let source = select_prefix_source(
+                    matched_state.as_ref().map(|st| st.header().prompt_token_len),
+                    session_state.as_ref().map(|st| st.header().prompt_token_len),
+                    prompt_len,
+                );
+                let source_depth = match source {
+                    PrefixSource::None => 0,
+                    PrefixSource::ToolBank(d) | PrefixSource::Session(d) => d,
+                };
+                let use_static_prefix = static_prefix_state
+                    .as_ref()
+                    .is_some_and(|st| st.header().prompt_token_len > source_depth);
+                let mut state_restore_ms = 0.0f64;
+                let mut prefix_reused_tokens = 0usize;
+                let mut session_cache_reused_tokens = 0usize;
+                let start = if use_static_prefix
+                    && let Some(state) = static_prefix_state
+                {
+                    let depth = state.header().prompt_token_len;
+                    let t_rest = Instant::now();
+                    match self.restore_session_state(&state) {
+                        Ok(()) => {
+                            let rest_us = t_rest.elapsed().as_micros() as u64;
+                            state_restore_ms = rest_us as f64 / 1000.0;
+                            prefill_breakdown.restore_us = rest_us;
+                            prefix_reused_tokens = depth;
+                            self.static_prefix_hits += 1;
+                            depth
+                        }
+                        Err(_) => {
+                            self.reset_request_state()?;
+                            0
+                        }
+                    }
+                } else if let (PrefixSource::Session(depth), Some(state)) = (source, session_state) {
+                    let t_rest = Instant::now();
+                    match self.restore_session_state(&state) {
+                        Ok(()) => {
+                            let rest_us = t_rest.elapsed().as_micros() as u64;
+                            state_restore_ms = rest_us as f64 / 1000.0;
+                            prefill_breakdown.restore_us = rest_us;
+                            session_cache_reused_tokens = depth;
+                            depth
+                        }
+                        Err(_) => {
+                            self.reset_request_state()?;
+                            0
+                        }
+                    }
+                } else if let (PrefixSource::ToolBank(_), Some(state)) = (source, matched_state) {
+                    let slen = state.header().prompt_token_len;
+                    let t_rest = Instant::now();
+                    match self.restore_tool_state(&state) {
+                        Ok(()) => {
+                            let rest_us = t_rest.elapsed().as_micros() as u64;
+                            state_restore_ms = rest_us as f64 / 1000.0;
+                            prefill_breakdown.restore_us = rest_us;
+                            prefix_reused_tokens = slen;
+                            slen
+                        }
+                        Err(_) => {
+                            self.reset_request_state()?;
+                            0
+                        }
+                    }
+                } else {
+                    self.reset_request_state()?;
+                    0
+                };
+                self.vram_state_clean_key = None;
+                let need_dflash2_prefill =
+                    should_run_speculative_prefill(input.max_tokens) || force_dflash2_prefill;
+                if need_dflash2_prefill {
+                    self.dflash2_begin_request(&input.prompt_tokens[..start])?;
+                } else if let Some(ref mut d) = self.dflash2 {
+                    d.coverage.reset();
+                }
+                let bg_next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
+                self.next_rope_pos = bg_next_rope_pos;
+                let checkpoint_split = session
+                    .as_ref()
+                    .filter(|sp| sp.save)
+                    .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
+                    .filter(|&d| d > start);
+                let static_prefix_split = match (static_prefix_policy, static_prefix_depth) {
+                    (Some((tenant_id, _, true)), Some(d))
+                        if d > start
+                            && d < prompt_len
+                            && !self.static_prefix_cache.contains(
+                                tenant_id,
+                                &input.prompt_tokens[..d],
+                                now_inst,
+                            ) =>
+                    {
+                        Some(d)
+                    }
+                    _ => None,
+                };
+                let req_seed = if input.sampling.seed != 0 {
+                    input.sampling.seed
+                } else {
+                    fresh_entropy_seed()
+                };
+                self.bg_prefill = Some(BgPrefillCursor {
+                    slot,
+                    start,
+                    prompt_len,
+                    next_rope_pos: bg_next_rope_pos,
+                    prefix_reused_tokens,
+                    session_cache_reused_tokens,
+                    state_restore_ms,
+                    prefill_breakdown,
+                    t_start,
+                    t_prefill_us: 0,
+                    need_dflash2_prefill,
+                    static_prefix_split,
+                    checkpoint_split,
+                    req_seed,
+                    gpu_rng_step: 0,
+                });
+            }
+
+            let mut cur = self
+                .bg_prefill
+                .take()
+                .ok_or_else(|| anyhow!("missing background prefill cursor"))?;
+            let eff_chunk = chunk_limit.clamp(1, self.max_prefill_chunk);
+            let end = (cur.start + eff_chunk)
+                .min(cur.prompt_len)
+                .min(cur.checkpoint_split.unwrap_or(usize::MAX))
+                .min(cur.static_prefix_split.unwrap_or(usize::MAX));
+            let b = end - cur.start;
+            let is_last = end == cur.prompt_len;
+
+            let single_has_grammar = input.json_schema.is_some();
+            let use_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
+            let decode_out_mode = if single_has_grammar {
+                DecodeOutputMode::LogitsOnly
+            } else {
+                select_decode_output_mode(
+                    &input.sampling,
+                    self.kernels.supports_gpu_argmax(),
+                    use_fused_topk,
+                )
+            };
+            let prefill_tok0_uses_gpu_topk =
+                decode_out_mode != DecodeOutputMode::LogitsOnly && use_fused_topk;
+
+            let last_lm_mode = if !is_last {
+                LmHeadMode::Skip
+            } else if prefill_tok0_uses_gpu_topk {
+                self.upload_gpu_sample_ctrl(0, &input.sampling, cur.req_seed, cur.gpu_rng_step)?;
+                cur.gpu_rng_step = cur.gpu_rng_step.wrapping_add(1);
+                LmHeadMode::LastTokenGpuTopK {
+                    top_k: if gpu_sampling_is_greedy(&input.sampling) {
+                        1
+                    } else {
+                        LMHEAD_TOPK_MAX_K as i32
+                    },
+                }
+            } else {
+                LmHeadMode::LastToken
+            };
+
+            let t_chunk = Instant::now();
+            {
+                let _nvtx = crate::nvtx::range(c"prefill_chunk");
+                self.dispatch_40_layers(&ForwardStep {
+                    tokens: &input.prompt_tokens[cur.start..end],
+                    pos_t: &input.pos_t[cur.start..end],
+                    pos_h: &input.pos_h[cur.start..end],
+                    pos_w: &input.pos_w[cur.start..end],
+                    mm_embeds_ptr: 0,
+                    mm_slots: None,
+                    engram_history: &input.prompt_tokens[..end],
+                    engram_prefix_len: cur.start,
+                    start_pos: cur.start as i32,
+                    lm_head_mode: last_lm_mode,
+                    record_ckpts: false,
+                })?;
+            }
+            if cur.need_dflash2_prefill {
+                self.dflash2_ingest_forward(cur.start, b, cur.prompt_len)?;
+            }
+            if cur.static_prefix_split == Some(end)
+                && let Some((tenant_id, ttl_secs, true)) = static_prefix_policy
+            {
+                cur.static_prefix_split = None;
+                let full_rope_pos = cur.next_rope_pos;
+                self.next_rope_pos =
+                    mrope_next_pos(&input.pos_t[..end], &input.pos_h[..end], &input.pos_w[..end]);
+                self.save_static_prefix_state(tenant_id, &input.prompt_tokens[..end], ttl_secs);
+                self.next_rope_pos = full_rope_pos;
+            }
+            if cur.checkpoint_split == Some(end)
+                && let Some(ref sp) = session
+            {
+                cur.checkpoint_split = None;
+                let full_rope_pos = cur.next_rope_pos;
+                self.next_rope_pos =
+                    mrope_next_pos(&input.pos_t[..end], &input.pos_h[..end], &input.pos_w[..end]);
+                self.save_session_state(sp, &input.prompt_tokens[..end]);
+                self.next_rope_pos = full_rope_pos;
+            }
+            cur.t_prefill_us += t_chunk.elapsed().as_micros() as u64;
+            cur.start = end;
+            self.cur_pos = end as i32;
+            self.next_rope_pos = cur.next_rope_pos;
+
+            if !is_last {
+                self.bg_prefill = Some(cur);
+                return Ok(None);
+            }
+
+            cur.prefill_breakdown.prefill_us = cur.t_prefill_us;
+            let t_tok0 = Instant::now();
+            let mut sampler = TokenSampler::new(input.sampling.seed);
+            let tok0 = if prefill_tok0_uses_gpu_topk {
+                let out_ptr = self.scratch.argmax_out_ids.device_ptr();
+                self.sync_and_read_i32_ids(out_ptr, 1)?[0]
+            } else if decode_out_mode == DecodeOutputMode::GpuGreedyTop1 {
+                let ctx = self.dense_ctx();
+                let out_ptr = self.scratch.argmax_out_ids.device_ptr();
+                dispatch_gpu_argmax(&ctx, &self.scratch, out_ptr, 1)?;
+                self.sync_and_read_i32_ids(out_ptr, 1)?[0]
+            } else {
+                self.sync_and_read_logits(1)?;
+                if let Some(ref schema) = input.json_schema {
+                    let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
+                        let close = self.tokenizer.think_close_id();
+                        let open_pos = input.prompt_tokens.iter().rposition(|&t| t == open);
+                        let close_pos = close.and_then(|c| input.prompt_tokens.iter().rposition(|&t| t == c));
+                        match (open_pos, close_pos) {
+                            (Some(o), Some(c)) => o > c,
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                    });
+                    let gram = crate::json_grammar::JsonGrammarState::new(
+                        (**schema).clone(),
+                        start_in_think,
+                        self.tokenizer.think_close_id(),
+                    );
+                    if !gram.is_in_thinking() {
+                        let mask = gram.build_token_mask(&self.grammar_vocab);
+                        for (id, logit) in self.host_logits[..VOCAB_SIZE].iter_mut().enumerate() {
+                            if !crate::json_grammar::mask_is_allowed(&mask, id) {
+                                *logit = f32::NEG_INFINITY;
+                            }
+                        }
+                    }
+                }
+                sampler.sample(&self.host_logits[..VOCAB_SIZE], &input.sampling, &[])
+            };
+            cur.prefill_breakdown.tok0_us = t_tok0.elapsed().as_micros() as u64;
+            let ttft_ms = cur.t_start.elapsed().as_secs_f64() * 1000.0;
+            let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
+            let tok0_opt = (!is_eos).then_some(tok0);
+            let summary = GenerateSummary {
+                prompt_tokens: prompt_len,
+                completion_tokens: usize::from(tok0_opt.is_some()),
+                finish_reason: if is_eos { "stop" } else { "length" },
+                ttft_ms,
+                state_restore_ms: cur.state_restore_ms,
+                prefix_reused_tokens: cur.prefix_reused_tokens,
+                session_cache_reused_tokens: cur.session_cache_reused_tokens,
+                ..GenerateSummary::default()
+            };
+            Ok(Some((tok0_opt, summary)))
+        }
+
         /// Exact inverse of [`Self::copy_prefill_state_to_slot`]: copies `len` KV rows + 30 GDN
         /// SSM/conv states + Layer-1 PLE conv state from paged concurrent `slot` back into the
         /// contiguous single-stream buffers (SSM bank 0) so a lone straggler can finish on the
@@ -29128,6 +30953,7 @@ mod cuda_engine {
             pool: &mut ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
         ) -> Result<()> {
+            let _nvtx = crate::nvtx::range(c"ring_ingest");
             if self.concurrent_ring_taps(pool) == 0 || self.dflash2_engine_launch().is_none() {
                 return Ok(());
             }
@@ -29246,18 +31072,58 @@ mod cuda_engine {
             launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c_i32, &mut hc_state)
         }
 
+        /// Lazily allocates `[max_rows, mask_words]` u32 device bitmask buffer for pre-top-32
+        /// grammar enforcement (0 bytes allocated until the first constrained request arrives).
+        fn ensure_vocab_mask_buf(&mut self, rows: usize) -> Result<(u64, usize)> {
+            let mask_words = self.grammar_vocab.mask_words;
+            let cap_rows = rows.max(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
+            let need_bytes = cap_rows * mask_words * 4;
+            let realloc = self
+                .d_vocab_mask
+                .as_ref()
+                .is_none_or(|buf| buf.bytes() < need_bytes);
+            if realloc {
+                let buf = self
+                    .backend
+                    .alloc_device_bytes_raw(need_bytes)
+                    .context("alloc pre-top-32 grammar vocab bitmask")?;
+                self.d_vocab_mask = Some(buf);
+            }
+            Ok((
+                self.d_vocab_mask.as_ref().expect("allocated").device_ptr(),
+                mask_words,
+            ))
+        }
+
+        /// Builds and uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained
+        /// decoding. Returns `None` when no row has an active non-thinking grammar.
+        fn upload_grammar_masks(
+            &mut self,
+            row_masks: Vec<Vec<u32>>,
+            stream: *mut c_void,
+        ) -> Result<(u64, usize)> {
+            let b = row_masks.len();
+            let (mask_ptr, mask_words) = self.ensure_vocab_mask_buf(b)?;
+            let mut flat = Vec::with_capacity(b * mask_words * 4);
+            for m in &row_masks {
+                for &w in m {
+                    flat.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            self.mem_ops.memcpy_htod_async(mask_ptr, &flat, stream)?;
+            Ok((mask_ptr, mask_words))
+        }
+
         /// Stage-1 Top-32 partials `[b, nvb, 32]` (raw logits + ids) into
         /// `spec.lmhead_stage1_vals / ids` for `b = 1..=spec.b_max` FP32 hidden rows at `x_f32`
-        /// (`[b, 2048]`). The fused path quantizes the rows and runs the W4A4 V29 (`nvb = 32`) or
-        /// V27 (`nvb = 16`) `lm_head`; otherwise, per `<= 128`-row chunk: one `cuBLASLt` NVFP4 GEMM
-        /// into `spec.multi_slot_logits` when `lm_head` has `128x4` scales, else `<= 8`-row dense
-        /// `lm_head` slices (every `.q4bin` format); then `gpu_logits_topk32_stage1_v25_sm120`
-        /// (`nvb = 16`). Launch-only. Returns `Some(nvb)`, or `None` without the Stage-1 kernel.
-        fn launch_batched_lmhead_stage1_v25(
+        /// (`[b, 2048]`). When `vocab_mask` is `Some((ptr, words))` and V31 masked `lm_head` is
+        /// loaded, disallowed tokens are masked to `-inf` strictly BEFORE top-32 selection.
+        fn launch_batched_lmhead_stage1_v25_masked(
             &self,
             spec: &ConcurrentSpecPool,
             x_f32: u64,
             b: usize,
+            vocab_mask: Option<(u64, usize)>,
         ) -> Result<Option<usize>> {
             let Some(stage1) = self.kernels.v25_multi_slot[V25_LOGITS_TOPK32_STAGE1].as_ref() else {
                 return Ok(None);
@@ -29277,9 +31143,6 @@ mod cuda_engine {
             if let (true, Some(ts), DenseWeight::Nvfp4 { w, scales, .. }) =
                 (self.wave3c.v27_fused_lmhead, self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
             {
-                // V27 / V29: quantize the rows to NVFP4, then the W4A4 TC `lm_head` writes the
-                // `[rows, nvb, 32]` Stage-1 partials directly (no `[rows, vocab]` logits): 32
-                // vocab slices with V29, 16 with V27.
                 let v29 = self.wave3c.v29.lmhead;
                 let nvb = concurrent_verify_lmhead_blocks(v29);
                 let row_bytes = (nvb * LMHEAD_TOPK_MAX_K * 4) as u64;
@@ -29303,6 +31166,24 @@ mod cuda_engine {
                     let mut p_ids = spec.lmhead_stage1_ids.device_ptr() + row0 as u64 * row_bytes;
                     let (mut b_arg, mut v_arg) = (chunk as i32, VOCAB_SIZE as i32);
                     let mut blocks = nvb as i32;
+                    if let (Some((mask_base, mask_words)), Some(masked_fn)) =
+                        (vocab_mask, self.kernels.v31[V31_LMHEAD_MASKED].as_ref())
+                    {
+                        let mut p_mask = mask_base + (row0 * mask_words * 4) as u64;
+                        let mut mw = mask_words as i32;
+                        let dims = v29_lmhead_dims(chunk, nvb);
+                        let args = &mut kernel_args![
+                            p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg,
+                            blocks, p_mask, mw
+                        ];
+                        // SAFETY: Kernel arguments match `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` (13 args).
+                        unsafe {
+                            launch_pdl_if_supported(
+                                masked_fn, dims.0, dims.1, 0, ctx.stream, ctx.use_pdl, args,
+                            )?;
+                        }
+                        continue;
+                    }
                     let args = &mut kernel_args![
                         p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg, blocks
                     ];
@@ -29335,6 +31216,25 @@ mod cuda_engine {
                             x_chunk + (r * HIDDEN_SIZE * 4) as u64,
                             logits + (r * VOCAB_SIZE * 4) as u64,
                             n as i32,
+                        )?;
+                    }
+                }
+                if let (Some((mask_base, mask_words)), Some(mask_fn)) =
+                    (vocab_mask, self.kernels.v31[V31_APPLY_VOCAB_BITMASK].as_ref())
+                {
+                    let mut p_logits = logits;
+                    let mut p_mask = mask_base + (row0 * mask_words * 4) as u64;
+                    let (mut b_arg, mut v_arg, mut mw) =
+                        (chunk as i32, VOCAB_SIZE as i32, mask_words as i32);
+                    // SAFETY: Kernel arguments match `apply_vocab_bitmask_f32_v31_sm120` (5 args).
+                    unsafe {
+                        let mut args = kernel_args![p_logits, p_mask, b_arg, v_arg, mw];
+                        mask_fn.launch(
+                            ((VOCAB_SIZE as u32).div_ceil(256), chunk as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            ctx.stream,
+                            &mut args,
                         )?;
                     }
                 }
@@ -29418,21 +31318,22 @@ mod cuda_engine {
             Ok(())
         }
 
-        /// `true` when `rows` can run one concurrent speculative round: the speculative pool,
-        /// FP8 DFlash2, every V25 / DFlash2 kernel, the NVFP4 `lm_head` and a non-empty shortlist
-        /// are present, and [`can_run_concurrent_spec`] admits every row.
-        fn can_run_concurrent_spec_rows(
+        /// Partitions `rows` into speculative-eligible indices and plain-only `(index, veto)` pairs,
+        /// allowing partial-ring drafting when the V31 kernel is loaded and gating low-acceptance
+        /// slots via `SlotSpecTracker`.
+        fn partition_concurrent_spec_rows(
             &self,
             pool: &ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
             k: usize,
-        ) -> bool {
+        ) -> ConcurrentSpecPartition {
             let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
                 && self.kernels.dflash2_kernels().is_some()
                 && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
                 && self.kernels.v25_loaded().iter().all(|&ok| ok)
                 && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
             let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
             let views: Vec<ConcurrentSpecRowView<'_>> = rows
                 .iter()
                 .map(|r| ConcurrentSpecRowView {
@@ -29446,13 +31347,86 @@ mod cuda_engine {
                     sampling: r.sampling,
                 })
                 .collect();
-            can_run_concurrent_spec(
+            let mut part = partition_concurrent_spec_slots(
                 spec.map(|sp| sp.spec_slots),
                 self.config.max_seq_len,
                 self.scratch.max_b,
                 &views,
                 k,
-            )
+                allow_partial,
+            );
+            if let Some(sp) = spec {
+                let active_c = rows.len();
+                let mut kept = Vec::with_capacity(part.spec_indices.len());
+                for idx in part.spec_indices {
+                    let slot = rows[idx].slot;
+                    let allow = sp
+                        .slot_spec_trackers
+                        .get(slot)
+                        .is_none_or(|tr| tr.allow_spec(active_c));
+                    if allow {
+                        kept.push(idx);
+                    } else {
+                        part.plain_vetoes.push((idx, SpecRowVeto::LowAcceptance));
+                    }
+                }
+                if kept.len() == 1 {
+                    let lone = kept.pop().expect("len == 1");
+                    part.plain_vetoes.push((lone, SpecRowVeto::BatchBounds));
+                }
+                part.spec_indices = kept;
+            }
+            part
+        }
+
+        /// `true` when `rows` can run one concurrent speculative round: the speculative pool,
+        /// FP8 DFlash2, every V25 / DFlash2 kernel, the NVFP4 `lm_head` and a non-empty shortlist
+        /// are present, and every row is admitted (allowing partial rings when V31 is loaded).
+        fn can_run_concurrent_spec_rows(
+            &self,
+            pool: &ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+            k: usize,
+        ) -> bool {
+            let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+                && self.kernels.dflash2_kernels().is_some()
+                && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
+                && self.kernels.v25_loaded().iter().all(|&ok| ok)
+                && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+            let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+            let views: Vec<ConcurrentSpecRowView<'_>> = rows
+                .iter()
+                .map(|r| ConcurrentSpecRowView {
+                    slot: r.slot,
+                    kv_len: r.kv_len,
+                    reserved_kv_rows: r.page_table.len()
+                        * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS,
+                    coverage: spec
+                        .and_then(|sp| sp.dflash2_coverage.get(r.slot).copied())
+                        .unwrap_or_default(),
+                    sampling: r.sampling,
+                })
+                .collect();
+            if allow_partial {
+                let part = partition_concurrent_spec_slots(
+                    spec.map(|sp| sp.spec_slots),
+                    self.config.max_seq_len,
+                    self.scratch.max_b,
+                    &views,
+                    k,
+                    true,
+                );
+                part.plain_vetoes.is_empty() && part.spec_indices.len() == rows.len()
+            } else {
+                can_run_concurrent_spec(
+                    spec.map(|sp| sp.spec_slots),
+                    self.config.max_seq_len,
+                    self.scratch.max_b,
+                    &views,
+                    k,
+                )
+            }
         }
 
         /// Stage 1 of a speculative round for `c` slots (`B = c * 8` rows, controls already on
@@ -29569,6 +31543,7 @@ mod cuda_engine {
                     let mut p_kr = rings + (2 * l * DFLASH2_RING_KV_LAYER_BYTES) as u64;
                     let mut p_vr = rings + ((2 * l + 1) * DFLASH2_RING_KV_LAYER_BYTES) as u64;
                     let mut p_prefix = spec.d_base_pos.device_ptr();
+                    let mut p_ctx_from = spec.d_ctx_from.device_ptr();
                     let mut p_slots = spec.d_slot_ids.device_ptr();
                     let mut p_o = 0u64;
                     let mut p_po = spec.dflash2_splitkv_out.device_ptr();
@@ -29576,17 +31551,37 @@ mod cuda_engine {
                     let mut p_pl = spec.dflash2_splitkv_l.device_ptr();
                     let (mut ns, mut causal) = (splits, 1i32);
                     let mut stride = (CONCURRENT_SPEC_RING_BYTES / 2) as i32;
-                    launch_v25(
-                        k,
-                        V25_DFLASH2_ATTN,
-                        ((2, splits as u32, (c * blk / 2) as u32), (128, 1, 1)),
-                        dl.stream,
-                        dl.use_pdl,
-                        &mut kernel_args![
-                            p_qkv, p_kr, p_vr, p_prefix, p_slots, p_o, p_po, p_pm, p_pl, ns, causal,
-                            blk_a, stride
-                        ],
-                    )?;
+                    let dims = ((2, splits as u32, (c * blk / 2) as u32), (128, 1, 1));
+                    if let Some(ref func) = k.dflash2_attn_partial_v31 {
+                        // SAFETY: Kernel arguments match `dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120` (14 args).
+                        unsafe {
+                            let mut args = kernel_args![
+                                p_qkv, p_kr, p_vr, p_prefix, p_ctx_from, p_slots, p_o, p_po, p_pm,
+                                p_pl, ns, causal, blk_a, stride
+                            ];
+                            launch_pdl_if_supported(
+                                func,
+                                dims.0,
+                                dims.1,
+                                0,
+                                dl.stream,
+                                dl.use_pdl,
+                                &mut args,
+                            )?;
+                        }
+                    } else {
+                        launch_v25(
+                            k,
+                            V25_DFLASH2_ATTN,
+                            dims,
+                            dl.stream,
+                            dl.use_pdl,
+                            &mut kernel_args![
+                                p_qkv, p_kr, p_vr, p_prefix, p_slots, p_o, p_po, p_pm, p_pl, ns,
+                                causal, blk_a, stride
+                            ],
+                        )?;
+                    }
                 }
                 launch_dflash2_attn_reduce_rows(
                     &dl,
@@ -29959,10 +31954,23 @@ mod cuda_engine {
         /// then one lossless stochastic verify block per slot (`d_accepted_ids [c, k]`,
         /// `d_num_accepted [c]`). Launch-only.
         fn launch_spec_lmhead_verify(&self, spec: &ConcurrentSpecPool, (c, k_rows): (usize, usize)) -> Result<()> {
+            self.launch_spec_lmhead_verify_masked(spec, (c, k_rows), None)
+        }
+
+        fn launch_spec_lmhead_verify_masked(
+            &self,
+            spec: &ConcurrentSpecPool,
+            (c, k_rows): (usize, usize),
+            vocab_mask: Option<(u64, usize)>,
+        ) -> Result<()> {
             let stream = self.backend.raw_stream();
             let k = &self.kernels;
-            let Some(num_partials) =
-                self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c * k_rows)?
+            let Some(num_partials) = self.launch_batched_lmhead_stage1_v25_masked(
+                spec,
+                self.scratch.x_in.device_ptr(),
+                c * k_rows,
+                vocab_mask,
+            )?
             else {
                 bail!("concurrent speculative verify needs `gpu_logits_topk32_stage1_v25_sm120`");
             };
@@ -30250,6 +32258,7 @@ mod cuda_engine {
             pool: &mut ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
             slot_drafts: &mut [Option<SlotDraftState>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
         ) -> Result<Vec<Vec<i32>>> {
             // DFlash2 drafts 7 tokens per slot (block rows at stride 8); the verify runs `k`
             // rows per slot, 8, 12 or 16 (see `select_hybrid_spec_k`).
@@ -30275,17 +32284,27 @@ mod cuda_engine {
                 None => bail!("concurrent speculative step without a speculative pool"),
             };
             let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit) - 1;
-            // Stage A: every slot's deterministic burst (grammar literal, then suffix tokens).
+            // Stage A: every slot's deterministic burst (hard grammar forced span, then legacy
+            // lookahead literal, then suffix tokens).
             let tok = Arc::clone(&self.tokenizer);
             let bursts: Vec<HybridBurst> = rows
                 .iter()
                 .map(|r| match slot_drafts.get_mut(r.slot).and_then(Option::as_mut) {
                     Some(st) => {
                         st.sync(r.history);
-                        let literal = st
-                            .literal_after(&st.committed_text)
-                            .map(|lit| tok.tokenize_segment(&lit, false))
-                            .unwrap_or_default();
+                        let forced_from_grammar = slot_grammars
+                            .get(r.slot)
+                            .and_then(Option::as_ref)
+                            .and_then(|g| g.deterministic_forced_text())
+                            .and_then(|lit| {
+                                let ids = tok.tokenize_segment(&lit, false);
+                                (!ids.is_empty() && tok.decode(&ids) == lit).then_some(ids)
+                            });
+                        let literal = forced_from_grammar.unwrap_or_else(|| {
+                            st.literal_after(&st.committed_text)
+                                .map(|lit| tok.tokenize_segment(&lit, false))
+                                .unwrap_or_default()
+                        });
                         hybrid_stage_a_burst(literal, st.matcher(), r.token, cap)
                     }
                     None => HybridBurst::default(),
@@ -30351,10 +32370,21 @@ mod cuda_engine {
             let row_slots: Vec<i32> =
                 slots.iter().flat_map(|&s| std::iter::repeat_n(s as i32, K)).collect();
             let slot_ids: Vec<i32> = slots.iter().map(|&s| s as i32).collect();
+            let ctx_from: Vec<i32> = slots
+                .iter()
+                .zip(&base_pos)
+                .map(|(&s, &p)| {
+                    spec.dflash2_coverage
+                        .get(s)
+                        .map_or(0, |cov| cov.ctx_from(DFLASH2_SLIDING_WINDOW, p.max(0) as usize))
+                        as i32
+                })
+                .collect();
             let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
             for (dst, bytes) in [
                 (spec.d_slot_ids.device_ptr(), i32_slice_as_bytes(&slot_ids)),
                 (spec.d_base_pos.device_ptr(), i32_slice_as_bytes(&base_pos)),
+                (spec.d_ctx_from.device_ptr(), i32_slice_as_bytes(&ctx_from)),
                 (spec.d_anchors.device_ptr(), i32_slice_as_bytes(&anchors)),
                 (spec.d_row_pos.device_ptr(), i32_slice_as_bytes(&row_pos)),
                 (spec.d_row_slots.device_ptr(), i32_slice_as_bytes(&row_slots)),
@@ -30380,6 +32410,7 @@ mod cuda_engine {
             let dflash2_drafts: Option<Vec<i32>> = if skip_draft {
                 None
             } else {
+                let _nvtx_draft = crate::nvtx::range(c"draft");
                 self.launch_spec_draft_graphed(spec, c)?;
                 let draft_bytes = c * D * 4;
                 self.mem_ops.memcpy_dtoh_async(
@@ -30419,7 +32450,7 @@ mod cuda_engine {
                 })
                 .collect();
             let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
-            let k = select_hybrid_spec_k(&lens, max_rows, c, k_fit);
+            let k = select_adaptive_spec_k(&lens, max_rows, c, k_fit, self.wave3c.concurrent_spec_max_k);
             let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
             if dflash2_drafts.as_deref() != Some(drafts.as_slice()) {
                 self.mem_ops
@@ -30491,6 +32522,13 @@ mod cuda_engine {
             let side_stream = self.spec_engram_overlap.as_ref().map(|(s, _)| s.raw());
             let mut captured: Vec<CapturedGraph> = Vec::with_capacity(CONCURRENT_SPEC_GRAPH_STAGES);
             let mut capture_ok = action == SpecGraphAction::Capture;
+            let has_active_grammar = rows.iter().any(|r| {
+                slot_grammars
+                    .get(r.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|g| !g.is_in_thinking())
+            });
+            let mut verify_grammar_mask: Option<(u64, usize)> = None;
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
             let mut engram_host_ms = 0.0;
@@ -30524,12 +32562,56 @@ mod cuda_engine {
                     | SpecVerifyStage::VerifyRest
                     | SpecVerifyStage::LmHeadVerify
                     | SpecVerifyStage::Rollback => {
+                        let _nvtx_stage = crate::nvtx::range(match stage {
+                            SpecVerifyStage::VerifyLayer0 => c"verify_layer0",
+                            SpecVerifyStage::VerifyRest => c"verify",
+                            SpecVerifyStage::LmHeadVerify => c"lm_head_stoch_verify",
+                            SpecVerifyStage::Rollback => c"rollback",
+                            _ => c"verify",
+                        });
                         let Some(g) = stage.graph_stage() else {
                             bail!("{stage:?} is not a graph stage");
                         };
+                        // Overlap CPU grammar bitmask computation behind GPU VerifyLayer0 + VerifyRest
+                        // (which take ~20-32 ms on the device) right before launching Stage 2 (LmHeadVerify).
+                        if g == 2 && has_active_grammar {
+                            let vocab = Arc::clone(&self.grammar_vocab);
+                            let mut row_masks: Vec<Vec<u32>> = vec![Vec::new(); c * k];
+                            let d_stride = k - 1;
+                            for (ci, r) in rows.iter().enumerate() {
+                                let base_g = slot_grammars.get(r.slot).and_then(Option::as_ref);
+                                if let Some(g_state) = base_g {
+                                    let mut sim = g_state.clone();
+                                    // Row 0 checks the token sampled AFTER anchor (current state).
+                                    row_masks[ci * k] = sim.build_token_mask(&vocab);
+                                    for j in 0..d_stride {
+                                        let dtok = drafts[ci * d_stride + j];
+                                        let is_eos = dtok == ENDOFTEXT_ID || dtok == IM_END_ID;
+                                        let raw = vocab.raw_piece(dtok);
+                                        if sim.advance_bytes(dtok, raw, is_eos) {
+                                            row_masks[ci * k + j + 1] = sim.build_token_mask(&vocab);
+                                        } else {
+                                            row_masks[ci * k + j + 1] = vocab.eos_only_mask.clone();
+                                        }
+                                    }
+                                } else {
+                                    for j in 0..k {
+                                        row_masks[ci * k + j] = vocab.all_tokens_mask.clone();
+                                    }
+                                }
+                            }
+                            verify_grammar_mask = Some(self.upload_grammar_masks(row_masks, stream)?);
+                        }
                         let Some(spec) = pool.spec.as_ref() else {
                             bail!("concurrent speculative step without a speculative pool");
                         };
+                        // Stage 2 with an active grammar runs eagerly with the fresh device bitmask
+                        // while Stages 0, 1, and 3 keep replaying their captured CUDA graphs.
+                        if g == 2 && verify_grammar_mask.is_some() {
+                            self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
+                            capture_ok = false;
+                            continue;
+                        }
                         let replay = match action {
                             SpecGraphAction::Replay => spec.spec_graphs.get(graph_key),
                             _ => None,
@@ -30654,6 +32736,9 @@ mod cuda_engine {
             };
             for ((&slot, &pos), &n) in slots.iter().zip(&base_pos).zip(&counts) {
                 spec.dflash2_coverage[slot].advance(pos as usize, n);
+                if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
+                    tr.record_spec_round_for_c(n, c);
+                }
             }
             // One rebuild for every slot's accepted tokens; the next round's single upload (or a
             // release) carries them to the device before the next draft reads the shortlist.
@@ -30661,6 +32746,7 @@ mod cuda_engine {
                 slots.iter().zip(&accepted).map(|(&slot, toks)| (slot, toks.as_slice())),
             );
             let ingest_ms = t_ingest.elapsed().as_secs_f64() * 1e3;
+            self.concurrent_spec_stats.record_slot_emissions(&counts);
             self.concurrent_spec_stats.record_round(
                 counts.iter().sum(),
                 [
@@ -30680,6 +32766,7 @@ mod cuda_engine {
             pool: &mut ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
             samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
         ) -> Result<Vec<i32>> {
             use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
             let c = rows.len();
@@ -30815,16 +32902,40 @@ mod cuda_engine {
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
             // (2 KiB pinned readback instead of 1 MiB pageable) unless a row uses the
             // repetition penalty, which needs raw logits; then sampled per slot on the host.
-            // 6a. `C >= 16` with `128x4` lm_head scales and a speculative pool: one batched
-            // `cuBLASLt` lm_head + Stage-1 Top-32 for every row, merged and sampled per slot on
-            // the host from raw logits (so the repetition penalty stays exact).
+            // 6a. Batched Stage-1 Top-32 path: used whenever `C >= 16` with `128x4` scales, OR
+            // whenever any row has an active non-thinking JSON grammar (pre-top-32 GPU masking!).
+            let has_active_grammar = rows.iter().any(|r| {
+                slot_grammars
+                    .get(r.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|g| !g.is_in_thinking())
+            });
+            let row_masks: Option<Vec<Vec<u32>>> = has_active_grammar.then(|| {
+                let vocab = &self.grammar_vocab;
+                rows.iter()
+                    .map(|r| match slot_grammars.get(r.slot).and_then(Option::as_ref) {
+                        Some(g) => g.build_token_mask(vocab),
+                        None => vocab.all_tokens_mask.clone(),
+                    })
+                    .collect()
+            });
+            let gpu_mask = if let Some(ref masks) = row_masks {
+                Some(self.upload_grammar_masks(masks.clone(), stream)?)
+            } else {
+                None
+            };
             let lm_head_128x4 =
                 matches!(self.lm_head, DenseWeight::Nvfp4 { scales_128x4: Some(_), .. });
-            if c >= CONCURRENT_BATCHED_LMHEAD_MIN_C
-                && lm_head_128x4
+            let use_batched_lmhead = (c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
+                || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some());
+            if use_batched_lmhead
                 && let Some(spec) = pool.spec.as_ref()
-                && let Some(num_partials) =
-                    self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c)?
+                && let Some(num_partials) = self.launch_batched_lmhead_stage1_v25_masked(
+                    spec,
+                    self.scratch.x_in.device_ptr(),
+                    c,
+                    gpu_mask,
+                )?
             {
                 let per_row = num_partials * LMHEAD_TOPK_MAX_K;
                 let mut vals = vec![0u8; c * per_row * 4];
@@ -30848,12 +32959,51 @@ mod cuda_engine {
                     let cands = merge_lmhead_topk_partials(&v, &d, LMHEAD_TOPK_MAX_K);
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                    next.push(sample_from_topk_candidates(
+                    let mask_ref = row_masks.as_ref().map(|m| m[i].as_slice());
+                    next.push(sample_from_topk_candidates_masked(
                         sampler,
                         &cands,
                         row.sampling,
                         row.generated,
+                        mask_ref,
                     ));
+                }
+                return Ok(next);
+            }
+
+            // Fallback hard-constrained logits path when any row has an active JSON grammar but
+            // the V31 masked Stage-1 kernel or spec pool is unavailable: NEVER fall through to
+            // unmasked fused top-32!
+            if let Some(ref masks) = row_masks {
+                let x_f32 = self.scratch.x_in.device_ptr();
+                let mut next = Vec::with_capacity(c);
+                for r0 in (0..c).step_by(MAX_DECODE_BATCH) {
+                    let n = (c - r0).min(MAX_DECODE_BATCH);
+                    {
+                        let ctx = self.dense_ctx();
+                        launch_dense(
+                            &ctx,
+                            &self.lm_head,
+                            x_f32 + (r0 * HIDDEN_SIZE * 4) as u64,
+                            self.scratch.logits.device_ptr(),
+                            n as i32,
+                        )?;
+                    }
+                    self.sync_and_read_logits(n)?;
+                    for i in 0..n {
+                        let row = &rows[r0 + i];
+                        let row_logits =
+                            &mut self.host_logits[i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE];
+                        let row_mask = &masks[r0 + i];
+                        for (id, logit) in row_logits.iter_mut().enumerate() {
+                            if !crate::json_grammar::mask_is_allowed(row_mask, id) {
+                                *logit = f32::NEG_INFINITY;
+                            }
+                        }
+                        let sampler = samplers[row.slot]
+                            .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
+                        next.push(sampler.sample(row_logits, row.sampling, row.generated));
+                    }
                 }
                 return Ok(next);
             }
@@ -31431,7 +33581,7 @@ mod cuda_engine {
                 }
                 start = end;
             }
-            self.dflash2_snapshot_ring(prompt_tokens)?;
+            self.dflash2_snapshot_ring(prompt_tokens, false)?;
 
             let state = self.capture_live_state(
                 tool_id,
@@ -31935,7 +34085,9 @@ mod cuda_engine {
                     return;
                 }
             };
-            if let Err(err) = self.dflash2_snapshot_ring(tokens) {
+            let allow_host_spill =
+                !sp.contract.zdr && sp.blind_key.is_none() && sp.contract.cache_ttl_secs > 0;
+            if let Err(err) = self.dflash2_snapshot_ring(tokens, allow_host_spill) {
                 warn!(error = %err, "failed to snapshot the DFlash2 ring");
             }
             let num_full_layers = self
@@ -31987,6 +34139,66 @@ mod cuda_engine {
             for buf in reclaimed {
                 push_pinned_buf_capped(&mut self.capture_pinned_pool, buf, SESSION_PINNED_POOL_MAX_IDLE);
             }
+        }
+
+        /// Captures the exact continuation state (KV + SSM + conv + PLE + DFlash2 ring) of a
+        /// tenant-scoped non-ZDR leading system+tools prefix into `static_prefix_cache` so
+        /// subsequent requests from the same tenant skip its entire prefill compute within TTL.
+        fn save_static_prefix_state(
+            &mut self,
+            tenant_id: Option<&str>,
+            tokens: &[i32],
+            ttl_secs: u64,
+        ) {
+            if ttl_secs == 0 {
+                return;
+            }
+            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len()) {
+                Ok(captured) => captured,
+                Err(err) => {
+                    warn!(error = %err, "failed to capture static system prefix state");
+                    return;
+                }
+            };
+            if let Err(err) = self.dflash2_snapshot_ring(tokens, true) {
+                warn!(error = %err, "failed to snapshot DFlash2 ring for static system prefix");
+            }
+            let num_full_layers = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.attn, AttnGpu::Full(_)))
+                .count();
+            let raw = RawCapturedSessionState {
+                buf,
+                spans,
+                tool_id: "auto_static_system".to_string(),
+                release: "runtime".to_string(),
+                prompt_tokens: tokens.to_vec(),
+                next_rope_pos: self.next_rope_pos,
+                kv_dtype: self.kv_cache_dtype,
+                num_full_layers,
+                num_linear_layers: self.layers.len() - num_full_layers,
+            };
+            match raw.build_state() {
+                Ok(state) => {
+                    self.static_prefix_cache.insert(
+                        tenant_id,
+                        tokens,
+                        Arc::new(state),
+                        Instant::now(),
+                        ttl_secs,
+                    );
+                    info!(depth = tokens.len(), "cached compute-skipping static system prefix state");
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to build static system prefix FrozenToolState");
+                }
+            }
+            push_pinned_buf_capped(
+                &mut self.capture_pinned_pool,
+                raw.buf,
+                SESSION_PINNED_POOL_MAX_IDLE,
+            );
         }
 
         /// Uploads a snapshot from host memory through the pinned staging buffer into the live
@@ -32190,6 +34402,8 @@ mod cuda_engine {
                 v28: self.wave3c.v28,
                 v29: self.wave3c.v29,
                 v30: self.wave3c.v30,
+                v31_moe_m64: self.wave3c.v31_moe_m64,
+                v31_moe_w4a16: self.wave3c.v31_moe_w4a16,
                 qsa: None,
                 layer_prof: None,
             }
@@ -36287,17 +38501,67 @@ mod cuda_engine {
                 None
             };
 
-            // 1c. L2 conversation checkpoint: whichever of L1 / L2 reuses more tokens wins.
+            // 1c. L2 conversation checkpoint & compute-skipping Auto-L1 static system prefix:
+            // whichever of baked L1 / L2 / static system prefix reuses more tokens wins.
             let session_state =
                 session.and_then(|sp| self.lookup_session_state(sp, &input.prompt_tokens, &compat_ctx));
+            let now_inst = Instant::now();
+            // Strict contract/tenant/TTL gate matching `auto_prefix_pin_allowed`:
+            // only non-ZDR, non-blind contracts with positive TTL may read/write static prefix cache.
+            let static_prefix_policy = session
+                .filter(|sp| !sp.contract.zdr && sp.blind_key.is_none() && sp.contract.cache_ttl_secs > 0)
+                .map(|sp| (sp.contract.tenant_id.as_deref(), sp.contract.cache_ttl_secs, sp.save));
+            let static_prefix_depth = static_prefix_policy.and_then(|_| {
+                let role = self.tokenizer.tokenize_segment("system", false);
+                auto_system_prefix_tokens(&input.prompt_tokens, &role)
+            });
+            let static_prefix_state = match (static_prefix_policy, static_prefix_depth) {
+                (Some((tenant_id, _, _)), Some(d)) => self
+                    .static_prefix_cache
+                    .lookup_prefix(tenant_id, &input.prompt_tokens, d, now_inst)
+                    .cloned()
+                    .filter(|st| snapshot_is_compatible(st.header(), &compat_ctx)),
+                _ => None,
+            };
             let source = select_prefix_source(
                 matched_state.as_ref().map(|st| st.header().prompt_token_len),
                 session_state.as_ref().map(|st| st.header().prompt_token_len),
                 prompt_len,
             );
+            let source_depth = match source {
+                PrefixSource::None => 0,
+                PrefixSource::ToolBank(d) | PrefixSource::Session(d) => d,
+            };
+            let use_static_prefix = static_prefix_state
+                .as_ref()
+                .is_some_and(|st| st.header().prompt_token_len > source_depth);
             let mut session_cache_reused_tokens = 0usize;
             let mut restored_state: Option<Arc<FrozenToolState>> = None;
-            let mut start = if let (PrefixSource::Session(depth), Some(state)) =
+            let mut start = if use_static_prefix
+                && let Some(state) = static_prefix_state
+            {
+                let depth = state.header().prompt_token_len;
+                let t_rest = Instant::now();
+                match self.restore_session_state(&state) {
+                    Ok(()) => {
+                        let rest_us = t_rest.elapsed().as_micros() as u64;
+                        state_restore_ms = rest_us as f64 / 1000.0;
+                        prefill_breakdown.restore_us = rest_us;
+                        prefix_reused_tokens = depth;
+                        self.static_prefix_hits += 1;
+                        restored_state = Some(state);
+                        depth
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "failed to restore static system prefix state; falling back to full prefill"
+                        );
+                        self.reset_request_state()?;
+                        0
+                    }
+                }
+            } else if let (PrefixSource::Session(depth), Some(state)) =
                 (source, session_state)
             {
                 let t_rest = Instant::now();
@@ -36400,9 +38664,31 @@ mod cuda_engine {
             // Compute next 1D text RoPE position strictly after all 3D mRoPE prompt positions.
             self.next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
 
+            let mut single_grammar = input.json_schema.as_ref().map(|schema| {
+                let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
+                    let close = self.tokenizer.think_close_id();
+                    let open_pos = input.prompt_tokens.iter().rposition(|&t| t == open);
+                    let close_pos = close.and_then(|c| input.prompt_tokens.iter().rposition(|&t| t == c));
+                    match (open_pos, close_pos) {
+                        (Some(o), Some(c)) => o > c,
+                        (Some(_), None) => true,
+                        _ => false,
+                    }
+                });
+                crate::json_grammar::JsonGrammarState::new(
+                    (**schema).clone(),
+                    start_in_think,
+                    self.tokenizer.think_close_id(),
+                )
+            });
+            let single_has_grammar = single_grammar.is_some();
+
             // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
             // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
-            let spec_active = single_stream_spec_active(mtp_active, self.dflash2.is_some());
+            // Single-stream hard JSON Schema requests route through full-vocab host-masked sampling
+            // so `tok0` and every token are 100% schema-enforced before top-32 truncation.
+            let spec_active =
+                !single_has_grammar && single_stream_spec_active(mtp_active, self.dflash2.is_some());
             let lookahead_planner = if spec_active && self.config.enable_json_lookahead {
                 input.json_lookahead.as_ref()
             } else {
@@ -36416,11 +38702,15 @@ mod cuda_engine {
             };
             let mut gpu_rng_step: u32 = 0;
             let use_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
-            let decode_out_mode = select_decode_output_mode(
-                &input.sampling,
-                self.kernels.supports_gpu_argmax(),
-                use_fused_topk,
-            );
+            let decode_out_mode = if single_has_grammar {
+                DecodeOutputMode::LogitsOnly
+            } else {
+                select_decode_output_mode(
+                    &input.sampling,
+                    self.kernels.supports_gpu_argmax(),
+                    use_fused_topk,
+                )
+            };
             let use_gpu_fast_sampling = decode_out_mode != DecodeOutputMode::LogitsOnly;
             let use_gpu_mtp_verify = match decode_out_mode {
                 DecodeOutputMode::GpuGreedyTop1 => {
@@ -36466,11 +38756,26 @@ mod cuda_engine {
                 .filter(|sp| sp.save)
                 .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
                 .filter(|&d| d > start);
+            let mut static_prefix_split = match (static_prefix_policy, static_prefix_depth) {
+                (Some((tenant_id, _, true)), Some(d))
+                    if d > start
+                        && d < prompt_len
+                        && !self.static_prefix_cache.contains(
+                            tenant_id,
+                            &input.prompt_tokens[..d],
+                            now_inst,
+                        ) =>
+                {
+                    Some(d)
+                }
+                _ => None,
+            };
             let split_saved = checkpoint_split.is_some();
             while start < prompt_len {
                 let end = (start + self.max_prefill_chunk)
                     .min(prompt_len)
-                    .min(checkpoint_split.unwrap_or(usize::MAX));
+                    .min(checkpoint_split.unwrap_or(usize::MAX))
+                    .min(static_prefix_split.unwrap_or(usize::MAX));
                 let b = end - start;
                 let is_last = end == prompt_len;
                 let chunk_mm_slots = if !mm_slots_all.is_empty()
@@ -36497,19 +38802,22 @@ mod cuda_engine {
                     LmHeadMode::LastToken
                 };
 
-                self.dispatch_40_layers(&ForwardStep {
-                    tokens: &input.prompt_tokens[start..end],
-                    pos_t: &input.pos_t[start..end],
-                    pos_h: &input.pos_h[start..end],
-                    pos_w: &input.pos_w[start..end],
-                    mm_embeds_ptr,
-                    mm_slots: chunk_mm_slots,
-                    engram_history: &input.prompt_tokens[..end],
-                    engram_prefix_len: start,
-                    start_pos: start as i32,
-                    lm_head_mode: last_lm_mode,
-                    record_ckpts: false,
-                })?;
+                {
+                    let _nvtx = crate::nvtx::range(c"prefill_chunk");
+                    self.dispatch_40_layers(&ForwardStep {
+                        tokens: &input.prompt_tokens[start..end],
+                        pos_t: &input.pos_t[start..end],
+                        pos_h: &input.pos_h[start..end],
+                        pos_w: &input.pos_w[start..end],
+                        mm_embeds_ptr,
+                        mm_slots: chunk_mm_slots,
+                        engram_history: &input.prompt_tokens[..end],
+                        engram_prefix_len: start,
+                        start_pos: start as i32,
+                        lm_head_mode: last_lm_mode,
+                        record_ckpts: false,
+                    })?;
+                }
                 if need_dflash2_prefill {
                     if is_last {
                         deferred_dflash2_ingest = Some((start, b, prompt_len));
@@ -36542,6 +38850,25 @@ mod cuda_engine {
                             lm_head_mode: LmHeadMode::Skip,
                         })?;
                     }
+                }
+
+                if static_prefix_split == Some(end)
+                    && let Some((tenant_id, ttl_secs, true)) = static_prefix_policy
+                {
+                    static_prefix_split = None;
+                    if need_speculative && mtp_active {
+                        self.mem_ops.memcpy_dtod_async(
+                            self.scratch.last_hc_streams.device_ptr(),
+                            self.scratch.hc_streams.device_ptr() + ((b - 1) * HC_STREAM_BYTES) as u64,
+                            HC_STREAM_BYTES,
+                            stream,
+                        )?;
+                    }
+                    let full_rope_pos = self.next_rope_pos;
+                    self.next_rope_pos =
+                        mrope_next_pos(&input.pos_t[..end], &input.pos_h[..end], &input.pos_w[..end]);
+                    self.save_static_prefix_state(tenant_id, &input.prompt_tokens[..end], ttl_secs);
+                    self.next_rope_pos = full_rope_pos;
                 }
 
                 if checkpoint_split == Some(end)
@@ -36584,12 +38911,29 @@ mod cuda_engine {
                 self.sync_and_read_i32_ids(out_ptr, 1)?[0]
             } else {
                 self.sync_and_read_logits(1)?;
+                if let Some(ref gram) = single_grammar
+                    && !gram.is_in_thinking()
+                {
+                    let mask = gram.build_token_mask(&self.grammar_vocab);
+                    for (id, logit) in self.host_logits[..VOCAB_SIZE].iter_mut().enumerate() {
+                        if !crate::json_grammar::mask_is_allowed(&mask, id) {
+                            *logit = f32::NEG_INFINITY;
+                        }
+                    }
+                }
                 sampler.sample(
                     &self.host_logits[..VOCAB_SIZE],
                     &input.sampling,
                     &generated_tokens,
                 )
             };
+            if let Some(ref mut gram) = single_grammar {
+                let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
+                let raw = self.grammar_vocab.raw_piece(tok0);
+                if !gram.advance_bytes(tok0, raw, is_eos) {
+                    warn!(token = tok0, "grammar rejected single-stream tok0");
+                }
+            }
             prefill_breakdown.tok0_us = t_tok0.elapsed().as_micros() as u64;
             let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -36732,6 +39076,16 @@ mod cuda_engine {
                             self.sync_and_read_i32_ids(out_ptr, 1)?[0]
                         } else {
                             self.sync_and_read_logits(1)?;
+                            if let Some(ref gram) = single_grammar
+                                && !gram.is_in_thinking()
+                            {
+                                let mask = gram.build_token_mask(&self.grammar_vocab);
+                                for (id, logit) in self.host_logits[..VOCAB_SIZE].iter_mut().enumerate() {
+                                    if !crate::json_grammar::mask_is_allowed(&mask, id) {
+                                        *logit = f32::NEG_INFINITY;
+                                    }
+                                }
+                            }
                             sampler.sample(
                                 &self.host_logits[..VOCAB_SIZE],
                                 &input.sampling,
@@ -36748,6 +39102,12 @@ mod cuda_engine {
                             break;
                         }
                         let next_tok = self.single_stream_think(&generated_tokens, next_tok);
+                        if let Some(ref mut gram) = single_grammar {
+                            let raw = self.grammar_vocab.raw_piece(next_tok);
+                            if !gram.advance_bytes(next_tok, raw, false) {
+                                warn!(token = next_tok, "grammar rejected single-stream decode token");
+                            }
+                        }
                         decode_stats.total_emitted += 1;
                         generated_tokens.push(next_tok);
                         if !on_token(next_tok) {
@@ -37647,6 +40007,19 @@ mod cuda_engine {
                         self.wave3c.concurrent_spec_draft_graph_hits,
                     );
                     let v30_fields = v30_profile_fields(&self.kernels.v30_loaded(), self.wave3c.qsa_multimodal);
+                    let v31_fields = v31_profile_fields(
+                        &self.kernels.v31_loaded(),
+                        self.wave3c.v31_moe_m64,
+                        self.wave3c.v31_moe_w4a16,
+                        self.kernels.dflash2_attn_partial_v31.is_some(),
+                    );
+                    let static_prefix_fields = serde_json::json!({
+                        "static_prefix_hits": self.static_prefix_hits,
+                        "static_prefix_entries": self.static_prefix_cache.len(),
+                        "chunked_prefill_chunks": scheduler.map_or(0, ConcurrentScheduler::chunked_prefill_chunks),
+                        "chunked_prefill_yields": scheduler.map_or(0, ConcurrentScheduler::chunked_prefill_yields),
+                        "chunked_prefill_preemptions": scheduler.map_or(0, ConcurrentScheduler::chunked_prefill_preemptions),
+                    });
                     let wave7_fields = wave7_profile_fields(&Wave7Profile {
                         v30: self.wave3c.v30,
                         paged_verify_splits: self.wave3c.paged_verify_splits,
@@ -37661,7 +40034,17 @@ mod cuda_engine {
                             + scheduler.map_or(0, ConcurrentScheduler::thinking_budget_closures),
                         auto_prefix_pins: scheduler.map_or(0, ConcurrentScheduler::auto_prefix_pins),
                     });
-                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields, v29_fields, v30_fields, wave7_fields] {
+                    for extra in [
+                        scaling,
+                        v25_fields,
+                        spec_fields,
+                        wave3c_fields,
+                        v29_fields,
+                        v30_fields,
+                        v31_fields,
+                        static_prefix_fields,
+                        wave7_fields,
+                    ] {
                         if let serde_json::Value::Object(fields) = extra {
                             out.extend(fields);
                         }
@@ -39261,9 +41644,13 @@ mod cuda_engine {
                 return Ok(());
             }
             let ring = d.ring.device_ptr();
-            if let Some((snap, cov)) = d.ring_snapshots.get(&Dflash2RingKey::new(prefix)) {
+            let key = Dflash2RingKey::new(prefix);
+            if let Some((snap, cov)) = d.ring_snapshots.get(&key) {
                 self.mem_ops
                     .memcpy_dtod_async(ring, snap.device_ptr(), dflash2_ring_kv_bytes(), stream)?;
+                d.coverage = cov;
+            } else if let Some((host_snap, cov)) = d.host_ring_snapshots.get(&key) {
+                self.mem_ops.memcpy_htod_async(ring, host_snap, stream)?;
                 d.coverage = cov;
             }
             Ok(())
@@ -39277,6 +41664,7 @@ mod cuda_engine {
             count: usize,
             seq_end: usize,
         ) -> Result<()> {
+            let _nvtx = crate::nvtx::range(c"ring_ingest");
             let Some(range) = dflash2_ingest_range(start_pos, count, seq_end, DFLASH2_SLIDING_WINDOW)
             else {
                 return Ok(());
@@ -39405,17 +41793,39 @@ mod cuda_engine {
         }
 
         /// Snapshots the ring next to an L2 session checkpoint of `tokens` (DtoD, no sync).
-        fn dflash2_snapshot_ring(&mut self, tokens: &[i32]) -> Result<()> {
+        /// Accepts partial valid rings when V31 partial-ring attention is loaded and spills evicted
+        /// non-ZDR non-blind snapshots (under their ORIGINAL evicted key & coverage) into the
+        /// 64-entry host-RAM tier (zero extra GPU VRAM).
+        fn dflash2_snapshot_ring(&mut self, tokens: &[i32], allow_host_spill: bool) -> Result<()> {
             let stream = self.backend.raw_stream();
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
             let Some(d) = self.dflash2.as_mut() else {
                 return Ok(());
             };
-            if !d.coverage.is_valid(DFLASH2_SLIDING_WINDOW, tokens.len()) {
+            let valid = if allow_partial {
+                d.coverage.is_partial_valid(tokens.len())
+            } else {
+                d.coverage.is_valid(DFLASH2_SLIDING_WINDOW, tokens.len())
+            };
+            if !valid {
                 return Ok(());
             }
             let key = Dflash2RingKey::new(tokens);
-            let snap = match d.ring_snapshots.take_for_overwrite(&key) {
-                Some(buf) => buf,
+            let snap = match d.ring_snapshots.take_for_overwrite_with_meta(&key) {
+                Some((old_key, buf, old_cov)) => {
+                    if allow_host_spill && old_key != key {
+                        let mut host_buf = vec![0u8; dflash2_ring_kv_bytes()];
+                        if self
+                            .mem_ops
+                            .memcpy_dtoh_async(&mut host_buf, buf.device_ptr(), stream)
+                            .is_ok()
+                            && self.backend.synchronize().is_ok()
+                        {
+                            d.host_ring_snapshots.insert(old_key, host_buf, old_cov);
+                        }
+                    }
+                    buf
+                }
                 None => self
                     .backend
                     .alloc_device_bytes_raw(dflash2_ring_kv_bytes())
@@ -39427,7 +41837,7 @@ mod cuda_engine {
                 dflash2_ring_kv_bytes(),
                 stream,
             )?;
-            d.ring_snapshots.insert(key, snap, d.coverage);
+            let _ = d.ring_snapshots.insert(key, snap, d.coverage);
             Ok(())
         }
 
@@ -40265,6 +42675,7 @@ mod tests {
             max_tokens: 16,
             tool_hint: Some(RequestToolHint::new(ToolId::new("tool-a"), "2.0.0")),
             json_lookahead: Some(lookahead),
+            json_schema: None,
         };
         assert_eq!(
             input.tool_hint.as_ref().map(|h| h.tool.as_tool_id()),
@@ -43390,6 +45801,7 @@ mod tests {
                 max_tokens,
                 tool_hint: None,
                 json_lookahead: None,
+                json_schema: None,
             },
             ext: GenerateRequestExt {
                 contract,
@@ -48129,6 +50541,7 @@ mod tests {
                 v28_w4a16_moe: true,
                 v28_gdn: true,
                 v28_qsa_union: true,
+                concurrent_spec_max_k: None,
             }
         );
         let env: HashMap<&str, &str> = HashMap::from([
@@ -48366,9 +50779,9 @@ mod tests {
                 assert_eq!(v28_qsa_union_attn_grid(b), (2, tiles, 4));
             }
         }
-        // 2 x 170 SMs = 340 CTAs would overrun the 128-row score scratch; the grid is capped.
-        assert_eq!(v28_qsa_union_grid_x(8192, qsa_score_grid(170) as u32), 128);
-        assert_eq!(v28_qsa_union_grid_x(2049, qsa_score_grid(170) as u32), 128);
+        // 2 x 170 SMs = 340 CTAs covers the full RTX 5090 SM grid without artificial 128-CTA cap.
+        assert_eq!(v28_qsa_union_grid_x(8192, qsa_score_grid(170) as u32), 340);
+        assert_eq!(v28_qsa_union_grid_x(2049, qsa_score_grid(170) as u32), 129);
         assert_eq!(v28_qsa_union_grid_x(100, qsa_score_grid(20) as u32), 7);
     }
 
@@ -49207,9 +51620,9 @@ mod tests {
 
     #[test]
     fn w6e_w4a4_prefill_min_b_defaults_to_64_on_large_blackwell_and_env_wins() {
-        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 170), 64, "RTX 5090");
-        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 188), 64, "RTX PRO 6000");
-        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 120), 64);
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 170), 512, "RTX 5090");
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 188), 512, "RTX PRO 6000");
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 120), 512);
         assert_eq!(resolve_w4a4_prefill_min_b(None, true, 119), DEFAULT_W4A4_PREFILL_MIN_B);
         assert_eq!(resolve_w4a4_prefill_min_b(None, false, 170), DEFAULT_W4A4_PREFILL_MIN_B, "no sm_120a path");
         assert_eq!(resolve_w4a4_prefill_min_b(None, false, 48), DEFAULT_W4A4_PREFILL_MIN_B, "GB10");
@@ -50930,6 +53343,17 @@ mod tests {
         let mut r = p.clone();
         r[100] += 1;
         assert_ne!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&r[..592]));
+        // Two consecutive leading system turns (Qwen4 reasoning-effort header + real system block).
+        let mut two_sys = vec![IM_START_ID, SYS, 11, 12, 13, IM_END_ID, 198, IM_START_ID, SYS];
+        two_sys.extend((0..500).map(|i| 2000 + i));
+        two_sys.push(IM_END_ID);
+        two_sys.push(198);
+        two_sys.push(IM_START_ID);
+        two_sys.push(USER);
+        two_sys.extend((0..100).map(|i| 3000 + i));
+        two_sys.push(IM_END_ID);
+        // Combined system turns end at index 7 + 2 + 500 + 1 = 510 -> rounded down to 496.
+        assert_eq!(auto_system_prefix_tokens(&two_sys, &role), Some(496));
     }
 
     fn w7e_contract(zdr: bool, cache_ttl_secs: u64) -> crate::tool_routing::RequestContract {
@@ -51315,5 +53739,644 @@ mod tests {
         assert_eq!(wave2c_tokens(&log, 2), (0..12).map(|k| 2000 + k).collect::<Vec<_>>(), "no budget, no change");
         assert_eq!(sched.thinking_budget_closures(), 1);
         assert_eq!(wave2c_done(&log, 1).reasoning_tokens, 8);
+    }
+
+    #[test]
+    fn phase0_concurrent_spec_stats_tracks_vetoes_plain_and_emit_histogram() {
+        let mut stats = ConcurrentSpecStats::default();
+        stats.record_veto(SpecRowVeto::RingCoverage);
+        stats.record_veto(SpecRowVeto::RingCoverage);
+        stats.record_veto(SpecRowVeto::Sampling);
+        stats.record_veto(SpecRowVeto::LowAcceptance);
+        stats.record_plain_step(4);
+        stats.record_split_tick();
+        stats.record_slot_emissions(&[1, 3, 8, 12, 16, 20]);
+
+        let fields = concurrent_spec_profile_fields(&stats, 32);
+        let cs = &fields["concurrent_spec"];
+        assert_eq!(cs["vetoes"]["ring_coverage"], 2);
+        assert_eq!(cs["vetoes"]["sampling"], 1);
+        assert_eq!(cs["vetoes"]["low_acceptance"], 1);
+        assert_eq!(cs["plain_decode_steps"], 1);
+        assert_eq!(cs["plain_decode_tokens"], 4);
+        assert_eq!(cs["split_spec_ticks"], 1);
+        assert_eq!(cs["emit_hist"][1], 1);
+        assert_eq!(cs["emit_hist"][3], 1);
+        assert_eq!(cs["emit_hist"][8], 1);
+        assert_eq!(cs["emit_hist"][12], 1);
+        assert_eq!(cs["emit_hist"][16], 2);
+    }
+
+    #[test]
+    fn lever1_partial_ring_coverage_and_ctx_from_clamping() {
+        let mut cov = Dflash2Coverage::default();
+        assert!(!cov.is_partial_valid(0));
+        // Resumed session at pos 4000 ingested only a 300-token suffix [4000, 4300).
+        cov.advance(4000, 300);
+        assert!(!cov.is_valid(DFLASH2_SLIDING_WINDOW, 4300));
+        assert!(cov.is_partial_valid(4300));
+        assert_eq!(cov.ctx_from(DFLASH2_SLIDING_WINDOW, 4300), 4000);
+        // Once more than 2048 tokens are covered, ctx_from clamps to the 2048-token sliding window.
+        cov.advance(4300, 2200);
+        assert!(cov.is_valid(DFLASH2_SLIDING_WINDOW, 6500));
+        assert_eq!(cov.ctx_from(DFLASH2_SLIDING_WINDOW, 6500), 6500 - DFLASH2_SLIDING_WINDOW);
+    }
+
+    #[test]
+    fn lever1_partition_splits_ineligible_slot_without_dropping_whole_batch() {
+        let greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+        let bad_sampling = SamplingParams { presence_penalty: 0.5, ..SamplingParams::default() };
+        let views = vec![
+            ConcurrentSpecRowView {
+                slot: 0,
+                kv_len: 5000,
+                reserved_kv_rows: 5024,
+                coverage: Dflash2Coverage { from: 0, end: 4999 },
+                sampling: &greedy,
+            },
+            ConcurrentSpecRowView {
+                slot: 1,
+                kv_len: 5000,
+                reserved_kv_rows: 5024,
+                coverage: Dflash2Coverage { from: 4800, end: 4999 }, // partial ring
+                sampling: &greedy,
+            },
+            ConcurrentSpecRowView {
+                slot: 2,
+                kv_len: 5000,
+                reserved_kv_rows: 5024,
+                coverage: Dflash2Coverage { from: 0, end: 4999 },
+                sampling: &bad_sampling,
+            },
+            ConcurrentSpecRowView {
+                slot: 3,
+                kv_len: 5000,
+                reserved_kv_rows: 5024,
+                coverage: Dflash2Coverage { from: 0, end: 4999 },
+                sampling: &greedy,
+            },
+        ];
+
+        // Without partial-ring support: slots 0 and 3 still speculate, slots 1 and 2 go plain.
+        let strict = partition_concurrent_spec_slots(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K, false);
+        assert_eq!(strict.spec_indices, vec![0, 3]);
+        assert_eq!(
+            strict.plain_vetoes,
+            vec![(1, SpecRowVeto::RingCoverage), (2, SpecRowVeto::Sampling)]
+        );
+
+        // With partial-ring support: slot 1 also speculates! Only slot 2 goes plain.
+        let partial = partition_concurrent_spec_slots(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K, true);
+        assert_eq!(partial.spec_indices, vec![0, 1, 3]);
+        assert_eq!(partial.plain_vetoes, vec![(2, SpecRowVeto::Sampling)]);
+    }
+
+    #[test]
+    fn lever1_slot_spec_tracker_gates_low_acceptance_and_reprobes() {
+        let mut tracker = SlotSpecTracker::default();
+        // Warmup rounds always stay eligible.
+        for _ in 0..2 {
+            assert!(tracker.allow_spec(32));
+            tracker.record_spec_round(1);
+        }
+        assert!(tracker.allow_spec(32));
+        // Third round with 1 token drags EMA below C>=16 breakeven (2.0), entering cooldown.
+        tracker.record_spec_round(1);
+        assert!(!tracker.allow_spec(32));
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS {
+            tracker.record_plain_tick();
+        }
+        // After cooldown expires, slot is allowed to re-probe speculation.
+        assert!(tracker.allow_spec(32));
+        // High-acceptance rounds keep the slot eligible.
+        tracker.record_spec_round(6);
+        assert!(tracker.allow_spec(32));
+    }
+
+    #[test]
+    fn lever1_adaptive_spec_k_respects_override_and_concurrency_cap() {
+        // Default C>=8 cap keeps verify rows compact (K=8) when max_k_override is None.
+        assert_eq!(select_adaptive_spec_k(&[11; 32], 4096, 32, 16, None), 8);
+        assert_eq!(select_adaptive_spec_k(&[11; 8], 4096, 8, 16, None), 8);
+        // Low concurrency C<8 still allows wider hybrid bursts up to 16.
+        assert_eq!(select_adaptive_spec_k(&[15; 4], 4096, 4, 16, None), 16);
+        // Explicit override lets benchmarks A/B K=12 at C=32.
+        assert_eq!(select_adaptive_spec_k(&[11; 32], 4096, 32, 16, Some(12)), 12);
+    }
+
+    #[test]
+    fn lever3_bg_prefill_chunk_size_scales_down_under_active_decode_and_up_when_idle() {
+        // Under active concurrent decode, background prefill yields every 1024 tokens by default.
+        assert_eq!(resolve_bg_prefill_chunk(16, 2048, None), 1024);
+        assert_eq!(resolve_bg_prefill_chunk(32, 4096, None), 1024);
+        // Respects explicit env override, clamped to valid chunk range.
+        assert_eq!(resolve_bg_prefill_chunk(16, 2048, Some(512)), 512);
+        // When no slots are decoding, use the full configured chunk (no artificial splitting).
+        assert_eq!(resolve_bg_prefill_chunk(0, 4096, None), 4096);
+    }
+
+    #[test]
+    fn lever4_dynamic_kv_page_target_uses_full_free_vram_without_20k_ceiling() {
+        // With 9 GiB free VRAM before reserving the ~2 GiB spec pool, dynamic sizing should
+        // allocate >20,000 FP8 pages instead of stopping at the old 20,000 hard cap.
+        let free = 9 * 1024 * 1024 * 1024usize;
+        let (plan, spec) = plan_concurrent_pool_with_spec(
+            free,
+            KvCacheDType::FP8E4M3,
+            CONCURRENT_SLOT_STATE_BYTES,
+            32,
+            TARGET_CONCURRENT_KV_PAGES,
+            Some(SpecLmHead {
+                vocab_size: qwen4_core::VOCAB_SIZE,
+                fused: true,
+            }),
+        )
+        .expect("plan fits");
+        assert!(spec.is_some());
+        assert!(
+            plan.kv_pages > 22_000,
+            "expected dynamic KV planner to exceed old 20,000 cap, got {}",
+            plan.kv_pages
+        );
+    }
+
+    #[test]
+    fn lever4_static_system_prefix_state_cache_matches_exact_non_secret_prefix() {
+        let mut cache: StaticPrefixStateCache<u32> = StaticPrefixStateCache::new(4);
+        let now = std::time::Instant::now();
+        let sys_prefix: Vec<i32> = (100..260).collect();
+        cache.insert(Some("tenant-a"), &sys_prefix, 42, now, 60);
+        let mut req_tokens = sys_prefix.clone();
+        req_tokens.extend_from_slice(&[999, 1000, 1001]);
+        // Exact same-tenant prefix match within TTL skips prefill.
+        assert_eq!(
+            cache.lookup_prefix(Some("tenant-a"), &req_tokens, sys_prefix.len(), now),
+            Some(&42)
+        );
+        // Cross-tenant isolation: tenant-b MUST miss!
+        assert_eq!(
+            cache.lookup_prefix(Some("tenant-b"), &req_tokens, sys_prefix.len(), now),
+            None
+        );
+        // Zero-TTL is never cached, and expired entries are evicted.
+        assert_eq!(
+            cache.lookup_prefix(
+                Some("tenant-a"),
+                &req_tokens,
+                sys_prefix.len(),
+                now + std::time::Duration::from_secs(61)
+            ),
+            None
+        );
+        assert!(cache.is_empty());
+        // Mutating one token inside the prefix forces a miss (zero stale reuse).
+        cache.insert(Some("tenant-a"), &sys_prefix, 42, now, 60);
+        let mut bad = req_tokens.clone();
+        bad[50] ^= 1;
+        assert_eq!(
+            cache.lookup_prefix(Some("tenant-a"), &bad, sys_prefix.len(), now),
+            None
+        );
+    }
+
+    #[test]
+    fn lever5_w4a4_prefill_threshold_routes_verify_batches_to_w4a16_and_prefill_to_w4a4() {
+        // On RTX 5090 (170 SMs), default threshold is 512 so C=8..32 verify batches (B=64..384)
+        // run exact W4A16 16-row MoE while prefill chunks (B>=512) run W4A4 FP4 tensor cores.
+        assert_eq!(resolve_w4a4_prefill_min_b(None, true, 170), 512);
+        assert!(!should_use_w4a4_prefill_moe(384, 512, true));
+        assert!(should_use_w4a4_prefill_moe(512, 512, true));
+        assert!(should_use_w4a4_prefill_moe(2048, 512, true));
+        // Explicit env override still works.
+        assert_eq!(resolve_w4a4_prefill_min_b(Some(1024), true, 170), 1024);
+        assert_eq!(resolve_w4a4_prefill_min_b(Some(0), true, 170), 0);
+    }
+
+    #[test]
+    fn lever6_qsa_score_grid_and_v31_moe_m64_and_workload_chunk() {
+        // QSA score grid scales past 128 on 170-SM RTX 5090 (340 CTAs = 2x SMs).
+        assert_eq!(qsa_score_grid_for_sm(170, 4096), 256);
+        assert_eq!(qsa_score_grid_for_sm(170, 8192), 340);
+        // Idle single-stream long prefill widens chunk to 4096 when VRAM allows; concurrent stays 1024.
+        assert_eq!(workload_aware_prefill_chunk(0, 2048, 4096, 32_768), 4096);
+        assert_eq!(workload_aware_prefill_chunk(8, 2048, 4096, 32_768), 1024);
+        // V31 BM=64 W4A4 prefill MoE activates for B >= 512 when loaded.
+        assert!(!should_use_v31_moe_m64(true, 256, true));
+        assert!(should_use_v31_moe_m64(true, 512, true));
+        assert!(should_use_v31_moe_m64(true, 2048, true));
+    }
+
+    #[test]
+    fn lever3_chunked_bg_prefill_yields_to_decode_and_preempts_for_interactive() {
+        use qwen4_cache::paged_slot_pool::SlotPriority;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct ChunkedMockBackend {
+            events: Vec<String>,
+            clock_ms: f64,
+            slot_step: std::collections::HashMap<usize, usize>,
+            parked_rows: std::collections::HashMap<usize, usize>,
+        }
+
+        impl ConcurrentSlotBackend for ChunkedMockBackend {
+            fn max_seq_len(&self) -> usize {
+                16_384
+            }
+            fn now_ms(&mut self) -> f64 {
+                self.clock_ms
+            }
+            fn serve_single(&mut self, mut job: ConcurrentJob) {
+                (job.on_token)(42, "x");
+                (job.on_done)(Ok(GenerateSummary {
+                    prompt_tokens: job.input.prompt_tokens.len(),
+                    completion_tokens: 1,
+                    finish_reason: "stop",
+                    ..GenerateSummary::default()
+                }));
+            }
+            fn prefill_slot(
+                &mut self,
+                slot: usize,
+                _page_table: &[u32],
+                _shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                self.clock_ms += 10.0;
+                self.events.push(format!("prefill:job={}:slot={slot}", job.job_id));
+                self.slot_step.insert(slot, 1);
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(100 + job.job_id as i32),
+                    summary: GenerateSummary {
+                        prompt_tokens: job.input.prompt_tokens.len(),
+                        completion_tokens: 1,
+                        finish_reason: "length",
+                        ..GenerateSummary::default()
+                    },
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                })
+            }
+            fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
+                job.input.images.is_empty() && job.input.max_tokens > 0
+            }
+            fn step_bg_prefill_chunk(
+                &mut self,
+                slot: usize,
+                _page_table: &[u32],
+                _shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+                cursor: usize,
+                chunk_limit: usize,
+            ) -> anyhow::Result<BgPrefillStep> {
+                self.clock_ms += 10.0;
+                let end = (cursor + chunk_limit).min(job.input.prompt_tokens.len());
+                self.events
+                    .push(format!("bg_chunk:job={}:{cursor}..{end}", job.job_id));
+                if end < job.input.prompt_tokens.len() {
+                    Ok(BgPrefillStep::InProgress { next_cursor: end })
+                } else {
+                    self.slot_step.insert(slot, 1);
+                    Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
+                        tok0: Some(100 + job.job_id as i32),
+                        summary: GenerateSummary {
+                            prompt_tokens: job.input.prompt_tokens.len(),
+                            completion_tokens: 1,
+                            finish_reason: "length",
+                            ..GenerateSummary::default()
+                        },
+                        rope_pos: job.input.prompt_tokens.len() as i32,
+                    })))
+                }
+            }
+            fn park_bg_prefill_to_slot(
+                &mut self,
+                slot: usize,
+                _page_table: &[u32],
+                prefilled_rows: usize,
+                _shared_prefix_rows: usize,
+            ) -> anyhow::Result<()> {
+                self.parked_rows.insert(slot, prefilled_rows);
+                self.events.push(format!("park:slot={slot}:rows={prefilled_rows}"));
+                Ok(())
+            }
+            fn resume_bg_prefill_from_slot(
+                &mut self,
+                slot: usize,
+                _page_table: &[u32],
+                prefilled_rows: usize,
+            ) -> anyhow::Result<()> {
+                assert_eq!(self.parked_rows.remove(&slot), Some(prefilled_rows));
+                self.events.push(format!("resume:slot={slot}:rows={prefilled_rows}"));
+                Ok(())
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.clock_ms += 15.0;
+                let ids: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+                self.events.push(format!("decode:{ids:?}"));
+                Ok(rows
+                    .iter()
+                    .map(|r| {
+                        let n = self.slot_step.entry(r.slot).or_insert(0);
+                        *n += 1;
+                        200 + *n as i32
+                    })
+                    .collect())
+            }
+            fn token_text(&mut self, _slot: usize, token: i32) -> String {
+                format!("t{token}")
+            }
+            fn release_slot(&mut self, slot: usize) {
+                self.slot_step.remove(&slot);
+            }
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(
+                &mut self,
+                _trace: std::sync::Arc<crate::telemetry::TurnTrace>,
+                _zdr: bool,
+            ) {
+            }
+        }
+
+        let make_job = |job_id: u64,
+                        prompt_len: usize,
+                        max_tokens: usize,
+                        prio: SlotPriority,
+                        done: Arc<Mutex<Vec<u64>>>| {
+            let mut ext = GenerateRequestExt::default();
+            let prio_str = match prio {
+                SlotPriority::Background => "background",
+                SlotPriority::Interactive => "interactive",
+            };
+            ext.contract = crate::tool_routing::RequestContract::parse(
+                [("x-perence-tool", "generic"), ("x-perence-priority", prio_str)],
+                None,
+            );
+            assert!(ext.contract.is_some());
+            let pos: Vec<i32> = (0..prompt_len as i32).collect();
+            ConcurrentJob {
+                job_id,
+                input: GenerateInput {
+                    prompt_tokens: vec![7; prompt_len],
+                    pos_t: pos.clone(),
+                    pos_h: pos.clone(),
+                    pos_w: pos,
+                    images: Vec::new(),
+                    max_tokens,
+                    sampling: SamplingParams::default(),
+                    json_lookahead: None,
+                    json_schema: None,
+                    tool_hint: None,
+                },
+                ext,
+                on_token: Box::new(|_, _| true),
+                on_done: Box::new(move |res| {
+                    assert!(res.is_ok(), "job {job_id} failed: {res:?}");
+                    done.lock().unwrap().push(job_id);
+                }),
+            }
+        };
+
+        let plan = SlotCapacityPlan {
+            slots: 8,
+            kv_pages: 4096,
+            kv_bytes: 0,
+            ssm_slot_bytes: 0,
+            ssm_bytes: 0,
+        };
+        let mut sched = ConcurrentScheduler::new(&plan, KvCacheDType::FP8E4M3, 2048).unwrap();
+        let mut backend = ChunkedMockBackend::default();
+        let done = Arc::new(Mutex::new(Vec::new()));
+
+        // Two initial interactive jobs keep slots decoding right away.
+        let initial = vec![
+            make_job(1, 128, 12, SlotPriority::Interactive, Arc::clone(&done)),
+            make_job(2, 128, 12, SlotPriority::Interactive, Arc::clone(&done)),
+        ];
+        // Poll 1: a 3,200-token Background job arrives (needs 3-4 chunks at 1,024 tokens/chunk).
+        // After decode ticks lower stall share and chunk 0 runs, Interactive job 4 arrives mid-prefill!
+        let mut arrivals: std::collections::VecDeque<Option<ConcurrentJob>> = [
+            Some(make_job(3, 3200, 3, SlotPriority::Background, Arc::clone(&done))),
+            None,
+            None,
+            Some(make_job(4, 256, 2, SlotPriority::Interactive, Arc::clone(&done))),
+        ]
+        .into();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), initial, || {
+            arrivals.pop_front().flatten()
+        });
+
+        let finished = done.lock().unwrap().clone();
+        assert_eq!(finished.len(), 4, "all 4 jobs must complete: {finished:?}");
+        assert!(
+            sched.chunked_prefill_chunks() >= 3,
+            "3200-token bg job should run in multiple chunks, events={:?}",
+            backend.events
+        );
+        assert!(
+            sched.chunked_prefill_yields() >= 2,
+            "decode ticks must interleave between bg chunks, events={:?}",
+            backend.events
+        );
+        assert_eq!(
+            sched.chunked_prefill_preemptions(),
+            1,
+            "Interactive job 4 must preempt mid-bg-prefill, events={:?}",
+            backend.events
+        );
+        let pos_park = backend
+            .events
+            .iter()
+            .position(|e| e.starts_with("park:"))
+            .expect("expected park event");
+        let pos_interactive = backend
+            .events
+            .iter()
+            .position(|e| e.starts_with("prefill:job=4:"))
+            .expect("expected interactive job 4 prefill");
+        let pos_resume = backend
+            .events
+            .iter()
+            .position(|e| e.starts_with("resume:"))
+            .expect("expected resume event");
+        assert!(
+            pos_park < pos_interactive && pos_interactive < pos_resume,
+            "expected park < interactive prefill < resume, events={:?}",
+            backend.events
+        );
+    }
+
+    #[test]
+    fn lever3_parked_bg_prefill_does_not_livelock_when_interactive_out_of_kv_pages() {
+        use qwen4_cache::paged_slot_pool::SlotPriority;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct TightPoolBackend {
+            clock_ms: f64,
+            slot_step: std::collections::HashMap<usize, usize>,
+        }
+        impl ConcurrentSlotBackend for TightPoolBackend {
+            fn max_seq_len(&self) -> usize {
+                16_384
+            }
+            fn now_ms(&mut self) -> f64 {
+                self.clock_ms
+            }
+            fn serve_single(&mut self, mut job: ConcurrentJob) {
+                (job.on_token)(42, "x");
+                (job.on_done)(Ok(GenerateSummary {
+                    prompt_tokens: job.input.prompt_tokens.len(),
+                    completion_tokens: 1,
+                    finish_reason: "stop",
+                    ..GenerateSummary::default()
+                }));
+            }
+            fn prefill_slot(
+                &mut self,
+                slot: usize,
+                _page_table: &[u32],
+                _shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                self.clock_ms += 5.0;
+                self.slot_step.insert(slot, 1);
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    summary: GenerateSummary {
+                        prompt_tokens: job.input.prompt_tokens.len(),
+                        completion_tokens: 1,
+                        finish_reason: "length",
+                        ..GenerateSummary::default()
+                    },
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                })
+            }
+            fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
+                job.input.images.is_empty() && job.input.max_tokens > 0
+            }
+            fn step_bg_prefill_chunk(
+                &mut self,
+                slot: usize,
+                _page_table: &[u32],
+                _shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+                cursor: usize,
+                chunk_limit: usize,
+            ) -> anyhow::Result<BgPrefillStep> {
+                self.clock_ms += 5.0;
+                let end = (cursor + chunk_limit).min(job.input.prompt_tokens.len());
+                if end < job.input.prompt_tokens.len() {
+                    Ok(BgPrefillStep::InProgress { next_cursor: end })
+                } else {
+                    self.slot_step.insert(slot, 1);
+                    Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
+                        tok0: Some(11),
+                        summary: GenerateSummary {
+                            prompt_tokens: job.input.prompt_tokens.len(),
+                            completion_tokens: 1,
+                            finish_reason: "length",
+                            ..GenerateSummary::default()
+                        },
+                        rope_pos: job.input.prompt_tokens.len() as i32,
+                    })))
+                }
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.clock_ms += 10.0;
+                Ok(rows
+                    .iter()
+                    .map(|r| {
+                        let n = self.slot_step.entry(r.slot).or_insert(0);
+                        *n += 1;
+                        50 + *n as i32
+                    })
+                    .collect())
+            }
+            fn token_text(&mut self, _slot: usize, token: i32) -> String {
+                format!("t{token}")
+            }
+            fn release_slot(&mut self, slot: usize) {
+                self.slot_step.remove(&slot);
+            }
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(
+                &mut self,
+                _trace: std::sync::Arc<crate::telemetry::TurnTrace>,
+                _zdr: bool,
+            ) {
+            }
+        }
+
+        let make_job = |job_id: u64,
+                        prompt_len: usize,
+                        max_tokens: usize,
+                        prio: SlotPriority,
+                        done: Arc<Mutex<Vec<u64>>>| {
+            let mut ext = GenerateRequestExt::default();
+            let prio_str = match prio {
+                SlotPriority::Background => "background",
+                SlotPriority::Interactive => "interactive",
+            };
+            ext.contract = crate::tool_routing::RequestContract::parse(
+                [("x-perence-tool", "generic"), ("x-perence-priority", prio_str)],
+                None,
+            );
+            let pos: Vec<i32> = (0..prompt_len as i32).collect();
+            ConcurrentJob {
+                job_id,
+                input: GenerateInput {
+                    prompt_tokens: vec![7; prompt_len],
+                    pos_t: pos.clone(),
+                    pos_h: pos.clone(),
+                    pos_w: pos,
+                    images: Vec::new(),
+                    max_tokens,
+                    sampling: SamplingParams::default(),
+                    json_lookahead: None,
+                    json_schema: None,
+                    tool_hint: None,
+                },
+                ext,
+                on_token: Box::new(|_, _| true),
+                on_done: Box::new(move |res| {
+                    assert!(res.is_ok(), "job {job_id} failed: {res:?}");
+                    done.lock().unwrap().push(job_id);
+                }),
+            }
+        };
+
+        // Tiny KV pool (250 pages = 4,000 tokens): holds the 2,400-tok bg job (150 pages) OR the
+        // 2,400-tok Interactive job (150 pages), NOT both simultaneously!
+        let plan = SlotCapacityPlan {
+            slots: 4,
+            kv_pages: 250,
+            kv_bytes: 0,
+            ssm_slot_bytes: 0,
+            ssm_bytes: 0,
+        };
+        let mut sched = ConcurrentScheduler::new(&plan, KvCacheDType::FP8E4M3, 2048).unwrap();
+        let mut backend = TightPoolBackend::default();
+        let done = Arc::new(Mutex::new(Vec::new()));
+
+        let initial = vec![
+            make_job(1, 64, 3, SlotPriority::Interactive, Arc::clone(&done)),
+            make_job(2, 64, 3, SlotPriority::Interactive, Arc::clone(&done)),
+        ];
+        // Background job 3 starts chunked prefill (150 pages); while parked or in-flight,
+        // Interactive job 4 (needs 150 pages) arrives and can't fit until job 3 finishes!
+        let mut arrivals: std::collections::VecDeque<Option<ConcurrentJob>> = [
+            Some(make_job(3, 2400, 2, SlotPriority::Background, Arc::clone(&done))),
+            None,
+            Some(make_job(4, 2400, 2, SlotPriority::Interactive, Arc::clone(&done))),
+        ]
+        .into();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), initial, || {
+            arrivals.pop_front().flatten()
+        });
+        assert_eq!(done.lock().unwrap().len(), 4, "must finish all 4 jobs with no livelock");
     }
 }

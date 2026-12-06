@@ -6552,15 +6552,17 @@ mod tests {
     }
 
     #[test]
-    fn area4_declared_integer_is_not_published_as_a_string_for_lenient_tools() {
+    fn lenient_tool_keeps_string_fallback_when_coercion_fails() {
         let tok = byte_level_test_tokenizer();
         let ids = tok.tokenize_segment(
             "<tool_call><function=get_weather><parameter=days>three</parameter></function></tool_call>",
             true,
         );
-        let (out, _, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &weather_tools(), "stop");
-        assert!(out.tool_calls.is_empty());
-        assert_eq!(token_stream_tool_call_errors(&tok, &ids, &weather_tools(), "stop").len(), 1);
+        let (out, reason, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &weather_tools(), "stop");
+        assert!(token_stream_tool_call_errors(&tok, &ids, &weather_tools(), "stop").is_empty());
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].arguments_json, r#"{"days":"three"}"#);
+        assert_eq!(reason, "tool_calls");
     }
 
     #[test]

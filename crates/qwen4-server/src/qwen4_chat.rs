@@ -1160,10 +1160,11 @@ impl Qwen4ResponseStreamParser {
     }
 
     /// Attach the request's offered OpenAI tools; `<tool_call>` markup is extracted only when at
-    /// least one function is offered, otherwise it stays ordinary content. XML parameter values are coerced according to
-    /// each parameter's JSON Schema type (keeping `"type": "string"` raw while parsing numbers,
-    /// booleans, arrays, objects, and null via `serde_json`); a call to any other function, or
-    /// with arguments that do not fit, is reported in `tool_call_errors` instead of published.
+    /// least one function is offered, otherwise it stays ordinary content. XML parameter values
+    /// are coerced according to each parameter's JSON Schema type (keeping `"type": "string"` raw
+    /// while parsing numbers, booleans, arrays, objects, and null via `serde_json`); a call to
+    /// any other function, or a `strict: true` call whose arguments do not fit its schema, is
+    /// reported in `tool_call_errors` instead of published.
     pub fn with_tools(mut self, tools: &[ToolDefinition]) -> Self {
         for tool in tools {
             let strict_schema = (tool.function.strict == Some(true)).then(|| {
@@ -1332,8 +1333,9 @@ impl Qwen4ResponseStreamParser {
             let val_end = after_key.find("</parameter>").ok_or_else(unterminated)?;
             let raw_val = strip_single_outer_newlines(&after_key[..val_end]);
             let param_schema = props_schema.and_then(|props| props.get(&key));
-            let coerced = coerce_parameter_value(raw_val, param_schema)
-                .map_err(|e| invalid(format!("argument {key:?} of {name:?} {e}")))?;
+            let coerced =
+                coerce_parameter_value(raw_val, param_schema, offered.strict_schema.is_some())
+                    .map_err(|e| invalid(format!("argument {key:?} of {name:?} {e}")))?;
             args_map.insert(key, coerced);
             cursor = &after_key[val_end + "</parameter>".len()..];
         }
@@ -1374,20 +1376,25 @@ fn strip_single_outer_newlines(s: &str) -> &str {
 /// - `"string"` keeps the raw string untouched (so `"123"` or `"true"` stays a JSON string).
 /// - `"integer"`, `"number"`, `"boolean"`, `"object"`, `"array"`, `"null"` are parsed via `serde_json`.
 /// - Without a schema, attempts `serde_json::from_str` and falls back to raw string.
-/// - A value that fits none of the declared types (`"three"` for an `integer`) is an error, never
-///   a string the schema does not allow.
-fn coerce_parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value, String> {
+/// - For `strict == true`, a value that fits none of the declared types (`"three"` for an
+///   `integer`) is an error, never a string the schema does not allow. Non-strict tools keep the
+///   lenient raw-string fallback so callers can handle model slips or loose schemas.
+fn coerce_parameter_value(
+    raw: &str,
+    schema: Option<&Value>,
+    strict: bool,
+) -> Result<Value, String> {
     let Some(schema) = schema else {
         return Ok(parse_json_or_string(raw));
     };
 
-    let allowed_types = extract_schema_types(schema);
+    let (allowed_types, has_untyped_branch) = extract_schema_types(schema);
     if allowed_types.is_empty() {
         return Ok(parse_json_or_string(raw));
     }
 
     // Pure string schema: never coerce numeric/boolean/JSON-looking text away from String.
-    if allowed_types.len() == 1 && allowed_types[0] == "string" {
+    if !has_untyped_branch && allowed_types.len() == 1 && allowed_types[0] == "string" {
         return Ok(Value::String(raw.to_string()));
     }
 
@@ -1442,35 +1449,70 @@ fn coerce_parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value, St
     if allowed_types.iter().any(|t| t == "string") {
         return Ok(Value::String(raw.to_string()));
     }
+    if has_untyped_branch {
+        return Ok(parse_json_or_string(raw));
+    }
+    if !strict {
+        return Ok(Value::String(raw.to_string()));
+    }
 
     Err(format!("is not a valid {}", allowed_types.join(" or ")))
 }
 
-fn extract_schema_types(schema: &Value) -> Vec<String> {
+fn json_value_schema_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn extract_schema_types(schema: &Value) -> (Vec<String>, bool) {
     let mut types = Vec::new();
+    let mut push_unique = |ty: String| {
+        if !types.contains(&ty) {
+            types.push(ty);
+        }
+    };
+    let mut has_untyped = schema.get("$ref").is_some();
+
     if let Some(ty) = schema.get("type") {
         if let Some(s) = ty.as_str() {
-            types.push(s.to_ascii_lowercase());
+            push_unique(s.to_ascii_lowercase());
         } else if let Some(arr) = ty.as_array() {
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    types.push(s.to_ascii_lowercase());
+                    push_unique(s.to_ascii_lowercase());
                 }
             }
+        }
+    }
+    if let Some(c) = schema.get("const") {
+        push_unique(json_value_schema_type(c).to_string());
+    }
+    if let Some(arr) = schema.get("enum").and_then(Value::as_array) {
+        for item in arr {
+            push_unique(json_value_schema_type(item).to_string());
         }
     }
     for union_key in ["anyOf", "oneOf"] {
         if let Some(variants) = schema.get(union_key).and_then(Value::as_array) {
             for variant in variants {
-                for ty in extract_schema_types(variant) {
-                    if !types.contains(&ty) {
-                        types.push(ty);
-                    }
+                let (vtypes, vuntyped) = extract_schema_types(variant);
+                if vtypes.is_empty() || vuntyped {
+                    has_untyped = true;
+                }
+                for ty in vtypes {
+                    push_unique(ty);
                 }
             }
         }
     }
-    types
+    (types, has_untyped)
 }
 
 fn parse_json_or_string(raw: &str) -> Value {
@@ -2253,5 +2295,73 @@ mod tests {
         let decoded = input.decode_data_url_image().unwrap();
         assert_eq!(decoded.width(), 2);
         assert_eq!(decoded.height(), 2);
+    }
+
+    #[test]
+    fn non_strict_tool_keeps_lenient_coercion_for_anyof_const_and_slips() {
+        let non_strict = ToolDefinition::function(
+            "search",
+            None,
+            Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "anyOf": [{ "type": "integer" }, { "const": "all" }] },
+                    "page": { "type": "integer" }
+                }
+            })),
+        );
+        let mut parser = Qwen4ResponseStreamParser::new(false).with_tools(&[non_strict]);
+        let mut out = parser.push_text(
+            "<tool_call><function=search><parameter=limit>all</parameter><parameter=page>3.0</parameter></function></tool_call>",
+        );
+        let tail = parser.finish();
+        out.tool_calls.extend(tail.tool_calls);
+        out.tool_call_errors.extend(tail.tool_call_errors);
+        assert!(
+            out.tool_call_errors.is_empty(),
+            "non-strict tool must not hard-fail on anyOf/const or lenient slips: {:?}",
+            out.tool_call_errors
+        );
+        assert_eq!(out.tool_calls.len(), 1);
+        let args: Value = serde_json::from_str(&out.tool_calls[0].arguments_json).unwrap();
+        assert_eq!(args["limit"], Value::String("all".to_string()));
+        assert_eq!(args["page"], Value::String("3.0".to_string()));
+
+        let mut strict = ToolDefinition::function(
+            "strict_search",
+            None,
+            Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "anyOf": [{ "type": "integer" }, { "const": "all" }] }
+                },
+                "required": ["limit"],
+                "additionalProperties": false
+            })),
+        );
+        strict.function.strict = Some(true);
+        let mut sp = Qwen4ResponseStreamParser::new(false).with_tools(&[strict.clone()]);
+        let mut ok_out = sp.push_text(
+            "<tool_call><function=strict_search><parameter=limit>all</parameter></function></tool_call>",
+        );
+        let ok_tail = sp.finish();
+        ok_out.tool_calls.extend(ok_tail.tool_calls);
+        ok_out.tool_call_errors.extend(ok_tail.tool_call_errors);
+        assert!(
+            ok_out.tool_call_errors.is_empty(),
+            "strict anyOf/const value 'all' should pass: {:?}",
+            ok_out.tool_call_errors
+        );
+        assert_eq!(ok_out.tool_calls.len(), 1);
+
+        let mut sp_bad = Qwen4ResponseStreamParser::new(false).with_tools(&[strict]);
+        let mut bad_out = sp_bad.push_text(
+            "<tool_call><function=strict_search><parameter=limit>nope</parameter></function></tool_call>",
+        );
+        let bad_tail = sp_bad.finish();
+        bad_out.tool_calls.extend(bad_tail.tool_calls);
+        bad_out.tool_call_errors.extend(bad_tail.tool_call_errors);
+        assert!(bad_out.tool_calls.is_empty());
+        assert!(!bad_out.tool_call_errors.is_empty());
     }
 }

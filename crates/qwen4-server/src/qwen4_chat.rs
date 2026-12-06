@@ -339,6 +339,7 @@ impl ToolDefinition {
                 name: name.into(),
                 description,
                 parameters,
+                strict: None,
             },
         }
     }
@@ -351,6 +352,24 @@ pub struct FunctionDefinition {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Value>,
+    /// OpenAI strict function calling: the arguments must match `parameters` exactly, so a call
+    /// whose arguments do not is reported as an error instead of being published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+/// The request's `tool_choice`, which decides how the offered functions may be used.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    /// The model may answer in text or call any offered function.
+    #[default]
+    Auto,
+    /// No function is offered, so the model answers in text.
+    None,
+    /// The model must call at least one of the offered functions.
+    Required,
+    /// The model must call this one function, the only one offered.
+    Function(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,6 +488,8 @@ pub struct ChatEncodeOptions {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
     pub preserve_thinking: bool,
+    /// Selects the tools block's calling instruction; `Auto` renders the stock template text.
+    pub tool_choice: ToolChoice,
 }
 
 impl Default for ChatEncodeOptions {
@@ -478,6 +499,7 @@ impl Default for ChatEncodeOptions {
             enable_thinking: None,
             reasoning_effort: None,
             preserve_thinking: true,
+            tool_choice: ToolChoice::Auto,
         }
     }
 }
@@ -551,7 +573,13 @@ impl Qwen4ChatEncoder {
                     } else {
                         None
                     };
-                    render_system(&mut segments, &mut images, msg, attach_tools);
+                    render_system(
+                        &mut segments,
+                        &mut images,
+                        msg,
+                        attach_tools,
+                        &options.tool_choice,
+                    );
                 }
                 "user" => render_user(&mut segments, &mut images, msg),
                 "assistant" => render_assistant(&mut segments, &mut images, msg)?,
@@ -815,6 +843,7 @@ fn render_system(
     images: &mut Vec<ImageInput>,
     msg: &ChatMessage,
     tools: Option<&[ToolDefinition]>,
+    tool_choice: &ToolChoice,
 ) {
     push_special(segs, format!("{IM_START}system\n"), "sys/role", false);
     let mut content_segs = Vec::new();
@@ -834,13 +863,17 @@ fn render_system(
         if has_content_text {
             push_special(segs, "\n\n".to_string(), "sys/sep", false);
         }
-        render_tools_block(segs, tools_slice);
+        render_tools_block(segs, tools_slice, tool_choice);
     }
 
     push_special(segs, format!("{IM_END}\n"), "sys/role", false);
 }
 
-fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools: &[ToolDefinition]) {
+fn render_tools_block(
+    segs: &mut Vec<EncodeSegment>,
+    tools: &[ToolDefinition],
+    tool_choice: &ToolChoice,
+) {
     push_special(
         segs,
         "# Tools\n\n\
@@ -865,9 +898,16 @@ fn render_tools_block(segs: &mut Vec<EncodeSegment>, tools: &[ToolDefinition]) {
             push_special(segs, "\n".to_string(), "tools/sep", false);
         }
     }
+    // A required or named choice tells the model it must call; the named function is the only
+    // one listed above, so its name never needs to be spliced into this control text.
+    let instruction = match tool_choice {
+        ToolChoice::Auto | ToolChoice::None => "If you choose to call a function, use",
+        ToolChoice::Required => "You must call one or more of these functions. Use",
+        ToolChoice::Function(_) => "You must call this function. Use",
+    };
     push_special(
         segs,
-        "</tools>\n\nIf you choose to call a function, use exactly this format:\n".to_string(),
+        format!("</tools>\n\n{instruction} exactly this format:\n"),
         "tools/prose2",
         false,
     );
@@ -1047,12 +1087,35 @@ pub struct StreamParseOutput {
     pub reasoning_content: String,
     pub content: String,
     pub tool_calls: Vec<ParsedToolCall>,
+    /// Calls the model produced that cannot be published: malformed markup, a function the
+    /// request did not offer, or arguments that do not fit the declared parameter types.
+    pub tool_call_errors: Vec<String>,
 }
 
 impl StreamParseOutput {
     pub fn is_empty(&self) -> bool {
-        self.reasoning_content.is_empty() && self.content.is_empty() && self.tool_calls.is_empty()
+        self.reasoning_content.is_empty()
+            && self.content.is_empty()
+            && self.tool_calls.is_empty()
+            && self.tool_call_errors.is_empty()
     }
+}
+
+/// Why a `<tool_call>` body could not become a [`ParsedToolCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolCallError {
+    /// The body ends before its `</function>`; only generation stopping early explains it.
+    Incomplete,
+    /// The body is complete but cannot be published.
+    Invalid(String),
+}
+
+/// One offered function: its parameter schema for type coercion and, for `strict: true`, the
+/// compiled schema every argument object must satisfy.
+#[derive(Debug)]
+struct OfferedTool {
+    parameters: Option<Value>,
+    strict_schema: Option<crate::json_grammar::SchemaNode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1070,7 +1133,7 @@ enum StreamParserState {
 pub struct Qwen4ResponseStreamParser {
     state: StreamParserState,
     buf: String,
-    tool_schemas: HashMap<String, Value>,
+    tools: HashMap<String, OfferedTool>,
     next_tool_call_index: usize,
 }
 
@@ -1088,20 +1151,29 @@ impl Qwen4ResponseStreamParser {
                 StreamParserState::DetectingStart
             },
             buf: String::new(),
-            tool_schemas: HashMap::new(),
+            tools: HashMap::new(),
             next_tool_call_index: 0,
         }
     }
 
-    /// Attach OpenAI tool definitions so XML parameter values are coerced according to each
-    /// parameter's JSON Schema type (keeping `"type": "string"` raw while parsing numbers,
-    /// booleans, arrays, objects, and null via `serde_json`).
+    /// Attach the request's offered OpenAI tools. XML parameter values are coerced according to
+    /// each parameter's JSON Schema type (keeping `"type": "string"` raw while parsing numbers,
+    /// booleans, arrays, objects, and null via `serde_json`); a call to any other function, or
+    /// with arguments that do not fit, is reported in `tool_call_errors` instead of published.
     pub fn with_tools(mut self, tools: &[ToolDefinition]) -> Self {
         for tool in tools {
-            if let Some(ref params) = tool.function.parameters {
-                self.tool_schemas
-                    .insert(tool.function.name.clone(), params.clone());
-            }
+            let strict_schema = (tool.function.strict == Some(true)).then(|| {
+                let empty = serde_json::json!({"type": "object", "additionalProperties": false});
+                let schema = tool.function.parameters.as_ref().unwrap_or(&empty);
+                crate::json_grammar::SchemaNode::from_json_schema(schema)
+            });
+            self.tools.insert(
+                tool.function.name.clone(),
+                OfferedTool {
+                    parameters: tool.function.parameters.clone(),
+                    strict_schema,
+                },
+            );
         }
         self
     }
@@ -1165,8 +1237,12 @@ impl Qwen4ResponseStreamParser {
                     if let Some(close_idx) = self.buf.find(TOOL_CALL_CLOSE) {
                         let raw_body = self.buf[..close_idx].to_string();
                         self.buf.drain(..close_idx + TOOL_CALL_CLOSE.len());
-                        if let Some(parsed) = self.parse_xml_tool_call(&raw_body) {
-                            out.tool_calls.push(parsed);
+                        match self.parse_xml_tool_call(&raw_body) {
+                            Ok(parsed) => out.tool_calls.push(parsed),
+                            Err(ToolCallError::Incomplete) => out
+                                .tool_call_errors
+                                .push("tool call closed before its </function> tag".to_string()),
+                            Err(ToolCallError::Invalid(msg)) => out.tool_call_errors.push(msg),
                         }
                         self.state = StreamParserState::InContent;
                         continue;
@@ -1195,29 +1271,41 @@ impl Qwen4ResponseStreamParser {
             StreamParserState::InToolCall => {
                 // If generation stopped right after `</function>` without `</tool_call>`,
                 // recover the complete tool call instead of dropping it.
-                if let Some(parsed) = self.parse_xml_tool_call(&remaining) {
-                    out.tool_calls.push(parsed);
+                match self.parse_xml_tool_call(&remaining) {
+                    Ok(parsed) => out.tool_calls.push(parsed),
+                    Err(ToolCallError::Incomplete) => {}
+                    Err(ToolCallError::Invalid(msg)) => out.tool_call_errors.push(msg),
                 }
             }
         }
         out
     }
 
-    fn parse_xml_tool_call(&mut self, raw_body: &str) -> Option<ParsedToolCall> {
-        let func_open_idx = raw_body.find("<function=")?;
+    fn parse_xml_tool_call(&mut self, raw_body: &str) -> Result<ParsedToolCall, ToolCallError> {
+        let func_open_idx = raw_body.find("<function=").ok_or(ToolCallError::Incomplete)?;
         let after_open = &raw_body[func_open_idx + "<function=".len()..];
-        let name_end = after_open.find('>')?;
+        let name_end = after_open.find('>').ok_or(ToolCallError::Incomplete)?;
         let name = after_open[..name_end].trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
         let body_after_name = &after_open[name_end + 1..];
-        let func_close_idx = body_after_name.rfind("</function>")?;
+        let func_close_idx = body_after_name
+            .rfind("</function>")
+            .ok_or(ToolCallError::Incomplete)?;
         let params_block = &body_after_name[..func_close_idx];
+        let invalid = |msg: String| ToolCallError::Invalid(msg);
+        if name.is_empty() {
+            return Err(invalid("tool call names no function".to_string()));
+        }
 
-        let props_schema = self
-            .tool_schemas
-            .get(&name)
+        // Without offered tools there is nothing to check the call against.
+        let offered = if self.tools.is_empty() {
+            None
+        } else {
+            Some(self.tools.get(&name).ok_or_else(|| {
+                invalid(format!("model called function {name:?}, which the request did not offer"))
+            })?)
+        };
+        let props_schema = offered
+            .and_then(|t| t.parameters.as_ref())
             .and_then(|s| s.get("properties"))
             .and_then(Value::as_object);
 
@@ -1226,30 +1314,36 @@ impl Qwen4ResponseStreamParser {
 
         while let Some(param_open) = cursor.find("<parameter=") {
             let after_param = &cursor[param_open + "<parameter=".len()..];
-            let Some(key_end) = after_param.find('>') else {
-                break;
-            };
+            let unterminated = || invalid(format!("call to {name:?} has an unterminated parameter"));
+            let key_end = after_param.find('>').ok_or_else(unterminated)?;
             let key = after_param[..key_end].trim().to_string();
             let after_key = &after_param[key_end + 1..];
-            let Some(val_end) = after_key.find("</parameter>") else {
-                break;
-            };
+            let val_end = after_key.find("</parameter>").ok_or_else(unterminated)?;
             let raw_val = strip_single_outer_newlines(&after_key[..val_end]);
             let param_schema = props_schema.and_then(|props| props.get(&key));
-            let coerced = coerce_parameter_value(raw_val, param_schema);
+            let coerced = coerce_parameter_value(raw_val, param_schema)
+                .map_err(|e| invalid(format!("argument {key:?} of {name:?} {e}")))?;
             args_map.insert(key, coerced);
             cursor = &after_key[val_end + "</parameter>".len()..];
         }
 
+        let arguments = Value::Object(args_map);
+        if let Some(schema) = offered.and_then(|t| t.strict_schema.as_ref()) {
+            let bytes = serde_json::to_vec(&arguments).unwrap_or_default();
+            let mut grammar = crate::json_grammar::JsonGrammarState::new(schema.clone(), false, None);
+            if !(grammar.advance_bytes(0, &bytes, false) && grammar.is_complete()) {
+                return Err(invalid(format!(
+                    "arguments of strict function {name:?} do not match its parameters schema"
+                )));
+            }
+        }
+
         let id = format!("call_{}", self.next_tool_call_index);
         self.next_tool_call_index += 1;
-        let arguments_json =
-            serde_json::to_string(&Value::Object(args_map)).unwrap_or_else(|_| "{}".to_string());
-
-        Some(ParsedToolCall {
+        Ok(ParsedToolCall {
             id,
             name,
-            arguments_json,
+            arguments_json: arguments.to_string(),
         })
     }
 }
@@ -1269,63 +1363,65 @@ fn strip_single_outer_newlines(s: &str) -> &str {
 /// - `"string"` keeps the raw string untouched (so `"123"` or `"true"` stays a JSON string).
 /// - `"integer"`, `"number"`, `"boolean"`, `"object"`, `"array"`, `"null"` are parsed via `serde_json`.
 /// - Without a schema, attempts `serde_json::from_str` and falls back to raw string.
-fn coerce_parameter_value(raw: &str, schema: Option<&Value>) -> Value {
+/// - A value that fits none of the declared types (`"three"` for an `integer`) is an error, never
+///   a string the schema does not allow.
+fn coerce_parameter_value(raw: &str, schema: Option<&Value>) -> Result<Value, String> {
     let Some(schema) = schema else {
-        return parse_json_or_string(raw);
+        return Ok(parse_json_or_string(raw));
     };
 
     let allowed_types = extract_schema_types(schema);
     if allowed_types.is_empty() {
-        return parse_json_or_string(raw);
+        return Ok(parse_json_or_string(raw));
     }
 
     // Pure string schema: never coerce numeric/boolean/JSON-looking text away from String.
     if allowed_types.len() == 1 && allowed_types[0] == "string" {
-        return Value::String(raw.to_string());
+        return Ok(Value::String(raw.to_string()));
     }
 
     let trimmed = raw.trim();
 
     if allowed_types.iter().any(|t| t == "null") && trimmed.eq_ignore_ascii_case("null") {
-        return Value::Null;
+        return Ok(Value::Null);
     }
 
     for ty in &allowed_types {
         match ty.as_str() {
             "boolean" => {
                 if trimmed.eq_ignore_ascii_case("true") {
-                    return Value::Bool(true);
+                    return Ok(Value::Bool(true));
                 }
                 if trimmed.eq_ignore_ascii_case("false") {
-                    return Value::Bool(false);
+                    return Ok(Value::Bool(false));
                 }
             }
             "integer" => {
                 if let Ok(n) = trimmed.parse::<i64>() {
-                    return Value::Number(n.into());
+                    return Ok(Value::Number(n.into()));
                 }
                 if let Ok(n) = trimmed.parse::<u64>() {
-                    return Value::Number(n.into());
+                    return Ok(Value::Number(n.into()));
                 }
             }
             "number" => {
                 if let Ok(n) = trimmed.parse::<i64>() {
-                    return Value::Number(n.into());
+                    return Ok(Value::Number(n.into()));
                 }
                 if let Ok(f) = trimmed.parse::<f64>()
                     && let Some(num) = serde_json::Number::from_f64(f)
                 {
-                    return Value::Number(num);
+                    return Ok(Value::Number(num));
                 }
             }
             "object" => {
                 if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
-                    return v;
+                    return Ok(v);
                 }
             }
             "array" => {
                 if let Ok(v @ Value::Array(_)) = serde_json::from_str::<Value>(trimmed) {
-                    return v;
+                    return Ok(v);
                 }
             }
             _ => {}
@@ -1333,10 +1429,10 @@ fn coerce_parameter_value(raw: &str, schema: Option<&Value>) -> Value {
     }
 
     if allowed_types.iter().any(|t| t == "string") {
-        return Value::String(raw.to_string());
+        return Ok(Value::String(raw.to_string()));
     }
 
-    parse_json_or_string(raw)
+    Err(format!("is not a valid {}", allowed_types.join(" or ")))
 }
 
 fn extract_schema_types(schema: &Value) -> Vec<String> {
@@ -1540,6 +1636,26 @@ mod tests {
                 "required": ["location"]
             })),
         )
+    }
+
+    #[test]
+    fn area4_required_and_named_tool_choice_demand_a_call_in_the_prompt() {
+        let tools = vec![weather_tool()];
+        let messages = vec![ChatMessage::user("Weather in Lyon?")];
+        let render = |tool_choice: ToolChoice| {
+            let options = ChatEncodeOptions {
+                tool_choice,
+                ..ChatEncodeOptions::default()
+            };
+            Qwen4ChatEncoder::render_string(&messages, Some(&tools), &options).unwrap()
+        };
+        let optional = "If you choose to call a function";
+        assert!(render(ToolChoice::Auto).contains(optional));
+        for choice in [ToolChoice::Required, ToolChoice::Function("get_weather".into())] {
+            let prompt = render(choice);
+            assert!(!prompt.contains(optional), "{prompt}");
+            assert!(prompt.contains("You must call"), "{prompt}");
+        }
     }
 
     #[test]
@@ -1761,6 +1877,7 @@ mod tests {
             enable_thinking: None,
             reasoning_effort: Some("low".to_string()),
             preserve_thinking: true,
+            tool_choice: ToolChoice::Auto,
         };
         let encoded = Qwen4ChatEncoder::encode_segments(&messages, Some(&tools), &opts_low).unwrap();
         let rendered = encoded.render_string();
@@ -1798,6 +1915,7 @@ mod tests {
             enable_thinking: Some(false),
             reasoning_effort: None,
             preserve_thinking: true,
+            tool_choice: ToolChoice::Auto,
         };
         let rendered_off = Qwen4ChatEncoder::render_string(&messages, None, &opts_off).unwrap();
         assert!(rendered_off.starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"));
@@ -2041,6 +2159,7 @@ mod tests {
             enable_thinking: None,
             reasoning_effort: Some("high".to_string()),
             preserve_thinking: false,
+            tool_choice: ToolChoice::Auto,
         };
         let rendered = Qwen4ChatEncoder::render_string(&messages, None, &opts).unwrap();
         assert!(!rendered.contains("old secret thought"));

@@ -27,7 +27,7 @@ mod protocol {
     use crate::gpu_engine::{DecodeStats, GenerateSummary, PrewarmStats};
     use crate::qwen4_chat::{
         ChatEncodeOptions, ChatMessage, ContentPart, IM_START, MessageContent, Qwen4ChatEncoder,
-        Qwen4ResponseStreamParser, ReasoningEffort, StreamParseOutput, ThinkingBudget,
+        Qwen4ResponseStreamParser, ReasoningEffort, StreamParseOutput, ThinkingBudget, ToolChoice,
         ToolDefinition,
     };
     use crate::qwen4_sampler::SamplingParams;
@@ -169,6 +169,7 @@ mod protocol {
                 enable_thinking: Some(reasoning_effort.is_thinking_enabled()),
                 reasoning_effort: Some(reasoning_effort.as_str().to_string()),
                 preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
             },
         )?;
         Ok(encoded.to_tokens(tokenizer))
@@ -1661,6 +1662,7 @@ mod protocol {
             enable_thinking: None,
             reasoning_effort: req.reasoning_effort.clone(),
             preserve_thinking: true,
+            tool_choice: crate::qwen4_chat::ToolChoice::Auto,
         };
         let encoded = Qwen4ChatEncoder::encode_segments(&req.messages, req.tools.as_deref(), &opts)
             .map_err(|e| anyhow::anyhow!(e))?;
@@ -2019,11 +2021,56 @@ mod protocol {
                 .unwrap_or(4096)
         }
 
-        pub fn tools_disabled_by_choice(&self) -> bool {
-            self.tool_choice
-                .as_ref()
+        /// Parses `tool_choice`: `"none"`, `"auto"`, `"required"` or
+        /// `{"type": "function", "function": {"name": ...}}`. Omitted means `auto`.
+        pub fn tool_choice(&self) -> Result<ToolChoice, String> {
+            let Some(choice) = self.tool_choice.as_ref() else {
+                return Ok(ToolChoice::Auto);
+            };
+            if let Some(mode) = choice.as_str() {
+                return match mode {
+                    "none" => Ok(ToolChoice::None),
+                    "auto" => Ok(ToolChoice::Auto),
+                    "required" => Ok(ToolChoice::Required),
+                    other => Err(format!(
+                        "unsupported tool_choice {other:?}; expected \"none\", \"auto\", \"required\" or a named function"
+                    )),
+                };
+            }
+            let name = choice
+                .get("function")
+                .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("none"))
+                .filter(|_| choice.get("type").and_then(Value::as_str) == Some("function"))
+                .ok_or_else(|| {
+                    "tool_choice object must be {\"type\": \"function\", \"function\": {\"name\": ...}}"
+                        .to_string()
+                })?;
+            Ok(ToolChoice::Function(name.to_string()))
+        }
+
+        /// The functions this request offers the model, after `tool_choice`: none for `"none"`,
+        /// only the named one for a named choice. A choice that cannot be honored (a named
+        /// function missing from `tools`, or a required call with no tools) is an error.
+        pub fn active_tools(&self) -> Result<Vec<ToolDefinition>, String> {
+            let tools = self.tools.as_deref().unwrap_or_default();
+            match self.tool_choice()? {
+                ToolChoice::None => Ok(Vec::new()),
+                ToolChoice::Auto => Ok(tools.to_vec()),
+                ToolChoice::Required if tools.is_empty() => {
+                    Err("tool_choice \"required\" needs at least one tool in tools".to_string())
+                }
+                ToolChoice::Required => Ok(tools.to_vec()),
+                ToolChoice::Function(name) => {
+                    let named: Vec<ToolDefinition> =
+                        tools.iter().filter(|t| t.function.name == name).cloned().collect();
+                    if named.is_empty() {
+                        Err(format!("tool_choice names function {name:?}, which is not in tools"))
+                    } else {
+                        Ok(named)
+                    }
+                }
+            }
         }
 
         /// Extracts a lossless recursive [`JsonSchemaLookahead`] planner when `response_format`
@@ -2388,7 +2435,7 @@ mod server_impl {
         GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, SharedBlindCache,
     };
     use crate::qwen4_chat::{
-        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget, ToolDefinition,
+        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget,
         compute_mrope_positions, expand_image_pad_tokens,
     };
     use crate::qwen4_tokenizer::{IMAGE_PAD_ID, Qwen4Tokenizer};
@@ -3707,6 +3754,14 @@ mod server_impl {
             write_error_json(stream, 400, "Bad Request", "messages must not be empty").await?;
             return Ok(());
         }
+        let (active_tools, tool_choice) =
+            match req.active_tools().and_then(|tools| Ok((tools, req.tool_choice()?))) {
+                Ok(v) => v,
+                Err(msg) => {
+                    write_error_json(stream, 400, "Bad Request", &msg).await?;
+                    return Ok(());
+                }
+            };
 
         let header_pairs = || req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         // Privacy first: ZDR, cache-write and a malformed cache key are known before any tool
@@ -3737,11 +3792,6 @@ mod server_impl {
         let max_tokens = req.effective_max_tokens();
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
         let stop_sequences = req.stop.clone().map(|s| s.into_vec()).unwrap_or_default();
-        let active_tools: Vec<ToolDefinition> = if req.tools_disabled_by_choice() {
-            Vec::new()
-        } else {
-            req.tools.clone().unwrap_or_default()
-        };
         let tools_json = (!active_tools.is_empty())
             .then(|| serde_json::to_string(&active_tools).expect("serialize tool definitions"));
         let encode_opts = ChatEncodeOptions {
@@ -3749,6 +3799,7 @@ mod server_impl {
             enable_thinking: req.effective_enable_thinking(),
             reasoning_effort: req.effective_reasoning_effort(),
             preserve_thinking: req.effective_preserve_thinking(),
+            tool_choice,
         };
 
         // Chat-template encoding and image URL resolution run off the Tokio reactor and off the
@@ -4015,16 +4066,12 @@ mod server_impl {
                         (tail, Some((finish_reason, summary, queue_wait_us)))
                     }
                     StreamEvent::Error(err_msg) => {
-                        let err_sse = format!(
-                            "data: {}\n\ndata: [DONE]\n\n",
-                            serde_json::json!({ "error": { "message": err_msg } })
-                        );
-                        write_http_chunk(stream, err_sse.as_bytes()).await?;
-                        stream.write_all(b"0\r\n\r\n").await?;
-                        stream.flush().await?;
-                        return Ok(());
+                        return write_sse_error(stream, &err_msg).await;
                     }
                 };
+                if let Some(err) = parsed.tool_call_errors.first() {
+                    return write_sse_error(stream, &invalid_tool_call_message(err)).await;
+                }
                 if !parsed.reasoning_content.is_empty() || !parsed.content.is_empty() {
                     let chunk = StreamChunkPayload {
                         id: completion_id.clone(),
@@ -4156,6 +4203,11 @@ mod server_impl {
                         return Ok(());
                     }
                 };
+                if let Some(err) = parsed.tool_call_errors.first() {
+                    let msg = invalid_tool_call_message(err);
+                    write_error_json(stream, 500, "Internal Server Error", &msg).await?;
+                    return Ok(());
+                }
                 reasoning.push_str(&parsed.reasoning_content);
                 content.push_str(&parsed.content);
                 for tc in parsed.tool_calls {
@@ -4416,6 +4468,21 @@ mod server_impl {
         write_http_chunk(stream, &frame).await
     }
 
+    /// Ends an SSE response with an error event, then the `[DONE]` marker and the final chunk.
+    async fn write_sse_error(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
+        let err_sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({ "error": { "message": message } })
+        );
+        write_http_chunk(stream, err_sse.as_bytes()).await?;
+        stream.write_all(b"0\r\n\r\n").await?;
+        stream.flush().await
+    }
+
+    fn invalid_tool_call_message(err: &str) -> String {
+        format!("the model produced an invalid tool call: {err}")
+    }
+
     async fn write_error_json(
         stream: &mut TcpStream,
         status: u16,
@@ -4649,6 +4716,148 @@ mod server_impl {
     fn find_crlf(buf: &[u8]) -> Option<usize> {
         buf.windows(2).position(|w| w == b"\r\n")
     }
+
+    /// Drives one chat request through the production HTTP/1.1 handler over a local socket, with
+    /// `worker` standing in for the GPU worker.
+    #[cfg(test)]
+    mod area4_http {
+        use super::*;
+
+        async fn chat_over_http(
+            body: serde_json::Value,
+            worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
+        ) -> String {
+            let (job_tx, mut jobs) = mpsc::channel(1);
+            let (telemetry_tx, _telemetry) = mpsc::channel(1);
+            let cache = EngineSessionCaches::new(
+                qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
+                    ram_budget_bytes: 1024,
+                    ssd_dir: None,
+                    max_ttl: Duration::from_secs(60),
+                },
+                1024,
+                1,
+            )
+            .unwrap();
+            let tokenizer = Qwen4Tokenizer::from_in_memory(
+                (0u8..=255).map(|n| (vec![n], i32::from(n))).collect(),
+                HashMap::new(),
+            )
+            .unwrap();
+            let state = Arc::new(AppState {
+                served_model_name: "review".into(),
+                tokenizer: Arc::new(tokenizer),
+                vision_enabled: false,
+                mtp_enabled: false,
+                mtp_steps: 0,
+                ssd_engram_enabled: false,
+                max_seq_len: 4096,
+                max_image_pixels: 1,
+                max_concurrent_slots: 1,
+                url_policy: VisionUrlPolicy::default(),
+                job_tx,
+                telemetry_tx,
+                next_req_id: AtomicU64::new(1),
+                vision_index: Default::default(),
+                run_tombstones: Default::default(),
+                session_caches: Arc::new(std::sync::Mutex::new(cache)),
+                blind_cache: Arc::new(crate::gpu_engine::EngineBlindCache::new(1024, 1)),
+                allow_live_l1_bake: None,
+                extension: Arc::new(crate::extension::DefaultRequestExtension),
+            });
+            let readiness = Arc::new(ServerReadiness::new());
+            readiness.set_ready(state).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let gpu = tokio::spawn(async move {
+                if let Some(GpuJob::Generate(job)) = jobs.recv().await {
+                    worker(job);
+                }
+            });
+            let server = async {
+                let (s, _) = listener.accept().await.unwrap();
+                handle_connection(s, readiness).await.unwrap();
+            };
+            let client = async {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                let body = body.to_string();
+                let request = format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                s.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let ((), response) = tokio::join!(server, client);
+            gpu.abort();
+            response
+        }
+
+        /// A worker that streams `text` byte by byte, then finishes with `finish_reason`.
+        fn emit(text: &'static str, finish_reason: &'static str) -> impl FnOnce(Box<GenerateJob>) {
+            move |job| {
+                for &b in text.as_bytes() {
+                    job.event_tx.send(StreamEvent::Token(i32::from(b))).ok().unwrap();
+                }
+                let summary = Box::new(GenerateSummary {
+                    finish_reason,
+                    ..GenerateSummary::default()
+                });
+                job.event_tx
+                    .send(StreamEvent::Done { summary, queue_wait_us: 0 })
+                    .ok()
+                    .unwrap();
+            }
+        }
+
+        fn strict_review_request(stream: bool) -> serde_json::Value {
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "Review it"}],
+                "reasoning_effort": "none", "stream": stream,
+                "tools": [{"type": "function", "function": {"name": "submit_review", "strict": true,
+                    "parameters": {"type": "object", "additionalProperties": false,
+                        "properties": {"score": {"type": "integer"}}, "required": ["score"]}}}]
+            })
+        }
+
+        const BAD_CALL: &str = "<tool_call><function=submit_review><parameter=score>three</parameter></function></tool_call>";
+
+        #[tokio::test]
+        async fn area4_named_choice_missing_from_tools_is_a_bad_request() {
+            let mut body = strict_review_request(false);
+            body["tool_choice"] = serde_json::json!({"type": "function", "function": {"name": "lookup"}});
+            let response = chat_over_http(body, |_| panic!("no job may reach the GPU")).await;
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert!(response.contains("lookup"), "{response}");
+        }
+
+        #[tokio::test]
+        async fn area4_invalid_strict_call_is_an_http_error() {
+            let response = chat_over_http(strict_review_request(false), emit(BAD_CALL, "stop")).await;
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert!(response.contains("invalid tool call"), "{response}");
+            assert!(!response.contains("\"tool_calls\""), "{response}");
+        }
+
+        #[tokio::test]
+        async fn area4_invalid_strict_call_sends_a_stream_error() {
+            let response = chat_over_http(strict_review_request(true), emit(BAD_CALL, "stop")).await;
+            assert!(response.contains("\"error\""), "{response}");
+            assert!(!response.contains("\"tool_calls\""), "{response}");
+            assert!(!response.contains("finish_reason\":\"tool_calls"), "{response}");
+        }
+
+        #[tokio::test]
+        async fn area4_valid_strict_call_is_published() {
+            let good = "<tool_call><function=submit_review><parameter=score>7</parameter></function></tool_call>";
+            let response = chat_over_http(strict_review_request(false), emit(good, "stop")).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains(r#""arguments":"{\"score\":7}""#), "{response}");
+            assert!(response.contains(r#""finish_reason":"tool_calls""#), "{response}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4719,7 +4928,8 @@ mod tests {
         assert_eq!(req.model.as_deref(), Some("Qwen4-35B-A3B-NVFP4"));
         assert_eq!(req.messages.len(), 1);
         assert_eq!(req.tools.as_ref().map(Vec::len), Some(1));
-        assert!(req.tools_disabled_by_choice());
+        assert_eq!(req.tool_choice(), Ok(crate::qwen4_chat::ToolChoice::None));
+        assert!(req.active_tools().unwrap().is_empty());
         assert!(req.stream);
         assert!(req.stream_options.as_ref().is_some_and(|o| o.include_usage));
         assert_eq!(req.effective_max_tokens(), 256);
@@ -5089,6 +5299,7 @@ mod tests {
                 enable_thinking: Some(true),
                 reasoning_effort: Some("low".to_string()),
                 preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
             },
         )
         .expect("encode text chat");
@@ -5122,6 +5333,7 @@ mod tests {
                 enable_thinking: Some(true),
                 reasoning_effort: Some("low".to_string()),
                 preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
             },
         )
         .expect("encode multimodal chat");
@@ -5155,6 +5367,7 @@ mod tests {
                 enable_thinking: Some(false),
                 reasoning_effort: None,
                 preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
             },
         )
         .expect("encode off chat")
@@ -5176,6 +5389,7 @@ mod tests {
                 enable_thinking: None,
                 reasoning_effort: None,
                 preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
             },
         )
         .expect("encode high chat")
@@ -5955,6 +6169,7 @@ mod tests {
             enable_thinking: Some(true),
             reasoning_effort: Some("low".to_string()),
             preserve_thinking: true,
+            tool_choice: crate::qwen4_chat::ToolChoice::Auto,
         };
 
         // What `bake_perence_states.sh --with-tools DIR` expects on disk: system + tools rendered.
@@ -6102,6 +6317,148 @@ mod tests {
         .expect("tool definitions")
     }
 
+    /// Feeds `ids` through the consumer and returns every tool-call error it reported.
+    fn token_stream_tool_call_errors(
+        tok: &crate::qwen4_tokenizer::Qwen4Tokenizer,
+        ids: &[i32],
+        tools: &[crate::qwen4_chat::ToolDefinition],
+        engine_finish_reason: &'static str,
+    ) -> Vec<String> {
+        let mut consumer = super::protocol::TokenStreamConsumer::new(tok, Vec::new(), false, tools);
+        let mut errors = Vec::new();
+        for &id in ids {
+            errors.extend(consumer.push_token(id).0.tool_call_errors);
+        }
+        errors.extend(consumer.finish(engine_finish_reason).0.tool_call_errors);
+        errors
+    }
+
+    fn strict_review_tools() -> Vec<crate::qwen4_chat::ToolDefinition> {
+        serde_json::from_value(serde_json::json!([{"type":"function","function":{
+            "name":"submit_review","strict":true,"parameters":{"type":"object",
+            "additionalProperties":false,"properties":{"score":{"type":"integer"}},
+            "required":["score"]}}}]))
+        .expect("tool definitions")
+    }
+
+    #[test]
+    fn area4_strict_flag_survives_request_parsing() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [], "tools": [{"type":"function","function":{
+                "name":"submit_review","strict":true,"parameters":{"type":"object"}
+            }}]
+        }))
+        .unwrap();
+        let wire = serde_json::to_value(request.tools.unwrap()).unwrap();
+        assert_eq!(wire[0]["function"]["strict"], true);
+    }
+
+    #[test]
+    fn area4_named_choice_only_exposes_the_selected_tool() {
+        let req: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages":[],"tools":[{"type":"function","function":{"name":"lookup"}},
+            {"type":"function","function":{"name":"submit"}}],
+            "tool_choice":{"type":"function","function":{"name":"submit"}}
+        }))
+        .unwrap();
+        let names = req
+            .active_tools()
+            .expect("the named tool is offered")
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["submit"]);
+    }
+
+    #[test]
+    fn area4_tool_choice_that_cannot_be_honored_is_rejected() {
+        let request = |tool_choice: serde_json::Value, tools: serde_json::Value| {
+            serde_json::from_value::<OpenAiChatRequest>(serde_json::json!({
+                "messages": [], "tools": tools, "tool_choice": tool_choice
+            }))
+            .unwrap()
+        };
+        let lookup = serde_json::json!([{"type":"function","function":{"name":"lookup"}}]);
+        let unknown = request(
+            serde_json::json!({"type":"function","function":{"name":"delete_all"}}),
+            lookup.clone(),
+        );
+        let err = unknown.active_tools().expect_err("unknown named tool");
+        assert!(err.contains("delete_all"), "{err}");
+        assert!(request(serde_json::json!("required"), serde_json::json!([])).active_tools().is_err());
+        assert!(request(serde_json::json!("sometimes"), lookup.clone()).active_tools().is_err());
+        assert!(request(serde_json::json!({"type":"function"}), lookup.clone()).active_tools().is_err());
+        assert!(request(serde_json::json!("none"), lookup.clone()).active_tools().unwrap().is_empty());
+        assert_eq!(request(serde_json::json!("required"), lookup).active_tools().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn area4_strict_integer_is_never_published_as_a_string() {
+        let tok = byte_level_test_tokenizer();
+        let tools = strict_review_tools();
+        let ids = tok.tokenize_segment(
+            "<tool_call><function=submit_review><parameter=score>three</parameter></function></tool_call>",
+            true,
+        );
+        let (out, _, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &tools, "stop");
+        for call in out.tool_calls {
+            let args: serde_json::Value = serde_json::from_str(&call.arguments_json).unwrap();
+            assert!(args["score"].is_i64());
+        }
+    }
+
+    #[test]
+    fn area4_invalid_strict_arguments_are_reported_as_an_error() {
+        let tok = byte_level_test_tokenizer();
+        let tools = strict_review_tools();
+        for body in [
+            "<parameter=score>three</parameter>",
+            "<parameter=score>3</parameter><parameter=comment>great</parameter>",
+            "",
+            "<parameter=score>3",
+        ] {
+            let text = format!("<tool_call><function=submit_review>{body}</function></tool_call>");
+            let ids = tok.tokenize_segment(&text, true);
+            let errors = token_stream_tool_call_errors(&tok, &ids, &tools, "stop");
+            assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+        }
+        let ids = tok.tokenize_segment(
+            "<tool_call><function=submit_review><parameter=score>7</parameter></function></tool_call>",
+            true,
+        );
+        assert!(token_stream_tool_call_errors(&tok, &ids, &tools, "stop").is_empty());
+        let (out, reason, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &tools, "stop");
+        assert_eq!(out.tool_calls[0].arguments_json, r#"{"score":7}"#);
+        assert_eq!(reason, "tool_calls");
+    }
+
+    #[test]
+    fn area4_declared_integer_is_not_published_as_a_string_for_lenient_tools() {
+        let tok = byte_level_test_tokenizer();
+        let ids = tok.tokenize_segment(
+            "<tool_call><function=get_weather><parameter=days>three</parameter></function></tool_call>",
+            true,
+        );
+        let (out, _, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &weather_tools(), "stop");
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(token_stream_tool_call_errors(&tok, &ids, &weather_tools(), "stop").len(), 1);
+    }
+
+    #[test]
+    fn area4_call_to_an_unoffered_function_is_reported_instead_of_published() {
+        let tok = byte_level_test_tokenizer();
+        let ids = tok.tokenize_segment(
+            "<tool_call><function=launch_rockets><parameter=count>3</parameter></function></tool_call>",
+            true,
+        );
+        let (out, reason, _) =
+            run_token_stream_consumer(&tok, &ids, vec![], false, &weather_tools(), "stop");
+        assert!(out.tool_calls.is_empty());
+        assert_ne!(reason, "tool_calls");
+        let errors = token_stream_tool_call_errors(&tok, &ids, &weather_tools(), "stop");
+        assert!(errors.iter().any(|e| e.contains("launch_rockets")), "{errors:?}");
+    }
+
     #[test]
     fn wave3a_token_stream_consumer_matches_gpu_thread_pipeline_for_thinking_and_tool_calls() {
         let tok = byte_level_test_tokenizer();
@@ -6231,6 +6588,7 @@ mod tests {
             enable_thinking: live.effective_enable_thinking(),
             reasoning_effort: live.effective_reasoning_effort(),
             preserve_thinking: live.effective_preserve_thinking(),
+            tool_choice: crate::qwen4_chat::ToolChoice::Auto,
         };
         let live_tokens = crate::qwen4_chat::Qwen4ChatEncoder::encode_segments(
             &live.messages,
@@ -6281,6 +6639,7 @@ mod tests {
                 enable_thinking: live.effective_enable_thinking(),
                 reasoning_effort: live.effective_reasoning_effort(),
                 preserve_thinking: live.effective_preserve_thinking(),
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
             };
             Qwen4ChatEncoder::encode_segments(&live.messages, live.tools.as_deref(), &opts)
                 .expect("encode live request")

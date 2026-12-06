@@ -880,8 +880,8 @@ mod protocol {
                         && hdr_run.is_some() =>
                     {
                         Some(RequestContract {
-                            tool: ToolId::Custom(String::new()),
-                            release: String::new(),
+                            tool: ToolId::Custom("generic".to_string()),
+                            release: "1".to_string(),
                             run_id: hdr_run,
                             tenant_id: hdr_tenant,
                             priority: if interactive {
@@ -6356,6 +6356,7 @@ mod tests {
         assert!(adm.cache_read && adm.cache_write);
         assert!(adm.cache_key.is_some());
         let c = adm.contract.as_ref().expect("synthetic blind contract");
+        assert!(!c.tool.as_tool_id().is_empty() && !c.release.is_empty());
         assert_eq!(c.tenant_id.as_deref(), Some("tenant-raw"));
         assert_eq!(c.run_id.as_deref(), Some("run-raw-1"));
         assert_eq!(c.cache_ttl_secs, 120);

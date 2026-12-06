@@ -3292,10 +3292,82 @@ pub fn auto_system_prefix_key(prefix: &[i32]) -> u64 {
         })
 }
 
-/// Whether a request may leave its system prefix pinned for others: it carries a PERENCE
-/// contract that is not ZDR, has a cache lifetime (cache writes on) and is not the final turn.
+/// Whether a request may leave its system prefix pinned for others: it is not ZDR, not blind-key
+/// encrypted, has a positive cache lifetime with cache writes enabled, and is not the final turn.
 pub fn auto_prefix_pin_allowed(ext: &GenerateRequestExt) -> bool {
-    ext.contract.as_ref().is_some_and(|c| !c.zdr && c.cache_ttl_secs > 0) && !ext.final_turn
+    if ext.final_turn || ext.blind_cache_key.is_some() {
+        return false;
+    }
+    if let Some(c) = ext.contract.as_ref() {
+        return !c.zdr && c.cache_ttl_secs > 0;
+    }
+    ext.generic_prefix_cache_write && ext.generic_prefix_cache_ttl_secs.is_some_and(|t| t > 0)
+}
+
+/// Resolves `(tenant_id, ttl_secs, save_allowed)` for the compute-skipping static system-prefix
+/// state cache. Honors strict ZDR, blind-cache isolation, tenant scoping, and `final_turn`, while
+/// allowing non-ZDR generic OpenAI requests to share cached system prompts.
+pub fn resolve_static_prefix_policy(
+    ext: &GenerateRequestExt,
+) -> Option<(Option<&str>, u64, bool)> {
+    if ext.blind_cache_key.is_some() {
+        return None;
+    }
+    if let Some(c) = ext.contract.as_ref() {
+        if !c.zdr && c.cache_ttl_secs > 0 {
+            return Some((
+                c.tenant_id.as_deref(),
+                c.cache_ttl_secs,
+                session_checkpoint_save_allowed(ext),
+            ));
+        }
+        return None;
+    }
+    let ttl = ext.generic_prefix_cache_ttl_secs.filter(|&t| t > 0)?;
+    Some((None, ttl, ext.generic_prefix_cache_write && !ext.final_turn))
+}
+
+/// Static system-prefix state cache capacity: 16 entries on >= 64 GiB unified memory (holds all
+/// active generic/tool system prompts concurrently at ~1.8 GiB total), 4 on discrete GPUs.
+pub fn static_prefix_cache_capacity_for_hw(
+    unified_memory: bool,
+    total_mem_bytes: Option<u64>,
+) -> usize {
+    const MIN_UMA_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+    if unified_memory && total_mem_bytes.is_some_and(|b| b >= MIN_UMA_BYTES) {
+        16
+    } else {
+        4
+    }
+}
+
+/// VRAM vision embedding cache limits `(max_entries, max_bytes)`: larger on unified memory so
+/// high-concurrency multimodal waves (`C = 32`) do not evict queued jobs' cached images.
+pub fn vision_vram_cache_limits(unified_memory: bool) -> (usize, usize) {
+    if unified_memory {
+        (256, 512 * 1024 * 1024)
+    } else {
+        (64, 192 * 1024 * 1024)
+    }
+}
+
+/// Tick-level hysteresis for choosing speculative vs plain decode across the non-hard-vetoed
+/// cohort: enters speculation at >= 60% eligible and stays until < 40% eligible, eliminating
+/// single-slot 50%-boundary flapping when per-slot probes expire independently.
+pub fn choose_tick_spec_mode(
+    spec_eligible: usize,
+    low_acc: usize,
+    last_tick_was_spec: bool,
+) -> bool {
+    let total = spec_eligible + low_acc;
+    if total == 0 || spec_eligible == 0 {
+        return false;
+    }
+    if last_tick_was_spec {
+        spec_eligible * 10 >= total * 4
+    } else {
+        spec_eligible * 10 >= total * 6
+    }
 }
 
 /// The shared-prefix hint of `prompt`'s leading system block (see [`auto_system_prefix_tokens`])
@@ -3350,6 +3422,8 @@ pub struct ConcurrentScheduler {
     chunked_prefill_chunks: u64,
     chunked_prefill_yields: u64,
     chunked_prefill_preemptions: u64,
+    /// Last tick's cohort mode for 60%/40% tick-level speculation hysteresis.
+    last_tick_was_spec: bool,
 }
 
 impl ConcurrentScheduler {
@@ -3383,6 +3457,7 @@ impl ConcurrentScheduler {
             chunked_prefill_chunks: 0,
             chunked_prefill_yields: 0,
             chunked_prefill_preemptions: 0,
+            last_tick_was_spec: true,
         })
     }
 
@@ -3392,6 +3467,11 @@ impl ConcurrentScheduler {
             .telemetry()
             .ssm_slots_total
             .min(qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
+    }
+
+    /// Whether the most recent cohort-eligible concurrent decode tick ran in speculative mode.
+    pub fn last_tick_was_spec(&self) -> bool {
+        self.last_tick_was_spec
     }
 
     /// Admits a request, reserving KV pages for its prompt. Nothing is reserved on failure.
@@ -4952,8 +5032,15 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
                 hard_plain_slots.push(kv_ready_slots[idx]);
             }
         }
-        let spec_eligible_total = part.spec_indices.len() + low_acc_slots.len();
-        if !low_acc_slots.is_empty() && low_acc_slots.len() * 2 >= spec_eligible_total {
+        let spec_mode = choose_tick_spec_mode(
+            part.spec_indices.len(),
+            low_acc_slots.len(),
+            sched.last_tick_was_spec,
+        );
+        if part.spec_indices.len() + low_acc_slots.len() > 0 {
+            sched.last_tick_was_spec = spec_mode;
+        }
+        if !spec_mode {
             for idx in part.spec_indices {
                 plain_slots.push(kv_ready_slots[idx]);
             }
@@ -5483,6 +5570,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
 
 /// Request context that rides alongside [`GenerateInput`] (kept separate so existing
 /// `GenerateInput { .. }` literals keep compiling).
+/// Callback invoked between prefill chunks to check whether a higher-priority request arrived.
+pub type YieldGate<'a> = Option<&'a mut dyn FnMut(usize) -> bool>;
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerateRequestExt {
     pub contract: Option<crate::tool_routing::RequestContract>,
@@ -5503,6 +5593,11 @@ pub struct GenerateRequestExt {
     pub thinking_budget_soft: Option<usize>,
     /// Reasoning tokens after which `</think>` is forced outright.
     pub thinking_budget_hard: Option<usize>,
+    /// Positive cache TTL for non-contract, non-ZDR generic OpenAI requests (enables automatic
+    /// system-prompt prefix reuse without demoting priority to Background).
+    pub generic_prefix_cache_ttl_secs: Option<u64>,
+    /// Whether a non-contract, non-ZDR generic OpenAI request may write/pin its system prefix.
+    pub generic_prefix_cache_write: bool,
 }
 
 /// Tracks a request's open `<think>` block against its thinking budget. It starts open when the
@@ -13003,8 +13098,6 @@ mod cuda_engine {
     const SHORTLIST_MAX_TOKENS: usize = V10_SHORTLIST_MAX_TOKENS;
     const REPLAY_KV_STEP_BYTES: usize = 48 * 128 * 2; // [48, 128] BF16 per layer per log step
     const REPLAY_GB_STEP_BYTES: usize = 64 * 4; // [64] F32 per layer per log step
-    const VISION_VRAM_CACHE_MAX_ENTRIES: usize = 32;
-    const VISION_VRAM_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
     const CUBLASLT_WORKSPACE_BYTES: usize = 16 * 1024 * 1024;
 
     type FnCuMemsetD8Async = unsafe extern "C" fn(u64, u8, usize, *mut c_void) -> c_int;
@@ -28603,6 +28696,7 @@ mod cuda_engine {
 
         fn record_split_spec_tick(&mut self) {
             self.engine.concurrent_spec_stats.record_split_tick();
+            self.engine.ecu_telemetry.record_split_spec_tick();
         }
 
         fn record_spec_kv_veto(&mut self) {
@@ -30147,6 +30241,7 @@ mod cuda_engine {
             let l2_pinned_at_boot = pin_ssm_l2_mb > 0.0 || hc_l2_pinned_at_boot;
             let ecu_telemetry = crate::adaptive_ecu::EcuTelemetryAtomics::new(sched_mode);
             ecu_telemetry.set_l2_persist_active(l2_pinned_at_boot);
+            let unified_memory = hardware_profile.unified_memory;
             let mut engine = Self {
                 config,
                 hardware_profile,
@@ -30199,7 +30294,12 @@ mod cuda_engine {
                 single_yield: None,
                 single_think: None,
                 single_thinking_closures: 0,
-                static_prefix_cache: StaticPrefixStateCache::new(4),
+                static_prefix_cache: StaticPrefixStateCache::new(
+                    super::static_prefix_cache_capacity_for_hw(
+                        unified_memory,
+                        Some(total_vram_bytes as u64),
+                    ),
+                ),
                 static_prefix_hits: 0,
                 bg_prefill: None,
                 scrub_vram_on_release: parse_scrub_vram_env(
@@ -30209,7 +30309,9 @@ mod cuda_engine {
                 decode_step_pinned: None,
                 decode_out_pinned: None,
                 ssd_engram,
-                vision_cache: VecDeque::with_capacity(VISION_VRAM_CACHE_MAX_ENTRIES),
+                vision_cache: VecDeque::with_capacity(
+                    super::vision_vram_cache_limits(unified_memory).0,
+                ),
                 vision_cache_bytes: 0,
                 grammar_vocab: Arc::new(crate::json_grammar::GrammarVocab::from_tokenizer(
                     &tokenizer,
@@ -30865,11 +30967,13 @@ mod cuda_engine {
         }
 
         fn push_vram_vision_entry(&mut self, entry: VisionCacheEntry) {
-            if entry.bytes > VISION_VRAM_CACHE_MAX_BYTES {
+            let (max_entries, max_bytes) =
+                super::vision_vram_cache_limits(self.hardware_profile.unified_memory);
+            if entry.bytes > max_bytes {
                 return;
             }
-            while self.vision_cache.len() >= VISION_VRAM_CACHE_MAX_ENTRIES
-                || self.vision_cache_bytes + entry.bytes > VISION_VRAM_CACHE_MAX_BYTES
+            while self.vision_cache.len() >= max_entries
+                || self.vision_cache_bytes + entry.bytes > max_bytes
             {
                 let Some(evicted) = self.vision_cache.pop_front() else {
                     break;
@@ -31339,12 +31443,7 @@ mod cuda_engine {
             self.backend.make_current()?;
             let session = session_prefix_for(input, ext);
             let now_inst = Instant::now();
-            // Strict contract/tenant/TTL gate matching `auto_prefix_pin_allowed`:
-            // only non-ZDR, non-blind contracts with positive TTL may read/write static prefix cache.
-            let static_prefix_policy = session
-                .as_ref()
-                .filter(|sp| !sp.contract.zdr && sp.blind_key.is_none() && sp.contract.cache_ttl_secs > 0)
-                .map(|sp| (sp.contract.tenant_id.as_deref(), sp.contract.cache_ttl_secs, sp.save));
+            let static_prefix_policy = super::resolve_static_prefix_policy(ext);
 
             // First chunk initializes single-stream state (including L1 / L2 / static system prefix restore).
             if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
@@ -31898,7 +31997,7 @@ mod cuda_engine {
         /// allocation and CUDA pageable staging-buffer synchronization).
         fn upload_grammar_masks(
             &mut self,
-            row_masks: Vec<Vec<u32>>,
+            row_masks: &[Vec<u32>],
             stream: *mut c_void,
         ) -> Result<(u64, usize)> {
             let b = row_masks.len();
@@ -31922,7 +32021,7 @@ mod cuda_engine {
             let pinned = self.vocab_mask_pinned.as_mut().expect("allocated");
             let dst = &mut pinned.as_mut_slice()[..byte_len];
             let mut off = 0usize;
-            for m in &row_masks {
+            for m in row_masks {
                 for &w in m {
                     dst[off..off + 4].copy_from_slice(&w.to_le_bytes());
                     off += 4;
@@ -32147,6 +32246,7 @@ mod cuda_engine {
             k: usize,
             slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
         ) -> ConcurrentSpecPartition {
+            let t_plan = Instant::now();
             let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
                 && self.kernels.dflash2_kernels().is_some()
                 && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
@@ -32225,6 +32325,8 @@ mod cuda_engine {
                 }
                 part.spec_indices = kept;
             }
+            self.ecu_telemetry
+                .record_plan_ns(t_plan.elapsed().as_nanos() as u64);
             part
         }
 
@@ -33458,7 +33560,7 @@ mod cuda_engine {
                                     }
                                 }
                             }
-                            verify_grammar_mask = Some(self.upload_grammar_masks(row_masks, stream)?);
+                            verify_grammar_mask = Some(self.upload_grammar_masks(&row_masks, stream)?);
                         }
                         let Some(spec) = pool.spec.as_ref() else {
                             bail!("concurrent speculative step without a speculative pool");
@@ -33853,7 +33955,7 @@ mod cuda_engine {
                     .collect()
             });
             let gpu_mask = if let Some(ref masks) = row_masks {
-                Some(self.upload_grammar_masks(masks.clone(), stream)?)
+                Some(self.upload_grammar_masks(masks, stream)?)
             } else {
                 None
             };
@@ -39155,7 +39257,7 @@ mod cuda_engine {
                 tool_grammar.as_ref(),
                 session.as_ref(),
                 &vision_keys,
-                (turn_start, force_dflash2_prefill, yield_gate),
+                (turn_start, force_dflash2_prefill, yield_gate, ext),
                 |tok| {
                     emit_ns.push(turn_start.elapsed().as_nanos() as u64);
                     generated.push(tok);
@@ -39261,10 +39363,11 @@ mod cuda_engine {
             tool_grammar: Option<&crate::tool_routing::ToolCallGrammarDrafter>,
             session: Option<&SessionPrefix<'_>>,
             vision_keys: &[VramVisionKey],
-            (turn_start, force_dflash2_prefill, mut yield_gate): (
+            (turn_start, force_dflash2_prefill, mut yield_gate, ext): (
                 Instant,
                 bool,
-                Option<&mut dyn FnMut(usize) -> bool>,
+                super::YieldGate<'_>,
+                &GenerateRequestExt,
             ),
             mut on_token: F,
         ) -> Result<GenerateSummary>
@@ -39361,24 +39464,12 @@ mod cuda_engine {
                         let bytes = input.images[img_idx].num_merged_tokens * HIDDEN_SIZE * 4;
                         let arc_dev = Arc::new(batched_dev);
                         let (h, grid_thw) = img_keys[img_idx].clone();
-                        if bytes <= VISION_VRAM_CACHE_MAX_BYTES {
-                            while self.vision_cache.len() >= VISION_VRAM_CACHE_MAX_ENTRIES
-                                || self.vision_cache_bytes + bytes > VISION_VRAM_CACHE_MAX_BYTES
-                            {
-                                let Some(evicted) = self.vision_cache.pop_front() else {
-                                    break;
-                                };
-                                self.vision_cache_bytes =
-                                    self.vision_cache_bytes.saturating_sub(evicted.bytes);
-                            }
-                            self.vision_cache_bytes += bytes;
-                            self.vision_cache.push_back(VisionCacheEntry {
-                                key: h.clone(),
-                                grid_thw,
-                                embeds_dev: Arc::clone(&arc_dev),
-                                bytes,
-                            });
-                        }
+                        self.push_vram_vision_entry(VisionCacheEntry {
+                            key: h.clone(),
+                            grid_thw,
+                            embeds_dev: Arc::clone(&arc_dev),
+                            bytes,
+                        });
                         miss_devs.push((arc_dev, bytes));
                     } else {
                         let mut byte_off = 0usize;
@@ -39397,24 +39488,12 @@ mod cuda_engine {
                             byte_off += bytes;
                             let arc_dev = Arc::new(per_img_dev);
                             let (h, grid_thw) = img_keys[img_idx].clone();
-                            if bytes <= VISION_VRAM_CACHE_MAX_BYTES {
-                                while self.vision_cache.len() >= VISION_VRAM_CACHE_MAX_ENTRIES
-                                    || self.vision_cache_bytes + bytes > VISION_VRAM_CACHE_MAX_BYTES
-                                {
-                                    let Some(evicted) = self.vision_cache.pop_front() else {
-                                        break;
-                                    };
-                                    self.vision_cache_bytes =
-                                        self.vision_cache_bytes.saturating_sub(evicted.bytes);
-                                }
-                                self.vision_cache_bytes += bytes;
-                                self.vision_cache.push_back(VisionCacheEntry {
-                                    key: h.clone(),
-                                    grid_thw,
-                                    embeds_dev: Arc::clone(&arc_dev),
-                                    bytes,
-                                });
-                            }
+                            self.push_vram_vision_entry(VisionCacheEntry {
+                                key: h.clone(),
+                                grid_thw,
+                                embeds_dev: Arc::clone(&arc_dev),
+                                bytes,
+                            });
                             miss_devs.push((arc_dev, bytes));
                         }
                         // Keep `batched_dev` alive until after prefill completes on this same stream
@@ -39513,11 +39592,7 @@ mod cuda_engine {
             let session_state =
                 session.and_then(|sp| self.lookup_session_state(sp, &input.prompt_tokens, &compat_ctx));
             let now_inst = Instant::now();
-            // Strict contract/tenant/TTL gate matching `auto_prefix_pin_allowed`:
-            // only non-ZDR, non-blind contracts with positive TTL may read/write static prefix cache.
-            let static_prefix_policy = session
-                .filter(|sp| !sp.contract.zdr && sp.blind_key.is_none() && sp.contract.cache_ttl_secs > 0)
-                .map(|sp| (sp.contract.tenant_id.as_deref(), sp.contract.cache_ttl_secs, sp.save));
+            let static_prefix_policy = super::resolve_static_prefix_policy(ext);
             let static_prefix_depth = static_prefix_policy.and_then(|_| {
                 let role = self.tokenizer.tokenize_segment("system", false);
                 auto_system_prefix_tokens(&input.prompt_tokens, &role)
@@ -55027,6 +55102,92 @@ mod tests {
         // Explicit override always wins on both topologies.
         assert_eq!(select_adaptive_spec_k_for_hw(&[7; 32], 4096, 32, 16, Some(3), true), 3);
         assert_eq!(select_adaptive_spec_k_for_hw(&[7; 16], 4096, 16, 16, Some(8), true), 8);
+    }
+
+    #[test]
+    fn v8_generic_non_zdr_prefix_cache_enabled_and_zdr_strictly_blocked() {
+        let generic_ok = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(1800),
+            generic_prefix_cache_write: true,
+            ..Default::default()
+        };
+        assert!(auto_prefix_pin_allowed(&generic_ok));
+        assert_eq!(
+            resolve_static_prefix_policy(&generic_ok),
+            Some((None, 1800, true))
+        );
+        // Generic request without contract MUST stay Interactive (never demoted to Background).
+        let generic_job = ConcurrentJob {
+            job_id: 1,
+            input: GenerateInput {
+                prompt_tokens: vec![1, 2],
+                pos_t: vec![0, 1],
+                pos_h: vec![0, 1],
+                pos_w: vec![0, 1],
+                images: Vec::new(),
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                json_lookahead: None,
+                json_schema: None,
+                tool_hint: None,
+            },
+            ext: generic_ok.clone(),
+            on_token: Box::new(|_, _| true),
+            on_done: Box::new(|_| {}),
+        };
+        assert_eq!(
+            concurrent_job_priority(&generic_job),
+            qwen4_cache::paged_slot_pool::SlotPriority::Interactive
+        );
+
+        // ZDR / no-cache generic request strictly blocked.
+        let generic_zdr = GenerateRequestExt::default();
+        assert!(!auto_prefix_pin_allowed(&generic_zdr));
+        assert_eq!(resolve_static_prefix_policy(&generic_zdr), None);
+
+        // Final turn allows cache read, never writes/pins.
+        let generic_final = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(1800),
+            generic_prefix_cache_write: true,
+            final_turn: true,
+            ..Default::default()
+        };
+        assert!(!auto_prefix_pin_allowed(&generic_final));
+        assert_eq!(
+            resolve_static_prefix_policy(&generic_final),
+            Some((None, 1800, false))
+        );
+
+        // UMA >= 64 GiB scales static prefix cache to 16 entries and VRAM vision cache to 256 / 512 MiB.
+        let gib = 1024 * 1024 * 1024u64;
+        assert_eq!(static_prefix_cache_capacity_for_hw(true, Some(128 * gib)), 16);
+        assert_eq!(static_prefix_cache_capacity_for_hw(true, Some(32 * gib)), 4);
+        assert_eq!(static_prefix_cache_capacity_for_hw(false, Some(128 * gib)), 4);
+        assert_eq!(vision_vram_cache_limits(true), (256, 512 * 1024 * 1024));
+        assert_eq!(vision_vram_cache_limits(false), (64, 192 * 1024 * 1024));
+    }
+
+    #[test]
+    fn v8_tick_mode_hysteresis_prevents_50pct_boundary_flapping() {
+        // Oscillating 15..17 eligible slots out of 32 must produce ZERO switches in either state.
+        let mut mode = false;
+        let mut switches = 0usize;
+        for eligible in [15usize, 16, 17, 16, 15, 17, 16, 15, 17, 16] {
+            let next = choose_tick_spec_mode(eligible, 32 - eligible, mode);
+            if next != mode {
+                switches += 1;
+                mode = next;
+            }
+        }
+        assert_eq!(switches, 0, "must not flap in [40%, 60%) hysteresis band");
+        assert!(!mode);
+
+        // Enters spec cleanly at >= 60% (20/32) and holds through 50% (16/32).
+        assert!(choose_tick_spec_mode(20, 12, false));
+        assert!(choose_tick_spec_mode(16, 16, true));
+        assert!(choose_tick_spec_mode(13, 19, true));
+        // Exits to plain cleanly below 40% (12/32 = 37.5%).
+        assert!(!choose_tick_spec_mode(12, 20, true));
     }
 
     #[test]

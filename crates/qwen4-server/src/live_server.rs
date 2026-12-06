@@ -2681,6 +2681,9 @@ mod server_impl {
         let worker_handle = std::thread::Builder::new()
             .name("qwen4-gpu-worker".to_string())
             .spawn(move || {
+                if let Some(p_cpu) = crate::adaptive_ecu::pin_current_thread_to_p_core() {
+                    info!(cpu = p_cpu, "pinned GPU worker thread to high-frequency P-core");
+                }
                 run_gpu_worker(
                     engine_cfg,
                     max_concurrent_slots_override,
@@ -3904,6 +3907,18 @@ mod server_impl {
                 final_turn: admission.final_turn,
                 thinking_budget_soft: resolved_thinking_budget.map(|b| b.soft_tokens),
                 thinking_budget_hard: resolved_thinking_budget.map(|b| b.hard_tokens),
+                generic_prefix_cache_ttl_secs: (admission.contract.is_none()
+                    && admission.cache_read
+                    && admission.cache_key.is_none())
+                .then(|| {
+                    admission
+                        .cache_ttl()
+                        .map(|d| d.as_secs())
+                        .unwrap_or(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS)
+                }),
+                generic_prefix_cache_write: admission.contract.is_none()
+                    && admission.cache_write
+                    && admission.cache_key.is_none(),
             },
             enqueued_at: Instant::now(),
             event_tx,

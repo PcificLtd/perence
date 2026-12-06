@@ -817,6 +817,66 @@ impl EcuSupervisor {
     }
 }
 
+/// Identifies max-frequency performance CPU IDs (`P-cores`) on hybrid big.LITTLE / P+E CPUs
+/// (such as GB10 Spark's 10x Cortex-X925 @ 3.90 GHz + 10x Cortex-A725 @ 2.81 GHz).
+/// Returns an empty list on homogeneous CPUs where every core has the same max frequency so no
+/// artificial pinning override is applied.
+pub fn detect_performance_cpu_ids(max_khz_per_cpu: &[(usize, u64)]) -> Vec<usize> {
+    let Some(max_khz) = max_khz_per_cpu.iter().map(|&(_, f)| f).max() else {
+        return Vec::new();
+    };
+    let Some(min_khz) = max_khz_per_cpu.iter().map(|&(_, f)| f).min() else {
+        return Vec::new();
+    };
+    if max_khz == 0 || max_khz.saturating_sub(min_khz) * 10 < max_khz {
+        return Vec::new();
+    }
+    let threshold = max_khz.saturating_mul(95) / 100;
+    let mut p_cores: Vec<usize> = max_khz_per_cpu
+        .iter()
+        .filter(|&&(_, f)| f >= threshold)
+        .map(|&(cpu, _)| cpu)
+        .collect();
+    p_cores.sort_unstable();
+    p_cores
+}
+
+/// Reads Linux `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq` and pins the calling
+/// thread to the first detected max-frequency performance core on hybrid CPUs (e.g. GB10 X925
+/// P-core). Returns `Some(cpu_id)` when pinned, or `None` on homogeneous/non-Linux hosts.
+pub fn pin_current_thread_to_p_core() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut freqs = Vec::new();
+        for cpu in 0..256usize {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(khz) = raw.trim().parse::<u64>()
+            {
+                freqs.push((cpu, khz));
+            }
+        }
+        let p_cores = detect_performance_cpu_ids(&freqs);
+        let &target_cpu = p_cores.first()?;
+        if target_cpu >= 1024 {
+            return None;
+        }
+        let mut mask = [0u64; 16];
+        mask[target_cpu / 64] |= 1u64 << (target_cpu % 64);
+        unsafe extern "C" {
+            fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
+        }
+        // SAFETY: `mask` is a valid 1024-bit Linux `cpu_set_t` array (`128` bytes), `pid = 0`
+        // refers to the calling thread.
+        let rc = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
+        if rc == 0 { Some(target_cpu) } else { None }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Lock-free scheduler transition and cache-window counters exposed via `GET /debug/ecu`
 /// with zero GPU synchronization or worker queue stalls.
 #[derive(Debug)]
@@ -827,6 +887,8 @@ pub struct EcuTelemetryAtomics {
     plain_steps: AtomicU64,
     spec_rounds: AtomicU64,
     spec_mode_switches: AtomicU64,
+    split_spec_ticks: AtomicU64,
+    ecu_plan_ns_ema: AtomicU64,
     active_v25_splits: AtomicU64,
     active_spec_k: AtomicU64,
     l2_persist_active: AtomicBool,
@@ -846,6 +908,8 @@ pub struct EcuTelemetrySnapshot {
     pub plain_steps: u64,
     pub spec_rounds: u64,
     pub spec_mode_switches: u64,
+    pub split_spec_ticks: u64,
+    pub ecu_plan_ns_ema: u64,
     pub active_v25_splits: u64,
     pub active_spec_k: u64,
     pub l2_persist_active: bool,
@@ -862,6 +926,8 @@ impl EcuTelemetryAtomics {
             plain_steps: AtomicU64::new(0),
             spec_rounds: AtomicU64::new(0),
             spec_mode_switches: AtomicU64::new(0),
+            split_spec_ticks: AtomicU64::new(0),
+            ecu_plan_ns_ema: AtomicU64::new(0),
             active_v25_splits: AtomicU64::new(0),
             active_spec_k: AtomicU64::new(0),
             l2_persist_active: AtomicBool::new(false),
@@ -869,6 +935,16 @@ impl EcuTelemetryAtomics {
             l2_persist_restores: AtomicU64::new(0),
             engram_pressure_trims: AtomicU64::new(0),
         }
+    }
+
+    pub fn record_split_spec_tick(&self) {
+        self.split_spec_ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_plan_ns(&self, ns: u64) {
+        let prev = self.ecu_plan_ns_ema.load(Ordering::Relaxed);
+        let next = if prev == 0 { ns } else { (prev * 3 + ns) / 4 };
+        self.ecu_plan_ns_ema.store(next, Ordering::Relaxed);
     }
 
     pub fn record_concurrent_step(&self, is_spec: bool, v25_splits: usize, spec_k: usize) {
@@ -919,6 +995,8 @@ impl EcuTelemetryAtomics {
             plain_steps: self.plain_steps.load(Ordering::Relaxed),
             spec_rounds: self.spec_rounds.load(Ordering::Relaxed),
             spec_mode_switches: self.spec_mode_switches.load(Ordering::Relaxed),
+            split_spec_ticks: self.split_spec_ticks.load(Ordering::Relaxed),
+            ecu_plan_ns_ema: self.ecu_plan_ns_ema.load(Ordering::Relaxed),
             active_v25_splits: self.active_v25_splits.load(Ordering::Relaxed),
             active_spec_k: self.active_spec_k.load(Ordering::Relaxed),
             l2_persist_active: self.l2_persist_active.load(Ordering::Relaxed),
@@ -1197,5 +1275,39 @@ mod tests {
         assert_eq!(snap.engram_pressure_trims, 1);
         assert_eq!(snap.pressure_transitions, 0);
         assert_eq!(snap.pressure_state, "green");
+    }
+
+    #[test]
+    fn v8_detect_performance_cpu_ids_splits_gb10_x925_p_cores_from_a725_e_cores() {
+        // Exact GB10 Spark topology: CPUs 0..5, 10..15 = 2808 MHz (A725), 5..10, 15..20 = 3900 MHz (X925).
+        let mut gb10_cpus = Vec::new();
+        for cpu in 0..20usize {
+            let mhz = if (5..10).contains(&cpu) || (15..20).contains(&cpu) {
+                3_900_000u64
+            } else {
+                2_808_000u64
+            };
+            gb10_cpus.push((cpu, mhz));
+        }
+        assert_eq!(
+            detect_performance_cpu_ids(&gb10_cpus),
+            vec![5, 6, 7, 8, 9, 15, 16, 17, 18, 19]
+        );
+        // Homogeneous CPU (all equal frequency): returns empty (no pinning override needed).
+        let hom: Vec<(usize, u64)> = (0..16).map(|c| (c, 4_500_000)).collect();
+        assert!(detect_performance_cpu_ids(&hom).is_empty());
+    }
+
+    #[test]
+    fn v8_ecu_telemetry_tracks_plan_ns_ema_and_split_spec_ticks() {
+        let tel = EcuTelemetryAtomics::new(SchedMode::EcuAdaptive);
+        tel.record_plan_ns(400);
+        tel.record_plan_ns(800);
+        tel.record_split_spec_tick();
+        tel.record_split_spec_tick();
+        let sup = EcuSupervisor::start(false, 8 * 1024 * 1024 * 1024);
+        let snap = tel.snapshot(&sup);
+        assert_eq!(snap.split_spec_ticks, 2);
+        assert!(snap.ecu_plan_ns_ema >= 400 && snap.ecu_plan_ns_ema <= 800, "got {}", snap.ecu_plan_ns_ema);
     }
 }

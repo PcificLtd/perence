@@ -6355,6 +6355,18 @@ pub fn cublaslt_pad_fits(b_gemm: usize, n: usize) -> bool {
     b_gemm <= 16 && n <= CUBLASLT_PAD_Y_MAX_N
 }
 
+/// `true` when `try_launch_cublaslt_nvfp4` must stage into the 16-row `cublaslt_pad_y` buffer
+/// instead of writing all `b_gemm` rows directly into `y_ptr`.
+///
+/// Every `ScratchGpu` dense projection output (`n <= CUBLASLT_PAD_Y_MAX_N`) is allocated for
+/// `max_scratch_b` rows (`>= b_gemm`), so batches `b >= 16` can write directly into `y_ptr`
+/// (matching `launch_dense_with_nvfp4_prequant`), preventing non-power-of-2 concurrent verify
+/// batches (e.g. `b = 120`, `b = 248`) and tail prefill chunks from silently falling back to
+/// serial 8-row GEMV launches.
+pub fn cublaslt_dense_needs_pad_buffer(b: i32, b_gemm: i32, n: i32) -> bool {
+    cublaslt_y_needs_pad(b, b_gemm) && (b < 16 || n as usize > CUBLASLT_PAD_Y_MAX_N)
+}
+
 /// Where one speculative round's drafts come from when DFlash2 is loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dflash2RoundKind {
@@ -9014,7 +9026,8 @@ mod cuda_engine {
         V15_DFLASH2_CAPTURE_TAP, V15_DFLASH2_EMBED_BLOCK, V15_DFLASH2_GEMV_B8,
         V15_DFLASH2_GROUPED_CONV, V15_DFLASH2_QK_NORM_ROPE_KV, V15_DFLASH2_RMSNORM,
         V15_DFLASH2_SELECTOR_WALK, V15_DFLASH2_SWIGLU, V15_MOE_DOWN_EXPERT_MAJOR,
-        V15_MOE_GATE_UP_EXPERT_MAJOR, V15KernelsLoaded, cublaslt_pad_fits, cublaslt_y_needs_pad,
+        V15_MOE_GATE_UP_EXPERT_MAJOR, V15KernelsLoaded, cublaslt_dense_needs_pad_buffer,
+        cublaslt_pad_fits,
         dflash2_draft_count, dflash2_gemv_chunks, dflash2_ingest_range, dflash2_profile_fields,
         dflash2_ring_kv_bytes, dflash2_tap_index_for_layer, dflash2_taps_bytes,
         parse_cublaslt_min_b_env, parse_dflash2_draft_len_env, plan_dflash2_layout,
@@ -15847,7 +15860,7 @@ mod cuda_engine {
             return Ok(false);
         };
         let b_gemm = cublaslt_nvfp4_bucket_m(b);
-        let padded = cublaslt_y_needs_pad(b, b_gemm);
+        let padded = cublaslt_dense_needs_pad_buffer(b, b_gemm, *n);
         if b_gemm > ctx.max_scratch_b
             || (padded
                 && (ctx.cublaslt_pad_y == 0
@@ -41063,6 +41076,19 @@ mod tests {
         assert!(!cublaslt_pad_fits(16, CUBLASLT_PAD_Y_MAX_N + 16));
         assert!(!cublaslt_pad_fits(32, 1024));
         assert_eq!(CUBLASLT_PAD_Y_BYTES, 16 * CUBLASLT_PAD_Y_MAX_N * 4);
+        // Non-bucket dense batches >= 16 (e.g., C=15*8=120, C=31*8=248, tail prefill 385) must
+        // write straight into ScratchGpu without falling back to serial 8-row GEMVs.
+        for b in [16, 24, 48, 120, 248, 360, 385, 1023, 1536, 2048] {
+            let b_gemm = cublaslt_nvfp4_bucket_m(b);
+            for n in [256, 512, 1024, 2048, 4096, 8192] {
+                assert!(
+                    !cublaslt_dense_needs_pad_buffer(b, b_gemm, n),
+                    "b={b} (b_gemm={b_gemm}), n={n} must not demand the 16-row pad buffer"
+                );
+            }
+        }
+        assert!(cublaslt_dense_needs_pad_buffer(8, 16, 2048));
+        assert!(cublaslt_dense_needs_pad_buffer(120, 128, 248_320));
     }
 
     #[test]

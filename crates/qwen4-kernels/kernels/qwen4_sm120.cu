@@ -20487,3 +20487,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 // Wave 2 (V26): Native Blackwell W4A4 NVFP4 Prefill MoE + QSA Sparse Indexer
 // ============================================================================
 #include "qwen4_sm120_prefill_v26.cuh"
+
+// ============================================================================
+// Wave 3 (V27): Fused NVFP4 TC lm_head Top-32 + 16-Token TC Chunked GDN Prefill
+// ============================================================================
+#include "qwen4_sm120_v27_lmhead_gdn.cuh"

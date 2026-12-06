@@ -899,8 +899,8 @@ mod protocol {
                 }
             } else {
                 let mut c = contract.unwrap_or_else(|| RequestContract {
-                    tool: ToolId::Custom(String::new()),
-                    release: String::new(),
+                    tool: ToolId::Custom("generic".to_string()),
+                    release: "1".to_string(),
                     run_id: hdr_run,
                     tenant_id: hdr_tenant,
                     priority: RequestPriority::Interactive,
@@ -6562,6 +6562,23 @@ mod tests {
         assert_eq!(c.run_id.as_deref(), Some("run-raw-1"));
         assert_eq!(c.cache_ttl_secs, 120);
         assert!(!c.zdr);
+
+        // A read-only follow-up (`x-perence-cache-write: false`) without a tool header must bind
+        // the exact same synthetic `(tool, release)` AAD so it opens the blind checkpoint sealed above.
+        let read_only_headers = [
+            ("x-perence-tenant-id", "tenant-raw"),
+            ("x-perence-run-id", "run-raw-1"),
+            ("x-perence-cache-key", key_b64),
+            ("x-perence-cache-ttl-sec", "120"),
+            ("x-perence-cache-write", "false"),
+            ("x-perence-zdr", "false"),
+        ];
+        let env_ro = crate::protocol::parse_request_envelope(read_only_headers, body);
+        let adm_ro = crate::protocol::EngineAdmission::new(env_ro, read_only_headers, |_, _| false);
+        assert!(adm_ro.cache_read && !adm_ro.cache_write);
+        let c_ro = adm_ro.contract.as_ref().expect("read-only synthetic blind contract");
+        assert_eq!(c_ro.tool, c.tool);
+        assert_eq!(c_ro.release, c.release);
 
         // Once tombstoned, the exact same untooled headers must be served as ZDR.
         let env2 = crate::protocol::parse_request_envelope(headers, body);

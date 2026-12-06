@@ -2435,7 +2435,7 @@ mod server_impl {
         GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, SharedBlindCache,
     };
     use crate::qwen4_chat::{
-        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget,
+        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget, ToolDefinition,
         compute_mrope_positions, expand_image_pad_tokens,
     };
     use crate::qwen4_tokenizer::{IMAGE_PAD_ID, Qwen4Tokenizer};
@@ -3774,6 +3774,10 @@ mod server_impl {
         let tool_hint = req.resolve_tool_hint_with_ext(header_pairs(), &*state.extension);
         let json_lookahead = req.json_schema_lookahead_with_ext(&*state.extension);
         let json_schema = super::protocol::extract_response_format_schema(req.response_format.as_ref());
+        // A grammar-constrained JSON answer cannot be a tool call, so any `<tool_call>` text in it
+        // is part of the JSON and must reach the client unchanged.
+        let response_tools: &[ToolDefinition] =
+            if json_schema.is_some() { &[] } else { &active_tools };
         let header_thinking_budget =
             match parse_thinking_budget_header_with_ext(header_pairs(), &*state.extension) {
             Ok(budget) => budget,
@@ -3953,7 +3957,7 @@ mod server_impl {
             Arc::clone(&state.tokenizer),
             stop_sequences,
             effective_effort != ReasoningEffort::Off,
-            &active_tools,
+            response_tools,
         );
         let job = GpuJob::Generate(Box::new(GenerateJob {
             input: gen_input,
@@ -4822,6 +4826,16 @@ mod server_impl {
             })
         }
 
+        /// Concatenates every `delta.content` in an SSE response.
+        fn sse_content(response: &str) -> String {
+            response
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                .filter_map(|v| v["choices"][0]["delta"]["content"].as_str().map(str::to_string))
+                .collect()
+        }
+
         const BAD_CALL: &str = "<tool_call><function=submit_review><parameter=score>three</parameter></function></tool_call>";
 
         #[tokio::test]
@@ -4847,6 +4861,31 @@ mod server_impl {
             assert!(response.contains("\"error\""), "{response}");
             assert!(!response.contains("\"tool_calls\""), "{response}");
             assert!(!response.contains("finish_reason\":\"tool_calls"), "{response}");
+        }
+
+        #[tokio::test]
+        async fn area4_strict_json_answer_keeps_literal_tool_markup_with_tools_offered() {
+            let json = r#"{"example":"<tool_call><function=submit_review></function></tool_call>"}"#;
+            let mut body = strict_review_request(false);
+            body["response_format"] = serde_json::json!({"type": "json_object"});
+            let response = chat_over_http(body, emit(json, "stop")).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let payload: serde_json::Value =
+                serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(payload["choices"][0]["message"]["content"], json);
+            assert!(payload["choices"][0]["message"].get("tool_calls").is_none());
+            assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+        }
+
+        #[tokio::test]
+        async fn area4_tool_choice_none_streams_tool_markup_as_content() {
+            let text = "<tool_call><function=submit_review><parameter=score>7</parameter></function></tool_call>";
+            let mut body = strict_review_request(true);
+            body["tool_choice"] = serde_json::json!("none");
+            let response = chat_over_http(body, emit(text, "stop")).await;
+            assert!(!response.contains("\"tool_calls\""), "{response}");
+            assert!(response.contains("finish_reason\":\"stop"), "{response}");
+            assert_eq!(sse_content(&response), text);
         }
 
         #[tokio::test]
@@ -6339,6 +6378,27 @@ mod tests {
             "additionalProperties":false,"properties":{"score":{"type":"integer"}},
             "required":["score"]}}}]))
         .expect("tool definitions")
+    }
+
+    #[test]
+    fn area4_json_with_literal_tool_markup_round_trips() {
+        let tok = byte_level_test_tokenizer();
+        let json = r#"{"example":"<tool_call> is the opening tag"}"#;
+        let ids = tok.tokenize_segment(json, false);
+        let (out, reason, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &[], "stop");
+        assert_eq!(out.content, json);
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(reason, "stop");
+    }
+
+    #[test]
+    fn area4_disabled_tools_do_not_emit_actions() {
+        let tok = byte_level_test_tokenizer();
+        let text = "<tool_call><function=get_weather></function></tool_call>";
+        let ids = tok.tokenize_segment(text, true);
+        let (out, reason, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &[], "stop");
+        assert!(out.tool_calls.is_empty());
+        assert_ne!(reason, "tool_calls");
     }
 
     #[test]

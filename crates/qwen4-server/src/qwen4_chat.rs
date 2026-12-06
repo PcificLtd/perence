@@ -1156,7 +1156,8 @@ impl Qwen4ResponseStreamParser {
         }
     }
 
-    /// Attach the request's offered OpenAI tools. XML parameter values are coerced according to
+    /// Attach the request's offered OpenAI tools; `<tool_call>` markup is extracted only when at
+    /// least one function is offered, otherwise it stays ordinary content. XML parameter values are coerced according to
     /// each parameter's JSON Schema type (keeping `"type": "string"` raw while parsing numbers,
     /// booleans, arrays, objects, and null via `serde_json`); a call to any other function, or
     /// with arguments that do not fit, is reported in `tool_call_errors` instead of published.
@@ -1219,6 +1220,12 @@ impl Qwen4ResponseStreamParser {
                     break;
                 }
                 StreamParserState::InContent => {
+                    // With no function offered, `<tool_call>` is ordinary text the model wrote.
+                    if self.tools.is_empty() {
+                        out.content.push_str(&self.buf);
+                        self.buf.clear();
+                        break;
+                    }
                     if let Some(open_idx) = self.buf.find(TOOL_CALL_OPEN) {
                         out.content.push_str(&self.buf[..open_idx]);
                         self.buf.drain(..open_idx + TOOL_CALL_OPEN.len());
@@ -1296,16 +1303,12 @@ impl Qwen4ResponseStreamParser {
             return Err(invalid("tool call names no function".to_string()));
         }
 
-        // Without offered tools there is nothing to check the call against.
-        let offered = if self.tools.is_empty() {
-            None
-        } else {
-            Some(self.tools.get(&name).ok_or_else(|| {
-                invalid(format!("model called function {name:?}, which the request did not offer"))
-            })?)
-        };
+        let offered = self.tools.get(&name).ok_or_else(|| {
+            invalid(format!("model called function {name:?}, which the request did not offer"))
+        })?;
         let props_schema = offered
-            .and_then(|t| t.parameters.as_ref())
+            .parameters
+            .as_ref()
             .and_then(|s| s.get("properties"))
             .and_then(Value::as_object);
 
@@ -1328,7 +1331,7 @@ impl Qwen4ResponseStreamParser {
         }
 
         let arguments = Value::Object(args_map);
-        if let Some(schema) = offered.and_then(|t| t.strict_schema.as_ref()) {
+        if let Some(schema) = offered.strict_schema.as_ref() {
             let bytes = serde_json::to_vec(&arguments).unwrap_or_default();
             let mut grammar = crate::json_grammar::JsonGrammarState::new(schema.clone(), false, None);
             if !(grammar.advance_bytes(0, &bytes, false) && grammar.is_complete()) {
@@ -1636,6 +1639,22 @@ mod tests {
                 "required": ["location"]
             })),
         )
+    }
+
+    #[test]
+    fn area4_parser_without_offered_tools_keeps_tool_markup_as_content() {
+        let text = "Use <tool_call><function=x></function></tool_call> to call x.";
+        let mut parser = Qwen4ResponseStreamParser::new(false);
+        let mut out = StreamParseOutput::default();
+        for ch in text.chars() {
+            let mut b = [0u8; 4];
+            let part = parser.push_text(ch.encode_utf8(&mut b));
+            out.content.push_str(&part.content);
+            out.tool_calls.extend(part.tool_calls);
+        }
+        out.content.push_str(&parser.finish().content);
+        assert_eq!(out.content, text);
+        assert!(out.tool_calls.is_empty());
     }
 
     #[test]
@@ -2043,7 +2062,8 @@ mod tests {
 
     #[test]
     fn streaming_parser_with_thinking_off_handles_immediate_tool_call_and_plain_content() {
-        let mut parser = Qwen4ResponseStreamParser::new(false);
+        let mut parser = Qwen4ResponseStreamParser::new(false)
+            .with_tools(&[ToolDefinition::function("ping", None, None)]);
         let input = "<tool_call>\n<function=ping>\n<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>Done!";
         let mut content = String::new();
         let mut calls = Vec::new();
@@ -2172,7 +2192,10 @@ mod tests {
 
     #[test]
     fn streaming_parser_edge_cases_multiline_zero_arg_false_alarm_and_eof_recovery() {
-        let mut parser = Qwen4ResponseStreamParser::new(false);
+        let mut parser = Qwen4ResponseStreamParser::new(false).with_tools(&[
+            ToolDefinition::function("get_time", None, None),
+            ToolDefinition::function("write_code", None, None),
+        ]);
         let input = concat!(
             "<think>check </thin false alarm</think>",
             "Compare <tool_name> vs real call:",

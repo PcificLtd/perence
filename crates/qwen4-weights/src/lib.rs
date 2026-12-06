@@ -21,7 +21,8 @@ pub use expert_layout::{
 pub use flat_image::{
     DIRECT_IO_BLOCK_SIZE, FLAT_DATA_ALIGN, FLAT_IMAGE_MAGIC, FLAT_TENSOR_ALIGN, FlatDType,
     FlatImageHeader, FlatImageLayout, FlatLoadMode, FlatLoadOptions, FlatLoadStats,
-    FlatStreamOptions, FlatTensorMeta, FlatWeightImage, MmapHugeAnon, drop_file_page_cache,
+    FlatStreamOptions, FlatTensorMeta, FlatWeightImage, MmapHugeAnon, NetworkRingPlan,
+    drop_file_page_cache,
     load_flat_payload_into_slice, load_flat_payload_into_slice_with_options,
     read_flat_image_header, save_flat_payload_atomic, stream_flat_payload_ordered_pipelined,
     stream_flat_payload_parallel, stream_flat_payload_pipelined,

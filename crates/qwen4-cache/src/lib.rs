@@ -1,6 +1,7 @@
 //! Hybrid BF16/FP8 paged KV cache, BF16 SSM state slot pool, DFlash2 sliding window, and Hybrid Radix tree.
 
 pub mod draft_cache;
+pub mod ephemeral_blind_cache;
 pub mod kv_pool;
 pub mod paged_slot_pool;
 pub mod radix;
@@ -10,6 +11,11 @@ pub mod state_snapshot;
 pub mod suffix_drafter;
 pub mod ttl_session_cache;
 
+pub use ephemeral_blind_cache::{
+    BlindCacheError, EphemeralRunCache, EphemeralRunCacheConfig, MemoryProtectionMode,
+    MemoryProtectionStatus, ObjectKind, OpenRequest, RunBinding, SealOutcome, SealRequest,
+    protect_secret_region,
+};
 pub use ssd_vault::SsdPrefixVault;
 pub use state_snapshot::{
     DEFAULT_MAX_HOST_BYTES, FrozenToolState, FrozenToolStateInput, HEADER_BOUNDARY_BYTES,

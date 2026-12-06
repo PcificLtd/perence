@@ -20499,3 +20499,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 // ============================================================================
 #include "qwen4_sm120_v28_decode.cuh"
 #include "qwen4_sm120_v28_prefill.cuh"
+
+// ============================================================================
+// Track K (V29): BF16 shared-gate dot + wide HC inject / up_mix + 32-V-block lm_head
+//                + K <= 16 multi-slot stochastic verify + device-length shortlist lm_head
+// ============================================================================
+#include "qwen4_sm120_v29.cuh"

@@ -1,5 +1,5 @@
 // V25 (Wave 1A-2, RTX PRO 6000 Blackwell sm_120a, 188 SMs, 128 MiB L2): batched multi-slot
-// multi-token target verify for C = 1..=64 slots x K = 1..=12 tokens (up to 768 verify rows) in one
+// multi-token target verify for C = 1..=64 slots x K = 1..=16 tokens (up to 1024 verify rows) in one
 // unbroken 40-layer pass, plus exact rollback to num_accepted[c] and the batched lm_head Top-32 +
 // lossless stochastic verify.
 //
@@ -16,7 +16,7 @@
 // CPU references: `crates/qwen4-kernels/tests/pro6000_verify_tdd.rs`.
 
 #define V25_MAX_SLOTS 64
-#define V25_MAX_K 12
+#define V25_MAX_K 16
 
 // ============================================================================
 // V25-1: multi-slot K-token GDN causal conv1d + SiLU with read-only pre-step state + history.

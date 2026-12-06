@@ -16,6 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::Instant;
 
@@ -40,8 +41,14 @@ const DIRECT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// kernel read-ahead stays active ahead of the cursor while dead `.q4bin` pages are immediately
 /// dropped behind it instead of stealing 22 GB of DDR5 RAM from Engram.
 const SEQUENTIAL_DROP_TRAILING_BYTES: usize = 64 * 1024 * 1024;
-/// Fixed ring-buffer depth (`4` pinned slots = `64 MiB`) for single-reader sequential streaming.
-const SEQUENTIAL_RING_SLOTS: usize = 4;
+/// Network-filesystem chunk size (`8 MiB`): one whole-chunk `pread` per reader, so 8 readers keep
+/// 64 MiB of FUSE requests in flight. Overridden by `QWEN4_Q4BIN_CHUNK_MIB`.
+const NETWORK_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+/// Network-filesystem pinned ring depth (`12` slots x 8 MiB = `96 MiB`): 8 slots being filled by
+/// readers plus 4 queued for or inside the GPU copy. Overridden by `QWEN4_Q4BIN_SLOTS`.
+const NETWORK_RING_SLOTS: usize = 12;
+/// `POSIX_FADV_WILLNEED` lookahead past the furthest claimed chunk, in chunks (`2 x 8 MiB`).
+const NETWORK_WILLNEED_LOOKAHEAD_CHUNKS: usize = 2;
 
 /// Concurrent `pread` readers on network filesystems (FUSE / NFS / Cloud Network Volume).
 pub const NETWORK_PARALLEL_READERS: usize = 8;
@@ -304,8 +311,8 @@ pub struct FlatStreamOptions {
     pub drop_page_cache_after_chunk: bool,
     pub chunk_bytes: usize,
     pub auto_detect: bool,
-    /// Concurrent `pread` readers for the network-filesystem path. Each 16 MiB ring chunk is
-    /// split into sub-ranges read in parallel, so more requests are in flight than ring slots.
+    /// Persistent `pread` worker threads for the network-filesystem path. Each worker reads whole
+    /// chunks into free ring slots and hands them to the consumer in completion order.
     pub parallel_readers: usize,
 }
 
@@ -339,11 +346,10 @@ impl FlatStreamOptions {
         }
     }
 
-    /// Network-volume (MooseFS / Cloud EUR-NO-1) preset: in-order `16 MiB` chunks through a
-    /// 4-slot ring, each chunk split across [`NETWORK_PARALLEL_READERS`] concurrent `pread` calls
-    /// (a single blocking reader keeps only one request in flight, ~0.54 GB/s on a network
-    /// volume), with `POSIX_FADV_SEQUENTIAL` and 64 MiB trailing `POSIX_FADV_DONTNEED` eviction
-    /// so 22 GB of DDR5 page cache is not leaked.
+    /// Network-volume (MooseFS / Cloud EUR-NO-1) preset: [`NETWORK_PARALLEL_READERS`] persistent
+    /// readers pulling `8 MiB` chunks through a 12-slot (`96 MiB`) ring and delivering them out of
+    /// order (see [`NetworkRingPlan`]), with `POSIX_FADV_SEQUENTIAL`, bounded `WILLNEED` lookahead
+    /// and 64 MiB trailing `POSIX_FADV_DONTNEED` eviction so 22 GB of DDR5 page cache is not leaked.
     pub fn network_volume() -> Self {
         Self {
             threads: 2,
@@ -351,7 +357,7 @@ impl FlatStreamOptions {
             verify_checksum: false,
             sequential_read: true,
             drop_page_cache_after_chunk: true,
-            chunk_bytes: DIRECT_CHUNK_BYTES,
+            chunk_bytes: NETWORK_CHUNK_BYTES,
             auto_detect: false,
             parallel_readers: NETWORK_PARALLEL_READERS,
         }
@@ -412,9 +418,76 @@ impl FlatStreamOptions {
         if !self.auto_detect {
             return self;
         }
-        let mut resolved = Self::for_mode(detect_flat_load_mode(path), self.verify_checksum);
-        resolved.chunk_bytes = self.chunk_bytes;
+        self.resolve_against(detect_flat_load_mode(path))
+    }
+
+    /// Builds the concrete preset for `mode`, carrying `chunk_bytes` over only when the caller
+    /// changed it from the Auto default (so Auto on a network volume gets the 8 MiB network chunk).
+    fn resolve_against(self, mode: FlatLoadMode) -> Self {
+        let mut resolved = Self::for_mode(mode, self.verify_checksum);
+        if self.chunk_bytes != DIRECT_CHUNK_BYTES {
+            resolved.chunk_bytes = self.chunk_bytes;
+        }
         resolved
+    }
+}
+
+/// Resolved reader / chunk / ring geometry for [`stream_flat_payload_sequential_pipelined`].
+///
+/// Pinned staging memory is bounded at `ring_slots * chunk_bytes` (`96 MiB` by default). Callers
+/// that pre-allocate one pinned ring for `alloc_buf` should size it from this plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkRingPlan {
+    /// Persistent reader threads (`QWEN4_Q4BIN_READERS`, default `options.parallel_readers`).
+    pub readers: usize,
+    /// Bytes per chunk, 4 KiB aligned (`QWEN4_Q4BIN_CHUNK_MIB`, default `options.chunk_bytes`).
+    pub chunk_bytes: usize,
+    /// Pinned staging slots, never more than the chunk count (`QWEN4_Q4BIN_SLOTS`, default `12`).
+    pub ring_slots: usize,
+    /// Linux `POSIX_FADV_WILLNEED` lookahead (`QWEN4_Q4BIN_FADVISE_WILLNEED`, default on).
+    pub fadvise_willneed: bool,
+}
+
+impl NetworkRingPlan {
+    /// Resolves the plan for a `data_len`-byte payload from `options` and the process environment.
+    pub fn resolve(data_len: usize, options: &FlatStreamOptions) -> Self {
+        Self::resolve_with(data_len, options, |key| std::env::var(key).ok())
+    }
+
+    fn resolve_with(
+        data_len: usize,
+        options: &FlatStreamOptions,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let env_usize = |key: &str| env(key).and_then(|v| v.trim().parse::<usize>().ok());
+        let readers = env_usize("QWEN4_Q4BIN_READERS")
+            .unwrap_or(options.parallel_readers)
+            .clamp(1, 64);
+        let chunk_bytes = env_usize("QWEN4_Q4BIN_CHUNK_MIB")
+            .map(|mib| mib.clamp(1, 256) * 1024 * 1024)
+            .unwrap_or(options.chunk_bytes)
+            .max(DIRECT_IO_BLOCK_SIZE)
+            .div_ceil(DIRECT_IO_BLOCK_SIZE)
+            * DIRECT_IO_BLOCK_SIZE;
+        let ring_slots = env_usize("QWEN4_Q4BIN_SLOTS")
+            .unwrap_or(NETWORK_RING_SLOTS)
+            .clamp(1, 64)
+            .min(data_len.div_ceil(chunk_bytes).max(1));
+        let fadvise_willneed = !matches!(
+            env("QWEN4_Q4BIN_FADVISE_WILLNEED").as_deref().map(str::trim),
+            Some("0" | "false" | "off")
+        );
+        Self {
+            readers,
+            chunk_bytes,
+            ring_slots,
+            fadvise_willneed,
+        }
+    }
+
+    /// Upper bound on pinned staging memory (`ring_slots * chunk_bytes`).
+    pub fn pinned_bytes(&self) -> usize {
+        self.ring_slots * self.chunk_bytes
     }
 }
 
@@ -1805,16 +1878,15 @@ where
     })
 }
 
-/// Streams a `.q4bin` payload for network filesystems (MooseFS / Cloud Network Volumes) into a
-/// 4-slot reusable pinned ring buffer while the caller thread issues async `HtoD` DMA.
+/// Streams a `.q4bin` payload for network filesystems (MooseFS / Cloud Network Volumes) through a
+/// bounded ring of reusable pinned slots while the caller thread issues async `HtoD` DMA.
 ///
-/// Chunks are claimed strictly in file order, so the kernel still sees a forward-moving window
-/// (16 scattered out-of-order `pread` threads defeated read-ahead at `0.19 GB/s`). Each `16 MiB`
-/// chunk is split into adjacent sub-ranges read by concurrent `pread` calls, so
-/// `options.parallel_readers` requests are in flight at once instead of one (a single blocking
-/// reader measured ~0.54 GB/s on a network volume because every request waited a full network
-/// round trip). `parallel_readers == 1` reproduces the old single-reader behavior. Chunks may
-/// complete out of order; `on_chunk_async` receives each chunk's payload offset.
+/// [`NetworkRingPlan::readers`] persistent worker threads each take a free slot, claim the next
+/// chunk from a shared counter and `pread` the whole chunk into that slot. Finished chunks reach
+/// `on_chunk_async` in completion order with their payload offset, so one slow network round trip
+/// holds only its own slot while the other readers and the GPU copy keep going. Claims still
+/// advance in file order, so the kernel sees a forward-moving window, and on Linux each claim
+/// issues `POSIX_FADV_WILLNEED` for the next 2 chunks past that window.
 ///
 /// When `drop_page_cache_after_chunk` is enabled, issues `posix_fadvise(POSIX_FADV_DONTNEED)`
 /// behind a `64 MiB` trailing window of contiguously consumed chunks (and evicts the tail on exit)
@@ -1835,11 +1907,6 @@ where
     let t0 = Instant::now();
     let data_offset = header.data_offset as usize;
     let data_len = header.data_len as usize;
-    let chunk_bytes = options
-        .chunk_bytes
-        .max(DIRECT_IO_BLOCK_SIZE)
-        .div_ceil(DIRECT_IO_BLOCK_SIZE)
-        * DIRECT_IO_BLOCK_SIZE;
 
     if data_len == 0 {
         return Ok(FlatLoadStats {
@@ -1851,17 +1918,16 @@ where
             threads: 1,
         });
     }
-    let readers = options.parallel_readers.clamp(1, 64);
-
+    let plan = NetworkRingPlan::resolve(data_len, &options);
+    let chunk_bytes = plan.chunk_bytes;
     let num_chunks = data_len.div_ceil(chunk_bytes);
     let buf_bytes = data_len
         .min(chunk_bytes)
         .div_ceil(DIRECT_IO_BLOCK_SIZE)
         * DIRECT_IO_BLOCK_SIZE;
-    let ring_slots = num_chunks.clamp(1, SEQUENTIAL_RING_SLOTS);
 
-    let mut staging_bufs = Vec::with_capacity(ring_slots);
-    for _ in 0..ring_slots {
+    let mut staging_bufs = Vec::with_capacity(plan.ring_slots);
+    for _ in 0..plan.ring_slots {
         let mut buf = alloc_buf(buf_bytes)?;
         let slice = buf.as_mut();
         if slice.len() < buf_bytes {
@@ -1872,11 +1938,6 @@ where
         }
         staging_bufs.push(buf);
     }
-
-    // One claimer thread per ring slot (bounded by `readers`); each splits its chunk into
-    // `readers_per_chunk` concurrent sub-range reads, never exceeding `readers` in flight.
-    let slot_threads = ring_slots.min(readers);
-    let readers_per_chunk = readers / slot_threads;
 
     let file = File::open(path)?;
 
@@ -1894,99 +1955,85 @@ where
         }
     }
 
-    let pool = FreeStagingPool::new(staging_bufs);
     let mut checksum = options
         .verify_checksum
         .then(|| StreamingChecksumCollector::new(data_len));
-    let mut first_err: Option<WeightsError> = None;
     let drop_cache = options.drop_page_cache_after_chunk;
+    let fadvise_willneed = plan.fadvise_willneed;
+    let file_ref = &file;
 
-    std::thread::scope(|scope| {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(usize, usize, B), WeightsError>>();
-
-        for _ in 0..slot_threads {
-            let pool_ref = &pool;
-            let file_ref = &file;
-            let tx = ready_tx.clone();
-            scope.spawn(move || {
-                while let Some((chunk_idx, mut buf)) = pool_ref.claim_next(num_chunks) {
-                    let offset = chunk_idx * chunk_bytes;
-                    let step = (data_len - offset).min(chunk_bytes);
-                    let slice = &mut buf.as_mut()[..step];
-                    let file_off = (data_offset + offset) as u64;
-                    if let Err(e) = pread_split_parallel(file_ref, slice, file_off, readers_per_chunk)
-                    {
-                        pool_ref.abort();
-                        let _ = tx.send(Err(WeightsError::Io(e)));
-                        return;
-                    }
-                    if tx.send(Ok((offset, step, buf))).is_err() {
-                        return;
-                    }
+    let read_chunk = |dst: &mut [u8], off: usize| -> std::io::Result<()> {
+        let file_off = data_offset + off;
+        if fadvise_willneed {
+            let ahead_start = off + dst.len();
+            let ahead_end =
+                (ahead_start + NETWORK_WILLNEED_LOOKAHEAD_CHUNKS * chunk_bytes).min(data_len);
+            #[cfg(target_os = "linux")]
+            if ahead_start < ahead_end {
+                use std::os::unix::io::AsRawFd;
+                // SAFETY: Valid open read-only FD; hint the next chunks past the claimed window.
+                unsafe {
+                    let _ = libc::posix_fadvise(
+                        file_ref.as_raw_fd(),
+                        (data_offset + ahead_start) as libc::off_t,
+                        (ahead_end - ahead_start) as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    );
                 }
-            });
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (ahead_start, ahead_end);
         }
-        drop(ready_tx);
+        file_ref.read_exact_at(dst, file_off as u64)
+    };
 
-        // Chunks can complete out of order, so evict only behind the contiguous consumed prefix.
-        let mut consumed = vec![false; num_chunks];
-        let mut contiguous_chunks = 0usize;
-        let mut dropped_up_to = 0usize;
-        for _ in 0..num_chunks {
-            let msg = match ready_rx.recv() {
-                Ok(m) => m,
-                Err(_) => break,
-            };
-            match msg {
-                Ok((off, len, mut ready_buf)) => {
-                    let bytes = &ready_buf.as_mut()[..len];
-                    if let Some(ref mut collector) = checksum {
-                        collector.observe_chunk(off, bytes);
-                    }
-                    if let Err(e) = on_chunk_async(off, bytes) {
-                        pool.abort();
-                        first_err = Some(e);
-                        break;
-                    }
-                    pool.recycle(ready_buf);
-
-                    if drop_cache {
-                        consumed[off / chunk_bytes] = true;
-                        while contiguous_chunks < num_chunks && consumed[contiguous_chunks] {
-                            contiguous_chunks += 1;
-                        }
-                        let read_end = (contiguous_chunks * chunk_bytes).min(data_len);
-                        if read_end > SEQUENTIAL_DROP_TRAILING_BYTES {
-                            let drop_end = read_end - SEQUENTIAL_DROP_TRAILING_BYTES;
-                            if drop_end > dropped_up_to {
-                                #[cfg(target_os = "linux")]
-                                {
-                                    use std::os::unix::io::AsRawFd;
-                                    // SAFETY: Valid open read-only FD; evict already-consumed
-                                    // pages behind the 64 MiB trailing window.
-                                    unsafe {
-                                        let _ = libc::posix_fadvise(
-                                            file.as_raw_fd(),
-                                            (data_offset + dropped_up_to) as libc::off_t,
-                                            (drop_end - dropped_up_to) as libc::off_t,
-                                            libc::POSIX_FADV_DONTNEED,
-                                        );
-                                    }
-                                }
-                                dropped_up_to = drop_end;
-                            }
+    // Chunks complete out of order, so evict only behind the contiguous consumed prefix.
+    let mut consumed = vec![false; num_chunks];
+    let mut contiguous_chunks = 0usize;
+    let mut dropped_up_to = 0usize;
+    let consume = |off: usize, bytes: &[u8]| -> Result<(), WeightsError> {
+        if let Some(ref mut collector) = checksum {
+            collector.observe_chunk(off, bytes);
+        }
+        on_chunk_async(off, bytes)?;
+        if drop_cache {
+            consumed[off / chunk_bytes] = true;
+            while contiguous_chunks < num_chunks && consumed[contiguous_chunks] {
+                contiguous_chunks += 1;
+            }
+            let read_end = (contiguous_chunks * chunk_bytes).min(data_len);
+            if read_end > SEQUENTIAL_DROP_TRAILING_BYTES {
+                let drop_end = read_end - SEQUENTIAL_DROP_TRAILING_BYTES;
+                if drop_end > dropped_up_to {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        // SAFETY: Valid open read-only FD; evict already-consumed pages behind
+                        // the 64 MiB trailing window.
+                        unsafe {
+                            let _ = libc::posix_fadvise(
+                                file_ref.as_raw_fd(),
+                                (data_offset + dropped_up_to) as libc::off_t,
+                                (drop_end - dropped_up_to) as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            );
                         }
                     }
-                }
-                Err(e) => {
-                    pool.abort();
-                    first_err = Some(e);
-                    break;
+                    dropped_up_to = drop_end;
                 }
             }
         }
-        drop(ready_rx);
-    });
+        Ok(())
+    };
+
+    let result = stream_ring_out_of_order(
+        staging_bufs,
+        data_len,
+        chunk_bytes,
+        plan.readers,
+        read_chunk,
+        consume,
+    );
 
     if drop_cache {
         #[cfg(target_os = "linux")]
@@ -1999,10 +2046,7 @@ where
         }
     }
     drop(file);
-
-    if let Some(e) = first_err {
-        return Err(e);
-    }
+    result?;
 
     if let Some(collector) = checksum {
         let actual = collector.finish(&header.tensors);
@@ -2021,40 +2065,130 @@ where
         elapsed_ms: elapsed_s * 1000.0,
         gb_per_sec: (data_len as f64 / 1e9) / elapsed_s.max(1e-9),
         used_o_direct: false,
-        threads: slot_threads * readers_per_chunk,
+        threads: plan.readers,
     })
 }
 
-/// Fills `buf` from `file` at `file_off`, splitting it into up to `parts` adjacent 4 KiB-aligned
-/// sub-ranges read by concurrent `pread` calls (the calling thread reads the first sub-range).
-fn pread_split_parallel(
-    file: &File,
-    buf: &mut [u8],
-    file_off: u64,
-    parts: usize,
-) -> std::io::Result<()> {
-    let piece = buf
-        .len()
-        .div_ceil(parts.max(1))
-        .div_ceil(DIRECT_IO_BLOCK_SIZE)
-        * DIRECT_IO_BLOCK_SIZE;
-    if parts <= 1 || piece >= buf.len() {
-        return file.read_exact_at(buf, file_off);
+/// Free-slot queue for [`stream_ring_out_of_order`]. Once `cancel` is set, waiting readers wake
+/// and get `None`, and returned slots are dropped instead of being handed out again.
+struct SlotRing<'a, B> {
+    free: Mutex<VecDeque<B>>,
+    cv: Condvar,
+    cancel: &'a AtomicBool,
+}
+
+impl<B> SlotRing<'_, B> {
+    fn acquire(&self) -> Option<B> {
+        let mut free = self.free.lock().unwrap();
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(buf) = free.pop_front() {
+                return Some(buf);
+            }
+            free = self.cv.wait(free).unwrap();
+        }
     }
+
+    fn release(&self, buf: B) {
+        let mut free = self.free.lock().unwrap();
+        if !self.cancel.load(Ordering::Acquire) {
+            free.push_back(buf);
+            self.cv.notify_one();
+        }
+    }
+
+    fn cancel(&self) {
+        let _free = self.free.lock().unwrap();
+        self.cancel.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
+/// Reads `data_len` payload bytes in `chunk_bytes` chunks with `readers` persistent workers and
+/// hands each finished chunk to `on_chunk(payload_offset, bytes)` in completion order.
+///
+/// Every chunk occupies one slot from `slots` from its read until `on_chunk` returns, so pinned
+/// memory stays bounded by the slot count. The first reader or consumer error sets a shared cancel
+/// flag: no new reads start, all workers are joined, and that error is returned.
+fn stream_ring_out_of_order<B, R, C>(
+    slots: Vec<B>,
+    data_len: usize,
+    chunk_bytes: usize,
+    readers: usize,
+    read_chunk: R,
+    mut on_chunk: C,
+) -> Result<(), WeightsError>
+where
+    B: AsMut<[u8]> + Send,
+    R: Fn(&mut [u8], usize) -> std::io::Result<()> + Sync,
+    C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
+{
+    let num_chunks = data_len.div_ceil(chunk_bytes);
+    let workers = readers.clamp(1, num_chunks.max(1));
+    let cancel = AtomicBool::new(false);
+    let ring = SlotRing {
+        free: Mutex::new(VecDeque::from(slots)),
+        cv: Condvar::new(),
+        cancel: &cancel,
+    };
+    let next_chunk = AtomicUsize::new(0);
+
     std::thread::scope(|scope| {
-        let mut pieces = buf.chunks_mut(piece).enumerate();
-        let (_, first) = pieces.next().expect("non-empty buffer has a first piece");
-        let handles: Vec<_> = pieces
-            .map(|(idx, sub)| {
-                let off = file_off + (idx * piece) as u64;
-                scope.spawn(move || file.read_exact_at(sub, off))
-            })
-            .collect();
-        let first_res = file.read_exact_at(first, file_off);
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("parallel pread worker panicked"))
-            .fold(first_res, |acc, res| acc.and(res))
+        let (ready_tx, ready_rx) = mpsc::channel::<std::io::Result<(usize, usize, B)>>();
+        for _ in 0..workers {
+            let tx = ready_tx.clone();
+            let (ring, next_chunk, read_chunk) = (&ring, &next_chunk, &read_chunk);
+            scope.spawn(move || {
+                while let Some(mut buf) = ring.acquire() {
+                    let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if idx >= num_chunks {
+                        ring.release(buf);
+                        return;
+                    }
+                    let off = idx * chunk_bytes;
+                    let len = (data_len - off).min(chunk_bytes);
+                    match read_chunk(&mut buf.as_mut()[..len], off) {
+                        Ok(()) => {
+                            if tx.send(Ok((off, len, buf))).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            ring.cancel();
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        drop(ready_tx);
+
+        let mut delivered = 0usize;
+        while delivered < num_chunks {
+            match ready_rx.recv() {
+                Ok(Ok((off, len, mut buf))) => {
+                    delivered += 1;
+                    if let Err(e) = on_chunk(off, &buf.as_mut()[..len]) {
+                        ring.cancel();
+                        return Err(e);
+                    }
+                    ring.release(buf);
+                }
+                Ok(Err(e)) => {
+                    ring.cancel();
+                    return Err(WeightsError::Io(e));
+                }
+                Err(_) => {
+                    return Err(WeightsError::InvalidFlatImage(format!(
+                        "reader pool exited after {delivered} of {num_chunks} chunks"
+                    )));
+                }
+            }
+        }
+        Ok(())
     })
 }
 
@@ -2816,7 +2950,8 @@ mod tests {
         assert!(!net.use_o_direct);
         assert!(net.sequential_read);
         assert!(net.drop_page_cache_after_chunk);
-        assert_eq!(net.chunk_bytes, 16 * 1024 * 1024);
+        assert_eq!(net.chunk_bytes, 8 * 1024 * 1024);
+        assert_eq!(net.parallel_readers, NETWORK_PARALLEL_READERS);
         assert_eq!(net.threads, 2);
         assert_eq!(net, FlatStreamOptions::network_volume());
         assert_eq!(FlatLoadMode::parse_mode("network"), Some(FlatLoadMode::Network));
@@ -2870,22 +3005,18 @@ mod tests {
         )
         .unwrap();
 
-        // 5 chunks (16+16+16+16+8 MiB) streamed through at most a 4-slot ring buffer; parallel
-        // readers may complete out of order, so compare the sorted chunk list.
-        assert_eq!(alloc_count, 4);
+        // 9 chunks of 8 MiB streamed through a 9-slot ring (12 default slots capped at the chunk
+        // count); readers complete out of order, so compare the sorted chunk list.
+        assert_eq!(alloc_count, 9);
         seen.sort_unstable();
         assert_eq!(stats.bytes_loaded, payload_len);
         assert!(!stats.used_o_direct);
         assert_eq!(stats.mode, "sequential-pipelined-network");
         assert_eq!(
             seen,
-            vec![
-                (0, 16 * 1024 * 1024),
-                (16 * 1024 * 1024, 16 * 1024 * 1024),
-                (32 * 1024 * 1024, 16 * 1024 * 1024),
-                (48 * 1024 * 1024, 16 * 1024 * 1024),
-                (64 * 1024 * 1024, 8 * 1024 * 1024),
-            ]
+            (0..9)
+                .map(|i| (i * 8 * 1024 * 1024, 8 * 1024 * 1024))
+                .collect::<Vec<_>>()
         );
         assert_eq!(&reassembled[..64], &expected_head[..]);
         assert_eq!(
@@ -3046,7 +3177,7 @@ mod tests {
     }
 
     #[test]
-    fn network_parallel_readers_match_single_reader_bytes_within_4_slot_ring() {
+    fn network_parallel_readers_match_single_reader_bytes_within_12_slot_ring() {
         // Presets: 8 parallel `pread` readers on network filesystems, 16 on local NVMe, while the
         // network preset keeps `threads < 4` so the live engine's 4-slot pinned ring still fits.
         let net = FlatStreamOptions::network_volume();
@@ -3080,8 +3211,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("parallel.q4bin");
 
-        // 72 MiB + odd tail: 5 chunks fill the 4-slot ring, the last chunk is short, and the
-        // sub-range splits are uneven.
+        // 72 MiB + odd tail: 10 chunks of 8 MiB fill the 12-slot ring budget (capped at 10) and
+        // the last chunk is short.
         let payload_len = 72 * 1024 * 1024 + 12_345;
         let mut layout = FlatImageLayout::new();
         layout.reserve("weights", payload_len, vec![payload_len], FlatDType::U8, 1.0);
@@ -3123,7 +3254,7 @@ mod tests {
         assert_eq!(par_stats.threads, 8);
         assert_eq!(par_stats.mode, "sequential-pipelined-network");
         assert_eq!(par_stats.bytes_loaded, hdr.data_len as usize);
-        assert!(single_allocs <= 4 && par_allocs <= 4);
+        assert!(single_allocs <= NETWORK_RING_SLOTS && par_allocs <= NETWORK_RING_SLOTS);
         assert!(par_bytes == single_bytes, "parallel reader bytes diverged");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3163,6 +3294,253 @@ mod tests {
         {
             assert_eq!(probe.f_type, None);
             assert_eq!(probe.mode, FlatLoadMode::Warm);
+        }
+    }
+
+    /// Staging slot that counts its own drop so tests can prove no slot is leaked.
+    struct TrackedSlot {
+        buf: Vec<u8>,
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl AsMut<[u8]> for TrackedSlot {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.buf
+        }
+    }
+
+    impl Drop for TrackedSlot {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn tracked_slots(
+        count: usize,
+        len: usize,
+    ) -> (Vec<TrackedSlot>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slots = (0..count)
+            .map(|_| TrackedSlot {
+                buf: vec![0u8; len],
+                drops: std::sync::Arc::clone(&drops),
+            })
+            .collect();
+        (slots, drops)
+    }
+
+    fn synthetic_payload(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i.wrapping_mul(131) >> 5) ^ (i & 0xFF)) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn network_ring_plan_defaults_bound_pinned_memory_and_honor_env_overrides() {
+        let net = FlatStreamOptions::network_volume();
+        let data_len = 22 * 1024 * 1024 * 1024usize;
+        let plan = NetworkRingPlan::resolve_with(data_len, &net, |_| None);
+        assert_eq!(plan.readers, 8);
+        assert_eq!(plan.chunk_bytes, 8 * 1024 * 1024);
+        assert_eq!(plan.ring_slots, 12);
+        assert!(plan.fadvise_willneed);
+        assert_eq!(plan.pinned_bytes(), 96 * 1024 * 1024);
+
+        let env = |key: &str| match key {
+            "QWEN4_Q4BIN_READERS" => Some("12".to_string()),
+            "QWEN4_Q4BIN_CHUNK_MIB" => Some("4".to_string()),
+            "QWEN4_Q4BIN_SLOTS" => Some("16".to_string()),
+            "QWEN4_Q4BIN_FADVISE_WILLNEED" => Some("0".to_string()),
+            _ => None,
+        };
+        let plan = NetworkRingPlan::resolve_with(data_len, &net, env);
+        assert_eq!(plan.readers, 12);
+        assert_eq!(plan.chunk_bytes, 4 * 1024 * 1024);
+        assert_eq!(plan.ring_slots, 16);
+        assert!(!plan.fadvise_willneed);
+
+        // Unparseable values fall back to defaults; slots never exceed the chunk count.
+        let junk = |_: &str| Some("lots".to_string());
+        let small = NetworkRingPlan::resolve_with(3 * 1024 * 1024, &net, junk);
+        assert_eq!(small.readers, 8);
+        assert_eq!(small.chunk_bytes, 8 * 1024 * 1024);
+        assert_eq!(small.ring_slots, 1);
+        assert!(small.fadvise_willneed);
+
+        // Auto preset resolving to the network path keeps the 8 MiB network chunk, not 16 MiB.
+        let auto = FlatStreamOptions::for_mode(FlatLoadMode::Auto, false);
+        let resolved = auto.resolve_against(FlatLoadMode::Network);
+        assert_eq!(resolved, FlatStreamOptions::for_mode(FlatLoadMode::Network, false));
+        assert_eq!(resolved.chunk_bytes, 8 * 1024 * 1024);
+        // An explicit chunk override on the Auto preset still carries through resolution.
+        let mut custom = auto;
+        custom.chunk_bytes = 2 * 1024 * 1024;
+        assert_eq!(custom.resolve_against(FlatLoadMode::Network).chunk_bytes, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn out_of_order_ring_delivers_late_chunk_zero_after_later_chunks_at_exact_offsets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let chunk = 64 * 1024;
+        let payload = synthetic_payload(4 * chunk);
+        let (slots, drops) = tracked_slots(4, chunk);
+        let delivered = AtomicUsize::new(0);
+        let mut order = Vec::new();
+        let mut reassembled = vec![0u8; payload.len()];
+
+        stream_ring_out_of_order(
+            slots,
+            payload.len(),
+            chunk,
+            4,
+            |dst: &mut [u8], off: usize| {
+                if off == 0 {
+                    // Simulated slow FUSE round trip: chunk #0 waits until #1..#3 are consumed.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while delivered.load(Ordering::SeqCst) < 3 {
+                        assert!(Instant::now() < deadline, "chunks 1..3 were stalled by chunk 0");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                dst.copy_from_slice(&payload[off..off + dst.len()]);
+                Ok(())
+            },
+            |off, bytes| {
+                order.push(off);
+                reassembled[off..off + bytes.len()].copy_from_slice(bytes);
+                delivered.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(order.len(), 4);
+        assert_eq!(*order.last().unwrap(), 0, "delayed chunk 0 must complete last");
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, chunk, 2 * chunk, 3 * chunk]);
+        assert_eq!(reassembled, payload);
+        assert_eq!(drops.load(Ordering::SeqCst), 4, "every slot is released exactly once");
+    }
+
+    #[test]
+    fn sequential_pipelined_partial_final_chunk_has_full_byte_parity_and_checksum() {
+        let dir = std::env::temp_dir().join(format!(
+            "qwen4_flat_img_partial_tail_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("partial.q4bin");
+
+        let tensor_len = 9 * 1024 * 1024 + 12_345;
+        let mut layout = FlatImageLayout::new();
+        layout.reserve("w", tensor_len, vec![tensor_len], FlatDType::U8, 1.0);
+        let mut buf = MmapHugeAnon::new(layout.padded_data_len()).unwrap();
+        let payload = synthetic_payload(tensor_len);
+        buf.as_mut_slice()[..tensor_len].copy_from_slice(&payload);
+        let img = layout.finalize("partial-tail", buf).unwrap();
+        img.save_atomic(&path).unwrap();
+        let expected_full = img.data_slice().to_vec();
+        drop(img);
+
+        let hdr = read_flat_image_header(&path).unwrap();
+        let data_len = hdr.data_len as usize;
+        let chunk = 1024 * 1024;
+        assert_ne!(data_len % chunk, 0, "final chunk must be partial");
+
+        let mut opts = FlatStreamOptions::network_volume();
+        opts.verify_checksum = true;
+        opts.chunk_bytes = chunk;
+        let mut reassembled = vec![0u8; data_len];
+        let mut seen = Vec::new();
+        let stats = stream_flat_payload_sequential_pipelined(
+            &path,
+            &hdr,
+            opts,
+            |len| Ok(vec![0u8; len]),
+            |off, bytes| {
+                seen.push((off, bytes.len()));
+                reassembled[off..off + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        seen.sort_unstable();
+        assert_eq!(seen.len(), data_len.div_ceil(chunk));
+        assert_eq!(*seen.last().unwrap(), (data_len - data_len % chunk, data_len % chunk));
+        assert_eq!(stats.bytes_loaded, data_len);
+        assert_eq!(reassembled, expected_full, "full payload byte parity");
+        assert_eq!(&reassembled[..tensor_len], &payload[..]);
+        assert_eq!(
+            compute_payload_checksum(&reassembled, &hdr.tensors),
+            hdr.checksum_fnv1a64
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_order_ring_reader_and_consumer_errors_cancel_cleanly_without_slot_reuse() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let chunk = 16 * 1024;
+        let num_chunks = 64;
+        let payload = synthetic_payload(num_chunks * chunk);
+        let slots_n = 4;
+        let readers = 4;
+
+        for fail_in_reader in [true, false] {
+            let (slots, drops) = tracked_slots(slots_n, chunk);
+            let reads = AtomicUsize::new(0);
+            let in_flight: Mutex<HashSet<usize>> = Mutex::new(HashSet::new());
+            let double_use = AtomicUsize::new(0);
+            let mut delivered = 0usize;
+
+            let res = stream_ring_out_of_order(
+                slots,
+                payload.len(),
+                chunk,
+                readers,
+                |dst: &mut [u8], off: usize| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    if !in_flight.lock().unwrap().insert(dst.as_ptr() as usize) {
+                        double_use.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if fail_in_reader && off == 2 * chunk {
+                        return Err(std::io::Error::other("injected FUSE read failure"));
+                    }
+                    dst.copy_from_slice(&payload[off..off + dst.len()]);
+                    Ok(())
+                },
+                |off, bytes| {
+                    in_flight.lock().unwrap().remove(&(bytes.as_ptr() as usize));
+                    assert_eq!(bytes, &payload[off..off + bytes.len()]);
+                    delivered += 1;
+                    if !fail_in_reader && off == 3 * chunk {
+                        return Err(WeightsError::InvalidFlatImage("injected upload failure".into()));
+                    }
+                    Ok(())
+                },
+            );
+
+            if fail_in_reader {
+                assert!(matches!(res, Err(WeightsError::Io(_))), "got {res:?}");
+            } else {
+                assert!(matches!(res, Err(WeightsError::InvalidFlatImage(_))), "got {res:?}");
+            }
+            assert_eq!(double_use.load(Ordering::SeqCst), 0, "a slot was handed out twice");
+            let issued = reads.load(Ordering::SeqCst);
+            assert!(
+                issued < num_chunks / 2,
+                "cancel must stop new reads (issued {issued} of {num_chunks})"
+            );
+            assert!(delivered < num_chunks);
+            assert_eq!(drops.load(Ordering::SeqCst), slots_n, "every slot dropped exactly once");
         }
     }
 }

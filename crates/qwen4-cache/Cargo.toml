@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 anyhow.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+libc.workspace = true
 qwen4-core.workspace = true
 serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true

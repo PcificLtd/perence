@@ -150,26 +150,28 @@ pub fn engram_lookup_io(
 
 /// Computes `(slot_stride, ring_slots)` for the V9 single-allocation pinned DMA ring.
 ///
-/// Sequential MooseFS streaming (`stream_flat_payload_sequential_pipelined`) allocates a 4-slot
-/// reusable ring even though `stream_opts.threads == 1`; parallel NVMe streaming uses up to
-/// `V9_DMA_RING_SLOTS` (`12`) 16 MiB slots (`192 MiB` total).
+/// Sequential network streaming (`stream_flat_payload_sequential_pipelined`) allocates exactly
+/// [`qwen4_weights::NetworkRingPlan::ring_slots`] staging slots (12 by default) of
+/// `NetworkRingPlan::chunk_bytes` even though `stream_opts.threads == 1`, so the ring follows that
+/// plan; parallel NVMe streaming uses up to `V9_DMA_RING_SLOTS` (`12`) 16 MiB slots (`192 MiB`).
 #[inline]
 pub fn v9_pinned_dma_ring_plan(
     data_len: usize,
     stream_opts: &qwen4_weights::FlatStreamOptions,
 ) -> (usize, usize) {
-    let eff_chunk = stream_opts
-        .chunk_bytes
-        .max(V9_DMA_RING_SLOT_BYTES)
-        .div_ceil(4096)
-        * 4096;
+    let network_plan = stream_opts
+        .sequential_read
+        .then(|| qwen4_weights::NetworkRingPlan::resolve(data_len, stream_opts));
+    let chunk_bytes = network_plan.map_or(stream_opts.chunk_bytes, |plan| plan.chunk_bytes);
+    let eff_chunk = chunk_bytes.max(V9_DMA_RING_SLOT_BYTES).div_ceil(4096) * 4096;
     let slot_stride = data_len.min(eff_chunk).max(4096).div_ceil(4096) * 4096;
-    let wanted_slots = if stream_opts.sequential_read {
-        4
-    } else {
-        stream_opts.threads.clamp(1, V9_DMA_RING_SLOTS)
+    let ring_slots = match network_plan {
+        Some(plan) => plan.ring_slots.max(1),
+        None => data_len
+            .div_ceil(eff_chunk)
+            .min(stream_opts.threads.clamp(1, V9_DMA_RING_SLOTS))
+            .max(1),
     };
-    let ring_slots = data_len.div_ceil(eff_chunk).min(wanted_slots).max(1);
     (slot_stride, ring_slots)
 }
 
@@ -1339,7 +1341,7 @@ pub const CONCURRENT_SPEC_LOGITS_ROWS: usize = 128;
 /// Stage-1 Top-32 blocks per row of `gpu_logits_topk32_stage1_v25_sm120`.
 pub const CONCURRENT_SPEC_LMHEAD_BLOCKS: usize = 16;
 /// Pinned host readback: `[32 x 7]` i32 drafts (896 B) or `[384]` accepted ids + `[32]` counts
-/// (1,664 B).
+/// (1,664 B; `C x K <= 384` at every K tier).
 pub const CONCURRENT_SPEC_PINNED_READBACK_BYTES: usize = 4096;
 /// Conversation-local tokens appended to the static DFlash2 shortlist.
 pub const DFLASH2_CTX_SHORTLIST_CAP: usize = 1024;
@@ -1347,15 +1349,16 @@ pub const DFLASH2_CTX_SHORTLIST_CAP: usize = 1024;
 pub const CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS: usize = 256;
 /// `[5][K|V][2048, 2, 128]` BF16 DFlash2 sliding-window ring of one slot (10 MiB).
 pub const CONCURRENT_SPEC_RING_BYTES: usize = 5 * 2 * 2048 * 2 * 128 * 2;
-/// GDN conv history rows kept per layer / slot for the verify rollback (`3` taps + 12 rows).
+/// GDN conv history rows kept per layer / slot for the verify rollback (`3` taps + 16 rows).
 pub const CONCURRENT_SPEC_GDN_CONV_HIST_ROWS: usize = CONCURRENT_SPEC_MAX_K + 3;
-/// Layer-1 PLE conv history rows kept per slot (`9` taps + 12 rows).
+/// Layer-1 PLE conv history rows kept per slot (`9` taps + 16 rows).
 pub const CONCURRENT_SPEC_PLE_CONV_HIST_ROWS: usize = CONCURRENT_SPEC_MAX_K + 9;
-/// Draft rows replayed through the GDN recurrence after a partial accept (`K - 1` at `K = 12`).
+/// Draft rows replayed through the GDN recurrence after a partial accept (`K - 1` at `K = 16`).
 pub const CONCURRENT_SPEC_REPLAY_ROWS: usize = CONCURRENT_SPEC_MAX_K - 1;
 
 /// Device bytes of every buffer of the concurrent speculative pool for `spec_slots` slots
-/// (`B_max = spec_slots x 12` verify rows). Shared by the planner and the allocator.
+/// (`B_max = min(spec_slots x 16, 384)` verify rows: every `C x K` round of
+/// [`widest_concurrent_spec_k`] fits). Shared by the planner and the allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConcurrentSpecLayout {
     pub spec_slots: usize,
@@ -1364,13 +1367,14 @@ pub struct ConcurrentSpecLayout {
     pub rings: usize,
     /// `[spec_slots, 30, 32, 128, 128]` BF16 alternate GDN SSM bank.
     pub slot_state_alt: usize,
-    /// `[30, spec_slots, 15, 8192]` F32.
+    /// `[30, B_max + 3 x spec_slots, 8192]` F32: holds the runtime-packed `[30, C, K + 3, 8192]`
+    /// of every round (`C x K <= B_max`, so `C x (K + 3) <= B_max + 3 x spec_slots`).
     pub gdn_conv_hist: usize,
-    /// `[30, spec_slots, 11, 48 * 128]` BF16.
+    /// `[30, spec_slots, 15, 48 * 128]` BF16.
     pub gdn_replay_kv: usize,
-    /// `[30, spec_slots, 11, 64]` F32.
+    /// `[30, spec_slots, 15, 64]` F32.
     pub gdn_replay_gb: usize,
-    /// `[spec_slots, 21, 8192]` F32.
+    /// `[B_max + 9 x spec_slots, 8192]` F32: holds the runtime-packed `[C, K + 9, 8192]`.
     pub ple_conv_hist: usize,
     /// `[spec_slots * 32]` u32.
     pub head_done: usize,
@@ -1395,7 +1399,8 @@ pub struct ConcurrentSpecLayout {
     pub draft_topk: usize,
     /// `[128, vocab]` F32, `0` when the fused V27 `lm_head` writes the Stage-1 partials directly.
     pub multi_slot_logits: usize,
-    /// `[B_max, 16, 32]` F32 / i32 (vals and ids each).
+    /// `[B_max, 32, 32]` F32 / i32 (vals and ids each): the 32 vocab slices of the V29 `lm_head`
+    /// (the V27 / V25 Stage-1 writes 16 of them).
     pub lmhead_stage1: usize,
     /// Per-slot / per-row control tables and the shortlist appendix.
     pub control: usize,
@@ -1415,28 +1420,30 @@ impl ConcurrentSpecLayout {
     /// partials straight from the tensor cores).
     pub fn with_lmhead(spec_slots: usize, vocab_size: usize, fused_lmhead: bool) -> Self {
         let s = spec_slots.min(MAX_CONCURRENT_SPEC_SLOTS);
-        let b = s * CONCURRENT_SPEC_MAX_K;
+        let b = (s * CONCURRENT_SPEC_MAX_K).min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
         let gdn = CONCURRENT_GDN_LAYERS;
         let control = s * 4 * 3 // slot ids, base pos, anchors
             + b * 4 // tokens
             + s * CONCURRENT_SPEC_REPLAY_ROWS * 4 // draft ids
             + b * 4 // accepted ids
             + s * 4 // num accepted
+            + s * 4 // slot draft lens
             + 2 * s * 3 * 4 // draft + verify `[inv_temp, top_p, min_p]`
             + 2 * s * 4 * 4 // draft + verify `[seed_lo, seed_hi, step, top_k]`
             + 2 * gdn * s * 8 // live + alt SSM ptrs
             + 2 * b * 4 // ring row positions + ring row slots
             + 2 * b * 4 // candidate + draft top-k lens
-            + DFLASH2_CTX_SHORTLIST_CAP * 4;
+            + DFLASH2_CTX_SHORTLIST_CAP * 4
+            + 4; // device shortlist length (V29 Graph A)
         Self {
             spec_slots: s,
             b_max: b,
             rings: s * CONCURRENT_SPEC_RING_BYTES,
             slot_state_alt: s * gdn * CONCURRENT_SSM_LAYER_BYTES,
-            gdn_conv_hist: gdn * s * CONCURRENT_SPEC_GDN_CONV_HIST_ROWS * 8192 * 4,
+            gdn_conv_hist: gdn * (b + s * (CONCURRENT_SPEC_GDN_CONV_HIST_ROWS - CONCURRENT_SPEC_MAX_K)) * 8192 * 4,
             gdn_replay_kv: gdn * s * CONCURRENT_SPEC_REPLAY_ROWS * 48 * 128 * 2,
             gdn_replay_gb: gdn * s * CONCURRENT_SPEC_REPLAY_ROWS * 64 * 4,
-            ple_conv_hist: s * CONCURRENT_SPEC_PLE_CONV_HIST_ROWS * 8192 * 4,
+            ple_conv_hist: (b + s * (CONCURRENT_SPEC_PLE_CONV_HIST_ROWS - CONCURRENT_SPEC_MAX_K)) * 8192 * 4,
             head_done: s * 32 * 4,
             verify_taps: b * 5 * 2048 * 4,
             blk_row: b * 2048 * 2,
@@ -1452,7 +1459,7 @@ impl ConcurrentSpecLayout {
             } else {
                 CONCURRENT_SPEC_LOGITS_ROWS * vocab_size * 4
             },
-            lmhead_stage1: b * CONCURRENT_SPEC_LMHEAD_BLOCKS * 32 * 4,
+            lmhead_stage1: b * V29_LMHEAD_V_BLOCKS * 32 * 4,
             control: if s == 0 { 0 } else { control },
         }
     }
@@ -1700,9 +1707,22 @@ pub struct ConcurrentSpecStats {
     pub lmhead_ms: f64,
     pub rollback_ms: f64,
     pub ingest_ms: f64,
+    /// Rounds whose Stage A covered every slot, so the DFlash2 draft and its readback never ran.
+    pub stage_a_rounds: u64,
+    /// Draft tokens from the tool-call grammar / JSON Schema lookahead (Dirac rows).
+    pub json_draft_tokens: u64,
+    /// Draft tokens from the seeded suffix matcher (Dirac rows).
+    pub suffix_draft_tokens: u64,
 }
 
 impl ConcurrentSpecStats {
+    /// Adds one hybrid round's drafting mix.
+    pub fn record_hybrid(&mut self, skipped_draft: bool, json_tokens: usize, suffix_tokens: usize) {
+        self.stage_a_rounds += u64::from(skipped_draft);
+        self.json_draft_tokens += json_tokens as u64;
+        self.suffix_draft_tokens += suffix_tokens as u64;
+    }
+
     /// Adds one round that emitted `emitted` tokens across all slots, with its
     /// `[draft, engram_host, verify, lmhead, rollback, ingest]` stage times in ms.
     pub fn record_round(&mut self, emitted: usize, stage_ms: [f64; 6]) {
@@ -1744,6 +1764,9 @@ pub fn concurrent_spec_profile_fields(
             "lmhead_ms": stats.lmhead_ms,
             "rollback_ms": stats.rollback_ms,
             "ingest_ms": stats.ingest_ms,
+            "stage_a_rounds": stats.stage_a_rounds,
+            "json_draft_tokens": stats.json_draft_tokens,
+            "suffix_draft_tokens": stats.suffix_draft_tokens,
         }
     })
 }
@@ -1772,7 +1795,7 @@ pub(crate) struct ConcurrentSpecRowView<'a> {
 /// holds the whole window (the single-stream `dflash2_ring_ready` rule), use GPU-exact sampling
 /// (no repetition / presence penalty, top-k within the Top-32), have KV pages for all `K` verify
 /// rows, and stay clear of the context end (`pos + K < max_seq_len`). `C * K` rows must fit the
-/// forward scratch (`max_rows`). `k` is the round's verify rows per slot (8 or 12).
+/// forward scratch (`max_rows`). `k` is the round's verify rows per slot (8, 12 or 16).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn can_run_concurrent_spec(
     spec_slots: Option<usize>,
@@ -1799,38 +1822,301 @@ pub(crate) fn can_run_concurrent_spec(
         })
 }
 
-/// Verify rows per slot of one concurrent speculative round. `k12_fits` says the rows have KV
-/// pages and context room for 12 rows (see [`can_run_concurrent_spec`]); then
-/// [`select_adaptive_spec_k`] decides from the suffix matches. Greedy and sampled (`T > 0`)
-/// slots both qualify: drafts 7..10 of a `K = 12` round carry Dirac draft rows (see
-/// [`dirac_draft_rows`]), which keep the stochastic verify exact.
-#[cfg(any(feature = "cuda", test))]
-pub(crate) fn round_spec_k(
-    proposals: &[qwen4_cache::SuffixProposal],
-    max_rows: usize,
-    c: usize,
-    k12_fits: bool,
-) -> usize {
-    if k12_fits {
-        select_adaptive_spec_k(proposals, max_rows, c)
+/// Widest verify width (`16`, `12` or `8` rows per slot) a `c`-slot round may use: `c * K` must
+/// fit both the forward scratch (`max_rows`) and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`], past which
+/// the W4A16 MoE verify crosses a tile cliff. So `C = 1..=24` reach `K = 16` and `C = 25..=32`
+/// `K = 12`.
+pub fn widest_concurrent_spec_k(c: usize, max_rows: usize) -> usize {
+    let rows = max_rows.min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
+    [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
+        .into_iter()
+        .find(|&k| c * k <= rows)
+        .unwrap_or(CONCURRENT_SPEC_K)
+}
+
+/// Verify rows per slot of one hybrid round, from each slot's real draft count `lens` (after
+/// Stage A or the post-DFlash2 extension): the narrowest of `8 / 12 / 16` that covers the
+/// [`adaptive_spec_k_quorum`]-th longest slot, so a few long slots never widen every slot's
+/// verify. Capped by [`widest_concurrent_spec_k`] and by `k_fit`, the widest `K` every slot has
+/// KV pages and context room for (see [`can_run_concurrent_spec`]). Slots with fewer drafts than
+/// `K - 1` stop at their own count through `slot_draft_lens`.
+pub fn select_hybrid_spec_k(lens: &[usize], max_rows: usize, c: usize, k_fit: usize) -> usize {
+    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(CONCURRENT_SPEC_K));
+    let c = c.min(lens.len());
+    if c == 0 {
+        return CONCURRENT_SPEC_K;
+    }
+    let mut sorted = lens[..c].to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let need = sorted[adaptive_spec_k_quorum(c).min(c) - 1] + 1;
+    [CONCURRENT_SPEC_K, CONCURRENT_SPEC_MID_K, CONCURRENT_SPEC_MAX_K]
+        .into_iter()
+        .find(|&k| k >= need && k <= widest)
+        .unwrap_or(widest)
+}
+
+/// Deterministic tokens a slot needs before its round skips the DFlash2 draft (Stage A).
+pub const HYBRID_STAGE_A_MIN_TOKENS: usize = 6;
+/// Characters of chained grammar literal requested per round (enough for 15 tokens).
+pub const HYBRID_LITERAL_MAX_CHARS: usize = 128;
+
+/// One slot's deterministic draft burst: chained grammar tokens, then suffix tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HybridBurst {
+    pub tokens: Vec<i32>,
+    /// Leading tokens that came from the tool-call grammar or JSON Schema lookahead.
+    pub grammar: usize,
+}
+
+/// Appends `literal` (grammar tokens) to `drafts`, then the suffix matcher's continuation of the
+/// virtual tail `[history, cur_tok, drafts]`, all capped at `cap`. A suffix match counts only at
+/// order 4, or order 3 behind grammar tokens (`grammar_ctx` or a non-empty literal), the V14
+/// confidence rule. Returns `(grammar_added, suffix_added)`. Every appended token is a
+/// deterministic function of the tokens before it, so its Dirac draft row is lossless.
+pub fn chain_grammar_and_suffix(
+    drafts: &mut Vec<i32>,
+    literal: &[i32],
+    matcher: &crate::tool_routing::SuffixDraftMatcher,
+    cur_tok: i32,
+    cap: usize,
+    grammar_ctx: bool,
+) -> (usize, usize) {
+    let take = literal.len().min(cap.saturating_sub(drafts.len()));
+    drafts.extend_from_slice(&literal[..take]);
+    let min_order = if grammar_ctx || take > 0 { 3 } else { 4 };
+    let before = drafts.len();
+    if drafts.len() < cap && matcher.peek_match_order(cur_tok, drafts) >= min_order {
+        matcher.extend_drafts_in_place(cur_tok, drafts, cap);
+    }
+    (take, drafts.len() - before)
+}
+
+/// Stage A of a hybrid round for one slot: the chained grammar literal's tokens, extended by the
+/// suffix matcher, at most `cap` (`K - 1`) tokens.
+pub fn hybrid_stage_a_burst(
+    literal: Vec<i32>,
+    matcher: &crate::tool_routing::SuffixDraftMatcher,
+    cur_tok: i32,
+    cap: usize,
+) -> HybridBurst {
+    let mut tokens = Vec::with_capacity(cap);
+    let (grammar, _) = chain_grammar_and_suffix(&mut tokens, &literal, matcher, cur_tok, cap, false);
+    HybridBurst { tokens, grammar }
+}
+
+/// `true` when every slot of the round has a Stage A burst of [`HYBRID_STAGE_A_MIN_TOKENS`], so
+/// the round skips the DFlash2 draft and its readback.
+pub fn hybrid_all_covered(burst_lens: &[usize]) -> bool {
+    !burst_lens.is_empty() && burst_lens.iter().all(|&n| n >= HYBRID_STAGE_A_MIN_TOKENS)
+}
+
+/// One slot's drafts of a hybrid round. Rows `0..dirac_from` keep DFlash2's own draft
+/// distributions; rows `dirac_from..` are deterministic choices verified on Dirac rows
+/// (`len = 1, prob = 1.0`), which keeps the stochastic verify exact at any temperature.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HybridSlotDraft {
+    pub drafts: Vec<i32>,
+    pub dirac_from: usize,
+    pub grammar: usize,
+    pub suffix: usize,
+}
+
+/// Merges a slot's DFlash2 drafts (`None` when Stage A skipped the draft) with its Stage A burst:
+/// - a burst of [`HYBRID_STAGE_A_MIN_TOKENS`] (or no DFlash2 at all) replaces DFlash2 entirely;
+/// - a shorter grammar burst that disagrees with DFlash2 at position `p` splices there (rows
+///   `0..p` keep DFlash2's distributions, the grammar tokens follow on Dirac rows), since the
+///   grammar's structural syntax is forced while DFlash2 only guesses it;
+/// - otherwise DFlash2's drafts stay, and `extend(base)` (grammar + suffix on the virtual tail
+///   ending in `base`) fills the rows past them.
+///
+/// `extend` returns the tokens to append and how many of them came from the grammar. The result
+/// holds at most `cap` drafts.
+pub fn hybrid_slot_drafts<F>(
+    dflash2: Option<&[i32]>,
+    burst: &HybridBurst,
+    cap: usize,
+    extend: F,
+) -> HybridSlotDraft
+where
+    F: FnOnce(&[i32]) -> (Vec<i32>, usize),
+{
+    let grammar_len = burst.grammar.min(burst.tokens.len());
+    let dflash2 = match dflash2 {
+        Some(d) if burst.tokens.len() < HYBRID_STAGE_A_MIN_TOKENS => d,
+        _ => {
+            let drafts = burst.tokens[..burst.tokens.len().min(cap)].to_vec();
+            let grammar = grammar_len.min(drafts.len());
+            return HybridSlotDraft {
+                suffix: drafts.len() - grammar,
+                drafts,
+                dirac_from: 0,
+                grammar,
+            };
+        }
+    };
+    let d = &dflash2[..dflash2.len().min(cap)];
+    let g = &burst.tokens[..grammar_len];
+    let p = d.iter().zip(g).take_while(|(a, b)| a == b).count();
+    let (mut drafts, dirac_from, mut grammar) = if p < g.len() && p < d.len() {
+        let mut v = d[..p].to_vec();
+        v.extend_from_slice(&g[p..]);
+        v.truncate(cap);
+        let spliced = v.len() - p;
+        (v, p, spliced)
     } else {
-        CONCURRENT_SPEC_K
+        (d.to_vec(), d.len(), 0)
+    };
+    let mut suffix = 0;
+    if drafts.len() < cap {
+        let (ext, ext_grammar) = extend(&drafts);
+        let take = ext.len().min(cap - drafts.len());
+        drafts.extend_from_slice(&ext[..take]);
+        let g_added = ext_grammar.min(take);
+        grammar += g_added;
+        suffix = take - g_added;
+    }
+    HybridSlotDraft {
+        drafts,
+        dirac_from,
+        grammar,
+        suffix,
     }
 }
 
-/// Exactly `k - 1` drafts for one slot: DFlash2's drafts extended by a suffix match that agrees
-/// with them (see [`qwen4_cache::merge_suffix_and_dflash2_drafts`]; no DFlash2 confidences, so a
-/// suffix never overrides them), then padded with the last draft. Every draft past DFlash2's 7
-/// is a deterministic choice, so its Dirac draft row keeps the verify lossless at any temperature.
-pub fn concurrent_spec_k_drafts(
-    dflash2: &[i32],
-    suffix: &qwen4_cache::SuffixProposal,
-    k: usize,
-) -> Vec<i32> {
-    let mut drafts = qwen4_cache::merge_suffix_and_dflash2_drafts(dflash2, &[], suffix, k);
-    let pad = drafts.last().copied().unwrap_or(0);
-    drafts.resize(k - 1, pad);
-    drafts
+/// Single-stream point-mass mask (bit `j` = draft `j` on a Dirac row) of a hybrid plan.
+pub fn hybrid_point_mass_mask(plan: &HybridSlotDraft) -> u8 {
+    (plan.dirac_from..plan.drafts.len().min(MAX_VERIFY_DRAFTS)).fold(0u8, |m, j| m | (1u8 << j))
+}
+
+/// Packs every slot's plan for a `K = k` round: `[c, k - 1]` drafts (each slot padded with its
+/// last draft; padded rows are never read once `slot_draft_lens` stops the slot), the per-slot
+/// draft counts for `slot_draft_lens`, and each slot's first Dirac row.
+pub fn pack_hybrid_round(plans: &[HybridSlotDraft], k: usize) -> (Vec<i32>, Vec<i32>, Vec<usize>) {
+    let kd = k - 1;
+    let mut merged = Vec::with_capacity(plans.len() * kd);
+    let mut lens = Vec::with_capacity(plans.len());
+    let mut dirac_from = Vec::with_capacity(plans.len());
+    for p in plans {
+        let n = p.drafts.len().min(kd);
+        let pad = p.drafts[..n].last().copied().unwrap_or(0);
+        merged.extend_from_slice(&p.drafts[..n]);
+        merged.extend(std::iter::repeat_n(pad, kd - n));
+        lens.push(n as i32);
+        dirac_from.push(p.dirac_from.min(kd));
+    }
+    (merged, lens, dirac_from)
+}
+
+/// Runs of consecutive slots sharing the same first Dirac row, as `(first slot, slots, row)`:
+/// one 2D host upload per run writes their Dirac draft rows.
+pub fn dirac_row_runs(dirac_from: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (c, &from) in dirac_from.iter().enumerate() {
+        match runs.last_mut() {
+            Some(run) if run.2 == from => run.1 += 1,
+            _ => runs.push((c, 1, from)),
+        }
+    }
+    runs
+}
+
+/// Next chained structural literal after `text` (committed text, optionally followed by decoded
+/// drafts), up to [`HYBRID_LITERAL_MAX_CHARS`]: the tool-call grammar, else the JSON Schema
+/// lookahead on the text past `</think>`.
+pub fn chained_literal_after(
+    tool_grammar: Option<&crate::tool_routing::ToolCallGrammarDrafter>,
+    json: Option<&JsonSchemaLookahead>,
+    text: &str,
+) -> Option<String> {
+    if let Some(lit) = tool_grammar.and_then(|g| g.propose_chained_after(text, HYBRID_LITERAL_MAX_CHARS)) {
+        return Some(lit);
+    }
+    let after_think = text.rfind("</think>").map_or(text, |idx| &text[idx + "</think>".len()..]);
+    json.and_then(|j| j.propose_chained_after(after_think, HYBRID_LITERAL_MAX_CHARS))
+}
+
+/// Hybrid drafter state of one concurrent speculative slot: the request's tool-call grammar and
+/// JSON Schema lookahead, the decoded completion so far, and a suffix matcher seeded with the
+/// request's verbatim fragments (tool boilerplate, seller quotes, Doc Summary gaps) ahead of
+/// its prompt and accepted tokens. Built at handoff, dropped (and wiped) on release.
+#[derive(Debug, Clone)]
+pub struct SlotDraftState {
+    pub tool_grammar: Option<crate::tool_routing::ToolCallGrammarDrafter>,
+    pub json_lookahead: Option<JsonSchemaLookahead>,
+    /// Decoded completion text, tok0 onward.
+    pub committed_text: String,
+    matcher: crate::tool_routing::SuffixDraftMatcher,
+    /// History tokens in `matcher`: everything but the fed token, which the lookups append.
+    pushed: usize,
+}
+
+impl SlotDraftState {
+    /// Seeds the matcher with `boilerplate`, the grammar's own boilerplate and both drafters'
+    /// `seed_fragments`, each tokenized by `encode` (fragments under 4 tokens are skipped).
+    pub fn new<E>(
+        tool_grammar: Option<crate::tool_routing::ToolCallGrammarDrafter>,
+        json_lookahead: Option<JsonSchemaLookahead>,
+        boilerplate: &[&str],
+        mut encode: E,
+    ) -> Self
+    where
+        E: FnMut(&str) -> Vec<i32>,
+    {
+        let mut matcher = crate::tool_routing::SuffixDraftMatcher::with_capacity(4096);
+        for frag in boilerplate {
+            matcher.seed_boilerplate(&encode(frag));
+        }
+        if let Some(g) = tool_grammar.as_ref() {
+            g.seed_suffix_matcher(&mut matcher, &mut encode);
+        }
+        let seeds = tool_grammar
+            .iter()
+            .flat_map(|g| g.seed_fragments())
+            .chain(json_lookahead.iter().flat_map(JsonSchemaLookahead::seed_fragments));
+        for frag in seeds {
+            matcher.seed_boilerplate(&encode(&frag));
+        }
+        Self {
+            tool_grammar,
+            json_lookahead,
+            committed_text: String::new(),
+            matcher,
+            pushed: 0,
+        }
+    }
+
+    /// Pushes the history tokens the matcher does not hold yet (all but the fed token).
+    pub fn sync(&mut self, history: &[i32]) {
+        let live = history.len().saturating_sub(1);
+        if live > self.pushed {
+            self.matcher.push_slice(&history[self.pushed..live]);
+            self.pushed = live;
+        }
+    }
+
+    pub fn pushed(&self) -> usize {
+        self.pushed
+    }
+
+    pub fn matcher(&self) -> &crate::tool_routing::SuffixDraftMatcher {
+        &self.matcher
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.committed_text.push_str(text);
+    }
+
+    /// [`chained_literal_after`] with this slot's drafters.
+    pub fn literal_after(&self, text: &str) -> Option<String> {
+        chained_literal_after(self.tool_grammar.as_ref(), self.json_lookahead.as_ref(), text)
+    }
+
+    /// Zeroes the decoded text before dropping it (zero data retention).
+    pub fn wipe(&mut self) {
+        let mut bytes = std::mem::take(&mut self.committed_text).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
 }
 
 /// Entries per draft distribution row the stochastic verify reads (`[.., 32]` ids / probs).
@@ -1849,13 +2135,6 @@ pub fn dirac_draft_rows(tokens: &[i32]) -> (Vec<i32>, Vec<f32>, Vec<i32>) {
         probs[i * CONCURRENT_SPEC_DRAFT_TOPK] = 1.0;
     }
     (ids, probs, vec![1; n])
-}
-
-/// Drafts `D..k - 1` of every slot (`D = 7` DFlash2 drafts), slot-major, from the `[c, k - 1]`
-/// merged drafts of a `K = 12` round: the rows that get Dirac draft distributions.
-pub fn concurrent_spec_suffix_tail(merged: &[i32], k: usize) -> Vec<i32> {
-    let d = CONCURRENT_SPEC_K - 1;
-    merged.chunks_exact(k - 1).flat_map(|row| row[d..].iter().copied()).collect()
 }
 
 /// Byte offset of GDN layer `lin`'s `[C, K + 3, 8192]` F32 conv history inside the
@@ -1954,15 +2233,6 @@ pub fn concurrent_spec_tap_runs(num_accepted: &[usize], k: usize) -> Vec<(usize,
             run
         })
         .collect()
-}
-
-/// Brings a slot's suffix drafter up to `history` (prompt + generated tokens): ingests only the
-/// tokens past what it holds, or restarts it when `history` is shorter (a new request).
-pub fn sync_suffix_drafter(drafter: &mut qwen4_cache::SuffixDrafter, history: &[i32]) {
-    if history.len() < drafter.len() {
-        drafter.clear();
-    }
-    drafter.ingest_tokens(&history[drafter.len()..]);
 }
 
 /// `[C * K]` verify tokens: `[anchor[c], drafts[c * (K - 1)..(c + 1) * (K - 1)]]` per slot.
@@ -2776,12 +3046,45 @@ pub(crate) enum LoneSlotPromotion {
     },
 }
 
+/// A concurrent slot the driver reserved for a yielding single-stream job: admitted with the
+/// job's prompt and generated rows already counted, so its page table covers the next feed.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) struct SingleYieldSlot {
+    pub slot: usize,
+    pub page_table: Vec<u32>,
+}
+
+/// How [`ConcurrentSlotBackend::serve_single_preemptible`] ended.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) enum SingleServeOutcome {
+    /// The job ran to completion (or failed) and its `on_done` was called.
+    Finished,
+    /// The job's live state now sits in `slot`; it keeps decoding there.
+    Yielded { slot: usize, ls: Box<LiveConcurrentSlot> },
+    /// A slot was reserved but the handoff failed; `on_done` reported the error and the driver
+    /// releases `slot`.
+    YieldFailed { slot: usize },
+}
+
 /// GPU side of continuous batching.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) trait ConcurrentSlotBackend {
     fn max_seq_len(&self) -> usize;
     /// Serves a job alone on the single-stream path, calling its `on_token` / `on_done`.
     fn serve_single(&mut self, job: ConcurrentJob);
+    /// [`Self::serve_single`] that may hand the job to a concurrent slot mid-decode: at every
+    /// committed decode round boundary it calls `yield_gate(generated)`. When the gate returns a
+    /// reserved slot (a new job arrived and the scheduler holds pages for this one), the backend
+    /// moves the live single-stream state into that slot without recomputing anything and
+    /// returns [`SingleServeOutcome::Yielded`]. Default: never yields.
+    fn serve_single_preemptible(
+        &mut self,
+        job: ConcurrentJob,
+        _yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
+    ) -> SingleServeOutcome {
+        self.serve_single(job);
+        SingleServeOutcome::Finished
+    }
     /// Prefills `job` into `slot` (pages already reserved) and samples `tok0` without emitting
     /// it. The first `shared_prefix_rows` KV rows alias a pinned L1 prefix and are not written.
     /// Every `Ok` is later paired with one [`Self::release_slot`].
@@ -2813,6 +3116,10 @@ pub(crate) trait ConcurrentSlotBackend {
     /// Incremental UTF-8 text of `token` for `slot`.
     fn token_text(&mut self, slot: usize, token: i32) -> String;
     fn release_slot(&mut self, slot: usize);
+    /// Called right before `slot` is released, while `private_pages` (its KV pages that no
+    /// pinned prefix or other slot shares) still belong to it. The GPU backend zeroes the slot's
+    /// private VRAM when [`should_scrub_slot_vram`] says so. Default: nothing.
+    fn scrub_released_slot(&mut self, _slot: usize, _private_pages: &[u32], _zdr: bool) {}
     fn think_ids(&self) -> (Option<i32>, Option<i32>);
     /// Publishes a finished slot's turn trace (`/debug/traces/recent`; never for ZDR).
     fn record_turn_trace(&mut self, trace: std::sync::Arc<crate::telemetry::TurnTrace>, zdr: bool);
@@ -2880,6 +3187,81 @@ pub(crate) struct LiveConcurrentSlot {
 }
 
 #[cfg(any(feature = "cuda", test))]
+impl LiveConcurrentSlot {
+    /// A slot resuming a job the single-stream path already decoded `generated` tokens of: the
+    /// last one is the next feed, at mRoPE position `rope_pos`.
+    pub(crate) fn resumed(
+        job: ConcurrentJob,
+        generated: Vec<i32>,
+        rope_pos: i32,
+        prefill: GenerateSummary,
+    ) -> Self {
+        let mut history = Vec::with_capacity(job.input.prompt_tokens.len() + generated.len());
+        history.extend_from_slice(&job.input.prompt_tokens);
+        history.extend_from_slice(&generated);
+        Self {
+            next_token: generated.last().copied().unwrap_or(0),
+            emit_ns: Vec::with_capacity(job.input.max_tokens.saturating_sub(generated.len()).min(8192)),
+            job,
+            rope_pos,
+            history,
+            generated,
+            prefill,
+            t_decode: std::time::Instant::now(),
+        }
+    }
+
+    fn zdr(&self) -> bool {
+        self.job.ext.contract.as_ref().is_some_and(|c| c.zdr)
+    }
+}
+
+/// Scrubs (see [`ConcurrentSlotBackend::scrub_released_slot`]) and releases `slot`: the
+/// scheduler frees its pages and SSM state, then the backend drops its per-slot state.
+#[cfg(any(feature = "cuda", test))]
+fn release_concurrent_slot<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    slot: usize,
+    zdr: bool,
+) {
+    let shared_pages = sched.slot_shared_rows(slot) / qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
+    let private: Vec<u32> = sched
+        .slot_state(slot)
+        .map(|st| st.page_table[shared_pages.min(st.page_table.len())..].to_vec())
+        .unwrap_or_default();
+    backend.scrub_released_slot(slot, &private, zdr);
+    let _ = sched.release(slot);
+    backend.release_slot(slot);
+}
+
+/// Admits a yielding single-stream job (`prompt_len` prompt + `generated` tokens, the last not
+/// yet fed) into a free slot: pages for every row, prefill marked complete, decoded count set.
+/// `None` (nothing reserved) when no slot or pages are free.
+#[cfg(any(feature = "cuda", test))]
+fn reserve_single_yield_slot(
+    sched: &mut ConcurrentScheduler,
+    job: (u64, qwen4_cache::paged_slot_pool::SlotPriority, usize, usize),
+    generated: usize,
+) -> Option<SingleYieldSlot> {
+    let (job_id, priority, prompt_len, max_tokens) = job;
+    if generated == 0 || generated >= max_tokens {
+        return None;
+    }
+    let slot = sched.admit(job_id, priority, prompt_len, max_tokens).ok()?;
+    let ok = sched.complete_prefill(slot, prompt_len).is_ok()
+        && matches!(sched.record_decoded(slot, generated), Ok(false));
+    let page_table = sched.slot_state(slot).map(|st| st.page_table.clone());
+    match page_table {
+        Some(page_table) if ok => Some(SingleYieldSlot { slot, page_table }),
+        _ => {
+            let _ = sched.release(slot);
+            None
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
 fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     backend: &mut B,
     sched: &mut ConcurrentScheduler,
@@ -2887,8 +3269,8 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     ls: LiveConcurrentSlot,
     finish_reason: &'static str,
 ) {
-    let _ = sched.release(slot);
-    backend.release_slot(slot);
+    let zdr = ls.zdr();
+    release_concurrent_slot(backend, sched, slot, zdr);
     let mut summary = ls.prefill;
     let decode_ms = ls.t_decode.elapsed().as_secs_f64() * 1000.0;
     let decoded = ls.generated.len().saturating_sub(1);
@@ -2913,7 +3295,6 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
         summary.reasoning_tokens,
         ls.emit_ns,
     ));
-    let zdr = ls.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
     backend.record_turn_trace(std::sync::Arc::clone(&trace), zdr);
     summary.turn_trace = Some(trace);
     (ls.job.on_done)(Ok(summary));
@@ -3021,18 +3402,15 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     };
     let finished = match (sched.complete_prefill(slot, prompt_len), out.tok0) {
         (Err(err), _) => {
-            let _ = sched.release(slot);
-            backend.release_slot(slot);
+            release_concurrent_slot(backend, sched, slot, ls.zdr());
             (ls.job.on_done)(Err(anyhow::anyhow!("complete prefill: {err}")));
             return None;
         }
         (Ok(()), None) => {
             // tok0 was EOS: the prefill summary (and its trace) is already final.
-            let _ = sched.release(slot);
-            backend.release_slot(slot);
+            release_concurrent_slot(backend, sched, slot, ls.zdr());
             if let Some(ref trace) = ls.prefill.turn_trace {
-                let zdr = ls.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-                backend.record_turn_trace(std::sync::Arc::clone(trace), zdr);
+                backend.record_turn_trace(std::sync::Arc::clone(trace), ls.zdr());
             }
             (ls.job.on_done)(Ok(ls.prefill));
             return None;
@@ -3127,8 +3505,7 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
         Err(err) => {
             for slot in slots {
                 if let Some(ls) = live.remove(&slot) {
-                    let _ = sched.release(slot);
-                    backend.release_slot(slot);
+                    release_concurrent_slot(backend, sched, slot, ls.zdr());
                     (ls.job.on_done)(Err(anyhow::anyhow!("concurrent decode step: {err:#}")));
                 }
             }
@@ -3137,7 +3514,9 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
 }
 
 /// Continuous-batching driver behind [`LiveQwen4Engine::run_concurrent_batch`]:
-/// - one job and nothing else waiting: single-stream path (CUDA Graph, grammar, MTP, suffix);
+/// - one job and nothing else waiting: single-stream path (CUDA Graph, grammar, MTP, suffix),
+///   preemptible: when a job arrives mid-decode the solo job moves into a slot at the next
+///   round boundary and both decode together from the next tick;
 /// - no slot pool (`scheduler == None`): jobs run one after another, `Interactive` first;
 /// - otherwise up to 16 slots decode together; each step first polls for one new job when a
 ///   slot is free and admits + prefills at most one waiting job (`Interactive` first), then runs
@@ -3153,15 +3532,49 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     F: FnMut() -> Option<ConcurrentJob>,
 {
     let mut pending: std::collections::VecDeque<ConcurrentJob> = initial_jobs.into();
-    if pending.len() <= 1 {
-        match poll_new_jobs() {
-            Some(job) => pending.push_back(job),
-            None => {
-                if let Some(job) = pending.pop_front() {
-                    backend.serve_single(job);
+    let mut scheduler = scheduler;
+    let mut live = std::collections::BTreeMap::new();
+    while pending.len() <= 1 {
+        if let Some(job) = poll_new_jobs() {
+            pending.push_back(job);
+            break;
+        }
+        let Some(job) = pending.pop_front() else {
+            return;
+        };
+        let Some(sched) = scheduler.as_deref_mut() else {
+            backend.serve_single(job);
+            return;
+        };
+        let reservation = (
+            job.job_id,
+            concurrent_job_priority(&job),
+            job.input.prompt_tokens.len(),
+            job.input.max_tokens,
+        );
+        let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+        let mut arrived: Option<ConcurrentJob> = None;
+        let outcome = {
+            let mut gate = |generated: usize| {
+                if arrived.is_none() {
+                    arrived = poll_new_jobs();
                 }
-                return;
+                arrived.as_ref()?;
+                reserve_single_yield_slot(sched, reservation, generated)
+            };
+            backend.serve_single_preemptible(job, &mut gate)
+        };
+        match outcome {
+            SingleServeOutcome::Finished if arrived.is_none() => return,
+            SingleServeOutcome::Finished => {}
+            SingleServeOutcome::Yielded { slot, ls } => {
+                live.insert(slot, *ls);
             }
+            SingleServeOutcome::YieldFailed { slot } => release_concurrent_slot(backend, sched, slot, zdr),
+        }
+        pending.extend(arrived);
+        if !live.is_empty() {
+            break;
         }
     }
 
@@ -3177,7 +3590,6 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         }
     };
 
-    let mut live = std::collections::BTreeMap::new();
     while let Some(job) = take_next_concurrent_job(&mut pending) {
         if let Some(job) = admit_concurrent_job(backend, sched, &mut live, job) {
             pending.push_front(job);
@@ -3249,8 +3661,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         continue;
                     }
                     LoneSlotPromotion::Failed { ls, err } => {
-                        let _ = sched.release(slot);
-                        backend.release_slot(slot);
+                        release_concurrent_slot(backend, sched, slot, ls.zdr());
                         (ls.job.on_done)(Err(anyhow::anyhow!("promoted straggler decode: {err}")));
                         continue;
                     }
@@ -3271,6 +3682,14 @@ pub struct GenerateRequestExt {
     /// Hashed images in prompt order (index `i` matches `GenerateInput::images[i]`).
     pub vision_inputs: Option<Vec<crate::qwen4_vision::VisionImageInput>>,
     pub request_id: Option<String>,
+    /// `x-perence-cache-key`: when set, L2 checkpoints of this run live only sealed in the
+    /// [`EngineBlindCache`] under this client key, never in the plaintext checkpoint store.
+    pub blind_cache_key: Option<crate::tool_routing::BlindCacheKey>,
+    /// `x-perence-cache-turn`: rejects reads or seals older than the run's latest turn.
+    pub cache_turn: Option<u64>,
+    /// `x-perence-final-turn: true`: may read a checkpoint but saves none, and the blind run is
+    /// closed once the request finishes.
+    pub final_turn: bool,
 }
 
 /// Builds the XML tool-call grammar drafter from `tools_json`, applying the contract's
@@ -3514,7 +3933,8 @@ impl EngineSessionCaches {
             .map(Some)
     }
 
-    /// Deepest live checkpoint matching this prompt; never consulted under ZDR.
+    /// Deepest live checkpoint matching this prompt, from the run itself or the tenant's static
+    /// prefix; never consulted under ZDR.
     pub fn restore_checkpoint(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -3539,7 +3959,16 @@ impl EngineSessionCaches {
             mrope_positions,
         };
         self.checkpoints
-            .lookup_deepest(tenant_id, run_id, &prefix, std::time::SystemTime::now())
+            .lookup_best_for_request(tenant_id, run_id, &prefix, std::time::SystemTime::now())
+    }
+
+    /// Removes every plaintext checkpoint of `(tenant_id, run_id)`; returns how many.
+    pub fn evict_run(
+        &mut self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<usize, qwen4_cache::ttl_session_cache::SessionCacheError> {
+        self.checkpoints.evict_run(tenant_id, run_id)
     }
 
     /// Drops expired checkpoints and vision embeddings; returns how many were removed.
@@ -3564,6 +3993,329 @@ impl EngineSessionCaches {
 
     pub fn vision_bytes(&self) -> usize {
         self.vision.bytes_used()
+    }
+}
+
+/// Default RAM budget of the blind encrypted L2 cache; `QWEN4_BLIND_CACHE_MIB` overrides it.
+pub const DEFAULT_BLIND_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+/// Each blind run holds one sealed L2 checkpoint, replaced by every later save of the run.
+const BLIND_CHECKPOINT_OBJECT_ID: &str = "l2-checkpoint";
+/// Length of the prefix key sealed in front of each blind checkpoint payload.
+const BLIND_PREFIX_KEY_BYTES: usize = 32;
+
+/// `QWEN4_BLIND_CACHE_MIB` in bytes; unset or unparsable means [`DEFAULT_BLIND_CACHE_BYTES`].
+pub fn blind_cache_bytes_from_env(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_BLIND_CACHE_BYTES, |mib| mib.saturating_mul(1024 * 1024))
+}
+
+/// `true` when a request may store an L2 checkpoint: [`should_save_session_checkpoint`] and
+/// not the final turn.
+pub fn session_checkpoint_save_allowed(ext: &GenerateRequestExt) -> bool {
+    should_save_session_checkpoint(ext.contract.as_ref()) && !ext.final_turn
+}
+
+/// Shared by the engine (seal / open around prefill) and the HTTP task (run deletion, stats),
+/// so `DELETE /v1/cache/run/{id}` never queues behind a GPU batch.
+pub type SharedBlindCache = std::sync::Arc<std::sync::Mutex<EngineBlindCache>>;
+
+/// Counters exposed in `/debug/profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlindCacheStats {
+    pub active_runs: usize,
+    pub bytes: usize,
+    pub hits: u64,
+    pub seals: u64,
+    pub deletes: u64,
+}
+
+impl BlindCacheStats {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "blind_cache_active_runs": self.active_runs,
+            "blind_cache_bytes": self.bytes,
+            "blind_cache_hits": self.hits,
+            "blind_cache_seals": self.seals,
+            "blind_cache_deletes": self.deletes,
+        })
+    }
+}
+
+/// L2 checkpoints of `x-perence-cache-key` requests, held only as two-factor ciphertext in RAM
+/// ([`qwen4_cache::EphemeralRunCache`]): the client key plus a server erase secret per object.
+///
+/// The sealed plaintext is the checkpoint's prefix key followed by the session payload, so a
+/// restore matches tokens, image hashes and M-RoPE positions exactly as the plaintext store's
+/// key does. Nothing here touches disk or the plaintext [`EngineSessionCaches`].
+#[derive(Debug)]
+pub struct EngineBlindCache {
+    cache: qwen4_cache::EphemeralRunCache,
+    weights_fingerprint: u64,
+    hits: u64,
+    seals: u64,
+    deletes: u64,
+}
+
+/// The prompt a blind checkpoint is keyed by: tokens, `(position, raw image SHA-256)` pairs,
+/// and per-token M-RoPE positions (empty for text-only `(i, i, i)`).
+#[derive(Debug, Clone, Copy)]
+pub struct BlindPrefix<'a> {
+    pub tokens: &'a [i32],
+    pub image_hashes: &'a [(usize, [u8; 32])],
+    pub mrope_positions: &'a [[i32; 3]],
+}
+
+/// Overwrites a plaintext staging buffer with volatile writes before it is freed.
+struct WipeOnDrop(Vec<u8>);
+
+impl Drop for WipeOnDrop {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            // SAFETY: `byte` is a valid, aligned, exclusive reference into the live buffer. A
+            // volatile write cannot be removed as a dead store before the free.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl EngineBlindCache {
+    /// RAM-only cache of `max_bytes`; erase secrets get best-effort `mlock` + `MADV_DONTDUMP`.
+    pub fn new(max_bytes: usize, weights_fingerprint: u64) -> Self {
+        Self {
+            cache: qwen4_cache::EphemeralRunCache::new(qwen4_cache::EphemeralRunCacheConfig {
+                max_bytes,
+                memory_protection: qwen4_cache::MemoryProtectionMode::BestEffort,
+            }),
+            weights_fingerprint,
+            hits: 0,
+            seals: 0,
+            deletes: 0,
+        }
+    }
+
+    /// Budget from `QWEN4_BLIND_CACHE_MIB` (see [`blind_cache_bytes_from_env`]).
+    pub fn from_env(weights_fingerprint: u64) -> Self {
+        let raw = std::env::var("QWEN4_BLIND_CACHE_MIB").ok();
+        Self::new(blind_cache_bytes_from_env(raw.as_deref()), weights_fingerprint)
+    }
+
+    pub fn stats(&self) -> BlindCacheStats {
+        BlindCacheStats {
+            active_runs: self.cache.run_count(),
+            bytes: self.cache.bytes_used(),
+            hits: self.hits,
+            seals: self.seals,
+            deletes: self.deletes,
+        }
+    }
+
+    /// Binds every sealed object to the tenant, run, tool, release and loaded weights.
+    fn binding<'a>(
+        contract: &'a crate::tool_routing::RequestContract,
+        manifest_sha256: [u8; 32],
+    ) -> Result<qwen4_cache::RunBinding<'a>, qwen4_cache::BlindCacheError> {
+        let (tenant_id, run_id) = EngineSessionCaches::checkpoint_ids(contract).ok_or_else(|| {
+            qwen4_cache::BlindCacheError::InvalidInput("tenant_id and run_id are required".into())
+        })?;
+        Ok(qwen4_cache::RunBinding {
+            tenant_id,
+            run_id,
+            tool: contract.tool.as_tool_id(),
+            release: &contract.release,
+            manifest_sha256,
+        })
+    }
+
+    fn manifest_sha256(&self) -> [u8; 32] {
+        let mut seed = b"perence.blind.l2.v1\0".to_vec();
+        seed.extend_from_slice(&self.weights_fingerprint.to_le_bytes());
+        qwen4_cache::ttl_session_cache::sha256(&seed)
+    }
+
+    /// The plaintext store's prefix key at `depth` (tenant-salted, weights-bound).
+    fn prefix_key(
+        &self,
+        tenant_id: &str,
+        prefix: BlindPrefix<'_>,
+        depth: usize,
+    ) -> Option<[u8; BLIND_PREFIX_KEY_BYTES]> {
+        let prefix = qwen4_cache::ttl_session_cache::PrefixKeyInput {
+            tenant_salt: tenant_id.as_bytes(),
+            weights_fingerprint: self.weights_fingerprint,
+            token_ids: prefix.tokens,
+            image_hashes: prefix.image_hashes,
+            mrope_positions: prefix.mrope_positions,
+        };
+        prefix.keys_at(&[depth]).ok()?[0].map(|k| k.0)
+    }
+
+    /// Seals the session `payload` captured after all of `prefix.tokens`. ZDR or a zero TTL
+    /// seals nothing. The plaintext staging copy is wiped before returning.
+    pub fn seal_checkpoint(
+        &mut self,
+        client_key: &crate::tool_routing::BlindCacheKey,
+        contract: &crate::tool_routing::RequestContract,
+        turn: Option<u64>,
+        prefix: BlindPrefix<'_>,
+        payload: &[u8],
+        now_unix: u64,
+    ) -> Result<qwen4_cache::SealOutcome, qwen4_cache::BlindCacheError> {
+        if contract.zdr || contract.cache_ttl_secs == 0 {
+            return Ok(qwen4_cache::SealOutcome::SkippedZeroTtl);
+        }
+        let binding = Self::binding(contract, self.manifest_sha256())?;
+        let key = self
+            .prefix_key(binding.tenant_id, prefix, prefix.tokens.len())
+            .ok_or_else(|| {
+                qwen4_cache::BlindCacheError::InvalidInput("invalid checkpoint prefix".into())
+            })?;
+        let mut staging = WipeOnDrop(Vec::with_capacity(BLIND_PREFIX_KEY_BYTES + payload.len()));
+        staging.0.extend_from_slice(&key);
+        staging.0.extend_from_slice(payload);
+        let outcome = self.cache.seal_object(
+            client_key.as_bytes(),
+            qwen4_cache::SealRequest {
+                binding,
+                kind: qwen4_cache::ObjectKind::KvSsmCheckpoint,
+                object_id: BLIND_CHECKPOINT_OBJECT_ID,
+                ttl_secs: contract.cache_ttl_secs,
+                turn,
+                now_unix,
+            },
+            &staging.0,
+        )?;
+        if matches!(outcome, qwen4_cache::SealOutcome::Sealed { .. }) {
+            self.seals += 1;
+        }
+        Ok(outcome)
+    }
+
+    /// Opens the run's checkpoint when it covers a prefix of this request (tokens, images and
+    /// positions). A wrong key, another tenant, a closed or expired run, failed authentication,
+    /// or a prefix mismatch is an error that callers treat as a cold miss; the decrypted buffer
+    /// zeroizes itself on drop.
+    pub fn open_checkpoint(
+        &mut self,
+        client_key: &crate::tool_routing::BlindCacheKey,
+        contract: &crate::tool_routing::RequestContract,
+        turn: Option<u64>,
+        prefix: BlindPrefix<'_>,
+        now_unix: u64,
+    ) -> Result<qwen4_cache::FrozenToolState, qwen4_cache::BlindCacheError> {
+        if contract.zdr {
+            return Err(qwen4_cache::BlindCacheError::NotFound);
+        }
+        let binding = Self::binding(contract, self.manifest_sha256())?;
+        let plaintext = self.cache.open_object(
+            client_key.as_bytes(),
+            qwen4_cache::OpenRequest {
+                binding,
+                kind: qwen4_cache::ObjectKind::KvSsmCheckpoint,
+                object_id: BLIND_CHECKPOINT_OBJECT_ID,
+                turn,
+                now_unix,
+            },
+        )?;
+        let (sealed_key, payload) = plaintext
+            .split_first_chunk::<BLIND_PREFIX_KEY_BYTES>()
+            .ok_or(qwen4_cache::BlindCacheError::IntegrityFailure)?;
+        let state = decode_session_payload(payload)
+            .map_err(|_| qwen4_cache::BlindCacheError::IntegrityFailure)?;
+        let depth = state.header().prompt_token_len;
+        let request_key = self.prefix_key(binding.tenant_id, prefix, depth);
+        if request_key.as_ref() != Some(sealed_key) || !state.matches_prefix(prefix.tokens) {
+            return Err(qwen4_cache::BlindCacheError::NotFound);
+        }
+        self.hits += 1;
+        Ok(state)
+    }
+
+    /// Zeroizes the run's erase secrets (its ciphertext becomes undecryptable) and tombstones
+    /// it. `false` when the run does not exist or belongs to another tenant.
+    pub fn delete_run(&mut self, tenant_id: &str, run_id: &str) -> bool {
+        let deleted = self.cache.delete_run(tenant_id, run_id);
+        if deleted {
+            self.deletes += 1;
+        }
+        deleted
+    }
+
+    /// Closes a blind run once its final turn has finished. `true` when a run was closed.
+    pub fn close_run_after_final_turn(
+        &mut self,
+        contract: Option<&crate::tool_routing::RequestContract>,
+        client_key: Option<&crate::tool_routing::BlindCacheKey>,
+        final_turn: bool,
+    ) -> bool {
+        let ids = contract.and_then(EngineSessionCaches::checkpoint_ids);
+        match (final_turn, client_key, ids) {
+            (true, Some(_), Some((tenant_id, run_id))) => self.delete_run(tenant_id, run_id),
+            _ => false,
+        }
+    }
+
+    /// Erases runs past their deadline; returns how many.
+    pub fn evict_expired(&mut self, now_unix: u64) -> usize {
+        self.cache.evict_expired(now_unix)
+    }
+}
+
+/// What happened to the plaintext L2 checkpoints of a deleted run.
+#[derive(Debug)]
+pub enum CheckpointEviction {
+    /// Evicted inline; the count removed.
+    Evicted(usize),
+    /// The store was busy (a save or lookup held it), so a background thread evicts the run
+    /// once it is free. Server-side run tombstones already block every read meanwhile.
+    Deferred(std::thread::JoinHandle<()>),
+    Failed(String),
+}
+
+/// Result of [`delete_run_caches`].
+#[derive(Debug)]
+pub struct RunCacheDeletion {
+    /// The run's blind erase secrets were zeroized.
+    pub blind_erased: bool,
+    pub checkpoints: CheckpointEviction,
+}
+
+/// `DELETE /v1/cache/run/{id}`: shreds the blind run first (zeroizing 32-byte secrets under a
+/// lock nothing holds for long), then evicts plaintext checkpoints inline when the store is free
+/// or on a background thread when it is not, so the caller never waits behind a save.
+pub fn delete_run_caches(
+    blind: &std::sync::Mutex<EngineBlindCache>,
+    sessions: &std::sync::Arc<std::sync::Mutex<EngineSessionCaches>>,
+    tenant_id: &str,
+    run_id: &str,
+) -> RunCacheDeletion {
+    let blind_erased = blind
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .delete_run(tenant_id, run_id);
+    let evict = |caches: &mut EngineSessionCaches| match caches.evict_run(tenant_id, run_id) {
+        Ok(n) => CheckpointEviction::Evicted(n),
+        Err(err) => CheckpointEviction::Failed(err.to_string()),
+    };
+    let checkpoints = match sessions.try_lock() {
+        Ok(mut caches) => evict(&mut caches),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => evict(&mut poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let sessions = std::sync::Arc::clone(sessions);
+            let (tenant_id, run_id) = (tenant_id.to_string(), run_id.to_string());
+            CheckpointEviction::Deferred(std::thread::spawn(move || {
+                let mut caches = sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(err) = caches.evict_run(&tenant_id, &run_id) {
+                    tracing::warn!(error = %err, "deferred L2 run eviction failed");
+                }
+            }))
+        }
+    };
+    RunCacheDeletion {
+        blind_erased,
+        checkpoints,
     }
 }
 
@@ -3706,6 +4458,44 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
             &payload,
         )
         .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Blind counterpart of [`run_session_save_job`]: builds and encodes the checkpoint, then seals
+/// it in the [`EngineBlindCache`] under the client key. The encoded plaintext is wiped after
+/// sealing, and nothing reaches the plaintext checkpoint store or disk.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
+    blind: &std::sync::Mutex<EngineBlindCache>,
+    client_key: &crate::tool_routing::BlindCacheKey,
+    turn: Option<u64>,
+    job: &SessionSaveJob<B>,
+) -> anyhow::Result<qwen4_cache::SealOutcome> {
+    let state = job.raw.build_state()?;
+    let payload = WipeOnDrop(encode_session_payload(&state));
+    blind
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .seal_checkpoint(
+            client_key,
+            &job.contract,
+            turn,
+            BlindPrefix {
+                tokens: &job.raw.prompt_tokens,
+                image_hashes: &job.image_hashes,
+                mrope_positions: &job.mrope,
+            },
+            &payload.0,
+            unix_now_secs(),
+        )
+        .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Wall-clock unix seconds, the time base of the blind cache.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Locks the L2 / L3 caches; a panicked saver thread cannot poison them for later requests.
@@ -3901,6 +4691,52 @@ pub fn should_save_session_checkpoint(
             .is_some()
             && EngineSessionCaches::checkpoint_ids(c).is_some()
     })
+}
+
+/// [`should_save_session_checkpoint`] that also honors the request's [`PrivacyPolicy`]: a
+/// request without cache writes (`x-perence-cache-write: false`) or on its final turn
+/// (`x-perence-final-turn: true`, e.g. `doc-summary`, `tool-faq`, `tool-eval`) saves
+/// no L2 checkpoint, since no later turn reuses it.
+///
+/// [`PrivacyPolicy`]: crate::tool_routing::PrivacyPolicy
+pub fn should_save_session_checkpoint_with_privacy(
+    contract: Option<&crate::tool_routing::RequestContract>,
+    privacy: Option<&crate::tool_routing::PrivacyPolicy>,
+) -> bool {
+    should_save_session_checkpoint(contract)
+        && privacy.is_none_or(|p| p.cache_write && !p.final_turn)
+}
+
+/// `true` when a released slot's private VRAM (SSM banks, conv state, DFlash2 ring, private KV
+/// and scale pages) is zeroed before its pages return to the free pool: always for ZDR, and for
+/// every request with `QWEN4_SCRUB_VRAM_ON_RELEASE=1`.
+pub fn should_scrub_slot_vram(zdr: bool, scrub_all: bool) -> bool {
+    zdr || scrub_all
+}
+
+/// `QWEN4_SCRUB_VRAM_ON_RELEASE`: `1` / `true` scrubs every released slot, not only ZDR ones.
+pub fn parse_scrub_vram_env(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true" | "on"))
+}
+
+/// Consecutive KV page ids as `(first page, pages)` runs, so a scrub issues one
+/// `cuMemsetD8Async` per run and buffer instead of one per page.
+pub fn coalesce_page_runs(pages: &[u32]) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &p in pages {
+        match runs.last_mut() {
+            Some((start, n)) if *start + *n == p => *n += 1,
+            _ => runs.push((p, 1)),
+        }
+    }
+    runs
+}
+
+/// `true` when the single-stream decode state is committed exactly up to the next feed: every
+/// prompt and generated token except the last one has its KV row written (`kv_rows`), so the
+/// state can move into a concurrent slot whose next step feeds that last token.
+pub fn single_stream_can_yield(kv_rows: usize, prompt_len: usize, generated: usize) -> bool {
+    generated > 0 && kv_rows + 1 == prompt_len + generated
 }
 
 /// Which cached prefix seeds the GPU state before prefill.
@@ -8612,6 +9448,257 @@ pub fn v28_qsa_union_attn_grid(b: i32) -> (u32, u32, u32) {
     (2, v28_qsa_query_tiles(b), 4)
 }
 
+// ============================================================================================
+// Track E2 (V29): wide HC verify / prefill kernels, 32-split lm_head, K <= 16 verify reducer,
+// device-length DFlash2 shortlist lm_head (`qwen4_sm120_v29.cuh`).
+// ============================================================================================
+
+/// Frozen V29 kernel ABI of `qwen4_sm120_v29.cuh`: `(name, parameter count)`. All optional:
+/// older cubins report them missing.
+pub const V29_KERNEL_ABI: [(&str, usize); 6] = [
+    ("shared_gate_bf16_dot_v29_sm120", 5),
+    ("fused_hc_inject_rmsnorm_wide_v29_sm120", 9),
+    ("fused_hc_up_mix_nvfp4_wide_v29_sm120", 8),
+    ("lmhead_nvfp4_w4a4_topk32_v29_sm120", 11),
+    ("lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120", 18),
+    ("dflash2_shortlist_lmhead_dynlen_v29_sm120", 11),
+];
+
+/// Indices into [`V29_KERNEL_ABI`] (and `Kernels::v29`).
+pub const V29_SHARED_GATE_DOT: usize = 0;
+pub const V29_HC_INJECT_WIDE: usize = 1;
+pub const V29_HC_UP_MIX_WIDE: usize = 2;
+pub const V29_LMHEAD_TOPK32: usize = 3;
+pub const V29_STOCH_VERIFY: usize = 4;
+pub const V29_DFLASH2_SHORTLIST_DYNLEN: usize = 5;
+
+/// Vocab slices (partial Top-32 lists per row) of `lmhead_nvfp4_w4a4_topk32_v29_sm120`
+/// (`V29_LM_VBLOCKS`): grid `(32, ceil(B / 32))` is 384 CTAs at `B = 384`, enough to fill the
+/// 170 SMs x 2 CTAs of an RTX 5090, where the 16-slice V27 kernel left half of them idle.
+pub const V29_LMHEAD_V_BLOCKS: usize = 32;
+/// Largest `K` (verify rows per slot) the V29 stochastic verify reducer accepts (`V29_MAX_K`).
+pub const V29_MAX_K: usize = 16;
+
+/// V29 paths resolved against `use_sm120`, the `QWEN4_V29*` switches and the loaded kernels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V29Switches {
+    /// `QWEN4_V29_SHARED_GATE`: the MoE shared-expert gate logit for `B >= 2` rows.
+    pub shared_gate: bool,
+    /// `QWEN4_V29_HC_INJECT`: HC inject + RMSNorm for `B > 8` rows.
+    pub hc_inject_wide: bool,
+    /// `QWEN4_V29_HC_UP_MIX`: NVFP4 `hc.up` + 4-stream mix for `B > 8` rows.
+    pub hc_up_mix_wide: bool,
+    /// `QWEN4_V29_LMHEAD`: 32-slice fused W4A4 verify `lm_head` (needs the V26 row quantizer).
+    /// Requires [`Self::verify`]: the V25 reducer scans only 768 of the 1,024 candidates 32
+    /// slices write, so pairing it with this kernel would drop real Top-32 entries.
+    pub lmhead: bool,
+    /// `QWEN4_V29_VERIFY`: the K <= 16 per-slot-length stochastic verify reducer.
+    pub verify: bool,
+    /// `QWEN4_V29_DFLASH2_DYNLEN`: the device-length DFlash2 shortlist `lm_head`.
+    pub dflash2_dynlen: bool,
+}
+
+impl V29Switches {
+    /// Every path defaults on; `QWEN4_V29=0` turns all of them off, and each per-path switch
+    /// turns off just its own path. A path is only enabled when `use_sm120` and its kernel is
+    /// loaded.
+    pub fn resolve(get: impl Fn(&str) -> Option<String>, loaded: [bool; 6], use_sm120: bool) -> Self {
+        let master = parse_default_on_env(get("QWEN4_V29").as_deref());
+        let on = |key: &str, idx: usize| {
+            master && use_sm120 && loaded[idx] && parse_default_on_env(get(key).as_deref())
+        };
+        let verify = on("QWEN4_V29_VERIFY", V29_STOCH_VERIFY);
+        Self {
+            shared_gate: on("QWEN4_V29_SHARED_GATE", V29_SHARED_GATE_DOT),
+            hc_inject_wide: on("QWEN4_V29_HC_INJECT", V29_HC_INJECT_WIDE),
+            hc_up_mix_wide: on("QWEN4_V29_HC_UP_MIX", V29_HC_UP_MIX_WIDE),
+            lmhead: verify && on("QWEN4_V29_LMHEAD", V29_LMHEAD_TOPK32),
+            verify,
+            dflash2_dynlen: on("QWEN4_V29_DFLASH2_DYNLEN", V29_DFLASH2_SHORTLIST_DYNLEN),
+        }
+    }
+}
+
+/// V29 fields of `/debug/profile`.
+pub fn v29_profile_fields(loaded: &[bool; 6], enabled: &V29Switches, draft_graph_hits: u64) -> serde_json::Value {
+    let missing: Vec<&str> = V29_KERNEL_ABI
+        .iter()
+        .zip(loaded)
+        .filter(|(_, ok)| !**ok)
+        .map(|((name, _), _)| *name)
+        .collect();
+    serde_json::json!({
+        "v29_kernels_loaded": V29_KERNEL_ABI.len() - missing.len(),
+        "v29_kernels_total": V29_KERNEL_ABI.len(),
+        "v29_kernels_missing": missing,
+        "v29_shared_gate_enabled": enabled.shared_gate,
+        "v29_hc_inject_wide_enabled": enabled.hc_inject_wide,
+        "v29_hc_up_mix_wide_enabled": enabled.hc_up_mix_wide,
+        "v29_lmhead_enabled": enabled.lmhead,
+        "v29_verify_enabled": enabled.verify,
+        "v29_dflash2_dynlen_enabled": enabled.dflash2_dynlen,
+        "concurrent_spec_draft_graph_hits": draft_graph_hits,
+    })
+}
+
+/// `true` when the `[n, k]` BF16 shared-expert gate of a `b`-row forward runs
+/// `shared_gate_bf16_dot_v29_sm120` instead of `f32_to_bf16_vec` + a cuBLAS `N = 1` GEMM: one
+/// output column (`n == 1`), `k % 4 == 0` (each lane reads 4 consecutive elements) and `b >= 2`
+/// (decode at `b = 1` keeps its fused prelude kernels).
+pub fn should_use_v29_shared_gate(enabled: bool, b: i32, n: i32, k: i32) -> bool {
+    enabled && b >= 2 && n == 1 && k > 0 && k % 4 == 0
+}
+
+/// `true` when a `b`-row HC boundary runs a wide V29 kernel: `b > 8`, where the V7 / V14 / V18
+/// fused kernels stop and the old path ran unfused launches.
+pub fn should_use_v29_hc_wide(enabled: bool, b: i32) -> bool {
+    enabled && b > MAX_DECODE_BATCH as i32
+}
+
+/// Launch shape of `shared_gate_bf16_dot_v29_sm120`: one warp per row, 4 rows per CTA.
+pub fn v29_shared_gate_dims(b: i32) -> LaunchDims {
+    (((b.max(1) as u32).div_ceil(4), 1, 1), (128, 1, 1))
+}
+
+/// Launch shape of `fused_hc_inject_rmsnorm_wide_v29_sm120`: one CTA per `(stream, row)`.
+pub fn v29_hc_inject_dims(b: i32) -> LaunchDims {
+    ((4, b.max(1) as u32, 1), (256, 1, 1))
+}
+
+/// Launch shape of `fused_hc_up_mix_nvfp4_wide_v29_sm120`: 256 column CTAs x 16-row tiles.
+pub fn v29_hc_up_mix_dims(b: i32) -> LaunchDims {
+    ((256, (b.max(1) as u32).div_ceil(16), 1), (256, 1, 1))
+}
+
+/// Launch shape of `lmhead_nvfp4_w4a4_topk32_v29_sm120` over `b` rows and `nvb` vocab slices.
+pub fn v29_lmhead_dims(b: usize, nvb: usize) -> LaunchDims {
+    ((nvb as u32, (b.max(1) as u32).div_ceil(32), 1), (128, 1, 1))
+}
+
+/// Partial Top-32 lists per row the concurrent verify `lm_head` writes: 32 with the V29 kernel,
+/// else the 16 of the V27 kernel / the V25 Stage-1.
+pub fn concurrent_verify_lmhead_blocks(v29_lmhead: bool) -> usize {
+    if v29_lmhead { V29_LMHEAD_V_BLOCKS } else { CONCURRENT_SPEC_LMHEAD_BLOCKS }
+}
+
+/// `cuBLASLt` NVFP4 `M` buckets idle prewarm resolves for a `max_b`-row scratch: the canonical
+/// buckets up to `max_b`, then the 2,048-row prefill chunk and, on 4,096-row scratch, 4,096
+/// (both already multiples of 16, so [`cublaslt_nvfp4_bucket_m`] maps those chunks onto them).
+#[cfg(any(feature = "cuda", test))]
+fn cublaslt_prewarm_buckets(max_b: i32) -> Vec<i32> {
+    CUBLASLT_NVFP4_CANONICAL_BUCKETS
+        .iter()
+        .copied()
+        .chain([2048, 4096])
+        .filter(|&b| b <= max_b)
+        .collect()
+}
+
+/// `true` when a single-stream prefill chunk runs the MTP head over its rows. With DFlash2
+/// loaded MTP never drafts once the ring is valid, so the per-chunk MTP KV fill is dead work
+/// unless `QWEN4_DFLASH2_SYNC_MTP` asks for it; without DFlash2 MTP is the drafter and runs.
+pub fn should_run_mtp_prefill_chunk(mtp_active: bool, dflash2_loaded: bool, sync_mtp: bool) -> bool {
+    mtp_active && (!dflash2_loaded || sync_mtp)
+}
+
+/// `true` when a single-stream request runs the speculative decode loop: MTP or DFlash2 can
+/// draft, and the grammar / suffix drafters ride on either.
+pub fn single_stream_spec_active(mtp_active: bool, dflash2_loaded: bool) -> bool {
+    mtp_active || dflash2_loaded
+}
+
+/// `true` when the first `l1_tokens` prompt tokens (the shared L1 prefix) hold no image
+/// placeholder, so its KV pages can be shared copy-on-write; images later in the prompt never
+/// touch the shared rows.
+pub fn l1_prefix_is_text_only(prompt_tokens: &[i32], l1_tokens: usize, image_pad_id: i32) -> bool {
+    !prompt_tokens[..l1_tokens.min(prompt_tokens.len())].contains(&image_pad_id)
+}
+
+/// Copy descriptor that gathers stream 0 (`HIDDEN_SIZE` F32) of each of `b` HC rows
+/// (`HC_COUNT x HIDDEN_SIZE` F32 apart) into a contiguous `[b, HIDDEN_SIZE]` F32 buffer: one
+/// `cuMemcpy2DAsync` instead of `b` row copies.
+#[cfg(any(feature = "cuda", test))]
+fn hc_stream0_gather_2d(dst: u64, src: u64, b: usize) -> cuda_memcpy2d_abi::CuMemcpy2D {
+    let row = qwen4_core::HIDDEN_SIZE * 4;
+    cuda_memcpy2d_abi::CuMemcpy2D::device(dst, row, src, SNAPSHOT_HC_STREAM_BYTES, row, b)
+}
+
+/// RAII pause of background Engram warmup: calls `set(true)` on creation and `set(false)` on
+/// drop, so the resume runs on every exit path of the foreground prefill it brackets.
+pub struct WarmupPauseGuard<F: FnMut(bool)> {
+    set: F,
+}
+
+impl<F: FnMut(bool)> WarmupPauseGuard<F> {
+    pub fn new(mut set: F) -> Self {
+        set(true);
+        Self { set }
+    }
+}
+
+impl<F: FnMut(bool)> Drop for WarmupPauseGuard<F> {
+    fn drop(&mut self) {
+        (self.set)(false);
+    }
+}
+
+/// When `QWEN4_PROFILE_VERIFY_LAYERS` captures its one verify forward profile: past the cold
+/// first rounds (graph capture, page faults, allocator growth) and at a batch of interest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifyProfileArm {
+    /// Concurrent speculative rounds to skip first.
+    pub min_round: u64,
+    /// Smallest `C` (active slots) of the profiled round.
+    pub min_c: usize,
+}
+
+/// Warm-up rounds `QWEN4_PROFILE_VERIFY_LAYERS` skips before profiling.
+pub const VERIFY_PROFILE_WARM_ROUNDS: u64 = 4;
+
+impl VerifyProfileArm {
+    /// `1|true|on` profiles the first warmed round (`round >= 4`) at any `C`; an integer `n >= 2`
+    /// waits for a warmed round with `C >= n` (e.g. `32` for the `C = 32` steady state). Unset,
+    /// `0` or anything else leaves profiling off.
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        let raw = raw?.trim();
+        let min_c = match raw.parse::<usize>() {
+            Ok(0) => return None,
+            Ok(n) => n,
+            Err(_) if parse_default_off_env(Some(raw)) => 1,
+            Err(_) => return None,
+        };
+        Some(Self { min_round: VERIFY_PROFILE_WARM_ROUNDS, min_c })
+    }
+
+    /// `true` for the round to profile (`round` counts rounds already run).
+    pub fn fires(&self, round: u64, c: usize) -> bool {
+        round >= self.min_round && c >= self.min_c
+    }
+}
+
+/// Smallest prefill chunk `QWEN4_PROFILE_PREFILL_LAYERS=1` profiles.
+pub const PREFILL_PROFILE_MIN_ROWS: usize = 512;
+
+/// One-line summary of a profiled prefill chunk: embedding, Layer-1 PLE, the 7 layer stages
+/// of [`sum_verify_layer_stages`] over the 40 layers, the final HC + `lm_head`, and their total.
+/// The PLE runs between Layer 0 and Layer 1, inside the span the next HC mark closes, so its
+/// time moves from `hc_ms` to `ple_ms`.
+pub fn prefill_layer_profile_line(totals: &[f64; 7], embed_ms: f64, ple_ms: f64, lmhead_ms: f64) -> String {
+    let mut stages = *totals;
+    stages[VerifyLayerStage::Hc as usize] -= ple_ms;
+    let mut line = vec![format!("embed_ms={embed_ms:.3}"), format!("ple_ms={ple_ms:.3}")];
+    line.extend(
+        VERIFY_LAYER_STAGE_FIELDS
+            .iter()
+            .zip(&stages)
+            .map(|(field, ms)| format!("{field}={ms:.3}")),
+    );
+    line.push(format!("lmhead_ms={lmhead_ms:.3}"));
+    let total = embed_ms + ple_ms + stages.iter().sum::<f64>() + lmhead_ms;
+    line.push(format!("total_ms={total:.3}"));
+    line.join(" ")
+}
+
 /// Stages of the opt-in `QWEN4_PROFILE_VERIFY_LAYERS=1` concurrent verify forward profile, in
 /// log order. Each mark closes the stage it names: the GPU time since the previous mark is
 /// billed to it.
@@ -8734,55 +9821,20 @@ pub fn l2_persist_transition(active: bool, pinned_at_boot: bool, concurrent: boo
     }
 }
 
-/// Verify rows per slot when the suffix drafter extends DFlash2's 7 drafts (`V25_MAX_K`).
-pub const CONCURRENT_SPEC_MAX_K: usize = 12;
-/// Suffix match order that counts a slot as a strong match for `K = 12`.
-pub const ADAPTIVE_SPEC_K_MIN_ORDER: usize = 4;
-/// Suffix confidence that counts a slot as a strong match for `K = 12` on its own.
-pub const ADAPTIVE_SPEC_K_MIN_CONFIDENCE: f32 = 0.5;
-/// Continuation tokens a strong suffix match must offer: a suffix only replaces DFlash2's 7
-/// drafts when it agrees with all of them and goes further
-/// ([`qwen4_cache::merge_suffix_and_dflash2_drafts`]), so 8 is the least that lands a draft 8.
-pub const ADAPTIVE_SPEC_K_MIN_CONTINUATION: usize = CONCURRENT_SPEC_K;
+/// Widest verify rows per slot of a hybrid round: the anchor plus 15 drafts (`V29_MAX_K`).
+pub const CONCURRENT_SPEC_MAX_K: usize = 16;
+/// Middle verify width: `C = 25..=32` slots fit `C x 12 <= 384` rows but not `C x 16`.
+pub const CONCURRENT_SPEC_MID_K: usize = 12;
 
-/// Most verify rows of a `K = 12` round: past about 400 rows the W4A16 MoE verify crosses a
-/// tile cliff, so `C = 32 x K = 12 = 384` is the ceiling.
+/// Most verify rows of a wide round: past about 400 rows the W4A16 MoE verify crosses a tile
+/// cliff, so `C = 32 x K = 12 = 384` and `C = 24 x K = 16 = 384` are the ceilings.
 pub const ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS: usize = 384;
 
-/// Strong suffix matches a `c`-slot round needs for `K = 12`: a quarter of the slots, at least
-/// one. Slots without a match still verify 12 rows, on Dirac rows that keep them lossless, so a
-/// few mid-number / mid-key slots no longer hold every repeating slot at `K = 8`.
+/// Slots that must want a wider verify before a `c`-slot round widens: a quarter of the slots,
+/// at least one. Slots with fewer drafts stop early through `slot_draft_lens`, so a few
+/// mid-number / mid-key slots no longer hold every repeating slot at `K = 8`.
 pub fn adaptive_spec_k_quorum(c: usize) -> usize {
     c.div_ceil(4).max(1)
-}
-
-/// Verify rows per slot of the next round: [`CONCURRENT_SPEC_MAX_K`] when `c * 12` rows fit both
-/// `max_rows` and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`] and at least [`adaptive_spec_k_quorum`]
-/// of the `c` active slots have a strong suffix match (order `>= 4` or confidence `>= 0.5`, and
-/// `>= 8` continuation tokens), else [`CONCURRENT_SPEC_K`].
-pub fn select_adaptive_spec_k(
-    proposals: &[qwen4_cache::SuffixProposal],
-    max_rows: usize,
-    c: usize,
-) -> usize {
-    let strong = proposals
-        .iter()
-        .take(c)
-        .filter(|p| {
-            (p.match_order >= ADAPTIVE_SPEC_K_MIN_ORDER
-                || p.confidence >= ADAPTIVE_SPEC_K_MIN_CONFIDENCE)
-                && p.tokens.len() >= ADAPTIVE_SPEC_K_MIN_CONTINUATION
-        })
-        .count();
-    let rows = c * CONCURRENT_SPEC_MAX_K;
-    if c > 0
-        && rows <= max_rows.min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
-        && strong >= adaptive_spec_k_quorum(c)
-    {
-        CONCURRENT_SPEC_MAX_K
-    } else {
-        CONCURRENT_SPEC_K
-    }
 }
 
 /// `true` when an L1 `.q4state` prefix of `prefix_tokens` ends on a KV page boundary, so slots
@@ -9238,26 +10290,35 @@ mod cuda_engine {
     }
 
     use super::{
-        CONCURRENT_SPEC_MAX_K, L1PrefixHint, QSA_BLOCK_TOKENS, QSA_HEAD_DIM, QSA_INDEX_QK_DIM,
+        CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, L1PrefixHint, QSA_BLOCK_TOKENS, QSA_HEAD_DIM, QSA_INDEX_QK_DIM,
         QSA_SELECTED_BLOCKS, SpecLmHead, V26_MOE_PLAN_TILES,
         V26_MOE_W4A4_DOWN, V26_MOE_W4A4_GATE_UP, V26_QSA_PREP_POOL, V26_QSA_SCORE_TOPK,
         V26_QSA_SPARSE_PREFILL, V27_GDN_CHUNK, V27_GDN_PREP, V27_GDN_RECUR, V27_LMHEAD_TOPK32,
-        V27_LMHEAD_V_BLOCKS, Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
-        V27_KERNEL_ABI, qsa_indexer_cache_bytes, sync_suffix_drafter,
+        Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
+        V27_KERNEL_ABI, qsa_indexer_cache_bytes,
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
         v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
         V28_SHARED_DOWN_BF16_TC, V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16,
         V28_GDN_RECUR, V28_GDN_RECUR_DIMS, V28_QSA_SCORE_TOPK_UNION, V28_QSA_UNION_PREFILL,
         should_use_v28_shared_down, should_use_v28_w4a16_moe, should_use_v28_gdn, v28_moe_max_tiles,
         v28_qsa_union_grid_x, v28_qsa_union_attn_grid,
-        wave3c_profile_fields, concurrent_spec_k_drafts, kv_page_copy_plan_after_shared,
-        l1_prefix_key, qsa_forward_plan, round_spec_k, concurrent_spec_suffix_tail,
+        wave3c_profile_fields, kv_page_copy_plan_after_shared,
+        l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k, select_hybrid_spec_k,
+        hybrid_stage_a_burst, hybrid_all_covered, hybrid_slot_drafts, chain_grammar_and_suffix,
+        pack_hybrid_round, dirac_row_runs, HybridBurst, HybridSlotDraft, SlotDraftState,
+        chained_literal_after, hybrid_point_mass_mask, coalesce_page_runs, single_stream_can_yield,
+        should_scrub_slot_vram, parse_scrub_vram_env, SingleServeOutcome, SingleYieldSlot,
         dirac_draft_rows, engram_verify_windows, gdn_conv_hist_layer_offset_bytes, qsa_max_tokens,
         resolve_prefill_chunk, l2_persist_transition, MAX_CONCURRENT_SPEC_SLOTS,
         prefill_slot_forces_dflash2, resolve_use_sm120,
         VerifyLayerStage, VERIFY_LAYER_PROFILE_EVENTS, sum_verify_layer_stages,
         verify_layer_profile_line, SpecGraphAction, SpecGraphCache, SpecVerifyStage,
         concurrent_spec_graph_key, concurrent_spec_verify_plan, CONCURRENT_SPEC_GRAPH_STAGES,
+        V29_KERNEL_ABI, V29Switches, v29_profile_fields, cublaslt_prewarm_buckets,
+        hc_stream0_gather_2d, l1_prefix_is_text_only, should_run_mtp_prefill_chunk,
+        WarmupPauseGuard, single_stream_spec_active, VerifyProfileArm, PREFILL_PROFILE_MIN_ROWS, prefill_layer_profile_line, V29_DFLASH2_SHORTLIST_DYNLEN, V29_STOCH_VERIFY, V29_LMHEAD_TOPK32, v29_lmhead_dims, concurrent_verify_lmhead_blocks,
+        V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, v29_hc_inject_dims,
+        V29_SHARED_GATE_DOT, should_use_v29_shared_gate, v29_shared_gate_dims,
     };
     use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
     use std::ffi::{CString, c_char, c_int, c_void};
@@ -9289,7 +10350,7 @@ mod cuda_engine {
         swizzle_nvfp4_scales_128x4,
     };
     use serde::Deserialize;
-    use tracing::{info, warn};
+    use tracing::{debug, info, warn};
 
     use super::cublaslt_nvfp4_abi::{
         CUBLAS_COMPUTE_32F, CUBLAS_OP_N, CUBLAS_OP_T, CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
@@ -9305,11 +10366,11 @@ mod cuda_engine {
     use super::{
         PrefixSource, SESSION_SNAPSHOT_TOOL_ID, TRACE_RING_STAMP_BYTES, decode_session_payload,
         decode_turn_gpu_readback, image_hash_positions, mrope_positions,
-        parse_fused_stoch_verify_env, select_prefix_source, should_save_session_checkpoint, l1_cow_prefix_tokens, CUBLASLT_FALLBACKS,
+        parse_fused_stoch_verify_env, select_prefix_source, l1_cow_prefix_tokens, CUBLASLT_FALLBACKS,
         snapshot_state_is_compatible, trace_ring_bind_payload, use_v13_fused_stoch_verify,
     };
     use super::{
-        BootStats, CUBLASLT_NVFP4_CANONICAL_BUCKETS, DECODE_CTRL_BYTES, DECODE_CTRL_POS_BYTE_OFF,
+        BootStats, DECODE_CTRL_BYTES, DECODE_CTRL_POS_BYTE_OFF,
         DECODE_CTRL_SEQ_POS_BYTE_OFF, DECODE_CTRL_TOKS_BYTE_OFF, DEFAULT_VRAM_TOOL_BANK_BYTES,
         DecodeGraphMode, DecodeOutputMode, DecodeStats, FusedProjBatchVariant, GPU_RNG_U32_BYTES,
         GPU_SAMPLE_CTRL_BYTES, GPU_SAMPLE_F32_BYTES, GenerateInput, GenerateSummary, HcBufSlot,
@@ -9459,6 +10520,8 @@ mod cuda_engine {
         select_v13_moe_path, should_use_v13_shared_down_prefill, v13_shared_down_tile_rows,
     };
     use super::{
+        BlindPrefix, EngineBlindCache, SharedBlindCache, run_blind_session_save_job,
+        session_checkpoint_save_allowed, unix_now_secs,
         CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecRowView, SpecIngestRow,
         V21_DFLASH2_SPLITKV_SPLITS, V25_DFLASH2_ATTN, V25_DFLASH2_EMBED, V25_DFLASH2_GATHER_TAIL,
         V25_DFLASH2_GEMM_BF16, V25_DFLASH2_GEMM_FP8, V25_DFLASH2_QK_NORM_ROPE,
@@ -9929,6 +10992,43 @@ mod cuda_engine {
                 .map(|(i, &stage)| Ok((stage, self.events.elapsed_ms(i, i + 1)?)))
                 .collect::<Result<Vec<_>>>()?;
             Ok(sum_verify_layer_stages(&marks))
+        }
+    }
+
+    /// Edge events of a `QWEN4_PROFILE_PREFILL_LAYERS` chunk (indices into
+    /// `PrefillLayerProfiler::edges`).
+    const PREFILL_EV_START: usize = 0;
+    const PREFILL_EV_AFTER_EMBED: usize = 1;
+    const PREFILL_EV_BEFORE_PLE: usize = 2;
+    const PREFILL_EV_AFTER_PLE: usize = 3;
+    const PREFILL_EV_AFTER_LAYERS: usize = 4;
+    const PREFILL_EV_AFTER_LMHEAD: usize = 5;
+
+    /// Opt-in (`QWEN4_PROFILE_PREFILL_LAYERS=1`) GPU profile of each prefill chunk of at least
+    /// [`PREFILL_PROFILE_MIN_ROWS`] rows: the 7 per-layer stages through the same marks as the
+    /// verify profile, plus edge events around the embedding, Layer-1 PLE and `lm_head`.
+    struct PrefillLayerProfiler {
+        layers: VerifyLayerProfiler,
+        edges: TimedEvents,
+    }
+
+    impl PrefillLayerProfiler {
+        fn new(mem_ops: &CudaMemOps) -> Result<Self> {
+            Ok(Self {
+                layers: VerifyLayerProfiler::new(mem_ops)?,
+                edges: TimedEvents::new(mem_ops, PREFILL_EV_AFTER_LMHEAD + 1)?,
+            })
+        }
+
+        /// The log line; call after the stream synchronized past `PREFILL_EV_AFTER_LMHEAD`.
+        fn line(&self) -> Result<String> {
+            let e = &self.edges;
+            Ok(prefill_layer_profile_line(
+                &self.layers.totals()?,
+                f64::from(e.elapsed_ms(PREFILL_EV_START, PREFILL_EV_AFTER_EMBED)?),
+                f64::from(e.elapsed_ms(PREFILL_EV_BEFORE_PLE, PREFILL_EV_AFTER_PLE)?),
+                f64::from(e.elapsed_ms(PREFILL_EV_AFTER_LAYERS, PREFILL_EV_AFTER_LMHEAD)?),
+            ))
         }
     }
 
@@ -10768,6 +11868,8 @@ mod cuda_engine {
         v27_gdn_tc: bool,
         /// V28 paths (already gated on `use_sm120` and the loaded kernels).
         v28: V28Switches,
+        /// V29 paths (already gated on `use_sm120` and the loaded kernels).
+        v29: V29Switches,
         /// One F32 holding the NVFP4 `lm_head` tensor scale (the V27 kernel reads it by pointer).
         lm_head_ts: Option<DeviceBuffer>,
         qsa: Option<QsaGpu>,
@@ -10775,6 +11877,8 @@ mod cuda_engine {
         suffix_k12_rounds: u64,
         /// Concurrent speculative rounds that replayed captured verify graphs.
         concurrent_spec_graph_hits: u64,
+        /// Concurrent speculative rounds that replayed a captured draft graph (Graph A).
+        concurrent_spec_draft_graph_hits: u64,
     }
 
     enum AttnGpu {
@@ -11294,6 +12398,8 @@ mod cuda_engine {
         v27: [Option<CudaFunction>; 3],
         /// V28 kernels in [`V28_KERNEL_ABI`] order.
         v28: [Option<CudaFunction>; 7],
+        /// V29 kernels in [`V29_KERNEL_ABI`] order.
+        v29: [Option<CudaFunction>; 6],
     }
 
     impl Kernels {
@@ -11599,6 +12705,7 @@ mod cuda_engine {
                 v26: V26_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v27: V27_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v28: V28_KERNEL_ABI.map(|(name, _)| opt(name)),
+                v29: V29_KERNEL_ABI.map(|(name, _)| opt(name)),
                 module,
             })
         }
@@ -11777,6 +12884,10 @@ mod cuda_engine {
 
         fn v28_loaded(&self) -> [bool; 7] {
             self.v28.each_ref().map(Option::is_some)
+        }
+
+        fn v29_loaded(&self) -> [bool; 6] {
+            self.v29.each_ref().map(Option::is_some)
         }
 
         /// The quantizer, tile planner and both W4A4 MoE GEMMs of V26.
@@ -15194,6 +16305,8 @@ mod cuda_engine {
         v27_gdn_tc: bool,
         /// V28 paths resolved at boot.
         v28: V28Switches,
+        /// V29 paths resolved at boot.
+        v29: V29Switches,
         /// Per-layer QSA indexer state, set by the single-stream prefill layer loop only.
         qsa: Option<QsaLayerCtx<'a>>,
         /// Stage marks of the one profiled concurrent verify forward
@@ -15378,6 +16491,29 @@ mod cuda_engine {
 
     /// Launches V28 kernel `idx` of [`V28_KERNEL_ABI`] (PDL when enabled: every V28 kernel opens
     /// with `pdl_wait_primary()`).
+    /// Launches V29 kernel `idx` of [`V29_KERNEL_ABI`] (PDL when enabled: every V29 kernel opens
+    /// with `pdl_wait_primary` or touches no predecessor output before it).
+    fn launch_v29(
+        k: &Kernels,
+        idx: usize,
+        dims: LaunchDims,
+        stream: *mut c_void,
+        use_pdl: bool,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let (name, n_args) = V29_KERNEL_ABI[idx];
+        let Some(func) = k.v29[idx].as_ref() else {
+            bail!("missing V29 kernel `{name}`");
+        };
+        if args.len() != n_args {
+            bail!("`{name}` takes {n_args} arguments, got {}", args.len());
+        }
+        // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
+        // `qwen4_sm120_v29.cuh` (count checked against `V29_KERNEL_ABI` above), with device
+        // pointers sized for the launch grid.
+        unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
+    }
+
     fn launch_v28(
         k: &Kernels,
         idx: usize,
@@ -16912,6 +18048,33 @@ mod cuda_engine {
             }
             return Ok(Some(s.x_bf16_tmp.device_ptr()));
         }
+        // V29 (`B > 8`): one launch of `hc.up` + sigmoid mix over 16-token tiles instead of
+        // `quantize_act_nvfp4` + a `K = 256` `cuBLASLt` GEMM + `hc_mix_reduce_4x2048`. Only the F32
+        // `s.x_in` is written (`out_fp16` null), so callers convert it exactly as before.
+        if let DenseWeight::Nvfp4 {
+            w,
+            scales,
+            tensor_scale,
+            ..
+        } = &hc.up
+            && should_use_v29_hc_wide(ctx.v29.hc_up_mix_wide, b)
+        {
+            let mut pw = w.device_ptr();
+            let mut ps = scales.device_ptr();
+            let mut ts = *tensor_scale;
+            let mut p_low = s.hc_low.device_ptr();
+            let mut p_out = s.x_in.device_ptr();
+            let mut p_out_fp16 = 0u64;
+            launch_v29(
+                k,
+                V29_HC_UP_MIX_WIDE,
+                v29_hc_up_mix_dims(b),
+                stream,
+                ctx.use_pdl,
+                &mut kernel_args![pw, ps, ts, p_low, p_norm, p_out, p_out_fp16, b_arg],
+            )?;
+            return Ok(None);
+        }
         if (1..=4).contains(&b) {
             let mut p_low = s.hc_low.device_ptr();
             let mut p_out = s.x_in.device_ptr();
@@ -17107,8 +18270,61 @@ mod cuda_engine {
         V14(&'a HcWeightsGpu),
         /// V7 inject + norm (in place) + small-N down into the next block.
         V7(&'a HcWeightsGpu, HcInjectNormDownPath),
+        /// V29 wide inject + norm (in place, `B > 8`) + dense down into the next block.
+        WideV29(&'a HcWeightsGpu),
         /// Plain inject + combine; the next block runs its own norm + down.
         Combine,
+    }
+
+    /// `true` when `prev_hc`'s BF16 inject of a `b`-row forward runs the V29 wide inject +
+    /// RMSNorm (`B > 8`, where the V7 / V14 kernels stop).
+    fn hc_wide_v29_ok(ctx: &DenseCtx<'_>, prev_hc: &HcWeightsGpu, b: i32) -> bool {
+        should_use_v29_hc_wide(ctx.v29.hc_inject_wide, b)
+            && matches!(prev_hc.inject, Some(DenseWeight::Bf16 { .. }))
+    }
+
+    /// V29 HC boundary for `B > 8`: `fused_hc_inject_rmsnorm_wide_v29_sm120` updates
+    /// `s.hc_streams` in place and writes the next block's F32 normed streams into the other
+    /// `hc_normed` buffer (no FP16 copy), then `next_hc.down` projects them into `s.hc_low`. The
+    /// next block's `launch_hc_mix` skips its own RMSNorm + down (replaces inject + combine +
+    /// `grouped_gemma_rmsnorm_8192`).
+    fn launch_hc_inject_rmsnorm_wide_v29(
+        ctx: &DenseCtx<'_>,
+        prev_hc: &HcWeightsGpu,
+        next_hc: &HcWeightsGpu,
+        s: &ScratchGpu,
+        b: i32,
+        hc_state: &mut HcPingPongState,
+    ) -> Result<()> {
+        let Some(DenseWeight::Bf16 { buf: inject, .. }) = prev_hc.inject.as_ref() else {
+            bail!("V29 wide HC inject needs a BF16 inject");
+        };
+        debug_assert_eq!(hc_state.streams, HcBufSlot::Primary);
+        let dst_slot = hc_state.slot.flipped();
+        let mut p_inject = inject.device_ptr();
+        let mut p_prev_norm = s.hc_normed_ptr(hc_state.slot);
+        let mut p_bo = s.block_out.device_ptr();
+        let mut p_hc_streams = s.hc_streams.device_ptr();
+        let mut p_next_norm_w = next_hc.hc_norm.device_ptr();
+        let mut p_next_norm = s.hc_normed_ptr(dst_slot);
+        let mut p_next_norm_fp16 = 0u64;
+        let mut eps = 1e-6f32;
+        let mut b_arg = b;
+        debug_assert_ne!(p_prev_norm, p_next_norm);
+        launch_v29(
+            ctx.k,
+            V29_HC_INJECT_WIDE,
+            v29_hc_inject_dims(b),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![
+                p_inject, p_prev_norm, p_bo, p_hc_streams, p_next_norm_w, p_next_norm,
+                p_next_norm_fp16, eps, b_arg
+            ],
+        )?;
+        launch_dense(ctx, &next_hc.down, p_next_norm, s.hc_low.device_ptr(), b)?;
+        hc_state.advance_fused_inject_norm_down();
+        Ok(())
     }
 
     /// `true` when `prev_hc -> next_hc` fits `fused_hc_inject_norm_down_v14_sm120`: BF16
@@ -17155,6 +18371,8 @@ mod cuda_engine {
                 hc_state,
                 path_a,
             )?;
+        } else if hc_wide_v29_ok(ctx, &layer.attn_hc, b) {
+            launch_hc_inject_rmsnorm_wide_v29(ctx, &layer.attn_hc, &layer.mlp_hc, s, b, hc_state)?;
         } else {
             launch_hc_combine(ctx, &layer.attn_hc, s, b, hc_state.slot)?;
         }
@@ -17162,6 +18380,7 @@ mod cuda_engine {
             .and_then(|next| {
                 hc_inject_rmsnorm_v7_path(ctx, &layer.mlp_hc, next, b)
                     .map(|path_b| HcExit::V7(next, path_b))
+                    .or_else(|| hc_wide_v29_ok(ctx, &layer.mlp_hc, b).then_some(HcExit::WideV29(next)))
             })
             .unwrap_or(HcExit::Combine))
     }
@@ -20586,6 +21805,31 @@ mod cuda_engine {
         Ok(true)
     }
 
+    /// V29 shared-expert gate logit `sh_gate_scalar[b] = dot(bf16(x_in[b]), shared_gate_w)` in
+    /// one launch for `b >= 2` rows (replaces `f32_to_bf16_vec` + the cuBLAS `N = 1` GEMM).
+    /// Returns `false` when the path does not apply.
+    fn launch_v29_shared_gate(ctx: &DenseCtx<'_>, gate_w: &DenseWeight, s: &ScratchGpu, b: i32) -> Result<bool> {
+        let DenseWeight::Bf16 { buf, n, k } = gate_w else {
+            return Ok(false);
+        };
+        if !should_use_v29_shared_gate(ctx.v29.shared_gate, b, *n, *k) {
+            return Ok(false);
+        }
+        let mut p_w = buf.device_ptr();
+        let mut p_x = s.x_in.device_ptr();
+        let mut p_y = s.sh_gate_scalar.device_ptr();
+        let (mut b_arg, mut k_arg) = (b, *k);
+        launch_v29(
+            ctx.k,
+            V29_SHARED_GATE_DOT,
+            v29_shared_gate_dims(b),
+            ctx.stream,
+            ctx.use_pdl,
+            &mut kernel_args![p_w, p_x, p_y, b_arg, k_arg],
+        )?;
+        Ok(true)
+    }
+
     /// The V18 MoE prelude pair (`fused_router_and_shared_gate_up_tc_b8_v18_sm120` +
     /// `fused_top8_and_shared_down_v18_sm120`) when both are loaded, `B` is in the V17/V18 TC
     /// window and the weights are the shapes it is built for: BF16 `[256, 2048]` router, NVFP4
@@ -22000,15 +23244,17 @@ mod cuda_engine {
                     )?;
                 }
                 // `launch_dense_no_w4a4` on NVFP4 `shared_down_proj` may overwrite `x_bf16_tmp` with
-                // `sh_gate`, and the BF16 `shared_gate_w` GEMV below always stages `x` there.
+                // `sh_gate`, and the BF16 `shared_gate_w` GEMV fallback stages `x` there.
                 moe_x_fp16 = None;
-                launch_dense(
-                    ctx,
-                    &moe.shared_gate_w,
-                    s.x_in.device_ptr(),
-                    s.sh_gate_scalar.device_ptr(),
-                    b,
-                )?;
+                if !launch_v29_shared_gate(ctx, &moe.shared_gate_w, s, b)? {
+                    launch_dense(
+                        ctx,
+                        &moe.shared_gate_w,
+                        s.x_in.device_ptr(),
+                        s.sh_gate_scalar.device_ptr(),
+                        b,
+                    )?;
+                }
                 false
             }
         };
@@ -22981,6 +24227,9 @@ mod cuda_engine {
             HcExit::V7(next_hc, path_b) => {
                 launch_hc_inject_rmsnorm_v7(ctx, &layer.mlp_hc, next_hc, s, b, hc_state, path_b)?;
             }
+            HcExit::WideV29(next_hc) => {
+                launch_hc_inject_rmsnorm_wide_v29(ctx, &layer.mlp_hc, next_hc, s, b, hc_state)?;
+            }
             HcExit::Combine => launch_hc_combine(ctx, &layer.mlp_hc, s, b, hc_state.slot)?,
         }
         debug_assert_eq!(hc_state.streams, HcBufSlot::Primary);
@@ -23264,6 +24513,14 @@ mod cuda_engine {
         out_id_ptr: u64,
     }
 
+    /// Committed single-stream state at a yield: `kv_rows` KV rows written (prompt plus every
+    /// generated token but the last, which is the next feed) at mRoPE position `rope_pos`.
+    #[derive(Debug, Clone, Copy)]
+    struct LiveSingleYield {
+        kv_rows: usize,
+        rope_pos: i32,
+    }
+
     /// Live GPU-resident 40-layer Qwen4-35B-A3B-NVFP4 inference engine (GB10 `sm_121` & RTX 5090 `sm_120a`).
     pub struct LiveQwen4Engine {
         config: LiveEngineConfig,
@@ -23315,6 +24572,12 @@ mod cuda_engine {
         vram_tool_lru: VramToolBankLru,
         vram_state_clean_key: Option<ToolStateKey>,
         vram_kv_prefix_sig: Option<VramKvPrefixSig>,
+        /// Set when a preemptible single-stream decode yielded at a round boundary: where its
+        /// committed state ends, for the move into a concurrent slot.
+        single_yield: Option<LiveSingleYield>,
+        /// `QWEN4_SCRUB_VRAM_ON_RELEASE=1`: zero released slot / finished single-stream state
+        /// for every request, not only ZDR ones.
+        scrub_vram_on_release: bool,
         restore_pinned_buf: Option<PinnedHostBuffer>,
         decode_step_pinned: Option<PinnedHostBuffer>,
         decode_out_pinned: Option<PinnedHostBuffer>,
@@ -23341,6 +24604,9 @@ mod cuda_engine {
         v13_fused_stoch_verify: bool,
         /// Shared with the background L2 saver thread; see [`BackgroundSessionSaver`].
         session_caches: Arc<Mutex<EngineSessionCaches>>,
+        /// Blind encrypted L2 checkpoints of `x-perence-cache-key` requests, shared with the
+        /// HTTP task for run deletion and stats.
+        blind_cache: SharedBlindCache,
         /// Bounded pool of in-flight L2 checkpoint saves (returns pinned capture buffers when done).
         session_saver: BackgroundSessionSaver<PinnedHostBuffer>,
         /// Reusable pool of pinned host capture buffers (up to `SESSION_SAVER_MAX_INFLIGHT + 1`)
@@ -23425,9 +24691,16 @@ mod cuda_engine {
         /// GPU timestamps bracketing every concurrent speculative round's verify forward,
         /// `lm_head` + stochastic verify and rollback (`SPEC_EV_*`).
         spec_stage_events: TimedEvents,
-        /// `QWEN4_PROFILE_VERIFY_LAYERS=1`: profiles the next concurrent verify forward's
-        /// per-stage GPU time once, then drops to `None`.
+        /// The armed `QWEN4_PROFILE_VERIFY_LAYERS` profiler: profiles this round's concurrent
+        /// verify forward per stage once, then drops to `None`.
         verify_layer_prof: Option<VerifyLayerProfiler>,
+        /// `QWEN4_PROFILE_VERIFY_LAYERS` profiler waiting for its warmed round
+        /// ([`VerifyProfileArm::fires`]), moved into `verify_layer_prof` when it fires.
+        verify_layer_prof_pending: Option<(VerifyLayerProfiler, VerifyProfileArm)>,
+        /// Concurrent speculative rounds run so far (the profiler's warm-up clock).
+        spec_rounds_run: u64,
+        /// `QWEN4_PROFILE_PREFILL_LAYERS=1`: per-layer GPU profile of large prefill chunks.
+        prefill_layer_prof: Option<PrefillLayerProfiler>,
         /// Non-blocking stream + event that run a speculative round's Engram lookup upload while
         /// Layer 0 executes; `None` (creation failed) keeps the upload on the main stream.
         spec_engram_overlap: Option<(CudaStream, CudaEvent)>,
@@ -23469,8 +24742,12 @@ mod cuda_engine {
         contract: &'a crate::tool_routing::RequestContract,
         image_hashes: Vec<(usize, [u8; 32])>,
         mrope: Vec<[i32; 3]>,
-        /// [`should_save_session_checkpoint`]: tenant + run ids present and a non-zero TTL.
+        /// [`session_checkpoint_save_allowed`]: tenant + run ids, a non-zero TTL, not the final
+        /// turn.
         save: bool,
+        /// `x-perence-cache-key`: checkpoints are sealed in / opened from the blind cache only.
+        blind_key: Option<&'a crate::tool_routing::BlindCacheKey>,
+        cache_turn: Option<u64>,
     }
 
     /// Scoped VRAM vision key per image: the contract's tenant plus the image's raw SHA-256
@@ -23509,7 +24786,9 @@ mod cuda_engine {
             contract,
             image_hashes: image_hash_positions(&input.prompt_tokens, IMAGE_PAD_ID, &hashes)?,
             mrope: mrope_positions(&input.pos_t, &input.pos_h, &input.pos_w),
-            save: should_save_session_checkpoint(Some(contract)),
+            save: session_checkpoint_save_allowed(ext),
+            blind_key: ext.blind_cache_key.as_ref(),
+            cache_turn: ext.cache_turn,
         })
     }
 
@@ -23613,7 +24892,7 @@ mod cuda_engine {
     /// shortlist with its conversation-local appendix. Sizes follow [`ConcurrentSpecLayout`].
     struct ConcurrentSpecPool {
         spec_slots: usize,
-        /// `spec_slots * 8` verify rows.
+        /// `min(spec_slots * 16, 384)` verify rows.
         b_max: usize,
         /// `[spec_slots, 5, 2, 2048, 2, 128]` BF16, slot `s` at `s * 10 MiB`.
         dflash2_rings: DeviceBuffer,
@@ -23622,13 +24901,15 @@ mod cuda_engine {
         slot_state_alt: DeviceBuffer,
         /// Live SSM bank per slot: `0` = `pool.slot_state`, `1` = `slot_state_alt`.
         ssm_bank: Vec<u8>,
-        /// `[30, spec_slots, 11, 8192]` F32: rows `0..3` the pre-step conv state, then 8 rows.
+        /// Runtime-packed `[30, C, K + 3, 8192]` F32: rows `0..3` the pre-step conv state, then
+        /// `K` rows (see [`ConcurrentSpecLayout::gdn_conv_hist`]).
         gdn_conv_hist: DeviceBuffer,
-        /// `[30, spec_slots, 7, 48 * 128]` BF16.
+        /// `[30, spec_slots, 15, 48 * 128]` BF16.
         gdn_replay_kv: DeviceBuffer,
-        /// `[30, spec_slots, 7, 64]` F32.
+        /// `[30, spec_slots, 15, 64]` F32.
         gdn_replay_gb: DeviceBuffer,
-        /// `[spec_slots, 17, 8192]` F32: rows `0..9` the pre-step PLE conv window, then 8 rows.
+        /// Runtime-packed `[C, K + 9, 8192]` F32: rows `0..9` the pre-step PLE conv window, then
+        /// `K` rows.
         ple_conv_hist: DeviceBuffer,
         /// `[spec_slots * 32]` u32 arrival counters (zeroed, self-resetting).
         head_done: DeviceBuffer,
@@ -23661,9 +24942,12 @@ mod cuda_engine {
         d_base_pos: DeviceBuffer,        // [spec_slots] i32 fed token position per row
         d_anchors: DeviceBuffer,         // [spec_slots] i32 fed token per row
         d_tokens: DeviceBuffer,          // [B_max] i32 verify tokens
-        d_draft_ids: DeviceBuffer,       // [spec_slots * 7] i32
+        d_draft_ids: DeviceBuffer,       // [spec_slots * 15] i32
         d_accepted_ids: DeviceBuffer,    // [B_max] i32
         d_num_accepted: DeviceBuffer,    // [spec_slots] i32
+        /// `[spec_slots]` i32 real draft count per slot (`slot_draft_lens` of the V29 verify):
+        /// rows past it are padding the verify never reads.
+        d_slot_draft_lens: DeviceBuffer,
         /// `[2, spec_slots, 3]` F32 `[inv_temp, top_p, min_p]`: draft selector, then verify.
         d_sample_f32: DeviceBuffer,
         /// `[2, spec_slots, 4]` u32 `[seed_lo, seed_hi, philox_step, top_k]`: draft, then verify.
@@ -23680,12 +24964,14 @@ mod cuda_engine {
         pinned_readback: PinnedHostBuffer,
         /// `[base_len + 1024]` i32: the static shortlist, then the live appendix.
         shortlist_ids: DeviceBuffer,
+        /// `[1]` i32: live shortlist length, rewritten before every draft so the captured draft
+        /// graph (Graph A) replays `dflash2_shortlist_lmhead_dynlen_v29_sm120` unchanged.
+        d_short_len: DeviceBuffer,
         shortlist_appendix: DynamicShortlistAppendix,
-        /// Per-slot suffix drafter over the slot's prompt + accepted tokens (drafts 8..11 of a
-        /// `K = 12` round), cleared on release.
-        suffix_drafters: Vec<qwen4_cache::SuffixDrafter>,
         /// Captured verify graphs per `(c, k, ple_active, w4a4_moe)` round shape.
         spec_graphs: SpecGraphCache<SpecRoundGraphs>,
+        /// Graph A: the captured DFlash2 draft per `c` (keyed `(c, 8, false, false)`).
+        draft_graphs: SpecGraphCache<CapturedGraph>,
     }
 
     /// The [`CONCURRENT_SPEC_GRAPH_STAGES`] captured verify graphs of one round shape, plus the
@@ -23768,6 +25054,7 @@ mod cuda_engine {
                 d_draft_ids: zeroed(s * super::CONCURRENT_SPEC_REPLAY_ROWS * 4, "draft ids")?,
                 d_accepted_ids: zeroed(b * 4, "accepted ids")?,
                 d_num_accepted: zeroed(s * 4, "num accepted")?,
+                d_slot_draft_lens: zeroed(s * 4, "slot draft lens")?,
                 d_sample_f32: zeroed(2 * s * 3 * 4, "sample f32")?,
                 d_rng_u32: zeroed(2 * s * 4 * 4, "rng u32")?,
                 d_ssm_live_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "live SSM ptrs")?,
@@ -23780,9 +25067,10 @@ mod cuda_engine {
                     .alloc_pinned_host_bytes(CONCURRENT_SPEC_PINNED_READBACK_BYTES)
                     .context("alloc concurrent spec pinned readback")?,
                 shortlist_ids,
+                d_short_len: zeroed(4, "shortlist length")?,
                 shortlist_appendix: DynamicShortlistAppendix::new(base_shortlist),
-                suffix_drafters: (0..s).map(|_| qwen4_cache::SuffixDrafter::new()).collect(),
                 spec_graphs: SpecGraphCache::default(),
+                draft_graphs: SpecGraphCache::default(),
             })
         }
 
@@ -23823,6 +25111,7 @@ mod cuda_engine {
                 &self.d_draft_ids,
                 &self.d_accepted_ids,
                 &self.d_num_accepted,
+                &self.d_slot_draft_lens,
                 &self.d_sample_f32,
                 &self.d_rng_u32,
                 &self.d_ssm_live_ptrs,
@@ -23831,6 +25120,7 @@ mod cuda_engine {
                 &self.d_row_slots,
                 &self.d_lens,
                 &self.shortlist_ids,
+                &self.d_short_len,
             ]
             .iter()
             .map(|b| b.bytes())
@@ -23853,13 +25143,18 @@ mod cuda_engine {
             self.shortlist_appendix.base_len() + self.shortlist_appendix.tokens().len()
         }
 
-        /// Writes the whole 1,024-entry appendix region when it changed, zero past the live
-        /// entries, so released slots' ids never stay on the GPU. Stream-ordered.
+        /// Writes the live shortlist length to `d_short_len`, then the whole 1,024-entry appendix
+        /// region when it changed, zero past the live entries, so released slots' ids never stay
+        /// on the GPU. Stream-ordered.
         fn upload_shortlist_appendix(
             &mut self,
             mem_ops: &CudaMemOps,
             stream: *mut c_void,
         ) -> Result<()> {
+            // The 4-byte device length is written every call (also before the first appendix
+            // change), so it always matches the ids the next draft reads.
+            let len = [self.shortlist_len() as i32];
+            mem_ops.memcpy_htod_async(self.d_short_len.device_ptr(), i32_slice_as_bytes(&len), stream)?;
             if !self.shortlist_appendix.take_dirty() {
                 return Ok(());
             }
@@ -23879,8 +25174,6 @@ mod cuda_engine {
             self.dflash2_coverage[slot].reset();
             self.ssm_bank[slot] = 0;
             self.rng[slot] = None;
-            // Zero-data-retention: the slot's tokens leave the drafter with the slot.
-            self.suffix_drafters[slot].clear();
             self.shortlist_appendix.release_slot(slot);
             self.upload_shortlist_appendix(mem_ops, stream)
         }
@@ -24013,6 +25306,35 @@ mod cuda_engine {
         pool: Option<&'a mut ConcurrentGpuPool>,
         decoders: Vec<Option<StreamingUtf8Decoder<Arc<Qwen4Tokenizer>>>>,
         samplers: Vec<Option<TokenSampler>>,
+        /// Hybrid grammar / JSON / suffix drafter state per slot (speculative slots only).
+        slot_drafts: Vec<Option<SlotDraftState>>,
+    }
+
+    impl EngineSlotBackend<'_> {
+        /// Hybrid drafter state of a speculative slot (`None` outside the speculative pool):
+        /// the request's tool-call grammar and JSON Schema lookahead, with the suffix matcher
+        /// seeded by the tool's static boilerplate and both drafters' seed fragments.
+        fn new_slot_draft_state(&self, slot: usize, job: &ConcurrentJob) -> Option<SlotDraftState> {
+            self.pool
+                .as_deref()
+                .and_then(|p| p.spec.as_ref())
+                .filter(|sp| slot < sp.spec_slots)?;
+            let tok = Arc::clone(&self.engine.tokenizer);
+            let boilerplate: &[&str] = job
+                .input
+                .tool_hint
+                .as_ref()
+                .map_or(&[], |h| static_tool_json_boilerplate(&h.tool));
+            Some(SlotDraftState::new(
+                build_tool_call_drafter(&job.ext),
+                job.input
+                    .json_lookahead
+                    .clone()
+                    .filter(|_| self.engine.config.enable_json_lookahead),
+                boilerplate,
+                |frag| tok.tokenize_segment(frag, false),
+            ))
+        }
     }
 
     impl ConcurrentSlotBackend for EngineSlotBackend<'_> {
@@ -24036,6 +25358,95 @@ mod cuda_engine {
             on_done(result);
         }
 
+        /// The single-stream decode with a yield gate at every committed round boundary. On a
+        /// yield the live KV (every written row), SSM bank, GDN conv, PLE conv and DFlash2 ring
+        /// move into the reserved slot (`copy_prefill_state_to_slot` +
+        /// `handoff_prefill_to_spec`, zero recomputation) and the job resumes there on the next
+        /// tick, its UTF-8 decoder carried over.
+        fn serve_single_preemptible(
+            &mut self,
+            mut job: ConcurrentJob,
+            yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
+        ) -> SingleServeOutcome {
+            if self.pool.is_none() {
+                self.serve_single(job);
+                return SingleServeOutcome::Finished;
+            }
+            let mut decoder = StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer));
+            let mut generated: Vec<i32> = Vec::with_capacity(job.input.max_tokens.min(8192));
+            let mut reserved: Option<SingleYieldSlot> = None;
+            let result = {
+                let mut gate = |n: usize| match yield_gate(n) {
+                    Some(res) => {
+                        reserved = Some(res);
+                        true
+                    }
+                    None => false,
+                };
+                let on_token = &mut job.on_token;
+                self.engine.restore_single_stream_l2_persist();
+                self.engine.generate_stream_traced(
+                    &job.input,
+                    &job.ext,
+                    (true, false),
+                    Some(&mut gate),
+                    |tok| {
+                        generated.push(tok);
+                        let text = decoder.push_token(tok);
+                        on_token(tok, &text)
+                    },
+                )
+            };
+            let yielded = self.engine.single_yield.take();
+            let Some(res) = reserved else {
+                self.engine.scrub_single_stream_after_turn(&job.ext);
+                (job.on_done)(result);
+                return SingleServeOutcome::Finished;
+            };
+            let (summary, y) = match (result, yielded) {
+                (Ok(summary), Some(y)) => (summary, y),
+                (Ok(_), None) => {
+                    (job.on_done)(Err(anyhow!("single-stream decode reserved a slot but did not yield")));
+                    return SingleServeOutcome::YieldFailed { slot: res.slot };
+                }
+                (Err(err), _) => {
+                    (job.on_done)(Err(err));
+                    return SingleServeOutcome::YieldFailed { slot: res.slot };
+                }
+            };
+            let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+            let fed = &generated[..generated.len().saturating_sub(1)];
+            let handoff = (|| -> Result<()> {
+                let pool = self
+                    .pool
+                    .as_deref_mut()
+                    .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
+                self.engine.copy_prefill_state_to_slot(pool, res.slot, &res.page_table, y.kv_rows, 0)?;
+                let mut fed_history = job.input.prompt_tokens.clone();
+                fed_history.extend_from_slice(fed);
+                self.engine.handoff_prefill_to_spec(pool, res.slot, &fed_history)?;
+                if zdr {
+                    self.engine.scrub_single_stream_state()?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = handoff {
+                (job.on_done)(Err(err.context("move the yielding single-stream state into a slot")));
+                return SingleServeOutcome::YieldFailed { slot: res.slot };
+            }
+            self.engine.vram_state_clean_key = None;
+            self.engine.vram_kv_prefix_sig = None;
+            self.slot_drafts[res.slot] = self.new_slot_draft_state(res.slot, &job);
+            if let Some(st) = self.slot_drafts[res.slot].as_mut() {
+                st.push_text(&self.engine.tokenizer.decode(&generated));
+            }
+            self.decoders[res.slot] = Some(decoder);
+            self.samplers[res.slot] = Some(TokenSampler::new(job.input.sampling.seed));
+            info!(slot = res.slot, generated = generated.len(), "single-stream request yielded into a concurrent slot");
+            let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, y.rope_pos, summary));
+            SingleServeOutcome::Yielded { slot: res.slot, ls }
+        }
+
         fn prefill_slot(
             &mut self,
             slot: usize,
@@ -24057,8 +25468,8 @@ mod cuda_engine {
             let result = self.engine.generate_stream_traced(
                 &job.input,
                 &job.ext,
-                false,
-                force_dflash2_prefill,
+                (false, force_dflash2_prefill),
+                None,
                 |tok| {
                     tok0 = Some(tok);
                     true
@@ -24083,6 +25494,12 @@ mod cuda_engine {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
+            if job.ext.contract.as_ref().is_some_and(|c| c.zdr) {
+                // The prompt state now lives in the slot; the single-stream copy must not
+                // outlive it.
+                self.engine.scrub_single_stream_state()?;
+            }
+            self.slot_drafts[slot] = self.new_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
             Ok(SlotPrefillOutcome {
@@ -24094,15 +25511,14 @@ mod cuda_engine {
 
         /// The L1 `.q4state` prefix this job's prefill will restore: a compatible ToolBank
         /// match that beats the request's actual L2 checkpoint (a run ID with no checkpoint yet
-        /// still shares), and no image tokens. `None` otherwise, so the slot gets private pages.
+        /// still shares), and no image tokens inside the shared prefix (images after it, as in
+        /// every Planner / Reviewer multimodal request, never touch the shared rows). `None`
+        /// otherwise, so the slot gets private pages.
         /// Should a checkpoint for the same run land between this lookup and the prefill, the
         /// shared rows still hold this prompt's exact prefix tokens, and the prefill copy never
         /// writes them, so the slot stays correct.
         fn l1_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
             let input = &job.input;
-            if input.prompt_tokens.contains(&IMAGE_PAD_ID) {
-                return None;
-            }
             let engine = &mut *self.engine;
             let compat_ctx = SnapshotCompatCtx {
                 prompt_len: input.prompt_tokens.len(),
@@ -24125,7 +25541,8 @@ mod cuda_engine {
             let l2_depth = session_prefix_for(input, &job.ext)
                 .and_then(|sp| engine.session_checkpoint_depth(&sp, &input.prompt_tokens));
             let tokens = l1_cow_prefix_tokens(Some(l1_tokens), l2_depth, compat_ctx.prompt_len, false)?;
-            Some(L1PrefixHint { key, tokens })
+            l1_prefix_is_text_only(&input.prompt_tokens, tokens, IMAGE_PAD_ID)
+                .then_some(L1PrefixHint { key, tokens })
         }
 
         fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
@@ -24139,8 +25556,8 @@ mod cuda_engine {
         fn spec_lookahead(&self) -> usize {
             let active = self.pool.as_deref().is_some_and(|p| p.spec.is_some())
                 && self.engine.dflash2.is_some();
-            // Pages for 12 verify rows, so a greedy slot with a strong suffix match can run
-            // `K = 12` rounds (see `round_spec_k`).
+            // Pages for 16 verify rows, so a slot with a long hybrid draft can run `K = 16`
+            // rounds (see `select_hybrid_spec_k`).
             if active { CONCURRENT_SPEC_MAX_K } else { 0 }
         }
 
@@ -24150,7 +25567,7 @@ mod cuda_engine {
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             if self.engine.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_K) {
-                return self.engine.decode_concurrent_spec_step(pool, rows);
+                return self.engine.decode_concurrent_spec_step(pool, rows, &mut self.slot_drafts);
             }
             self.engine
                 .decode_concurrent_step(pool, rows, &mut self.samplers)
@@ -24158,15 +25575,22 @@ mod cuda_engine {
         }
 
         fn token_text(&mut self, slot: usize, token: i32) -> String {
-            self.decoders[slot]
+            let text = self.decoders[slot]
                 .as_mut()
                 .map(|d| d.push_token(token))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            if let Some(st) = self.slot_drafts[slot].as_mut() {
+                st.push_text(&text);
+            }
+            text
         }
 
         fn release_slot(&mut self, slot: usize) {
             self.decoders[slot] = None;
             self.samplers[slot] = None;
+            if let Some(mut st) = self.slot_drafts[slot].take() {
+                st.wipe();
+            }
             if let Some(spec) = self.pool.as_deref_mut().and_then(|p| p.spec.as_mut())
                 && let Err(err) = spec.release_slot(
                     slot,
@@ -24175,6 +25599,18 @@ mod cuda_engine {
                 )
             {
                 warn!(slot, error = %err, "failed to wipe the slot's DFlash2 shortlist appendix");
+            }
+        }
+
+        fn scrub_released_slot(&mut self, slot: usize, private_pages: &[u32], zdr: bool) {
+            if !should_scrub_slot_vram(zdr, self.engine.scrub_vram_on_release) {
+                return;
+            }
+            let Some(pool) = self.pool.as_deref() else {
+                return;
+            };
+            if let Err(err) = self.engine.scrub_concurrent_slot(pool, slot, private_pages) {
+                warn!(slot, error = %err, "failed to scrub the released slot's VRAM");
             }
         }
 
@@ -24408,11 +25844,14 @@ mod cuda_engine {
                     None
                 }
             };
-            let verify_layer_prof = parse_default_off_env(
-                std::env::var("QWEN4_PROFILE_VERIFY_LAYERS").ok().as_deref(),
-            )
-            .then(|| VerifyLayerProfiler::new(&mem_ops))
-            .transpose()?;
+            let prefill_layer_prof =
+                parse_default_off_env(std::env::var("QWEN4_PROFILE_PREFILL_LAYERS").ok().as_deref())
+                    .then(|| PrefillLayerProfiler::new(&mem_ops))
+                    .transpose()?;
+            let verify_layer_prof_pending =
+                VerifyProfileArm::parse(std::env::var("QWEN4_PROFILE_VERIFY_LAYERS").ok().as_deref())
+                    .map(|arm| VerifyLayerProfiler::new(&mem_ops).map(|prof| (prof, arm)))
+                    .transpose()?;
             // Total VRAM picks the context default before any KV cache is sized from it.
             let (_, total_vram_bytes) = mem_ops.mem_get_info()?;
             if config.max_seq_len_auto {
@@ -25206,6 +26645,10 @@ mod cuda_engine {
                     kernels.has_v27_fused_lmhead(),
                     lm_head_tensor_scale.is_some(),
                 );
+            // The V29 `lm_head` replaces the V27 kernel inside the fused path (same quantized
+            // input and device tensor scale).
+            let mut v29 = V29Switches::resolve(|key| std::env::var(key).ok(), kernels.v29_loaded(), use_sm120);
+            v29.lmhead &= v27_fused_lmhead;
             let lm_head_ts = match lm_head_tensor_scale.filter(|_| v27_fused_lmhead) {
                 Some(ts) => {
                     let mut dev = backend
@@ -25258,10 +26701,12 @@ mod cuda_engine {
                         && kernels.moe_reduce_8slots_shared_sm120.is_some()
                         && kernels.f32_to_fp16_vec.is_some(),
                 ),
+                v29,
                 lm_head_ts,
                 qsa,
                 suffix_k12_rounds: 0,
                 concurrent_spec_graph_hits: 0,
+                concurrent_spec_draft_graph_hits: 0,
             };
 
             // V10: Pin BOTH ping-pong SSM banks (60 MiB contiguous `ssm_pool_dual`) inside RTX 5090's
@@ -25577,6 +27022,10 @@ mod cuda_engine {
                 vram_tool_lru: VramToolBankLru::new(DEFAULT_VRAM_TOOL_BANK_BYTES),
                 vram_state_clean_key: None,
                 vram_kv_prefix_sig: None,
+                single_yield: None,
+                scrub_vram_on_release: parse_scrub_vram_env(
+                    std::env::var("QWEN4_SCRUB_VRAM_ON_RELEASE").ok().as_deref(),
+                ),
                 restore_pinned_buf: None,
                 decode_step_pinned: None,
                 decode_out_pinned: None,
@@ -25601,6 +27050,7 @@ mod cuda_engine {
                     std::env::var("QWEN4_V13_FUSED_STOCH_VERIFY").ok().as_deref(),
                 ),
                 session_caches: Arc::new(Mutex::new(session_caches)),
+                blind_cache: Arc::new(Mutex::new(EngineBlindCache::from_env(weights_fingerprint))),
                 session_saver: BackgroundSessionSaver::default(),
                 capture_pinned_pool: Vec::new(),
                 trace_ring: crate::telemetry::TraceRingBuffer::new(),
@@ -25653,7 +27103,10 @@ mod cuda_engine {
                 dflash2_pacing: Dflash2Pacing::for_request(false),
                 concurrent_spec_stats: ConcurrentSpecStats::default(),
                 spec_stage_events,
-                verify_layer_prof,
+                verify_layer_prof: None,
+                verify_layer_prof_pending,
+                spec_rounds_run: 0,
+                prefill_layer_prof,
                 spec_engram_overlap,
                 wave3c,
                 engram_window_tokens: Vec::with_capacity(
@@ -25677,8 +27130,9 @@ mod cuda_engine {
         }
 
         /// Pillar 3: Spawns a low-priority detached background thread right after `/ping -> 200`
-        /// to sequentially pull all SSD Engram shards into dedicated host DDR5 page cache when
-        /// `RetainInHostRam` is active (zero impact on cold boot or live request latency).
+        /// to pull all SSD Engram shards (parallel workers, auto NVMe / network) into host page
+        /// cache when `RetainInHostRam` is active (zero impact on cold boot or live request
+        /// latency); foreground prefill pauses it.
         pub fn spawn_background_engram_warmup(&self) {
             if self.engram_cache_policy != EngramCachePolicy::RetainInHostRam {
                 return;
@@ -25706,7 +27160,7 @@ mod cuda_engine {
                         }
                     }
                     let t0 = Instant::now();
-                    match rt.warm_all_shards_sequential() {
+                    match rt.warm_all_shards_auto() {
                         Ok(bytes) => {
                             let secs = t0.elapsed().as_secs_f64();
                             let gb_s = if secs > 0.0 {
@@ -25722,7 +27176,7 @@ mod cuda_engine {
                                 gb = format_args!("{:.2}", bytes as f64 / 1e9),
                                 secs = format_args!("{:.2}", secs),
                                 gb_s = format_args!("{gb_s:.2}"),
-                                "background SSD Engram sequential page-cache warmup complete"
+                                "background SSD Engram parallel page-cache warmup complete (auto NVMe / network workers)"
                             );
                         }
                         Err(err) => {
@@ -25975,8 +27429,8 @@ mod cuda_engine {
                     }
                 }
                 PrewarmTask::CublasLtPlans => {
-                    // V8 Upgrade 1: Pre-warm ALL 11 canonical `cuBLASLt` NVFP4 prefill buckets
-                    // across ALL unique `(N, K)` dense shapes (excluding `shared_down_proj`, which
+                    // V8 Upgrade 1: Pre-warm the canonical `cuBLASLt` NVFP4 prefill buckets plus
+                    // the 2K / 4K prefill chunks across ALL unique `(N, K)` dense shapes (excluding `shared_down_proj`, which
                     // bypasses fixed-scale W4A4 so SwiGLU spikes > 65,504 are never clipped).
                     if let Some(ref lt) = self.cublaslt_nvfp4 {
                         let x_sc = self.scratch.act_nvfp4_scales.device_ptr();
@@ -26035,10 +27489,7 @@ mod cuda_engine {
                                 push_unique_nvfp4!(&fa.o_proj);
                             }
                         }
-                        for &b_bucket in &CUBLASLT_NVFP4_CANONICAL_BUCKETS {
-                            if b_bucket > max_b {
-                                continue;
-                            }
+                        for b_bucket in cublaslt_prewarm_buckets(max_b) {
                             for w in &sample_weights {
                                 if let DenseWeight::Nvfp4 {
                                     scales_128x4: Some(w_swz),
@@ -26087,11 +27538,23 @@ mod cuda_engine {
             self.nvml.latest()
         }
 
-        /// Drops expired L2 checkpoints (RAM + SSD files) and L3 vision embeddings.
+        /// Drops expired L2 checkpoints (RAM + SSD files), blind runs, and L3 vision embeddings.
         pub fn evict_expired_session_caches(&mut self) -> Result<usize> {
+            let blind = self
+                .blind_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict_expired(unix_now_secs());
             lock_session_caches(&self.session_caches)
                 .evict_expired()
+                .map(|n| n + blind)
                 .map_err(|err| anyhow!("evict session caches: {err}"))
+        }
+
+        /// The plaintext L2 / L3 caches and the blind L2 cache, for the HTTP task's
+        /// `DELETE /v1/cache/run/{id}` and `/debug/profile` (neither waits on the GPU queue).
+        pub fn session_cache_handles(&self) -> (Arc<Mutex<EngineSessionCaches>>, SharedBlindCache) {
+            (Arc::clone(&self.session_caches), Arc::clone(&self.blind_cache))
         }
 
         /// `POST /v1/prewarm`: uploads the contract's `.q4state` tool snapshot into the VRAM bank
@@ -26419,6 +27882,7 @@ mod cuda_engine {
                 pool,
                 decoders: (0..slots).map(|_| None).collect(),
                 samplers: (0..slots).map(|_| None).collect(),
+                slot_drafts: (0..slots).map(|_| None).collect(),
             };
             run_concurrent_batch_with(&mut backend, scheduler, initial_jobs, poll_new_jobs);
             self.concurrent = cb;
@@ -26499,8 +27963,9 @@ mod cuda_engine {
 
         /// Hands a freshly prefilled `slot` to the concurrent speculative pool (no-op without
         /// one or for `slot >= spec_slots`): DtoD-copies the single-stream DFlash2 ring into the
-        /// slot's ring with its coverage, resets the slot to SSM bank 0, seeds its suffix drafter
-        /// with the prompt and registers the last 256 prompt tokens in the shortlist appendix.
+        /// slot's ring with its coverage, resets the slot to SSM bank 0 and registers the last
+        /// 256 prompt tokens in the shortlist appendix. (The slot's seeded suffix matcher lives in
+        /// its [`SlotDraftState`].)
         /// The verify conv history needs no seeding: the GDN and PLE verify kernels write each
         /// slot's live conv taps into history rows `0..3` / `0..9` before the rollback reads
         /// them. Stream-ordered after [`Self::copy_prefill_state_to_slot`].
@@ -26535,8 +28000,6 @@ mod cuda_engine {
             }
             spec.ssm_bank[slot] = 0;
             spec.rng[slot] = None;
-            spec.suffix_drafters[slot].clear();
-            spec.suffix_drafters[slot].ingest_tokens(prompt_tokens);
             // Last, so a failed handoff (never paired with `release_slot`) leaves no prompt
             // tokens behind in the appendix.
             let recent = &prompt_tokens
@@ -26755,20 +28218,21 @@ mod cuda_engine {
             launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c_i32, &mut hc_state)
         }
 
-        /// Stage-1 Top-32 partials `[b, 16, 32]` (raw logits + ids) into
+        /// Stage-1 Top-32 partials `[b, nvb, 32]` (raw logits + ids) into
         /// `spec.lmhead_stage1_vals / ids` for `b = 1..=spec.b_max` FP32 hidden rows at `x_f32`
-        /// (`[b, 2048]`). Per `<= 128`-row chunk: one `cuBLASLt` NVFP4 GEMM into
-        /// `spec.multi_slot_logits` when `lm_head` has `128x4` scales, otherwise `<= 8`-row dense
+        /// (`[b, 2048]`). The fused path quantizes the rows and runs the W4A4 V29 (`nvb = 32`) or
+        /// V27 (`nvb = 16`) `lm_head`; otherwise, per `<= 128`-row chunk: one `cuBLASLt` NVFP4 GEMM
+        /// into `spec.multi_slot_logits` when `lm_head` has `128x4` scales, else `<= 8`-row dense
         /// `lm_head` slices (every `.q4bin` format); then `gpu_logits_topk32_stage1_v25_sm120`
-        /// (`grid = (16, chunk, 1)`). Launch-only. `Ok(false)` without the Stage-1 kernel.
+        /// (`nvb = 16`). Launch-only. Returns `Some(nvb)`, or `None` without the Stage-1 kernel.
         fn launch_batched_lmhead_stage1_v25(
             &self,
             spec: &ConcurrentSpecPool,
             x_f32: u64,
             b: usize,
-        ) -> Result<bool> {
+        ) -> Result<Option<usize>> {
             let Some(stage1) = self.kernels.v25_multi_slot[V25_LOGITS_TOPK32_STAGE1].as_ref() else {
-                return Ok(false);
+                return Ok(None);
             };
             if b == 0 || b > spec.b_max {
                 bail!("batched lm_head needs 1..={} rows, got {b}", spec.b_max);
@@ -26782,12 +28246,15 @@ mod cuda_engine {
                 bail!("batched lm_head expects {VOCAB_SIZE} vocab rows, lm_head has {vocab}");
             }
             let ctx = self.dense_ctx();
-            let row_bytes = (CONCURRENT_SPEC_LMHEAD_BLOCKS * LMHEAD_TOPK_MAX_K * 4) as u64;
             if let (true, Some(ts), DenseWeight::Nvfp4 { w, scales, .. }) =
                 (self.wave3c.v27_fused_lmhead, self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
             {
-                // V27: quantize the rows to NVFP4, then the W4A4 TC `lm_head` writes the
-                // `[rows, 16, 32]` Stage-1 partials directly (no `[rows, vocab]` logits).
+                // V27 / V29: quantize the rows to NVFP4, then the W4A4 TC `lm_head` writes the
+                // `[rows, nvb, 32]` Stage-1 partials directly (no `[rows, vocab]` logits): 32
+                // vocab slices with V29, 16 with V27.
+                let v29 = self.wave3c.v29.lmhead;
+                let nvb = concurrent_verify_lmhead_blocks(v29);
+                let row_bytes = (nvb * LMHEAD_TOPK_MAX_K * 4) as u64;
                 let s = &self.scratch;
                 for row0 in (0..b).step_by(s.max_b) {
                     let chunk = (b - row0).min(s.max_b);
@@ -26807,20 +28274,20 @@ mod cuda_engine {
                     let mut p_vals = spec.lmhead_stage1_vals.device_ptr() + row0 as u64 * row_bytes;
                     let mut p_ids = spec.lmhead_stage1_ids.device_ptr() + row0 as u64 * row_bytes;
                     let (mut b_arg, mut v_arg) = (chunk as i32, VOCAB_SIZE as i32);
-                    let mut blocks = V27_LMHEAD_V_BLOCKS as i32;
-                    launch_v27(
-                        &self.kernels,
-                        V27_LMHEAD_TOPK32,
-                        ((V27_LMHEAD_V_BLOCKS as u32, (chunk as u32).div_ceil(32), 1), (128, 1, 1)),
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut kernel_args![
-                            p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg, blocks
-                        ],
-                    )?;
+                    let mut blocks = nvb as i32;
+                    let args = &mut kernel_args![
+                        p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg, blocks
+                    ];
+                    let dims = v29_lmhead_dims(chunk, nvb);
+                    if v29 {
+                        launch_v29(&self.kernels, V29_LMHEAD_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
+                    } else {
+                        launch_v27(&self.kernels, V27_LMHEAD_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
+                    }
                 }
-                return Ok(true);
+                return Ok(Some(nvb));
             }
+            let row_bytes = (CONCURRENT_SPEC_LMHEAD_BLOCKS * LMHEAD_TOPK_MAX_K * 4) as u64;
             let Some(logits) = spec.multi_slot_logits.as_ref().map(DeviceBuffer::device_ptr) else {
                 bail!("batched lm_head has neither the fused V27 kernel nor a logits buffer");
             };
@@ -26868,7 +28335,7 @@ mod cuda_engine {
                     )?;
                 }
             }
-            Ok(true)
+            Ok(Some(CONCURRENT_SPEC_LMHEAD_BLOCKS))
         }
 
         /// Steps 1-2 of every concurrent step: per-row `(slot, live SSM bank)` SSM / conv pointer
@@ -26965,6 +28432,51 @@ mod cuda_engine {
         /// the final norm, `hidden_proj` and the shortlist `lm_head` Top-32 of the `c * 7` MASK
         /// rows, their `T = 1` softmax, and one candidate-selector walk per slot into
         /// `d_draft_ids [c, 7]` and `d_draft_topk_* [c, 7, 32]`. Launch-only.
+        /// Graph A: [`Self::launch_spec_draft`] through a per-`c` CUDA graph. Every draft kernel
+        /// argument is a fixed pool / engine address or a function of `c`, except the shortlist
+        /// length, which `dflash2_shortlist_lmhead_dynlen_v29_sm120` reads from `d_short_len`;
+        /// so with that kernel on, a `c`'s first round runs eagerly, its second captures and
+        /// later rounds replay (bounded LRU, a failed capture keeps that `c` eager).
+        fn launch_spec_draft_graphed(&mut self, spec: &mut ConcurrentSpecPool, c: usize) -> Result<()> {
+            let key = concurrent_spec_graph_key(c, CONCURRENT_SPEC_K, false, false);
+            let enabled = self.concurrent_spec_graphs_env && self.wave3c.v29.dflash2_dynlen;
+            match spec.draft_graphs.action(key, enabled, self.use_cuda_graphs, false) {
+                SpecGraphAction::Replay => match spec.draft_graphs.get(key) {
+                    Some(graph) => {
+                        graph.launch_on(&self.backend)?;
+                        self.wave3c.concurrent_spec_draft_graph_hits += 1;
+                        Ok(())
+                    }
+                    None => self.launch_spec_draft(spec, c),
+                },
+                SpecGraphAction::Capture => {
+                    let launched = match self.backend.begin_graph_capture() {
+                        Ok(()) => self.launch_spec_draft(spec, c),
+                        Err(err) => Err(anyhow!("begin graph capture: {err}")),
+                    };
+                    let graph = self.backend.end_graph_capture();
+                    match (launched, graph) {
+                        (Ok(()), Ok(graph)) => {
+                            graph.launch_on(&self.backend)?;
+                            spec.draft_graphs.insert(key, graph);
+                            Ok(())
+                        }
+                        (launched, graph) => {
+                            warn!(
+                                c,
+                                capture = ?launched.err(),
+                                instantiate = ?graph.err(),
+                                "concurrent speculative draft graph capture failed; this C stays eager"
+                            );
+                            spec.draft_graphs.mark_failed(key);
+                            self.launch_spec_draft(spec, c)
+                        }
+                    }
+                }
+                SpecGraphAction::Eager => self.launch_spec_draft(spec, c),
+            }
+        }
+
         fn launch_spec_draft(&self, spec: &ConcurrentSpecPool, c: usize) -> Result<()> {
             let Some((dl, d)) = self.dflash2_engine_launch() else {
                 bail!("concurrent speculative draft needs DFlash2 and its V15 kernels");
@@ -27139,18 +28651,33 @@ mod cuda_engine {
                 let (mut p_w, mut p_s, mut ts) = (lm_w.device_ptr(), lm_sc.device_ptr(), *lm_ts);
                 let mut p_x = b_attn;
                 let mut p_short = spec.shortlist_ids.device_ptr();
-                let mut short_len = spec.shortlist_len() as i32;
                 let (mut k_a, mut b_a, mut tk) = (*lm_k, tail_rows as i32, LMHEAD_TOPK_MAX_K as i32);
                 let mut p_pv = spec.lmhead_stage1_vals.device_ptr();
                 let mut p_pi = spec.lmhead_stage1_ids.device_ptr();
-                launch_v25(
-                    k,
-                    V25_SHORTLIST_LMHEAD,
-                    ((num_partials as u32, tail_rows.div_ceil(8) as u32, 1), (256, 1, 1)),
-                    dl.stream,
-                    dl.use_pdl,
-                    &mut kernel_args![p_w, p_s, ts, p_x, p_short, short_len, k_a, b_a, tk, p_pv, p_pi],
-                )?;
+                let dims = ((num_partials as u32, tail_rows.div_ceil(8) as u32, 1), (256, 1, 1));
+                if self.wave3c.v29.dflash2_dynlen {
+                    // V29: the length comes from `d_short_len` (written by
+                    // `upload_shortlist_appendix`), so Graph A replays this launch as captured.
+                    let mut p_short_len = spec.d_short_len.device_ptr();
+                    launch_v29(
+                        k,
+                        V29_DFLASH2_SHORTLIST_DYNLEN,
+                        dims,
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut kernel_args![p_w, p_s, ts, p_x, p_short, p_short_len, k_a, b_a, tk, p_pv, p_pi],
+                    )?;
+                } else {
+                    let mut short_len = spec.shortlist_len() as i32;
+                    launch_v25(
+                        k,
+                        V25_SHORTLIST_LMHEAD,
+                        dims,
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut kernel_args![p_w, p_s, ts, p_x, p_short, short_len, k_a, b_a, tk, p_pv, p_pi],
+                    )?;
+                }
             }
             // Stage 2 under the drafter's fixed `T = 1` control (as `emit_dflash2_topk_reduce`).
             let Some(reduce_fn) = k.gpu_topk_softmax_filter_reduce.as_ref() else {
@@ -27397,17 +28924,19 @@ mod cuda_engine {
         fn launch_spec_lmhead_verify(&self, spec: &ConcurrentSpecPool, (c, k_rows): (usize, usize)) -> Result<()> {
             let stream = self.backend.raw_stream();
             let k = &self.kernels;
-            if !self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c * k_rows)? {
+            let Some(num_partials) =
+                self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c * k_rows)?
+            else {
                 bail!("concurrent speculative verify needs `gpu_logits_topk32_stage1_v25_sm120`");
-            }
+            };
             let mut p_pv = spec.lmhead_stage1_vals.device_ptr();
             let mut p_pi = spec.lmhead_stage1_ids.device_ptr();
-            let (mut np, mut ptk) = (CONCURRENT_SPEC_LMHEAD_BLOCKS as i32, LMHEAD_TOPK_MAX_K as i32);
+            let (mut np, mut ptk) = (num_partials as i32, LMHEAD_TOPK_MAX_K as i32);
             let mut p_sf32 = spec.d_sample_f32.device_ptr() + (spec.spec_slots * 3 * 4) as u64;
             let mut p_ru32 = spec.d_rng_u32.device_ptr() + (spec.spec_slots * 4 * 4) as u64;
             let mut p_dtok = spec.d_draft_ids.device_ptr();
-            // `K = 8`: the selector's `[c, 7, 32]` draft distributions. `K = 12`: the `[c, 11,
-            // 32]` rows `stage_k12_draft_rows` built (DFlash2 rows 0..6 + Dirac rows 7..10).
+            // `K = 8`: the selector's `[c, 7, 32]` draft distributions. `K = 12 / 16`: the
+            // `[c, k - 1, 32]` rows `stage_hybrid_draft_rows` built (DFlash2 rows + Dirac rows).
             let (mut p_dids, mut p_dprobs, mut p_dlens) = if k_rows == CONCURRENT_SPEC_K {
                 (
                     spec.d_draft_topk_ids.device_ptr(),
@@ -27425,6 +28954,22 @@ mod cuda_engine {
             let mut p_num = spec.d_num_accepted.device_ptr();
             let (mut c_a, mut k_a, mut kd) = (c as i32, k_rows as i32, (k_rows - 1) as i32);
             let (mut dstride, mut astride) = ((k_rows - 1) as i32, k_rows as i32);
+            if self.wave3c.v29.verify {
+                // V29: same math for K <= 16 and any partial count; each slot verifies only its
+                // own `slot_draft_lens[c]` drafts, so padded rows can never emit a token.
+                let mut p_slot_lens = spec.d_slot_draft_lens.device_ptr();
+                return launch_v29(
+                    k,
+                    V29_STOCH_VERIFY,
+                    ((c as u32, 1, 1), (256, 1, 1)),
+                    stream,
+                    self.use_pdl,
+                    &mut kernel_args![
+                        p_pv, p_pi, np, ptk, p_sf32, p_ru32, p_dtok, p_dids, p_dprobs, p_dlens,
+                        p_slot_lens, p_acc, p_num, c_a, k_a, kd, dstride, astride
+                    ],
+                );
+            }
             launch_v25(
                 k,
                 V25_STOCH_VERIFY,
@@ -27583,93 +29128,139 @@ mod cuda_engine {
             Ok(())
         }
 
-        /// `[c, k - 1, 32]` draft distributions of a `K = 12` round for the stochastic verify,
-        /// in the candidate buffers (draft-stage scratch, dead once the selector ran): the
-        /// selector's 7 rows per slot re-strided from `[c, 7]` to `[c, 11]` (one 2D DtoD copy per
-        /// buffer), then Dirac rows for the suffix drafts 7..10 (one 2D host upload per buffer).
-        /// Stream-ordered after the draft.
-        fn stage_k12_draft_rows(
+        /// `[c, k - 1, 32]` draft distributions of a hybrid round for the stochastic verify,
+        /// stream-ordered after the draft. `K = 8` uses the selector's own `[c, 7]` rows in
+        /// place; wider rounds use the candidate buffers (draft-stage scratch, dead once the
+        /// selector ran), into which the selector's 7 rows per slot are re-strided to `[c, k - 1]`
+        /// (one 2D DtoD copy per buffer, only when DFlash2 ran). Then every slot's rows
+        /// `dirac_from[c]..k - 1` get Dirac rows (one 2D host upload per buffer and run of slots
+        /// sharing `dirac_from`, see [`dirac_row_runs`]).
+        fn stage_hybrid_draft_rows(
             &self,
             spec: &ConcurrentSpecPool,
             (c, k): (usize, usize),
             merged: &[i32],
+            (dirac_from, dflash2_ran): (&[usize], bool),
         ) -> Result<()> {
             const D: usize = CONCURRENT_SPEC_K - 1;
+            let kd = k - 1;
             let stream = self.backend.raw_stream();
             let row = LMHEAD_TOPK_MAX_K * 4;
-            let lens_dst = spec.d_lens.device_ptr();
-            let lens_src = lens_dst + (spec.b_max * 4) as u64;
-            let targets = [
-                (spec.d_cand_ids.device_ptr(), spec.d_draft_topk_ids.device_ptr(), row),
-                (spec.d_cand_probs.device_ptr(), spec.d_draft_probs.device_ptr(), row),
-                (lens_dst, lens_src, 4),
+            let selector = [
+                spec.d_draft_topk_ids.device_ptr(),
+                spec.d_draft_probs.device_ptr(),
+                spec.d_lens.device_ptr() + (spec.b_max * 4) as u64,
             ];
-            for (dst, src, w) in targets {
-                self.mem_ops.memcpy_dtod_2d_async(
-                    &CuMemcpy2D::device(dst, (k - 1) * w, src, D * w, D * w, c),
-                    stream,
-                )?;
+            let targets = if k == CONCURRENT_SPEC_K {
+                [(selector[0], row), (selector[1], row), (selector[2], 4)]
+            } else {
+                [
+                    (spec.d_cand_ids.device_ptr(), row),
+                    (spec.d_cand_probs.device_ptr(), row),
+                    (spec.d_lens.device_ptr(), 4),
+                ]
+            };
+            if k > CONCURRENT_SPEC_K && dflash2_ran {
+                for ((dst, w), src) in targets.into_iter().zip(selector) {
+                    self.mem_ops.memcpy_dtod_2d_async(
+                        &CuMemcpy2D::device(dst, kd * w, src, D * w, D * w, c),
+                        stream,
+                    )?;
+                }
             }
-            let tail_rows = k - 1 - D;
-            let (ids, probs, lens) = dirac_draft_rows(&concurrent_spec_suffix_tail(merged, k));
-            let payloads = [i32_slice_as_bytes(&ids), f32_slice_as_bytes(&probs), i32_slice_as_bytes(&lens)];
-            for ((dst, _, w), bytes) in targets.into_iter().zip(payloads) {
-                self.mem_ops.memcpy_htod_2d_async(
-                    dst + (D * w) as u64,
-                    (k - 1) * w,
-                    bytes,
-                    (tail_rows * w, c),
-                    stream,
-                )?;
+            for (c0, n, from) in dirac_row_runs(dirac_from) {
+                if from >= kd {
+                    continue;
+                }
+                let rows = kd - from;
+                let tokens: Vec<i32> = (c0..c0 + n)
+                    .flat_map(|ci| merged[ci * kd + from..(ci + 1) * kd].iter().copied())
+                    .collect();
+                let (ids, probs, lens) = dirac_draft_rows(&tokens);
+                let payloads = [i32_slice_as_bytes(&ids), f32_slice_as_bytes(&probs), i32_slice_as_bytes(&lens)];
+                for ((dst, w), bytes) in targets.into_iter().zip(payloads) {
+                    self.mem_ops.memcpy_htod_2d_async(
+                        dst + ((c0 * kd + from) * w) as u64,
+                        kd * w,
+                        bytes,
+                        (rows * w, n),
+                        stream,
+                    )?;
+                }
             }
             Ok(())
         }
 
         /// One concurrent speculative round over `rows` (`C = 2..=spec_slots`, admitted by
-        /// [`Self::can_run_concurrent_spec_rows`]): batched DFlash2 draft (7 drafts per slot,
-        /// one 896-byte readback), ONE 40-layer verify forward over `B = C * k` rows (`k = 8`, or
-        /// 12 with suffix drafts 7..10 on Dirac draft rows), batched `lm_head` + lossless
-        /// stochastic verify, zero-sync rollback to each slot's `num_accepted`, SSM bank flip,
-        /// one accept readback, then the batched DFlash2 context ingest of the accepted rows.
-        /// Returns `1..=k` tokens per row, in row order.
+        /// [`Self::can_run_concurrent_spec_rows`]), drafted by the 3-stage lossless hybrid
+        /// planner:
+        /// - Stage A: each slot's chained grammar literal + suffix continuation; when every slot
+        ///   has [`HYBRID_STAGE_A_MIN_TOKENS`] such tokens the DFlash2 draft and its readback are
+        ///   skipped and every row is a Dirac row;
+        /// - Stage B: otherwise the batched DFlash2 draft (7 drafts per slot, one 896-byte
+        ///   readback);
+        /// - Stage C: per slot, a Stage A burst overrides DFlash2, a short disagreeing grammar
+        ///   burst splices in, or grammar + suffix on the virtual tail behind DFlash2's drafts
+        ///   extends them, up to `K - 1 = 15` (see [`hybrid_slot_drafts`]).
+        ///
+        /// Then ONE 40-layer verify forward over `B = C * k` rows (`k = 8 / 12 / 16`, see
+        /// [`select_hybrid_spec_k`]), batched `lm_head` + lossless stochastic verify (each slot
+        /// stops at its own draft count via `slot_draft_lens`), zero-sync rollback to each slot's
+        /// `num_accepted`, SSM bank flip, one accept readback, then the batched DFlash2 context
+        /// ingest of the accepted rows. Returns `1..=k` tokens per row, in row order.
         fn decode_concurrent_spec_step(
             &mut self,
             pool: &mut ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
+            slot_drafts: &mut [Option<SlotDraftState>],
         ) -> Result<Vec<Vec<i32>>> {
             // DFlash2 drafts 7 tokens per slot (block rows at stride 8); the verify runs `k`
-            // rows per slot, 8 or 12 (see `round_spec_k`).
+            // rows per slot, 8, 12 or 16 (see `select_hybrid_spec_k`).
             const K: usize = CONCURRENT_SPEC_K;
             const D: usize = K - 1;
             let c = rows.len();
             let stream = self.backend.raw_stream();
+            // `QWEN4_PROFILE_VERIFY_LAYERS`: arm the per-layer profile on its warmed round.
+            let round = self.spec_rounds_run;
+            self.spec_rounds_run += 1;
+            if self.verify_layer_prof_pending.as_ref().is_some_and(|(_, arm)| arm.fires(round, c)) {
+                self.verify_layer_prof = self.verify_layer_prof_pending.take().map(|(prof, _)| prof);
+            }
             self.release_single_stream_l2_persist();
             let t_draft = Instant::now();
-            let k12_fits = self.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_MAX_K);
-            let (k, proposals) = {
-                let Some(spec) = pool.spec.as_mut() else {
-                    bail!("concurrent speculative step without a speculative pool");
-                };
-                for r in rows {
-                    sync_suffix_drafter(&mut spec.suffix_drafters[r.slot], r.history);
-                }
-                let proposals: Vec<qwen4_cache::SuffixProposal> = rows
-                    .iter()
-                    .map(|r| spec.suffix_drafters[r.slot].propose(CONCURRENT_SPEC_MAX_K - 1))
-                    .collect();
-                let max_rows = self.scratch.max_b.min(spec.b_max);
-                (round_spec_k(&proposals, max_rows, c, k12_fits), proposals)
+            // Widest K every slot has KV pages and context room for.
+            let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
+                .into_iter()
+                .find(|&k| self.can_run_concurrent_spec_rows(pool, rows, k))
+                .unwrap_or(K);
+            let max_rows = match pool.spec.as_ref() {
+                Some(spec) => self.scratch.max_b.min(spec.b_max),
+                None => bail!("concurrent speculative step without a speculative pool"),
             };
+            let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit) - 1;
+            // Stage A: every slot's deterministic burst (grammar literal, then suffix tokens).
+            let tok = Arc::clone(&self.tokenizer);
+            let bursts: Vec<HybridBurst> = rows
+                .iter()
+                .map(|r| match slot_drafts.get_mut(r.slot).and_then(Option::as_mut) {
+                    Some(st) => {
+                        st.sync(r.history);
+                        let literal = st
+                            .literal_after(&st.committed_text)
+                            .map(|lit| tok.tokenize_segment(&lit, false))
+                            .unwrap_or_default();
+                        hybrid_stage_a_burst(literal, st.matcher(), r.token, cap)
+                    }
+                    None => HybridBurst::default(),
+                })
+                .collect();
+            let burst_lens: Vec<usize> = bursts.iter().map(|b| b.tokens.len()).collect();
+            let skip_draft = hybrid_all_covered(&burst_lens);
             self.stage_concurrent_slot_tables(pool, rows)?;
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
             let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
             let base_pos: Vec<i32> = rows.iter().map(|r| r.kv_len as i32 - 1).collect();
             let anchors: Vec<i32> = rows.iter().map(|r| r.token).collect();
-            // mRoPE base of verify row c * k + j (text decode: t = h = w).
-            let rope: Vec<i32> = rows
-                .iter()
-                .flat_map(|r| (0..k as i32).map(move |j| r.rope_pos + j))
-                .collect();
             let spec_slots = pool
                 .spec
                 .as_ref()
@@ -27690,10 +29281,6 @@ mod cuda_engine {
             if ple_active {
                 self.mem_ops
                     .memcpy_htod_async(pool.ple_conv_ptrs.device_ptr(), &u64_bytes(&ple_ptrs), stream)?;
-            }
-            for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
-                self.mem_ops
-                    .memcpy_htod_async(dst.device_ptr(), i32_slice_as_bytes(&rope), stream)?;
             }
             let Some(spec) = pool.spec.as_mut() else {
                 bail!("concurrent speculative step without a speculative pool");
@@ -27750,37 +29337,77 @@ mod cuda_engine {
             );
             spec.upload_shortlist_appendix(&self.mem_ops, stream)?;
 
-            // Stage 1 + 2: batched draft, then the 896-byte draft readback.
-            self.launch_spec_draft(spec, c)?;
-            let draft_bytes = c * D * 4;
-            self.mem_ops.memcpy_dtoh_async(
-                &mut spec.pinned_readback.as_mut_slice()[..draft_bytes],
-                spec.d_draft_ids.device_ptr(),
-                stream,
-            )?;
-            self.backend.synchronize()?;
-            let dflash2_drafts: Vec<i32> = spec.pinned_readback.as_slice()[..draft_bytes]
-                .chunks_exact(4)
-                .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-                .collect();
-            // `K = 12`: DFlash2's 7 drafts extended by each slot's suffix match to 11, uploaded
-            // over `d_draft_ids` at stride 11, with Dirac draft rows for drafts 7..10.
-            let drafts: Vec<i32> = if k == K {
-                dflash2_drafts
+            // Stage B: batched DFlash2 draft (Graph A replay once this `c` ran eagerly and
+            // captured), then the 896-byte draft readback; skipped when Stage A covered every
+            // slot.
+            let dflash2_drafts: Option<Vec<i32>> = if skip_draft {
+                None
             } else {
-                let merged: Vec<i32> = dflash2_drafts
-                    .chunks_exact(D)
-                    .zip(&proposals)
-                    .flat_map(|(d, p)| concurrent_spec_k_drafts(d, p, k))
-                    .collect();
-                self.mem_ops.memcpy_htod_async(
+                self.launch_spec_draft_graphed(spec, c)?;
+                let draft_bytes = c * D * 4;
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut spec.pinned_readback.as_mut_slice()[..draft_bytes],
                     spec.d_draft_ids.device_ptr(),
-                    i32_slice_as_bytes(&merged),
                     stream,
                 )?;
-                self.stage_k12_draft_rows(spec, (c, k), &merged)?;
-                merged
+                self.backend.synchronize()?;
+                Some(
+                    spec.pinned_readback.as_slice()[..draft_bytes]
+                        .chunks_exact(4)
+                        .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                        .collect(),
+                )
             };
+            // Stage C: per-slot override / splice / post-DFlash2 extension.
+            let plans: Vec<HybridSlotDraft> = rows
+                .iter()
+                .enumerate()
+                .map(|(ci, r)| {
+                    let dflash2 = dflash2_drafts.as_ref().map(|d| &d[ci * D..(ci + 1) * D]);
+                    let st = slot_drafts.get(r.slot).and_then(Option::as_ref);
+                    hybrid_slot_drafts(dflash2, &bursts[ci], cap, |base| match st {
+                        Some(st) => {
+                            let text = format!("{}{}", st.committed_text, tok.decode(base));
+                            let literal = st
+                                .literal_after(&text)
+                                .map(|lit| tok.tokenize_segment(&lit, false))
+                                .unwrap_or_default();
+                            let mut ext = base.to_vec();
+                            let (grammar, _) =
+                                chain_grammar_and_suffix(&mut ext, &literal, st.matcher(), r.token, cap, false);
+                            (ext.split_off(base.len()), grammar)
+                        }
+                        None => (Vec::new(), 0),
+                    })
+                })
+                .collect();
+            let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
+            let k = select_hybrid_spec_k(&lens, max_rows, c, k_fit);
+            let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
+            if dflash2_drafts.as_deref() != Some(drafts.as_slice()) {
+                self.mem_ops
+                    .memcpy_htod_async(spec.d_draft_ids.device_ptr(), i32_slice_as_bytes(&drafts), stream)?;
+            }
+            self.mem_ops.memcpy_htod_async(
+                spec.d_slot_draft_lens.device_ptr(),
+                i32_slice_as_bytes(&slot_lens),
+                stream,
+            )?;
+            self.stage_hybrid_draft_rows(spec, (c, k), &drafts, (&dirac_from, dflash2_drafts.is_some()))?;
+            self.concurrent_spec_stats.record_hybrid(
+                skip_draft,
+                plans.iter().map(|p| p.grammar).sum(),
+                plans.iter().map(|p| p.suffix).sum(),
+            );
+            // mRoPE base of verify row c * k + j (text decode: t = h = w).
+            let rope: Vec<i32> = rows
+                .iter()
+                .flat_map(|r| (0..k as i32).map(move |j| r.rope_pos + j))
+                .collect();
+            for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
+                self.mem_ops
+                    .memcpy_htod_async(dst.device_ptr(), i32_slice_as_bytes(&rope), stream)?;
+            }
             let tokens = concurrent_spec_verify_tokens(&anchors, &drafts, k);
             self.mem_ops
                 .memcpy_htod_async(spec.d_tokens.device_ptr(), i32_slice_as_bytes(&tokens), stream)?;
@@ -28138,9 +29765,10 @@ mod cuda_engine {
             if c >= CONCURRENT_BATCHED_LMHEAD_MIN_C
                 && lm_head_128x4
                 && let Some(spec) = pool.spec.as_ref()
-                && self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c)?
+                && let Some(num_partials) =
+                    self.launch_batched_lmhead_stage1_v25(spec, self.scratch.x_in.device_ptr(), c)?
             {
-                let per_row = CONCURRENT_SPEC_LMHEAD_BLOCKS * LMHEAD_TOPK_MAX_K;
+                let per_row = num_partials * LMHEAD_TOPK_MAX_K;
                 let mut vals = vec![0u8; c * per_row * 4];
                 let mut ids = vec![0u8; c * per_row * 4];
                 self.mem_ops
@@ -28458,6 +30086,94 @@ mod cuda_engine {
             }
             if let Some(ref mut d) = self.dflash2 {
                 d.coverage.reset();
+            }
+            Ok(())
+        }
+
+        /// Zero-data-retention scrub of the single-stream state (stream-ordered `cuMemsetD8Async`):
+        /// [`Self::reset_request_state`] (counters, reuse keys, SSM bank 0, GDN / PLE conv), then
+        /// both SSM banks, every full-attention KV / scale buffer (and the MTP layer's), the
+        /// DFlash2 ring and the verify checkpoint bank. Nothing of the request survives for a
+        /// later VRAM prefix reuse.
+        fn scrub_single_stream_state(&mut self) -> Result<()> {
+            self.reset_request_state()?;
+            let stream = self.backend.raw_stream();
+            let zero = |buf: &DeviceBuffer| self.mem_ops.memset_zero_async(buf.device_ptr(), buf.bytes(), stream);
+            zero(&self.ssm_pool_dual)?;
+            let mtp_layer = self.mtp.as_ref().map(|m| &m.layer0);
+            for layer in self.layers.iter().chain(mtp_layer) {
+                if let AttnGpu::Full(fa) = &layer.attn {
+                    zero(&fa.k_cache)?;
+                    zero(&fa.v_cache)?;
+                    for sc in [fa.k_scales.as_ref(), fa.v_scales.as_ref()].into_iter().flatten() {
+                        zero(sc)?;
+                    }
+                }
+            }
+            if let Some(d) = self.dflash2.as_ref() {
+                zero(&d.ring)?;
+            }
+            if let Some(bank) = self.ckpt_bank.as_ref() {
+                zero(&bank.conv_ckpts)?;
+                zero(&bank.replay_kv_pool)?;
+                zero(&bank.replay_gb_pool)?;
+                if let Some(ple) = bank.ple_conv_pre.as_ref() {
+                    zero(ple)?;
+                }
+            }
+            Ok(())
+        }
+
+        /// End of a single-stream turn: [`Self::scrub_single_stream_state`] when the request is
+        /// ZDR or `QWEN4_SCRUB_VRAM_ON_RELEASE=1` (best effort; a failure is logged).
+        fn scrub_single_stream_after_turn(&mut self, ext: &GenerateRequestExt) {
+            let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
+            if should_scrub_slot_vram(zdr, self.scrub_vram_on_release)
+                && let Err(err) = self.scrub_single_stream_state()
+            {
+                warn!(error = %err, "failed to scrub the single-stream VRAM state");
+            }
+        }
+
+        /// Zeroes a released slot's private VRAM before its pages return to the free pool
+        /// (stream-ordered, so a later admission's copies into the same pages land after it):
+        /// SSM bank 0 + GDN conv + PLE conv, the alternate SSM bank and DFlash2 ring of a
+        /// speculative slot, and the KV / scale rows of `private_pages` in every full-attention
+        /// layer (shared read-only L1 prefix pages are never passed in), one memset per run of
+        /// consecutive pages.
+        fn scrub_concurrent_slot(&self, pool: &ConcurrentGpuPool, slot: usize, private_pages: &[u32]) -> Result<()> {
+            use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
+            let stream = self.backend.raw_stream();
+            self.mem_ops
+                .memset_zero_async(pool.slot_base(slot), CONCURRENT_SLOT_STATE_BYTES, stream)?;
+            if let Some(spec) = pool.spec.as_ref().filter(|sp| slot < sp.spec_slots) {
+                self.mem_ops.memset_zero_async(
+                    spec.alt_ssm_ptr(slot, 0),
+                    CONCURRENT_GDN_LAYERS * CONCURRENT_SSM_LAYER_BYTES,
+                    stream,
+                )?;
+                self.mem_ops
+                    .memset_zero_async(spec.ring_ptr(slot), CONCURRENT_SPEC_RING_BYTES, stream)?;
+            }
+            let kv_row = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
+            let scale_row = qwen4_core::NUM_KV_HEADS * 4;
+            let runs = coalesce_page_runs(private_pages);
+            for layer in &pool.kv_layers {
+                for (buf, row_bytes) in [
+                    (&layer.k_pages, kv_row),
+                    (&layer.v_pages, kv_row),
+                    (&layer.k_scales, scale_row),
+                    (&layer.v_scales, scale_row),
+                ] {
+                    let page_bytes = KV_PAGE_TOKENS * row_bytes;
+                    for &(first, pages) in &runs {
+                        self.mem_ops.memset_zero_async(
+                            buf.device_ptr() + (first as usize * page_bytes) as u64,
+                            pages as usize * page_bytes,
+                            stream,
+                        )?;
+                    }
+                }
             }
             Ok(())
         }
@@ -29065,6 +30781,31 @@ mod cuda_engine {
         ) -> Option<FrozenToolState> {
             // Only wait for an in-flight save belonging to THIS `run_id`, never unrelated bursts.
             self.finish_pending_session_save_for(sp.contract.run_id.as_deref());
+            if let Some(key) = sp.blind_key {
+                // Blind mode never reads the plaintext store; any failure is a cold miss.
+                let opened = self
+                    .blind_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .open_checkpoint(
+                        key,
+                        sp.contract,
+                        sp.cache_turn,
+                        BlindPrefix {
+                            tokens,
+                            image_hashes: &sp.image_hashes,
+                            mrope_positions: &sp.mrope,
+                        },
+                        unix_now_secs(),
+                    );
+                return match opened {
+                    Ok(state) => snapshot_state_is_compatible(state.header(), compat).then_some(state),
+                    Err(err) => {
+                        debug!(error = %err, "blind L2 checkpoint miss");
+                        None
+                    }
+                };
+            }
             let hit = match lock_session_caches(&self.session_caches).restore_checkpoint(
                 sp.contract,
                 tokens,
@@ -29092,8 +30833,13 @@ mod cuda_engine {
 
         /// Depth of the deepest L2 checkpoint for this prompt (`None` when there is none), after
         /// joining an in-flight save for the same run ID, as [`Self::lookup_session_state`] does.
-        /// Read-only: it never writes the session store.
+        /// Read-only: it never writes the session store. Blind runs report `None`: learning the
+        /// depth would mean decrypting the whole checkpoint, and an unknown depth only costs L1
+        /// sharing, never correctness.
         fn session_checkpoint_depth(&mut self, sp: &SessionPrefix<'_>, tokens: &[i32]) -> Option<usize> {
+            if sp.blind_key.is_some() {
+                return None;
+            }
             self.finish_pending_session_save_for(sp.contract.run_id.as_deref());
             lock_session_caches(&self.session_caches)
                 .restore_checkpoint(sp.contract, tokens, &sp.image_hashes, &sp.mrope)
@@ -29155,12 +30901,20 @@ mod cuda_engine {
                 mrope: sp.mrope.clone(),
             };
             let caches = Arc::clone(&self.session_caches);
+            let blind = sp
+                .blind_key
+                .map(|key| (Arc::clone(&self.blind_cache), key.clone(), sp.cache_turn));
             let reclaimed = self.session_saver.spawn_tagged(Some(run_id_owned), move || {
-                match run_session_save_job(&caches, &job) {
-                    Ok(outcome) => {
-                        info!(?outcome, depth = job.raw.prompt_tokens.len(), "saved L2 session checkpoint");
-                    }
-                    Err(err) => warn!(error = %err, "failed to save L2 session checkpoint"),
+                let depth = job.raw.prompt_tokens.len();
+                match &blind {
+                    Some((cache, key, turn)) => match run_blind_session_save_job(cache, key, *turn, &job) {
+                        Ok(outcome) => info!(?outcome, depth, "sealed blind L2 session checkpoint"),
+                        Err(err) => warn!(error = %err, "failed to seal blind L2 session checkpoint"),
+                    },
+                    None => match run_session_save_job(&caches, &job) {
+                        Ok(outcome) => info!(?outcome, depth, "saved L2 session checkpoint"),
+                        Err(err) => warn!(error = %err, "failed to save L2 session checkpoint"),
+                    },
                 }
                 job.raw.buf
             });
@@ -29368,6 +31122,7 @@ mod cuda_engine {
                 w4a4_prefill_min_b: self.wave3c.w4a4_prefill_min_b,
                 v27_gdn_tc: self.wave3c.v27_gdn_tc,
                 v28: self.wave3c.v28,
+                v29: self.wave3c.v29,
                 qsa: None,
                 layer_prof: None,
             }
@@ -31200,6 +32955,16 @@ mod cuda_engine {
             // Verify-begin stamp; on prefill it is overwritten by the first decode forward of the
             // round, since only verify-end closes a round.
             self.launch_verify_begin_stamp()?;
+            // `QWEN4_PROFILE_PREFILL_LAYERS`: held locally for the chunk (the layer contexts
+            // borrow it while `self` stays mutable), put back after the log line.
+            let prefill_prof = if b >= PREFILL_PROFILE_MIN_ROWS {
+                self.prefill_layer_prof.take()
+            } else {
+                None
+            };
+            if let Some(p) = &prefill_prof {
+                p.edges.record(PREFILL_EV_START, stream)?;
+            }
             // 1. Embedding -> 4 HC streams (with multimodal splice when image tokens are present).
             let mut p_emb = self.embed_tokens.device_ptr();
             let mut p_tok = self.scratch.token_ids.device_ptr();
@@ -31270,6 +33035,12 @@ mod cuda_engine {
                 _ => None,
             };
 
+            if let Some(p) = &prefill_prof {
+                p.edges.record(PREFILL_EV_AFTER_EMBED, stream)?;
+                p.layers.start(stream)?;
+            }
+            let layer_prof = prefill_prof.as_ref().map(|p| &p.layers);
+
             // 2. Layer 0 runs on GPU while CPU reads prefetched NVMe Engram rows for Layer 1!
             let mut hc_state = HcPingPongState::primary();
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
@@ -31281,7 +33052,7 @@ mod cuda_engine {
                     step.lm_head_mode,
                     LmHeadMode::LastToken | LmHeadMode::LastTokenGpuTopK { .. }
                 ) && b == 1);
-            let ctx = self.dense_ctx();
+            let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
             let layer0_next_hc = if ple_active {
                 None
             } else {
@@ -31298,6 +33069,9 @@ mod cuda_engine {
             )?;
 
             // Overlap SSD Engram lookup + HtoD upload right before Layer 1.
+            if let Some(p) = &prefill_prof {
+                p.edges.record(PREFILL_EV_BEFORE_PLE, stream)?;
+            }
             if self.ssd_engram.is_some() && self.ple_layer1.is_some() {
                 debug_assert!(!hc_state.next_norm_down_done);
                 self.upload_engram_rows(&engram_histories)?;
@@ -31306,9 +33080,12 @@ mod cuda_engine {
                     dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
                 }
             }
+            if let Some(p) = &prefill_prof {
+                p.edges.record(PREFILL_EV_AFTER_PLE, stream)?;
+            }
 
             // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
-            let ctx = self.dense_ctx();
+            let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
             let mut full_idx = 0usize;
             for l in 1..self.layers.len() {
                 let next_hc = if l + 1 < self.layers.len() {
@@ -31323,6 +33100,7 @@ mod cuda_engine {
                     (AttnGpu::Full(_), Some(sparse), Some(qsa)) => {
                         qsa_ctx = DenseCtx {
                             qsa: Some(qsa.layer_ctx(full_idx, sparse)),
+                            layer_prof,
                             ..self.dense_ctx()
                         };
                         &qsa_ctx
@@ -31342,6 +33120,11 @@ mod cuda_engine {
                     &mut hc_state,
                 )?;
             }
+            if let Some(p) = &prefill_prof {
+                p.edges.record(PREFILL_EV_AFTER_LAYERS, stream)?;
+            }
+            // The final HC mix + `lm_head` are billed to `lmhead_ms`, not to layer stages.
+            let ctx = self.dense_ctx();
 
             // 4. Optional Final HC mixer + lm_head (leaves `scratch.hc_streams` intact for MTP!).
             match step.lm_head_mode {
@@ -31420,6 +33203,17 @@ mod cuda_engine {
                 }
             }
             debug_assert!(!hc_state.next_norm_down_done);
+            if let Some(p) = prefill_prof {
+                p.edges.record(PREFILL_EV_AFTER_LMHEAD, stream)?;
+                self.backend.synchronize()?;
+                info!(
+                    b,
+                    start_pos = step.start_pos,
+                    "prefill layer profile (GPU ms, 40 layers): {}",
+                    p.line()?
+                );
+                self.prefill_layer_prof = Some(p);
+            }
 
             Ok(())
         }
@@ -31508,13 +33302,14 @@ mod cuda_engine {
             let mut emb_src_ptr = if b == 1 {
                 self.scratch.qkv_buf.device_ptr()
             } else {
-                let row_bytes = HIDDEN_SIZE * 4;
-                for t in 0..b {
-                    let dst = self.scratch.x_in.device_ptr() + (t * row_bytes) as u64;
-                    let src = self.scratch.qkv_buf.device_ptr() + (t * HC_STREAM_BYTES) as u64;
-                    self.mem_ops
-                        .memcpy_dtod_async(dst, src, row_bytes, stream)?;
-                }
+                self.mem_ops.memcpy_dtod_2d_async(
+                    &hc_stream0_gather_2d(
+                        self.scratch.x_in.device_ptr(),
+                        self.scratch.qkv_buf.device_ptr(),
+                        b,
+                    ),
+                    stream,
+                )?;
                 self.scratch.x_in.device_ptr()
             };
 
@@ -32743,7 +34538,7 @@ mod cuda_engine {
                 return Ok(round);
             }
             let is_stochastic = plan_ctx.out_mode == DecodeOutputMode::GpuStochasticTop32;
-            if self.v14_chained_drafts && plan_ctx.use_gpu_mtp_verify {
+            if self.v14_chained_drafts && plan_ctx.use_gpu_mtp_verify && self.mtp.is_some() {
                 return self.plan_v14_chained_round(
                     plan_ctx,
                     sampler,
@@ -32796,6 +34591,23 @@ mod cuda_engine {
                 );
             }
             let zero_suffix_added = zero_cost.len().saturating_sub(before_zero_suffix);
+
+            // 1b. No MTP head (DFlash2 declined this round, e.g. its ring is still filling): the
+            //     deterministic grammar / suffix drafts are the whole round, on Dirac rows.
+            if self.mtp.is_none() {
+                decode_stats.json_draft_tokens += pre_json_count;
+                decode_stats.suffix_draft_tokens += zero_suffix_added;
+                let all_pm_mask = ((1u16 << zero_cost.len().min(MAX_VERIFY_DRAFTS)) - 1) as u8;
+                self.sync_draft_overrides_to_dev(&[], &zero_cost, all_pm_mask, is_stochastic)?;
+                decode_stats.host_us += t_plan.elapsed().as_micros() as u64;
+                let dists = zero_cost
+                    .iter()
+                    .map(|&tok| TokenDistribution {
+                        entries: vec![(tok, 1.0)],
+                    })
+                    .collect();
+                return Ok((zero_cost, dists, false));
+            }
 
             // 2. Zero-Draft MTP Skip: ONLY skip MTP when high-confidence JSON schema literal
             //    (`has_pre_json`) OR `order >= 3` SuffixDraftMatcher match supplies `>= 3` draft
@@ -32960,7 +34772,9 @@ mod cuda_engine {
             F: FnMut(i32) -> bool,
         {
             self.restore_single_stream_l2_persist();
-            self.generate_stream_traced(input, ext, true, false, on_token)
+            let result = self.generate_stream_traced(input, ext, (true, false), None, on_token);
+            self.scrub_single_stream_after_turn(ext);
+            result
         }
 
         /// [`Self::generate_stream_ext`]; `publish_trace == false` leaves the turn trace on the
@@ -32972,8 +34786,8 @@ mod cuda_engine {
             &mut self,
             input: &GenerateInput,
             ext: &GenerateRequestExt,
-            publish_trace: bool,
-            force_dflash2_prefill: bool,
+            (publish_trace, force_dflash2_prefill): (bool, bool),
+            yield_gate: Option<&mut dyn FnMut(usize) -> bool>,
             mut on_token: F,
         ) -> Result<GenerateSummary>
         where
@@ -33018,12 +34832,13 @@ mod cuda_engine {
 
             let mut generated: Vec<i32> = Vec::with_capacity(input.max_tokens.min(8192));
             let mut emit_ns: Vec<u64> = Vec::with_capacity(input.max_tokens.min(8192));
+            self.single_yield = None;
             let result = self.generate_stream_inner(
                 input,
                 tool_grammar.as_ref(),
                 session.as_ref(),
                 &vision_keys,
-                (turn_start, force_dflash2_prefill),
+                (turn_start, force_dflash2_prefill, yield_gate),
                 |tok| {
                     emit_ns.push(turn_start.elapsed().as_nanos() as u64);
                     generated.push(tok);
@@ -33078,7 +34893,8 @@ mod cuda_engine {
                 },
                 http: crate::telemetry::HttpPhase::default(),
             });
-            if publish_trace && !zdr {
+            // A yielded turn keeps decoding in a slot, which publishes its trace at finish.
+            if publish_trace && !zdr && self.single_yield.is_none() {
                 self.trace_ring.push(Arc::clone(&trace));
             }
             summary.turn_trace = Some(trace);
@@ -33088,13 +34904,40 @@ mod cuda_engine {
             Ok(summary)
         }
 
+        /// Asks `yield_gate` at a committed decode round boundary whether to hand this request
+        /// to a concurrent slot; on `true` records [`LiveSingleYield`] and the caller stops
+        /// decoding. Never yields off the boundary invariant ([`single_stream_can_yield`]).
+        fn try_yield_single_stream(
+            &mut self,
+            yield_gate: &mut Option<&mut dyn FnMut(usize) -> bool>,
+            prompt_len: usize,
+            generated: usize,
+        ) -> bool {
+            let Some(gate) = yield_gate.as_deref_mut() else {
+                return false;
+            };
+            let kv_rows = self.cur_pos as usize;
+            if !single_stream_can_yield(kv_rows, prompt_len, generated) || !gate(generated) {
+                return false;
+            }
+            self.single_yield = Some(LiveSingleYield {
+                kv_rows,
+                rope_pos: self.next_rope_pos,
+            });
+            true
+        }
+
         fn generate_stream_inner<F>(
             &mut self,
             input: &GenerateInput,
             tool_grammar: Option<&crate::tool_routing::ToolCallGrammarDrafter>,
             session: Option<&SessionPrefix<'_>>,
             vision_keys: &[VramVisionKey],
-            (turn_start, force_dflash2_prefill): (Instant, bool),
+            (turn_start, force_dflash2_prefill, mut yield_gate): (
+                Instant,
+                bool,
+                Option<&mut dyn FnMut(usize) -> bool>,
+            ),
             mut on_token: F,
         ) -> Result<GenerateSummary>
         where
@@ -33458,7 +35301,10 @@ mod cuda_engine {
                 .unwrap_or(-1);
             self.next_rope_pos = max_mrope + 1;
 
-            let lookahead_planner = if mtp_active && self.config.enable_json_lookahead {
+            // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
+            // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
+            let spec_active = single_stream_spec_active(mtp_active, self.dflash2.is_some());
+            let lookahead_planner = if spec_active && self.config.enable_json_lookahead {
                 input.json_lookahead.as_ref()
             } else {
                 None
@@ -33503,6 +35349,17 @@ mod cuda_engine {
             let t_prefill = Instant::now();
             let mut deferred_mtp_sync: Option<(usize, usize)> = None;
             let mut deferred_dflash2_ingest: Option<(usize, usize, usize)> = None;
+            // With DFlash2 loaded MTP never drafts once the ring is valid, so its KV fill over the
+            // prompt is skipped unless `QWEN4_DFLASH2_SYNC_MTP` asks for it.
+            let run_mtp_prefill = need_speculative
+                && should_run_mtp_prefill_chunk(mtp_active, self.dflash2.is_some(), self.dflash2_sync_mtp);
+            // Background Engram warming waits while this prefill reads (resumed on every exit).
+            let engram_rt = self.ssd_engram.clone();
+            let engram_pause = WarmupPauseGuard::new(move |paused| {
+                if let Some(rt) = &engram_rt {
+                    rt.pause_warmup(paused);
+                }
+            });
             while start < prompt_len {
                 let end = (start + self.max_prefill_chunk).min(prompt_len);
                 let b = end - start;
@@ -33562,10 +35419,10 @@ mod cuda_engine {
                             HC_STREAM_BYTES,
                             stream,
                         )?;
-                        if b > 1 {
+                        if b > 1 && run_mtp_prefill {
                             deferred_mtp_sync = Some((start, end));
                         }
-                    } else {
+                    } else if run_mtp_prefill {
                         self.dispatch_mtp_batch(&MtpBatchArgs {
                             hc_src_ptr: self.scratch.hc_streams.device_ptr(),
                             next_tokens: &input.prompt_tokens[start + 1..end + 1],
@@ -33580,6 +35437,7 @@ mod cuda_engine {
 
                 start = end;
             }
+            drop(engram_pause);
 
             prefill_breakdown.prefill_us = t_prefill.elapsed().as_micros() as u64;
             self.cur_pos = prompt_len as i32;
@@ -33705,12 +35563,16 @@ mod cuda_engine {
                     self.save_session_state(sp, &input.prompt_tokens);
                 }
 
-                if !mtp_active {
+                if !spec_active {
                     // Pure exact C=1 decode loop.
                     let mut cur_tok = tok0;
                     while generated_tokens.len() < input.max_tokens
                         && (self.cur_pos as usize) < self.config.max_seq_len
                     {
+                        if self.try_yield_single_stream(&mut yield_gate, prompt_len, generated_tokens.len()) {
+                            finish_reason = "preempted";
+                            break;
+                        }
                         full_history.push(cur_tok);
                         let tok_arr = [cur_tok];
                         let pos_arr = [self.next_rope_pos];
@@ -33856,6 +35718,12 @@ mod cuda_engine {
                     while generated_tokens.len() < input.max_tokens
                         && (self.cur_pos as usize) < self.config.max_seq_len
                     {
+                        // Round boundary: the last round's accept / rollback is committed and the
+                        // next round's drafts are only planned, so the state can move to a slot.
+                        if self.try_yield_single_stream(&mut yield_gate, prompt_len, generated_tokens.len()) {
+                            finish_reason = "preempted";
+                            break;
+                        }
                         let remaining_budget = input.max_tokens - generated_tokens.len();
                         let remaining_seq = self
                             .config
@@ -34636,7 +36504,12 @@ mod cuda_engine {
                     concurrent_spec_graph_hits: self.wave3c.concurrent_spec_graph_hits,
                 });
                 if let Some(out) = profile.as_object_mut() {
-                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields] {
+                    let v29_fields = v29_profile_fields(
+                        &self.kernels.v29_loaded(),
+                        &self.wave3c.v29,
+                        self.wave3c.concurrent_spec_draft_graph_hits,
+                    );
+                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields, v29_fields] {
                         if let serde_json::Value::Object(fields) = extra {
                             out.extend(fields);
                         }
@@ -36796,15 +38669,40 @@ mod cuda_engine {
             decode_stats.dflash2_rounds += 1;
             decode_stats.dflash2_draft_tokens += drafts.len();
             self.dflash2_pacing.round_pending = true;
-            // GPU verify reads `draft_topk_*` written by the selector; these host-side point
-            // masses are never consulted on this path.
-            let dists = drafts
+            // Hybrid: a short grammar burst that disagrees with DFlash2 splices in, and grammar
+            // + suffix tokens on the virtual tail behind DFlash2's drafts fill the round up to
+            // `B = 8`, all on Dirac rows (DFlash2's own rows keep their distributions).
+            let cap = plan_ctx.max_total_drafts.min(MAX_VERIFY_DRAFTS);
+            let burst = HybridBurst {
+                tokens: plan.draft_tokens.clone(),
+                grammar: plan.grammar_count,
+            };
+            let hybrid = hybrid_slot_drafts(Some(&drafts), &burst, cap, |base| {
+                let text = format!("{}{}", plan_ctx.lookahead_text, tok_ref.decode(base));
+                let literal = chained_literal_after(plan_ctx.tool_grammar, plan_ctx.lookahead_planner, &text)
+                    .map(|lit| tok_ref.tokenize_segment(&lit, false))
+                    .unwrap_or_default();
+                let mut ext = base.to_vec();
+                let (grammar, _) =
+                    chain_grammar_and_suffix(&mut ext, &literal, plan_ctx.suffix_matcher, plan_ctx.cur_tok, cap, false);
+                (ext.split_off(base.len()), grammar)
+            });
+            decode_stats.json_draft_tokens += hybrid.grammar;
+            decode_stats.suffix_draft_tokens += hybrid.suffix;
+            if hybrid.drafts != drafts {
+                let is_stochastic = plan_ctx.out_mode == DecodeOutputMode::GpuStochasticTop32;
+                self.sync_draft_overrides_to_dev(&drafts, &hybrid.drafts, hybrid_point_mass_mask(&hybrid), is_stochastic)?;
+            }
+            // GPU verify reads `draft_topk_*` written by the selector (and the Dirac overrides
+            // above); these host-side point masses are never consulted on this path.
+            let dists = hybrid
+                .drafts
                 .iter()
                 .map(|&tok| TokenDistribution {
                     entries: vec![(tok, 1.0)],
                 })
                 .collect();
-            Ok(Some((drafts, dists, false)))
+            Ok(Some((hybrid.drafts, dists, false)))
         }
 
         /// `/debug/profile`: replay time of the captured full-vocab or shortlist DFlash2 draft
@@ -39084,15 +40982,22 @@ mod tests {
     }
 
     #[test]
-    fn v9_pinned_dma_ring_slots_covers_sequential_4_slots_and_parallel_direct() {
+    fn v9_pinned_dma_ring_slots_covers_sequential_network_ring_and_parallel_direct() {
         let data_len = 22usize * 1024 * 1024 * 1024;
-        // MooseFS sequential mode has `threads == 1` yet allocates 4 sequential ring slots.
+        // MooseFS sequential mode has `threads == 1` yet the out-of-order network streamer asks
+        // for `NetworkRingPlan::ring_slots` (12 by default) staging slots, every one of which must
+        // fit in a ring slot.
         let seq_opts = qwen4_weights::FlatStreamOptions::network_volume();
         assert!(seq_opts.sequential_read);
         assert!(seq_opts.threads < 4);
+        let plan = qwen4_weights::NetworkRingPlan::resolve(data_len, &seq_opts);
         let (seq_stride, seq_slots) = v9_pinned_dma_ring_plan(data_len, &seq_opts);
-        assert_eq!(seq_stride, 16 * 1024 * 1024);
-        assert_eq!(seq_slots, 4);
+        assert_eq!(seq_slots, plan.ring_slots);
+        assert!(seq_stride >= plan.chunk_bytes);
+        assert!(seq_stride >= 16 * 1024 * 1024);
+        if std::env::var_os("QWEN4_Q4BIN_SLOTS").is_none() {
+            assert_eq!(seq_slots, 12);
+        }
 
         // Local NVMe direct mode caps at 12 * 16 MiB = 192 MiB.
         let direct_opts = qwen4_weights::FlatStreamOptions::fast_serverless();
@@ -44707,6 +46612,11 @@ mod tests {
         assert_eq!(cs["lmhead_ms"].as_f64(), Some(1.0));
         assert_eq!(cs["rollback_ms"].as_f64(), Some(0.5));
         assert_eq!(cs["ingest_ms"].as_f64(), Some(1.0));
+        stats.record_hybrid(true, 12, 3);
+        stats.record_hybrid(false, 0, 4);
+        let h = &concurrent_spec_profile_fields(&stats, 32)["concurrent_spec"];
+        assert_eq!((h["stage_a_rounds"].as_u64(), h["json_draft_tokens"].as_u64()), (Some(1), Some(12)));
+        assert_eq!(h["suffix_draft_tokens"].as_u64(), Some(7));
     }
 
     // ========================================================================================
@@ -45540,53 +47450,16 @@ mod tests {
         }
     }
 
-    fn wave3c_proposal(order: usize, continuation: usize) -> qwen4_cache::SuffixProposal {
-        qwen4_cache::SuffixProposal {
-            tokens: (0..continuation as i32).collect(),
-            match_order: order,
-            confidence: (order as f32 / 8.0).min(1.0),
-        }
-    }
-
-    #[test]
-    fn wave3c_adaptive_spec_k_is_12_only_on_strong_suffix_matches_that_fit() {
-        let strong = wave3c_proposal(8, 11);
-        let weak = wave3c_proposal(3, 11);
-        let short = wave3c_proposal(9, 4);
-        let none = qwen4_cache::SuffixProposal::default();
-        // C = 32 strong greedy matches: 32 x 12 = 384 rows fit the 1,024-row prefill scratch.
-        let all_strong = vec![strong.clone(); 32];
-        assert_eq!(select_adaptive_spec_k(&all_strong, 1024, 32), 12);
-        assert_eq!(select_adaptive_spec_k(&all_strong, 384, 32), 12);
-        // 384 rows do not fit 383.
-        assert_eq!(select_adaptive_spec_k(&all_strong, 383, 32), 8);
-        // A quarter strong (8 of 32) is enough, under a quarter is not.
-        let half: Vec<_> = (0..16).flat_map(|_| [strong.clone(), weak.clone()]).collect();
-        assert_eq!(select_adaptive_spec_k(&half, 1024, 32), 12);
-        let mut quarter = vec![weak.clone(); 32];
-        quarter[..8].fill(strong.clone());
-        assert_eq!(select_adaptive_spec_k(&quarter, 1024, 32), 12);
-        let mut under = quarter.clone();
-        under[0] = none.clone();
-        assert_eq!(select_adaptive_spec_k(&under, 1024, 32), 8);
-        // Prose: no match, low order or too short a continuation keeps K = 8.
-        assert_eq!(select_adaptive_spec_k(&vec![none; 4], 1024, 4), 8);
-        assert_eq!(select_adaptive_spec_k(&vec![weak; 4], 1024, 4), 8);
-        assert_eq!(select_adaptive_spec_k(&vec![short; 4], 1024, 4), 8);
-        assert_eq!(select_adaptive_spec_k(&[], 1024, 0), 8);
-        assert_eq!(CONCURRENT_SPEC_K, 8);
-        assert_eq!(CONCURRENT_SPEC_MAX_K, 12);
-    }
-
     #[test]
     fn wave3c_spec_pool_is_sized_for_k12_and_the_fused_lmhead_drops_the_logits_buffer() {
         let vocab = qwen4_core::VOCAB_SIZE;
         let lay = ConcurrentSpecLayout::new(32, vocab);
-        assert_eq!(lay.b_max, 384, "32 slots x K = 12");
+        assert_eq!(lay.b_max, 384, "32 slots: the 384-row verify ceiling");
         assert_eq!(lay.verify_taps, 384 * 5 * 2048 * 4);
-        assert_eq!(lay.lmhead_stage1, 384 * 16 * 32 * 4);
+        // Sized for the 32 vocab slices of the V29 `lm_head` (V27 / V25 write 16).
+        assert_eq!(lay.lmhead_stage1, 384 * V29_LMHEAD_V_BLOCKS * 32 * 4);
         assert_eq!(lay.gdn_conv_hist, 30 * 32 * 15 * 8192 * 4);
-        assert_eq!(lay.gdn_replay_kv, 30 * 32 * 11 * 48 * 128 * 2);
+        assert_eq!(lay.gdn_replay_kv, 30 * 32 * 15 * 48 * 128 * 2);
         assert_eq!(lay.ple_conv_hist, 32 * 21 * 8192 * 4);
         assert_eq!(lay.multi_slot_logits, 128 * vocab * 4);
         let fused = ConcurrentSpecLayout::with_lmhead(32, vocab, true);
@@ -45719,10 +47592,6 @@ mod tests {
             assert!(ids[i * 32 + 1..(i + 1) * 32].iter().all(|&x| x == 0));
             assert!(probs[i * 32 + 1..(i + 1) * 32].iter().all(|&x| x == 0.0));
         }
-        // Drafts 7..10 of each slot get the Dirac rows (slot-major).
-        let merged: Vec<i32> = (0..22).collect();
-        assert_eq!(concurrent_spec_suffix_tail(&merged, 12), vec![7, 8, 9, 10, 18, 19, 20, 21]);
-        assert!(concurrent_spec_suffix_tail(&merged[..14], 8).is_empty());
 
         // Softmax of the same logits at T = 0.2 (sharp) and T = 1: a point-mass draft on any
         // token reproduces the target exactly. T = 0 is the argmax chain, which needs no q.
@@ -45742,13 +47611,10 @@ mod tests {
         }
 
         // K = 12 needs C * 12 <= 384 rows (MoE tile cliff) on top of the scratch rows.
-        let strong = vec![wave3c_proposal(8, 11); 32];
-        assert_eq!(select_adaptive_spec_k(&strong, 4096, 32), 12, "32 x 12 = 384");
-        assert_eq!(select_adaptive_spec_k(&strong, 383, 32), 8);
-        let strong33 = vec![wave3c_proposal(8, 11); 33];
-        assert_eq!(select_adaptive_spec_k(&strong33, 4096, 33), 8, "33 x 12 = 396 > 384");
+        assert_eq!(select_hybrid_spec_k(&[11; 32], 4096, 32, 16), 12, "32 x 12 = 384");
+        assert_eq!(select_hybrid_spec_k(&[11; 32], 383, 32, 16), 8);
+        assert_eq!(select_hybrid_spec_k(&[11; 33], 4096, 33, 16), 8, "33 x 12 = 396 > 384");
         assert_eq!(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, 384);
-        assert_eq!(round_spec_k(&strong33, 4096, 33, true), 8);
     }
 
     #[test]
@@ -46030,12 +47896,11 @@ mod tests {
             temperature: 0.0,
             ..SamplingParams::default()
         };
-        let strong = vec![wave3c_proposal(8, 11); 2];
         // 12 rows of room: the selector decides (greedy and sampled slots alike, since drafts
         // 7..10 ride on Dirac draft rows).
-        assert_eq!(round_spec_k(&strong, 1024, 2, true), 12);
+        assert_eq!(select_hybrid_spec_k(&[11; 2], 1024, 2, 12), 12);
         // No room for 12 verify rows (KV pages or context end) keeps K = 8.
-        assert_eq!(round_spec_k(&strong, 1024, 2, false), 8);
+        assert_eq!(select_hybrid_spec_k(&[11; 2], 1024, 2, 8), 8);
 
         // Admission with K = 12 needs 12 reserved KV rows and `pos + 12 < max_seq_len`.
         let mut row = wave1b2b_row(0, 100, &greedy);
@@ -46043,31 +47908,11 @@ mod tests {
         assert!(can_run_concurrent_spec(Some(32), 4096, 1024, &two, CONCURRENT_SPEC_K));
         assert!(!can_run_concurrent_spec(Some(32), 4096, 1024, &two, CONCURRENT_SPEC_MAX_K));
         row.reserved_kv_rows = 99 + CONCURRENT_SPEC_MAX_K;
-        let wide = [row, ConcurrentSpecRowView { reserved_kv_rows: 99 + 12, ..two[1] }];
+        let wide = [row, ConcurrentSpecRowView { reserved_kv_rows: 99 + CONCURRENT_SPEC_MAX_K, ..two[1] }];
         assert!(can_run_concurrent_spec(Some(32), 4096, 1024, &wide, CONCURRENT_SPEC_MAX_K));
         assert!(!can_run_concurrent_spec(Some(32), 111, 1024, &wide, CONCURRENT_SPEC_MAX_K));
         assert!(!can_run_concurrent_spec(Some(32), 4096, 23, &wide, CONCURRENT_SPEC_MAX_K));
 
-        // Drafts: a suffix match that extends DFlash2's 7 drafts fills all 11.
-        let dflash2 = [1, 2, 3, 4, 5, 6, 7];
-        let ext = qwen4_cache::SuffixProposal {
-            tokens: (1..=11).collect(),
-            match_order: 8,
-            confidence: 1.0,
-        };
-        assert_eq!(concurrent_spec_k_drafts(&dflash2, &ext, 12), (1..=11).collect::<Vec<i32>>());
-        // A disagreeing or short suffix keeps DFlash2's drafts, padded with the last one (a
-        // deterministic draft on a Dirac row, so padding never changes the output).
-        let other = qwen4_cache::SuffixProposal {
-            tokens: vec![9; 11],
-            match_order: 8,
-            confidence: 1.0,
-        };
-        assert_eq!(
-            concurrent_spec_k_drafts(&dflash2, &other, 12),
-            vec![1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7]
-        );
-        assert_eq!(concurrent_spec_k_drafts(&dflash2, &other, 8), dflash2.to_vec());
         // Verify rows of K = 12: `[anchor, 11 drafts]` per slot.
         let drafts: Vec<i32> = (1..=22).collect();
         let toks = concurrent_spec_verify_tokens(&[100, 200], &drafts, 12);
@@ -46126,25 +47971,6 @@ mod tests {
     }
 
     #[test]
-    fn wave3c_suffix_drafter_follows_the_slot_history_and_restarts_on_a_new_one() {
-        let mut d = qwen4_cache::SuffixDrafter::new();
-        let prompt: Vec<i32> = (0..20).chain(0..6).collect();
-        d.ingest_tokens(&prompt);
-        // Accepted tokens arrive through the slot history (prompt + generated).
-        let mut history = prompt.clone();
-        history.extend([6, 7]);
-        sync_suffix_drafter(&mut d, &history);
-        assert_eq!(d.len(), history.len());
-        assert_eq!(d.propose(4).tokens, vec![8, 9, 10, 11]);
-        // Re-syncing the same history ingests nothing.
-        sync_suffix_drafter(&mut d, &history);
-        assert_eq!(d.len(), history.len());
-        // A shorter history (a new request in the slot) restarts the drafter.
-        sync_suffix_drafter(&mut d, &[1, 2, 3]);
-        assert_eq!(d.len(), 3);
-    }
-
-    #[test]
     fn wave3c_qsa_runs_only_on_contiguous_prefill_chunks_and_goes_sparse_past_2048() {
         let max_tokens = 8192;
         // First chunk of a fresh prompt: indexer on, dense selection (<= 2048 tokens).
@@ -46167,32 +47993,19 @@ mod tests {
     // `.q4state` weights fingerprint validation.
     // ========================================================================================
 
-    fn agent4a3_proposal(order: usize, continuation: usize, confidence: f32) -> qwen4_cache::SuffixProposal {
-        qwen4_cache::SuffixProposal {
-            tokens: (100..100 + continuation as i32).collect(),
-            match_order: order,
-            confidence,
-        }
-    }
-
     #[test]
     fn agent4a3_k12_fires_on_a_quarter_quorum_for_c_1_4_8_16_32() {
-        let strong = agent4a3_proposal(4, 11, 0.5);
-        let none = qwen4_cache::SuffixProposal::default();
         for c in [1usize, 4, 8, 16, 32] {
             let quorum = adaptive_spec_k_quorum(c);
             assert_eq!(quorum, c.div_ceil(4).max(1), "C = {c}");
-            let mut props = vec![none.clone(); c];
-            for p in props.iter_mut().take(quorum) {
-                *p = strong.clone();
-            }
-            assert_eq!(select_adaptive_spec_k(&props, 4096, c), 12, "C = {c}: {quorum} strong slots");
-            assert_eq!(round_spec_k(&props, 4096, c, true), 12, "C = {c}");
+            let mut lens = vec![7usize; c];
+            lens[..quorum].fill(11);
+            assert_eq!(select_hybrid_spec_k(&lens, 4096, c, 16), 12, "C = {c}: {quorum} long slots");
             // KV room / context end still vetoes K = 12.
-            assert_eq!(round_spec_k(&props, 4096, c, false), 8, "C = {c}");
+            assert_eq!(select_hybrid_spec_k(&lens, 4096, c, 8), 8, "C = {c}");
             // One slot short of the quorum keeps K = 8.
-            props[quorum - 1] = none.clone();
-            assert_eq!(select_adaptive_spec_k(&props, 4096, c), 8, "C = {c}: {} strong", quorum - 1);
+            lens[quorum - 1] = 7;
+            assert_eq!(select_hybrid_spec_k(&lens, 4096, c, 16), 8, "C = {c}: {} long", quorum - 1);
         }
         // C = 32: 8 of 32 slots is enough (the old rule needed 16), still 384 rows.
         assert_eq!(adaptive_spec_k_quorum(32), 8);
@@ -46200,53 +48013,33 @@ mod tests {
     }
 
     #[test]
-    fn agent4a3_k12_strong_slot_needs_order_4_or_confidence_half_and_a_full_extension() {
-        let c = 4;
-        let k12 = |p: qwen4_cache::SuffixProposal| select_adaptive_spec_k(&vec![p; c], 4096, c);
-        assert_eq!(k12(agent4a3_proposal(4, 11, 0.5)), 12, "order 4");
-        assert_eq!(k12(agent4a3_proposal(3, 11, 0.6)), 12, "confidence >= 0.5 alone");
-        assert_eq!(k12(agent4a3_proposal(3, 11, 0.375)), 8, "order 3, confidence 0.375");
-        // A suffix only lands drafts 8..11 when it covers DFlash2's 7 drafts plus one more
-        // (`merge_suffix_and_dflash2_drafts`), so fewer than 8 tokens can never extend.
-        assert_eq!(k12(agent4a3_proposal(8, 7, 1.0)), 8, "7 tokens cannot extend 7 drafts");
-        assert_eq!(k12(agent4a3_proposal(8, 8, 1.0)), 12, "8 tokens extend by one");
-        // Scratch rows and the 384-row MoE tile cliff still cap K = 12.
-        let strong = vec![agent4a3_proposal(8, 11, 1.0); 32];
-        assert_eq!(select_adaptive_spec_k(&strong, 383, 32), 8);
-        assert_eq!(select_adaptive_spec_k(&vec![agent4a3_proposal(8, 11, 1.0); 33], 4096, 33), 8);
-    }
-
-    #[test]
     fn agent4a3_k12_round_pads_non_matching_slots_with_lossless_in_range_dirac_rows() {
         let dflash2: Vec<i32> = (10..17).collect();
-        let k = CONCURRENT_SPEC_MAX_K;
-        // Slot 0 extends DFlash2 (agrees on all 7, offers 11); slots 1..3 have no usable suffix.
-        let extending = qwen4_cache::SuffixProposal {
-            tokens: (10..21).collect(),
-            match_order: 8,
-            confidence: 1.0,
-        };
-        let disagreeing = agent4a3_proposal(8, 11, 1.0);
-        let short = qwen4_cache::SuffixProposal { tokens: (10..14).collect(), match_order: 8, confidence: 1.0 };
-        let props = [extending, qwen4_cache::SuffixProposal::default(), disagreeing, short];
-        let merged: Vec<i32> = props.iter().flat_map(|p| concurrent_spec_k_drafts(&dflash2, p, k)).collect();
-        assert_eq!(merged.len(), props.len() * (k - 1));
+        let k = CONCURRENT_SPEC_MID_K;
+        let none = HybridBurst::default();
+        // Slot 0 extends DFlash2 by 4 tokens; slots 1..3 have no extension.
+        let extending = hybrid_slot_drafts(Some(&dflash2), &none, k - 1, |_| ((17..21).collect(), 0));
+        let plain = hybrid_slot_drafts(Some(&dflash2), &none, k - 1, |_| (Vec::new(), 0));
+        let plans = [extending, plain.clone(), plain.clone(), plain];
+        let (merged, lens, dirac_from) = pack_hybrid_round(&plans, k);
+        assert_eq!(merged.len(), plans.len() * (k - 1));
         assert_eq!(&merged[..11], &(10..21).collect::<Vec<_>>()[..]);
+        assert_eq!(lens, vec![11, 7, 7, 7]);
+        assert_eq!(dirac_from, vec![7; 4]);
         for row in merged.chunks_exact(k - 1).skip(1) {
-            // DFlash2's drafts kept, then the last one repeated: a deterministic choice.
+            // DFlash2's drafts kept, then the last one repeated (never read past `lens`).
             assert_eq!(&row[..7], &dflash2[..]);
             assert!(row[7..].iter().all(|&t| t == 16), "{row:?}");
         }
-        let tail = concurrent_spec_suffix_tail(&merged, k);
-        assert_eq!(tail.len(), props.len() * (k - 1 - (CONCURRENT_SPEC_K - 1)));
-        let (ids, probs, lens) = dirac_draft_rows(&tail);
+        let tail: Vec<i32> = merged.chunks_exact(k - 1).flat_map(|r| r[7..].to_vec()).collect();
+        let (ids, probs, dlens) = dirac_draft_rows(&tail);
         for (i, &t) in tail.iter().enumerate() {
             assert!((0..qwen4_core::VOCAB_SIZE as i32).contains(&t));
             let row = i * CONCURRENT_SPEC_DRAFT_TOPK..(i + 1) * CONCURRENT_SPEC_DRAFT_TOPK;
             assert_eq!(ids[row.start], t);
             assert_eq!(probs[row.start], 1.0);
             assert!(probs[row.start + 1..row.end].iter().all(|&p| p == 0.0));
-            assert_eq!(lens[i], 1);
+            assert_eq!(dlens[i], 1);
         }
     }
 
@@ -46442,5 +48235,978 @@ mod tests {
         assert_eq!(f["concurrent_spec_graphs_enabled"], true);
         assert_eq!(f["concurrent_spec_graph_hits"], 41);
         assert!(parse_default_on_env(None), "QWEN4_CONCURRENT_SPEC_GRAPHS defaults on");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Track E2 (V29)
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn v29_abi_matches_the_kernel_header() {
+        let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
+            abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
+        };
+        let v29 = wave3c_cuh_kernel_arg_counts(include_str!(
+            "../../qwen4-kernels/kernels/qwen4_sm120_v29.cuh"
+        ));
+        assert_eq!(v29, owned(&V29_KERNEL_ABI));
+        assert_eq!(V29_KERNEL_ABI[V29_SHARED_GATE_DOT], ("shared_gate_bf16_dot_v29_sm120", 5));
+        assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].0, "fused_hc_inject_rmsnorm_wide_v29_sm120");
+        assert_eq!(V29_KERNEL_ABI[V29_HC_UP_MIX_WIDE].0, "fused_hc_up_mix_nvfp4_wide_v29_sm120");
+        assert_eq!(V29_KERNEL_ABI[V29_LMHEAD_TOPK32].0, "lmhead_nvfp4_w4a4_topk32_v29_sm120");
+        assert_eq!(
+            V29_KERNEL_ABI[V29_STOCH_VERIFY].0,
+            "lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120"
+        );
+        assert_eq!(
+            V29_KERNEL_ABI[V29_DFLASH2_SHORTLIST_DYNLEN],
+            ("dflash2_shortlist_lmhead_dynlen_v29_sm120", 11)
+        );
+        // The wide HC kernels keep the ABI of the V7 kernels they extend.
+        assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].1, 9);
+        assert_eq!(V29_KERNEL_ABI[V29_HC_UP_MIX_WIDE].1, 8);
+        let src = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v29.cuh");
+        assert!(src.contains("#define V29_LM_VBLOCKS 32"));
+        assert!(src.contains("#define V29_MAX_K 16"));
+        assert_eq!(V29_LMHEAD_V_BLOCKS, 32);
+        assert_eq!(V29_MAX_K, 16);
+    }
+
+    #[test]
+    fn v29_switches_default_on_and_resolve_against_kernels_and_env() {
+        let none = |_: &str| None;
+        let all = [true; 6];
+        let on = V29Switches::resolve(none, all, true);
+        assert_eq!(
+            on,
+            V29Switches {
+                shared_gate: true,
+                hc_inject_wide: true,
+                hc_up_mix_wide: true,
+                lmhead: true,
+                verify: true,
+                dflash2_dynlen: true,
+            }
+        );
+        assert_eq!(V29Switches::resolve(none, all, false), V29Switches::default());
+        assert_eq!(V29Switches::resolve(none, [false; 6], true), V29Switches::default());
+        let mut no_lm = all;
+        no_lm[V29_LMHEAD_TOPK32] = false;
+        let r = V29Switches::resolve(none, no_lm, true);
+        assert!(!r.lmhead && r.verify && r.shared_gate);
+        let master_off = |k: &str| (k == "QWEN4_V29").then(|| "0".to_string());
+        assert_eq!(V29Switches::resolve(master_off, all, true), V29Switches::default());
+        let gate_off = |k: &str| (k == "QWEN4_V29_SHARED_GATE").then(|| "off".to_string());
+        let r = V29Switches::resolve(gate_off, all, true);
+        assert!(!r.shared_gate && r.hc_inject_wide && r.hc_up_mix_wide && r.verify);
+        // The 32-slice lm_head only runs with the V29 reducer (the V25 one scans 24 slices).
+        let verify_off = |k: &str| (k == "QWEN4_V29_VERIFY").then(|| "0".to_string());
+        let r = V29Switches::resolve(verify_off, all, true);
+        assert!(!r.verify && !r.lmhead && r.shared_gate && r.dflash2_dynlen);
+        let mut no_verify_kernel = all;
+        no_verify_kernel[V29_STOCH_VERIFY] = false;
+        assert!(!V29Switches::resolve(none, no_verify_kernel, true).lmhead);
+        for key in [
+            "QWEN4_V29_HC_INJECT",
+            "QWEN4_V29_HC_UP_MIX",
+            "QWEN4_V29_LMHEAD",
+            "QWEN4_V29_DFLASH2_DYNLEN",
+        ] {
+            let off = |k: &str| (k == key).then(|| "0".to_string());
+            let r = V29Switches::resolve(off, all, true);
+            let flags = [r.hc_inject_wide, r.hc_up_mix_wide, r.lmhead, r.verify, r.dflash2_dynlen];
+            assert_eq!(flags.iter().filter(|f| !**f).count(), 1, "{key} turns off only its path");
+        }
+    }
+
+    #[test]
+    fn v29_profile_fields_report_loaded_missing_and_enabled() {
+        let mut loaded = [true; 6];
+        loaded[V29_DFLASH2_SHORTLIST_DYNLEN] = false;
+        let sw = V29Switches::resolve(|_| None, loaded, true);
+        let f = v29_profile_fields(&loaded, &sw, 17);
+        assert_eq!(f["concurrent_spec_draft_graph_hits"], 17);
+        assert_eq!(f["v29_kernels_loaded"], 5);
+        assert_eq!(f["v29_kernels_total"], 6);
+        assert_eq!(f["v29_kernels_missing"][0], "dflash2_shortlist_lmhead_dynlen_v29_sm120");
+        assert_eq!(f["v29_shared_gate_enabled"], true);
+        assert_eq!(f["v29_dflash2_dynlen_enabled"], false);
+        for key in [
+            "v29_hc_inject_wide_enabled",
+            "v29_hc_up_mix_wide_enabled",
+            "v29_lmhead_enabled",
+            "v29_verify_enabled",
+        ] {
+            assert_eq!(f[key], true, "{key}");
+        }
+    }
+
+    #[test]
+    fn v29_dispatch_predicates_and_launch_shapes() {
+        // Shared gate: every b >= 2 forward (verify and 2K prefill), only the [1, 2048] gate.
+        assert!(!should_use_v29_shared_gate(true, 1, 1, 2048));
+        assert!(should_use_v29_shared_gate(true, 2, 1, 2048));
+        assert!(should_use_v29_shared_gate(true, 2048, 1, 2048));
+        assert!(!should_use_v29_shared_gate(true, 16, 2, 2048));
+        assert!(!should_use_v29_shared_gate(true, 16, 1, 2046));
+        assert!(!should_use_v29_shared_gate(false, 16, 1, 2048));
+        assert_eq!(v29_shared_gate_dims(2048), ((512, 1, 1), (128, 1, 1)));
+        assert_eq!(v29_shared_gate_dims(9), ((3, 1, 1), (128, 1, 1)));
+        // Wide HC: B = 9..=2048 (B <= 8 keeps the V7 / V14 / V18 kernels).
+        assert!(!should_use_v29_hc_wide(true, 8));
+        assert!(should_use_v29_hc_wide(true, 9));
+        assert!(should_use_v29_hc_wide(true, 2048));
+        assert!(!should_use_v29_hc_wide(false, 2048));
+        assert_eq!(v29_hc_inject_dims(2048), ((4, 2048, 1), (256, 1, 1)));
+        assert_eq!(v29_hc_up_mix_dims(9), ((256, 1, 1), (256, 1, 1)));
+        assert_eq!(v29_hc_up_mix_dims(2048), ((256, 128, 1), (256, 1, 1)));
+        assert_eq!(v29_hc_up_mix_dims(17), ((256, 2, 1), (256, 1, 1)));
+        // lm_head: 32 slices -> 384 CTAs at C = 32 x K = 12.
+        assert_eq!(v29_lmhead_dims(384, V29_LMHEAD_V_BLOCKS), ((32, 12, 1), (128, 1, 1)));
+        assert_eq!(v29_lmhead_dims(256, V29_LMHEAD_V_BLOCKS), ((32, 8, 1), (128, 1, 1)));
+        assert_eq!(concurrent_verify_lmhead_blocks(true), 32);
+        assert_eq!(concurrent_verify_lmhead_blocks(false), CONCURRENT_SPEC_LMHEAD_BLOCKS);
+        // The stage-1 scratch holds the widest layout.
+        let lay = ConcurrentSpecLayout::new(32, qwen4_core::VOCAB_SIZE);
+        assert!(lay.lmhead_stage1 >= lay.b_max * concurrent_verify_lmhead_blocks(true) * 32 * 4);
+    }
+
+    #[test]
+    fn mtp_embed_gather_is_one_2d_copy_of_stream0_rows() {
+        let copy = hc_stream0_gather_2d(0x1000, 0x2000_0000, 2048);
+        assert_eq!(copy.width_in_bytes, qwen4_core::HIDDEN_SIZE * 4);
+        assert_eq!(copy.width_in_bytes, 8192);
+        assert_eq!(copy.dst_pitch, 8192);
+        assert_eq!(copy.src_pitch, qwen4_core::HC_COUNT * qwen4_core::HIDDEN_SIZE * 4);
+        assert_eq!(copy.height, 2048);
+        assert_eq!((copy.dst_device, copy.src_device), (0x1000, 0x2000_0000));
+        assert_eq!(copy.src_memory_type, cuda_memcpy2d_abi::CU_MEMORYTYPE_DEVICE);
+        assert_eq!(copy.dst_memory_type, cuda_memcpy2d_abi::CU_MEMORYTYPE_DEVICE);
+    }
+
+    #[test]
+    fn mtp_prefill_chunks_skip_while_dflash2_owns_drafting() {
+        // DFlash2 loaded, sync off (the default): no MTP prefill work.
+        assert!(!should_run_mtp_prefill_chunk(true, true, false));
+        // QWEN4_DFLASH2_SYNC_MTP=1 keeps it.
+        assert!(should_run_mtp_prefill_chunk(true, true, true));
+        // No DFlash2: MTP is the drafter and must see the prompt.
+        assert!(should_run_mtp_prefill_chunk(true, false, false));
+        assert!(!should_run_mtp_prefill_chunk(false, false, true));
+    }
+
+    #[test]
+    fn single_stream_speculation_runs_with_dflash2_alone() {
+        assert!(single_stream_spec_active(false, true), "mtp_steps = 0 + DFlash2 still drafts");
+        assert!(single_stream_spec_active(true, false));
+        assert!(!single_stream_spec_active(false, false));
+    }
+
+    #[test]
+    fn cublaslt_prewarm_adds_2k_and_4k_prefill_buckets() {
+        let b2k = cublaslt_prewarm_buckets(2048);
+        assert_eq!(b2k.last(), Some(&2048));
+        assert!(!b2k.contains(&4096));
+        assert_eq!(&b2k[..CUBLASLT_NVFP4_CANONICAL_BUCKETS.len()], &CUBLASLT_NVFP4_CANONICAL_BUCKETS);
+        let b4k = cublaslt_prewarm_buckets(4096);
+        assert_eq!(&b4k[b4k.len() - 2..], &[2048, 4096]);
+        let gb10 = cublaslt_prewarm_buckets(256);
+        assert_eq!(gb10, vec![16, 32, 64, 128, 256]);
+        for b in [2048, 4096] {
+            assert_eq!(cublaslt_nvfp4_bucket_m(b), b, "runtime chunks hit the prewarmed plan");
+        }
+    }
+
+    #[test]
+    fn l1_prefix_sharing_only_checks_the_prefix_for_images() {
+        let pad = 151_655;
+        let prompt = [1, 2, 3, 4, pad, pad, 9];
+        assert!(l1_prefix_is_text_only(&prompt, 4, pad), "image after the L1 prefix still shares");
+        assert!(!l1_prefix_is_text_only(&prompt, 5, pad));
+        assert!(l1_prefix_is_text_only(&prompt, 0, pad));
+        assert!(!l1_prefix_is_text_only(&prompt, 99, pad), "clamped to the prompt");
+    }
+
+    #[test]
+    fn warmup_pause_guard_resumes_on_every_exit() {
+        let log = std::cell::RefCell::new(Vec::new());
+        {
+            let _g = WarmupPauseGuard::new(|p| log.borrow_mut().push(p));
+            assert_eq!(*log.borrow(), vec![true]);
+        }
+        assert_eq!(*log.borrow(), vec![true, false]);
+        let early = || -> Result<(), ()> {
+            let _g = WarmupPauseGuard::new(|p| log.borrow_mut().push(p));
+            Err(())
+        };
+        assert!(early().is_err());
+        assert_eq!(*log.borrow(), vec![true, false, true, false], "`?` exits resume too");
+    }
+
+    #[test]
+    fn verify_profile_arms_on_a_warmed_round() {
+        assert_eq!(VerifyProfileArm::parse(None), None);
+        assert_eq!(VerifyProfileArm::parse(Some("0")), None);
+        assert_eq!(VerifyProfileArm::parse(Some("off")), None);
+        let one = VerifyProfileArm::parse(Some("1")).expect("1 arms");
+        assert_eq!(one, VerifyProfileArm::parse(Some("true")).expect("true arms"));
+        assert!(!one.fires(0, 32), "never the cold first round");
+        assert!(!one.fires(VERIFY_PROFILE_WARM_ROUNDS - 1, 32));
+        assert!(one.fires(VERIFY_PROFILE_WARM_ROUNDS, 1));
+        let c32 = VerifyProfileArm::parse(Some("32")).expect("min C");
+        assert!(!c32.fires(100, 31));
+        assert!(c32.fires(100, 32));
+        assert!(!c32.fires(1, 32));
+    }
+
+    #[test]
+    fn prefill_layer_profile_line_reports_seven_stages_plus_embed_ple_lmhead() {
+        // The PLE runs between Layer 0 and Layer 1, so the first HC mark after it includes the
+        // PLE time; the line bills it to `ple_ms` instead.
+        let totals = [3.0, 1.0, 2.0, 0.5, 0.25, 4.0, 8.0];
+        let line = prefill_layer_profile_line(&totals, 0.125, 1.0, 0.5);
+        assert_eq!(
+            line,
+            "embed_ms=0.125 ple_ms=1.000 hc_ms=2.000 gdn_proj_ms=1.000 gdn_core_ms=2.000 \
+             attn_proj_ms=0.500 attn_core_ms=0.250 moe_shared_ms=4.000 moe_routed_ms=8.000 \
+             lmhead_ms=0.500 total_ms=19.375"
+        );
+        assert_eq!(PREFILL_PROFILE_MIN_ROWS, 512);
+    }
+
+    // ========================================================================================
+    // Track E3: K = 12 / 16 hybrid drafting, single-stream preemption, ZDR VRAM scrub.
+    // ========================================================================================
+
+    #[test]
+    fn e3_k16_pool_layout_fits_every_k_tier_under_the_384_row_ceiling() {
+        assert_eq!(CONCURRENT_SPEC_MAX_K, 16);
+        assert_eq!(CONCURRENT_SPEC_MID_K, 12);
+        assert_eq!(CONCURRENT_SPEC_GDN_CONV_HIST_ROWS, 19);
+        assert_eq!(CONCURRENT_SPEC_PLE_CONV_HIST_ROWS, 25);
+        assert_eq!(CONCURRENT_SPEC_REPLAY_ROWS, 15);
+        // Widest verify width a C-slot round may use: C x K <= 384 rows.
+        assert_eq!(widest_concurrent_spec_k(1, 4096), 16);
+        assert_eq!(widest_concurrent_spec_k(24, 4096), 16, "24 x 16 = 384");
+        assert_eq!(widest_concurrent_spec_k(25, 4096), 12, "25 x 16 = 400 > 384");
+        assert_eq!(widest_concurrent_spec_k(32, 4096), 12, "32 x 12 = 384");
+        assert_eq!(widest_concurrent_spec_k(33, 4096), 8);
+        assert_eq!(widest_concurrent_spec_k(24, 383), 12, "scratch rows cap too");
+        let vocab = qwen4_core::VOCAB_SIZE;
+        for s in [2usize, 8, 16, 24, 32] {
+            let lay = ConcurrentSpecLayout::new(s, vocab);
+            assert_eq!(lay.b_max, (s * 16).min(384), "{s} slots");
+            for c in 1..=s {
+                let k = widest_concurrent_spec_k(c, lay.b_max);
+                assert!(c * k <= lay.b_max, "C = {c}, K = {k}");
+                // Runtime-packed `[30, C, K + 3, 8192]` / `[C, K + 9, 8192]` histories fit.
+                assert!(30 * c * (k + 3) * 8192 * 4 <= lay.gdn_conv_hist);
+                assert!(c * (k + 9) * 8192 * 4 <= lay.ple_conv_hist);
+                // Replay logs `[30, C, 15, ..]` hold the `K - 1` draft steps.
+                assert!(k - 1 <= CONCURRENT_SPEC_REPLAY_ROWS);
+                // Accept readback `[C * K]` ids + `[C]` counts.
+                assert!((c * k + c) * 4 <= CONCURRENT_SPEC_PINNED_READBACK_BYTES);
+            }
+            assert_eq!(lay.gdn_replay_kv, 30 * s * 15 * 48 * 128 * 2);
+            assert_eq!(lay.ple_conv_hist, (lay.b_max + 9 * s) * 8192 * 4);
+            assert_eq!(lay.gdn_conv_hist, 30 * (lay.b_max + 3 * s) * 8192 * 4);
+            // Per-slot draft counts `[spec_slots]` i32 ride in the control block.
+            assert!(lay.control >= s * CONCURRENT_SPEC_REPLAY_ROWS * 4 + s * 4);
+        }
+    }
+
+    #[test]
+    fn e3_hybrid_spec_k_follows_the_quorum_slot_and_never_exceeds_the_tier_or_kv_room() {
+        let k = |lens: &[usize], max_rows: usize, k_fit: usize| {
+            select_hybrid_spec_k(lens, max_rows, lens.len(), k_fit)
+        };
+        // Every slot has 15 drafts: K = 16 up to C = 24, K = 12 for C = 25..32.
+        assert_eq!(k(&[15; 4], 4096, 16), 16);
+        assert_eq!(k(&[15; 24], 4096, 16), 16);
+        assert_eq!(k(&[15; 25], 4096, 16), 12);
+        assert_eq!(k(&[15; 32], 4096, 16), 12);
+        // The quorum-th longest slot decides: 9..11 drafts need K = 12, 7 stays at K = 8.
+        assert_eq!(k(&[11, 7, 7, 7], 4096, 16), 12, "1 of 4 is the quorum");
+        assert_eq!(k(&[7; 4], 4096, 16), 8);
+        assert_eq!(k(&[6; 4], 4096, 16), 8);
+        let mut lens = vec![7usize; 32];
+        lens[..7].fill(15);
+        assert_eq!(k(&lens, 4096, 16), 8, "7 of 32 is under the quarter quorum");
+        lens[7] = 10;
+        assert_eq!(k(&lens, 4096, 16), 12, "8th longest wants 11 rows");
+        // KV room (reserved rows / context end) and scratch rows cap the tier.
+        assert_eq!(k(&[15; 4], 4096, 12), 12);
+        assert_eq!(k(&[15; 4], 4096, 8), 8);
+        assert_eq!(k(&[15; 4], 47, 16), 8, "4 x 12 = 48 > 47");
+        assert_eq!(k(&[], 4096, 16), 8);
+    }
+
+    fn e3_matcher(tokens: &[i32]) -> crate::tool_routing::SuffixDraftMatcher {
+        let mut m = crate::tool_routing::SuffixDraftMatcher::with_capacity(64);
+        m.push_slice(tokens);
+        m
+    }
+
+    #[test]
+    fn e3_stage_a_chains_grammar_then_suffix_and_skips_the_draft_only_when_all_slots_are_covered() {
+        // History `.. 1 2 3 4 5 [6 7 8 9 10 11 12] .. 1 2 3` (fed token 4): a 4-gram match.
+        let hist = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 50, 1, 2, 3];
+        let m = e3_matcher(&hist);
+        let burst = hybrid_stage_a_burst(Vec::new(), &m, 4, 15);
+        assert_eq!(burst.tokens, vec![5, 6, 7, 8, 9, 10, 11, 12, 50, 1, 2, 3]);
+        assert_eq!(burst.grammar, 0);
+        // A 3-gram alone (no grammar) is not confident enough.
+        let m3 = e3_matcher(&[9, 2, 3, 4, 70, 71, 72, 73, 74, 75, 80, 2, 3]);
+        assert!(hybrid_stage_a_burst(Vec::new(), &m3, 4, 15).tokens.is_empty());
+        // Grammar tokens first, then a 3-gram on the virtual tail continues behind them.
+        let g = hybrid_stage_a_burst(vec![3, 4], &m3, 2, 15);
+        assert_eq!(g.tokens, vec![3, 4, 70, 71, 72, 73, 74, 75, 80, 2, 3]);
+        assert_eq!(g.grammar, 2);
+        // Capped at `k - 1`.
+        assert_eq!(hybrid_stage_a_burst(vec![3, 4], &m3, 2, 7).tokens.len(), 7);
+        // Draft skip: every slot needs >= 6 deterministic tokens.
+        assert_eq!(HYBRID_STAGE_A_MIN_TOKENS, 6);
+        assert!(hybrid_all_covered(&[6, 15, 9]));
+        assert!(!hybrid_all_covered(&[6, 5, 9]));
+        assert!(!hybrid_all_covered(&[]));
+    }
+
+    #[test]
+    fn e3_hybrid_slot_drafts_override_extend_or_splice_and_mark_exact_dirac_rows() {
+        let dflash2 = [10, 11, 12, 13, 14, 15, 16];
+        let burst = |tokens: Vec<i32>, grammar: usize| HybridBurst { tokens, grammar };
+        // A >= 6-token deterministic burst replaces DFlash2: every row is a Dirac row.
+        let over = hybrid_slot_drafts(Some(&dflash2), &burst((1..=9).collect(), 4), 15, |_| {
+            panic!("an overriding burst needs no extension")
+        });
+        assert_eq!((over.drafts, over.dirac_from, over.grammar, over.suffix), ((1..=9).collect(), 0, 4, 5));
+        // Without a burst DFlash2 keeps rows 0..6 (its own distributions) and the extension
+        // fills 7..14 on Dirac rows.
+        let ext = hybrid_slot_drafts(Some(&dflash2), &burst(Vec::new(), 0), 15, |base| {
+            assert_eq!(base, &dflash2[..]);
+            ((17..30).collect(), 3)
+        });
+        assert_eq!(ext.drafts, (10..25).collect::<Vec<i32>>());
+        assert_eq!((ext.dirac_from, ext.grammar, ext.suffix), (7, 3, 5));
+        // No extension: the slot stops at DFlash2's 7 drafts.
+        let plain = hybrid_slot_drafts(Some(&dflash2), &burst(Vec::new(), 0), 15, |_| (Vec::new(), 0));
+        assert_eq!((plain.drafts.len(), plain.dirac_from), (7, 7));
+        // A short grammar burst that disagrees with DFlash2 at position 1 splices there: row 0
+        // keeps DFlash2's distribution, rows 1.. are Dirac rows.
+        let splice = hybrid_slot_drafts(Some(&dflash2), &burst(vec![10, 99, 98], 3), 15, |base| {
+            assert_eq!(base, &[10, 99, 98]);
+            (vec![97], 0)
+        });
+        assert_eq!((splice.drafts, splice.dirac_from, splice.grammar, splice.suffix), (vec![10, 99, 98, 97], 1, 2, 1));
+        // A suffix-only burst never overrides DFlash2 (only grammar is structural).
+        let sfx = hybrid_slot_drafts(Some(&dflash2), &burst(vec![99, 98], 0), 15, |_| (Vec::new(), 0));
+        assert_eq!((sfx.drafts, sfx.dirac_from), (dflash2.to_vec(), 7));
+        // All-covered Stage A (no DFlash2): the burst, Dirac from row 0.
+        let a = hybrid_slot_drafts(None, &burst((1..=6).collect(), 6), 7, |_| unreachable!());
+        assert_eq!((a.drafts.len(), a.dirac_from, a.grammar), (6, 0, 6));
+        // Single-stream `B = 8` cap: 7 drafts at most.
+        let capped = hybrid_slot_drafts(Some(&dflash2[..3]), &burst(Vec::new(), 0), 7, |_| ((1..20).collect(), 0));
+        assert_eq!((capped.drafts.len(), capped.dirac_from, capped.suffix), (7, 3, 4));
+        // Point-mass mask of the single-stream verify: rows `dirac_from..len`.
+        assert_eq!(hybrid_point_mass_mask(&capped), 0b0111_1000);
+        assert_eq!(hybrid_point_mass_mask(&plain), 0);
+    }
+
+    #[test]
+    fn e3_dirac_row_runs_group_slots_and_padding_pads_with_the_last_draft() {
+        assert_eq!(dirac_row_runs(&[7, 7, 0, 0, 7]), vec![(0, 2, 7), (2, 2, 0), (4, 1, 7)]);
+        assert!(dirac_row_runs(&[]).is_empty());
+        let plans = [
+            HybridSlotDraft { drafts: vec![1, 2, 3, 4, 5, 6, 7, 8, 9], dirac_from: 7, grammar: 0, suffix: 2 },
+            HybridSlotDraft { drafts: vec![1, 2, 3, 4, 5, 6, 7], dirac_from: 7, grammar: 0, suffix: 0 },
+            HybridSlotDraft { drafts: (20..36).collect(), dirac_from: 0, grammar: 16, suffix: 0 },
+        ];
+        let (merged, lens, dirac_from) = pack_hybrid_round(&plans, 12);
+        assert_eq!(lens, vec![9, 7, 11], "slot counts clamp to K - 1");
+        assert_eq!(dirac_from, vec![7, 7, 0]);
+        assert_eq!(merged.len(), 3 * 11);
+        assert_eq!(&merged[..11], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9]);
+        assert_eq!(&merged[11..22], &[1, 2, 3, 4, 5, 6, 7, 7, 7, 7, 7]);
+        assert_eq!(&merged[22..], &(20..31).collect::<Vec<i32>>()[..]);
+        // `K = 8`: a burst slot keeps 7, DFlash2 slots stay at 7, rows past them pad.
+        let (m8, l8, _) = pack_hybrid_round(&plans, 8);
+        assert_eq!(l8, vec![7, 7, 7]);
+        assert_eq!(m8.len(), 21);
+    }
+
+    #[test]
+    fn e3_seeded_slot_state_drafts_a_seller_quote_and_keeps_its_matcher_in_sync() {
+        // Byte "tokenizer": one token per byte.
+        let enc = |s: &str| s.bytes().map(i32::from).collect::<Vec<i32>>();
+        let mut st = SlotDraftState::new(None, None, &["Barely used, comes with box"], enc);
+        let prompt = enc("system prompt");
+        // History = prompt + tok0 "B" + "arel": the fed token is the last one.
+        let mut history = prompt.clone();
+        history.extend(enc("Barel"));
+        st.sync(&history);
+        assert_eq!(st.pushed(), history.len() - 1);
+        let cur = *history.last().unwrap();
+        let burst = hybrid_stage_a_burst(Vec::new(), st.matcher(), cur, 15);
+        assert_eq!(burst.tokens, enc("y used, comes w"), "seed fragment continues the quote");
+        // Re-sync is incremental and idempotent.
+        history.extend(enc("y"));
+        st.sync(&history);
+        st.sync(&history);
+        assert_eq!(st.pushed(), history.len() - 1);
+        // Committed text drives the grammar; ZDR wipe empties it.
+        st.push_text("Barely");
+        assert_eq!(st.committed_text, "Barely");
+        st.wipe();
+        assert!(st.committed_text.is_empty());
+    }
+
+    #[test]
+    fn e3_single_stream_yields_only_at_a_committed_round_boundary() {
+        // 20 prompt tokens + 4 generated: 23 KV rows written, the 4th token is the next feed.
+        assert!(single_stream_can_yield(23, 20, 4));
+        assert!(!single_stream_can_yield(24, 20, 4), "mid-round: the fed token is already written");
+        assert!(!single_stream_can_yield(22, 20, 4));
+        assert!(!single_stream_can_yield(19, 20, 0), "nothing generated yet");
+    }
+
+    /// Mock single-stream path that decodes 2 tokens per round and polls the yield gate at every
+    /// round boundary, then concurrent slots on [`Wave2cBackend`].
+    struct E3PreemptBackend {
+        inner: Wave2cBackend,
+        tokens_per_round: usize,
+        yields: Vec<(u64, usize)>,
+        gate_calls: usize,
+        scrubs: Vec<(usize, Vec<u32>, bool)>,
+        /// Simulates a failed state handoff into the reserved slot.
+        fail_handoff: bool,
+    }
+
+    impl ConcurrentSlotBackend for E3PreemptBackend {
+        fn max_seq_len(&self) -> usize {
+            self.inner.max_seq_len()
+        }
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            self.inner.serve_single(job);
+        }
+        fn serve_single_preemptible(
+            &mut self,
+            mut job: ConcurrentJob,
+            yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
+        ) -> SingleServeOutcome {
+            let prompt_len = job.input.prompt_tokens.len();
+            let mut generated: Vec<i32> = Vec::new();
+            while generated.len() < job.input.max_tokens {
+                if !generated.is_empty()
+                    && let Some(res) = yield_gate(generated.len())
+                {
+                    self.yields.push((job.job_id, generated.len()));
+                    assert_eq!(res.page_table.len(), (prompt_len + generated.len()).div_ceil(16));
+                    self.inner.slot_job.insert(res.slot, (job.job_id, prompt_len));
+                    if self.fail_handoff {
+                        (job.on_done)(Err(anyhow::anyhow!("injected handoff failure")));
+                        return SingleServeOutcome::YieldFailed { slot: res.slot };
+                    }
+                    let summary = GenerateSummary {
+                        prompt_tokens: prompt_len,
+                        finish_reason: "length",
+                        ..GenerateSummary::default()
+                    };
+                    let rope_pos = (prompt_len + generated.len() - 1) as i32;
+                    let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, rope_pos, summary));
+                    return SingleServeOutcome::Yielded { slot: res.slot, ls };
+                }
+                self.gate_calls += 1;
+                for _ in 0..self.tokens_per_round {
+                    if generated.len() == job.input.max_tokens {
+                        break;
+                    }
+                    let tok = self.inner.token(job.job_id, generated.len());
+                    generated.push(tok);
+                    let _ = (job.on_token)(tok, &format!("<{tok}>"));
+                }
+            }
+            let summary = GenerateSummary {
+                prompt_tokens: prompt_len,
+                completion_tokens: generated.len(),
+                finish_reason: "length",
+                ..GenerateSummary::default()
+            };
+            (job.on_done)(Ok(summary));
+            SingleServeOutcome::Finished
+        }
+        fn prefill_slot(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.inner.prefill_slot(slot, page_table, shared_prefix_rows, job)
+        }
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.inner.decode_step(rows)
+        }
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+        fn release_slot(&mut self, slot: usize) {
+            self.inner.release_slot(slot);
+        }
+        fn scrub_released_slot(&mut self, slot: usize, private_pages: &[u32], zdr: bool) {
+            assert!(self.inner.slot_job.contains_key(&slot), "scrub runs before the release");
+            self.scrubs.push((slot, private_pages.to_vec(), zdr));
+        }
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            self.inner.think_ids()
+        }
+        fn record_turn_trace(&mut self, trace: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+            self.inner.record_turn_trace(trace, zdr);
+        }
+    }
+
+    fn e3_backend() -> E3PreemptBackend {
+        E3PreemptBackend {
+            inner: Wave2cBackend::new(),
+            tokens_per_round: 2,
+            yields: Vec::new(),
+            gate_calls: 0,
+            scrubs: Vec::new(),
+            fail_handoff: false,
+        }
+    }
+
+    #[test]
+    fn e3_failed_yield_handoff_fails_only_the_solo_job_and_frees_its_slot() {
+        let log = Wave2cLogRef::default();
+        let mut be = e3_backend();
+        be.fail_handoff = true;
+        let mut sched = wave2c_scheduler(4, 4096);
+        let mut arrival = Some(wave2c_job(2, 30, 6, None, None, &log));
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut be, Some(&mut sched), vec![wave2c_job(1, 20, 12, None, None, &log)], || {
+            polls += 1;
+            if polls == 2 { arrival.take() } else { None }
+        });
+        assert_eq!(be.yields, vec![(1, 2)]);
+        let done = log.lock().unwrap().done.iter().filter(|(j, r)| *j == 1 && r.is_err()).count();
+        assert_eq!(done, 1, "job 1 reports the handoff error once");
+        assert_eq!(be.scrubs.len(), 1, "the reserved slot is scrubbed and released");
+        // Alone again, the arrival runs on the single-stream path.
+        assert_eq!(wave2c_tokens(&log, 2).len(), 6, "the arrival is still served");
+        assert!(be.inner.prefills.is_empty());
+        assert!(!sched.has_active_slots());
+        assert_eq!(sched.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn e3_solo_job_yields_at_round_2_when_a_second_job_arrives_and_both_finish_concurrently() {
+        let log = Wave2cLogRef::default();
+        let mut be = e3_backend();
+        let mut sched = wave2c_scheduler(4, 4096);
+        let mut arrival = Some(wave2c_job(2, 30, 6, None, None, &log));
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut be, Some(&mut sched), vec![wave2c_job(1, 20, 12, None, None, &log)], || {
+            polls += 1;
+            // Poll 1 is the driver's solo check, poll 2 the gate after round 1, poll 3 after round 2.
+            if polls == 3 { arrival.take() } else { None }
+        });
+        assert_eq!(be.yields, vec![(1, 4)], "yields at the round-2 boundary with 4 tokens out");
+        assert!(be.inner.single.is_empty(), "the solo job never ran to completion alone");
+        let seq = |job: u64, n: usize| -> Vec<i32> { (0..n).map(|i| job as i32 * 1000 + i as i32).collect() };
+        // Job 1 continues seamlessly in its slot: no token lost, none repeated.
+        assert_eq!(wave2c_tokens(&log, 1), seq(1, 12));
+        assert_eq!(wave2c_done(&log, 1).finish_reason, "length");
+        assert_eq!(wave2c_done(&log, 1).completion_tokens, 12);
+        assert_eq!(wave2c_tokens(&log, 2), seq(2, 6));
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, 6);
+        // The very next tick batches both slots: no head-of-line blocking.
+        assert_eq!(be.inner.ticks[0].len(), 2);
+        assert_eq!(be.inner.ticks[0][0].2, 20 + 4, "slot 0 resumes at prompt + 4 KV rows");
+        assert_eq!(be.inner.prefills.len(), 1, "only the arrival is prefilled; job 1 is not recomputed");
+        assert!(!sched.has_active_slots());
+        assert_eq!(sched.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn e3_solo_job_without_arrivals_finishes_alone_and_a_late_arrival_is_served_next() {
+        let log = Wave2cLogRef::default();
+        let mut be = e3_backend();
+        let mut sched = wave2c_scheduler(4, 4096);
+        run_concurrent_batch_with(&mut be, Some(&mut sched), vec![wave2c_job(1, 20, 6, None, None, &log)], || None);
+        assert!(be.yields.is_empty());
+        assert_eq!(be.gate_calls, 3, "6 tokens in 3 rounds");
+        assert_eq!(wave2c_tokens(&log, 1).len(), 6);
+        assert_eq!(wave2c_done(&log, 1).completion_tokens, 6);
+        assert!(be.inner.ticks.is_empty() && be.inner.prefills.is_empty());
+        assert!(!sched.has_active_slots());
+    }
+
+    #[test]
+    fn e3_released_slots_are_scrubbed_before_their_pages_return_with_the_zdr_flag() {
+        let log = Wave2cLogRef::default();
+        let mut be = e3_backend();
+        let mut sched = wave2c_scheduler(4, 4096);
+        // `wave2c_job` with a priority builds a ZDR contract.
+        let jobs = vec![
+            wave2c_job(1, 20, 5, Some(crate::tool_routing::RequestPriority::Interactive), None, &log),
+            wave2c_job(2, 40, 5, None, None, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert_eq!(be.scrubs.len(), 2);
+        let zdr: Vec<bool> = be.scrubs.iter().map(|s| s.2).collect();
+        assert!(zdr.contains(&true) && zdr.contains(&false));
+        for (_, pages, _) in &be.scrubs {
+            assert!(!pages.is_empty(), "every private page is scrubbed");
+        }
+        // 20 + 5 rows -> 2 pages, 40 + 5 -> 3 pages (tok0 + 4 decoded each).
+        let mut counts: Vec<usize> = be.scrubs.iter().map(|s| s.1.len()).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, vec![2, 3]);
+        assert_eq!(sched.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn e3_vram_scrub_policy_and_page_runs() {
+        assert!(should_scrub_slot_vram(true, false));
+        assert!(should_scrub_slot_vram(false, true));
+        assert!(!should_scrub_slot_vram(false, false));
+        assert!(parse_scrub_vram_env(Some("1")));
+        assert!(parse_scrub_vram_env(Some("true")));
+        assert!(!parse_scrub_vram_env(Some("0")));
+        assert!(!parse_scrub_vram_env(None));
+        assert_eq!(coalesce_page_runs(&[4, 5, 6, 9, 10, 2]), vec![(4, 3), (9, 2), (2, 1)]);
+        assert!(coalesce_page_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn e3_final_turn_and_no_cache_write_requests_save_no_l2_checkpoint() {
+        let ok = wave2a_contract(Some("t"), Some("r"), false, 300);
+        assert!(should_save_session_checkpoint(Some(&ok)));
+        let privacy = |cache_write: bool, final_turn: bool| crate::tool_routing::PrivacyPolicy {
+            zdr: false,
+            cache_ttl_secs: 300,
+            cache_write,
+            final_turn,
+            interactive_priority: false,
+            cache_key: None,
+            cache_key_rejected: false,
+            cache_turn: None,
+        };
+        assert!(should_save_session_checkpoint_with_privacy(Some(&ok), Some(&privacy(true, false))));
+        assert!(should_save_session_checkpoint_with_privacy(Some(&ok), None));
+        // `doc-summary`, `tool-faq`, `tool-eval` final turns: 0 checkpoints.
+        assert!(!should_save_session_checkpoint_with_privacy(Some(&ok), Some(&privacy(true, true))));
+        assert!(!should_save_session_checkpoint_with_privacy(Some(&ok), Some(&privacy(false, false))));
+        let zdr = wave2a_contract(Some("t"), Some("r"), true, 300);
+        assert!(!should_save_session_checkpoint_with_privacy(Some(&zdr), Some(&privacy(true, false))));
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Track G: blind two-factor encrypted L2 + run deletion
+    // ---------------------------------------------------------------------------------------
+
+    const TRACK_G_T0: u64 = 1_800_000_000;
+
+    fn track_g_key(byte: u8) -> crate::tool_routing::BlindCacheKey {
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        crate::tool_routing::BlindCacheKey::parse(&raw).expect("canonical key")
+    }
+
+    fn track_g_state(tokens: &[i32]) -> qwen4_cache::FrozenToolState {
+        let full_k = vec![0x5au8; 320];
+        let full_v = vec![0xa5u8; 320];
+        let ssm = vec![0x42u8; 256];
+        let conv = vec![0x24u8; 64];
+        qwen4_cache::FrozenToolState::build(qwen4_cache::FrozenToolStateInput {
+            tool_id: SESSION_SNAPSHOT_TOOL_ID.to_string(),
+            release: "run-1".to_string(),
+            prompt_tokens: tokens,
+            next_rope_pos: tokens.len() as i32,
+            kv_dtype: KvCacheDType::BF16,
+            num_full_layers: 10,
+            num_linear_layers: 30,
+            full_k: &full_k,
+            full_v: &full_v,
+            mtp_k: None,
+            mtp_v: None,
+            mtp_last_hc: None,
+            ssm: &ssm,
+            conv: &conv,
+            ple_conv: None,
+        })
+        .expect("build")
+    }
+
+    fn track_g_prefix<'a>(
+        tokens: &'a [i32],
+        image_hashes: &'a [(usize, [u8; 32])],
+    ) -> BlindPrefix<'a> {
+        BlindPrefix {
+            tokens,
+            image_hashes,
+            mrope_positions: &[],
+        }
+    }
+
+    #[test]
+    fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
+        use qwen4_cache::{BlindCacheError, SealOutcome};
+        let mut blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300);
+        let (key_a, key_b) = (track_g_key(0x11), track_g_key(0x22));
+        let tokens: Vec<i32> = (0..24).map(|t| t * 3 + 1).collect();
+        let state = track_g_state(&tokens);
+        let payload = encode_session_payload(&state);
+
+        let sealed = blind
+            .seal_checkpoint(&key_a, &contract, Some(1), track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0)
+            .expect("seal");
+        assert!(matches!(sealed, SealOutcome::Sealed { .. }), "{sealed:?}");
+        let stats = blind.stats();
+        assert_eq!((stats.active_runs, stats.seals, stats.hits), (1, 1, 0));
+        assert!(stats.bytes >= payload.len(), "only ciphertext + tags are counted");
+
+        // The next turn extends the prompt; the checkpoint covers its first 24 tokens.
+        let mut next_turn = tokens.clone();
+        next_turn.extend([900, 901, 902]);
+        let opened = blind
+            .open_checkpoint(&key_a, &contract, Some(2), track_g_prefix(&next_turn, &[]), TRACK_G_T0 + 1)
+            .expect("matching key opens");
+        assert_eq!(opened, state);
+        assert_eq!(blind.stats().hits, 1);
+
+        // Wrong key, another tenant, and an edited prefix all fail closed with no bytes.
+        assert_eq!(
+            blind
+                .open_checkpoint(&key_b, &contract, Some(2), track_g_prefix(&next_turn, &[]), TRACK_G_T0 + 1)
+                .unwrap_err(),
+            BlindCacheError::WrongKey
+        );
+        let other_tenant = wave2a_contract(Some("tenant-b"), Some("run-1"), false, 300);
+        assert_eq!(
+            blind
+                .open_checkpoint(&key_a, &other_tenant, Some(2), track_g_prefix(&next_turn, &[]), TRACK_G_T0 + 1)
+                .unwrap_err(),
+            BlindCacheError::UnauthorizedTenant
+        );
+        let mut edited = next_turn.clone();
+        edited[0] += 1;
+        assert_eq!(
+            blind
+                .open_checkpoint(&key_a, &contract, Some(2), track_g_prefix(&edited, &[]), TRACK_G_T0 + 1)
+                .unwrap_err(),
+            BlindCacheError::NotFound
+        );
+        assert_eq!(blind.stats().hits, 1);
+
+        // Another tenant cannot delete the run; its owner shreds it at once.
+        assert!(!blind.delete_run("tenant-b", "run-1"));
+        assert!(blind.delete_run("tenant-a", "run-1"));
+        let stats = blind.stats();
+        assert_eq!((stats.active_runs, stats.bytes, stats.deletes), (0, 0, 1));
+        assert_eq!(
+            blind
+                .open_checkpoint(&key_a, &contract, Some(2), track_g_prefix(&next_turn, &[]), TRACK_G_T0 + 2)
+                .unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+        // A late save cannot resurrect a deleted run.
+        assert_eq!(
+            blind
+                .seal_checkpoint(&key_a, &contract, Some(3), track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0 + 2)
+                .unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+
+        // ZDR and zero TTL seal nothing.
+        let zdr = wave2a_contract(Some("tenant-a"), Some("run-2"), true, 300);
+        let no_ttl = wave2a_contract(Some("tenant-a"), Some("run-3"), false, 0);
+        for c in [&zdr, &no_ttl] {
+            assert_eq!(
+                blind.seal_checkpoint(&key_a, c, None, track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0),
+                Ok(SealOutcome::SkippedZeroTtl)
+            );
+        }
+        assert_eq!(blind.stats().active_runs, 0);
+    }
+
+    #[test]
+    fn track_g_blind_l2_checkpoint_is_bound_to_image_hashes() {
+        let mut blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let contract = wave2a_contract(Some("t"), Some("r"), false, 300);
+        let key = track_g_key(0x33);
+        let tokens: Vec<i32> = (0..16).collect();
+        let payload = encode_session_payload(&track_g_state(&tokens));
+        let image = [(4usize, [0xcdu8; 32])];
+        blind
+            .seal_checkpoint(&key, &contract, None, track_g_prefix(&tokens, &image), &payload, TRACK_G_T0)
+            .expect("seal");
+        assert!(
+            blind
+                .open_checkpoint(&key, &contract, None, track_g_prefix(&tokens, &image), TRACK_G_T0)
+                .is_ok()
+        );
+        // Same tokens, different photo behind the same `<|image_pad|>` span: a miss.
+        let other = [(4usize, [0xefu8; 32])];
+        assert_eq!(
+            blind
+                .open_checkpoint(&key, &contract, None, track_g_prefix(&tokens, &other), TRACK_G_T0)
+                .unwrap_err(),
+            qwen4_cache::BlindCacheError::NotFound
+        );
+    }
+
+    #[test]
+    fn track_g_delete_run_caches_shreds_blind_run_and_evicts_plaintext_checkpoints() {
+        let blind = Mutex::new(EngineBlindCache::new(1 << 20, 0xfeed));
+        let sessions = Arc::new(Mutex::new(wave2a_caches(None)));
+        let key = track_g_key(0x44);
+        let tokens: Vec<i32> = (0..12).collect();
+        let payload = encode_session_payload(&track_g_state(&tokens));
+        for run in ["r1", "r2"] {
+            let c = wave2a_contract(Some("t"), Some(run), false, 300);
+            sessions
+                .lock()
+                .unwrap()
+                .save_checkpoint(&c, &tokens, &[], &[], tokens.len(), &payload)
+                .expect("save");
+            blind
+                .lock()
+                .unwrap()
+                .seal_checkpoint(&key, &c, None, track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0)
+                .expect("seal");
+        }
+
+        let deletion = delete_run_caches(&blind, &sessions, "t", "r1");
+        assert!(deletion.blind_erased);
+        assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
+        assert_eq!(sessions.lock().unwrap().checkpoint_count(), 1);
+        assert_eq!(blind.lock().unwrap().stats().active_runs, 1);
+
+        // A busy plaintext store never delays the blind shred; its eviction runs once free.
+        let held = sessions.lock().unwrap();
+        let deletion = delete_run_caches(&blind, &sessions, "t", "r2");
+        assert!(deletion.blind_erased);
+        assert_eq!(blind.lock().unwrap().stats().active_runs, 0);
+        let CheckpointEviction::Deferred(cleanup) = deletion.checkpoints else {
+            panic!("store was locked, eviction must be deferred");
+        };
+        drop(held);
+        cleanup.join().expect("deferred eviction");
+        assert_eq!(sessions.lock().unwrap().checkpoint_count(), 0);
+    }
+
+    #[test]
+    fn track_g_final_turn_reads_blind_checkpoint_seals_nothing_and_closes_run() {
+        let mut blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let key = track_g_key(0x55);
+        let tokens: Vec<i32> = (0..20).collect();
+        let state = track_g_state(&tokens);
+        let payload = encode_session_payload(&state);
+        let turn1 = wave2a_contract(Some("t"), Some("r"), false, 300);
+        blind
+            .seal_checkpoint(&key, &turn1, Some(1), track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0)
+            .expect("seal");
+
+        // What the server admits on `x-perence-final-turn: true`: no cache write, TTL 0.
+        let final_ext = GenerateRequestExt {
+            contract: Some(wave2a_contract(Some("t"), Some("r"), false, 0)),
+            blind_cache_key: Some(key.clone()),
+            cache_turn: Some(2),
+            final_turn: true,
+            ..GenerateRequestExt::default()
+        };
+        assert!(!session_checkpoint_save_allowed(&final_ext));
+        let contract = final_ext.contract.as_ref().unwrap();
+        let opened = blind
+            .open_checkpoint(&key, contract, final_ext.cache_turn, track_g_prefix(&tokens, &[]), TRACK_G_T0 + 1)
+            .expect("final turn may read");
+        assert_eq!(opened, state);
+        assert_eq!(blind.stats().seals, 1, "the final turn sealed nothing new");
+
+        assert!(blind.close_run_after_final_turn(
+            final_ext.contract.as_ref(),
+            final_ext.blind_cache_key.as_ref(),
+            final_ext.final_turn,
+        ));
+        assert_eq!(blind.stats().active_runs, 0);
+        assert_eq!(
+            blind
+                .open_checkpoint(&key, contract, Some(3), track_g_prefix(&tokens, &[]), TRACK_G_T0 + 2)
+                .unwrap_err(),
+            qwen4_cache::BlindCacheError::RunClosed
+        );
+
+        // Non-final turns keep saving and keep the run open.
+        let mid_ext = GenerateRequestExt {
+            contract: Some(turn1.clone()),
+            blind_cache_key: Some(key.clone()),
+            ..GenerateRequestExt::default()
+        };
+        assert!(session_checkpoint_save_allowed(&mid_ext));
+        assert!(!blind.close_run_after_final_turn(mid_ext.contract.as_ref(), Some(&key), false));
+    }
+
+    #[test]
+    fn track_g_plaintext_restore_falls_back_to_the_tenant_static_prefix() {
+        use qwen4_cache::ttl_session_cache::TENANT_STATIC_PREFIX_RUN_ID;
+        let mut caches = wave2a_caches(None);
+        let tokens: Vec<i32> = (0..16).collect();
+        let shared = wave2a_contract(Some("t"), Some(TENANT_STATIC_PREFIX_RUN_ID), false, 300);
+        caches
+            .save_checkpoint(&shared, &tokens, &[], &[], 10, b"tenant-prefix")
+            .expect("save");
+        let fresh_run = wave2a_contract(Some("t"), Some("brand-new-run"), false, 300);
+        let hit = caches
+            .restore_checkpoint(&fresh_run, &tokens, &[], &[])
+            .expect("lookup")
+            .expect("tenant prefix hit");
+        assert_eq!((hit.depth, &*hit.payload), (10, &b"tenant-prefix"[..]));
+        let other_tenant = wave2a_contract(Some("u"), Some("brand-new-run"), false, 300);
+        assert!(caches.restore_checkpoint(&other_tenant, &tokens, &[], &[]).expect("lookup").is_none());
+    }
+
+    #[test]
+    fn track_g_blind_background_save_seals_ciphertext_and_skips_the_plaintext_store() {
+        let blind = Mutex::new(EngineBlindCache::new(1 << 20, 0xfeed));
+        let key = track_g_key(0x66);
+        let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600);
+        let tokens: Vec<i32> = (0..40).collect();
+        let raw = wave4b_raw_state(&tokens);
+        let expected = raw.build_state().expect("state");
+        let job = SessionSaveJob {
+            raw,
+            contract: contract.clone(),
+            image_hashes: Vec::new(),
+            mrope: Vec::new(),
+        };
+        let outcome = run_blind_session_save_job(&blind, &key, Some(1), &job).expect("seal");
+        assert!(matches!(outcome, qwen4_cache::SealOutcome::Sealed { .. }), "{outcome:?}");
+        let state = blind
+            .lock()
+            .unwrap()
+            .open_checkpoint(&key, &contract, Some(2), track_g_prefix(&tokens, &[]), unix_now_secs())
+            .expect("open");
+        assert_eq!(state.payload(), expected.payload());
+        assert_eq!(state.prompt_tokens(), tokens.as_slice());
+    }
+
+    #[test]
+    fn track_g_blind_cache_budget_reads_qwen4_blind_cache_mib() {
+        assert_eq!(blind_cache_bytes_from_env(None), DEFAULT_BLIND_CACHE_BYTES);
+        assert_eq!(blind_cache_bytes_from_env(Some("64")), 64 << 20);
+        assert_eq!(blind_cache_bytes_from_env(Some("junk")), DEFAULT_BLIND_CACHE_BYTES);
+        let stats = EngineBlindCache::new(1 << 20, 0).stats();
+        let json = stats.to_json();
+        for field in [
+            "blind_cache_active_runs",
+            "blind_cache_bytes",
+            "blind_cache_hits",
+            "blind_cache_seals",
+            "blind_cache_deletes",
+        ] {
+            assert_eq!(json[field], 0, "{field}");
+        }
     }
 }

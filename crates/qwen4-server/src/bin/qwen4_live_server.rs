@@ -37,11 +37,14 @@ mod protocol {
         PreprocessedImage, VIT_SPATIAL_MERGE_SIZE, VisionImageInput, sha256_hex,
     };
     use qwen4_server::telemetry::{HttpPhase, TurnTraceSummary};
-    use qwen4_server::tool_routing::{JsonSchemaLookahead, RequestContract, RequestToolHint};
+    use qwen4_server::tool_routing::{
+        BlindCacheKey, JsonSchemaLookahead, RequestPriority, RequestContract,
+        RequestEnvelope, ToolId, RequestToolHint, MAX_EPHEMERAL_CACHE_TTL_SECS,
+    };
 
     pub const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
-                                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                                    Access-Control-Allow-Headers: Content-Type, Authorization, x-perence-tool, x-perence-release, x-perence-run-id, x-perence-tenant-id, x-perence-priority, x-perence-zdr, x-perence-cache-ttl-sec\r\n\
+                                    Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+                                    Access-Control-Allow-Headers: Content-Type, Authorization, x-perence-tool, x-perence-release, x-perence-run-id, x-perence-tenant-id, x-perence-priority, x-perence-zdr, x-perence-cache-ttl-sec, x-perence-cache-write, x-perence-final-turn, x-perence-cache-key, x-perence-cache-turn\r\n\
                                     Access-Control-Expose-Headers: x-perence-ttft-ms, x-perence-decode-tps, x-perence-state-restore-ms, x-perence-prefix-reused, x-perence-cached-tokens, x-perence-vision-cache-hits\r\n";
 
     /// Upper bound of concurrently decoding request slots (`--max-concurrent-slots`).
@@ -57,7 +60,7 @@ mod protocol {
         format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/event-stream; charset=utf-8\r\n\
-             Cache-Control: no-cache\r\n\
+             Cache-Control: no-store\r\n\
              X-Accel-Buffering: no\r\n\
              Transfer-Encoding: chunked\r\n\
              {CORS_HEADERS}\
@@ -796,15 +799,350 @@ mod protocol {
         }
     }
 
-    /// Parses the full [`RequestContract`] of a `/v1/chat/completions` request from its
-    /// HTTP headers and raw JSON body. `None` when no PERENCE tool resolves or the body is not
-    /// valid JSON (the chat request parser reports that error).
-    pub fn parse_request_contract<'a, I>(headers: I, body: &[u8]) -> Option<RequestContract>
+    /// Parses the [`RequestEnvelope`] of a `/v1/chat/completions` request from its HTTP
+    /// headers and raw JSON body. The privacy policy is always present; the contract is `None`
+    /// when no PERENCE tool resolves. A body that is not valid JSON is read as headers only (the
+    /// chat request parser reports that error).
+    pub fn parse_request_envelope<'a, I>(headers: I, body: &[u8]) -> RequestEnvelope
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
     {
-        let view: ContractBodyView = serde_json::from_slice(body).ok()?;
-        RequestContract::parse(headers, Some(&view.into_value()))
+        let view = serde_json::from_slice::<ContractBodyView>(body)
+            .ok()
+            .map(ContractBodyView::into_value);
+        RequestEnvelope::parse(headers, view.as_ref())
+    }
+
+    /// What the server lets one request do with caches, and the contract the engine sees.
+    ///
+    /// The engine only knows ZDR and TTL through [`RequestContract`] and treats a missing
+    /// contract as "retain under the default TTL", so whenever the privacy policy restricts the
+    /// cache a contract is synthesised even when no PERENCE tool resolved.
+    #[derive(Debug, Clone)]
+    pub struct EngineAdmission {
+        pub contract: Option<RequestContract>,
+        /// The request may be served from cached prefixes and vision embeddings.
+        pub cache_read: bool,
+        /// The request may leave prefixes and vision embeddings behind.
+        pub cache_write: bool,
+        /// Scheduled in the interactive lane ahead of background work.
+        pub interactive: bool,
+        /// `x-perence-cache-key`, kept only when the request may read caches: L2 checkpoints of
+        /// the run are then sealed under it in the blind cache instead of stored in plaintext.
+        pub cache_key: Option<BlindCacheKey>,
+        /// `x-perence-cache-turn`.
+        pub cache_turn: Option<u64>,
+        /// `x-perence-final-turn: true`: the blind run is closed once this request finishes.
+        pub final_turn: bool,
+    }
+
+    impl EngineAdmission {
+        /// `run_deleted(tenant, run_id)` reports runs deleted through
+        /// `DELETE /v1/cache/run/{run_id}`; those are served as ZDR so nothing cached for the run
+        /// is read again. `headers` supply the tenant of a synthesised contract.
+        pub fn new<'a, I>(
+            envelope: RequestEnvelope,
+            headers: I,
+            run_deleted: impl FnOnce(&str, &str) -> bool,
+        ) -> Self
+        where
+            I: IntoIterator<Item = (&'a str, &'a str)>,
+        {
+            let RequestEnvelope { privacy, contract } = envelope;
+            let interactive = contract
+                .as_ref()
+                .map_or(privacy.interactive_priority, RequestContract::interactive_priority);
+            let deleted = contract.as_ref().is_some_and(|c| {
+                matches!((&c.tenant_id, &c.run_id), (Some(t), Some(r)) if run_deleted(t, r))
+            });
+            let cache_read = privacy.allows_cache_read() && !deleted;
+            let cache_write = cache_read && privacy.allows_cache_write();
+            let cache_turn = privacy.cache_turn.map(u64::from);
+            let final_turn = privacy.final_turn;
+            let cache_key = if cache_read { privacy.cache_key } else { None };
+            let contract = if cache_write {
+                contract.map(|mut c| {
+                    c.cache_ttl_secs = c.cache_ttl_secs.min(privacy.cache_ttl_secs);
+                    c
+                })
+            } else {
+                let mut c = contract.unwrap_or_else(|| RequestContract {
+                    tool: ToolId::Custom(String::new()),
+                    release: String::new(),
+                    run_id: None,
+                    tenant_id: header_value(headers, "x-perence-tenant-id"),
+                    priority: RequestPriority::Interactive,
+                    zdr: false,
+                    cache_ttl_secs: 0,
+                    schema_hints: None,
+                });
+                c.zdr = !cache_read;
+                c.cache_ttl_secs = 0;
+                Some(c)
+            };
+            Self {
+                contract,
+                cache_read,
+                cache_write,
+                interactive,
+                cache_key,
+                cache_turn,
+                final_turn,
+            }
+        }
+
+        pub fn tenant_id(&self) -> Option<&str> {
+            self.contract.as_ref().and_then(|c| c.tenant_id.as_deref())
+        }
+
+        pub fn run_id(&self) -> Option<&str> {
+            self.contract.as_ref().and_then(|c| c.run_id.as_deref())
+        }
+
+        /// How long anything this request caches lives (`None` when it may not cache).
+        pub fn cache_ttl(&self) -> Option<std::time::Duration> {
+            let secs = self
+                .contract
+                .as_ref()
+                .map_or(MAX_EPHEMERAL_CACHE_TTL_SECS, |c| c.cache_ttl_secs);
+            (self.cache_write && secs > 0).then(|| std::time::Duration::from_secs(secs))
+        }
+    }
+
+    /// The last non-empty value of header `name` (case-insensitive).
+    fn header_value<'a, I>(headers: I, name: &str) -> Option<String>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        headers
+            .into_iter()
+            .filter(|(k, v)| k.eq_ignore_ascii_case(name) && !v.trim().is_empty())
+            .last()
+            .map(|(_, v)| v.trim().to_string())
+    }
+
+    /// A cached image's `(grid_t, grid_h, grid_w)` patch grid.
+    pub type VisionGrid = (usize, usize, usize);
+
+    struct VisionIndexEntry {
+        grid: VisionGrid,
+        run_id: Option<String>,
+        expires_at: std::time::Instant,
+    }
+
+    /// Which raw-image SHA-256s each tenant scope has in the engine's L3 vision cache, with
+    /// their patch grids, so the HTTP task answers the vision-cache probe itself instead of
+    /// queueing a job behind a running GPU batch. Filled after a successful prewarm or a
+    /// photo-bearing turn that may cache; a miss here is always safe (raw bytes are decoded and
+    /// the engine still finds its own L3 entry, hash-only refs get `409`).
+    #[derive(Default)]
+    pub struct VisionHashIndex {
+        entries: std::collections::HashMap<(Option<String>, [u8; 32]), VisionIndexEntry>,
+    }
+
+    impl VisionHashIndex {
+        pub fn insert(
+            &mut self,
+            tenant: Option<&str>,
+            sha256: [u8; 32],
+            grid: VisionGrid,
+            run_id: Option<&str>,
+            expires_at: std::time::Instant,
+        ) {
+            self.entries.insert(
+                (tenant.map(str::to_string), sha256),
+                VisionIndexEntry {
+                    grid,
+                    run_id: run_id.map(str::to_string),
+                    expires_at,
+                },
+            );
+        }
+
+        pub fn lookup(
+            &self,
+            tenant: Option<&str>,
+            sha256: &[u8; 32],
+            now: std::time::Instant,
+        ) -> Option<VisionGrid> {
+            self.entries
+                .get(&(tenant.map(str::to_string), *sha256))
+                .filter(|e| e.expires_at > now)
+                .map(|e| e.grid)
+        }
+
+        /// Drops expired entries; returns how many.
+        pub fn prune_expired(&mut self, now: std::time::Instant) -> usize {
+            let before = self.entries.len();
+            self.entries.retain(|_, e| e.expires_at > now);
+            before - self.entries.len()
+        }
+
+        /// Drops every entry `run_id` of `tenant` cached; returns how many.
+        pub fn remove_run(&mut self, tenant: &str, run_id: &str) -> usize {
+            let before = self.entries.len();
+            self.entries.retain(|(t, _), e| {
+                t.as_deref() != Some(tenant) || e.run_id.as_deref() != Some(run_id)
+            });
+            before - self.entries.len()
+        }
+    }
+
+    /// Cached grid per image (`None` = decode it), or the `perence-sha256:` references the client
+    /// must resend as bytes. Without `cache_read` the index is never consulted, so every hash
+    /// reference is sent back.
+    pub fn probe_vision_index(
+        index: &VisionHashIndex,
+        tenant: Option<&str>,
+        inputs: &[VisionImageInput],
+        cache_read: bool,
+        now: std::time::Instant,
+    ) -> Result<Vec<Option<VisionGrid>>, Vec<[u8; 32]>> {
+        let cached: Vec<Option<VisionGrid>> = inputs
+            .iter()
+            .map(|input| {
+                cache_read
+                    .then(|| index.lookup(tenant, &input.sha256(), now))
+                    .flatten()
+            })
+            .collect();
+        let hit_flags: Vec<bool> = cached.iter().map(Option::is_some).collect();
+        let missing = missing_hash_refs(inputs, &hit_flags);
+        if missing.is_empty() {
+            Ok(cached)
+        } else {
+            Err(missing)
+        }
+    }
+
+    /// Runs deleted with `DELETE /v1/cache/run/{run_id}`. Every cache write lives at most
+    /// [`MAX_EPHEMERAL_CACHE_TTL_SECS`], so a tombstone that long guarantees no later request
+    /// reads anything the run cached, even before the engine itself can evict it.
+    #[derive(Default)]
+    pub struct RunTombstones {
+        runs: std::collections::HashMap<(String, String), std::time::Instant>,
+    }
+
+    impl RunTombstones {
+        const LIFETIME: std::time::Duration =
+            std::time::Duration::from_secs(MAX_EPHEMERAL_CACHE_TTL_SECS);
+
+        pub fn insert(&mut self, tenant: &str, run_id: &str, now: std::time::Instant) {
+            self.runs
+                .insert((tenant.to_string(), run_id.to_string()), now + Self::LIFETIME);
+        }
+
+        pub fn contains(&self, tenant: &str, run_id: &str, now: std::time::Instant) -> bool {
+            self.runs
+                .get(&(tenant.to_string(), run_id.to_string()))
+                .is_some_and(|&expires_at| expires_at > now)
+        }
+
+        pub fn prune_expired(&mut self, now: std::time::Instant) -> usize {
+            let before = self.runs.len();
+            self.runs.retain(|_, &mut expires_at| expires_at > now);
+            before - self.runs.len()
+        }
+    }
+
+    /// The cache side of `DELETE /v1/cache/run/{run_id}`: tombstones the run (every later request
+    /// of it is ZDR), drops its vision-index entries, shreds its blind erase secrets and evicts
+    /// its plaintext L2 checkpoints (on a background thread when the store is busy). Returns the
+    /// deletion and how many vision-index entries went.
+    pub fn delete_run_caches_now(
+        tombstones: &std::sync::RwLock<RunTombstones>,
+        vision_index: &std::sync::RwLock<VisionHashIndex>,
+        blind: &std::sync::Mutex<qwen4_server::gpu_engine::EngineBlindCache>,
+        sessions: &std::sync::Arc<std::sync::Mutex<qwen4_server::gpu_engine::EngineSessionCaches>>,
+        tenant: &str,
+        run_id: &str,
+        now: std::time::Instant,
+    ) -> (qwen4_server::gpu_engine::RunCacheDeletion, usize) {
+        tombstones
+            .write()
+            .expect("run tombstone lock")
+            .insert(tenant, run_id, now);
+        let deletion = qwen4_server::gpu_engine::delete_run_caches(blind, sessions, tenant, run_id);
+        let dropped = vision_index
+            .write()
+            .expect("vision index lock")
+            .remove_run(tenant, run_id);
+        (deletion, dropped)
+    }
+
+    /// `None` unless `raw_path` is `/v1/cache/run/{run_id}`; otherwise the percent-decoded run
+    /// id, or why it is invalid (empty, a raw `/`, bad `%XX`, or not UTF-8).
+    pub fn parse_cache_run_path(raw_path: &str) -> Option<Result<String, &'static str>> {
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+        let encoded = path.strip_prefix("/v1/cache/run/")?;
+        if encoded.is_empty() {
+            return Some(Err("run id must not be empty"));
+        }
+        if encoded.contains('/') {
+            return Some(Err("run id must be a single percent-encoded path segment"));
+        }
+        let raw = encoded.as_bytes();
+        let mut decoded = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            if raw[i] == b'%' {
+                let byte = raw
+                    .get(i + 1..i + 3)
+                    .and_then(|hex| std::str::from_utf8(hex).ok())
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+                let Some(byte) = byte else {
+                    return Some(Err("invalid percent-encoding in run id"));
+                };
+                decoded.push(byte);
+                i += 3;
+            } else {
+                decoded.push(raw[i]);
+                i += 1;
+            }
+        }
+        Some(String::from_utf8(decoded).map_err(|_| "run id is not valid UTF-8"))
+    }
+
+    /// Requests waiting for the GPU worker in two FIFO lanes: interactive work (a person is
+    /// waiting) always leaves before background work.
+    pub struct PriorityLanes<T> {
+        interactive: std::collections::VecDeque<T>,
+        background: std::collections::VecDeque<T>,
+    }
+
+    impl<T> Default for PriorityLanes<T> {
+        fn default() -> Self {
+            Self {
+                interactive: std::collections::VecDeque::new(),
+                background: std::collections::VecDeque::new(),
+            }
+        }
+    }
+
+    impl<T> PriorityLanes<T> {
+        pub fn push(&mut self, item: T, interactive: bool) {
+            if interactive {
+                self.interactive.push_back(item);
+            } else {
+                self.background.push_back(item);
+            }
+        }
+
+        /// Removes the first item `admit` accepts, interactive lane first. Items `cancelled`
+        /// reports (their client already left) are dropped without ever being returned.
+        pub fn pop_next(
+            &mut self,
+            cancelled: impl Fn(&T) -> bool,
+            admit: impl Fn(&T) -> bool,
+        ) -> Option<T> {
+            for lane in [&mut self.interactive, &mut self.background] {
+                lane.retain(|item| !cancelled(item));
+                if let Some(pos) = lane.iter().position(&admit) {
+                    return lane.remove(pos);
+                }
+            }
+            None
+        }
     }
 
     /// `perence-sha256:` image references the L3 vision cache does not hold. `cached[i]` is the
@@ -829,14 +1167,52 @@ mod protocol {
         })
         .to_string();
         format!(
-            "HTTP/1.1 409 Conflict\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             {CORS_HEADERS}\
-             Connection: close\r\n\r\n\
-             {body}",
-            body.len()
+            "{}{body}",
+            format_json_response_head(409, "Conflict", "", body.len())
         )
+    }
+
+    /// Status line and headers of a JSON response. Responses can carry prompt text, so no
+    /// browser or proxy may keep them (`Cache-Control: no-store`).
+    pub fn format_json_response_head(
+        status: u16,
+        reason: &str,
+        extra_headers: &str,
+        content_length: usize,
+    ) -> String {
+        format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {content_length}\r\n\
+             Cache-Control: no-store\r\n\
+             {extra_headers}\
+             {CORS_HEADERS}\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    /// `204 No Content` answering `DELETE /v1/cache/run/{run_id}`.
+    pub fn format_no_content_response() -> String {
+        format!(
+            "HTTP/1.1 204 No Content\r\n\
+             Content-Length: 0\r\n\
+             Cache-Control: no-store\r\n\
+             {CORS_HEADERS}\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    /// OpenAI-shaped error JSON; `code` is the machine-readable reason (for example
+    /// `invalid_privacy_contract`).
+    pub fn error_body(message: &str, code: Option<&str>) -> String {
+        let mut error = serde_json::json!({
+            "message": message,
+            "type": "invalid_request_error",
+        });
+        if let Some(code) = code {
+            error["code"] = Value::String(code.to_string());
+        }
+        serde_json::json!({ "error": error }).to_string()
     }
 
     /// Builds a zero-pixel [`PreprocessedImage`] directly from a cached L3 `(t, h, w)` grid so
@@ -913,8 +1289,9 @@ mod protocol {
     }
 
     impl PrewarmRequest {
-        /// Contract from the body fields, with real `x-perence-*` HTTP headers taking priority.
-        pub fn contract<'a, I>(&self, headers: I) -> Option<RequestContract>
+        /// Privacy policy and contract from the body fields, with real `x-perence-*` HTTP headers
+        /// taking priority.
+        pub fn envelope<'a, I>(&self, headers: I) -> RequestEnvelope
         where
             I: IntoIterator<Item = (&'a str, &'a str)>,
         {
@@ -931,12 +1308,67 @@ mod protocol {
                     merged.push((name, v));
                 }
             }
-            // The contract parser lets the last duplicate header win.
+            // The envelope parser lets the last duplicate header win.
             for (name, val) in headers {
                 merged.push((name, val));
             }
-            RequestContract::parse(merged, None)
+            RequestEnvelope::parse(merged, None)
         }
+    }
+
+    /// Why `POST /v1/prewarm` was refused.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PrewarmRejection {
+        pub status: u16,
+        pub reason: &'static str,
+        pub code: &'static str,
+        pub message: &'static str,
+    }
+
+    /// `QWEN4_ALLOW_LIVE_L1_BAKE`: `Some(true)` / `Some(false)` when set to a boolean, `None` when
+    /// unset or unreadable (then only PERENCE production tools may bake).
+    pub fn parse_allow_live_l1_bake(raw: Option<&str>) -> Option<bool> {
+        match raw?.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// A prewarm exists to fill caches, so a request that may not touch them at all (ZDR, a
+    /// rejected cache key, or a zero TTL) is refused. `x-perence-cache-write: false` or a final
+    /// turn still warms the tool state; [`EngineAdmission`] then keeps any image from being
+    /// stored. `bake_l1` writes a tool-prompt prefix into the shared L1 bank (and its disk files), so it
+    /// is allowed only for PERENCE production tools unless `allow_live_bake` says otherwise.
+    pub fn check_prewarm_privacy(
+        req: &PrewarmRequest,
+        envelope: &RequestEnvelope,
+        allow_live_bake: Option<bool>,
+    ) -> Result<(), PrewarmRejection> {
+        if !envelope.privacy.allows_cache_read() {
+            return Err(PrewarmRejection {
+                status: 400,
+                reason: "Bad Request",
+                code: "invalid_privacy_contract",
+                message: "prewarm fills caches, which this request's privacy policy forbids \
+                          (ZDR, a rejected x-perence-cache-key, or a zero cache TTL)",
+            });
+        }
+        if req.bake_l1 {
+            let tool = envelope.contract.as_ref().map(|c| &c.tool);
+            let allowed = envelope.privacy.allows_cache_write()
+                && tool.is_some_and(|t| allow_live_bake.unwrap_or(t.is_production_tool()));
+            if !allowed {
+                return Err(PrewarmRejection {
+                    status: 403,
+                    reason: "Forbidden",
+                    code: "live_l1_bake_disabled",
+                    message: "bake_l1 needs cache writes allowed and a PERENCE production tool \
+                              (or a resolved tool with QWEN4_ALLOW_LIVE_L1_BAKE=1)",
+                });
+            }
+        }
+        Ok(())
     }
 
     /// JSON body of `POST /v1/prewarm`. `server_vision_hits` counts images the HTTP layer
@@ -1524,7 +1956,7 @@ mod protocol {
 
 #[cfg(feature = "cuda")]
 mod live_server {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1532,8 +1964,8 @@ mod live_server {
 
     use anyhow::{Context, Result, anyhow};
     use qwen4_server::gpu_engine::{
-        ConcurrentJob, GenerateInput, GenerateRequestExt, GenerateSummary, LiveEngineConfig,
-        LiveQwen4Engine, PrewarmStats,
+        CheckpointEviction, ConcurrentJob, EngineSessionCaches, GenerateInput, GenerateRequestExt,
+        GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, SharedBlindCache,
     };
     use qwen4_server::qwen4_chat::{
         ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ToolDefinition,
@@ -1553,16 +1985,19 @@ mod live_server {
 
     use crate::protocol::{
         AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
-        CompletionResponsePayload, HttpPrepTiming, OpenAiChatRequest, PrewarmRequest,
-        StreamChoicePayload, StreamChunkPayload, StreamDeltaPayload, StreamToolCallDelta,
-        TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer, ToolCallFunctionPayload, ToolCallPayload,
-        TurnTelemetryRecord, cached_image_placeholder_from_grid, encode_bake_state_prompt_tokens,
-        encode_http_chunk, export_turn_telemetry, format_debug_profile_response,
-        format_perence_cache_headers, format_perence_telemetry_headers_with_decode_stats,
-        format_ping_response, format_sse_response_headers, format_vision_cache_miss_response,
-        is_debug_profile_route, log_turn_telemetry, missing_hash_refs, parse_cli,
-        parse_request_contract, prepare_prewarm_bake_tokens, prewarm_response_json, usage,
-        usage_from_summary,
+        CompletionResponsePayload, EngineAdmission, HttpPrepTiming, OpenAiChatRequest,
+        PrewarmRequest, PriorityLanes, RunTombstones, StreamChoicePayload, StreamChunkPayload,
+        StreamDeltaPayload, StreamToolCallDelta, TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
+        ToolCallFunctionPayload, ToolCallPayload, TurnTelemetryRecord, VisionGrid, VisionHashIndex,
+        cached_image_placeholder_from_grid, check_prewarm_privacy, delete_run_caches_now,
+        encode_bake_state_prompt_tokens,
+        encode_http_chunk, error_body, export_turn_telemetry, format_debug_profile_response,
+        format_json_response_head, format_no_content_response, format_perence_cache_headers,
+        format_perence_telemetry_headers_with_decode_stats, format_ping_response,
+        format_sse_response_headers, format_vision_cache_miss_response, is_debug_profile_route,
+        log_turn_telemetry, parse_allow_live_l1_bake, parse_cache_run_path, parse_cli,
+        parse_request_envelope, prepare_prewarm_bake_tokens, prewarm_response_json,
+        probe_vision_index, usage, usage_from_summary,
     };
 
     const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -1587,8 +2022,11 @@ mod live_server {
         enqueued_at: Instant,
         event_tx: mpsc::UnboundedSender<StreamEvent>,
         /// Raised by the HTTP task on a stop sequence or client disconnect; the GPU worker
-        /// polls it per token and ends the turn.
+        /// polls it per token and ends the turn, and drops the job unstarted if it is raised
+        /// while the job still waits in the queue.
         stop_flag: Arc<AtomicBool>,
+        /// Queued in the interactive lane, ahead of background work.
+        interactive: bool,
     }
 
     /// Raises the job's stop flag when the HTTP handler exits on any path (finished, write
@@ -1605,12 +2043,6 @@ mod live_server {
         Generate(Box<GenerateJob>),
         DebugProfile {
             reply_tx: oneshot::Sender<Result<serde_json::Value>>,
-        },
-        /// L3 vision-cache probe per raw-image SHA-256, before the HTTP layer decodes images.
-        CheckVisionHashes {
-            tenant: Option<String>,
-            hashes: Vec<[u8; 32]>,
-            reply_tx: oneshot::Sender<Vec<Option<(usize, usize, usize)>>>,
         },
         Prewarm {
             contract: Option<Box<RequestContract>>,
@@ -1635,6 +2067,8 @@ mod live_server {
         max_image_pixels: u64,
         /// Slots of the allocated continuous-batching pool (`1` without one).
         max_concurrent_slots: usize,
+        session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
+        blind_cache: SharedBlindCache,
     }
 
     struct AppState {
@@ -1651,6 +2085,15 @@ mod live_server {
         job_tx: mpsc::Sender<GpuJob>,
         telemetry_tx: mpsc::Sender<TurnTelemetryRecord>,
         next_req_id: AtomicU64,
+        /// Answers vision-cache probes on the HTTP task, never through the GPU job queue.
+        vision_index: std::sync::RwLock<VisionHashIndex>,
+        run_tombstones: std::sync::RwLock<RunTombstones>,
+        /// The engine's plaintext L2 / L3 caches and blind L2 cache, reached directly so run
+        /// deletion and cache stats never queue behind a GPU batch.
+        session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
+        blind_cache: SharedBlindCache,
+        /// `QWEN4_ALLOW_LIVE_L1_BAKE`, read once at startup.
+        allow_live_l1_bake: Option<bool>,
     }
 
     struct ServerReadiness {
@@ -1848,8 +2291,15 @@ mod live_server {
                                 job_tx: job_tx.clone(),
                                 telemetry_tx: telemetry_tx.clone(),
                                 next_req_id: AtomicU64::new(1),
+                                vision_index: std::sync::RwLock::default(),
+                                run_tombstones: std::sync::RwLock::default(),
+                                session_caches: ready.session_caches,
+                                blind_cache: ready.blind_cache,
+                                allow_live_l1_bake: parse_allow_live_l1_bake(
+                                    std::env::var("QWEN4_ALLOW_LIVE_L1_BAKE").ok().as_deref(),
+                                ),
                             });
-                            spawn_idle_cache_eviction(job_tx.clone());
+                            spawn_idle_cache_eviction(Arc::clone(&app));
                             info!(
                                 bind = %local_addr,
                                 model = %app.served_model_name,
@@ -1898,17 +2348,22 @@ mod live_server {
         Ok(())
     }
 
-    /// Every [`CACHE_EVICTION_INTERVAL`], queues a cache-eviction job only when the GPU job
-    /// queue is empty, so eviction runs in idle gaps and never sits ahead of a request.
-    fn spawn_idle_cache_eviction(job_tx: mpsc::Sender<GpuJob>) {
+    /// Every [`CACHE_EVICTION_INTERVAL`], prunes the HTTP-side vision index and run tombstones
+    /// and queues a cache-eviction job only when the GPU job queue is empty, so eviction runs in
+    /// idle gaps and never sits ahead of a request.
+    fn spawn_idle_cache_eviction(state: Arc<AppState>) {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(CACHE_EVICTION_INTERVAL);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                let job_tx = &state.job_tx;
                 if job_tx.is_closed() {
                     break;
                 }
+                let now = Instant::now();
+                state.vision_index.write().expect("vision index lock").prune_expired(now);
+                state.run_tombstones.write().expect("run tombstone lock").prune_expired(now);
                 if job_tx.capacity() == job_tx.max_capacity() {
                     let _ = job_tx.try_send(GpuJob::EvictExpiredCaches);
                 }
@@ -2016,6 +2471,7 @@ mod live_server {
         };
         let concurrent_enabled = max_concurrent_slots > 1;
 
+        let (session_caches, blind_cache) = engine.session_cache_handles();
         let ready = WorkerReady {
             tokenizer: Arc::clone(engine.tokenizer()),
             vision_enabled: engine.vision_enabled(),
@@ -2029,6 +2485,8 @@ mod live_server {
             max_seq_len: engine.config().max_seq_len,
             max_image_pixels: engine.config().max_image_pixels,
             max_concurrent_slots,
+            session_caches,
+            blind_cache,
         };
         if ready_tx.send(Ok(ready)).is_err() {
             return;
@@ -2041,62 +2499,101 @@ mod live_server {
 
         let mut warmup_step = next_step;
         let mut warmup_done = false;
-        let mut pending_control: VecDeque<GpuJob> = VecDeque::new();
+        // Every ready job is drained from the channel into two lanes, so an interactive request
+        // that arrives behind queued background work still starts first. Control jobs that
+        // arrive during a batch wait in the lanes until it ends.
+        let mut queued: PriorityLanes<GpuJob> = PriorityLanes::default();
         let mut next_job_id: u64 = 1;
         loop {
-            let job = if let Some(ctrl) = pending_control.pop_front() {
-                ctrl
-            } else if !warmup_done {
-                match job_rx.try_recv() {
-                    Ok(job) => job,
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        if !engine.prewarm_next_step(warmup_step) {
-                            warmup_done = true;
-                        }
-                        warmup_step = warmup_step.saturating_add(1);
-                        continue;
-                    }
-                }
-            } else {
-                let Some(job) = job_rx.blocking_recv() else {
+            let connected = drain_ready_jobs(&mut job_rx, &mut queued);
+            let Some(job) = queued.pop_next(gpu_job_cancelled, |_| true) else {
+                if !connected {
                     break;
-                };
-                job
+                }
+                if !warmup_done {
+                    if !engine.prewarm_next_step(warmup_step) {
+                        warmup_done = true;
+                    }
+                    warmup_step = warmup_step.saturating_add(1);
+                } else if let Some(job) = job_rx.blocking_recv() {
+                    let interactive = gpu_job_is_interactive(&job);
+                    queued.push(job, interactive);
+                } else {
+                    break;
+                }
+                continue;
             };
 
             match job {
                 GpuJob::Generate(first) if concurrent_enabled => {
                     let mut initial = Vec::with_capacity(max_concurrent_slots);
-                    let id0 = next_job_id;
-                    next_job_id = next_job_id.wrapping_add(1);
-                    initial.push(into_concurrent_job(id0, *first));
+                    initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *first));
                     while initial.len() < max_concurrent_slots {
-                        match job_rx.try_recv() {
-                            Ok(GpuJob::Generate(more)) => {
-                                let id = next_job_id;
-                                next_job_id = next_job_id.wrapping_add(1);
-                                initial.push(into_concurrent_job(id, *more));
-                            }
-                            Ok(other) => pending_control.push_back(other),
-                            Err(_) => break,
-                        }
+                        let Some(GpuJob::Generate(more)) =
+                            queued.pop_next(gpu_job_cancelled, is_generate_job)
+                        else {
+                            break;
+                        };
+                        initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *more));
                     }
-                    engine.run_concurrent_batch(initial, || loop {
-                        match job_rx.try_recv() {
-                            Ok(GpuJob::Generate(more)) => {
-                                let id = next_job_id;
-                                next_job_id = next_job_id.wrapping_add(1);
-                                return Some(into_concurrent_job(id, *more));
-                            }
-                            Ok(other) => pending_control.push_back(other),
-                            Err(_) => return None,
-                        }
+                    engine.run_concurrent_batch(initial, || {
+                        drain_ready_jobs(&mut job_rx, &mut queued);
+                        let Some(GpuJob::Generate(more)) =
+                            queued.pop_next(gpu_job_cancelled, is_generate_job)
+                        else {
+                            return None;
+                        };
+                        Some(into_concurrent_job(take_job_id(&mut next_job_id), *more))
                     });
                 }
                 other => process_gpu_job(&mut engine, other),
             }
         }
+    }
+
+    /// Moves every job already in the channel into its lane. `false` once every sender is gone.
+    fn drain_ready_jobs(
+        job_rx: &mut mpsc::Receiver<GpuJob>,
+        queued: &mut PriorityLanes<GpuJob>,
+    ) -> bool {
+        loop {
+            match job_rx.try_recv() {
+                Ok(job) => {
+                    let interactive = gpu_job_is_interactive(&job);
+                    queued.push(job, interactive);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return true,
+                Err(mpsc::error::TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
+    /// Short control jobs a person waits on go in the interactive lane; cache eviction and
+    /// background prewarms do not.
+    fn gpu_job_is_interactive(job: &GpuJob) -> bool {
+        match job {
+            GpuJob::Generate(job) => job.interactive,
+            GpuJob::Prewarm { contract, .. } => contract
+                .as_deref()
+                .is_some_and(RequestContract::interactive_priority),
+            GpuJob::DebugProfile { .. } | GpuJob::RecentTraces { .. } => true,
+            GpuJob::EvictExpiredCaches => false,
+        }
+    }
+
+    /// A generation whose client already left; it is dropped before any prefill runs.
+    fn gpu_job_cancelled(job: &GpuJob) -> bool {
+        matches!(job, GpuJob::Generate(job) if job.stop_flag.load(Ordering::Relaxed))
+    }
+
+    fn is_generate_job(job: &GpuJob) -> bool {
+        matches!(job, GpuJob::Generate(_))
+    }
+
+    fn take_job_id(next_job_id: &mut u64) -> u64 {
+        let id = *next_job_id;
+        *next_job_id = id.wrapping_add(1);
+        id
     }
 
     /// The per-token callback both decode paths run on the GPU worker: one relaxed atomic load
@@ -2154,17 +2651,6 @@ mod live_server {
                 let _ = reply_tx.send(res);
             }
             GpuJob::Generate(job) => process_generate_job(engine, *job),
-            GpuJob::CheckVisionHashes {
-                tenant,
-                hashes,
-                reply_tx,
-            } => {
-                let grids = hashes
-                    .iter()
-                    .map(|sha| engine.lookup_vision_cache_grid(tenant.as_deref(), sha))
-                    .collect();
-                let _ = reply_tx.send(grids);
-            }
             GpuJob::Prewarm {
                 contract,
                 images,
@@ -2245,7 +2731,17 @@ mod live_server {
                 return Ok(());
             }
             match reply_rx.await {
-                Ok(Ok(payload)) => {
+                Ok(Ok(mut payload)) => {
+                    let blind = state
+                        .blind_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .stats();
+                    if let (Some(out), serde_json::Value::Object(stats)) =
+                        (payload.as_object_mut(), blind.to_json())
+                    {
+                        out.extend(stats);
+                    }
                     let resp = format_debug_profile_response(&payload);
                     stream.write_all(resp.as_bytes()).await?;
                     stream.flush().await?;
@@ -2399,11 +2895,87 @@ mod live_server {
                     }
                 }
             }
+            ("DELETE", _) if parse_cache_run_path(path).is_some() => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                handle_delete_run(&mut stream, &state, &req.headers, &req.path).await?;
+            }
             _ => {
                 write_error_json(&mut stream, 404, "Not Found", "route not found").await?;
             }
         }
         Ok(())
+    }
+
+    /// `DELETE /v1/cache/run/{run_id}` (percent-encoded) for the `x-perence-tenant-id` tenant:
+    /// the run's blind erase secrets are zeroized and its vision-index entries go at once, its
+    /// plaintext L2 checkpoints are evicted (in the background if the store is busy), and a
+    /// tombstone makes every later request of the run ZDR until anything it cached has expired,
+    /// so `204` means nothing the run cached will be read again.
+    async fn handle_delete_run(
+        stream: &mut TcpStream,
+        state: &AppState,
+        req_headers: &HashMap<String, String>,
+        raw_path: &str,
+    ) -> std::io::Result<()> {
+        let run_id = match parse_cache_run_path(raw_path) {
+            Some(Ok(run_id)) => run_id,
+            Some(Err(msg)) => return write_error_json(stream, 400, "Bad Request", msg).await,
+            None => return write_error_json(stream, 404, "Not Found", "route not found").await,
+        };
+        let Some(tenant) = req_headers
+            .get("x-perence-tenant-id")
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+        else {
+            return write_error_json(
+                stream,
+                400,
+                "Bad Request",
+                "x-perence-tenant-id is required to delete a run",
+            )
+            .await;
+        };
+        let (deletion, dropped) = delete_run_caches_now(
+            &state.run_tombstones,
+            &state.vision_index,
+            &state.blind_cache,
+            &state.session_caches,
+            tenant,
+            &run_id,
+            Instant::now(),
+        );
+        match deletion.checkpoints {
+            CheckpointEviction::Evicted(n) => info!(
+                vision_index_entries = dropped,
+                blind_erased = deletion.blind_erased,
+                l2_checkpoints = n,
+                "deleted run cache"
+            ),
+            // The detached thread evicts once the saver releases the store.
+            CheckpointEviction::Deferred(_) => info!(
+                vision_index_entries = dropped,
+                blind_erased = deletion.blind_erased,
+                "deleted run cache; L2 checkpoint eviction deferred"
+            ),
+            CheckpointEviction::Failed(err) => warn!(
+                error = %err,
+                blind_erased = deletion.blind_erased,
+                "deleted run cache; L2 checkpoint eviction failed"
+            ),
+        }
+        stream
+            .write_all(format_no_content_response().as_bytes())
+            .await?;
+        stream.flush().await
     }
 
     /// Outcome of probing the L3 vision cache for a request's images.
@@ -2428,46 +3000,97 @@ mod live_server {
             .collect()
     }
 
-    /// Probes the L3 vision cache on the GPU worker and answers `409 Conflict` when a
-    /// `perence-sha256:` reference is not cached, so the client resends only those bytes.
+    /// Probes the HTTP-side [`VisionHashIndex`] (never the GPU worker, which may be busy with a
+    /// whole batch) and answers `409 Conflict` when a `perence-sha256:` reference is not cached,
+    /// or is sent by a request that may not read caches, so the client resends those bytes.
     async fn probe_vision_cache(
         stream: &mut TcpStream,
         state: &AppState,
-        tenant: Option<String>,
+        admission: &EngineAdmission,
         inputs: &[VisionImageInput],
     ) -> std::io::Result<VisionProbe> {
-        if inputs.is_empty() {
-            return Ok(VisionProbe::Ready(Vec::new()));
+        let probe = probe_vision_index(
+            &state.vision_index.read().expect("vision index lock"),
+            admission.tenant_id(),
+            inputs,
+            admission.cache_read,
+            Instant::now(),
+        );
+        match probe {
+            Ok(cached) => Ok(VisionProbe::Ready(cached)),
+            Err(missing) => {
+                let resp = format_vision_cache_miss_response(&missing);
+                stream.write_all(resp.as_bytes()).await?;
+                stream.flush().await?;
+                Ok(VisionProbe::Answered)
+            }
         }
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let job = GpuJob::CheckVisionHashes {
-            tenant,
-            hashes: inputs.iter().map(VisionImageInput::sha256).collect(),
-            reply_tx,
+    }
+
+    /// Records images a turn or prewarm just cached. Only images the index did not know are
+    /// recorded, with this request's TTL, so an entry never outlives the engine's own copy
+    /// (L3 lookups do not extend an entry's lifetime).
+    fn record_vision_index(
+        state: &AppState,
+        admission: &EngineAdmission,
+        fresh: &[([u8; 32], VisionGrid)],
+    ) {
+        let Some(ttl) = admission.cache_ttl() else {
+            return;
         };
-        let cached = match state.job_tx.send(job).await {
-            Ok(()) => reply_rx.await.ok(),
-            Err(_) => None,
-        };
-        let Some(cached) = cached else {
-            write_error_json(
-                stream,
-                503,
-                "Service Unavailable",
-                "GPU worker is not accepting requests",
-            )
-            .await?;
-            return Ok(VisionProbe::Answered);
-        };
-        let hit_flags: Vec<bool> = cached.iter().map(Option::is_some).collect();
-        let missing = missing_hash_refs(inputs, &hit_flags);
-        if !missing.is_empty() {
-            let resp = format_vision_cache_miss_response(&missing);
-            stream.write_all(resp.as_bytes()).await?;
-            stream.flush().await?;
-            return Ok(VisionProbe::Answered);
+        if fresh.is_empty() {
+            return;
         }
-        Ok(VisionProbe::Ready(cached))
+        let expires_at = Instant::now() + ttl;
+        let mut index = state.vision_index.write().expect("vision index lock");
+        for (sha, grid) in fresh {
+            index.insert(admission.tenant_id(), *sha, *grid, admission.run_id(), expires_at);
+        }
+    }
+
+    /// Closes the blind run once its final turn has finished, shredding its erase secrets.
+    fn close_final_blind_run(state: &AppState, admission: &EngineAdmission) {
+        let closed = state
+            .blind_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_run_after_final_turn(
+                admission.contract.as_ref(),
+                admission.cache_key.as_ref(),
+                admission.final_turn,
+            );
+        if closed {
+            info!("closed blind cache run after its final turn");
+        }
+    }
+
+    /// What the HTTP task waits for between writes.
+    enum Next {
+        Event(StreamEvent),
+        /// The GPU worker dropped the job's channel.
+        WorkerGone,
+        /// The client closed its socket; the caller returns, raising the job's stop flag.
+        ClientGone,
+    }
+
+    /// The next GPU event, watching the socket meanwhile so a client that leaves while its job
+    /// is still queued raises the stop flag and the GPU worker drops the job unstarted.
+    /// `watch_peer` turns off once the client sends unexpected bytes, so `peek` cannot spin.
+    async fn next_event(
+        stream: &TcpStream,
+        event_rx: &mut mpsc::UnboundedReceiver<StreamEvent>,
+        watch_peer: &mut bool,
+    ) -> Next {
+        loop {
+            let mut probe = [0u8; 1];
+            tokio::select! {
+                ev = event_rx.recv() => return ev.map_or(Next::WorkerGone, Next::Event),
+                peeked = stream.peek(&mut probe), if *watch_peer => match peeked {
+                    Ok(0) | Err(_) => return Next::ClientGone,
+                    Ok(_) => *watch_peer = false,
+                },
+            }
+        }
     }
 
     /// Builds per-image [`PreprocessedImage`]s: cached images (whether sent as bytes or as
@@ -2508,6 +3131,25 @@ mod live_server {
             .collect()
     }
 
+    /// [`EngineAdmission`] for a request, checking deleted runs against the tombstones.
+    fn admit_request(
+        state: &AppState,
+        envelope: qwen4_server::tool_routing::RequestEnvelope,
+        req_headers: &HashMap<String, String>,
+    ) -> EngineAdmission {
+        EngineAdmission::new(
+            envelope,
+            req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            |tenant, run_id| {
+                state
+                    .run_tombstones
+                    .read()
+                    .expect("run tombstone lock")
+                    .contains(tenant, run_id, Instant::now())
+            },
+        )
+    }
+
     async fn handle_chat_completions(
         stream: &mut TcpStream,
         state: &Arc<AppState>,
@@ -2530,8 +3172,10 @@ mod live_server {
         }
 
         let header_pairs = || req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        // Privacy first: ZDR, cache-write and a malformed cache key are known before any tool
+        // resolution or cache probe, and hold even when no PERENCE tool resolves.
+        let admission = admit_request(state, parse_request_envelope(header_pairs(), body), req_headers);
         let tool_hint = req.resolve_tool_hint(header_pairs());
-        let contract = parse_request_contract(header_pairs(), body);
         let json_lookahead = req.json_schema_lookahead();
 
         let stream_mode = req.stream;
@@ -2606,12 +3250,12 @@ mod live_server {
         };
 
         let t_probe = Instant::now();
-        let tenant = contract.as_ref().and_then(|c| c.tenant_id.clone());
-        let cached = match probe_vision_cache(stream, state, tenant, &vision_inputs).await? {
+        let cached = match probe_vision_cache(stream, state, &admission, &vision_inputs).await? {
             VisionProbe::Ready(cached) => cached,
             VisionProbe::Answered => return Ok(()),
         };
         let probe_us = t_probe.elapsed().as_micros() as u64;
+        let index_misses: Vec<bool> = cached.iter().map(Option::is_none).collect();
 
         let max_image_pixels = state.max_image_pixels;
         let max_seq_len = state.max_seq_len;
@@ -2638,6 +3282,13 @@ mod live_server {
                 .iter()
                 .map(|v| VisionImageInput::HashRef(v.sha256()))
                 .collect();
+            let fresh_grids: Vec<([u8; 32], VisionGrid)> = vision_inputs
+                .iter()
+                .zip(&grids)
+                .zip(&index_misses)
+                .filter(|(_, miss)| **miss)
+                .map(|((v, grid), _)| (v.sha256(), *grid))
+                .collect();
             Ok((
                 GenerateInput {
                     prompt_tokens: tokens,
@@ -2651,13 +3302,14 @@ mod live_server {
                     json_lookahead,
                 },
                 image_hashes,
+                fresh_grids,
                 encoded.effective_effort,
                 t_decode.elapsed().as_micros() as u64,
             ))
         })
         .await;
 
-        let (gen_input, image_hashes, effective_effort, decode_us) = match prepared {
+        let (gen_input, image_hashes, fresh_grids, effective_effort, decode_us) = match prepared {
             Ok(Ok(v)) => v,
             Ok(Err(err)) => {
                 write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
@@ -2697,14 +3349,21 @@ mod live_server {
         let job = GpuJob::Generate(Box::new(GenerateJob {
             input: gen_input,
             ext: GenerateRequestExt {
-                contract,
+                contract: admission.contract.clone(),
                 tools_json,
-                vision_inputs: (!image_hashes.is_empty()).then_some(image_hashes),
+                // Without cache reads the engine gets no image hashes, so it neither looks up
+                // nor stores L3 embeddings for them.
+                vision_inputs: (!image_hashes.is_empty() && admission.cache_read)
+                    .then_some(image_hashes),
                 request_id: Some(completion_id.clone()),
+                blind_cache_key: admission.cache_key.clone(),
+                cache_turn: admission.cache_turn,
+                final_turn: admission.final_turn,
             },
             enqueued_at: Instant::now(),
             event_tx,
             stop_flag: Arc::clone(&stop_flag),
+            interactive: admission.interactive,
         }));
         // Turn telemetry is exported here, once the HTTP task knows the final `finish_reason`.
         let export_telemetry =
@@ -2755,7 +3414,13 @@ mod live_server {
             write_sse_chunked(stream, &role_chunk).await?;
 
             let mut next_tool_idx = 0usize;
-            while let Some(ev) = event_rx.recv().await {
+            let mut watch_peer = true;
+            loop {
+                let ev = match next_event(stream, &mut event_rx, &mut watch_peer).await {
+                    Next::Event(ev) => ev,
+                    Next::WorkerGone => break,
+                    Next::ClientGone => return Ok(()),
+                };
                 let (parsed, finished) = match ev {
                     StreamEvent::Token(tok_id) => {
                         let (parsed, hit_stop) = consumer.push_token(tok_id);
@@ -2834,6 +3499,8 @@ mod live_server {
                 }
                 if let Some((finish_reason, summary, queue_wait_us)) = finished {
                     export_telemetry(finish_reason, &summary, queue_wait_us);
+                    record_vision_index(state, &admission, &fresh_grids);
+                    close_final_blind_run(state, &admission);
                     let finish_chunk = StreamChunkPayload {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -2878,7 +3545,13 @@ mod live_server {
             let mut finish_reason = "stop";
             let mut summary = Box::<GenerateSummary>::default();
 
-            while let Some(ev) = event_rx.recv().await {
+            let mut watch_peer = true;
+            loop {
+                let ev = match next_event(stream, &mut event_rx, &mut watch_peer).await {
+                    Next::Event(ev) => ev,
+                    Next::WorkerGone => break,
+                    Next::ClientGone => return Ok(()),
+                };
                 let (parsed, done) = match ev {
                     StreamEvent::Token(tok_id) => {
                         let (parsed, hit_stop) = consumer.push_token(tok_id);
@@ -2893,6 +3566,8 @@ mod live_server {
                     } => {
                         let (tail, fr) = consumer.finish(s.finish_reason);
                         export_telemetry(fr, &s, queue_wait_us);
+                        record_vision_index(state, &admission, &fresh_grids);
+                        close_final_blind_run(state, &admission);
                         finish_reason = fr;
                         summary = s;
                         prep_timing.queue_wait_us = queue_wait_us;
@@ -2988,7 +3663,12 @@ mod live_server {
             .await?;
             return Ok(());
         }
-        let contract = req.contract(req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let envelope = req.envelope(req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if let Err(rejection) = check_prewarm_privacy(&req, &envelope, state.allow_live_l1_bake) {
+            let body = error_body(rejection.message, Some(rejection.code));
+            return write_json_response(stream, rejection.status, rejection.reason, &body).await;
+        }
+        let admission = admit_request(state, envelope, req_headers);
 
         let tok = Arc::clone(&state.tokenizer);
         let rendered = tokio::task::spawn_blocking(move || {
@@ -3038,8 +3718,7 @@ mod live_server {
             }
         };
 
-        let tenant = contract.as_ref().and_then(|c| c.tenant_id.clone());
-        let cached = match probe_vision_cache(stream, state, tenant, &inputs).await? {
+        let cached = match probe_vision_cache(stream, state, &admission, &inputs).await? {
             VisionProbe::Ready(cached) => cached,
             VisionProbe::Answered => return Ok(()),
         };
@@ -3077,9 +3756,13 @@ mod live_server {
             }
         };
 
+        let encoded_grids: Vec<([u8; 32], VisionGrid)> = images
+            .iter()
+            .map(|(sha, img)| (*sha, img.grid_thw))
+            .collect();
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = GpuJob::Prewarm {
-            contract: contract.map(Box::new),
+            contract: admission.contract.clone().map(Box::new),
             images,
             bake_l1_tokens,
             reply_tx,
@@ -3090,6 +3773,11 @@ mod live_server {
         };
         match reply {
             Some(Ok(stats)) => {
+                // Index only a prewarm that stored every image it encoded, so no entry claims
+                // an embedding the engine dropped.
+                if stats.images_already_cached == 0 && stats.images_stored == encoded_grids.len() {
+                    record_vision_index(state, &admission, &encoded_grids);
+                }
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let body = prewarm_response_json(&stats, server_hits, elapsed_ms).to_string();
                 write_json_response(stream, 200, "OK", &body).await?;
@@ -3150,14 +3838,7 @@ mod live_server {
         reason: &str,
         message: &str,
     ) -> std::io::Result<()> {
-        let body = serde_json::json!({
-            "error": {
-                "message": message,
-                "type": "invalid_request_error",
-            }
-        })
-        .to_string();
-        write_json_response(stream, status, reason, &body).await
+        write_json_response(stream, status, reason, &error_body(message, None)).await
     }
 
     async fn write_json_response(
@@ -3176,15 +3857,7 @@ mod live_server {
         extra_headers: &str,
         body: &str,
     ) -> std::io::Result<()> {
-        let header = format!(
-            "HTTP/1.1 {status} {reason}\r\n\
-             Content-Type: application/json\r\n\
-             Content-Length: {}\r\n\
-             {extra_headers}\
-             {CORS_HEADERS}\
-             Connection: close\r\n\r\n",
-            body.len()
-        );
+        let header = format_json_response_head(status, reason, extra_headers, body.len());
         stream.write_all(header.as_bytes()).await?;
         stream.write_all(body.as_bytes()).await?;
         stream.flush().await
@@ -4433,7 +5106,7 @@ mod tests {
             ("x-perence-priority", "interactive"),
         ];
         let contract =
-            crate::protocol::parse_request_contract(headers, body).expect("contract from headers");
+            crate::protocol::parse_request_envelope(headers, body).contract.expect("contract from headers");
         assert_eq!(contract.tool, ToolId::Planner);
         assert_eq!(contract.release, "2.0.0");
         assert_eq!(contract.run_id.as_deref(), Some("run-42"));
@@ -4457,22 +5130,23 @@ mod tests {
                 {"role": "user", "content": "check"}
             ]
         }"#;
-        let zdr = crate::protocol::parse_request_contract([], zdr_body).expect("system prompt");
+        let zdr = crate::protocol::parse_request_envelope([], zdr_body).contract.expect("system prompt");
         assert_eq!(zdr.tool, ToolId::Reviewer);
         assert!(zdr.zdr);
         assert_eq!(zdr.cache_ttl_secs, 0);
 
         let ttl_body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
-        let ttl = crate::protocol::parse_request_contract(
+        let ttl = crate::protocol::parse_request_envelope(
             [
                 ("x-perence-tool", "planner"),
                 ("x-perence-cache-ttl-sec", "7200"),
             ],
             ttl_body,
         )
+        .contract
         .expect("ttl header");
         assert_eq!(ttl.cache_ttl_secs, 7200);
-        let zdr_hdr = crate::protocol::parse_request_contract(
+        let zdr_hdr = crate::protocol::parse_request_envelope(
             [
                 ("x-perence-tool", "planner"),
                 ("x-perence-cache-ttl-sec", "7200"),
@@ -4480,12 +5154,13 @@ mod tests {
             ],
             ttl_body,
         )
+        .contract
         .expect("zdr header");
         assert!(zdr_hdr.zdr);
         assert_eq!(zdr_hdr.cache_ttl_secs, 0);
 
-        assert!(crate::protocol::parse_request_contract([], ttl_body).is_none());
-        assert!(crate::protocol::parse_request_contract([], b"not json").is_none());
+        assert!(crate::protocol::parse_request_envelope([], ttl_body).contract.is_none());
+        assert!(crate::protocol::parse_request_envelope([], b"not json").contract.is_none());
     }
 
     #[test]
@@ -4556,7 +5231,7 @@ mod tests {
         let req: crate::protocol::PrewarmRequest =
             serde_json::from_slice(raw).expect("parse prewarm body");
         assert_eq!(req.images.len(), 1);
-        let contract = req.contract([]).expect("contract from body");
+        let contract = req.envelope([]).contract.expect("contract from body");
         assert_eq!(contract.tool, ToolId::Planner);
         assert_eq!(contract.release, "2.0.0");
         assert_eq!(contract.tenant_id.as_deref(), Some("acme"));
@@ -4565,20 +5240,21 @@ mod tests {
 
         // HTTP headers win over body fields.
         let overridden = req
-            .contract([("x-perence-tenant-id", "globex")])
+            .envelope([("x-perence-tenant-id", "globex")])
+            .contract
             .expect("header override");
         assert_eq!(overridden.tenant_id.as_deref(), Some("globex"));
 
         let zdr_req: crate::protocol::PrewarmRequest =
             serde_json::from_slice(br#"{"tool": "reviewer", "zdr": true, "cache_ttl_secs": 600}"#)
                 .expect("parse zdr prewarm");
-        let zdr = zdr_req.contract([]).expect("zdr contract");
+        let zdr = zdr_req.envelope([]).contract.expect("zdr contract");
         assert!(zdr.zdr);
         assert_eq!(zdr.cache_ttl_secs, 0);
 
         let anon: crate::protocol::PrewarmRequest =
             serde_json::from_slice(b"{}").expect("empty prewarm body");
-        assert!(anon.contract([]).is_none());
+        assert!(anon.envelope([]).contract.is_none());
 
         let stats = PrewarmStats {
             tool_state_ready: true,
@@ -5133,5 +5809,469 @@ mod tests {
         assert!(ph.patches_f32.is_empty());
         assert!(ph.rope_cos.is_empty());
         assert!(ph.rope_sin.is_empty());
+    }
+
+    const VALID_CACHE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn admit(
+        headers: &[(&str, &str)],
+        body: &[u8],
+        deleted: bool,
+    ) -> crate::protocol::EngineAdmission {
+        let envelope = crate::protocol::parse_request_envelope(headers.iter().copied(), body);
+        crate::protocol::EngineAdmission::new(envelope, headers.iter().copied(), |_, _| deleted)
+    }
+
+    #[test]
+    fn track_s_zdr_without_a_tool_still_reaches_the_engine_as_zdr() {
+        use qwen4_server::tool_routing::RequestPriority;
+
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let a = admit(&[("x-perence-zdr", "true"), ("x-perence-tenant-id", "acme")], body, false);
+        assert!(!a.cache_read && !a.cache_write);
+        let c = a.contract.expect("ZDR forces an engine contract even without a PERENCE tool");
+        assert!(c.zdr);
+        assert_eq!(c.cache_ttl_secs, 0);
+        assert_eq!(c.tenant_id.as_deref(), Some("acme"));
+        let a = admit(&[("x-perence-zdr", "true"), ("x-perence-tenant-id", "acme")], body, false);
+        assert_eq!(a.tenant_id(), Some("acme"));
+        assert_eq!(a.cache_ttl(), None, "ZDR caches nothing");
+        // No tool means no priority class; the engine keeps treating it as interactive.
+        assert_eq!(c.priority, RequestPriority::Interactive);
+
+        // `store: false` is ZDR too.
+        let a = admit(&[], br#"{"store": false, "messages": []}"#, false);
+        assert!(a.contract.expect("store:false contract").zdr);
+    }
+
+    #[test]
+    fn track_s_malformed_cache_key_fails_closed_like_zdr() {
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let a = admit(
+            &[("x-perence-tool", "planner"), ("x-perence-cache-key", "not-base64")],
+            body,
+            false,
+        );
+        assert!(!a.cache_read && !a.cache_write);
+        let c = a.contract.expect("planner contract");
+        assert!(c.zdr);
+        assert_eq!(c.cache_ttl_secs, 0);
+
+        let ok = admit(
+            &[("x-perence-tool", "planner"), ("x-perence-cache-key", VALID_CACHE_KEY)],
+            body,
+            false,
+        );
+        assert!(ok.cache_read && ok.cache_write);
+        assert!(!ok.contract.expect("planner contract").zdr);
+    }
+
+    #[test]
+    fn track_s_final_turn_and_cache_write_false_keep_reads_but_stop_writes() {
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        for header in [("x-perence-final-turn", "true"), ("x-perence-cache-write", "false")] {
+            let a = admit(&[("x-perence-tool", "planner"), header], body, false);
+            assert!(a.cache_read, "{header:?} still reads");
+            assert!(!a.cache_write, "{header:?} must not write");
+            let c = a.contract.expect("planner contract");
+            assert!(!c.zdr, "{header:?} is not ZDR");
+            assert_eq!(c.cache_ttl_secs, 0, "{header:?} writes nothing");
+        }
+        // Without a tool the engine would retain L3 vision embeddings for `None`, so a
+        // write-suppressing request always carries a TTL-0 contract.
+        let a = admit(&[("x-perence-final-turn", "true")], body, false);
+        let c = a.contract.expect("write suppression forces an engine contract");
+        assert!(!c.zdr);
+        assert_eq!(c.cache_ttl_secs, 0);
+    }
+
+    #[test]
+    fn track_s_cache_ttl_is_capped_at_the_ephemeral_maximum() {
+        use qwen4_server::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS;
+
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let a = admit(
+            &[("x-perence-tool", "planner"), ("x-perence-cache-ttl-sec", "7200")],
+            body,
+            false,
+        );
+        assert_eq!(a.contract.expect("planner").cache_ttl_secs, MAX_EPHEMERAL_CACHE_TTL_SECS);
+        let a = admit(
+            &[
+                ("x-perence-tool", "planner"),
+                ("x-perence-cache-ttl-sec", "60"),
+                ("x-perence-tenant-id", "acme"),
+                ("x-perence-run-id", "run-9"),
+            ],
+            body,
+            false,
+        );
+        assert_eq!(a.cache_ttl(), Some(std::time::Duration::from_secs(60)));
+        assert_eq!((a.tenant_id(), a.run_id()), (Some("acme"), Some("run-9")));
+        assert_eq!(a.contract.expect("planner").cache_ttl_secs, 60);
+        // A plain request keeps the engine's no-contract path, cached at most the maximum.
+        let plain = admit(&[], body, false);
+        assert_eq!(
+            plain.cache_ttl(),
+            Some(std::time::Duration::from_secs(MAX_EPHEMERAL_CACHE_TTL_SECS))
+        );
+        assert_eq!((plain.tenant_id(), plain.run_id()), (None, None));
+        assert!(plain.contract.is_none());
+        assert!(plain.cache_read && plain.cache_write);
+    }
+
+    #[test]
+    fn track_s_deleted_run_is_served_as_zdr() {
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let headers = [
+            ("x-perence-tool", "planner"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "run-1"),
+        ];
+        let envelope = crate::protocol::parse_request_envelope(headers, body);
+        let mut seen = None;
+        let a = crate::protocol::EngineAdmission::new(envelope, headers, |t, r| {
+            seen = Some((t.to_string(), r.to_string()));
+            true
+        });
+        assert_eq!(seen, Some(("acme".to_string(), "run-1".to_string())));
+        assert!(!a.cache_read && !a.cache_write);
+        assert!(a.contract.expect("planner").zdr);
+    }
+
+    #[test]
+    fn track_s_interactive_lane_follows_header_then_tool_default() {
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        assert!(admit(&[("x-perence-tool", "chat-assistant")], body, false).interactive);
+        assert!(!admit(&[("x-perence-tool", "planner")], body, false).interactive);
+        assert!(
+            admit(&[("x-perence-tool", "planner"), ("x-perence-priority", "interactive")], body, false)
+                .interactive
+        );
+        assert!(
+            !admit(&[("x-perence-tool", "chat-assistant"), ("x-perence-priority", "background")], body, false)
+                .interactive
+        );
+        assert!(admit(&[("x-perence-priority", "interactive")], body, false).interactive);
+        assert!(!admit(&[], body, false).interactive);
+    }
+
+    #[test]
+    fn track_s_vision_index_hits_scoped_expires_and_prunes_by_run() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let ttl = Duration::from_secs(300);
+        let mut idx = crate::protocol::VisionHashIndex::default();
+        let a = [1u8; 32];
+        let b = [2u8; 32];
+        idx.insert(Some("acme"), a, (1, 28, 28), Some("run-1"), now + ttl);
+        idx.insert(Some("acme"), b, (1, 14, 14), Some("run-2"), now + ttl);
+        assert_eq!(idx.lookup(Some("acme"), &a, now), Some((1, 28, 28)));
+        // Tenant scoping: another tenant (or the anonymous scope) never sees acme's images.
+        assert_eq!(idx.lookup(Some("globex"), &a, now), None);
+        assert_eq!(idx.lookup(None, &a, now), None);
+        // Expired entries miss and are pruned.
+        assert_eq!(idx.lookup(Some("acme"), &a, now + ttl), None);
+        assert_eq!(idx.remove_run("acme", "run-1"), 1);
+        assert_eq!(idx.lookup(Some("acme"), &a, now), None);
+        assert_eq!(idx.lookup(Some("acme"), &b, now), Some((1, 14, 14)));
+        assert_eq!(idx.remove_run("globex", "run-2"), 0);
+        assert_eq!(idx.prune_expired(now + ttl), 1);
+        assert_eq!(idx.prune_expired(now + ttl), 0);
+    }
+
+    #[test]
+    fn track_s_vision_probe_never_reads_the_index_without_cache_read() {
+        use qwen4_server::qwen4_vision::VisionImageInput;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut idx = crate::protocol::VisionHashIndex::default();
+        let hit = [7u8; 32];
+        let cold = [8u8; 32];
+        idx.insert(Some("acme"), hit, (1, 28, 28), None, now + Duration::from_secs(60));
+        let inputs = vec![
+            VisionImageInput::HashRef(hit),
+            VisionImageInput::Bytes {
+                sha256: cold,
+                bytes: vec![1, 2, 3],
+            },
+        ];
+        assert_eq!(
+            crate::protocol::probe_vision_index(&idx, Some("acme"), &inputs, true, now),
+            Ok(vec![Some((1, 28, 28)), None])
+        );
+        // ZDR: the cached hash ref is rejected so the client resends raw bytes.
+        assert_eq!(
+            crate::protocol::probe_vision_index(&idx, Some("acme"), &inputs, false, now),
+            Err(vec![hit])
+        );
+        // An uncached hash ref is a miss the client must resend.
+        assert_eq!(
+            crate::protocol::probe_vision_index(&idx, Some("globex"), &inputs, true, now),
+            Err(vec![hit])
+        );
+    }
+
+    #[test]
+    fn track_s_run_tombstones_expire_after_the_ephemeral_maximum() {
+        use qwen4_server::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut t = crate::protocol::RunTombstones::default();
+        t.insert("acme", "run-1", now);
+        assert!(t.contains("acme", "run-1", now));
+        assert!(!t.contains("globex", "run-1", now));
+        assert!(!t.contains("acme", "run-2", now));
+        let later = now + Duration::from_secs(MAX_EPHEMERAL_CACHE_TTL_SECS);
+        assert!(!t.contains("acme", "run-1", later));
+        assert_eq!(t.prune_expired(later), 1);
+    }
+
+    #[test]
+    fn track_s_delete_run_path_percent_decodes_like_perence_raw_bench() {
+        use crate::protocol::parse_cache_run_path;
+
+        assert_eq!(parse_cache_run_path("/v1/chat/completions"), None);
+        assert_eq!(parse_cache_run_path("/v1/cache/run/run-1"), Some(Ok("run-1".to_string())));
+        assert_eq!(
+            parse_cache_run_path("/v1/cache/run/run%2D1%20a%2Fb%3A%E2%9C%93"),
+            Some(Ok("run-1 a/b:\u{2713}".to_string()))
+        );
+        assert_eq!(parse_cache_run_path("/v1/cache/run/r1?x=1"), Some(Ok("r1".to_string())));
+        assert!(matches!(parse_cache_run_path("/v1/cache/run/"), Some(Err(_))));
+        assert!(matches!(parse_cache_run_path("/v1/cache/run/a%2"), Some(Err(_))));
+        assert!(matches!(parse_cache_run_path("/v1/cache/run/a%zz"), Some(Err(_))));
+        assert!(matches!(parse_cache_run_path("/v1/cache/run/%FF"), Some(Err(_))));
+        assert!(matches!(parse_cache_run_path("/v1/cache/run/a/b"), Some(Err(_))));
+    }
+
+    #[test]
+    fn track_s_responses_are_no_store_and_cors_allows_privacy_headers() {
+        use crate::protocol::{
+            CORS_HEADERS, format_json_response_head, format_no_content_response,
+            format_sse_response_headers, format_vision_cache_miss_response,
+        };
+
+        let sse = format_sse_response_headers();
+        assert!(sse.contains("Cache-Control: no-store\r\n"));
+        assert!(!sse.contains("no-cache"));
+        assert!(format_vision_cache_miss_response(&[]).contains("Cache-Control: no-store\r\n"));
+        let head = format_json_response_head(400, "Bad Request", "x-a: 1\r\n", 7);
+        assert!(head.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(head.contains("Cache-Control: no-store\r\n"));
+        assert!(head.contains("Content-Length: 7\r\n"));
+        assert!(head.contains("x-a: 1\r\n"));
+        assert!(head.ends_with("\r\n\r\n"));
+        let gone = format_no_content_response();
+        assert!(gone.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(gone.contains("Cache-Control: no-store\r\n"));
+        assert!(gone.contains("Content-Length: 0\r\n"));
+        for h in [
+            "x-perence-cache-write",
+            "x-perence-final-turn",
+            "x-perence-cache-key",
+            "x-perence-cache-turn",
+            "x-perence-priority",
+        ] {
+            assert!(CORS_HEADERS.contains(h), "CORS must allow {h}");
+        }
+        assert!(CORS_HEADERS.contains("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS"));
+    }
+
+    #[test]
+    fn track_s_privacy_error_body_names_the_code() {
+        let body = crate::protocol::error_body("ZDR forbids prewarm", Some("invalid_privacy_contract"));
+        let v: serde_json::Value = serde_json::from_str(&body).expect("error JSON");
+        assert_eq!(v["error"]["code"], "invalid_privacy_contract");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["message"], "ZDR forbids prewarm");
+        let plain: serde_json::Value =
+            serde_json::from_str(&crate::protocol::error_body("x", None)).expect("error JSON");
+        assert!(plain["error"].get("code").is_none());
+    }
+
+    #[test]
+    fn track_s_prewarm_rejects_zdr_and_gates_live_l1_bake() {
+        use crate::protocol::{PrewarmRequest, check_prewarm_privacy, parse_allow_live_l1_bake};
+
+        let parse = |raw: serde_json::Value| -> PrewarmRequest {
+            serde_json::from_value(raw).expect("prewarm body")
+        };
+        let gate = |req: &PrewarmRequest, headers: &[(&str, &str)], allow: Option<bool>| {
+            check_prewarm_privacy(req, &req.envelope(headers.iter().copied()), allow)
+                .map_err(|r| (r.status, r.code))
+        };
+
+        let zdr = parse(serde_json::json!({"tool": "planner", "zdr": true}));
+        assert_eq!(gate(&zdr, &[], Some(true)), Err((400, "invalid_privacy_contract")));
+        let planner = parse(serde_json::json!({"tool": "planner"}));
+        assert_eq!(gate(&planner, &[("x-perence-zdr", "1")], None), Err((400, "invalid_privacy_contract")));
+        assert_eq!(
+            gate(&planner, &[("x-perence-cache-key", "bad")], None),
+            Err((400, "invalid_privacy_contract"))
+        );
+        assert_eq!(gate(&planner, &[("x-perence-cache-write", "false")], None), Ok(()));
+        // A zero TTL means no cache access at all in the privacy policy.
+        assert_eq!(
+            gate(&planner, &[("x-perence-cache-ttl-sec", "0")], None),
+            Err((400, "invalid_privacy_contract"))
+        );
+        assert_eq!(gate(&planner, &[], None), Ok(()));
+
+        let bake = |tool: &str| {
+            parse(serde_json::json!({
+                "tool": tool,
+                "bake_l1": true,
+                "messages": [{"role": "system", "content": "x"}]
+            }))
+        };
+        // Unset: only recognised PERENCE production tools may bake live.
+        assert_eq!(gate(&bake("planner"), &[], None), Ok(()));
+        assert_eq!(gate(&bake("my-own-tool"), &[], None), Err((403, "live_l1_bake_disabled")));
+        assert_eq!(gate(&bake("my-own-tool"), &[], Some(true)), Ok(()));
+        assert_eq!(gate(&bake("planner"), &[], Some(false)), Err((403, "live_l1_bake_disabled")));
+        assert_eq!(
+            gate(&bake("planner"), &[("x-perence-final-turn", "true")], Some(true)),
+            Err((403, "live_l1_bake_disabled"))
+        );
+        let no_tool = parse(serde_json::json!({"bake_l1": true, "messages": [{"role": "system", "content": "x"}]}));
+        assert_eq!(gate(&no_tool, &[], Some(true)), Err((403, "live_l1_bake_disabled")));
+
+        assert_eq!(parse_allow_live_l1_bake(None), None);
+        assert_eq!(parse_allow_live_l1_bake(Some("1")), Some(true));
+        assert_eq!(parse_allow_live_l1_bake(Some("TRUE")), Some(true));
+        assert_eq!(parse_allow_live_l1_bake(Some("0")), Some(false));
+        assert_eq!(parse_allow_live_l1_bake(Some("false")), Some(false));
+        assert_eq!(parse_allow_live_l1_bake(Some("maybe")), None);
+    }
+
+    #[test]
+    fn track_s_priority_lanes_put_interactive_first_and_drop_cancelled_jobs() {
+        let mut lanes = crate::protocol::PriorityLanes::default();
+        lanes.push(("summary", false), false);
+        lanes.push(("planner", false), false);
+        lanes.push(("ask-gone", true), true);
+        lanes.push(("ask", false), true);
+        lanes.push(("control", false), false);
+        let cancelled = |j: &(&str, bool)| j.1;
+        let any = |_: &(&str, bool)| true;
+        assert_eq!(lanes.pop_next(cancelled, any), Some(("ask", false)));
+        // Admission filter: skip a control job without losing it.
+        assert_eq!(
+            lanes.pop_next(cancelled, |j: &(&str, bool)| j.0 == "planner"),
+            Some(("planner", false))
+        );
+        assert_eq!(lanes.pop_next(cancelled, any), Some(("summary", false)));
+        assert_eq!(lanes.pop_next(cancelled, any), Some(("control", false)));
+        assert_eq!(lanes.pop_next(cancelled, any), None);
+    }
+
+    const TRACK_G_HEADERS: [(&str, &str); 4] = [
+        ("x-perence-tool", "planner"),
+        ("x-perence-tenant-id", "acme"),
+        ("x-perence-run-id", "run-9"),
+        ("x-perence-cache-key", VALID_CACHE_KEY),
+    ];
+    const TRACK_G_BODY: &[u8] = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+
+    fn track_g_headers(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        TRACK_G_HEADERS.iter().chain(extra).copied().collect()
+    }
+
+    #[test]
+    fn track_g_admission_threads_blind_key_turn_and_final_turn() {
+        let a = admit(&track_g_headers(&[("x-perence-cache-turn", "3")]), TRACK_G_BODY, false);
+        assert!(a.cache_key.is_some());
+        assert_eq!(a.cache_turn, Some(3));
+        assert!(!a.final_turn);
+
+        let last = admit(&track_g_headers(&[("x-perence-final-turn", "true")]), TRACK_G_BODY, false);
+        assert!(last.final_turn && last.cache_read && !last.cache_write);
+        assert!(last.cache_key.is_some(), "the final turn may still read its blind checkpoint");
+
+        // No cache access means no key reaches the engine: ZDR, a deleted run, or no header.
+        let zdr = admit(&track_g_headers(&[("x-perence-zdr", "true")]), TRACK_G_BODY, false);
+        assert!(zdr.cache_key.is_none());
+        assert!(admit(&TRACK_G_HEADERS, TRACK_G_BODY, true).cache_key.is_none());
+        assert!(admit(&TRACK_G_HEADERS[..3], TRACK_G_BODY, false).cache_key.is_none());
+    }
+
+    #[test]
+    fn track_g_delete_run_shreds_blind_run_evicts_checkpoints_and_answers_204_no_store() {
+        use crate::protocol::{
+            RunTombstones, VisionHashIndex, delete_run_caches_now, format_no_content_response,
+        };
+        use qwen4_server::gpu_engine::{
+            BlindPrefix, CheckpointEviction, EngineBlindCache, EngineSessionCaches,
+        };
+        use std::sync::{Arc, Mutex, RwLock};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        let a = admit(&TRACK_G_HEADERS, TRACK_G_BODY, false);
+        let contract = a.contract.clone().expect("planner contract");
+        let key = a.cache_key.clone().expect("blind key admitted");
+        let sessions = Arc::new(Mutex::new(
+            EngineSessionCaches::new(
+                qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
+                    ram_budget_bytes: 1 << 20,
+                    ssd_dir: None,
+                    max_ttl: Duration::from_secs(300),
+                },
+                1 << 20,
+                7,
+            )
+            .expect("caches"),
+        ));
+        let blind = Mutex::new(EngineBlindCache::new(1 << 20, 7));
+        let tokens: Vec<i32> = (0..8).collect();
+        let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        sessions
+            .lock()
+            .unwrap()
+            .save_checkpoint(&contract, &tokens, &[], &[], tokens.len(), b"plaintext")
+            .expect("save");
+        let prefix = BlindPrefix {
+            tokens: &tokens,
+            image_hashes: &[],
+            mrope_positions: &[],
+        };
+        blind
+            .lock()
+            .unwrap()
+            .seal_checkpoint(&key, &contract, None, prefix, b"sealed", now_unix)
+            .expect("seal");
+        let tombstones = RwLock::new(RunTombstones::default());
+        let vision = RwLock::new(VisionHashIndex::default());
+        let now = Instant::now();
+        vision.write().unwrap().insert(
+            Some("acme"),
+            [1; 32],
+            (1, 2, 2),
+            Some("run-9"),
+            now + Duration::from_secs(60),
+        );
+
+        let (deletion, vision_dropped) =
+            delete_run_caches_now(&tombstones, &vision, &blind, &sessions, "acme", "run-9", now);
+        assert!(deletion.blind_erased);
+        assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
+        assert_eq!(vision_dropped, 1);
+        let stats = blind.lock().unwrap().stats();
+        assert_eq!((stats.active_runs, stats.bytes, stats.deletes), (0, 0, 1));
+        assert_eq!(sessions.lock().unwrap().checkpoint_count(), 0);
+        assert!(tombstones.read().unwrap().contains("acme", "run-9", now));
+        assert!(
+            blind
+                .lock()
+                .unwrap()
+                .open_checkpoint(&key, &contract, None, prefix, now_unix)
+                .is_err()
+        );
+        let response = format_no_content_response();
+        assert!(response.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(response.contains("Cache-Control: no-store\r\n"));
     }
 }

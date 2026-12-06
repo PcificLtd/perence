@@ -1,0 +1,1324 @@
+//! Two-factor blind encrypted RAM cache for per-run state that must survive between turns
+//! without the server being able to read it while the client is away.
+//!
+//! Every sealed object needs two independent secrets to decrypt:
+//!
+//! 1. the client-held `client_key` (sent per request in `x-perence-cache-key`), which this cache
+//!    never stores, indexes, or logs; only a salted HKDF confirmation tag of it is kept, and
+//! 2. a server-held random [`ObjectEraseSecret`] per sealed object, which lives only in RAM.
+//!
+//! Zeroizing the erase secrets (on [`EphemeralRunCache::delete_run`], expiry, or budget eviction)
+//! makes any retained ciphertext permanently undecryptable even to a holder of the client key,
+//! so deletion is a cryptographic erasure of 32 bytes per object rather than a memory scrub.
+//!
+//! Nothing here touches disk. Runs live at most [`MAX_RUN_TTL_SECS`] from creation, and a
+//! deleted run leaves a content-free tombstone until its original deadline so a late retry
+//! cannot recreate it.
+//!
+//! Time is passed in as unix seconds so tests can move it.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Range;
+
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Version bound into every chunk's AAD.
+pub const FORMAT_VERSION: u16 = 1;
+/// Plaintext bytes per AES-256-GCM chunk (256 KiB).
+pub const CHUNK_BYTES: usize = 256 * 1024;
+/// Hard ceiling on a run's lifetime, counted from its creation.
+pub const MAX_RUN_TTL_SECS: u64 = 300;
+/// Full AES-GCM authentication tag per chunk.
+pub const TAG_BYTES: usize = 16;
+/// Upper bound on every identifier (tenant, run, tool, release, object id).
+pub const MAX_FIELD_BYTES: usize = 1024;
+
+const CLIENT_SUBKEY_LABEL: &[u8] = b"perence-kv-v1";
+const OBJECT_KEY_LABEL: &[u8] = b"perence-object-v1";
+const CONFIRM_LABEL: &[u8] = b"perence-confirm-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ObjectKind {
+    KvSsmCheckpoint,
+    VisionEmbedding,
+    TenantStaticPrefix,
+}
+
+impl ObjectKind {
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::KvSsmCheckpoint => b"kv-ssm-checkpoint",
+            Self::VisionEmbedding => b"vision-embedding",
+            Self::TenantStaticPrefix => b"tenant-static-prefix",
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum BlindCacheError {
+    #[error("client cache key does not match this run")]
+    WrongKey,
+    #[error("tenant is not authorized for this run")]
+    UnauthorizedTenant,
+    #[error("run was deleted")]
+    RunClosed,
+    #[error("run has expired")]
+    RunExpired,
+    #[error("sealed object failed authentication")]
+    IntegrityFailure,
+    #[error("request manifest, tool, release, or object kind does not match the sealed run")]
+    ManifestMismatch,
+    #[error("turn {requested} is older than the run's latest turn {latest}")]
+    TurnRegression { requested: u64, latest: u64 },
+    #[error("no such run or object")]
+    NotFound,
+    #[error("invalid blind cache input: {0}")]
+    InvalidInput(String),
+    #[error("sealed object needs {needed} bytes but the cache budget is {max_bytes} bytes")]
+    OverBudget { needed: usize, max_bytes: usize },
+    #[error("operating system randomness is unavailable")]
+    RandomnessUnavailable,
+    #[error("secret memory protection unavailable: {0}")]
+    MemoryProtectionUnavailable(String),
+}
+
+/// What protection erase-secret pages get from the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryProtectionMode {
+    /// No `madvise` / `mlock` calls.
+    #[default]
+    Off,
+    /// Try `MADV_DONTDUMP` + `mlock`; carry on if the container forbids them.
+    BestEffort,
+    /// Refuse to seal unless both protections succeed.
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryProtectionStatus {
+    pub excluded_from_core_dumps: bool,
+    pub locked_in_ram: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EphemeralRunCacheConfig {
+    /// Budget for sealed ciphertext plus tags across all runs.
+    pub max_bytes: usize,
+    pub memory_protection: MemoryProtectionMode,
+}
+
+/// Identity and model binding shared by every object in a run.
+#[derive(Debug, Clone, Copy)]
+pub struct RunBinding<'a> {
+    pub tenant_id: &'a str,
+    pub run_id: &'a str,
+    pub tool: &'a str,
+    pub release: &'a str,
+    pub manifest_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SealRequest<'a> {
+    pub binding: RunBinding<'a>,
+    pub kind: ObjectKind,
+    pub object_id: &'a str,
+    /// Requested lifetime of the run if this seal creates it; clamped to [`MAX_RUN_TTL_SECS`],
+    /// and `0` stores nothing.
+    pub ttl_secs: u64,
+    pub turn: Option<u64>,
+    pub now_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpenRequest<'a> {
+    pub binding: RunBinding<'a>,
+    pub kind: ObjectKind,
+    pub object_id: &'a str,
+    pub turn: Option<u64>,
+    pub now_unix: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealOutcome {
+    Sealed {
+        generation: u64,
+        chunk_count: u32,
+        expires_at_unix: u64,
+    },
+    /// `ttl_secs == 0`: the client asked that nothing outlive the request.
+    SkippedZeroTtl,
+}
+
+/// Server-held second factor of one sealed object. Boxed so its address is stable for `mlock`.
+struct ObjectEraseSecret(Box<Zeroizing<[u8; 32]>>);
+
+impl fmt::Debug for ObjectEraseSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ObjectEraseSecret([REDACTED])")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObjectHeader {
+    format_version: u16,
+    tenant_id: String,
+    run_id: String,
+    tool: String,
+    release: String,
+    manifest_sha256: [u8; 32],
+    kind: ObjectKind,
+    object_id: String,
+    generation: u64,
+    expires_at_unix: u64,
+    total_len: u64,
+    chunk_count: u32,
+}
+
+#[derive(Debug, Clone)]
+struct SealedChunk {
+    ciphertext: Vec<u8>,
+    tag: [u8; TAG_BYTES],
+}
+
+#[derive(Debug, Clone)]
+struct SealedObject {
+    header: ObjectHeader,
+    salt: [u8; 32],
+    chunks: Vec<SealedChunk>,
+}
+
+#[derive(Debug)]
+struct StoredObject {
+    sealed: SealedObject,
+    erase_secret: ObjectEraseSecret,
+}
+
+#[derive(Debug)]
+struct RunState {
+    tenant_id: String,
+    tool: String,
+    release: String,
+    manifest_sha256: [u8; 32],
+    expires_at_unix: u64,
+    created_seq: u64,
+    confirm_salt: [u8; 32],
+    confirm_tag: [u8; 32],
+    latest_turn: Option<u64>,
+    next_generation: u64,
+    objects: HashMap<String, StoredObject>,
+    bytes: usize,
+}
+
+/// RAM-only, two-factor encrypted per-run cache. Wrap in a `Mutex` to share across tasks; every
+/// mutation takes `&mut self`, so `delete_run` is atomic with respect to seals and opens.
+#[derive(Debug)]
+pub struct EphemeralRunCache {
+    config: EphemeralRunCacheConfig,
+    runs: HashMap<String, RunState>,
+    /// `run_id -> original deadline`. Holds no tenant, key, or content.
+    tombstones: HashMap<String, u64>,
+    bytes_used: usize,
+    seq: u64,
+}
+
+impl EphemeralRunCache {
+    pub fn new(config: EphemeralRunCacheConfig) -> Self {
+        Self {
+            config,
+            runs: HashMap::new(),
+            tombstones: HashMap::new(),
+            bytes_used: 0,
+            seq: 0,
+        }
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.tombstones.len()
+    }
+
+    /// Encrypts `plaintext` under `client_key` and a fresh server erase secret, creating the run
+    /// on first use. Re-sealing an `object_id` replaces it with a new generation.
+    pub fn seal_object(
+        &mut self,
+        client_key: &[u8; 32],
+        req: SealRequest<'_>,
+        plaintext: &[u8],
+    ) -> Result<SealOutcome, BlindCacheError> {
+        validate_binding(&req.binding, req.object_id)?;
+        let ttl_secs = req.ttl_secs.min(MAX_RUN_TTL_SECS);
+        if ttl_secs == 0 {
+            return Ok(SealOutcome::SkippedZeroTtl);
+        }
+        let b = req.binding;
+        let now = req.now_unix;
+        if let Some(&deadline) = self.tombstones.get(b.run_id) {
+            if now < deadline {
+                return Err(BlindCacheError::RunClosed);
+            }
+            self.tombstones.remove(b.run_id);
+        }
+        if self
+            .runs
+            .get(b.run_id)
+            .is_some_and(|r| now >= r.expires_at_unix)
+        {
+            self.remove_run(b.run_id);
+        }
+
+        let new_run = match self.runs.get(b.run_id) {
+            Some(run) => {
+                run.authorize(client_key, &b, req.turn)?;
+                None
+            }
+            None => Some(RunState::create(client_key, &b, now, ttl_secs, self.seq)?),
+        };
+
+        let total_len = plaintext.len();
+        let chunk_count = chunk_count_for(total_len);
+        let chunk_count_u32 = u32::try_from(chunk_count)
+            .map_err(|_| BlindCacheError::InvalidInput("object too large".into()))?;
+        let needed = total_len + chunk_count * TAG_BYTES;
+        if needed > self.config.max_bytes {
+            return Err(BlindCacheError::OverBudget {
+                needed,
+                max_bytes: self.config.max_bytes,
+            });
+        }
+        let erase_secret = ObjectEraseSecret::generate(self.config.memory_protection)?;
+        let mut salt = [0u8; 32];
+        fill_random(&mut salt)?;
+
+        let freed = self
+            .runs
+            .get_mut(b.run_id)
+            .and_then(|run| run.remove_object(req.object_id))
+            .unwrap_or(0);
+        self.bytes_used -= freed;
+        while self.bytes_used + needed > self.config.max_bytes {
+            let Some(oldest) = self
+                .runs
+                .iter()
+                .filter(|(id, _)| id.as_str() != b.run_id)
+                .min_by_key(|(_, r)| r.created_seq)
+                .map(|(id, _)| id.clone())
+            else {
+                return Err(BlindCacheError::OverBudget {
+                    needed: self.bytes_used + needed,
+                    max_bytes: self.config.max_bytes,
+                });
+            };
+            self.remove_run(&oldest);
+        }
+
+        if let Some(run) = new_run {
+            self.seq += 1;
+            self.runs.insert(b.run_id.to_owned(), run);
+        }
+        let run = self
+            .runs
+            .get_mut(b.run_id)
+            .ok_or(BlindCacheError::NotFound)?;
+        let generation = run.next_generation;
+        run.next_generation += 1;
+        let header = ObjectHeader {
+            format_version: FORMAT_VERSION,
+            tenant_id: b.tenant_id.to_owned(),
+            run_id: b.run_id.to_owned(),
+            tool: b.tool.to_owned(),
+            release: b.release.to_owned(),
+            manifest_sha256: b.manifest_sha256,
+            kind: req.kind,
+            object_id: req.object_id.to_owned(),
+            generation,
+            expires_at_unix: run.expires_at_unix,
+            total_len: total_len as u64,
+            chunk_count: chunk_count_u32,
+        };
+        let sealed = seal_chunks(header, salt, client_key, erase_secret.expose(), plaintext)?;
+        let expires_at_unix = run.expires_at_unix;
+        run.objects.insert(
+            req.object_id.to_owned(),
+            StoredObject {
+                sealed,
+                erase_secret,
+            },
+        );
+        run.bytes += needed;
+        if let Some(turn) = req.turn {
+            run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
+        }
+        self.bytes_used += needed;
+        Ok(SealOutcome::Sealed {
+            generation,
+            chunk_count: chunk_count_u32,
+            expires_at_unix,
+        })
+    }
+
+    /// Authenticates the run and the client key, then decrypts the object into a buffer that
+    /// zeroizes itself on drop. Any chunk failing authentication wipes the partial buffer.
+    pub fn open_object(
+        &mut self,
+        client_key: &[u8; 32],
+        req: OpenRequest<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+        validate_binding(&req.binding, req.object_id)?;
+        let b = req.binding;
+        if self
+            .tombstones
+            .get(b.run_id)
+            .is_some_and(|&deadline| req.now_unix < deadline)
+        {
+            return Err(BlindCacheError::RunClosed);
+        }
+        let run = self.runs.get(b.run_id).ok_or(BlindCacheError::NotFound)?;
+        if run.tenant_id != b.tenant_id {
+            return Err(BlindCacheError::UnauthorizedTenant);
+        }
+        if req.now_unix >= run.expires_at_unix {
+            self.remove_run(b.run_id);
+            return Err(BlindCacheError::RunExpired);
+        }
+        run.authorize(client_key, &b, req.turn)?;
+        let stored = run
+            .objects
+            .get(req.object_id)
+            .ok_or(BlindCacheError::NotFound)?;
+        if stored.sealed.header.kind != req.kind {
+            return Err(BlindCacheError::ManifestMismatch);
+        }
+        let plaintext = open_sealed(&stored.sealed, client_key, stored.erase_secret.expose())?;
+        if let (Some(turn), Some(run)) = (req.turn, self.runs.get_mut(b.run_id)) {
+            run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
+        }
+        Ok(plaintext)
+    }
+
+    /// Closes the run: zeroizes every erase secret (making retained ciphertext undecryptable),
+    /// drops the ciphertexts, and leaves a content-free tombstone until the run's original
+    /// deadline. Returns `false` if the run does not exist or belongs to another tenant.
+    pub fn delete_run(&mut self, tenant_id: &str, run_id: &str) -> bool {
+        let Some(deadline) = self
+            .runs
+            .get(run_id)
+            .filter(|r| r.tenant_id == tenant_id)
+            .map(|r| r.expires_at_unix)
+        else {
+            return false;
+        };
+        self.remove_run(run_id);
+        self.tombstones.insert(run_id.to_owned(), deadline);
+        true
+    }
+
+    /// Erases and frees every run past its deadline and drops expired tombstones. Returns the
+    /// number of runs evicted.
+    pub fn evict_expired(&mut self, now_unix: u64) -> usize {
+        self.tombstones
+            .retain(|_, &mut deadline| now_unix < deadline);
+        let expired: Vec<String> = self
+            .runs
+            .iter()
+            .filter(|(_, r)| now_unix >= r.expires_at_unix)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &expired {
+            self.remove_run(id);
+        }
+        expired.len()
+    }
+
+    fn remove_run(&mut self, run_id: &str) {
+        if let Some(mut run) = self.runs.remove(run_id) {
+            run.erase_all();
+            self.bytes_used -= run.bytes;
+        }
+    }
+}
+
+impl RunState {
+    fn create(
+        client_key: &[u8; 32],
+        b: &RunBinding<'_>,
+        now_unix: u64,
+        ttl_secs: u64,
+        created_seq: u64,
+    ) -> Result<Self, BlindCacheError> {
+        let mut confirm_salt = [0u8; 32];
+        fill_random(&mut confirm_salt)?;
+        let confirm_tag = *confirm_tag(client_key, &confirm_salt, b.tenant_id, b.run_id);
+        Ok(Self {
+            tenant_id: b.tenant_id.to_owned(),
+            tool: b.tool.to_owned(),
+            release: b.release.to_owned(),
+            manifest_sha256: b.manifest_sha256,
+            expires_at_unix: now_unix.saturating_add(ttl_secs),
+            created_seq,
+            confirm_salt,
+            confirm_tag,
+            latest_turn: None,
+            next_generation: 0,
+            objects: HashMap::new(),
+            bytes: 0,
+        })
+    }
+
+    /// Tenant, then constant-time key confirmation, then model binding, then turn order.
+    fn authorize(
+        &self,
+        client_key: &[u8; 32],
+        b: &RunBinding<'_>,
+        turn: Option<u64>,
+    ) -> Result<(), BlindCacheError> {
+        if self.tenant_id != b.tenant_id {
+            return Err(BlindCacheError::UnauthorizedTenant);
+        }
+        let candidate = confirm_tag(client_key, &self.confirm_salt, b.tenant_id, b.run_id);
+        if !bool::from(candidate.ct_eq(&self.confirm_tag)) {
+            return Err(BlindCacheError::WrongKey);
+        }
+        if self.manifest_sha256 != b.manifest_sha256
+            || self.tool != b.tool
+            || self.release != b.release
+        {
+            return Err(BlindCacheError::ManifestMismatch);
+        }
+        if let (Some(requested), Some(latest)) = (turn, self.latest_turn)
+            && requested < latest
+        {
+            return Err(BlindCacheError::TurnRegression { requested, latest });
+        }
+        Ok(())
+    }
+
+    /// Erases and drops one object; returns the bytes freed.
+    fn remove_object(&mut self, object_id: &str) -> Option<usize> {
+        let mut old = self.objects.remove(object_id)?;
+        old.erase_secret.erase();
+        let freed = old.sealed.byte_len();
+        self.bytes -= freed;
+        Some(freed)
+    }
+
+    fn erase_all(&mut self) {
+        for stored in self.objects.values_mut() {
+            stored.erase_secret.erase();
+        }
+        self.objects.clear();
+    }
+}
+
+impl ObjectEraseSecret {
+    fn generate(mode: MemoryProtectionMode) -> Result<Self, BlindCacheError> {
+        let mut secret = Box::new(Zeroizing::new([0u8; 32]));
+        fill_random(&mut secret[..])?;
+        match mode {
+            MemoryProtectionMode::Off => {}
+            MemoryProtectionMode::BestEffort => {
+                protect_secret_region(&secret[..], false)?;
+            }
+            MemoryProtectionMode::Strict => {
+                protect_secret_region(&secret[..], true)?;
+            }
+        }
+        Ok(Self(secret))
+    }
+
+    fn expose(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn erase(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl SealedObject {
+    fn byte_len(&self) -> usize {
+        self.chunks
+            .iter()
+            .map(|c| c.ciphertext.len() + TAG_BYTES)
+            .sum()
+    }
+}
+
+impl ObjectHeader {
+    /// Length-prefixed big-endian encoding of every field plus the chunk's position.
+    fn aad(&self, chunk_idx: u32, chunk_len: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&self.format_version.to_be_bytes());
+        for field in [&self.tenant_id, &self.run_id, &self.tool, &self.release] {
+            push_field(&mut out, field.as_bytes());
+        }
+        out.extend_from_slice(&self.manifest_sha256);
+        push_field(&mut out, self.kind.label());
+        push_field(&mut out, self.object_id.as_bytes());
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_unix.to_be_bytes());
+        out.extend_from_slice(&self.total_len.to_be_bytes());
+        out.extend_from_slice(&chunk_idx.to_be_bytes());
+        out.extend_from_slice(&self.chunk_count.to_be_bytes());
+        out.extend_from_slice(&chunk_len.to_be_bytes());
+        out
+    }
+}
+
+fn validate_binding(b: &RunBinding<'_>, object_id: &str) -> Result<(), BlindCacheError> {
+    let fields = [
+        ("tenant_id", b.tenant_id),
+        ("run_id", b.run_id),
+        ("tool", b.tool),
+        ("release", b.release),
+        ("object_id", object_id),
+    ];
+    for (name, value) in fields {
+        if value.is_empty() || value.len() > MAX_FIELD_BYTES {
+            return Err(BlindCacheError::InvalidInput(format!(
+                "{name} must be 1..={MAX_FIELD_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+    // Fields are capped at MAX_FIELD_BYTES, so the length always fits in a u32.
+    out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+    out.extend_from_slice(field);
+}
+
+fn encode_info(fields: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for field in fields {
+        push_field(&mut out, field);
+    }
+    out
+}
+
+fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut okm = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(salt), ikm)
+        .expand(info, &mut okm[..])
+        .expect("32 bytes is within HKDF-SHA256's 8160-byte output limit");
+    okm
+}
+
+fn confirm_tag(
+    client_key: &[u8; 32],
+    confirm_salt: &[u8; 32],
+    tenant_id: &str,
+    run_id: &str,
+) -> Zeroizing<[u8; 32]> {
+    let info = encode_info(&[CONFIRM_LABEL, tenant_id.as_bytes(), run_id.as_bytes()]);
+    hkdf32(client_key, confirm_salt, &info)
+}
+
+fn object_key(
+    client_key: &[u8; 32],
+    salt: &[u8; 32],
+    erase_secret: &[u8; 32],
+    h: &ObjectHeader,
+) -> Zeroizing<[u8; 32]> {
+    let subkey_info = encode_info(&[
+        CLIENT_SUBKEY_LABEL,
+        h.tenant_id.as_bytes(),
+        h.run_id.as_bytes(),
+        h.kind.label(),
+    ]);
+    let client_subkey = hkdf32(client_key, salt, &subkey_info);
+    let object_info = encode_info(&[
+        OBJECT_KEY_LABEL,
+        h.object_id.as_bytes(),
+        &h.generation.to_be_bytes(),
+    ]);
+    hkdf32(&client_subkey[..], erase_secret, &object_info)
+}
+
+fn chunk_count_for(total_len: usize) -> usize {
+    total_len.div_ceil(CHUNK_BYTES).max(1)
+}
+
+fn chunk_range(idx: usize, total_len: usize) -> Range<usize> {
+    let start = idx * CHUNK_BYTES;
+    start..(start + CHUNK_BYTES).min(total_len)
+}
+
+/// `[0u8; 8] || chunk_idx (big-endian u32)`. Reuse across objects is safe because every
+/// object generation gets a fresh random salt and erase secret, hence a unique key.
+fn chunk_nonce(chunk_idx: u32) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[8..].copy_from_slice(&chunk_idx.to_be_bytes());
+    nonce
+}
+
+fn seal_chunks(
+    header: ObjectHeader,
+    salt: [u8; 32],
+    client_key: &[u8; 32],
+    erase_secret: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<SealedObject, BlindCacheError> {
+    let key = object_key(client_key, &salt, erase_secret, &header);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
+    let mut chunks = Vec::with_capacity(header.chunk_count as usize);
+    for idx in 0..header.chunk_count {
+        let range = chunk_range(idx as usize, plaintext.len());
+        let chunk_len = range.len() as u32;
+        let mut ciphertext = plaintext[range].to_vec();
+        let tag = cipher
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&chunk_nonce(idx)),
+                &header.aad(idx, chunk_len),
+                &mut ciphertext,
+            )
+            .map_err(|_| BlindCacheError::InvalidInput("AES-GCM chunk too large".into()))?;
+        chunks.push(SealedChunk {
+            ciphertext,
+            tag: tag.into(),
+        });
+    }
+    Ok(SealedObject {
+        header,
+        salt,
+        chunks,
+    })
+}
+
+fn open_sealed(
+    sealed: &SealedObject,
+    client_key: &[u8; 32],
+    erase_secret: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+    let h = &sealed.header;
+    let total_len = usize::try_from(h.total_len).map_err(|_| BlindCacheError::IntegrityFailure)?;
+    let chunk_count = chunk_count_for(total_len);
+    // Structural checks before allocating, so a forged total_len cannot force a huge buffer.
+    if h.format_version != FORMAT_VERSION
+        || sealed.chunks.len() != chunk_count
+        || h.chunk_count as usize != chunk_count
+        || sealed
+            .chunks
+            .iter()
+            .map(|c| c.ciphertext.len())
+            .sum::<usize>()
+            != total_len
+    {
+        return Err(BlindCacheError::IntegrityFailure);
+    }
+    let key = object_key(client_key, &sealed.salt, erase_secret, h);
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
+    let mut out = Zeroizing::new(vec![0u8; total_len]);
+    for (idx, chunk) in sealed.chunks.iter().enumerate() {
+        let range = chunk_range(idx, total_len);
+        let authentic = chunk.ciphertext.len() == range.len() && {
+            let chunk_len = range.len() as u32;
+            let dst = &mut out[range];
+            dst.copy_from_slice(&chunk.ciphertext);
+            cipher
+                .decrypt_in_place_detached(
+                    Nonce::from_slice(&chunk_nonce(idx as u32)),
+                    &h.aad(idx as u32, chunk_len),
+                    dst,
+                    Tag::from_slice(&chunk.tag),
+                )
+                .is_ok()
+        };
+        if !authentic {
+            out.zeroize();
+            return Err(BlindCacheError::IntegrityFailure);
+        }
+    }
+    Ok(out)
+}
+
+fn fill_random(buf: &mut [u8]) -> Result<(), BlindCacheError> {
+    getrandom::getrandom(buf).map_err(|_| BlindCacheError::RandomnessUnavailable)
+}
+
+/// Best-effort: excludes the pages holding `region` from core dumps (`MADV_DONTDUMP`) and
+/// pins them in RAM (`mlock`) so a secret is never written to swap. Unprivileged containers
+/// often refuse `mlock`; that is reported in the status, or as an error when `strict`.
+///
+/// The pages are never unlocked, because a heap page can hold several secrets and `mlock` does
+/// not nest; the lock is released when the process exits.
+#[cfg(target_os = "linux")]
+pub fn protect_secret_region(
+    region: &[u8],
+    strict: bool,
+) -> Result<MemoryProtectionStatus, BlindCacheError> {
+    if region.is_empty() {
+        return Ok(MemoryProtectionStatus {
+            excluded_from_core_dumps: true,
+            locked_in_ram: true,
+        });
+    }
+    // SAFETY: sysconf has no memory-safety preconditions.
+    let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        p if p > 0 => p as usize,
+        _ => 4096,
+    };
+    let addr = region.as_ptr() as usize;
+    let start = addr & !(page - 1);
+    let len = (addr + region.len()).div_ceil(page) * page - start;
+    // SAFETY: [start, start + len) covers only whole pages that contain `region`, which is a
+    // live borrowed allocation, so the range is mapped. madvise(MADV_DONTDUMP) and mlock change
+    // dump and paging attributes only and never touch page contents.
+    let excluded_from_core_dumps =
+        unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTDUMP) } == 0;
+    // SAFETY: as above.
+    let locked_in_ram = unsafe { libc::mlock(start as *const libc::c_void, len) } == 0;
+    let status = MemoryProtectionStatus {
+        excluded_from_core_dumps,
+        locked_in_ram,
+    };
+    if strict && !(excluded_from_core_dumps && locked_in_ram) {
+        return Err(BlindCacheError::MemoryProtectionUnavailable(format!(
+            "madvise(MADV_DONTDUMP) ok={excluded_from_core_dumps}, mlock ok={locked_in_ram}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(status)
+}
+
+/// `MADV_DONTDUMP` is Linux-only; elsewhere nothing is protected, and `strict` refuses.
+#[cfg(not(target_os = "linux"))]
+pub fn protect_secret_region(
+    _region: &[u8],
+    strict: bool,
+) -> Result<MemoryProtectionStatus, BlindCacheError> {
+    if strict {
+        return Err(BlindCacheError::MemoryProtectionUnavailable(
+            "MADV_DONTDUMP and mlock protection is only implemented on Linux".into(),
+        ));
+    }
+    Ok(MemoryProtectionStatus {
+        excluded_from_core_dumps: false,
+        locked_in_ram: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY_A: [u8; 32] = [0x11; 32];
+    const KEY_B: [u8; 32] = [0x22; 32];
+    const MANIFEST: [u8; 32] = [0xAB; 32];
+    const T0: u64 = 1_800_000_000;
+
+    fn cache_with(max_bytes: usize, memory_protection: MemoryProtectionMode) -> EphemeralRunCache {
+        EphemeralRunCache::new(EphemeralRunCacheConfig {
+            max_bytes,
+            memory_protection,
+        })
+    }
+
+    fn cache() -> EphemeralRunCache {
+        cache_with(64 << 20, MemoryProtectionMode::Off)
+    }
+
+    fn binding<'a>(tenant_id: &'a str, run_id: &'a str) -> RunBinding<'a> {
+        RunBinding {
+            tenant_id,
+            run_id,
+            tool: "code-review",
+            release: "2026.12.1",
+            manifest_sha256: MANIFEST,
+        }
+    }
+
+    fn seal_req<'a>(b: RunBinding<'a>, object_id: &'a str, now_unix: u64) -> SealRequest<'a> {
+        SealRequest {
+            binding: b,
+            kind: ObjectKind::KvSsmCheckpoint,
+            object_id,
+            ttl_secs: MAX_RUN_TTL_SECS,
+            turn: None,
+            now_unix,
+        }
+    }
+
+    fn open_req<'a>(b: RunBinding<'a>, object_id: &'a str, now_unix: u64) -> OpenRequest<'a> {
+        OpenRequest {
+            binding: b,
+            kind: ObjectKind::KvSsmCheckpoint,
+            object_id,
+            turn: None,
+            now_unix,
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8)
+            .collect()
+    }
+
+    fn seal(
+        c: &mut EphemeralRunCache,
+        key: &[u8; 32],
+        (tenant, run): (&str, &str),
+        object_id: &str,
+        data: &[u8],
+        now: u64,
+    ) -> Result<SealOutcome, BlindCacheError> {
+        c.seal_object(key, seal_req(binding(tenant, run), object_id, now), data)
+    }
+
+    fn open(
+        c: &mut EphemeralRunCache,
+        key: &[u8; 32],
+        (tenant, run): (&str, &str),
+        object_id: &str,
+        now: u64,
+    ) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+        c.open_object(key, open_req(binding(tenant, run), object_id, now))
+    }
+
+    fn stored<'a>(
+        c: &'a mut EphemeralRunCache,
+        run: &str,
+        object_id: &str,
+    ) -> &'a mut SealedObject {
+        &mut c
+            .runs
+            .get_mut(run)
+            .unwrap()
+            .objects
+            .get_mut(object_id)
+            .unwrap()
+            .sealed
+    }
+
+    // ---------------- 1. Round trips ----------------
+
+    #[test]
+    fn small_empty_and_multi_chunk_objects_round_trip_exactly() {
+        let mut c = cache();
+        let big = pattern(700 * 1024);
+        for (id, data) in [("one", vec![7u8]), ("empty", Vec::new()), ("big", big)] {
+            seal(&mut c, &KEY_A, ("acme", "run-1"), id, &data, T0).unwrap();
+            let out = open(&mut c, &KEY_A, ("acme", "run-1"), id, T0 + 1).unwrap();
+            assert_eq!(&out[..], &data[..], "object {id}");
+        }
+        let sealed = stored(&mut c, "run-1", "big");
+        assert_eq!(sealed.chunks.len(), 3);
+        assert_eq!(sealed.header.chunk_count, 3);
+        assert_eq!(sealed.chunks[0].ciphertext.len(), CHUNK_BYTES);
+        assert_eq!(
+            sealed.chunks[2].ciphertext.len(),
+            700 * 1024 - 2 * CHUNK_BYTES
+        );
+        // Ciphertext is not the plaintext.
+        assert_ne!(&sealed.chunks[0].ciphertext[..], &pattern(CHUNK_BYTES)[..]);
+        // An empty object still carries one authenticated chunk.
+        assert_eq!(stored(&mut c, "run-1", "empty").chunks.len(), 1);
+    }
+
+    #[test]
+    fn resealing_an_object_bumps_generation_and_uses_fresh_salt() {
+        let mut c = cache();
+        let first = seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"turn-1", T0).unwrap();
+        let salt1 = stored(&mut c, "r", "ckpt").salt;
+        let second = seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"turn-2", T0 + 1).unwrap();
+        let salt2 = stored(&mut c, "r", "ckpt").salt;
+        let generation = |o: SealOutcome| match o {
+            SealOutcome::Sealed { generation, .. } => generation,
+            SealOutcome::SkippedZeroTtl => panic!("not sealed"),
+        };
+        assert!(generation(second) > generation(first));
+        assert_ne!(salt1, salt2);
+        assert_eq!(
+            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 2).unwrap()[..],
+            b"turn-2"
+        );
+        assert_eq!(c.bytes_used(), 6 + TAG_BYTES);
+    }
+
+    // ---------------- 2. Wrong key ----------------
+
+    #[test]
+    fn wrong_client_key_cannot_open_or_write_into_a_run() {
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"secret", T0).unwrap();
+        assert_eq!(
+            open(&mut c, &KEY_B, ("acme", "r"), "ckpt", T0 + 1).unwrap_err(),
+            BlindCacheError::WrongKey
+        );
+        assert_eq!(
+            seal(&mut c, &KEY_B, ("acme", "r"), "other", b"x", T0 + 1).unwrap_err(),
+            BlindCacheError::WrongKey
+        );
+        // The confirmation tag is not the key itself.
+        assert_ne!(c.runs["r"].confirm_tag, KEY_A);
+    }
+
+    // ---------------- 3. Cross-tenant ----------------
+
+    #[test]
+    fn other_tenant_with_same_run_id_and_key_is_refused() {
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"acme data", T0).unwrap();
+        assert_eq!(
+            open(&mut c, &KEY_A, ("globex", "r"), "ckpt", T0 + 1).unwrap_err(),
+            BlindCacheError::UnauthorizedTenant
+        );
+        assert_eq!(
+            seal(
+                &mut c,
+                &KEY_A,
+                ("globex", "r"),
+                "ckpt",
+                b"overwrite",
+                T0 + 1
+            )
+            .unwrap_err(),
+            BlindCacheError::UnauthorizedTenant
+        );
+        assert!(!c.delete_run("globex", "r"));
+        assert_eq!(
+            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 2).unwrap()[..],
+            b"acme data"
+        );
+    }
+
+    #[test]
+    fn subkeys_are_bound_to_tenant_run_and_kind() {
+        // Splicing acme's ciphertext under globex's header must not authenticate.
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "r1"), "ckpt", b"acme data", T0).unwrap();
+        seal(&mut c, &KEY_A, ("globex", "r2"), "ckpt", b"globex dat", T0).unwrap();
+        let acme_chunks = stored(&mut c, "r1", "ckpt").chunks.clone();
+        stored(&mut c, "r2", "ckpt").chunks = acme_chunks;
+        assert_eq!(
+            open(&mut c, &KEY_A, ("globex", "r2"), "ckpt", T0 + 1).unwrap_err(),
+            BlindCacheError::IntegrityFailure
+        );
+    }
+
+    // ---------------- 4. Tampering ----------------
+
+    #[test]
+    fn any_tampering_is_an_integrity_failure_with_no_plaintext() {
+        let data = pattern(600 * 1024 + 5);
+        type Tamper = fn(&mut SealedObject);
+        let cases: [(&str, Tamper); 11] = [
+            ("ciphertext byte", |s| s.chunks[1].ciphertext[17] ^= 0x01),
+            ("gcm tag byte", |s| s.chunks[2].tag[0] ^= 0x80),
+            ("aad tool", |s| s.header.tool = "shell".into()),
+            ("aad release", |s| s.header.release = "2027.01.0".into()),
+            ("aad expiry extended", |s| s.header.expires_at_unix += 3600),
+            ("aad generation", |s| s.header.generation += 1),
+            ("swapped chunk order", |s| s.chunks.swap(0, 1)),
+            ("truncated chunk", |s| {
+                s.chunks[2].ciphertext.pop();
+            }),
+            ("dropped last chunk", |s| {
+                s.chunks.pop();
+            }),
+            ("dropped last chunk and rewrote counts", |s| {
+                s.chunks.pop();
+                s.header.chunk_count = 2;
+                s.header.total_len = 2 * CHUNK_BYTES as u64;
+            }),
+            ("salt", |s| s.salt[3] ^= 0xFF),
+        ];
+        for (name, tamper) in cases {
+            let mut c = cache();
+            seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", &data, T0).unwrap();
+            tamper(stored(&mut c, "r", "ckpt"));
+            assert_eq!(
+                open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 1).unwrap_err(),
+                BlindCacheError::IntegrityFailure,
+                "case {name}"
+            );
+        }
+    }
+
+    // ---------------- 5. Manifest / binding ----------------
+
+    #[test]
+    fn model_upgrade_or_other_binding_is_a_manifest_mismatch() {
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"state", T0).unwrap();
+        let upgraded = RunBinding {
+            manifest_sha256: [0xCD; 32],
+            ..binding("acme", "r")
+        };
+        let other_tool = RunBinding {
+            tool: "shell",
+            ..binding("acme", "r")
+        };
+        let other_release = RunBinding {
+            release: "2027.01.0",
+            ..binding("acme", "r")
+        };
+        for b in [upgraded, other_tool, other_release] {
+            assert_eq!(
+                c.open_object(&KEY_A, open_req(b, "ckpt", T0 + 1))
+                    .unwrap_err(),
+                BlindCacheError::ManifestMismatch
+            );
+            assert_eq!(
+                c.seal_object(&KEY_A, seal_req(b, "x", T0 + 1), b"x")
+                    .unwrap_err(),
+                BlindCacheError::ManifestMismatch
+            );
+        }
+        let wrong_kind = OpenRequest {
+            kind: ObjectKind::VisionEmbedding,
+            ..open_req(binding("acme", "r"), "ckpt", T0 + 1)
+        };
+        assert_eq!(
+            c.open_object(&KEY_A, wrong_kind).unwrap_err(),
+            BlindCacheError::ManifestMismatch
+        );
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "r"), "missing", T0 + 1).unwrap_err(),
+            BlindCacheError::NotFound
+        );
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "nope"), "ckpt", T0 + 1).unwrap_err(),
+            BlindCacheError::NotFound
+        );
+    }
+
+    // ---------------- 6. Expiry ----------------
+
+    #[test]
+    fn ttl_is_clamped_to_five_minutes_and_expired_runs_are_refused() {
+        let mut c = cache();
+        let req = SealRequest {
+            ttl_secs: 24 * 3600,
+            ..seal_req(binding("acme", "long"), "ckpt", T0)
+        };
+        assert_eq!(
+            c.seal_object(&KEY_A, req, b"state").unwrap(),
+            SealOutcome::Sealed {
+                generation: 0,
+                chunk_count: 1,
+                expires_at_unix: T0 + MAX_RUN_TTL_SECS
+            }
+        );
+        // A later seal does not extend the absolute lifetime.
+        seal(&mut c, &KEY_A, ("acme", "long"), "more", b"m", T0 + 200).unwrap();
+        assert!(open(&mut c, &KEY_A, ("acme", "long"), "ckpt", T0 + 299).is_ok());
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "long"), "more", T0 + 300).unwrap_err(),
+            BlindCacheError::RunExpired
+        );
+
+        let short = SealRequest {
+            ttl_secs: 10,
+            ..seal_req(binding("acme", "short"), "ckpt", T0)
+        };
+        c.seal_object(&KEY_A, short, b"s").unwrap();
+        assert!(open(&mut c, &KEY_A, ("acme", "short"), "ckpt", T0 + 9).is_ok());
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "short"), "ckpt", T0 + 10).unwrap_err(),
+            BlindCacheError::RunExpired
+        );
+
+        let zdr = SealRequest {
+            ttl_secs: 0,
+            ..seal_req(binding("acme", "zdr"), "ckpt", T0)
+        };
+        assert_eq!(
+            c.seal_object(&KEY_A, zdr, b"z").unwrap(),
+            SealOutcome::SkippedZeroTtl
+        );
+        assert!(!c.runs.contains_key("zdr"));
+    }
+
+    #[test]
+    fn evict_expired_frees_runs_and_expired_tombstones() {
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "a"), "ckpt", b"aaaa", T0).unwrap();
+        seal(&mut c, &KEY_A, ("acme", "b"), "ckpt", b"bbbb", T0 + 100).unwrap();
+        seal(&mut c, &KEY_A, ("acme", "c"), "ckpt", b"cccc", T0).unwrap();
+        assert!(c.delete_run("acme", "c"));
+        assert_eq!(c.evict_expired(T0 + MAX_RUN_TTL_SECS), 1);
+        assert_eq!(c.run_count(), 1);
+        assert_eq!(c.tombstone_count(), 0);
+        assert_eq!(c.bytes_used(), 4 + TAG_BYTES);
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "a"), "ckpt", T0 + MAX_RUN_TTL_SECS).unwrap_err(),
+            BlindCacheError::NotFound
+        );
+    }
+
+    // ---------------- 7. Cryptographic erasure ----------------
+
+    #[test]
+    fn delete_run_erases_secrets_and_tombstones_the_run_until_its_deadline() {
+        let mut c = cache();
+        let data = pattern(300 * 1024);
+        seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", &data, T0).unwrap();
+        assert_eq!(
+            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 1).unwrap()[..],
+            &data[..]
+        );
+        let retained = stored(&mut c, "r", "ckpt").clone();
+        let retained_salt = retained.salt;
+
+        assert!(c.delete_run("acme", "r"));
+        assert!(!c.delete_run("acme", "r"));
+        assert_eq!(c.bytes_used(), 0);
+        assert_eq!(c.run_count(), 0);
+
+        // (a) The run is closed, not merely missing.
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 2).unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+        // (b) A late retry cannot recreate it before the original deadline.
+        assert_eq!(
+            seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", &data, T0 + 299).unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+        assert_eq!(c.evict_expired(T0 + MAX_RUN_TTL_SECS), 0);
+        assert_eq!(c.tombstone_count(), 0);
+        assert!(
+            seal(
+                &mut c,
+                &KEY_A,
+                ("acme", "r"),
+                "ckpt",
+                &data,
+                T0 + MAX_RUN_TTL_SECS
+            )
+            .is_ok()
+        );
+
+        // (c) Client key + zeroed erase secret cannot decrypt the retained ciphertext.
+        assert_eq!(retained.salt, retained_salt);
+        assert_eq!(
+            open_sealed(&retained, &KEY_A, &[0u8; 32]).unwrap_err(),
+            BlindCacheError::IntegrityFailure
+        );
+    }
+
+    // ---------------- Turns ----------------
+
+    #[test]
+    fn stale_turns_are_rejected() {
+        let mut c = cache();
+        let at_turn = |turn| SealRequest {
+            turn: Some(turn),
+            ..seal_req(binding("acme", "r"), "ckpt", T0)
+        };
+        c.seal_object(&KEY_A, at_turn(2), b"t2").unwrap();
+        // Several objects may be sealed within one turn.
+        c.seal_object(
+            &KEY_A,
+            SealRequest {
+                object_id: "img",
+                ..at_turn(2)
+            },
+            b"i",
+        )
+        .unwrap();
+        assert_eq!(
+            c.seal_object(&KEY_A, at_turn(1), b"t1").unwrap_err(),
+            BlindCacheError::TurnRegression {
+                requested: 1,
+                latest: 2
+            }
+        );
+        let open_at = |turn| OpenRequest {
+            turn: Some(turn),
+            ..open_req(binding("acme", "r"), "ckpt", T0 + 1)
+        };
+        assert_eq!(
+            c.open_object(&KEY_A, open_at(1)).unwrap_err(),
+            BlindCacheError::TurnRegression {
+                requested: 1,
+                latest: 2
+            }
+        );
+        assert!(c.open_object(&KEY_A, open_at(3)).is_ok());
+        assert_eq!(
+            c.open_object(&KEY_A, open_at(2)).unwrap_err(),
+            BlindCacheError::TurnRegression {
+                requested: 2,
+                latest: 3
+            }
+        );
+    }
+
+    // ---------------- Budget ----------------
+
+    #[test]
+    fn budget_evicts_oldest_runs_first() {
+        let per_object = 1000 + TAG_BYTES;
+        let mut c = cache_with(2 * per_object, MemoryProtectionMode::Off);
+        seal(&mut c, &KEY_A, ("acme", "r1"), "o", &[1; 1000], T0).unwrap();
+        seal(&mut c, &KEY_A, ("acme", "r2"), "o", &[2; 1000], T0 + 1).unwrap();
+        seal(&mut c, &KEY_A, ("acme", "r3"), "o", &[3; 1000], T0 + 2).unwrap();
+        assert_eq!(c.bytes_used(), 2 * per_object);
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "r1"), "o", T0 + 3).unwrap_err(),
+            BlindCacheError::NotFound
+        );
+        assert!(open(&mut c, &KEY_A, ("acme", "r2"), "o", T0 + 3).is_ok());
+        assert!(open(&mut c, &KEY_A, ("acme", "r3"), "o", T0 + 3).is_ok());
+        assert_eq!(
+            seal(&mut c, &KEY_A, ("acme", "r4"), "o", &[4; 3000], T0 + 3).unwrap_err(),
+            BlindCacheError::OverBudget {
+                needed: 3000 + TAG_BYTES,
+                max_bytes: 2 * per_object
+            }
+        );
+        assert!(!c.runs.contains_key("r4"));
+    }
+
+    // ---------------- Memory protection ----------------
+
+    #[test]
+    fn best_effort_memory_protection_never_panics() {
+        let secret = Box::new([9u8; 32]);
+        assert!(protect_secret_region(&secret[..], false).is_ok());
+        let mut c = cache_with(1 << 20, MemoryProtectionMode::BestEffort);
+        seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"x", T0).unwrap();
+        assert_eq!(
+            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0).unwrap()[..],
+            b"x"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn strict_memory_protection_refuses_to_seal_where_unsupported() {
+        assert!(matches!(
+            protect_secret_region(&[0u8; 32], true),
+            Err(BlindCacheError::MemoryProtectionUnavailable(_))
+        ));
+        let mut c = cache_with(1 << 20, MemoryProtectionMode::Strict);
+        assert!(matches!(
+            seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"x", T0),
+            Err(BlindCacheError::MemoryProtectionUnavailable(_))
+        ));
+        assert_eq!(c.run_count(), 0);
+    }
+
+    #[test]
+    fn erase_secret_debug_is_redacted() {
+        let s = ObjectEraseSecret(Box::new(Zeroizing::new([0x5A; 32])));
+        assert_eq!(format!("{s:?}"), "ObjectEraseSecret([REDACTED])");
+    }
+}

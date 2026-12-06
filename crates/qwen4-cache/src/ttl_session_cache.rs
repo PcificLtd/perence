@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 /// TTL applied when the client opts into caching without naming a duration (Anthropic's 5 min).
 pub const DEFAULT_EPHEMERAL_TTL: Duration = Duration::from_secs(300);
@@ -25,6 +26,8 @@ pub const DEFAULT_EPHEMERAL_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Spacing of automatic checkpoints inside long prefills.
 pub const CHECKPOINT_CHUNK_TOKENS: usize = 1024;
+/// Reserved run id under which a tenant keeps its static standard/category prefix checkpoints.
+pub const TENANT_STATIC_PREFIX_RUN_ID: &str = "__tenant_prefix__";
 
 const CHECKPOINT_FILE_EXT: &str = ".q4ckpt";
 const CHECKPOINT_TMP_EXT: &str = ".q4ckpt.tmp";
@@ -567,6 +570,53 @@ impl ConversationCheckpointStore {
             self.remove_entry(id)?;
         }
         Ok(expired.len())
+    }
+
+    /// Removes every checkpoint of `(tenant_id, run_id)` from RAM and deletes its SSD file.
+    /// RAM payloads are zeroed before they are dropped unless a caller still holds a
+    /// [`CheckpointHit`] sharing them, because zeroing would corrupt that caller's restore.
+    /// Returns the number removed.
+    pub fn evict_run(&mut self, tenant_id: &str, run_id: &str) -> Result<usize, SessionCacheError> {
+        let ids: Vec<Key256> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tenant_id == tenant_id && e.run_id == run_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ids {
+            if let Some(CheckpointEntry {
+                residence: Residence::Ram(bytes),
+                ..
+            }) = self.entries.get_mut(id)
+                && let Some(unshared) = Arc::get_mut(bytes)
+            {
+                unshared.zeroize();
+            }
+            self.remove_entry(id)?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Returns the deeper of the run's own checkpoint and the tenant's static prefix checkpoint
+    /// (stored under [`TENANT_STATIC_PREFIX_RUN_ID`]). Both lookups are scoped to `tenant_id`,
+    /// so one tenant never reaches another's prefix. On a tie the run's own checkpoint wins.
+    pub fn lookup_best_for_request(
+        &mut self,
+        tenant_id: &str,
+        run_id: &str,
+        prefix: &PrefixKeyInput<'_>,
+        now: SystemTime,
+    ) -> Result<Option<CheckpointHit>, SessionCacheError> {
+        let own = self.lookup_deepest(tenant_id, run_id, prefix, now)?;
+        if run_id == TENANT_STATIC_PREFIX_RUN_ID {
+            return Ok(own);
+        }
+        let shared = self.lookup_deepest(tenant_id, TENANT_STATIC_PREFIX_RUN_ID, prefix, now)?;
+        Ok(match (own, shared) {
+            (Some(own), Some(shared)) if shared.depth > own.depth => Some(shared),
+            (Some(own), _) => Some(own),
+            (None, shared) => shared,
+        })
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -1476,5 +1526,118 @@ mod tests {
             bf16_embeddings: vec![],
         };
         assert!(v.put(k, ttl(10), empty, t(0)).is_err());
+    }
+
+    // ---------------- Run eviction and tenant static prefixes ----------------
+
+    #[test]
+    fn evict_run_removes_only_that_run_from_ram_and_ssd() {
+        let dir = TempDir::new("evict_run");
+        let mut s = store(256, Some(&dir));
+        let tokens: Vec<i32> = (0..40).collect();
+        let prefix = text(b"t", &tokens);
+        put(&mut s, ttl(100), ("a", "r1"), &prefix, 10, &[1; 200], t(0));
+        put(&mut s, ttl(100), ("a", "r1"), &prefix, 20, &[2; 50], t(1));
+        put(&mut s, ttl(100), ("a", "r2"), &prefix, 30, &[3; 40], t(2));
+        put(&mut s, ttl(100), ("b", "r1"), &prefix, 30, &[4; 40], t(3));
+        // r1's depth-10 checkpoint spilled to SSD.
+        assert_eq!(dir.files().len(), 1);
+
+        assert_eq!(s.evict_run("a", "r1").unwrap(), 2);
+        assert!(dir.files().is_empty());
+        assert_eq!((s.len(), s.ram_bytes(), s.ssd_bytes()), (2, 80, 0));
+        assert!(
+            s.lookup_deepest("a", "r1", &prefix, t(4))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            s.lookup_deepest("a", "r2", &prefix, t(4))
+                .unwrap()
+                .unwrap()
+                .payload[0],
+            3
+        );
+        assert_eq!(
+            s.lookup_deepest("b", "r1", &prefix, t(4))
+                .unwrap()
+                .unwrap()
+                .payload[0],
+            4
+        );
+        assert_eq!(s.evict_run("a", "r1").unwrap(), 0);
+    }
+
+    #[test]
+    fn lookup_best_for_request_prefers_deeper_of_run_and_tenant_prefix() {
+        let mut s = store(1 << 20, None);
+        let tokens: Vec<i32> = (0..100).collect();
+        let prefix = text(b"acme-salt", &tokens);
+        let shared = ("acme", TENANT_STATIC_PREFIX_RUN_ID);
+        put(&mut s, ttl(600), shared, &prefix, 50, &[9], t(0));
+        put(&mut s, ttl(600), ("acme", "run-1"), &prefix, 20, &[1], t(0));
+
+        // The tenant's static prefix (50) is deeper than the run's own checkpoint (20).
+        let hit = s
+            .lookup_best_for_request("acme", "run-1", &prefix, t(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.depth, hit.payload[0]), (50, 9));
+
+        // A fresh run of the same tenant starts from the static prefix.
+        let hit = s
+            .lookup_best_for_request("acme", "run-new", &prefix, t(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.depth, 50);
+
+        // An edit inside the static prefix falls back to the run's own shallower checkpoint.
+        let mut edited = tokens.clone();
+        edited[30] = -1;
+        let hit = s
+            .lookup_best_for_request("acme", "run-1", &text(b"acme-salt", &edited), t(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.depth, hit.payload[0]), (20, 1));
+
+        // Once the run goes deeper than the static prefix, its own checkpoint wins.
+        put(&mut s, ttl(600), ("acme", "run-1"), &prefix, 80, &[2], t(2));
+        let hit = s
+            .lookup_best_for_request("acme", "run-1", &prefix, t(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.depth, hit.payload[0]), (80, 2));
+    }
+
+    #[test]
+    fn tenant_static_prefix_never_crosses_tenants() {
+        let mut s = store(1 << 20, None);
+        let tokens: Vec<i32> = (0..100).collect();
+        // Even with an identical salt and prompt, tenant B never sees tenant A's prefix.
+        let prefix = text(b"same-salt", &tokens);
+        put(
+            &mut s,
+            ttl(600),
+            ("acme", TENANT_STATIC_PREFIX_RUN_ID),
+            &prefix,
+            50,
+            &[9],
+            t(0),
+        );
+        assert!(
+            s.lookup_best_for_request("globex", "run-1", &prefix, t(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.lookup_best_for_request("globex", TENANT_STATIC_PREFIX_RUN_ID, &prefix, t(1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s.lookup_best_for_request("acme", "run-1", &prefix, t(1))
+                .unwrap()
+                .is_some()
+        );
     }
 }

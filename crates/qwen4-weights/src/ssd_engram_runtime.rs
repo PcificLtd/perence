@@ -132,6 +132,8 @@ const WARM_SEQUENTIAL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const WARM_PARALLEL_MAX_THREADS: usize = 16;
 /// Reusable per-thread `pread` scratch buffer size (`4 MiB`) for parallel Engram warming.
 const WARM_PARALLEL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Poll interval while [`SsdEngramRuntime::pause_warmup`] holds warming (`2 ms` resume latency).
+const WARM_PAUSE_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 /// Maximum batch size for the zero-allocation stack-dedup fast path in `lookup_batch_fp8`
 /// (covers every decode/verify step `B = 2..=8` with zero heap allocations and zero hashing).
 const SMALL_FP8_BATCH_FAST_PATH: usize = 8;
@@ -183,6 +185,8 @@ pub struct SsdEngramRuntime {
     prefetch_deferred: bool,
     prefetched: AtomicBool,
     willneed_files_advised: AtomicUsize,
+    /// Set by [`Self::pause_warmup`]; warmers stop between slices until it clears.
+    warmup_paused: AtomicBool,
 }
 
 impl SsdEngramRuntime {
@@ -375,6 +379,7 @@ impl SsdEngramRuntime {
             prefetch_deferred: defer_prefetch,
             prefetched: AtomicBool::new(willneed_issued > 0),
             willneed_files_advised: AtomicUsize::new(willneed_issued),
+            warmup_paused: AtomicBool::new(false),
         })
     }
 
@@ -772,14 +777,34 @@ impl SsdEngramRuntime {
         unique_pages
     }
 
-    /// Warms every mapped Engram shard file into host DDR5 page cache using the optimal strategy
-    /// for the backing filesystem (delegates to [`Self::warm_all_shards_auto`]):
+    /// Warms every mapped Engram shard file into host DDR5 page cache. Despite the historical
+    /// name this is a parallel scan (delegates to [`Self::warm_all_shards_auto`]):
     /// - Local NVMe / warm storage: up to 16 parallel `pread` workers over 16 MiB chunks (~0.70 s
     ///   for 20.48 GB on 30+ GB/s NVMe).
     /// - Network / FUSE storage (MooseFS / Cloud network volumes): 8 parallel `pread` workers
     ///   over 16 MiB chunks, matching the 8-reader parallel FUSE loader.
+    ///
+    /// Workers stop between 4 MiB slices while [`Self::pause_warmup`] is set.
     pub fn warm_all_shards_sequential(&self) -> anyhow::Result<u64> {
         self.warm_all_shards_auto()
+    }
+
+    /// Pauses (`true`) or resumes (`false`) background shard warming. Warmers finish the slice in
+    /// flight, then wait, so foreground prefill reads do not queue behind bulk warm reads on a
+    /// shared network mount.
+    pub fn pause_warmup(&self, paused: bool) {
+        self.warmup_paused.store(paused, Ordering::Release);
+    }
+
+    /// Returns `true` while [`Self::pause_warmup`] holds background warming.
+    pub fn is_warmup_paused(&self) -> bool {
+        self.warmup_paused.load(Ordering::Acquire)
+    }
+
+    fn wait_while_warmup_paused(&self) {
+        while self.is_warmup_paused() {
+            std::thread::sleep(WARM_PAUSE_POLL);
+        }
     }
 
     /// Auto-selects parallel NVMe warming (`16` threads) vs parallel network warming (`8` threads
@@ -792,6 +817,13 @@ impl SsdEngramRuntime {
             .map(|f| detect_flat_load_mode(&f.path))
             .unwrap_or(FlatLoadMode::Warm);
         let threads = recommended_engram_warm_threads(mode);
+        tracing::info!(
+            mode = mode.as_str(),
+            workers = threads,
+            strategy = if threads <= 1 { "single-stream" } else { "parallel-pread" },
+            shard_files = self.shard_files.len(),
+            "SSD Engram page-cache warmup starting"
+        );
         if threads <= 1 {
             self.warm_all_shards_single_stream()
         } else {
@@ -871,6 +903,7 @@ impl SsdEngramRuntime {
                 let file = &files_ref[file_idx];
                 let mut pos = 0usize;
                 while pos < chunk_len {
+                    self.wait_while_warmup_paused();
                     let step = (chunk_len - pos).min(scratch.len());
                     if let Err(e) = file.read_exact_at(&mut scratch[..step], (chunk_off + pos) as u64)
                     {
@@ -944,6 +977,7 @@ impl SsdEngramRuntime {
             let read_res: anyhow::Result<u64> = (|| {
                 let mut shard_bytes = 0u64;
                 loop {
+                    self.wait_while_warmup_paused();
                     let n = reader.read(&mut scratch).with_context(|| {
                         format!(
                             "sequential read failed while warming Engram shard {}",
@@ -2468,5 +2502,39 @@ mod tests {
                 "post-trim VmRSS {rss:.2} MiB exceeded 100 MiB budget (20.48 GB table must stay on SSD)"
             );
         }
+    }
+
+    #[test]
+    fn pause_warmup_holds_background_warming_until_resumed() {
+        use std::time::Duration;
+
+        let (dir, _rt_default) = make_synthetic_runtime("pause_warmup", 16, 1024);
+        let rt = SsdEngramRuntime::open_from_safetensors_dir_with_policy(
+            &dir,
+            EngramCachePolicy::RetainInHostRam,
+        )
+        .unwrap();
+        let expected = rt.mapped_file_bytes() as u64;
+        assert!(!rt.is_warmup_paused());
+
+        rt.pause_warmup(true);
+        assert!(rt.is_warmup_paused());
+        std::thread::scope(|scope| {
+            let warm = scope.spawn(|| rt.warm_all_shards_sequential());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !warm.is_finished(),
+                "warmup must not run while foreground prefill holds the pause"
+            );
+            rt.pause_warmup(false);
+            assert!(!rt.is_warmup_paused());
+            assert_eq!(warm.join().unwrap().unwrap(), expected);
+        });
+
+        // Unpaused runtime warms immediately with exact byte counts on every strategy.
+        assert_eq!(rt.warm_all_shards_parallel(4).unwrap() as u64, expected);
+        assert_eq!(rt.warm_all_shards_single_stream().unwrap(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

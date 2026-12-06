@@ -220,10 +220,10 @@ fn v25_every_kernel_is_pdl_enabled() {
 }
 
 #[test]
-fn v25_has_64_slot_and_12_token_caps_and_no_16_slot_caps() {
+fn v25_has_64_slot_and_16_token_caps_and_no_16_slot_caps() {
     let src = kernel_source(CUH);
     assert!(src.contains("#define V25_MAX_SLOTS 64"));
-    assert!(src.contains("#define V25_MAX_K 12"));
+    assert!(src.contains("#define V25_MAX_K 16"));
     let clean = strip_comments(&src);
     for banned in ["c >= 16", "C > 16", "c < 16", "B > 8", "16-slot"] {
         assert!(!clean.contains(banned), "hardcoded cap `{banned}` remains");
@@ -234,7 +234,7 @@ fn v25_has_64_slot_and_12_token_caps_and_no_16_slot_caps() {
         }
         assert!(
             sig.body.contains("V25_MAX_SLOTS") && sig.body.contains("V25_MAX_K"),
-            "{}: missing 64-slot / 12-token guard",
+            "{}: missing 64-slot / 16-token guard",
             sig.name
         );
     }

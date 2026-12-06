@@ -15,6 +15,25 @@ const PLANNER_PRICE_MARKER: &str = "System prompt: tool-beta.";
 const REVIEWER_MARKER: &str = "System prompt: tool-gamma.";
 const REVIEWER_FAQ_MARKER: &str = "System prompt: tool-delta.";
 const CHAT_ASSISTANT_MARKER: &str = "System prompt: tool-chat,";
+/// `tool-price` and `tool-eval` share [`PLANNER_PRICE_MARKER`]; the judge continues so.
+const PLANNER_PRICE_JUDGE_CONTINUATION: &str = "Your separate job is to evaluate";
+const SUMMARY_PACK_MARKER: &str = "System prompt: tool-summary";
+
+const PLANNER_PRICE_ID: &str = "tool-price";
+const PLANNER_PRICE_JUDGE_ID: &str = "tool-eval";
+const REVIEWER_FAQ_ID: &str = "tool-faq";
+const SUMMARY_PACK_ID: &str = "doc-summary";
+
+/// Tool ids of the 7 shipped PERENCE tools, each with its own `.q4state` prefix snapshot.
+pub const DEFAULT_TOOL_IDS: [&str; 7] = [
+    "planner",
+    PLANNER_PRICE_ID,
+    PLANNER_PRICE_JUDGE_ID,
+    "reviewer",
+    REVIEWER_FAQ_ID,
+    "chat-assistant",
+    SUMMARY_PACK_ID,
+];
 
 /// Known Perence AI tools plus extensible custom tool identifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,7 +63,43 @@ impl ToolId {
             "planner" => Some(ToolId::Planner),
             "reviewer" => Some(ToolId::Reviewer),
             "chat-assistant" | "chat_assistant" | "ask" => Some(ToolId::ChatAssistant),
-            _ => Some(ToolId::Custom(normalized)),
+            _ => {
+                let dashed = normalized.replace('_', "-");
+                let id = if DEFAULT_TOOL_IDS.contains(&dashed.as_str()) {
+                    dashed
+                } else {
+                    normalized
+                };
+                Some(ToolId::Custom(id))
+            }
+        }
+    }
+
+    /// Whether this is one of the [`DEFAULT_TOOL_IDS`].
+    pub fn is_production_tool(&self) -> bool {
+        DEFAULT_TOOL_IDS.contains(&self.as_tool_id())
+    }
+
+    /// Shipped releases of a production tool, newest first; empty for other tools.
+    pub fn known_releases(&self) -> &'static [&'static str] {
+        match self.as_tool_id() {
+            "planner" | "chat-assistant" => &["2.0.1", "2.0.0"],
+            "reviewer" => &["2.0.2", "2.0.0"],
+            PLANNER_PRICE_ID | PLANNER_PRICE_JUDGE_ID => &["2.0.1"],
+            REVIEWER_FAQ_ID => &["2.0.2"],
+            SUMMARY_PACK_ID => &["1.0.0"],
+            _ => &[],
+        }
+    }
+
+    /// The release assumed when only the system prompt names the tool:
+    /// [`DEFAULT_TOOL_RELEASE`] if that release shipped, else the newest one.
+    fn prompt_detected_release(&self) -> &'static str {
+        let releases = self.known_releases();
+        if releases.is_empty() || releases.contains(&DEFAULT_TOOL_RELEASE) {
+            DEFAULT_TOOL_RELEASE
+        } else {
+            releases[0]
         }
     }
 }
@@ -98,25 +153,31 @@ impl RequestToolHint {
     /// Detects a PERENCE tool from its frozen system prompt prefix markers.
     pub fn from_system_prompt(system_prompt: &str) -> Option<Self> {
         let trimmed = system_prompt.trim_start();
-        if trimmed.starts_with(PLANNER_MARKER) {
-            Some(Self::new(ToolId::Planner, DEFAULT_TOOL_RELEASE))
-        } else if trimmed.starts_with(PLANNER_PRICE_MARKER) {
-            Some(Self::new(
-                ToolId::Custom("tool-price".to_string()),
-                DEFAULT_TOOL_RELEASE,
-            ))
+        let tool = if trimmed.starts_with(PLANNER_MARKER) {
+            ToolId::Planner
+        } else if let Some(rest) = trimmed.strip_prefix(PLANNER_PRICE_MARKER) {
+            let id = if rest
+                .trim_start()
+                .starts_with(PLANNER_PRICE_JUDGE_CONTINUATION)
+            {
+                PLANNER_PRICE_JUDGE_ID
+            } else {
+                PLANNER_PRICE_ID
+            };
+            ToolId::Custom(id.to_string())
         } else if trimmed.starts_with(REVIEWER_MARKER) {
-            Some(Self::new(ToolId::Reviewer, DEFAULT_TOOL_RELEASE))
+            ToolId::Reviewer
         } else if trimmed.starts_with(REVIEWER_FAQ_MARKER) {
-            Some(Self::new(
-                ToolId::Custom("tool-faq".to_string()),
-                DEFAULT_TOOL_RELEASE,
-            ))
+            ToolId::Custom(REVIEWER_FAQ_ID.to_string())
         } else if trimmed.starts_with(CHAT_ASSISTANT_MARKER) {
-            Some(Self::new(ToolId::ChatAssistant, DEFAULT_TOOL_RELEASE))
+            ToolId::ChatAssistant
+        } else if trimmed.starts_with(SUMMARY_PACK_MARKER) {
+            ToolId::Custom(SUMMARY_PACK_ID.to_string())
         } else {
-            None
-        }
+            return None;
+        };
+        let release = tool.prompt_detected_release();
+        Some(Self::new(tool, release))
     }
 
     /// Resolves the tool hint in strict priority order:
@@ -562,6 +623,12 @@ pub struct JsonSchemaLookahead {
     root: JsonSchemaNode,
     default_style: JsonFormattingStyle,
     close_after_all_fields: bool,
+    /// Also drafts likely (not forced) steps: an array's first element opener, `]` after one
+    /// scalar element, and the next optional key once an optional key was written. Each guess
+    /// is still verified, so a wrong one only costs the draft.
+    eager: bool,
+    /// Verbatim text the model is likely to copy, for suffix-matcher seeding.
+    seeds: Vec<String>,
     cache: ScanCache,
 }
 
@@ -590,6 +657,8 @@ impl JsonSchemaLookahead {
             },
             default_style: JsonFormattingStyle::default(),
             close_after_all_fields: true,
+            eager: false,
+            seeds: Vec::new(),
             cache: ScanCache::default(),
         }
     }
@@ -618,6 +687,8 @@ impl JsonSchemaLookahead {
             root,
             default_style: JsonFormattingStyle::default(),
             close_after_all_fields: true,
+            eager: false,
+            seeds: Vec::new(),
             cache: ScanCache::default(),
         })
     }
@@ -630,6 +701,24 @@ impl JsonSchemaLookahead {
     pub fn with_close_after_all_fields(mut self, close: bool) -> Self {
         self.close_after_all_fields = close;
         self
+    }
+
+    /// Enables drafting likely, not only forced, steps (see the `eager` field).
+    pub fn with_eager_drafting(mut self, eager: bool) -> Self {
+        self.eager = eager;
+        self
+    }
+
+    /// Keeps the hints' seller quotes and gaps as [`Self::seed_fragments`].
+    pub fn with_schema_hints(mut self, hints: &SchemaHints) -> Self {
+        self.seeds = hints.seed_fragments();
+        self
+    }
+
+    /// Verbatim text the model is likely to copy (seller quotes, Doc Summary gaps), for
+    /// seeding a [`SuffixDraftMatcher`].
+    pub fn seed_fragments(&self) -> Vec<String> {
+        self.seeds.clone()
     }
 
     /// Builds a recursive lookahead planner from a JSON Schema object (`type == "object"` with `"properties"`).
@@ -654,6 +743,9 @@ impl JsonSchemaLookahead {
 
     /// Builds a recursive lookahead planner from an OpenAI `response_format` JSON object
     /// (`{"type": "json_schema", "json_schema": {"schema": {...}}}`).
+    ///
+    /// The Doc Summary `structured_summary` schema gets compact style and eager arrays,
+    /// because its output is compact JSON whose `evidence` arrays usually hold one reference.
     pub fn from_response_format(response_format: &Value) -> Option<Self> {
         let rf = response_format.as_object()?;
         if let Some(ty) = rf.get("type").and_then(Value::as_str)
@@ -661,12 +753,21 @@ impl JsonSchemaLookahead {
         {
             return None;
         }
-        let schema = rf
-            .get("json_schema")
-            .and_then(Value::as_object)
+        let json_schema = rf.get("json_schema").and_then(Value::as_object);
+        let schema = json_schema
             .and_then(|js| js.get("schema"))
             .or_else(|| rf.get("schema"))?;
-        Self::from_json_schema(schema)
+        let la = Self::from_json_schema(schema)?;
+        let is_doc_summary = json_schema
+            .and_then(|js| js.get("name"))
+            .and_then(Value::as_str)
+            == Some(SUMMARY_PACK_SCHEMA_NAME);
+        Some(if is_doc_summary {
+            la.with_style(JsonFormattingStyle::Compact)
+                .with_eager_drafting(true)
+        } else {
+            la
+        })
     }
 
     /// Alias for [`Self::propose_next_literal`].
@@ -742,6 +843,8 @@ impl JsonSchemaLookahead {
             root,
             default_style: JsonFormattingStyle::Compact,
             close_after_all_fields: true,
+            eager: false,
+            seeds: Vec::new(),
             cache: ScanCache::default(),
         })
     }
@@ -821,6 +924,29 @@ impl JsonSchemaLookahead {
             return None;
         }
         self.chain_from_cursor(cursor.clone())
+    }
+
+    /// Like [`Self::propose_chained_literal`] but without the 8-step cap, stopping at
+    /// `max_chars` characters instead. Call it on committed text plus decoded DFlash2 drafts to
+    /// extend a draft block past 7 tokens.
+    pub fn propose_chained_after(&self, committed_text: &str, max_chars: usize) -> Option<String> {
+        if !self.is_plannable() || max_chars == 0 {
+            return None;
+        }
+        let mut cursor = {
+            let mut cache = self.cache.lock_inner();
+            cache.sync_prefix(committed_text);
+            cache.cursor.clone()
+        };
+        let mut out = String::new();
+        while out.chars().count() < max_chars {
+            let Some(step) = self.propose_from_cursor(&cursor) else {
+                break;
+            };
+            cursor.advance(&step);
+            out.push_str(&step);
+        }
+        non_empty(truncate_chars(out, max_chars))
     }
 
     fn chain_from_cursor(&self, mut cursor: JsonLookaheadCursor) -> Option<String> {
@@ -989,6 +1115,15 @@ impl JsonSchemaLookahead {
                     && !rest.is_empty()
                 {
                     Some(rest.to_string())
+                } else if self.eager
+                    && let Some(JsonSchemaNode::Primitive(JsonValueKind::Boolean)) =
+                        active_value_schema(top_schema, top_frame)
+                {
+                    ["true", "false"]
+                        .iter()
+                        .find_map(|b| b.strip_prefix(token.as_str()))
+                        .filter(|rest| !rest.is_empty())
+                        .map(str::to_string)
                 } else {
                     None
                 }
@@ -1010,6 +1145,38 @@ impl JsonSchemaLookahead {
                 out.push_str(rem_ws);
                 out.push_str(&opener);
                 Some(out)
+            }
+            ContainerState::ArrExpectFirstElem { trailing_ws } if self.eager => {
+                let JsonSchemaNode::Array {
+                    items: Some(item_schema),
+                } = top_schema?
+                else {
+                    return None;
+                };
+                let mut opener = String::new();
+                if !push_value_opener(&mut opener, item_schema, top_depth, &style, 0) {
+                    return None;
+                }
+                let target_ws = style.opener_ws(top_depth);
+                let rem_ws = remaining_ws(&target_ws, trailing_ws)?;
+                Some(format!("{rem_ws}{opener}"))
+            }
+            ContainerState::ArrAfterElem if self.eager => {
+                // Guess a single scalar element (such as one `evidence` reference). After an
+                // object element another one is as likely as `]`, so stop there.
+                let JsonSchemaNode::Array {
+                    items: Some(item_schema),
+                } = top_schema?
+                else {
+                    return None;
+                };
+                if matches!(
+                    item_schema.value_kind(),
+                    JsonValueKind::Object | JsonValueKind::Array
+                ) {
+                    return None;
+                }
+                Some(style.close_bracket(top_depth))
             }
             ContainerState::ArrExpectFirstElem { .. }
             | ContainerState::ArrAfterElem
@@ -1069,8 +1236,16 @@ impl JsonSchemaLookahead {
 
             let style = resolve_effective_style(detected, frame.inline, self.default_style);
             let has_any_required = fields.iter().any(|f| f.required);
-            if let Some(next) = next_unemitted_field(fields, &frame.emitted_keys, !has_any_required)
-            {
+            let wrote_optional = self.eager
+                && frame
+                    .emitted_keys
+                    .last()
+                    .is_some_and(|last| fields.iter().any(|f| &f.name == last && !f.required));
+            if let Some(next) = next_unemitted_field(
+                fields,
+                &frame.emitted_keys,
+                !has_any_required || wrote_optional,
+            ) {
                 if trailing_ws.contains('\n') {
                     // Model emitted a newline after value without a comma, which indicates closing `}`.
                     break;
@@ -1113,6 +1288,8 @@ impl JsonSchemaLookahead {
 }
 
 const MAX_CHAIN_DEPTH: usize = 8;
+/// `response_format.json_schema.name` of the Doc Summary 1.0.0 write-up.
+const SUMMARY_PACK_SCHEMA_NAME: &str = "structured_summary";
 /// Upper bound on chained single-step literals; 7 draft tokens never need more steps.
 const MAX_LITERAL_CHAIN_STEPS: usize = 8;
 const MAX_VALUE_STRING_CAPTURE_BYTES: usize = 128;
@@ -1185,8 +1362,16 @@ impl EffectiveStyle {
     }
 
     fn close_brace(&self, depth: usize) -> String {
+        self.close_container(depth, '}')
+    }
+
+    fn close_bracket(&self, depth: usize) -> String {
+        self.close_container(depth, ']')
+    }
+
+    fn close_container(&self, depth: usize, closer: char) -> String {
         match self {
-            Self::Compact | Self::Spaced => "}".to_string(),
+            Self::Compact | Self::Spaced => closer.to_string(),
             Self::Pretty {
                 newline, indent, ..
             } => {
@@ -1196,7 +1381,7 @@ impl EffectiveStyle {
                 for _ in 0..parent_depth {
                     s.push_str(indent);
                 }
-                s.push('}');
+                s.push(closer);
                 s
             }
         }
@@ -2372,6 +2557,19 @@ const XML_CALL_TAIL: &str = "\n</function>\n</tool_call>";
 /// Real Planner `sources[*].from` values (`planner/check.rs::SOURCES`).
 const PLANNER_SOURCE_KINDS: [&str; 4] = ["seller", "photo", "web", "ai"];
 const PLANNER_SUBMIT_RECORD: &str = "submit_record";
+const REVIEWER_SUBMIT_CHECK: &str = "submit_check";
+/// PERENCE submit tools whose JSON parameters are drafted eagerly, with nullable strings drafted
+/// as strings.
+const EAGER_FUNCTIONS: [&str; 3] =
+    [PLANNER_SUBMIT_RECORD, REVIEWER_SUBMIT_CHECK, "submit_note"];
+/// Reviewer `banned` once the model says the listing is banned: `kind` follows.
+const REVIEWER_BANNED_TRUE: &str = "\"isBlocked\":true";
+const REVIEWER_BANNED_KIND_OPENER: &str = ",\"kind\":\"";
+/// The opener of an Planner source's `from` value, and the most common source after it.
+const PLANNER_SOURCE_FROM_OPENER: &str = "\"from\":\"";
+const PLANNER_SOURCE_SELLER_QUOTE: &str = "seller\",\"quote\":\"";
+/// Step cap for [`ToolCallGrammarDrafter::propose_chained_after`]; `max_chars` is the real bound.
+const MAX_EXTENDED_CHAIN_STEPS: usize = 64;
 
 /// Optional standard-specific schema knowledge a PERENCE client sends with a request
 /// (`perence_schema_hints`), used to pre-seed [`ToolCallGrammarDrafter`] and [`SuffixDraftMatcher`].
@@ -2386,6 +2584,20 @@ pub struct SchemaHints {
     pub enum_options: std::collections::BTreeMap<String, Vec<String>>,
     /// Verbatim seller sentences the model is likely to quote in `sources`.
     pub seed_quotes: Vec<String>,
+    /// Verbatim Doc Summary case-file gaps the write-up is likely to copy.
+    pub gaps: Vec<String>,
+}
+
+impl SchemaHints {
+    /// Verbatim text the model is likely to copy: seller quotes, then gaps.
+    fn seed_fragments(&self) -> Vec<String> {
+        self.seed_quotes
+            .iter()
+            .chain(&self.gaps)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect()
+    }
 }
 
 impl SchemaHints {
@@ -2404,15 +2616,27 @@ struct ToolFunctionGrammar {
     params: Vec<JsonObjectField>,
     /// Compact JSON planner per parameter whose value is an object or array.
     json: Vec<Option<JsonSchemaLookahead>>,
+    /// Whether the JSON planners draft likely steps (PERENCE submit tools).
+    eager: bool,
 }
 
 impl ToolFunctionGrammar {
     fn new(name: String, params: Vec<JsonObjectField>) -> Self {
+        let eager = EAGER_FUNCTIONS.contains(&name.as_str());
         let json = params
             .iter()
-            .map(|p| JsonSchemaLookahead::for_tool_parameter(p.schema.clone()))
+            .map(|p| Self::planner(p.schema.clone(), eager))
             .collect();
-        Self { name, params, json }
+        Self {
+            name,
+            params,
+            json,
+            eager,
+        }
+    }
+
+    fn planner(schema: JsonSchemaNode, eager: bool) -> Option<JsonSchemaLookahead> {
+        JsonSchemaLookahead::for_tool_parameter(schema).map(|la| la.with_eager_drafting(eager))
     }
 
     fn param_index(&self, name: &str) -> Option<usize> {
@@ -2459,7 +2683,8 @@ impl ToolFunctionGrammar {
 pub struct ToolCallGrammarDrafter {
     functions: Vec<ToolFunctionGrammar>,
     expected_tool: Option<String>,
-    seed_quotes: Vec<String>,
+    /// Seller quotes and gaps from [`SchemaHints`].
+    seeds: Vec<String>,
 }
 
 impl ToolCallGrammarDrafter {
@@ -2471,7 +2696,13 @@ impl ToolCallGrammarDrafter {
             let Some(name) = function.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            let mut params = match function.get("parameters").map(JsonSchemaNode::from_schema) {
+            let mut parameters = function.get("parameters").cloned();
+            if EAGER_FUNCTIONS.contains(&name)
+                && let Some(schema) = parameters.as_mut()
+            {
+                draft_nullable_as_non_null(schema);
+            }
+            let mut params = match parameters.as_ref().map(JsonSchemaNode::from_schema) {
                 Some(JsonSchemaNode::Object { fields, .. }) => fields,
                 _ => Vec::new(),
             };
@@ -2486,7 +2717,7 @@ impl ToolCallGrammarDrafter {
         Some(Self {
             functions,
             expected_tool: None,
-            seed_quotes: Vec::new(),
+            seeds: Vec::new(),
         })
     }
 
@@ -2494,7 +2725,7 @@ impl ToolCallGrammarDrafter {
     /// options for Planner `submit_record`, and seller quotes for suffix seeding.
     pub fn with_schema_hints(mut self, hints: &SchemaHints) -> Self {
         self.expected_tool = hints.expected_tool.clone();
-        self.seed_quotes = hints.seed_quotes.clone();
+        self.seeds = hints.seed_fragments();
         if hints.item_fields.is_empty() {
             return self;
         }
@@ -2522,7 +2753,7 @@ impl ToolCallGrammarDrafter {
                 additional_properties: None,
             };
             function.json[idx] =
-                JsonSchemaLookahead::for_tool_parameter(function.params[idx].schema.clone());
+                ToolFunctionGrammar::planner(function.params[idx].schema.clone(), function.eager);
         }
         self
     }
@@ -2606,6 +2837,7 @@ impl ToolCallGrammarDrafter {
         }
 
         let mut emitted: Vec<String> = Vec::new();
+        let mut closed: Vec<(String, &str)> = Vec::new();
         let mut cursor = rest;
         while let Some(p) = cursor.find(XML_PARAMETER_OPEN) {
             let after_open = &cursor[p + XML_PARAMETER_OPEN.len()..];
@@ -2624,12 +2856,13 @@ impl ToolCallGrammarDrafter {
             let value_region = &after_open[key_end + 1..];
             match value_region.find(XML_PARAMETER_CLOSE) {
                 Some(value_end) => {
+                    closed.push((key.clone(), &value_region[..value_end]));
                     emitted.push(key);
                     cursor = &value_region[value_end + XML_PARAMETER_CLOSE.len()..];
                 }
                 None => {
                     emitted.push(key.clone());
-                    return self.propose_in_value(function, &key, &emitted, value_region);
+                    return self.propose_in_value(function, &key, &emitted, &closed, value_region);
                 }
             }
         }
@@ -2664,11 +2897,39 @@ impl ToolCallGrammarDrafter {
         non_empty(text.split_off(generated_prefix.len()))
     }
 
+    /// Like [`Self::propose_chained_literal`] but bounded by `max_chars` characters instead of
+    /// 8 steps. Call it on committed text plus decoded DFlash2 drafts to extend a draft block
+    /// past 7 tokens.
+    pub fn propose_chained_after(&self, committed_text: &str, max_chars: usize) -> Option<String> {
+        let mut text = committed_text.to_string();
+        let mut chars = 0;
+        for _ in 0..MAX_EXTENDED_CHAIN_STEPS {
+            if chars >= max_chars {
+                break;
+            }
+            let Some(step) = self.propose_next_literal(&text) else {
+                break;
+            };
+            chars += step.chars().count();
+            text.push_str(&step);
+        }
+        non_empty(truncate_chars(
+            text.split_off(committed_text.len()),
+            max_chars,
+        ))
+    }
+
+    /// Seller quotes and Doc Summary gaps from the schema hints, for suffix-matcher seeding.
+    pub fn seed_fragments(&self) -> Vec<String> {
+        self.seeds.clone()
+    }
+
     fn propose_in_value(
         &self,
         function: &ToolFunctionGrammar,
         key: &str,
         emitted: &[String],
+        closed: &[(String, &str)],
         value_region: &str,
     ) -> Option<String> {
         let idx = function.param_index(key)?;
@@ -2681,14 +2942,29 @@ impl ToolCallGrammarDrafter {
         };
         let closing = format!("{close}{}", function.after_params_literal(emitted));
 
-        if let Some(la) = &function.json[idx] {
+        if function.name == REVIEWER_SUBMIT_CHECK
+            && key == "banned"
+            && value.ends_with(REVIEWER_BANNED_TRUE)
+        {
+            return Some(REVIEWER_BANNED_KIND_OPENER.to_string());
+        }
+
+        let is_planner_sources = function.name == PLANNER_SUBMIT_RECORD && key == "sources";
+        let mirrored = is_planner_sources
+            .then(|| planner_sources_mirroring_item(function, closed))
+            .flatten();
+        if let Some(la) = mirrored.as_ref().or(function.json[idx].as_ref()) {
             let mut cursor = JsonLookaheadCursor::new();
             cursor.advance(value);
             if cursor.is_root_closed() {
                 let end = value.rfind(['}', ']'])? + 1;
                 return non_empty(closing.strip_prefix(&value[end..])?.to_string());
             }
-            return la.next_literal_from_cursor(&cursor);
+            let mut literal = la.next_literal_from_cursor(&cursor)?;
+            if is_planner_sources && literal.ends_with(PLANNER_SOURCE_FROM_OPENER) {
+                literal.push_str(PLANNER_SOURCE_SELLER_QUOTE);
+            }
+            return Some(literal);
         }
 
         let options: Option<Vec<String>> = match &function.params[idx].schema {
@@ -2715,7 +2991,8 @@ impl ToolCallGrammarDrafter {
         non_empty(closing.strip_prefix(&value_region[typed_at..])?.to_string())
     }
 
-    /// Structural fragments of every tool call plus seller quotes, for suffix-matcher seeding.
+    /// Structural fragments of every tool call plus [`Self::seed_fragments`], for
+    /// suffix-matcher seeding.
     pub fn boilerplate_fragments(&self) -> Vec<String> {
         let mut fragments = Vec::new();
         for function in &self.functions {
@@ -2735,7 +3012,7 @@ impl ToolCallGrammarDrafter {
             }
             fragments.push(call);
         }
-        fragments.extend(self.seed_quotes.iter().cloned());
+        fragments.extend(self.seeds.iter().cloned());
         fragments.retain(|f| !f.is_empty());
         fragments.dedup();
         fragments
@@ -2754,6 +3031,86 @@ impl ToolCallGrammarDrafter {
 
 fn non_empty(s: String) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
+}
+
+/// The first `max_chars` characters of `s`.
+fn truncate_chars(mut s: String, max_chars: usize) -> String {
+    if let Some((cut, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(cut);
+    }
+    s
+}
+
+/// A planner for Planner `submit_record.sources` whose keys are `/<key>` for each key of the
+/// already written `item`, in item order; `None` before `item` is closed.
+fn planner_sources_mirroring_item(
+    function: &ToolFunctionGrammar,
+    closed: &[(String, &str)],
+) -> Option<JsonSchemaLookahead> {
+    let item = closed.iter().find(|(key, _)| key == "item")?.1;
+    let body = item.trim().strip_suffix('}')?;
+    let mut cursor = JsonLookaheadCursor::new();
+    cursor.advance(body);
+    let [frame] = cursor.stack.as_slice() else {
+        return None;
+    };
+    if cursor.in_string || frame.emitted_keys.is_empty() {
+        return None;
+    }
+    let idx = function.param_index("sources")?;
+    let JsonSchemaNode::Object {
+        additional_properties: Some(source),
+        ..
+    } = &function.params[idx].schema
+    else {
+        return None;
+    };
+    let fields = frame
+        .emitted_keys
+        .iter()
+        .map(|key| JsonObjectField {
+            name: format!("/{key}"),
+            required: false,
+            schema: (**source).clone(),
+        })
+        .collect();
+    ToolFunctionGrammar::planner(
+        JsonSchemaNode::Object {
+            fields,
+            additional_properties: Some(source.clone()),
+        },
+        function.eager,
+    )
+}
+
+/// Rewrites `["string", "null"]`-style types to the non-null type and drops `null` from enums,
+/// recursively, so drafting opens the string a PERENCE tool writes almost every time (a `null`
+/// is still accepted, only not drafted).
+fn draft_nullable_as_non_null(schema: &mut Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(types)) = obj.get("type") {
+        let non_null: Vec<&Value> = types
+            .iter()
+            .filter(|t| t.as_str() != Some("null"))
+            .collect();
+        if let [only] = non_null.as_slice() {
+            let only = (*only).clone();
+            obj.insert("type".to_string(), only);
+        }
+    }
+    if let Some(Value::Array(options)) = obj.get_mut("enum") {
+        options.retain(|v| !v.is_null());
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(child) = obj.get_mut(key) {
+            draft_nullable_as_non_null(child);
+        }
+    }
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        props.values_mut().for_each(draft_nullable_as_non_null);
+    }
 }
 
 /// Gives Planner `submit_record.sources` (declared as a bare object) its real value shape:
@@ -2968,7 +3325,16 @@ const HEADER_TENANT_ID: &str = "x-perence-tenant-id";
 const HEADER_PRIORITY: &str = "x-perence-priority";
 const HEADER_ZDR: &str = "x-perence-zdr";
 const HEADER_CACHE_TTL_SECS: &str = "x-perence-cache-ttl-sec";
+const HEADER_CACHE_WRITE: &str = "x-perence-cache-write";
+const HEADER_FINAL_TURN: &str = "x-perence-final-turn";
+const HEADER_CACHE_KEY: &str = "x-perence-cache-key";
+const HEADER_CACHE_TURN: &str = "x-perence-cache-turn";
 const BODY_SCHEMA_HINTS: &str = "perence_schema_hints";
+
+/// Longest any ephemeral prefix-cache entry may live, whatever the request asks for.
+pub const MAX_EPHEMERAL_CACHE_TTL_SECS: u64 = 300;
+/// Length of a canonical padded standard base64 encoding of 32 bytes.
+const BLIND_CACHE_KEY_B64_LEN: usize = 44;
 
 /// Prefix-cache lifetime for a non-ZDR request that names none: one hour.
 pub const DEFAULT_CACHE_TTL_SECS: u64 = 3600;
@@ -3028,39 +3394,20 @@ impl RequestContract {
     {
         let headers: Vec<(&str, &str)> = headers.into_iter().collect();
         let hint = RequestToolHint::resolve(headers.iter().copied(), body, None)?;
-        let header = |name: &str| {
-            headers
-                .iter()
-                .rev()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .and_then(|(_, v)| non_empty_trimmed(v))
-        };
-        let root = body.and_then(Value::as_object);
-        let body_str = |key: &str| {
-            root.and_then(|r| r.get(key))
-                .and_then(Value::as_str)
-                .and_then(non_empty_trimmed)
-        };
+        let fields = RequestFields::new(&headers, body);
+        let header = |name: &str| fields.header(name);
 
-        let run_id = header(HEADER_RUN_ID).or_else(|| body_str("prompt_cache_key"));
+        let run_id = header(HEADER_RUN_ID).or_else(|| fields.body_str("prompt_cache_key"));
         let tenant_id = header(HEADER_TENANT_ID);
         let priority = header(HEADER_PRIORITY)
             .and_then(|v| RequestPriority::parse(&v))
             .unwrap_or_else(|| RequestPriority::default_for(&hint.tool));
-        let retention = body_str("prompt_cache_retention");
-        let zdr = header(HEADER_ZDR)
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-            || root.and_then(|r| r.get("store")).and_then(Value::as_bool) == Some(false)
-            || retention
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case("none"));
+        let zdr = fields.zdr();
         let cache_ttl_secs = if zdr {
             0
         } else {
-            header(HEADER_CACHE_TTL_SECS)
-                .and_then(|v| v.parse::<u64>().ok())
-                .or_else(|| retention.as_deref().and_then(parse_cache_retention_secs))
-                .or_else(|| body.and_then(anthropic_cache_control_ttl_secs))
+            fields
+                .requested_cache_ttl_secs()
                 .unwrap_or(DEFAULT_CACHE_TTL_SECS)
         };
 
@@ -3072,12 +3419,253 @@ impl RequestContract {
             priority,
             zdr,
             cache_ttl_secs,
-            schema_hints: root.and_then(extract_schema_hints),
+            schema_hints: fields.root.and_then(extract_schema_hints),
         })
     }
 
     pub fn tool_hint(&self) -> RequestToolHint {
         RequestToolHint::new(self.tool.clone(), self.release.clone())
+    }
+
+    /// Whether a person is waiting on this request.
+    pub fn interactive_priority(&self) -> bool {
+        self.priority == RequestPriority::Interactive
+    }
+}
+
+/// Case-insensitive `x-perence-*` header and OpenAI body field reads shared by
+/// [`RequestContract`] and [`PrivacyPolicy`], so both agree on ZDR and cache lifetime.
+struct RequestFields<'h, 'b> {
+    headers: &'h [(&'h str, &'h str)],
+    body: Option<&'b Value>,
+    root: Option<&'b serde_json::Map<String, Value>>,
+}
+
+impl<'h, 'b> RequestFields<'h, 'b> {
+    fn new(headers: &'h [(&'h str, &'h str)], body: Option<&'b Value>) -> Self {
+        Self {
+            headers,
+            body,
+            root: body.and_then(Value::as_object),
+        }
+    }
+
+    /// The last non-empty value of header `name`.
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .and_then(|(_, v)| non_empty_trimmed(v))
+    }
+
+    fn header_flag(&self, name: &str) -> Option<bool> {
+        match self.header(name)?.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn body_str(&self, key: &str) -> Option<String> {
+        self.root
+            .and_then(|r| r.get(key))
+            .and_then(Value::as_str)
+            .and_then(non_empty_trimmed)
+    }
+
+    /// Zero data retention: `x-perence-zdr: true`, `store: false`, or
+    /// `prompt_cache_retention: "none"`.
+    fn zdr(&self) -> bool {
+        self.header_flag(HEADER_ZDR) == Some(true)
+            || self
+                .root
+                .and_then(|r| r.get("store"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            || self
+                .body_str("prompt_cache_retention")
+                .is_some_and(|r| r.eq_ignore_ascii_case("none"))
+    }
+
+    /// The cache lifetime the request names, uncapped: `x-perence-cache-ttl-sec`, then
+    /// `prompt_cache_retention`, then Anthropic `cache_control`.
+    fn requested_cache_ttl_secs(&self) -> Option<u64> {
+        self.header(HEADER_CACHE_TTL_SECS)
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                self.body_str("prompt_cache_retention")
+                    .as_deref()
+                    .and_then(parse_cache_retention_secs)
+            })
+            .or_else(|| self.body.and_then(anthropic_cache_control_ttl_secs))
+    }
+}
+
+/// A client-derived 32-byte prefix-cache key (`x-perence-cache-key`). The server only compares
+/// it, so its bytes must never reach a log or outlive the value: `Debug` prints
+/// `BlindCacheKey([REDACTED])` and `Drop` overwrites every byte.
+#[derive(Clone)]
+pub struct BlindCacheKey([u8; 32]);
+
+impl BlindCacheKey {
+    /// Accepts exactly the canonical padded standard base64 encoding of 32 bytes (44
+    /// characters, one `=`, zero trailing bits); anything else is `None`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        use base64::Engine as _;
+        if raw.len() != BLIND_CACHE_KEY_B64_LEN {
+            return None;
+        }
+        let mut key = Self([0; 32]);
+        let written = base64::engine::general_purpose::STANDARD
+            .decode_slice(raw, &mut key.0)
+            .ok()?;
+        (written == key.0.len()).then_some(key)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for BlindCacheKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlindCacheKey([REDACTED])")
+    }
+}
+
+/// Constant-time, so comparing keys does not leak how many leading bytes match.
+impl PartialEq for BlindCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+    }
+}
+
+impl Eq for BlindCacheKey {}
+
+impl Drop for BlindCacheKey {
+    fn drop(&mut self) {
+        for byte in self.0.iter_mut() {
+            // SAFETY: `byte` is a valid, aligned, exclusive reference into `self.0`. A volatile
+            // write cannot be removed as a dead store, unlike a plain assignment before free.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What a request allows the server to keep, parsed from headers and body alone, before and
+/// independently of tool resolution, so an unrecognised tool can never bypass ZDR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyPolicy {
+    /// Zero data retention: no cache read or write.
+    pub zdr: bool,
+    /// Prefix-cache lifetime, at most [`MAX_EPHEMERAL_CACHE_TTL_SECS`]; `0` means no cache
+    /// access (always `0` under ZDR or with a rejected cache key).
+    pub cache_ttl_secs: u64,
+    /// Whether this request may write the cache: `false` under `x-perence-cache-write: false`,
+    /// on the final turn, under ZDR, or with a rejected cache key.
+    pub cache_write: bool,
+    /// `x-perence-final-turn: true`: no later turn will reuse this prefix.
+    pub final_turn: bool,
+    /// `x-perence-priority: interactive`.
+    pub interactive_priority: bool,
+    /// Valid `x-perence-cache-key`.
+    pub cache_key: Option<BlindCacheKey>,
+    /// `x-perence-cache-key` was present but malformed, so cache access is off (fail closed).
+    pub cache_key_rejected: bool,
+    /// `x-perence-cache-turn`: the conversation turn the cache key belongs to.
+    pub cache_turn: Option<u32>,
+}
+
+impl PrivacyPolicy {
+    pub fn parse<'a, I>(headers: I, body: Option<&Value>) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let headers: Vec<(&str, &str)> = headers.into_iter().collect();
+        Self::from_fields(&RequestFields::new(&headers, body))
+    }
+
+    fn from_fields(fields: &RequestFields<'_, '_>) -> Self {
+        let zdr = fields.zdr();
+        let raw_key = fields.header(HEADER_CACHE_KEY);
+        let cache_key = raw_key.as_deref().and_then(BlindCacheKey::parse);
+        let cache_key_rejected = raw_key.is_some() && cache_key.is_none();
+        let cache_ttl_secs = if zdr || cache_key_rejected {
+            0
+        } else {
+            fields
+                .requested_cache_ttl_secs()
+                .unwrap_or(MAX_EPHEMERAL_CACHE_TTL_SECS)
+                .min(MAX_EPHEMERAL_CACHE_TTL_SECS)
+        };
+        let final_turn = fields.header_flag(HEADER_FINAL_TURN) == Some(true);
+        let cache_write = cache_ttl_secs > 0
+            && !final_turn
+            && fields.header_flag(HEADER_CACHE_WRITE) != Some(false);
+        Self {
+            zdr,
+            cache_ttl_secs,
+            cache_write,
+            final_turn,
+            interactive_priority: fields
+                .header(HEADER_PRIORITY)
+                .and_then(|v| RequestPriority::parse(&v))
+                == Some(RequestPriority::Interactive),
+            cache_key,
+            cache_key_rejected,
+            cache_turn: fields
+                .header(HEADER_CACHE_TURN)
+                .and_then(|v| v.parse().ok()),
+        }
+    }
+
+    /// Whether a cached prefix may be restored for this request.
+    pub fn allows_cache_read(&self) -> bool {
+        !self.zdr && self.cache_ttl_secs > 0
+    }
+
+    /// Whether this request's prefix may be stored.
+    pub fn allows_cache_write(&self) -> bool {
+        self.allows_cache_read() && self.cache_write
+    }
+}
+
+/// A request's [`PrivacyPolicy`], always present, next to its [`RequestContract`], which
+/// is `None` when no PERENCE tool resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestEnvelope {
+    pub privacy: PrivacyPolicy,
+    pub contract: Option<RequestContract>,
+}
+
+impl RequestEnvelope {
+    pub fn parse<'a, I>(headers: I, body: Option<&Value>) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let headers: Vec<(&str, &str)> = headers.into_iter().collect();
+        Self {
+            privacy: PrivacyPolicy::from_fields(&RequestFields::new(&headers, body)),
+            contract: RequestContract::parse(headers.iter().copied(), body),
+        }
+    }
+
+    pub fn cache_write(&self) -> bool {
+        self.privacy.cache_write
+    }
+
+    pub fn final_turn(&self) -> bool {
+        self.privacy.final_turn
+    }
+
+    pub fn interactive_priority(&self) -> bool {
+        self.privacy.interactive_priority
     }
 }
 
@@ -4427,6 +5015,7 @@ mod wave1c_tests {
             .into_iter()
             .collect(),
             seed_quotes: vec!["Battery health is 91% in Settings.".to_string()],
+            gaps: Vec::new(),
         }
     }
 
@@ -4605,12 +5194,13 @@ mod wave1c_tests {
         );
         let sources =
             format!("{item}{{\"title\":\"iPhone\"}}\n</parameter>\n<parameter=sources>\n");
-        // `sources` values use the real Planner source enum (`seller | photo | web | ai`).
+        // `sources` values use the real Planner source enum (`seller | photo | web | ai`), drafting
+        // the most common `seller` source with its quote.
         assert_eq!(
             drafter
                 .propose_next_literal(&format!("{sources}{{\"/title\":"))
                 .as_deref(),
-            Some("{\"from\":\"")
+            Some("{\"from\":\"seller\",\"quote\":\"")
         );
         assert_eq!(
             drafter
@@ -5418,5 +6008,562 @@ mod v14_tests {
         assert!(plan_ord4.suffix_count >= 3);
         assert_eq!(plan_ord4.mtp_budget, 0);
         assert_eq!(plan_ord4.target_batch_b, plan_ord4.draft_tokens.len() + 1);
+    }
+}
+
+#[cfg(test)]
+mod track_e1_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// `base64(0x00, 0x01, .., 0x1f)`: 32 bytes, canonical padded standard alphabet.
+    const KEY_B64: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn key_bytes() -> [u8; 32] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // PrivacyPolicy
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn e1_privacy_policy_is_parsed_even_when_no_tool_resolves() {
+        let headers = [("X-PERENCE-ZDR", "true"), ("x-perence-cache-ttl-sec", "300")];
+        assert!(RequestContract::parse(headers, None).is_none());
+
+        let envelope = RequestEnvelope::parse(headers, None);
+        assert!(envelope.contract.is_none());
+        assert!(envelope.privacy.zdr);
+        assert_eq!(envelope.privacy.cache_ttl_secs, 0);
+        assert!(!envelope.privacy.cache_write);
+        assert!(!envelope.privacy.allows_cache_read());
+        assert!(!envelope.privacy.allows_cache_write());
+    }
+
+    #[test]
+    fn e1_body_store_false_or_retention_none_forces_zdr() {
+        for body in [
+            json!({"store": false}),
+            json!({"prompt_cache_retention": "none"}),
+        ] {
+            let p = PrivacyPolicy::parse([], Some(&body));
+            assert!(p.zdr, "{body}");
+            assert_eq!(p.cache_ttl_secs, 0);
+            assert!(!p.cache_write);
+        }
+    }
+
+    #[test]
+    fn e1_cache_ttl_is_capped_at_300_seconds_and_zero_means_no_cache() {
+        let ttl = |headers: &[(&str, &str)], body: Option<&Value>| {
+            PrivacyPolicy::parse(headers.iter().copied(), body).cache_ttl_secs
+        };
+        assert_eq!(MAX_EPHEMERAL_CACHE_TTL_SECS, 300);
+        assert_eq!(ttl(&[("x-perence-cache-ttl-sec", "3600")], None), 300);
+        assert_eq!(ttl(&[("x-perence-cache-ttl-sec", "120")], None), 120);
+        assert_eq!(ttl(&[], None), 300);
+        assert_eq!(
+            ttl(&[], Some(&json!({"prompt_cache_retention": "24h"}))),
+            300
+        );
+        assert_eq!(
+            ttl(&[], Some(&json!({"prompt_cache_retention": "90s"}))),
+            90
+        );
+
+        let zero = PrivacyPolicy::parse([("x-perence-cache-ttl-sec", "0")], None);
+        assert_eq!(zero.cache_ttl_secs, 0);
+        assert!(!zero.zdr);
+        assert!(!zero.allows_cache_read());
+        assert!(!zero.allows_cache_write());
+    }
+
+    #[test]
+    fn e1_cache_write_final_turn_and_priority_flags() {
+        let default = PrivacyPolicy::parse([], None);
+        assert!(default.cache_write && !default.final_turn && !default.interactive_priority);
+        assert!(default.allows_cache_read() && default.allows_cache_write());
+
+        let no_write = PrivacyPolicy::parse([("x-perence-cache-write", "false")], None);
+        assert!(!no_write.cache_write);
+        assert!(no_write.allows_cache_read() && !no_write.allows_cache_write());
+
+        let last = PrivacyPolicy::parse([("x-perence-final-turn", "true")], None);
+        assert!(last.final_turn && !last.cache_write);
+
+        let chat = PrivacyPolicy::parse(
+            [
+                ("x-perence-priority", "Interactive"),
+                ("x-perence-cache-turn", "3"),
+            ],
+            None,
+        );
+        assert!(chat.interactive_priority);
+        assert_eq!(chat.cache_turn, Some(3));
+    }
+
+    #[test]
+    fn e1_blind_cache_key_accepts_only_canonical_44_char_standard_base64() {
+        assert_eq!(
+            BlindCacheKey::parse(KEY_B64).unwrap().as_bytes(),
+            &key_bytes()
+        );
+
+        let rejects = [
+            // Unpadded (43 characters).
+            KEY_B64.trim_end_matches('='),
+            // URL-safe alphabet.
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd-h_=",
+            // Non-zero trailing bits in the last data character (`9` where only `8` is canonical).
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=",
+            // 36 bytes.
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIj",
+            // Surrounding whitespace.
+            " AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            "",
+        ];
+        for raw in rejects {
+            assert!(BlindCacheKey::parse(raw).is_none(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn e1_blind_cache_key_never_appears_in_debug_output() {
+        let p = PrivacyPolicy::parse([("x-perence-cache-key", KEY_B64)], None);
+        assert!(p.cache_key.is_some());
+        let shown = format!("{p:?}");
+        assert!(shown.contains("BlindCacheKey([REDACTED])"), "{shown}");
+        assert!(!shown.contains(KEY_B64));
+        assert!(!shown.contains("31"), "no raw key byte values: {shown}");
+        assert_eq!(
+            format!("{:?}", BlindCacheKey::parse(KEY_B64).unwrap()),
+            "BlindCacheKey([REDACTED])"
+        );
+    }
+
+    #[test]
+    fn e1_blind_cache_key_drop_zeroes_its_bytes() {
+        let mut slot = std::mem::MaybeUninit::new(BlindCacheKey::parse(KEY_B64).unwrap());
+        // SAFETY: `slot` was initialised above and is dropped exactly once here.
+        unsafe { slot.assume_init_drop() };
+        // SAFETY: `BlindCacheKey` is a plain `[u8; 32]`, and its `Drop` wrote every byte, so the
+        // storage is initialised bytes still owned by `slot`.
+        let bytes: [u8; 32] = unsafe { std::ptr::read(slot.as_ptr().cast::<[u8; 32]>()) };
+        assert_eq!(bytes, [0u8; 32]);
+    }
+
+    #[test]
+    fn e1_malformed_cache_key_fails_closed() {
+        let p = PrivacyPolicy::parse(
+            [
+                ("x-perence-cache-key", "not-a-key"),
+                ("x-perence-cache-ttl-sec", "200"),
+            ],
+            None,
+        );
+        assert!(p.cache_key.is_none());
+        assert!(p.cache_key_rejected);
+        assert_eq!(p.cache_ttl_secs, 0);
+        assert!(!p.cache_write);
+        assert!(!p.allows_cache_read());
+    }
+
+    #[test]
+    fn e1_envelope_exposes_privacy_flags_next_to_the_contract() {
+        let headers = [
+            ("x-perence-tool", "tool-faq"),
+            ("x-perence-release", "2.0.2"),
+            ("x-perence-final-turn", "true"),
+            ("x-perence-priority", "interactive"),
+            ("x-perence-cache-key", KEY_B64),
+        ];
+        let envelope = RequestEnvelope::parse(headers, None);
+        let contract = envelope.contract.as_ref().expect("tool resolves");
+        assert_eq!(contract.tool.as_tool_id(), "tool-faq");
+        assert_eq!(contract.zdr, envelope.privacy.zdr);
+        assert!(contract.interactive_priority());
+        assert!(envelope.final_turn());
+        assert!(!envelope.cache_write());
+        assert!(envelope.interactive_priority());
+        assert_eq!(
+            envelope.privacy.cache_key.as_ref().unwrap().as_bytes(),
+            &key_bytes()
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // All 7 production tools
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn e1_recognizes_all_seven_production_tool_ids_and_aliases() {
+        assert_eq!(DEFAULT_TOOL_IDS.len(), 7);
+        for id in DEFAULT_TOOL_IDS {
+            let hint = RequestToolHint::from_headers([("x-perence-tool", id)]).unwrap();
+            assert_eq!(hint.tool.as_tool_id(), id);
+            assert!(hint.tool.is_production_tool(), "{id}");
+            assert!(!hint.tool.known_releases().is_empty(), "{id}");
+        }
+        for (alias, id) in [
+            ("planner_price", "tool-price"),
+            ("Planner_Price_Judge", "tool-eval"),
+            ("reviewer_faq", "tool-faq"),
+            ("doc_summary", "doc-summary"),
+        ] {
+            assert_eq!(ToolId::parse_tool_id(alias).unwrap().as_tool_id(), id);
+        }
+        assert!(!ToolId::Custom("my-tool".into()).is_production_tool());
+        assert_eq!(ToolId::Planner.known_releases(), &["2.0.1", "2.0.0"]);
+        assert_eq!(ToolId::Reviewer.known_releases(), &["2.0.2", "2.0.0"]);
+        assert_eq!(ToolId::ChatAssistant.known_releases(), &["2.0.1", "2.0.0"]);
+    }
+
+    #[test]
+    fn e1_detects_price_judge_faq_and_doc_summary_from_system_prompts() {
+        let judge = RequestToolHint::from_system_prompt(
+            "System prompt: tool-beta. Your separate job is to evaluate the candidate \
+             offers and suggest three prices.",
+        )
+        .unwrap();
+        assert_eq!(judge.tool.as_tool_id(), "tool-eval");
+        assert_eq!(judge.release, "2.0.1");
+
+        let finder = RequestToolHint::from_system_prompt(
+            "System prompt: tool-beta. Your first job is to find candidate listings,",
+        )
+        .unwrap();
+        assert_eq!(finder.tool.as_tool_id(), "tool-price");
+        assert_eq!(finder.release, "2.0.1");
+
+        let faq = RequestToolHint::from_system_prompt(
+            "System prompt: tool-delta. You read one listing",
+        )
+        .unwrap();
+        assert_eq!(faq.release, "2.0.2");
+
+        let summary = RequestToolHint::from_system_prompt(
+            "System prompt: tool-summary for the standard that holds it.",
+        )
+        .unwrap();
+        assert_eq!(summary.tool.as_tool_id(), "doc-summary");
+        assert_eq!(summary.release, "1.0.0");
+
+        // Tools whose default release still exists keep it.
+        let planner =
+            RequestToolHint::from_system_prompt("System prompt: tool-alpha. You turn").unwrap();
+        assert_eq!(planner.release, DEFAULT_TOOL_RELEASE);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Doc Summary strict response_format
+    // ---------------------------------------------------------------------------------------
+
+    fn summary_response_format() -> Value {
+        let part = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "evidence"],
+            "properties": {
+                "text": {"type": "string"},
+                "evidence": {"type": "array", "items": {"type": "string", "enum": [
+                    "Listing v1", "Listing at sale", "Message 2", "Sale",
+                    "What the records do not hold"
+                ]}},
+            },
+        });
+        json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "structured_summary",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["summary", "whatYouNeedToKnow"],
+                    "properties": {"summary": part, "whatYouNeedToKnow": {"type": "array", "items": part}},
+                },
+            },
+        })
+    }
+
+    #[test]
+    fn e1_doc_summary_lookahead_drafts_the_whole_skeleton() {
+        let la = JsonSchemaLookahead::from_response_format(&summary_response_format()).unwrap();
+        let chain = |p: &str| la.propose_chained_literal(p);
+
+        assert_eq!(chain("").as_deref(), Some("{\"summary\":{\"text\":\""));
+        let s = "{\"summary\":{\"text\":\"The case file holds the sale.\"";
+        assert_eq!(chain(s).as_deref(), Some(",\"evidence\":[\""));
+        let s = format!("{s},\"evidence\":[\"Sa");
+        assert_eq!(
+            chain(&s).as_deref(),
+            Some("le\"]},\"whatYouNeedToKnow\":[{\"text\":\"")
+        );
+        // Ambiguous enum prefix waits; one more character completes it.
+        let amb = "{\"summary\":{\"text\":\"x\",\"evidence\":[\"Listing";
+        assert_eq!(chain(amb), None);
+        assert_eq!(
+            chain(&format!("{amb} a")).as_deref(),
+            Some("t sale\"]},\"whatYouNeedToKnow\":[{\"text\":\"")
+        );
+
+        let w = "{\"summary\":{\"text\":\"x\",\"evidence\":[\"Sale\"]},\"whatYouNeedToKnow\":[{\"text\":\"No tracking is held.\"";
+        assert_eq!(chain(w).as_deref(), Some(",\"evidence\":[\""));
+        assert_eq!(
+            chain(&format!("{w},\"evidence\":[\"What")).as_deref(),
+            Some(" the records do not hold\"]}")
+        );
+    }
+
+    #[test]
+    fn e1_doc_summary_lookahead_exposes_gap_and_quote_seeds() {
+        let hints = SchemaHints {
+            gaps: vec!["No tracking is held for this order.".into()],
+            seed_quotes: vec!["Sent it on Monday.".into()],
+            ..Default::default()
+        };
+        let la = JsonSchemaLookahead::from_response_format(&summary_response_format())
+            .unwrap()
+            .with_schema_hints(&hints);
+        assert_eq!(
+            la.seed_fragments(),
+            vec![
+                "Sent it on Monday.".to_string(),
+                "No tracking is held for this order.".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn e1_propose_chained_after_truncates_on_char_boundaries() {
+        let la = JsonSchemaLookahead::from_response_format(&summary_response_format()).unwrap();
+        let full = la.propose_chained_literal("").unwrap();
+        assert_eq!(
+            la.propose_chained_after("", 1000).as_deref(),
+            Some(full.as_str())
+        );
+        assert_eq!(la.propose_chained_after("", 5).as_deref(), Some("{\"sum"));
+        assert_eq!(la.propose_chained_after("", 0), None);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Reviewer submit_check / submit_note
+    // ---------------------------------------------------------------------------------------
+
+    fn faq_items() -> Value {
+        json!({
+            "type": "array", "minItems": 3, "maxItems": 6,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "answer": {"type": ["string", "null"]},
+                    "needsSeller": {"type": "boolean"},
+                },
+                "required": ["question", "answer", "needsSeller"],
+            },
+        })
+    }
+
+    fn reviewer_tools() -> Value {
+        json!([
+            {"type": "function", "function": {"name": "submit_check", "parameters": {
+                "type": "object",
+                "properties": {
+                    "score": {"type": "integer"},
+                    "summary": {"type": "string"},
+                    "banned": {"type": "object", "properties": {
+                        "isBlocked": {"type": "boolean"},
+                        "kind": {"type": ["string", "null"], "enum": ["banned_item", "scam", null]},
+                        "reason": {"type": ["string", "null"]},
+                    }, "required": ["isBlocked"]},
+                    "fixes": {"type": "array", "items": {"type": "object", "properties": {
+                        "field": {"type": "string"},
+                        "importance": {"type": "string", "enum": ["important", "minor", "warning"]},
+                        "problem": {"type": "string"},
+                        "fix": {"type": "string"},
+                    }, "required": ["importance", "problem", "fix"]}},
+                    "questions": {"type": "array", "items": {"type": "string"}},
+                    "sellerQuestions": {"type": "array", "items": {"type": "object", "properties": {
+                        "question": {"type": "string"}, "field": {"type": "string"},
+                    }, "required": ["question"]}},
+                    "sources": {"type": "array", "items": {"type": "object", "properties": {
+                        "url": {"type": "string"}, "title": {"type": "string"}, "finding": {"type": "string"},
+                    }, "required": ["url", "finding"]}},
+                    "faq": faq_items(),
+                },
+            }}},
+            {"type": "function", "function": {"name": "submit_note", "parameters": {
+                "type": "object", "properties": {"faq": faq_items()}, "required": ["faq"],
+            }}},
+        ])
+    }
+
+    fn param(function: &str, key: &str, value: &str) -> String {
+        format!("<tool_call>\n<function={function}>\n<parameter={key}>\n{value}")
+    }
+
+    #[test]
+    fn e1_submit_note_drafts_question_answer_needs_seller_transitions() {
+        let d = ToolCallGrammarDrafter::from_openai_tools(&reviewer_tools()).unwrap();
+        let p = "<tool_call>\n<function=submit_note>\n<parameter=faq>\n";
+        assert_eq!(
+            d.propose_chained_literal(p).as_deref(),
+            Some("[{\"question\":\"")
+        );
+        let q = param("submit_note", "faq", "[{\"question\":\"Is it unlocked?\"");
+        assert_eq!(
+            d.propose_chained_literal(&q).as_deref(),
+            Some(",\"answer\":\"")
+        );
+        let a = format!("{q},\"answer\":\"Yes.\"");
+        assert_eq!(
+            d.propose_chained_literal(&a).as_deref(),
+            Some(",\"needsSeller\":")
+        );
+        assert_eq!(
+            d.propose_chained_literal(&format!("{a},\"needsSeller\":f"))
+                .as_deref(),
+            Some("alse}")
+        );
+    }
+
+    #[test]
+    fn e1_submit_check_drafts_banned_fixes_questions_and_sources() {
+        let d = ToolCallGrammarDrafter::from_openai_tools(&reviewer_tools()).unwrap();
+        let chain = |p: &str| d.propose_chained_literal(p);
+
+        assert_eq!(
+            chain(&param("submit_check", "banned", "")).as_deref(),
+            Some("{\"isBlocked\":")
+        );
+        let not_banned = chain(&param("submit_check", "banned", "{\"isBlocked\":f")).unwrap();
+        assert!(
+            not_banned.starts_with("alse}\n</parameter>\n<parameter="),
+            "{not_banned:?}"
+        );
+        assert_eq!(
+            chain(&param("submit_check", "banned", "{\"isBlocked\":t")).as_deref(),
+            Some("rue,\"kind\":\"")
+        );
+        assert_eq!(
+            chain(&param(
+                "submit_check",
+                "banned",
+                "{\"isBlocked\":true,\"kind\":\"sc"
+            ))
+            .as_deref(),
+            Some("am\",\"reason\":\"")
+        );
+        assert_eq!(
+            chain(&param("submit_check", "fixes", "")).as_deref(),
+            Some("[{\"importance\":\"")
+        );
+        assert_eq!(
+            chain(&param("submit_check", "fixes", "[{\"importance\":\"imp")).as_deref(),
+            Some("ortant\",\"problem\":\"")
+        );
+        assert_eq!(
+            chain(&param("submit_check", "questions", "")).as_deref(),
+            Some("[\"")
+        );
+        assert_eq!(
+            chain(&param("submit_check", "sellerQuestions", "")).as_deref(),
+            Some("[{\"question\":\"")
+        );
+        assert_eq!(
+            chain(&param("submit_check", "sources", "")).as_deref(),
+            Some("[{\"url\":\"")
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Planner submit_record
+    // ---------------------------------------------------------------------------------------
+
+    fn planner_listing_tools() -> Value {
+        json!([{"type": "function", "function": {"name": "submit_record", "parameters": {
+            "type": "object",
+            "properties": {
+                "item": {"type": "object"},
+                "sources": {"type": "object"},
+                "unfilled": {"type": "array", "items": {"type": "object", "properties": {
+                    "field": {"type": "string"}, "reason": {"type": "string"},
+                }}},
+            },
+            "required": ["item"],
+        }}}])
+    }
+
+    fn planner_hints_e1() -> SchemaHints {
+        SchemaHints {
+            expected_tool: Some("submit_record".into()),
+            item_fields: vec!["title".into(), "condition".into(), "price".into()],
+            enum_options: [(
+                "/condition".to_string(),
+                vec!["Good".to_string(), "Fair".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+            seed_quotes: vec!["Barely used, no scratches.".into()],
+            gaps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn e1_planner_sources_mirror_the_emitted_item_keys() {
+        let d = ToolCallGrammarDrafter::from_openai_tools(&planner_listing_tools())
+            .unwrap()
+            .with_schema_hints(&planner_hints_e1());
+        let item = "<tool_call>\n<function=submit_record>\n<parameter=item>\n{\"title\":\"iPhone 15\",\"condition\":\"Good\"}";
+        let at_sources = format!("{item}\n</parameter>\n<parameter=sources>\n");
+        assert_eq!(
+            d.propose_chained_literal(&at_sources).as_deref(),
+            Some("{\"/title\":{\"from\":\"seller\",\"quote\":\"")
+        );
+        let after_quote =
+            format!("{at_sources}{{\"/title\":{{\"from\":\"seller\",\"quote\":\"iPhone 15\"");
+        assert_eq!(
+            d.propose_chained_literal(&after_quote).as_deref(),
+            Some("},\"/condition\":{\"from\":\"seller\",\"quote\":\"")
+        );
+        let last = format!("{after_quote}}},\"/condition\":{{\"from\":\"photo\"");
+        let tail = d.propose_chained_literal(&last).unwrap();
+        assert!(
+            tail.starts_with("}}\n</parameter>\n<parameter=unfilled>\n["),
+            "{tail:?}"
+        );
+    }
+
+    #[test]
+    fn e1_grammar_drafter_seed_fragments_are_quotes_and_gaps() {
+        let mut hints = planner_hints_e1();
+        hints.gaps = vec!["No tracking is held for this order.".into()];
+        let d = ToolCallGrammarDrafter::from_openai_tools(&planner_listing_tools())
+            .unwrap()
+            .with_schema_hints(&hints);
+        assert_eq!(
+            d.seed_fragments(),
+            vec![
+                "Barely used, no scratches.".to_string(),
+                "No tracking is held for this order.".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn e1_grammar_drafter_propose_chained_after_extends_past_dflash_drafts() {
+        let d = ToolCallGrammarDrafter::from_openai_tools(&reviewer_tools()).unwrap();
+        // Committed text plus decoded DFlash2 drafts that end mid enum value.
+        let committed = param("submit_check", "fixes", "[{\"importance\":\"wa");
+        assert_eq!(
+            d.propose_chained_after(&committed, 64).as_deref(),
+            Some("rning\",\"problem\":\"")
+        );
+        assert_eq!(
+            d.propose_chained_after(&committed, 4).as_deref(),
+            Some("rnin")
+        );
     }
 }

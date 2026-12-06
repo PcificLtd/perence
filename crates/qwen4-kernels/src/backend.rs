@@ -512,6 +512,7 @@ mod cuda_impl {
     type FnCuGraphLaunch = unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult;
     type FnCuGraphExecDestroy = unsafe extern "C" fn(CuGraphExec) -> CuResult;
     type FnCuGraphDestroy = unsafe extern "C" fn(CuGraph) -> CuResult;
+    type FnCuGraphUpload = unsafe extern "C" fn(CuGraphExec, CuStream) -> CuResult;
     type FnCuModuleLoadDataEx = unsafe extern "C" fn(
         *mut CuModule,
         *const c_void,
@@ -628,6 +629,7 @@ mod cuda_impl {
         cu_stream_begin_capture: FnCuStreamBeginCapture,
         cu_stream_end_capture: FnCuStreamEndCapture,
         cu_graph_instantiate: FnCuGraphInstantiateWithFlags,
+        cu_graph_upload: Option<FnCuGraphUpload>,
         cu_graph_launch: FnCuGraphLaunch,
         cu_graph_exec_destroy: FnCuGraphExecDestroy,
         cu_graph_destroy: FnCuGraphDestroy,
@@ -721,6 +723,7 @@ mod cuda_impl {
                         .or_else(|_| load_symbol(lib, "cuStreamBeginCapture"))?,
                     cu_stream_end_capture: load_symbol(lib, "cuStreamEndCapture")?,
                     cu_graph_instantiate: load_symbol(lib, "cuGraphInstantiateWithFlags")?,
+                    cu_graph_upload: load_symbol(lib, "cuGraphUpload").ok(),
                     cu_graph_launch: load_symbol(lib, "cuGraphLaunch")?,
                     cu_graph_exec_destroy: load_symbol(lib, "cuGraphExecDestroy")?,
                     cu_graph_destroy: load_symbol(lib, "cuGraphDestroy")?,
@@ -2021,6 +2024,17 @@ mod cuda_impl {
                 let _ = (self.driver.cu_graph_destroy)(graph);
             }
             inst_res?;
+            if let Some(upload) = self.driver.cu_graph_upload {
+                // Pre-upload graph allocations right after instantiation so low-VRAM GPUs (e.g.
+                // 32 GiB discrete cards) fail gracefully into eager fallback rather than OOM mid-launch.
+                if let Err(err) = check_cu("cuGraphUpload", unsafe { upload(exec, self.stream) }) {
+                    // SAFETY: `exec` was instantiated above and is destroyed on upload failure.
+                    unsafe {
+                        let _ = (self.driver.cu_graph_exec_destroy)(exec);
+                    }
+                    return Err(err);
+                }
+            }
             Ok(CapturedGraph {
                 driver: Arc::clone(&self.driver),
                 context: self.context,

@@ -152,7 +152,7 @@ impl HardwareProfile {
             l2_cache_bytes: GB10_L2_CACHE_BYTES,
             max_persisting_l2_bytes: GB10_MAX_PERSISTING_L2_BYTES,
             unified_memory: true,
-            default_prefill_chunk: 256,
+            default_prefill_chunk: 2048,
             default_kv_dtype: KvCacheDType::BF16,
             trim_engram_page_cache: true,
             default_mtp_steps: 1,
@@ -217,7 +217,13 @@ impl HardwareProfile {
             l2_cache_bytes: l2_bytes,
             max_persisting_l2_bytes,
             unified_memory,
-            default_prefill_chunk: if high_throughput_discrete { 1024 } else { 256 },
+            default_prefill_chunk: if high_throughput_discrete {
+                1024
+            } else if unified_memory && sm_count >= GB10_SM_COUNT {
+                2048
+            } else {
+                256
+            },
             default_kv_dtype: if unified_memory {
                 KvCacheDType::BF16
             } else {
@@ -499,7 +505,7 @@ mod tests {
         assert_eq!(gb10.l2_cache_bytes, GB10_L2_CACHE_BYTES);
         assert_eq!(gb10.max_persisting_l2_bytes, GB10_MAX_PERSISTING_L2_BYTES);
         assert!(gb10.unified_memory);
-        assert_eq!(gb10.default_prefill_chunk, 256);
+        assert_eq!(gb10.default_prefill_chunk, 2048);
         assert_eq!(gb10.default_kv_dtype, KvCacheDType::BF16);
         assert!(gb10.trim_engram_page_cache);
         assert_eq!(gb10.default_mtp_steps, 1);

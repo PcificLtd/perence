@@ -1406,14 +1406,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_tc_pref
     const int m_grp = warp_id >> 1;    // 0 (rows 0..15) or 1 (rows 16..31)
     const int d_half = warp_id & 1;    // 0 (cols 0..127) or 1 (cols 128..255)
 
-    // Total static SMEM: 16384 + 17408 = 33,792 B (~33 KiB -> 2 blocks/SM!).
-    __shared__ __align__(16) __nv_bfloat16 s_q[32][256];
+    // Total static SMEM: 16,896 + 17,408 = 34,304 B (~33.5 KiB -> 2 blocks/SM!).
+    // Stride 264 BF16 = 528 B = 132 banks (4 mod 32, 16B-aligned) -> 0 bank conflicts on Q & K MMA loads!
+    __shared__ __align__(16) __nv_bfloat16 s_q[32][264];
     __shared__ __align__(16) union {
-        __nv_bfloat16 k[32][256];
-        __nv_bfloat16 v_T[256][34]; // stride 34 BF16 = 68 B = 17 banks (0 bank conflicts!)
+        __nv_bfloat16 k[32][264];
+        __nv_bfloat16 v_T[256][34]; // stride 34 BF16 = 68 B = 17 banks (0 read bank conflicts!)
     } s_kv;
 
-    // Load Q [32, 256] F32 -> BF16 into s_q[32][256] (2048 float4s = 16 float4s/thread).
+    // Load Q [32, 256] F32 -> BF16 into s_q[32][264] (2048 float4s = 16 float4s/thread).
     for (int idx = tid; idx < 2048; idx += 128) {
         const int ql = idx >> 6;         // 0..31
         const int d4 = (idx & 63) << 2;  // 0, 4, ..., 252
@@ -1450,7 +1451,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_tc_pref
     for (int kb = 0; kb <= max_kv_pos; kb += 32) {
         const int tile_len = min(32, max_kv_pos + 1 - kb);
 
-        // 1. Load & dequant FP8 K tile [32, 256] -> BF16 s_kv.k[32][256] (8 bytes = uint2/iter).
+        // 1. Load & dequant FP8 K tile [32, 256] -> BF16 s_kv.k[32][264] (8 bytes = uint2/iter).
         for (int idx = tid; idx < 1024; idx += 128) {
             const int kl = idx >> 5;         // 0..31
             const int d8 = (idx & 31) << 3;  // 0, 8, ..., 248

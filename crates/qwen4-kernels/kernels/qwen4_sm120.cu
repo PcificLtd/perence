@@ -20482,3 +20482,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 // ============================================================================
 #include "qwen4_sm120_pro6000_dflash2.cuh"
 #include "qwen4_sm120_pro6000_verify.cuh"
+
+// ============================================================================
+// Wave 2 (V26): Native Blackwell W4A4 NVFP4 Prefill MoE + QSA Sparse Indexer
+// ============================================================================
+#include "qwen4_sm120_prefill_v26.cuh"

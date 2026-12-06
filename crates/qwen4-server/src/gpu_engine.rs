@@ -21754,13 +21754,20 @@ mod cuda_engine {
             // Prefill + tok0 on the single-stream path (L1 / L2 restore, vision, GPU sampling);
             // `max_tokens = 1` stops right after tok0 without feeding it.
             let max_tokens = job.input.max_tokens;
+            let force_dflash2_prefill = pool.spec.is_some() && max_tokens > 1;
             job.input.max_tokens = 1;
             let mut tok0 = None;
             // The slot's trace is published once at finish, with its real completion count.
-            let result = self.engine.generate_stream_traced(&job.input, &job.ext, false, |tok| {
-                tok0 = Some(tok);
-                true
-            });
+            let result = self.engine.generate_stream_traced(
+                &job.input,
+                &job.ext,
+                false,
+                force_dflash2_prefill,
+                |tok| {
+                    tok0 = Some(tok);
+                    true
+                },
+            );
             job.input.max_tokens = max_tokens;
             let summary = result?;
             if tok0.is_some() {
@@ -30076,16 +30083,20 @@ mod cuda_engine {
         where
             F: FnMut(i32) -> bool,
         {
-            self.generate_stream_traced(input, ext, true, on_token)
+            self.generate_stream_traced(input, ext, true, false, on_token)
         }
 
         /// [`Self::generate_stream_ext`]; `publish_trace == false` leaves the turn trace on the
         /// summary only (continuous-batching prefill publishes the slot's trace at finish).
+        /// When `force_dflash2_prefill == true` (concurrent `prefill_slot` with an active
+        /// `ConcurrentSpecPool`), prompt DFlash2 ring ingest still runs even though `max_tokens`
+        /// is temporarily clamped to `1` for prefill-only execution.
         fn generate_stream_traced<F>(
             &mut self,
             input: &GenerateInput,
             ext: &GenerateRequestExt,
             publish_trace: bool,
+            force_dflash2_prefill: bool,
             mut on_token: F,
         ) -> Result<GenerateSummary>
         where
@@ -30130,11 +30141,19 @@ mod cuda_engine {
 
             let mut generated: Vec<i32> = Vec::with_capacity(input.max_tokens.min(8192));
             let mut emit_ns: Vec<u64> = Vec::with_capacity(input.max_tokens.min(8192));
-            let result = self.generate_stream_inner(input, tool_grammar.as_ref(), session.as_ref(), &vision_keys, turn_start, |tok| {
-                emit_ns.push(turn_start.elapsed().as_nanos() as u64);
-                generated.push(tok);
-                on_token(tok)
-            });
+            let result = self.generate_stream_inner(
+                input,
+                tool_grammar.as_ref(),
+                session.as_ref(),
+                &vision_keys,
+                turn_start,
+                force_dflash2_prefill,
+                |tok| {
+                    emit_ns.push(turn_start.elapsed().as_nanos() as u64);
+                    generated.push(tok);
+                    on_token(tok)
+                },
+            );
 
             // Everything below runs after the last token reached the client.
             let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
@@ -30200,6 +30219,7 @@ mod cuda_engine {
             session: Option<&SessionPrefix<'_>>,
             vision_keys: &[VramVisionKey],
             turn_start: Instant,
+            force_dflash2_prefill: bool,
             mut on_token: F,
         ) -> Result<GenerateSummary>
         where
@@ -30514,11 +30534,12 @@ mod cuda_engine {
             // Executing any tokens beyond the restored prefix mutates GDN recurrent state in VRAM.
             self.vram_state_clean_key = None;
             let need_speculative = should_run_speculative_prefill(input.max_tokens);
+            let need_dflash2_prefill = need_speculative || force_dflash2_prefill;
             // DFlash2 ring: restored with the prefix when a snapshot of exactly that prefix
             // exists, otherwise invalid until the window refills (drafting falls back to MTP).
-            // Calls with `max_tokens <= 1` (including every concurrent `prefill_slot`) never draft
-            // a second token, so skip speculative prefill and invalidate coverage cleanly.
-            if need_speculative {
+            // Calls with `max_tokens <= 1` skip speculative prefill unless `force_dflash2_prefill`
+            // keeps the ring warm for concurrent multi-slot speculative decoding.
+            if need_dflash2_prefill {
                 self.dflash2_begin_request(&input.prompt_tokens[..start])?;
             } else if let Some(ref mut d) = self.dflash2 {
                 d.coverage.reset();
@@ -30647,7 +30668,7 @@ mod cuda_engine {
                     lm_head_mode: last_lm_mode,
                     record_ckpts: false,
                 })?;
-                if need_speculative {
+                if need_dflash2_prefill {
                     if is_last {
                         deferred_dflash2_ingest = Some((start, b, prompt_len));
                     } else {
@@ -30781,12 +30802,16 @@ mod cuda_engine {
             let mut host_rounds: Vec<crate::telemetry::HostRoundRec> =
                 Vec::with_capacity(input.max_tokens.min(8192));
 
+            if !stopped_early
+                && (generated_tokens.len() < input.max_tokens || force_dflash2_prefill)
+                && let Some((d_start, d_b, d_len)) = deferred_dflash2_ingest
+            {
+                // Flush deferred last-chunk DFlash2 ingest NOW (after `tok0` has streamed, and
+                // strictly before `save_session_state` or `handoff_prefill_to_spec` copies the ring).
+                self.dflash2_ingest_forward(d_start, d_b, d_len)?;
+            }
+
             if !stopped_early && generated_tokens.len() < input.max_tokens {
-                // Flush deferred last-chunk DFlash2 ingest and MTP KV sync NOW (after `tok0` has
-                // already streamed, and strictly before `save_session_state` snapshots the ring!).
-                if let Some((d_start, d_b, d_len)) = deferred_dflash2_ingest {
-                    self.dflash2_ingest_forward(d_start, d_b, d_len)?;
-                }
                 if let Some((d_start, d_end)) = deferred_mtp_sync {
                     self.dispatch_mtp_batch(&MtpBatchArgs {
                         hc_src_ptr: self.scratch.hc_streams.device_ptr(),

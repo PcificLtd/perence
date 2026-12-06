@@ -1,4 +1,4 @@
-// V30 (Track W6-K, Blackwell sm_120a): B = 1..=16 decode / verify kernels with zero register spills.
+// V30 (Blackwell sm_120a): decode / verify kernels with zero register spills.
 //
 //   1. ple_conv_record_history_v30_sm120 / 2. ple_conv_commit_history_v30_sm120: copy the 9-tap PLE
 //      conv state plus the B new rows into a [9 + B, C] history, then copy rows adv .. adv + 8 back,
@@ -16,6 +16,8 @@
 //  10. moe_gate_up_w4a4_m16_v30_sm120 / 11. moe_down_w4a4_m16_v30_sm120: the V26 W4A4 block-scaled
 //      FP4 MoE GEMMs on 16-row tiles from moe_plan_tiles_m16_v28_sm120 (no per-CTA binary search,
 //      no 32-row padding).
+//  12. lmhead_nvfp4_w4a4_topk32_v30_sm120: four 16-row slabs reuse each weight tile
+//      and write the V29 per-row Top-32 partials.
 //
 // Included at the bottom of `qwen4_sm120.cu` after `qwen4_sm120_v29.cuh`, so it reuses that
 // translation unit's helpers and includes no headers of its own.
@@ -26,6 +28,7 @@
 #define V30_PLE_TAPS 9
 #define V30_GDN_DV_TILE 16
 #define V30_MOE_BM 16
+#define V30_LM_BM 64
 
 // ============================================================================
 // V30 helpers
@@ -1270,7 +1273,8 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_v30_sm120(
     pdl_wait_primary();
 
     const int vh = blockIdx.x;
-    if (vh >= 32 || B <= 0 || num_chunks <= 0 || gridDim.y != 8u || blockDim.x != 64u || norm_w != nullptr) return;
+    if (B <= 0 || num_chunks <= 0 || gridDim.y != 8u || blockDim.x != 64u ||
+        gridDim.x != 32u || gridDim.z != 1u || norm_w != nullptr) return;
 
     const int kh = vh >> 1;
     const int tid = threadIdx.x;
@@ -1427,11 +1431,14 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_v30_sm120(
 // V30-10: W4A4 grouped MoE gate_proj + up_proj + SwiGLU, 16-row tiles (m16n8k64 NVFP4 MMA).
 // ============================================================================
 // moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120 on the 16-row tile table of
-// moe_plan_tiles_m16_v28_sm120: CTA (n_blk, t) takes expert tile_expert[t] and rows
-// tile_start[t] .. + tile_len[t] of sorted_tok_slot, so no CTA binary-searches tile_offsets and
-// no 32-row tile pads a 1..16-route expert. One m16 tile per warp, otherwise the V26 pipeline
-// (BK = 128 per cp.async stage, 2 stages, 80-byte SMEM rows), MMA order and epilogue.
-// Static SMEM: 25,536 B.
+// moe_plan_tiles_m16_v28_sm120. Each block takes rows tile_start[t] .. + tile_len[t] of
+// sorted_tok_slot. The planner groups row tiles by expert, so making t the fastest-varying
+// logical index places blocks using the same expert and output columns next to each other.
+// Weight copies use normal L2 retention so those blocks can share cached weights.
+// Each warp keeps the V26 two-stage pipeline, MMA order and epilogue for one m16 tile.
+// Permuting 16-byte weight segments within each shared row lets the warp read distinct
+// banks without 16 bytes of padding per row. This saves 4 KiB across two matrices and
+// two stages so four blocks fit in shared memory per multiprocessor.
 // Grid: (8, max_tiles, 1), Block: (128, 1, 1). max_tiles = (8 B + 15 min(256, 8 B) + 15) / 16.
 extern "C" __global__ __launch_bounds__(128, 4) void moe_gate_up_w4a4_m16_v30_sm120(
     const uint8_t* __restrict__ gate_u8,         // [256, 512, 1024] e2m1
@@ -1451,19 +1458,21 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_gate_up_w4a4_m16_v30_sm
     __nv_bfloat16* __restrict__ mid_out_bf       // [B * 8, 512] bf16
 ) {
     __shared__ __align__(16) uint8_t s_a[2][V30_MOE_BM][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_wg[2][64][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_wu[2][64][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_wg[2][64][64];
+    __shared__ __align__(16) uint8_t s_wu[2][64][64];
     __shared__ __align__(16) uint8_t s_sa[2][V30_MOE_BM][8];
     __shared__ __align__(16) uint8_t s_sg[2][64][8];
     __shared__ __align__(16) uint8_t s_su[2][64][8];
     __shared__ int32_t s_ts[V30_MOE_BM];
-    __shared__ int32_t s_tok[V30_MOE_BM];
     __shared__ float s_gs[V30_MOE_BM];
 
     pdl_wait_primary();
 
-    const int t_glob = blockIdx.y;
-    if (t_glob >= num_tiles[0]) return;
+    const unsigned int tiles = num_tiles[0];
+    const unsigned int block = blockIdx.y * gridDim.x + blockIdx.x;
+    if (block >= tiles * gridDim.x) return;
+    const unsigned int weight_block = block / tiles;
+    const int t_glob = block - weight_block * tiles;
     const int e = tile_expert[t_glob];
     const int start = tile_start[t_glob];
     const int tile_m = tile_len[t_glob];
@@ -1473,34 +1482,36 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_gate_up_w4a4_m16_v30_sm
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int tq = lane & 3;
-    const int n_blk = blockIdx.x * 64;
+    const int n_blk = weight_block * 64;
+    const int w_swizzle = (g & 6) << 3;
 
     if (tid < V30_MOE_BM) {
         const bool valid = tid < tile_m;
         const int id = valid ? sorted_tok_slot[start + tid] : 0;
         s_ts[tid] = valid ? id : -1;
-        s_tok[tid] = id >> 3;
         s_gs[tid] = valid ? act_gs[id >> 3] : 0.0f;
     }
     __syncthreads();
 
     const size_t w_base = ((size_t)e * 512 + n_blk) * 1024;
     const size_t ws_base = ((size_t)e * 512 + n_blk) * 128;
-    const uint64_t policy = v9p_make_evict_first_policy();
-    // A: 16 rows x 64 B = 64 x 16 B (threads 0..63); A scales: threads 0..15.
+    // Split activation data (warps 0 and 1) and scale copies (warp 2) across warps.
     const int a_r = (tid >> 2) & (V30_MOE_BM - 1);
     const int a_c = (tid & 3) << 4;
+    const int a_row = max(s_ts[a_r], 0) >> 3;
 
     auto issue_stage = [&](int stage, int kt) {
         if (tid < 4 * V30_MOE_BM) {
             v9p_cp_async_ca_16(
-                &s_a[stage][a_r][a_c], act_packed + (size_t)s_tok[a_r] * 1024 + kt * 64 + a_c,
+                &s_a[stage][a_r][a_c], act_packed + (size_t)a_row * 1024 + kt * 64 + a_c,
                 (a_r < tile_m) ? 16u : 0u
             );
         }
-        if (tid < V30_MOE_BM) {
+        if (tid >= 64 && tid < 64 + V30_MOE_BM) {
+            const int r = tid - 64;
+            const int row = max(s_ts[r], 0) >> 3;
             cp_async_8_zfill_v26(
-                &s_sa[stage][tid][0], act_scales + (size_t)s_tok[tid] * 128 + kt * 8, (tid < tile_m) ? 8u : 0u
+                &s_sa[stage][r][0], act_scales + (size_t)row * 128 + kt * 8, (r < tile_m) ? 8u : 0u
             );
         }
         #pragma unroll
@@ -1508,9 +1519,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_gate_up_w4a4_m16_v30_sm
             const int idx = tid + pass * 128;
             const int r = idx >> 2;
             const int c = (idx & 3) << 4;
+            // Row parity selects a bank half and the next two row bits permute
+            // the four 16-byte segments within it.
+            const int dst_col = c ^ ((r & 6) << 3);
             const size_t off = w_base + (size_t)r * 1024 + kt * 64 + c;
-            v9p_cp_async_ca_16_evict_first(&s_wg[stage][r][c], gate_u8 + off, policy);
-            v9p_cp_async_ca_16_evict_first(&s_wu[stage][r][c], up_u8 + off, policy);
+            v9p_cp_async_ca_16(&s_wg[stage][r][dst_col], gate_u8 + off, 16u);
+            v9p_cp_async_ca_16(&s_wu[stage][r][dst_col], up_u8 + off, 16u);
         }
         if (tid < 64) {
             cp_async_8_zfill_v26(&s_sg[stage][tid][0], gate_sc + ws_base + (size_t)tid * 128 + kt * 8, 8u);
@@ -1557,11 +1571,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_gate_up_w4a4_m16_v30_sm
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int n = warp * 16 + nt * 8 + g;
-                const uint32_t g0 = lds_b32_v26(&s_wg[cur][n][bo]);
-                const uint32_t g1 = lds_b32_v26(&s_wg[cur][n][bo + 16]);
+                const uint32_t g0 = lds_b32_v26(&s_wg[cur][n][bo ^ w_swizzle]);
+                const uint32_t g1 = lds_b32_v26(&s_wg[cur][n][(bo + 16) ^ w_swizzle]);
                 const uint32_t sg = lds_b32_v26(&s_sg[cur][n][kk << 2]);
-                const uint32_t u0 = lds_b32_v26(&s_wu[cur][n][bo]);
-                const uint32_t u1 = lds_b32_v26(&s_wu[cur][n][bo + 16]);
+                const uint32_t u0 = lds_b32_v26(&s_wu[cur][n][bo ^ w_swizzle]);
+                const uint32_t u1 = lds_b32_v26(&s_wu[cur][n][(bo + 16) ^ w_swizzle]);
                 const uint32_t su = lds_b32_v26(&s_su[cur][n][kk << 2]);
                 mma_nvfp4_m16n8k64_v26(a0, a1, a2, a3, g0, g1, sfa, sg, acc_g[nt]);
                 mma_nvfp4_m16n8k64_v26(a0, a1, a2, a3, u0, u1, sfa, su, acc_u[nt]);
@@ -1605,7 +1619,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_gate_up_w4a4_m16_v30_sm
 // moe_nvfp4_w4a4_down_tc_v26_sm120 on the moe_plan_tiles_m16_v28_sm120 tile table (see V30-10).
 // Epilogue: acc * topk_weights[ts] * mid_gs[ts] * down_ts[e] -> BF16 slot_out_bf[ts * 2048 + col],
 // the exact input of `moe_reduce_8slots_shared_sm120`.
-// Static SMEM: 14,208 B.
+// Adjacent blocks reuse weights in L2 in the same order as V30-10.
 // Grid: (32, max_tiles, 1), Block: (128, 1, 1). max_tiles = (8 B + 15 min(256, 8 B) + 15) / 16.
 extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120(
     const uint8_t* __restrict__ down_u8,         // [256, 2048, 256] e2m1
@@ -1631,8 +1645,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
 
     pdl_wait_primary();
 
-    const int t_glob = blockIdx.y;
-    if (t_glob >= num_tiles[0]) return;
+    const unsigned int tiles = num_tiles[0];
+    const unsigned int block = blockIdx.y * gridDim.x + blockIdx.x;
+    if (block >= tiles * gridDim.x) return;
+    const unsigned int weight_block = block / tiles;
+    const int t_glob = block - weight_block * tiles;
     const int e = tile_expert[t_glob];
     const int start = tile_start[t_glob];
     const int tile_m = tile_len[t_glob];
@@ -1642,7 +1659,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int tq = lane & 3;
-    const int n_blk = blockIdx.x * 64;
+    const int n_blk = weight_block * 64;
     const float dts = down_ts[e];
 
     if (tid < V30_MOE_BM) {
@@ -1655,14 +1672,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
 
     const size_t w_base = ((size_t)e * 2048 + n_blk) * 256;
     const size_t ws_base = ((size_t)e * 2048 + n_blk) * 32;
-    const uint64_t policy = v9p_make_evict_first_policy();
+    // Use warps 2 and 3 for activation data while warps 0 and 1 copy weight scales.
     const int a_r = (tid >> 2) & (V30_MOE_BM - 1);
     const int a_c = (tid & 3) << 4;
     const int a_row = (s_ts[a_r] >= 0) ? s_ts[a_r] : 0;
     const int sa_row = (tid < V30_MOE_BM && s_ts[tid] >= 0) ? s_ts[tid] : 0;
 
     auto issue_stage = [&](int stage, int kt) {
-        if (tid < 4 * V30_MOE_BM) {
+        if (tid >= 64) {
             v9p_cp_async_ca_16(
                 &s_a[stage][a_r][a_c], mid_packed + (size_t)a_row * 256 + kt * 64 + a_c, (a_r < tile_m) ? 16u : 0u
             );
@@ -1677,7 +1694,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
             const int idx = tid + pass * 128;
             const int r = idx >> 2;
             const int c = (idx & 3) << 4;
-            v9p_cp_async_ca_16_evict_first(&s_w[stage][r][c], down_u8 + w_base + (size_t)r * 256 + kt * 64 + c, policy);
+            v9p_cp_async_ca_16(&s_w[stage][r][c], down_u8 + w_base + (size_t)r * 256 + kt * 64 + c, 16u);
         }
         if (tid < 64) {
             cp_async_8_zfill_v26(&s_sw[stage][tid][0], down_sc + ws_base + (size_t)tid * 32 + kt * 8, 8u);
@@ -1741,6 +1758,238 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
         if (ts_hi >= 0) {
             *reinterpret_cast<__nv_bfloat162*>(slot_out_bf + (size_t)ts_hi * 2048 + col) =
                 __floats2bfloat162_rn(acc[nt][2] * rw_hi, acc[nt][3] * rw_hi);
+        }
+    }
+
+    pdl_launch_dependents();
+}
+
+// ============================================================================
+// V30-12: W4A4 NVFP4 output head, four 16-row slabs per vocabulary tile.
+// ============================================================================
+// Batches above 32 rows otherwise stream the same vocabulary weights once per 32 rows.
+// Each block stages a 128-column vocabulary tile once per K step and feeds the same
+// weight fragments to four 16-row slabs. For B = 256 this halves the number of row groups
+// that read each weight tile, from eight to four. One 16-row score buffer serves all slabs
+// in turn to keep enough shared memory for two blocks per multiprocessor.
+// Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1). nvb = num_v_blocks > 0 ? num_v_blocks : 32.
+// Writes the V29 [B, nvb, 32] partials, sorted by value descending and ID ascending.
+// Empty positions are (-inf, -1).
+extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v30_sm120(
+    const uint8_t* __restrict__ act_packed, // [B, 1024]
+    const uint8_t* __restrict__ act_scales, // [B, 128]
+    const float* __restrict__ act_gs,      // [B]
+    const uint8_t* __restrict__ w_packed,  // [V, 1024]
+    const uint8_t* __restrict__ w_scales,  // [V, 128]
+    const float* __restrict__ w_ts,        // [1]
+    float* __restrict__ out_vals,         // [B, nvb, 32]
+    int32_t* __restrict__ out_ids,        // [B, nvb, 32]
+    int B,
+    int V,
+    int num_v_blocks
+) {
+    constexpr int M_TILES = V30_LM_BM / 16;
+    constexpr int WARP_ROWS = 16 / 4;
+    constexpr int K_STAGES = 2048 / 128;
+    __shared__ __align__(16) uint8_t s_a[2][V30_LM_BM][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_w[2][V27_LM_BN][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_sa[2][V30_LM_BM][8];
+    __shared__ __align__(16) uint8_t s_sw[2][V27_LM_BN][8];
+    __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
+    __shared__ float s_rs[V30_LM_BM];
+
+    pdl_wait_primary();
+
+    const int nvb = (num_v_blocks > 0) ? num_v_blocks : V29_LM_VBLOCKS;
+    const int vb = blockIdx.x;
+    const int row0 = blockIdx.y * V30_LM_BM;
+    if (nvb > V29_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
+
+    const int chunk = (V + nvb - 1) / nvb;
+    const int v_beg = min(vb * chunk, V);
+    const int v_end = min(v_beg + chunk, V);
+    const int n_tiles = (v_end - v_beg + V27_LM_BN - 1) / V27_LM_BN;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tq = lane & 3;
+    const float neg_inf = -__int_as_float(0x7f800000);
+
+    if (tid < V30_LM_BM) {
+        const int row = row0 + tid;
+        s_rs[tid] = (row < B) ? act_gs[row] * w_ts[0] : 0.0f;
+    }
+
+    auto issue_stage = [&](int stage, int it) {
+        const int kt = it % K_STAGES;
+        const int vt = v_beg + (it / K_STAGES) * V27_LM_BN;
+        const int col = (tid & 3) << 4;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int r = (tid >> 2) + pass * 32;
+            const int row = row0 + r;
+            v9p_cp_async_ca_16(
+                &s_a[stage][r][col],
+                act_packed + (size_t)min(row, B - 1) * 1024 + kt * 64 + col,
+                row < B ? 16u : 0u
+            );
+        }
+        if (tid < V30_LM_BM) {
+            const int row = row0 + tid;
+            cp_async_8_zfill_v26(
+                &s_sa[stage][tid][0], act_scales + (size_t)min(row, B - 1) * 128 + kt * 8,
+                row < B ? 8u : 0u
+            );
+        }
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int r = (tid >> 2) + pass * 32;
+            const bool valid = vt + r < v_end;
+            v9p_cp_async_ca_16(
+                &s_w[stage][r][col],
+                w_packed + (size_t)(valid ? vt + r : v_beg) * 1024 + kt * 64 + col,
+                valid ? 16u : 0u
+            );
+        }
+        const bool valid = vt + tid < v_end;
+        cp_async_8_zfill_v26(
+            &s_sw[stage][tid][0], w_scales + (size_t)(valid ? vt + tid : v_beg) * 128 + kt * 8,
+            valid ? 8u : 0u
+        );
+    };
+
+    float tk_v[M_TILES][WARP_ROWS];
+    int32_t tk_i[M_TILES][WARP_ROWS];
+    float cur_min[M_TILES][WARP_ROWS];
+    int fill_cnt[M_TILES][WARP_ROWS] = {};
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        #pragma unroll
+        for (int r = 0; r < WARP_ROWS; ++r) {
+            tk_v[mt][r] = neg_inf;
+            tk_i[mt][r] = 0x7fffffff;
+            cur_min[mt][r] = neg_inf;
+        }
+    }
+
+    float acc[M_TILES][4][4] = {};
+    const int total = n_tiles * K_STAGES;
+    if (total > 0) {
+        issue_stage(0, 0);
+        v9p_cp_async_commit();
+    }
+
+    #pragma unroll 1
+    for (int it = 0; it < total; ++it) {
+        const int cur = it & 1;
+        if (it + 1 < total) {
+            issue_stage(cur ^ 1, it + 1);
+            v9p_cp_async_commit();
+            v9p_cp_async_wait<1>();
+        } else {
+            v9p_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int bo = (kk << 5) + (tq << 2);
+            uint32_t af[M_TILES][4];
+            uint32_t sfa[M_TILES];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const int r = mt * 16 + g;
+                af[mt][0] = lds_b32_v26(&s_a[cur][r][bo]);
+                af[mt][1] = lds_b32_v26(&s_a[cur][r + 8][bo]);
+                af[mt][2] = lds_b32_v26(&s_a[cur][r][bo + 16]);
+                af[mt][3] = lds_b32_v26(&s_a[cur][r + 8][bo + 16]);
+                sfa[mt] = lds_b32_v26(&s_sa[cur][r + ((tq & 1) << 3)][kk << 2]);
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int n = warp * 32 + nt * 8 + g;
+                const uint32_t b0 = lds_b32_v26(&s_w[cur][n][bo]);
+                const uint32_t b1 = lds_b32_v26(&s_w[cur][n][bo + 16]);
+                const uint32_t sb = lds_b32_v26(&s_sw[cur][n][kk << 2]);
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    if (row0 + mt * 16 < B) {
+                        mma_nvfp4_m16n8k64_v26(
+                            af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sb, acc[mt][nt]
+                        );
+                    }
+                }
+            }
+        }
+        // All warps must finish reading this stage before any prefetch can overwrite it.
+        __syncthreads();
+
+        if (it % K_STAGES == K_STAGES - 1) {
+            const int vt0 = v_beg + (it / K_STAGES) * V27_LM_BN;
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const int slab_row = row0 + mt * 16;
+                if (slab_row >= B) break;
+                const float rs_lo = s_rs[mt * 16 + g];
+                const float rs_hi = s_rs[mt * 16 + g + 8];
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int col = warp * 32 + nt * 8 + (tq << 1);
+                    *reinterpret_cast<float2*>(&s_tile[g][col]) =
+                        make_float2(acc[mt][nt][0] * rs_lo, acc[mt][nt][1] * rs_lo);
+                    *reinterpret_cast<float2*>(&s_tile[g + 8][col]) =
+                        make_float2(acc[mt][nt][2] * rs_hi, acc[mt][nt][3] * rs_hi);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.0f;
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int r = 0; r < WARP_ROWS; ++r) {
+                    const int lr = warp * WARP_ROWS + r;
+                    if (slab_row + lr < B) {
+                        #pragma unroll 1
+                        for (int j = 0; j < 4; ++j) {
+                            const int col = j * 32 + lane;
+                            const int32_t vid = vt0 + col;
+                            const float val = s_tile[lr][col];
+                            // IDs arrive in ascending order, so equal scores can keep the earlier ID.
+                            const bool cand = vid < v_end && val == val &&
+                                (fill_cnt[mt][r] < V27_TOPK || val > cur_min[mt][r]);
+                            unsigned mask = __ballot_sync(0xffffffffu, cand);
+                            while (mask != 0u) {
+                                const int src = __ffs(mask) - 1;
+                                mask &= mask - 1u;
+                                const float cv = __shfl_sync(0xffffffffu, val, src);
+                                const int32_t ci = __shfl_sync(0xffffffffu, vid, src);
+                                warp_topk_insert_sm120(
+                                    cv, ci, V27_TOPK, lane, tk_v[mt][r], tk_i[mt][r],
+                                    cur_min[mt][r], fill_cnt[mt][r]
+                                );
+                            }
+                        }
+                    }
+                }
+                // The next slab reuses the score buffer only after every warp consumes it.
+                __syncthreads();
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        #pragma unroll
+        for (int r = 0; r < WARP_ROWS; ++r) {
+            const int row = row0 + mt * 16 + warp * WARP_ROWS + r;
+            if (row < B) {
+                float val = (lane < fill_cnt[mt][r]) ? tk_v[mt][r] : neg_inf;
+                int32_t id = (lane < fill_cnt[mt][r]) ? tk_i[mt][r] : 0x7fffffff;
+                warp_sort32_desc_v27(val, id, lane);
+                const size_t o = ((size_t)row * nvb + vb) * V27_TOPK + lane;
+                out_vals[o] = val;
+                out_ids[o] = (id == 0x7fffffff) ? -1 : id;
+            }
         }
     }
 

@@ -29,7 +29,8 @@ mod protocol {
     use qwen4_server::gpu_engine::{DecodeStats, GenerateSummary, PrewarmStats};
     use qwen4_server::qwen4_chat::{
         ChatEncodeOptions, ChatMessage, ContentPart, IM_START, MessageContent, Qwen4ChatEncoder,
-        Qwen4ResponseStreamParser, ReasoningEffort, StreamParseOutput, ToolDefinition,
+        Qwen4ResponseStreamParser, ReasoningEffort, StreamParseOutput, ThinkingBudget,
+        ToolDefinition,
     };
     use qwen4_server::qwen4_sampler::SamplingParams;
     use qwen4_server::qwen4_tokenizer::{Qwen4Tokenizer, StreamingUtf8Decoder};
@@ -44,7 +45,7 @@ mod protocol {
 
     pub const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
                                     Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-                                    Access-Control-Allow-Headers: Content-Type, Authorization, x-perence-tool, x-perence-release, x-perence-run-id, x-perence-tenant-id, x-perence-priority, x-perence-zdr, x-perence-cache-ttl-sec, x-perence-cache-write, x-perence-final-turn, x-perence-cache-key, x-perence-cache-turn\r\n\
+                                    Access-Control-Allow-Headers: Content-Type, Authorization, x-perence-tool, x-perence-release, x-perence-run-id, x-perence-tenant-id, x-perence-priority, x-perence-zdr, x-perence-cache-ttl-sec, x-perence-cache-write, x-perence-final-turn, x-perence-cache-key, x-perence-cache-turn, x-perence-thinking-budget\r\n\
                                     Access-Control-Expose-Headers: x-perence-ttft-ms, x-perence-decode-tps, x-perence-state-restore-ms, x-perence-prefix-reused, x-perence-cached-tokens, x-perence-vision-cache-hits\r\n";
 
     /// Upper bound of concurrently decoding request slots (`--max-concurrent-slots`).
@@ -1013,6 +1014,37 @@ mod protocol {
             .map(|(_, v)| v.trim().to_string())
     }
 
+    /// `x-perence-thinking-budget`: a hard thinking-token cap, `0` meaning unbounded.
+    pub fn parse_thinking_budget_header<'a, I>(headers: I) -> Result<Option<usize>, String>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        header_value(headers, "x-perence-thinking-budget")
+            .map(|raw| {
+                raw.parse::<usize>().map_err(|_| {
+                    format!("x-perence-thinking-budget must be a non-negative integer, got {raw:?}")
+                })
+            })
+            .transpose()
+    }
+
+    /// The thinking budget a request runs under: the body's `thinking_budget`, else the
+    /// `x-perence-thinking-budget` header, else `effort`'s default. An explicit cap of `0` is
+    /// unbounded; with thinking off there is no budget.
+    pub fn resolve_thinking_budget(
+        effort: ReasoningEffort,
+        body_budget: Option<usize>,
+        header_budget: Option<usize>,
+    ) -> Option<ThinkingBudget> {
+        if !effort.is_thinking_enabled() {
+            return None;
+        }
+        match body_budget.or(header_budget) {
+            Some(hard) => ThinkingBudget::from_hard_cap(hard),
+            None => effort.default_thinking_budget(),
+        }
+    }
+
     /// A cached image's `(grid_t, grid_h, grid_w)` patch grid.
     pub type VisionGrid = (usize, usize, usize);
 
@@ -1144,7 +1176,7 @@ mod protocol {
     pub fn delete_run_caches_now(
         tombstones: &std::sync::RwLock<RunTombstones>,
         vision_index: &std::sync::RwLock<VisionHashIndex>,
-        blind: &std::sync::Mutex<qwen4_server::gpu_engine::EngineBlindCache>,
+        blind: &qwen4_server::gpu_engine::EngineBlindCache,
         sessions: &std::sync::Arc<std::sync::Mutex<qwen4_server::gpu_engine::EngineSessionCaches>>,
         tenant: &str,
         run_id: &str,
@@ -1234,6 +1266,38 @@ mod protocol {
                 }
             }
             None
+        }
+
+        /// The next item for the worker to run once no batch is active: the first control item
+        /// (`is_control`) from either lane, else [`Self::pop_next`] order. Control jobs are short
+        /// and a client is blocked on each, so they never wait behind queued generations.
+        pub fn pop_control_first(
+            &mut self,
+            cancelled: impl Fn(&T) -> bool,
+            is_control: impl Fn(&T) -> bool,
+        ) -> Option<T> {
+            self.pop_next(&cancelled, &is_control)
+                .or_else(|| self.pop_next(&cancelled, |_| true))
+        }
+
+        /// The next non-control item to admit into a running batch, or `None` while any control
+        /// item waits. The engine is borrowed for the whole batch, so a control job can only run
+        /// once the batch drains; refusing new admissions bounds that wait by the generations
+        /// already in flight instead of by how long arrivals keep coming.
+        pub fn pop_batch_admission(
+            &mut self,
+            cancelled: impl Fn(&T) -> bool,
+            is_control: impl Fn(&T) -> bool,
+        ) -> Option<T> {
+            let control_waiting = self
+                .interactive
+                .iter()
+                .chain(&self.background)
+                .any(|item| !cancelled(item) && is_control(item));
+            if control_waiting {
+                return None;
+            }
+            self.pop_next(cancelled, |item| !is_control(item))
         }
     }
 
@@ -1635,6 +1699,10 @@ mod protocol {
         pub max_tokens: Option<usize>,
         #[serde(default)]
         pub max_completion_tokens: Option<usize>,
+        /// Hard cap on thinking tokens; `0` means unbounded. Overrides
+        /// `x-perence-thinking-budget` and the effort's default budget.
+        #[serde(default)]
+        pub thinking_budget: Option<usize>,
         #[serde(default)]
         pub stop: Option<StopParam>,
         #[serde(default)]
@@ -2060,7 +2128,7 @@ mod live_server {
         GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, SharedBlindCache,
     };
     use qwen4_server::qwen4_chat::{
-        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ToolDefinition,
+        ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget, ToolDefinition,
         compute_mrope_positions, expand_image_pad_tokens,
     };
     use qwen4_server::qwen4_tokenizer::{IMAGE_PAD_ID, Qwen4Tokenizer};
@@ -2073,7 +2141,7 @@ mod live_server {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{RwLock, mpsc, oneshot};
-    use tracing::{error, info, warn};
+    use tracing::{debug, error, info, warn};
 
     use crate::protocol::{
         AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
@@ -2088,8 +2156,9 @@ mod live_server {
         format_perence_telemetry_headers_with_decode_stats, format_ping_response,
         format_sse_response_headers, format_vision_cache_miss_response, is_debug_profile_route,
         log_turn_telemetry, parse_allow_live_l1_bake, parse_cache_run_path, parse_cli,
-        parse_request_envelope, prepare_prewarm_bake_tokens, prewarm_response_json,
-        probe_vision_index, usage, usage_from_summary,
+        parse_request_envelope, parse_thinking_budget_header, prepare_prewarm_bake_tokens,
+        prewarm_response_json, probe_vision_index, resolve_thinking_budget, usage,
+        usage_from_summary,
     };
 
     const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -2119,6 +2188,9 @@ mod live_server {
         stop_flag: Arc<AtomicBool>,
         /// Queued in the interactive lane, ahead of background work.
         interactive: bool,
+        /// Thinking-token budget from [`resolve_thinking_budget`]; `None` is unbounded or
+        /// thinking off.
+        resolved_thinking_budget: Option<ThinkingBudget>,
     }
 
     /// Raises the job's stop flag when the HTTP handler exits on any path (finished, write
@@ -2592,13 +2664,14 @@ mod live_server {
         let mut warmup_step = next_step;
         let mut warmup_done = false;
         // Every ready job is drained from the channel into two lanes, so an interactive request
-        // that arrives behind queued background work still starts first. Control jobs that
-        // arrive during a batch wait in the lanes until it ends.
+        // that arrives behind queued background work still starts first. A control job (prewarm,
+        // eviction, traces) that arrives during a batch stops further admissions so the batch
+        // drains, then runs before any queued generation.
         let mut queued: PriorityLanes<GpuJob> = PriorityLanes::default();
         let mut next_job_id: u64 = 1;
         loop {
             let connected = drain_ready_jobs(&mut job_rx, &mut queued);
-            let Some(job) = queued.pop_next(gpu_job_cancelled, |_| true) else {
+            let Some(job) = queued.pop_control_first(gpu_job_cancelled, is_control_job) else {
                 if !connected {
                     break;
                 }
@@ -2622,7 +2695,7 @@ mod live_server {
                     initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *first));
                     while initial.len() < max_concurrent_slots {
                         let Some(GpuJob::Generate(more)) =
-                            queued.pop_next(gpu_job_cancelled, is_generate_job)
+                            queued.pop_batch_admission(gpu_job_cancelled, is_control_job)
                         else {
                             break;
                         };
@@ -2631,7 +2704,7 @@ mod live_server {
                     engine.run_concurrent_batch(initial, || {
                         drain_ready_jobs(&mut job_rx, &mut queued);
                         let Some(GpuJob::Generate(more)) =
-                            queued.pop_next(gpu_job_cancelled, is_generate_job)
+                            queued.pop_batch_admission(gpu_job_cancelled, is_control_job)
                         else {
                             return None;
                         };
@@ -2678,8 +2751,8 @@ mod live_server {
         matches!(job, GpuJob::Generate(job) if job.stop_flag.load(Ordering::Relaxed))
     }
 
-    fn is_generate_job(job: &GpuJob) -> bool {
-        matches!(job, GpuJob::Generate(_))
+    fn is_control_job(job: &GpuJob) -> bool {
+        !matches!(job, GpuJob::Generate(_))
     }
 
     fn take_job_id(next_job_id: &mut u64) -> u64 {
@@ -2718,6 +2791,7 @@ mod live_server {
 
     fn into_concurrent_job(job_id: u64, job: GenerateJob) -> ConcurrentJob {
         let queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
+        debug!(job_id, thinking_budget = ?job.resolved_thinking_budget, "admitting generation");
         let token_tx = job.event_tx.clone();
         let stop_flag = job.stop_flag;
         let on_token = Box::new(move |tok_id: i32, _decoded: &str| -> bool {
@@ -2775,6 +2849,7 @@ mod live_server {
 
     fn process_generate_job(engine: &mut LiveQwen4Engine, job: GenerateJob) {
         let queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
+        debug!(thinking_budget = ?job.resolved_thinking_budget, "serving generation");
         let gen_res = engine.generate_stream_ext(&job.input, &job.ext, |tok_id| {
             forward_token(&job.stop_flag, &job.event_tx, tok_id)
         });
@@ -2824,11 +2899,7 @@ mod live_server {
             }
             match reply_rx.await {
                 Ok(Ok(mut payload)) => {
-                    let blind = state
-                        .blind_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .stats();
+                    let blind = state.blind_cache.stats();
                     if let (Some(out), serde_json::Value::Object(stats)) =
                         (payload.as_object_mut(), blind.to_json())
                     {
@@ -3142,15 +3213,11 @@ mod live_server {
 
     /// Closes the blind run once its final turn has finished, shredding its erase secrets.
     fn close_final_blind_run(state: &AppState, admission: &EngineAdmission) {
-        let closed = state
-            .blind_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close_run_after_final_turn(
-                admission.contract.as_ref(),
-                admission.cache_key.as_ref(),
-                admission.final_turn,
-            );
+        let closed = state.blind_cache.close_run_after_final_turn(
+            admission.contract.as_ref(),
+            admission.cache_key.as_ref(),
+            admission.final_turn,
+        );
         if closed {
             info!("closed blind cache run after its final turn");
         }
@@ -3269,6 +3336,13 @@ mod live_server {
         let admission = admit_request(state, parse_request_envelope(header_pairs(), body), req_headers);
         let tool_hint = req.resolve_tool_hint(header_pairs());
         let json_lookahead = req.json_schema_lookahead();
+        let header_thinking_budget = match parse_thinking_budget_header(header_pairs()) {
+            Ok(budget) => budget,
+            Err(msg) => {
+                write_error_json(stream, 400, "Bad Request", &msg).await?;
+                return Ok(());
+            }
+        };
 
         let stream_mode = req.stream;
         let model_name = req
@@ -3420,6 +3494,8 @@ mod live_server {
             }
         };
 
+        let resolved_thinking_budget =
+            resolve_thinking_budget(effective_effort, req.thinking_budget, header_thinking_budget);
         let req_num = state.next_req_id.fetch_add(1, Ordering::Relaxed);
         let completion_id = format!("chatcmpl-{req_num}");
         let created = unix_timestamp();
@@ -3452,11 +3528,14 @@ mod live_server {
                 blind_cache_key: admission.cache_key.clone(),
                 cache_turn: admission.cache_turn,
                 final_turn: admission.final_turn,
+                thinking_budget_soft: resolved_thinking_budget.map(|b| b.soft_tokens),
+                thinking_budget_hard: resolved_thinking_budget.map(|b| b.hard_tokens),
             },
             enqueued_at: Instant::now(),
             event_tx,
             stop_flag: Arc::clone(&stop_flag),
             interactive: admission.interactive,
+            resolved_thinking_budget,
         }));
         // Turn telemetry is exported here, once the HTTP task knows the final `finish_reason`.
         let export_telemetry =
@@ -6262,6 +6341,103 @@ mod tests {
         assert_eq!(lanes.pop_next(cancelled, any), None);
     }
 
+    #[test]
+    fn w7_control_jobs_are_not_starved_behind_continuous_generate_arrivals() {
+        #[derive(Debug, PartialEq)]
+        enum Job {
+            Generate(u32),
+            Prewarm,
+            DeleteRun,
+        }
+        let is_control = |j: &Job| !matches!(j, Job::Generate(_));
+        let never_cancelled = |_: &Job| false;
+        let mut lanes = crate::protocol::PriorityLanes::default();
+        let mut next = 0u32;
+        let mut admitted = 0u32;
+        // A full C = 32 batch keeps admitting interactive arrivals between steps.
+        for _ in 0..32 {
+            lanes.push(Job::Generate(next), true);
+            next += 1;
+            assert!(lanes.pop_batch_admission(never_cancelled, is_control).is_some());
+            admitted += 1;
+        }
+        // A background prewarm lands while interactive arrivals keep coming.
+        lanes.push(Job::Prewarm, false);
+        for _ in 0..100 {
+            lanes.push(Job::Generate(next), true);
+            next += 1;
+            // The batch stops admitting so it drains and the worker reaches the control job.
+            assert_eq!(lanes.pop_batch_admission(never_cancelled, is_control), None);
+        }
+        assert_eq!(admitted, 32);
+        // Once the batch drains, the worker serves the control job before any queued Generate.
+        assert_eq!(
+            lanes.pop_control_first(never_cancelled, is_control),
+            Some(Job::Prewarm)
+        );
+        lanes.push(Job::DeleteRun, true);
+        assert_eq!(
+            lanes.pop_control_first(never_cancelled, is_control),
+            Some(Job::DeleteRun)
+        );
+        // With no control job waiting, Generates are admitted again in arrival order.
+        assert_eq!(
+            lanes.pop_batch_admission(never_cancelled, is_control),
+            Some(Job::Generate(32))
+        );
+        assert_eq!(
+            lanes.pop_control_first(never_cancelled, is_control),
+            Some(Job::Generate(33))
+        );
+    }
+
+    #[test]
+    fn w7_resolve_thinking_budget_body_over_header_over_effort_default() {
+        use crate::protocol::{parse_thinking_budget_header, resolve_thinking_budget};
+        use qwen4_server::qwen4_chat::{ReasoningEffort, ThinkingBudget};
+        let low = ReasoningEffort::Low.default_thinking_budget();
+        assert_eq!(resolve_thinking_budget(ReasoningEffort::Low, None, None), low);
+        assert_eq!(
+            resolve_thinking_budget(ReasoningEffort::Medium, None, None),
+            Some(ThinkingBudget {
+                soft_tokens: 1_536,
+                hard_tokens: 2_048
+            })
+        );
+        assert_eq!(resolve_thinking_budget(ReasoningEffort::XHigh, None, None), None);
+        assert_eq!(
+            resolve_thinking_budget(ReasoningEffort::Low, None, Some(400)),
+            ThinkingBudget::from_hard_cap(400)
+        );
+        assert_eq!(
+            resolve_thinking_budget(ReasoningEffort::Low, Some(800), Some(400)),
+            ThinkingBudget::from_hard_cap(800)
+        );
+        // `0` is explicitly unbounded, in the body or the header.
+        assert_eq!(resolve_thinking_budget(ReasoningEffort::High, Some(0), Some(400)), None);
+        assert_eq!(resolve_thinking_budget(ReasoningEffort::High, None, Some(0)), None);
+        // Thinking off never gets a budget, whatever the request says.
+        assert_eq!(resolve_thinking_budget(ReasoningEffort::Off, Some(500), Some(400)), None);
+
+        assert_eq!(parse_thinking_budget_header([("x-other", "1")]), Ok(None));
+        assert_eq!(
+            parse_thinking_budget_header([("X-Perence-Thinking-Budget", " 1024 ")]),
+            Ok(Some(1_024))
+        );
+        assert_eq!(parse_thinking_budget_header([("x-perence-thinking-budget", "0")]), Ok(Some(0)));
+        assert!(parse_thinking_budget_header([("x-perence-thinking-budget", "-3")]).is_err());
+        assert!(parse_thinking_budget_header([("x-perence-thinking-budget", "lots")]).is_err());
+
+        let req: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "medium",
+            "thinking_budget": 640
+        }))
+        .unwrap();
+        assert_eq!(req.thinking_budget, Some(640));
+        assert!(crate::protocol::CORS_HEADERS.contains("x-perence-thinking-budget"));
+    }
+
     const TRACK_G_HEADERS: [(&str, &str); 4] = [
         ("x-perence-tool", "planner"),
         ("x-perence-tenant-id", "acme"),
@@ -6318,7 +6494,7 @@ mod tests {
             )
             .expect("caches"),
         ));
-        let blind = Mutex::new(EngineBlindCache::new(1 << 20, 7));
+        let blind = EngineBlindCache::new(1 << 20, 7);
         let tokens: Vec<i32> = (0..8).collect();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         sessions
@@ -6332,8 +6508,6 @@ mod tests {
             mrope_positions: &[],
         };
         blind
-            .lock()
-            .unwrap()
             .seal_checkpoint(&key, &contract, None, prefix, b"sealed", now_unix)
             .expect("seal");
         let tombstones = RwLock::new(RunTombstones::default());
@@ -6352,14 +6526,12 @@ mod tests {
         assert!(deletion.blind_erased);
         assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
         assert_eq!(vision_dropped, 1);
-        let stats = blind.lock().unwrap().stats();
+        let stats = blind.stats();
         assert_eq!((stats.active_runs, stats.bytes, stats.deletes), (0, 0, 1));
         assert_eq!(sessions.lock().unwrap().checkpoint_count(), 0);
         assert!(tombstones.read().unwrap().contains("acme", "run-9", now));
         assert!(
             blind
-                .lock()
-                .unwrap()
                 .open_checkpoint(&key, &contract, None, prefix, now_unix)
                 .is_err()
         );

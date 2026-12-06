@@ -12,9 +12,9 @@ pub mod suffix_drafter;
 pub mod ttl_session_cache;
 
 pub use ephemeral_blind_cache::{
-    BlindCacheError, EphemeralRunCache, EphemeralRunCacheConfig, MemoryProtectionMode,
-    MemoryProtectionStatus, ObjectKind, OpenRequest, RunBinding, SealOutcome, SealRequest,
-    protect_secret_region,
+    BlindCacheError, ConcurrentEphemeralRunCache, EphemeralRunCache, EphemeralRunCacheConfig,
+    MemoryProtectionMode, MemoryProtectionStatus, ObjectKind, OpenRequest, RunBinding, SealOutcome,
+    SealRequest, protect_secret_region,
 };
 pub use ssd_vault::SsdPrefixVault;
 pub use state_snapshot::{

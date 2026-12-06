@@ -1,4 +1,4 @@
-//! Track W6-K (V30, Blackwell sm_120a) TDD for `kernels/qwen4_sm120_v30.cuh`:
+//! V30 Blackwell sm_120a regression tests for `kernels/qwen4_sm120_v30.cuh`:
 //!   - source checks: the frozen 11-kernel `V30_KERNEL_ABI` (names, order, parameter counts,
 //!     launch bounds, one PDL wait + one PDL trigger), include position after V29, no duplicate
 //!     symbols, ABI parity with the kernels each V30 kernel widens, and the B <= 16 guards,
@@ -168,7 +168,11 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
 
     let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
     let expected: Vec<&str> = V30_KERNEL_ABI.iter().map(|e| e.0).collect();
-    assert_eq!(names, expected, "kernel set / order");
+    assert_eq!(
+        &names[..V30_KERNEL_ABI.len()],
+        expected,
+        "frozen kernel set / order"
+    );
     for (sig, &(name, params, lb, roles)) in kernels.iter().zip(V30_KERNEL_ABI.iter()) {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -355,6 +359,7 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     // The GDN recurrence keeps the V28 per-warp math and only changes the CTA shape.
     let rec = squash(&k[8].body);
     assert!(rec.contains("gridDim.y!=8u||blockDim.x!=64u"));
+    assert!(rec.contains("gridDim.x!=32u||gridDim.z!=1u"));
     assert!(rec.contains("(int)blockIdx.y*V30_GDN_DV_TILE+warp*8+(tq<<1)"));
     let old = squash(&find_kernel(&v28p, "gdn_prefill_tc_chunk16_recur_v28_sm120").body);
     let math = |b: &str| {
@@ -573,5 +578,160 @@ fn v30_moe_m16_tile_table_covers_every_routed_row_and_fits_max_tiles() {
             }
         }
         assert!(seen.iter().all(|&n| n == 1), "B={b}");
+    }
+}
+
+#[test]
+fn v30_moe_launch_orders_live_row_tiles_by_weight_block() {
+    let src = kernel_source(CUH);
+    for (name, weight_blocks) in [
+        ("moe_gate_up_w4a4_m16_v30_sm120", 8usize),
+        ("moe_down_w4a4_m16_v30_sm120", 32),
+    ] {
+        let body = squash(&find_kernel(&src, name).body);
+        for mapping in [
+            "blockIdx.y*gridDim.x+blockIdx.x",
+            "block>=tiles*gridDim.x",
+            "block/tiles",
+            "block-weight_block*tiles",
+        ] {
+            assert!(body.contains(mapping), "{name}: missing {mapping}");
+        }
+        for tiles in [0usize, 1, 3, 16, 37, 128, 1024] {
+            let max_tiles = tiles + 7;
+            let mut launch = Vec::new();
+            for y in 0..max_tiles {
+                for x in 0..weight_blocks {
+                    let block = y * weight_blocks + x;
+                    if block < tiles * weight_blocks {
+                        let weight_block = block / tiles;
+                        launch.push((weight_block, block - weight_block * tiles));
+                    }
+                }
+            }
+            let expected: Vec<_> = (0..weight_blocks)
+                .flat_map(|weight_block| (0..tiles).map(move |tile| (weight_block, tile)))
+                .collect();
+            assert_eq!(launch, expected, "{name}: {tiles} live row tiles");
+        }
+    }
+}
+
+#[test]
+fn v30_moe_gate_up_weight_rows_fit_four_blocks_without_fragment_bank_conflicts() {
+    let src = kernel_source(CUH);
+    let body = squash(&find_kernel(&src, "moe_gate_up_w4a4_m16_v30_sm120").body);
+    assert!(body.contains("s_wg[2][64][64]"));
+    assert!(body.contains("s_wu[2][64][64]"));
+    assert!(body.contains("c^((r&6)<<3)"));
+    assert!(body.contains("w_swizzle=(g&6)<<3"));
+
+    // A 64-byte row must still accept four aligned 16-byte copies.
+    for row in 0..64 {
+        let offsets: HashSet<_> = [0, 16, 32, 48]
+            .map(|col| col ^ ((row & 6) << 3))
+            .into_iter()
+            .collect();
+        assert_eq!(offsets, HashSet::from([0, 16, 32, 48]));
+    }
+    // Each warp reads four words in each of eight rows per MMA operand.
+    for half in [0, 16, 32, 48] {
+        let banks: HashSet<_> = (0..32)
+            .map(|lane| {
+                let row = lane >> 2;
+                let col = (half + (lane & 3) * 4) ^ ((row & 6) << 3);
+                (row * 64 + col) / 4 % 32
+            })
+            .collect();
+        assert_eq!(banks.len(), 32, "fragment byte offset {half}");
+    }
+}
+
+#[test]
+fn v30_lmhead_reuses_weights_across_rows_and_preserves_v29_partials() {
+    const NAME: &str = "lmhead_nvfp4_w4a4_topk32_v30_sm120";
+    const ROWS: usize = 64;
+    const VOCAB_TILE: usize = 128;
+    const TOPK: usize = 32;
+    let src = kernel_source(CUH);
+    let kernels = parse_kernels(&src);
+    assert_eq!(kernels.len(), V30_KERNEL_ABI.len() + 1);
+    let sig = &kernels[V30_KERNEL_ABI.len()];
+    assert_eq!(sig.name, NAME);
+    let v29 = find_kernel(
+        &kernel_source("qwen4_sm120_v29.cuh"),
+        "lmhead_nvfp4_w4a4_topk32_v29_sm120",
+    );
+    assert_eq!(sig.params, v29.params);
+    assert_eq!(sig.launch_bounds, "128,2");
+    assert_eq!(sig.body.matches("pdl_wait_primary();").count(), 1);
+    assert_eq!(sig.body.matches("pdl_launch_dependents();").count(), 1);
+    assert!(squash(&src).contains(&format!("#defineV30_LM_BM{ROWS}")));
+    let body = squash(&sig.body);
+    for contract in [
+        "row0=blockIdx.y*V30_LM_BM",
+        "chunk=(V+nvb-1)/nvb",
+        "v_beg=min(vb*chunk,V)",
+        "v_end=min(v_beg+chunk,V)",
+        "((size_t)row*nvb+vb)*V27_TOPK+lane",
+        "warp_topk_insert_sm120(",
+        "warp_sort32_desc_v27(",
+    ] {
+        assert!(body.contains(contract), "{NAME}: missing {contract}");
+    }
+
+    let better = |a: &(i32, usize), b: &(i32, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+    for (b, v, nvb) in [(17usize, 3usize, 32usize), (65, 511, 3), (256, 4097, 32)] {
+        // Many equal scores, including ties spanning weight tiles and the shortlist cutoff.
+        // None models NaN, which V29 and V30 skip.
+        let score = |row, id| {
+            let n: usize = row * 3 + id * 7;
+            (!n.is_multiple_of(19)).then_some((n % 5) as i32)
+        };
+        let chunk = v.div_ceil(nvb);
+        let mut output = vec![None; b * nvb * TOPK];
+        for vb in 0..nvb {
+            let begin = v.min(vb * chunk);
+            let end = v.min(begin + chunk);
+            for group in 0..b.div_ceil(ROWS) {
+                let mut shortlists = [(); ROWS].map(|()| Vec::new());
+                for tile in (begin..end).step_by(VOCAB_TILE) {
+                    for (local_row, top) in shortlists.iter_mut().enumerate() {
+                        let row = group * ROWS + local_row;
+                        if row < b {
+                            top.extend(
+                                (tile..end.min(tile + VOCAB_TILE))
+                                    .filter_map(|id| score(row, id).map(|value| (value, id))),
+                            );
+                            top.sort_unstable_by(better);
+                            top.truncate(TOPK);
+                        }
+                    }
+                }
+                for (local_row, top) in shortlists.into_iter().enumerate() {
+                    let row = group * ROWS + local_row;
+                    if row < b {
+                        let base = (row * nvb + vb) * TOPK;
+                        for (place, entry) in top.into_iter().enumerate() {
+                            assert!(output[base + place].replace(entry).is_none());
+                        }
+                    }
+                }
+            }
+            for row in 0..b {
+                let mut exact: Vec<_> = (begin..end)
+                    .filter_map(|id| score(row, id).map(|value| (value, id)))
+                    .collect();
+                exact.sort_unstable_by(better);
+                let base = (row * nvb + vb) * TOPK;
+                for place in 0..TOPK {
+                    assert_eq!(
+                        output[base + place],
+                        exact.get(place).copied(),
+                        "row={row} vb={vb}"
+                    );
+                }
+            }
+        }
     }
 }

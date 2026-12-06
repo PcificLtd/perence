@@ -41,8 +41,8 @@ const DIRECT_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// kernel read-ahead stays active ahead of the cursor while dead `.q4bin` pages are immediately
 /// dropped behind it instead of stealing 22 GB of DDR5 RAM from Engram.
 const SEQUENTIAL_DROP_TRAILING_BYTES: usize = 64 * 1024 * 1024;
-/// Network-filesystem chunk size (`8 MiB`): one whole-chunk `pread` per reader, so 8 readers keep
-/// 64 MiB of FUSE requests in flight. Overridden by `QWEN4_Q4BIN_CHUNK_MIB`.
+/// Network-filesystem chunk size (`8 MiB`): one whole-chunk `pread` per reader, each through its
+/// own file descriptor. Overridden by `QWEN4_Q4BIN_CHUNK_MIB`.
 const NETWORK_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Network-filesystem pinned ring depth (`12` slots x 8 MiB = `96 MiB`): 8 slots being filled by
 /// readers plus 4 queued for or inside the GPU copy. Overridden by `QWEN4_Q4BIN_SLOTS`.
@@ -51,7 +51,54 @@ const NETWORK_RING_SLOTS: usize = 12;
 const NETWORK_WILLNEED_LOOKAHEAD_CHUNKS: usize = 2;
 
 /// Concurrent `pread` readers on network filesystems (FUSE / NFS / Cloud Network Volume).
-pub const NETWORK_PARALLEL_READERS: usize = 8;
+pub const NETWORK_PARALLEL_READERS: usize = 16;
+
+/// RAM that must stay free beyond a whole `.q4bin` before its page cache is kept warm (`32 GiB`).
+const PAGE_CACHE_KEEP_HEADROOM_BYTES: u64 = 32 << 30;
+
+/// Whether network streaming should `POSIX_FADV_DONTNEED` the `.q4bin` pages it has consumed.
+///
+/// `env_override` is `QWEN4_Q4BIN_EVICT_PAGE_CACHE`: `1`/`true` always evicts, `0`/`false` never
+/// does. Otherwise the pages are kept only when `MemAvailable` covers the whole file plus
+/// [`PAGE_CACHE_KEEP_HEADROOM_BYTES`], so a large-RAM pod's next boot reads the image from page
+/// cache instead of the network volume. Tight or unknown memory (GB10 unified memory, non-Linux)
+/// keeps evicting so dead weight pages never crowd out the engine.
+pub fn should_evict_q4bin_page_cache(
+    file_bytes: u64,
+    mem_available_bytes: Option<u64>,
+    env_override: Option<&str>,
+) -> bool {
+    match env_override.map(str::trim) {
+        Some("1" | "true") => return true,
+        Some("0" | "false") => return false,
+        _ => {}
+    }
+    !mem_available_bytes
+        .is_some_and(|avail| avail >= file_bytes.saturating_add(PAGE_CACHE_KEEP_HEADROOM_BYTES))
+}
+
+/// Parses the `MemAvailable:` line of Linux `/proc/meminfo` (reported in `kB`) into bytes.
+pub fn parse_proc_meminfo_available_bytes(meminfo: &str) -> Option<u64> {
+    let rest = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let mut fields = rest.split_whitespace();
+    let kib: u64 = fields.next()?.parse().ok()?;
+    match fields.next() {
+        Some("kB") => kib.checked_mul(1024),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mem_available_bytes() -> Option<u64> {
+    parse_proc_meminfo_available_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mem_available_bytes() -> Option<u64> {
+    None
+}
 
 /// Concurrent `O_DIRECT` readers on local NVMe.
 pub const NVME_PARALLEL_READERS: usize = 16;
@@ -1939,30 +1986,55 @@ where
         staging_bufs.push(buf);
     }
 
-    let file = File::open(path)?;
-
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: Valid open read-only FD; advise sequential read-ahead across the payload range.
-        unsafe {
-            let _ = libc::posix_fadvise(
-                file.as_raw_fd(),
-                data_offset as libc::off_t,
-                data_len as libc::off_t,
-                libc::POSIX_FADV_SEQUENTIAL,
-            );
+    // Read-ahead state is per descriptor, so every reader's descriptor gets the hint.
+    let advise_sequential = |file: &File| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: Valid open read-only FD; advise sequential read-ahead across the payload.
+            unsafe {
+                let _ = libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    data_offset as libc::off_t,
+                    data_len as libc::off_t,
+                    libc::POSIX_FADV_SEQUENTIAL,
+                );
+            }
         }
-    }
+        #[cfg(not(target_os = "linux"))]
+        let _ = file;
+    };
+    let file = File::open(path)?;
+    advise_sequential(&file);
+
+    // One descriptor per reader: FUSE and some kernels serialize reads issued on a shared FD.
+    // A reader whose open fails falls back to the shared descriptor.
+    let worker_files: Vec<Option<File>> = (0..plan.readers.min(num_chunks))
+        .map(|_| {
+            let worker_file = File::open(path).ok();
+            if let Some(f) = &worker_file {
+                advise_sequential(f);
+            }
+            worker_file
+        })
+        .collect();
 
     let mut checksum = options
         .verify_checksum
         .then(|| StreamingChecksumCollector::new(data_len));
-    let drop_cache = options.drop_page_cache_after_chunk;
+    let drop_cache = options.drop_page_cache_after_chunk
+        && should_evict_q4bin_page_cache(
+            (data_offset + data_len) as u64,
+            mem_available_bytes(),
+            std::env::var("QWEN4_Q4BIN_EVICT_PAGE_CACHE").ok().as_deref(),
+        );
     let fadvise_willneed = plan.fadvise_willneed;
-    let file_ref = &file;
 
-    let read_chunk = |dst: &mut [u8], off: usize| -> std::io::Result<()> {
+    let read_chunk = |worker: usize, dst: &mut [u8], off: usize| -> std::io::Result<()> {
+        let file_ref = worker_files
+            .get(worker)
+            .and_then(Option::as_ref)
+            .unwrap_or(&file);
         let file_off = data_offset + off;
         if fadvise_willneed {
             let ahead_start = off + dst.len();
@@ -2012,7 +2084,7 @@ where
                         // the 64 MiB trailing window.
                         unsafe {
                             let _ = libc::posix_fadvise(
-                                file_ref.as_raw_fd(),
+                                file.as_raw_fd(),
                                 (data_offset + dropped_up_to) as libc::off_t,
                                 (drop_end - dropped_up_to) as libc::off_t,
                                 libc::POSIX_FADV_DONTNEED,
@@ -2045,6 +2117,7 @@ where
             }
         }
     }
+    drop(worker_files);
     drop(file);
     result?;
 
@@ -2107,7 +2180,8 @@ impl<B> SlotRing<'_, B> {
 }
 
 /// Reads `data_len` payload bytes in `chunk_bytes` chunks with `readers` persistent workers and
-/// hands each finished chunk to `on_chunk(payload_offset, bytes)` in completion order.
+/// hands each finished chunk to `on_chunk(payload_offset, bytes)` in completion order. Each worker
+/// calls `read_chunk(worker_index, dst, payload_offset)` with its own fixed index in `0..readers`.
 ///
 /// Every chunk occupies one slot from `slots` from its read until `on_chunk` returns, so pinned
 /// memory stays bounded by the slot count. The first reader or consumer error sets a shared cancel
@@ -2122,7 +2196,7 @@ fn stream_ring_out_of_order<B, R, C>(
 ) -> Result<(), WeightsError>
 where
     B: AsMut<[u8]> + Send,
-    R: Fn(&mut [u8], usize) -> std::io::Result<()> + Sync,
+    R: Fn(usize, &mut [u8], usize) -> std::io::Result<()> + Sync,
     C: FnMut(usize, &[u8]) -> Result<(), WeightsError>,
 {
     let num_chunks = data_len.div_ceil(chunk_bytes);
@@ -2137,7 +2211,7 @@ where
 
     std::thread::scope(|scope| {
         let (ready_tx, ready_rx) = mpsc::channel::<std::io::Result<(usize, usize, B)>>();
-        for _ in 0..workers {
+        for worker in 0..workers {
             let tx = ready_tx.clone();
             let (ring, next_chunk, read_chunk) = (&ring, &next_chunk, &read_chunk);
             scope.spawn(move || {
@@ -2149,7 +2223,7 @@ where
                     }
                     let off = idx * chunk_bytes;
                     let len = (data_len - off).min(chunk_bytes);
-                    match read_chunk(&mut buf.as_mut()[..len], off) {
+                    match read_chunk(worker, &mut buf.as_mut()[..len], off) {
                         Ok(()) => {
                             if tx.send(Ok((off, len, buf))).is_err() {
                                 return;
@@ -3178,10 +3252,10 @@ mod tests {
 
     #[test]
     fn network_parallel_readers_match_single_reader_bytes_within_12_slot_ring() {
-        // Presets: 8 parallel `pread` readers on network filesystems, 16 on local NVMe, while the
+        // Presets: 16 parallel `pread` readers on network filesystems and on local NVMe, while the
         // network preset keeps `threads < 4` so the live engine's 4-slot pinned ring still fits.
         let net = FlatStreamOptions::network_volume();
-        assert_eq!(net.parallel_readers, 8);
+        assert_eq!(net.parallel_readers, 16);
         assert!(net.threads < 4);
         assert_eq!(FlatStreamOptions::fast_serverless().parallel_readers, 16);
         assert_eq!(
@@ -3190,7 +3264,7 @@ mod tests {
         );
         assert_eq!(
             FlatStreamOptions::for_mode(FlatLoadMode::Network, true).parallel_readers,
-            8
+            16
         );
 
         // LOAD_MODE=direct always wins over statfs auto-detection.
@@ -3340,7 +3414,7 @@ mod tests {
         let net = FlatStreamOptions::network_volume();
         let data_len = 22 * 1024 * 1024 * 1024usize;
         let plan = NetworkRingPlan::resolve_with(data_len, &net, |_| None);
-        assert_eq!(plan.readers, 8);
+        assert_eq!(plan.readers, 16);
         assert_eq!(plan.chunk_bytes, 8 * 1024 * 1024);
         assert_eq!(plan.ring_slots, 12);
         assert!(plan.fadvise_willneed);
@@ -3362,7 +3436,7 @@ mod tests {
         // Unparseable values fall back to defaults; slots never exceed the chunk count.
         let junk = |_: &str| Some("lots".to_string());
         let small = NetworkRingPlan::resolve_with(3 * 1024 * 1024, &net, junk);
-        assert_eq!(small.readers, 8);
+        assert_eq!(small.readers, 16);
         assert_eq!(small.chunk_bytes, 8 * 1024 * 1024);
         assert_eq!(small.ring_slots, 1);
         assert!(small.fadvise_willneed);
@@ -3395,7 +3469,7 @@ mod tests {
             payload.len(),
             chunk,
             4,
-            |dst: &mut [u8], off: usize| {
+            |_worker: usize, dst: &mut [u8], off: usize| {
                 if off == 0 {
                     // Simulated slow FUSE round trip: chunk #0 waits until #1..#3 are consumed.
                     let deadline = Instant::now() + Duration::from_secs(10);
@@ -3506,7 +3580,7 @@ mod tests {
                 payload.len(),
                 chunk,
                 readers,
-                |dst: &mut [u8], off: usize| {
+                |_worker: usize, dst: &mut [u8], off: usize| {
                     reads.fetch_add(1, Ordering::SeqCst);
                     if !in_flight.lock().unwrap().insert(dst.as_ptr() as usize) {
                         double_use.fetch_add(1, Ordering::SeqCst);
@@ -3542,5 +3616,92 @@ mod tests {
             assert!(delivered < num_chunks);
             assert_eq!(drops.load(Ordering::SeqCst), slots_n, "every slot dropped exactly once");
         }
+    }
+
+    #[test]
+    fn out_of_order_ring_gives_each_reader_thread_its_own_stable_worker_index() {
+        use std::collections::HashMap;
+        use std::thread::ThreadId;
+
+        let chunk = 16 * 1024;
+        let payload = synthetic_payload(64 * chunk);
+        let (slots, _drops) = tracked_slots(6, chunk);
+        let seen: Mutex<HashMap<ThreadId, usize>> = Mutex::new(HashMap::new());
+        stream_ring_out_of_order(
+            slots,
+            payload.len(),
+            chunk,
+            6,
+            |worker: usize, dst: &mut [u8], off: usize| {
+                assert!(worker < 6, "worker index {worker} out of range");
+                let prev = *seen
+                    .lock()
+                    .unwrap()
+                    .entry(std::thread::current().id())
+                    .or_insert(worker);
+                assert_eq!(prev, worker, "a reader thread changed its worker index");
+                dst.copy_from_slice(&payload[off..off + dst.len()]);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        let mut indices: Vec<usize> = seen.into_inner().unwrap().into_values().collect();
+        indices.sort_unstable();
+        let before = indices.len();
+        indices.dedup();
+        assert_eq!(indices.len(), before, "two reader threads shared a worker index");
+    }
+
+    #[test]
+    fn should_evict_q4bin_page_cache_respects_ram_headroom_and_env_override() {
+        const GIB: u64 = 1 << 30;
+        let file = 22 * GIB;
+        // Cloud RTX 5090 pod with 250 GiB free: keep the image warm for the next boot.
+        assert!(!should_evict_q4bin_page_cache(file, Some(250 * GIB), None));
+        // Exactly file + 32 GiB headroom is enough; one byte less is not.
+        assert!(!should_evict_q4bin_page_cache(file, Some(file + 32 * GIB), None));
+        assert!(should_evict_q4bin_page_cache(file, Some(file + 32 * GIB - 1), None));
+        // GB10 unified memory under engine load, or unknown availability: keep trimming.
+        assert!(should_evict_q4bin_page_cache(file, Some(40 * GIB), None));
+        assert!(should_evict_q4bin_page_cache(file, None, None));
+        // A huge file size saturates instead of overflowing the headroom sum.
+        assert!(should_evict_q4bin_page_cache(u64::MAX - GIB, Some(u64::MAX - 1), None));
+        // The env override wins in both directions; anything else falls back to the RAM rule.
+        for force in ["1", "true", " true "] {
+            assert!(should_evict_q4bin_page_cache(file, Some(250 * GIB), Some(force)));
+        }
+        for keep in ["0", "false"] {
+            assert!(!should_evict_q4bin_page_cache(file, Some(1), Some(keep)));
+            assert!(!should_evict_q4bin_page_cache(file, None, Some(keep)));
+        }
+        assert!(!should_evict_q4bin_page_cache(file, Some(250 * GIB), Some("maybe")));
+        assert!(should_evict_q4bin_page_cache(file, None, Some("")));
+    }
+
+    #[test]
+    fn parse_proc_meminfo_available_bytes_parses_linux_format() {
+        let meminfo = "MemTotal:       263842772 kB\n\
+                       MemFree:        201398112 kB\n\
+                       MemAvailable:   251823916 kB\n\
+                       Buffers:          123456 kB\n";
+        assert_eq!(
+            parse_proc_meminfo_available_bytes(meminfo),
+            Some(251_823_916 * 1024)
+        );
+        // Old kernels without MemAvailable, malformed values, and foreign units are unknown.
+        assert_eq!(
+            parse_proc_meminfo_available_bytes("MemTotal: 1 kB\nMemFree: 1 kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_meminfo_available_bytes("MemAvailable: lots kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_meminfo_available_bytes("MemAvailable: 12 MB\n"),
+            None
+        );
+        assert_eq!(parse_proc_meminfo_available_bytes(""), None);
     }
 }

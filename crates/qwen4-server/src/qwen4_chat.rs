@@ -30,15 +30,39 @@ fn default_function_type() -> String {
     "function".to_string()
 }
 
-/// Qwen4 reasoning effort levels (`off`, `low`, `high`, `xhigh`).
+/// Reasoning effort levels. Qwen4 was post-trained on `off`, `low`, `high`, `xhigh`;
+/// `Medium` is a serving-side level that renders Qwen4's canonical `high` instruction and
+/// differs only in its default thinking budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     Off,
     Low,
+    Medium,
     #[default]
     High,
     XHigh,
+}
+
+/// Thinking-token budget for one request: past `soft_tokens` the engine should steer toward
+/// closing `</think>`, and at `hard_tokens` it must force it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkingBudget {
+    pub soft_tokens: usize,
+    pub hard_tokens: usize,
+}
+
+impl ThinkingBudget {
+    /// Budget from an explicit hard cap; `0` means explicitly unbounded.
+    pub fn from_hard_cap(hard: usize) -> Option<Self> {
+        if hard == 0 {
+            return None;
+        }
+        Some(Self {
+            soft_tokens: (hard * 3 / 4).max(1),
+            hard_tokens: hard,
+        })
+    }
 }
 
 impl ReasoningEffort {
@@ -47,17 +71,19 @@ impl ReasoningEffort {
         match self {
             ReasoningEffort::Off => "off",
             ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
             ReasoningEffort::XHigh => "xhigh",
         }
     }
 
-    /// Exact system prompt instruction injected by `encoding_qwen4.py`.
+    /// Exact system prompt instruction injected by `encoding_qwen4.py`. `Medium` emits the
+    /// `high` string because Qwen4 never saw a `medium` instruction in post-training.
     pub fn system_instruction(self) -> &'static str {
         match self {
             ReasoningEffort::Off => "Reasoning effort is set to off.",
             ReasoningEffort::Low => "Reasoning effort is set to low.",
-            ReasoningEffort::High => "Reasoning effort is set to high.",
+            ReasoningEffort::Medium | ReasoningEffort::High => "Reasoning effort is set to high.",
             ReasoningEffort::XHigh => "Reasoning effort is set to xhigh.",
         }
     }
@@ -67,13 +93,34 @@ impl ReasoningEffort {
         !matches!(self, ReasoningEffort::Off)
     }
 
+    /// Default thinking budget for this effort; `None` means no thinking (`Off`) or
+    /// unbounded thinking (`XHigh`).
+    pub fn default_thinking_budget(self) -> Option<ThinkingBudget> {
+        match self {
+            ReasoningEffort::Off | ReasoningEffort::XHigh => None,
+            ReasoningEffort::Low => Some(ThinkingBudget {
+                soft_tokens: 768,
+                hard_tokens: 1_024,
+            }),
+            ReasoningEffort::Medium => Some(ThinkingBudget {
+                soft_tokens: 1_536,
+                hard_tokens: 2_048,
+            }),
+            ReasoningEffort::High => Some(ThinkingBudget {
+                soft_tokens: 3_584,
+                hard_tokens: 4_096,
+            }),
+        }
+    }
+
     /// Parse OpenAI-compatible `enable_thinking` and `reasoning_effort` parameters into a
     /// canonical Qwen4 `ReasoningEffort`.
     ///
     /// Supported effort aliases:
     /// - `"none"` | `"off"` -> `Off`
     /// - `"minimal"` | `"low"` -> `Low`
-    /// - `"medium"` | `"high"` -> `High`
+    /// - `"medium"` -> `Medium`
+    /// - `"high"` -> `High`
     /// - `"xhigh"` -> `XHigh`
     pub fn parse_openai(
         enable_thinking: Option<bool>,
@@ -86,7 +133,8 @@ impl ReasoningEffort {
                 match norm.as_str() {
                     "none" | "off" => Some(ReasoningEffort::Off),
                     "minimal" | "low" => Some(ReasoningEffort::Low),
-                    "medium" | "high" => Some(ReasoningEffort::High),
+                    "medium" => Some(ReasoningEffort::Medium),
+                    "high" => Some(ReasoningEffort::High),
                     "xhigh" => Some(ReasoningEffort::XHigh),
                     _ => {
                         return Err(format!(
@@ -1518,7 +1566,7 @@ mod tests {
         );
         assert_eq!(
             ReasoningEffort::parse_openai(None, Some("medium")).unwrap(),
-            ReasoningEffort::High
+            ReasoningEffort::Medium
         );
         assert_eq!(
             ReasoningEffort::parse_openai(None, Some("high")).unwrap(),
@@ -1557,6 +1605,103 @@ mod tests {
         assert_eq!(
             ReasoningEffort::XHigh.system_instruction(),
             "Reasoning effort is set to xhigh."
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_medium_is_native_but_renders_canonical_high_string() {
+        for (raw, expected) in [
+            ("none", ReasoningEffort::Off),
+            ("low", ReasoningEffort::Low),
+            ("medium", ReasoningEffort::Medium),
+            (" Medium ", ReasoningEffort::Medium),
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::XHigh),
+        ] {
+            assert_eq!(
+                ReasoningEffort::parse_openai(None, Some(raw)).unwrap(),
+                expected,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            ReasoningEffort::parse_openai(Some(true), Some("medium")).unwrap(),
+            ReasoningEffort::Medium
+        );
+        assert!(ReasoningEffort::parse_openai(Some(false), Some("medium")).is_err());
+
+        assert_eq!(ReasoningEffort::Medium.as_str(), "medium");
+        // Qwen4 was only post-trained on off/low/high/xhigh: Medium must stay in-distribution.
+        assert_eq!(
+            ReasoningEffort::Medium.system_instruction(),
+            "Reasoning effort is set to high."
+        );
+        assert_eq!(
+            ReasoningEffort::Medium.system_instruction(),
+            ReasoningEffort::High.system_instruction()
+        );
+        assert!(ReasoningEffort::Medium.is_thinking_enabled());
+        assert!(ReasoningEffort::Low.is_thinking_enabled());
+        assert!(ReasoningEffort::High.is_thinking_enabled());
+        assert!(ReasoningEffort::XHigh.is_thinking_enabled());
+        assert!(!ReasoningEffort::Off.is_thinking_enabled());
+
+        let options = ChatEncodeOptions {
+            reasoning_effort: Some("medium".to_string()),
+            ..ChatEncodeOptions::default()
+        };
+        let encoded =
+            Qwen4ChatEncoder::encode_segments(&[ChatMessage::user("hi")], None, &options).unwrap();
+        assert_eq!(encoded.effective_effort, ReasoningEffort::Medium);
+        let rendered = encoded.render_string();
+        assert!(
+            rendered.starts_with("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("medium"));
+        assert!(!rendered.contains(THINK_CLOSE));
+    }
+
+    #[test]
+    fn default_thinking_budget_per_effort_and_hard_cap_mapping() {
+        assert_eq!(ReasoningEffort::Off.default_thinking_budget(), None);
+        assert_eq!(
+            ReasoningEffort::Low.default_thinking_budget(),
+            Some(ThinkingBudget {
+                soft_tokens: 768,
+                hard_tokens: 1_024
+            })
+        );
+        assert_eq!(
+            ReasoningEffort::Medium.default_thinking_budget(),
+            Some(ThinkingBudget {
+                soft_tokens: 1_536,
+                hard_tokens: 2_048
+            })
+        );
+        assert_eq!(
+            ReasoningEffort::High.default_thinking_budget(),
+            Some(ThinkingBudget {
+                soft_tokens: 3_584,
+                hard_tokens: 4_096
+            })
+        );
+        assert_eq!(ReasoningEffort::XHigh.default_thinking_budget(), None);
+
+        assert_eq!(ThinkingBudget::from_hard_cap(0), None);
+        assert_eq!(
+            ThinkingBudget::from_hard_cap(1),
+            Some(ThinkingBudget {
+                soft_tokens: 1,
+                hard_tokens: 1
+            })
+        );
+        assert_eq!(
+            ThinkingBudget::from_hard_cap(2_000),
+            Some(ThinkingBudget {
+                soft_tokens: 1_500,
+                hard_tokens: 2_000
+            })
         );
     }
 

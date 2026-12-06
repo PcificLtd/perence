@@ -20,6 +20,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
@@ -43,6 +44,11 @@ pub const MAX_FIELD_BYTES: usize = 1024;
 const CLIENT_SUBKEY_LABEL: &[u8] = b"perence-kv-v1";
 const OBJECT_KEY_LABEL: &[u8] = b"perence-object-v1";
 const CONFIRM_LABEL: &[u8] = b"perence-confirm-v1";
+/// Most threads one object's chunk encryption or decryption fans out to.
+const PARALLEL_CRYPTO_THREADS: usize = 8;
+/// Objects with fewer chunks (under 2 MiB) are processed inline: spawning threads would cost
+/// more than the AES-GCM work it splits.
+const PARALLEL_CRYPTO_MIN_CHUNKS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectKind {
@@ -196,8 +202,28 @@ struct SealedObject {
 
 #[derive(Debug)]
 struct StoredObject {
-    sealed: SealedObject,
+    /// Shared so an open can take the ciphertext out from under the cache lock with a refcount
+    /// bump instead of a copy.
+    sealed: Arc<SealedObject>,
     erase_secret: ObjectEraseSecret,
+}
+
+/// AES-256-GCM key of one object generation, wiped on drop.
+type ObjectKey = Zeroizing<[u8; 32]>;
+
+/// Everything a seal reserved under the lock, carried across the unlocked encryption phase.
+struct SealPlan {
+    run_id: String,
+    /// `created_seq` of the run at reservation time, so a run deleted and recreated while this
+    /// seal was encrypting is not mistaken for the original.
+    run_seq: u64,
+    created_run: bool,
+    object_id: String,
+    turn: Option<u64>,
+    header: ObjectHeader,
+    salt: [u8; 32],
+    erase_secret: ObjectEraseSecret,
+    needed: usize,
 }
 
 #[derive(Debug)]
@@ -259,10 +285,26 @@ impl EphemeralRunCache {
         req: SealRequest<'_>,
         plaintext: &[u8],
     ) -> Result<SealOutcome, BlindCacheError> {
+        let Some((plan, key)) = self.begin_seal(client_key, req, plaintext.len())? else {
+            return Ok(SealOutcome::SkippedZeroTtl);
+        };
+        let chunks = encrypt_chunks(&key, &plan.header, plaintext, PARALLEL_CRYPTO_THREADS)?;
+        drop(key);
+        self.finish_seal(plan, chunks)
+    }
+
+    /// Validates and authorizes the seal, creates the run if needed, reserves a generation, and
+    /// derives the object key. Returns `None` for `ttl_secs == 0`.
+    fn begin_seal(
+        &mut self,
+        client_key: &[u8; 32],
+        req: SealRequest<'_>,
+        total_len: usize,
+    ) -> Result<Option<(SealPlan, ObjectKey)>, BlindCacheError> {
         validate_binding(&req.binding, req.object_id)?;
         let ttl_secs = req.ttl_secs.min(MAX_RUN_TTL_SECS);
         if ttl_secs == 0 {
-            return Ok(SealOutcome::SkippedZeroTtl);
+            return Ok(None);
         }
         let b = req.binding;
         let now = req.now_unix;
@@ -288,7 +330,6 @@ impl EphemeralRunCache {
             None => Some(RunState::create(client_key, &b, now, ttl_secs, self.seq)?),
         };
 
-        let total_len = plaintext.len();
         let chunk_count = chunk_count_for(total_len);
         let chunk_count_u32 = u32::try_from(chunk_count)
             .map_err(|_| BlindCacheError::InvalidInput("object too large".into()))?;
@@ -303,28 +344,7 @@ impl EphemeralRunCache {
         let mut salt = [0u8; 32];
         fill_random(&mut salt)?;
 
-        let freed = self
-            .runs
-            .get_mut(b.run_id)
-            .and_then(|run| run.remove_object(req.object_id))
-            .unwrap_or(0);
-        self.bytes_used -= freed;
-        while self.bytes_used + needed > self.config.max_bytes {
-            let Some(oldest) = self
-                .runs
-                .iter()
-                .filter(|(id, _)| id.as_str() != b.run_id)
-                .min_by_key(|(_, r)| r.created_seq)
-                .map(|(id, _)| id.clone())
-            else {
-                return Err(BlindCacheError::OverBudget {
-                    needed: self.bytes_used + needed,
-                    max_bytes: self.config.max_bytes,
-                });
-            };
-            self.remove_run(&oldest);
-        }
-
+        let created_run = new_run.is_some();
         if let Some(run) = new_run {
             self.seq += 1;
             self.runs.insert(b.run_id.to_owned(), run);
@@ -349,23 +369,95 @@ impl EphemeralRunCache {
             total_len: total_len as u64,
             chunk_count: chunk_count_u32,
         };
-        let sealed = seal_chunks(header, salt, client_key, erase_secret.expose(), plaintext)?;
+        let key = object_key(client_key, &salt, erase_secret.expose(), &header);
+        let plan = SealPlan {
+            run_id: b.run_id.to_owned(),
+            run_seq: run.created_seq,
+            created_run,
+            object_id: req.object_id.to_owned(),
+            turn: req.turn,
+            header,
+            salt,
+            erase_secret,
+            needed,
+        };
+        Ok(Some((plan, key)))
+    }
+
+    /// Stores the encrypted chunks unless the run was deleted, replaced, or advanced past this
+    /// seal's turn meanwhile; a discarded plan's erase secret is zeroized on drop.
+    fn finish_seal(
+        &mut self,
+        plan: SealPlan,
+        chunks: Vec<SealedChunk>,
+    ) -> Result<SealOutcome, BlindCacheError> {
+        // `begin_seal` cleared any expired tombstone, so one present now means `delete_run`.
+        if self.tombstones.contains_key(&plan.run_id) {
+            return Err(BlindCacheError::RunClosed);
+        }
+        let run = self
+            .runs
+            .get_mut(&plan.run_id)
+            .filter(|r| r.created_seq == plan.run_seq)
+            .ok_or(BlindCacheError::NotFound)?;
+        if let (Some(requested), Some(latest)) = (plan.turn, run.latest_turn)
+            && requested < latest
+        {
+            return Err(BlindCacheError::TurnRegression { requested, latest });
+        }
+        let freed = run.remove_object(&plan.object_id).unwrap_or(0);
+        self.bytes_used -= freed;
+        let needed = plan.needed;
+        while self.bytes_used + needed > self.config.max_bytes {
+            let Some(oldest) = self
+                .runs
+                .iter()
+                .filter(|(id, _)| **id != plan.run_id)
+                .min_by_key(|(_, r)| r.created_seq)
+                .map(|(id, _)| id.clone())
+            else {
+                if plan.created_run
+                    && self
+                        .runs
+                        .get(&plan.run_id)
+                        .is_some_and(|r| r.objects.is_empty())
+                {
+                    self.remove_run(&plan.run_id);
+                }
+                return Err(BlindCacheError::OverBudget {
+                    needed: self.bytes_used + needed,
+                    max_bytes: self.config.max_bytes,
+                });
+            };
+            self.remove_run(&oldest);
+        }
+
+        let run = self
+            .runs
+            .get_mut(&plan.run_id)
+            .ok_or(BlindCacheError::NotFound)?;
+        let generation = plan.header.generation;
+        let chunk_count = plan.header.chunk_count;
         let expires_at_unix = run.expires_at_unix;
         run.objects.insert(
-            req.object_id.to_owned(),
+            plan.object_id,
             StoredObject {
-                sealed,
-                erase_secret,
+                sealed: Arc::new(SealedObject {
+                    header: plan.header,
+                    salt: plan.salt,
+                    chunks,
+                }),
+                erase_secret: plan.erase_secret,
             },
         );
         run.bytes += needed;
-        if let Some(turn) = req.turn {
+        if let Some(turn) = plan.turn {
             run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
         }
         self.bytes_used += needed;
         Ok(SealOutcome::Sealed {
             generation,
-            chunk_count: chunk_count_u32,
+            chunk_count,
             expires_at_unix,
         })
     }
@@ -377,6 +469,19 @@ impl EphemeralRunCache {
         client_key: &[u8; 32],
         req: OpenRequest<'_>,
     ) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+        let (sealed, key) = self.begin_open(client_key, req)?;
+        let plaintext = decrypt_chunks(&key, &sealed, PARALLEL_CRYPTO_THREADS)?;
+        drop(key);
+        self.finish_open(req);
+        Ok(plaintext)
+    }
+
+    /// Authorizes the open and returns a shared handle to the ciphertext plus its object key.
+    fn begin_open(
+        &mut self,
+        client_key: &[u8; 32],
+        req: OpenRequest<'_>,
+    ) -> Result<(Arc<SealedObject>, ObjectKey), BlindCacheError> {
         validate_binding(&req.binding, req.object_id)?;
         let b = req.binding;
         if self
@@ -402,11 +507,19 @@ impl EphemeralRunCache {
         if stored.sealed.header.kind != req.kind {
             return Err(BlindCacheError::ManifestMismatch);
         }
-        let plaintext = open_sealed(&stored.sealed, client_key, stored.erase_secret.expose())?;
-        if let (Some(turn), Some(run)) = (req.turn, self.runs.get_mut(b.run_id)) {
+        let key = object_key(
+            client_key,
+            &stored.sealed.salt,
+            stored.erase_secret.expose(),
+            &stored.sealed.header,
+        );
+        Ok((Arc::clone(&stored.sealed), key))
+    }
+
+    fn finish_open(&mut self, req: OpenRequest<'_>) {
+        if let (Some(turn), Some(run)) = (req.turn, self.runs.get_mut(req.binding.run_id)) {
             run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
         }
-        Ok(plaintext)
     }
 
     /// Closes the run: zeroizes every erase secret (making retained ciphertext undecryptable),
@@ -666,48 +779,73 @@ fn chunk_nonce(chunk_idx: u32) -> [u8; 12] {
     nonce
 }
 
-fn seal_chunks(
-    header: ObjectHeader,
-    salt: [u8; 32],
-    client_key: &[u8; 32],
-    erase_secret: &[u8; 32],
+/// Threads to split `chunk_count` chunks across: inline below [`PARALLEL_CRYPTO_MIN_CHUNKS`].
+fn crypto_workers(chunk_count: usize, max_threads: usize) -> usize {
+    if chunk_count < PARALLEL_CRYPTO_MIN_CHUNKS {
+        1
+    } else {
+        max_threads.clamp(1, chunk_count)
+    }
+}
+
+/// Encrypts every chunk of `plaintext`. Each chunk has its own nonce and AAD, so splitting the
+/// chunks across threads produces exactly the ciphertext and tags a single thread would. All
+/// threads share one borrowed cipher, so no copy of the key schedule is made per thread.
+fn encrypt_chunks(
+    key: &[u8; 32],
+    header: &ObjectHeader,
     plaintext: &[u8],
-) -> Result<SealedObject, BlindCacheError> {
-    let key = object_key(client_key, &salt, erase_secret, &header);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
-    let mut chunks = Vec::with_capacity(header.chunk_count as usize);
-    for idx in 0..header.chunk_count {
-        let range = chunk_range(idx as usize, plaintext.len());
+    max_threads: usize,
+) -> Result<Vec<SealedChunk>, BlindCacheError> {
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let chunk_count = header.chunk_count as usize;
+    let seal_one = |idx: usize| -> Result<SealedChunk, BlindCacheError> {
+        let range = chunk_range(idx, plaintext.len());
         let chunk_len = range.len() as u32;
         let mut ciphertext = plaintext[range].to_vec();
         let tag = cipher
             .encrypt_in_place_detached(
-                Nonce::from_slice(&chunk_nonce(idx)),
-                &header.aad(idx, chunk_len),
+                Nonce::from_slice(&chunk_nonce(idx as u32)),
+                &header.aad(idx as u32, chunk_len),
                 &mut ciphertext,
             )
             .map_err(|_| BlindCacheError::InvalidInput("AES-GCM chunk too large".into()))?;
-        chunks.push(SealedChunk {
+        Ok(SealedChunk {
             ciphertext,
             tag: tag.into(),
-        });
+        })
+    };
+    let workers = crypto_workers(chunk_count, max_threads);
+    if workers == 1 {
+        return (0..chunk_count).map(seal_one).collect();
     }
-    Ok(SealedObject {
-        header,
-        salt,
-        chunks,
+    let per_worker = chunk_count.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..chunk_count)
+            .step_by(per_worker)
+            .map(|first| {
+                let seal_one = &seal_one;
+                scope.spawn(move || {
+                    (first..(first + per_worker).min(chunk_count))
+                        .map(seal_one)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for handle in handles {
+            chunks.extend(handle.join().expect("chunk encryption worker panicked")?);
+        }
+        Ok(chunks)
     })
 }
 
-fn open_sealed(
-    sealed: &SealedObject,
-    client_key: &[u8; 32],
-    erase_secret: &[u8; 32],
-) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+/// Checks the object's shape before anything is allocated, so a forged `total_len` cannot
+/// force a huge buffer. Returns the plaintext length.
+fn check_structure(sealed: &SealedObject) -> Result<usize, BlindCacheError> {
     let h = &sealed.header;
     let total_len = usize::try_from(h.total_len).map_err(|_| BlindCacheError::IntegrityFailure)?;
     let chunk_count = chunk_count_for(total_len);
-    // Structural checks before allocating, so a forged total_len cannot force a huge buffer.
     if h.format_version != FORMAT_VERSION
         || sealed.chunks.len() != chunk_count
         || h.chunk_count as usize != chunk_count
@@ -720,14 +858,23 @@ fn open_sealed(
     {
         return Err(BlindCacheError::IntegrityFailure);
     }
-    let key = object_key(client_key, &sealed.salt, erase_secret, h);
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key[..]));
-    let mut out = Zeroizing::new(vec![0u8; total_len]);
-    for (idx, chunk) in sealed.chunks.iter().enumerate() {
-        let range = chunk_range(idx, total_len);
-        let authentic = chunk.ciphertext.len() == range.len() && {
-            let chunk_len = range.len() as u32;
-            let dst = &mut out[range];
+    Ok(total_len)
+}
+
+/// Decrypts and authenticates every chunk, in parallel for large objects. Any chunk failing
+/// authentication wipes the whole output buffer.
+fn decrypt_chunks(
+    key: &[u8; 32],
+    sealed: &SealedObject,
+    max_threads: usize,
+) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+    let total_len = check_structure(sealed)?;
+    let h = &sealed.header;
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+    let open_one = |idx: usize, dst: &mut [u8]| -> bool {
+        let chunk = &sealed.chunks[idx];
+        chunk.ciphertext.len() == dst.len() && {
+            let chunk_len = dst.len() as u32;
             dst.copy_from_slice(&chunk.ciphertext);
             cipher
                 .decrypt_in_place_detached(
@@ -737,17 +884,166 @@ fn open_sealed(
                     Tag::from_slice(&chunk.tag),
                 )
                 .is_ok()
-        };
-        if !authentic {
-            out.zeroize();
-            return Err(BlindCacheError::IntegrityFailure);
         }
+    };
+    let mut out = Zeroizing::new(vec![0u8; total_len]);
+    let mut dsts: Vec<&mut [u8]> = out.chunks_mut(CHUNK_BYTES).collect();
+    if dsts.is_empty() {
+        // An empty object is still one authenticated (empty) chunk.
+        dsts.push(&mut []);
+    }
+    let workers = crypto_workers(dsts.len(), max_threads);
+    let authentic = if workers == 1 {
+        dsts.iter_mut()
+            .enumerate()
+            .all(|(idx, dst)| open_one(idx, dst))
+    } else {
+        let per_worker = dsts.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = dsts
+                .chunks_mut(per_worker)
+                .enumerate()
+                .map(|(group, group_dsts)| {
+                    let open_one = &open_one;
+                    scope.spawn(move || {
+                        group_dsts
+                            .iter_mut()
+                            .enumerate()
+                            .all(|(j, dst)| open_one(group * per_worker + j, dst))
+                    })
+                })
+                .collect();
+            // Workers not joined after a failure are still joined when the scope ends.
+            handles
+                .into_iter()
+                .all(|handle| handle.join().expect("chunk decryption worker panicked"))
+        })
+    };
+    if !authentic {
+        out.zeroize();
+        return Err(BlindCacheError::IntegrityFailure);
     }
     Ok(out)
 }
 
+#[cfg(test)]
+fn open_sealed(
+    sealed: &SealedObject,
+    client_key: &[u8; 32],
+    erase_secret: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+    check_structure(sealed)?;
+    let key = object_key(client_key, &sealed.salt, erase_secret, &sealed.header);
+    decrypt_chunks(&key, sealed, PARALLEL_CRYPTO_THREADS)
+}
+
 fn fill_random(buf: &mut [u8]) -> Result<(), BlindCacheError> {
     getrandom::getrandom(buf).map_err(|_| BlindCacheError::RandomnessUnavailable)
+}
+
+#[cfg(test)]
+type SealPhase2Hook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// [`EphemeralRunCache`] shareable across threads by `&self`, holding its lock only for
+/// bookkeeping. Each seal and open runs in three phases: authorize and reserve under the lock,
+/// encrypt or decrypt every 256 KiB chunk with the lock released (in parallel for objects of
+/// 2 MiB or more), then publish or record the result under the lock. A large seal therefore no
+/// longer stalls opens of other runs for the length of its encryption, and a `delete_run` that
+/// lands mid-encryption wins: the finished ciphertext is discarded and its erase secret wiped.
+pub struct ConcurrentEphemeralRunCache {
+    inner: Mutex<EphemeralRunCache>,
+    #[cfg(test)]
+    seal_phase2_hook: Mutex<Option<SealPhase2Hook>>,
+}
+
+impl fmt::Debug for ConcurrentEphemeralRunCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcurrentEphemeralRunCache")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConcurrentEphemeralRunCache {
+    pub fn new(config: EphemeralRunCacheConfig) -> Self {
+        Self {
+            inner: Mutex::new(EphemeralRunCache::new(config)),
+            #[cfg(test)]
+            seal_phase2_hook: Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, EphemeralRunCache> {
+        self.inner
+            .lock()
+            .expect("ephemeral run cache mutex poisoned")
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.lock().bytes_used()
+    }
+
+    pub fn run_count(&self) -> usize {
+        self.lock().run_count()
+    }
+
+    pub fn tombstone_count(&self) -> usize {
+        self.lock().tombstone_count()
+    }
+
+    /// Same contract as [`EphemeralRunCache::seal_object`], with encryption done unlocked.
+    pub fn seal_object(
+        &self,
+        client_key: &[u8; 32],
+        req: SealRequest<'_>,
+        plaintext: &[u8],
+    ) -> Result<SealOutcome, BlindCacheError> {
+        let Some((plan, key)) = self.lock().begin_seal(client_key, req, plaintext.len())? else {
+            return Ok(SealOutcome::SkippedZeroTtl);
+        };
+        #[cfg(test)]
+        self.run_seal_phase2_hook(&plan.run_id);
+        let chunks = encrypt_chunks(&key, &plan.header, plaintext, PARALLEL_CRYPTO_THREADS)?;
+        drop(key);
+        self.lock().finish_seal(plan, chunks)
+    }
+
+    /// Same contract as [`EphemeralRunCache::open_object`], with decryption done unlocked.
+    pub fn open_object(
+        &self,
+        client_key: &[u8; 32],
+        req: OpenRequest<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>, BlindCacheError> {
+        let (sealed, key) = self.lock().begin_open(client_key, req)?;
+        let plaintext = decrypt_chunks(&key, &sealed, PARALLEL_CRYPTO_THREADS)?;
+        drop(key);
+        self.lock().finish_open(req);
+        Ok(plaintext)
+    }
+
+    /// See [`EphemeralRunCache::delete_run`]. A seal of this run still encrypting is discarded.
+    pub fn delete_run(&self, tenant_id: &str, run_id: &str) -> bool {
+        self.lock().delete_run(tenant_id, run_id)
+    }
+
+    /// See [`EphemeralRunCache::evict_expired`].
+    pub fn evict_expired(&self, now_unix: u64) -> usize {
+        self.lock().evict_expired(now_unix)
+    }
+
+    /// Installs a callback run at the start of every seal's unlocked encryption phase.
+    #[cfg(test)]
+    fn set_seal_phase2_hook(&self, hook: Box<dyn Fn(&str) + Send + Sync>) {
+        *self.seal_phase2_hook.lock().unwrap() = Some(Arc::from(hook));
+    }
+
+    #[cfg(test)]
+    fn run_seal_phase2_hook(&self, run_id: &str) {
+        let hook = self.seal_phase2_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(run_id);
+        }
+    }
 }
 
 /// Best-effort: excludes the pages holding `region` from core dumps (`MADV_DONTDUMP`) and
@@ -895,14 +1191,15 @@ mod tests {
         run: &str,
         object_id: &str,
     ) -> &'a mut SealedObject {
-        &mut c
+        let sealed = &mut c
             .runs
             .get_mut(run)
             .unwrap()
             .objects
             .get_mut(object_id)
             .unwrap()
-            .sealed
+            .sealed;
+        Arc::make_mut(sealed)
     }
 
     // ---------------- 1. Round trips ----------------
@@ -1320,5 +1617,174 @@ mod tests {
     fn erase_secret_debug_is_redacted() {
         let s = ObjectEraseSecret(Box::new(Zeroizing::new([0x5A; 32])));
         assert_eq!(format!("{s:?}"), "ObjectEraseSecret([REDACTED])");
+    }
+
+    // ---------------- Concurrent (lock-free crypto) cache ----------------
+
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    fn concurrent() -> ConcurrentEphemeralRunCache {
+        ConcurrentEphemeralRunCache::new(EphemeralRunCacheConfig {
+            max_bytes: 64 << 20,
+            memory_protection: MemoryProtectionMode::Off,
+        })
+    }
+
+    /// Makes the next Phase-2 seal of `run_id` wait at `entered`, then at `release`.
+    fn pause_seal_of(
+        c: &ConcurrentEphemeralRunCache,
+        run_id: &'static str,
+    ) -> (Arc<Barrier>, Arc<Barrier>) {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (e, r) = (Arc::clone(&entered), Arc::clone(&release));
+        c.set_seal_phase2_hook(Box::new(move |run: &str| {
+            if run == run_id {
+                e.wait();
+                r.wait();
+            }
+        }));
+        (entered, release)
+    }
+
+    #[test]
+    fn concurrent_open_completes_while_seal_is_blocked_mid_encryption() {
+        let c = Arc::new(concurrent());
+        let data_b = pattern(300 * 1024);
+        c.seal_object(
+            &KEY_A,
+            seal_req(binding("acme", "run-b"), "ckpt", T0),
+            &data_b,
+        )
+        .unwrap();
+        let (entered, release) = pause_seal_of(&c, "run-a");
+
+        let data_a = pattern(3 * 1024 * 1024);
+        let sealer = {
+            let c = Arc::clone(&c);
+            let data_a = data_a.clone();
+            std::thread::spawn(move || {
+                c.seal_object(
+                    &KEY_A,
+                    seal_req(binding("acme", "run-a"), "ckpt", T0),
+                    &data_a,
+                )
+            })
+        };
+        entered.wait();
+
+        // Run A is now parked inside Phase 2. Opening Run B must not wait for it.
+        let (tx, rx) = mpsc::channel();
+        let opener = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                let out = c.open_object(&KEY_A, open_req(binding("acme", "run-b"), "ckpt", T0 + 1));
+                tx.send(out).unwrap();
+            })
+        };
+        let opened = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("open_object blocked behind an in-flight seal");
+        assert_eq!(&opened.unwrap()[..], &data_b[..]);
+        opener.join().unwrap();
+
+        release.wait();
+        assert!(matches!(
+            sealer.join().unwrap().unwrap(),
+            SealOutcome::Sealed {
+                chunk_count: 12,
+                ..
+            }
+        ));
+        assert_eq!(
+            &c.open_object(&KEY_A, open_req(binding("acme", "run-a"), "ckpt", T0 + 2))
+                .unwrap()[..],
+            &data_a[..]
+        );
+    }
+
+    #[test]
+    fn concurrent_delete_during_in_flight_seal_discards_ciphertext_and_tombstones() {
+        let c = Arc::new(concurrent());
+        let (entered, release) = pause_seal_of(&c, "run-a");
+        let data_a = pattern(2 * 1024 * 1024 + 7);
+        let sealer = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                c.seal_object(
+                    &KEY_A,
+                    seal_req(binding("acme", "run-a"), "ckpt", T0),
+                    &data_a,
+                )
+            })
+        };
+        entered.wait();
+        assert!(c.delete_run("acme", "run-a"));
+        release.wait();
+
+        assert_eq!(
+            sealer.join().unwrap().unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+        assert_eq!(c.bytes_used(), 0);
+        assert_eq!(c.run_count(), 0);
+        assert_eq!(c.tombstone_count(), 1);
+        assert_eq!(
+            c.open_object(&KEY_A, open_req(binding("acme", "run-a"), "ckpt", T0 + 1))
+                .unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+    }
+
+    #[test]
+    fn parallel_chunk_encryption_matches_sequential_roundtrip_on_4mib_payload() {
+        let data = pattern(4 * 1024 * 1024);
+        let header = ObjectHeader {
+            format_version: FORMAT_VERSION,
+            tenant_id: "acme".into(),
+            run_id: "r".into(),
+            tool: "code-review".into(),
+            release: "2026.12.1".into(),
+            manifest_sha256: MANIFEST,
+            kind: ObjectKind::KvSsmCheckpoint,
+            object_id: "ckpt".into(),
+            generation: 0,
+            expires_at_unix: T0 + MAX_RUN_TTL_SECS,
+            total_len: data.len() as u64,
+            chunk_count: 16,
+        };
+        let key = Zeroizing::new([0x42u8; 32]);
+        let sequential = encrypt_chunks(&key, &header, &data, 1).unwrap();
+        let parallel = encrypt_chunks(&key, &header, &data, PARALLEL_CRYPTO_THREADS).unwrap();
+        assert_eq!(sequential.len(), 16);
+        for (s, p) in sequential.iter().zip(&parallel) {
+            assert_eq!(s.ciphertext, p.ciphertext);
+            assert_eq!(s.tag, p.tag);
+        }
+
+        let c = concurrent();
+        let outcome = c
+            .seal_object(&KEY_A, seal_req(binding("acme", "r"), "ckpt", T0), &data)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SealOutcome::Sealed {
+                chunk_count: 16,
+                ..
+            }
+        ));
+        assert_eq!(
+            &c.open_object(&KEY_A, open_req(binding("acme", "r"), "ckpt", T0 + 1))
+                .unwrap()[..],
+            &data[..]
+        );
+
+        stored(&mut c.inner.lock().unwrap(), "r", "ckpt").chunks[11].ciphertext[4096] ^= 0x01;
+        assert_eq!(
+            c.open_object(&KEY_A, open_req(binding("acme", "r"), "ckpt", T0 + 2))
+                .unwrap_err(),
+            BlindCacheError::IntegrityFailure
+        );
     }
 }

@@ -2408,6 +2408,116 @@ pub struct SharedPrefixAdmission {
     pub boundary_copy: Option<qwen4_cache::paged_slot_pool::BoundaryCopyPlan>,
 }
 
+/// Most output pages an admission must find free beyond its prompt pages: a request may only
+/// start when the pool can also hold `min(256, ceil(max_tokens / 16))` pages of its answer, so a
+/// burst of admissions cannot fill the pool and cut answers off mid-JSON. The pages are checked,
+/// not reserved.
+pub const ADMISSION_OUTPUT_HEADROOM_MAX_PAGES: usize = 256;
+
+/// Free KV pages an admission needs: its `private_prompt_pages` plus the output headroom of
+/// [`ADMISSION_OUTPUT_HEADROOM_MAX_PAGES`].
+pub fn admission_kv_pages_needed(private_prompt_pages: usize, max_tokens: usize) -> usize {
+    private_prompt_pages
+        + max_tokens
+            .div_ceil(qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS)
+            .min(ADMISSION_OUTPUT_HEADROOM_MAX_PAGES)
+}
+
+/// Background admissions while slots decode wait until prefill stalls are below this share of
+/// recent decode time.
+pub const STALL_BUDGET_MAX_SHARE: f64 = 0.35;
+/// A background job that waited this long is admitted whatever the stall share (no starvation).
+pub const STALL_BUDGET_MAX_WAIT_MS: f64 = 1500.0;
+/// Per-tick decay of the rolling stall / decode times: an event 10 ticks old weighs `0.35`.
+const STALL_SHARE_DECAY: f64 = 0.9;
+
+/// Whether a job may be admitted (prefilled) while other slots decode. `Interactive` jobs
+/// always are. A `Background` job is admitted at most once per decode tick, and only while
+/// prefill stalls take under [`STALL_BUDGET_MAX_SHARE`] of recent decode time or once it has
+/// waited [`STALL_BUDGET_MAX_WAIT_MS`]: a burst of 32 background prefills would otherwise
+/// freeze every live stream for the whole burst.
+pub fn stall_budget_admits(
+    priority: qwen4_cache::paged_slot_pool::SlotPriority,
+    stall_share: f64,
+    waited_ms: f64,
+    background_admitted_this_tick: usize,
+) -> bool {
+    priority == qwen4_cache::paged_slot_pool::SlotPriority::Interactive
+        || (background_admitted_this_tick == 0
+            && (stall_share < STALL_BUDGET_MAX_SHARE || waited_ms >= STALL_BUDGET_MAX_WAIT_MS))
+}
+
+/// A pinned shared prefix and the scheduler clock of its last pin or hit.
+#[derive(Debug, Clone, Copy)]
+struct PinnedPrefix {
+    key: u64,
+    last_used: u64,
+}
+
+/// Shortest prompt whose leading system block is pinned automatically.
+pub const AUTO_PREFIX_MIN_PROMPT_TOKENS: usize = 512;
+/// Shortest leading system block (through its `<|im_end|>`) pinned automatically.
+pub const AUTO_PREFIX_MIN_TOKENS: usize = 256;
+/// Free KV pages the pool must still hold for a request to pin its system prefix.
+pub const AUTO_PREFIX_PIN_MIN_FREE_PAGES: usize = 2048;
+
+/// Rows of `prompt`'s leading `system` block worth pinning: the prompt holds at least
+/// [`AUTO_PREFIX_MIN_PROMPT_TOKENS`], opens with `<|im_start|>` + `system_role` tokens, and its
+/// first `<|im_end|>` (the end of that block, before any user turn) closes at least
+/// [`AUTO_PREFIX_MIN_TOKENS`] rows; the block is rounded down to whole 16-token pages so later
+/// requests alias it without a boundary copy. Image tokens inside it rule it out. `None`
+/// otherwise.
+pub fn auto_system_prefix_tokens(prompt: &[i32], system_role: &[i32]) -> Option<usize> {
+    use crate::qwen4_tokenizer::{IMAGE_PAD_ID, IM_END_ID, IM_START_ID};
+    let role_end = 1 + system_role.len();
+    if system_role.is_empty()
+        || prompt.len() < AUTO_PREFIX_MIN_PROMPT_TOKENS
+        || prompt.first() != Some(&IM_START_ID)
+        || prompt.get(1..role_end) != Some(system_role)
+    {
+        return None;
+    }
+    let block = prompt.iter().position(|&t| t == IM_END_ID)? + 1;
+    let tokens = block / qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS
+        * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
+    (block >= AUTO_PREFIX_MIN_TOKENS && tokens < prompt.len() && !prompt[..tokens].contains(&IMAGE_PAD_ID))
+        .then_some(tokens)
+}
+
+/// Shared-prefix key of an automatically pinned prefix: FNV-1a over its tokens, in a domain of
+/// its own so it never equals an L1 snapshot key of the same tokens.
+pub fn auto_system_prefix_key(prefix: &[i32]) -> u64 {
+    prefix
+        .iter()
+        .flat_map(|t| t.to_le_bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64 ^ 0x5359_5350_5245_4649, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+/// Whether a request may leave its system prefix pinned for others: it carries a PERENCE
+/// contract that is not ZDR, has a cache lifetime (cache writes on) and is not the final turn.
+pub fn auto_prefix_pin_allowed(ext: &GenerateRequestExt) -> bool {
+    ext.contract.as_ref().is_some_and(|c| !c.zdr && c.cache_ttl_secs > 0) && !ext.final_turn
+}
+
+/// The shared-prefix hint of `prompt`'s leading system block (see [`auto_system_prefix_tokens`])
+/// when [`auto_prefix_pin_allowed`].
+pub fn auto_system_prefix_hint(
+    prompt: &[i32],
+    ext: &GenerateRequestExt,
+    system_role: &[i32],
+) -> Option<L1PrefixHint> {
+    if !auto_prefix_pin_allowed(ext) {
+        return None;
+    }
+    let tokens = auto_system_prefix_tokens(prompt, system_role)?;
+    Some(L1PrefixHint {
+        key: auto_system_prefix_key(&prompt[..tokens]),
+        tokens,
+    })
+}
+
 /// Iteration-level scheduler over [`qwen4_cache::paged_slot_pool::PagedSlotPool`].
 #[derive(Debug)]
 pub struct ConcurrentScheduler {
@@ -2415,14 +2525,30 @@ pub struct ConcurrentScheduler {
     jobs: [Option<SlotJob>; qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS],
     prefill_chunk: usize,
     next_seq: u64,
-    /// Keys of the L1 prefixes pinned in `pool`.
-    pinned_prefixes: Vec<u64>,
+    /// The L1 / auto prefixes pinned in `pool`, with their LRU clock.
+    pinned_prefixes: Vec<PinnedPrefix>,
+    /// Ticks on every pin and shared-prefix hit (the LRU order of `pinned_prefixes`).
+    lru_clock: u64,
     /// Requests admitted while other slots were decoding.
     interleaved_admissions: u64,
     /// Highest live [`Self::shared_prefix_pages_saved`] observed at any admission.
     shared_pages_saved_peak: u64,
     /// Whole prefix pages aliased instead of copied, summed over every admission.
     shared_pages_saved_total: u64,
+    /// Leading system prompts pinned automatically on their first request.
+    auto_prefix_pins: u64,
+    /// Decode growth that failed even after evicting every pinned prefix.
+    kv_oom_truncations: u64,
+    /// Decode ticks where at least one slot ran without speculation for lack of KV pages.
+    spec_fallback_ticks: u64,
+    /// Thinking blocks closed by a request's thinking budget.
+    thinking_budget_closures: u64,
+    /// Admissions (prefills) that ran while other slots were decoding, and their total time.
+    decode_stall_count: u64,
+    decode_stall_ms_total: f64,
+    /// Decayed recent prefill stall and decode tick time (see [`Self::recent_stall_share`]).
+    recent_stall_ms: f64,
+    recent_decode_ms: f64,
 }
 
 impl ConcurrentScheduler {
@@ -2441,9 +2567,18 @@ impl ConcurrentScheduler {
             prefill_chunk: prefill_chunk.max(1),
             next_seq: 0,
             pinned_prefixes: Vec::new(),
+            lru_clock: 0,
             interleaved_admissions: 0,
             shared_pages_saved_peak: 0,
             shared_pages_saved_total: 0,
+            auto_prefix_pins: 0,
+            kv_oom_truncations: 0,
+            spec_fallback_ticks: 0,
+            thinking_budget_closures: 0,
+            decode_stall_count: 0,
+            decode_stall_ms_total: 0.0,
+            recent_stall_ms: 0.0,
+            recent_decode_ms: 0.0,
         })
     }
 
@@ -2470,8 +2605,9 @@ impl ConcurrentScheduler {
 
     /// [`Self::admit`] for a request restoring the L1 prefix `prefix`: when that prefix is pinned
     /// (and fits the prompt), the slot aliases its whole pages read-only, gets one private page
-    /// for an unaligned tail, and private pages for the rest of the prompt. Nothing is reserved
-    /// on failure.
+    /// for an unaligned tail, and private pages for the rest of the prompt. Fails with
+    /// `OutOfKvPages` unless the free pages also cover [`admission_kv_pages_needed`]'s output
+    /// headroom. Nothing is reserved on failure.
     pub fn admit_with_shared_prefix(
         &mut self,
         job_id: u64,
@@ -2487,6 +2623,18 @@ impl ConcurrentScheduler {
                 .filter(|pin| pin.tokens == h.tokens && h.tokens <= prompt_len)
                 .map(|pin| pin.pages.clone())
         });
+        let shared_pages = match (&pinned, prefix) {
+            (Some(_), Some(h)) => h.tokens / KV_PAGE_TOKENS,
+            _ => 0,
+        };
+        let needed = admission_kv_pages_needed(prompt_len.div_ceil(KV_PAGE_TOKENS) - shared_pages, max_tokens);
+        let available = self.free_kv_pages();
+        if needed > available {
+            return Err(qwen4_cache::paged_slot_pool::SlotPoolError::OutOfKvPages {
+                requested: needed,
+                available,
+            });
+        }
         let admission = match (pinned, prefix) {
             (Some(pages), Some(h)) => {
                 let sp = self.pool.acquire_with_shared_prefix(priority, &pages, h.tokens)?;
@@ -2498,6 +2646,7 @@ impl ConcurrentScheduler {
                 self.shared_pages_saved_peak = self
                     .shared_pages_saved_peak
                     .max(self.pool.shared_pages_saved() as u64);
+                self.touch_prefix(h.key);
                 SharedPrefixAdmission {
                     slot: sp.slot,
                     shared_rows: (h.tokens / KV_PAGE_TOKENS) * KV_PAGE_TOKENS,
@@ -2535,16 +2684,108 @@ impl ConcurrentScheduler {
         }
         let pages = state.page_table[..pages].to_vec();
         self.pool.pin_shared_prefix(prefix.key, &pages, prefix.tokens)?;
-        self.pinned_prefixes.push(prefix.key);
+        self.lru_clock += 1;
+        self.pinned_prefixes.push(PinnedPrefix {
+            key: prefix.key,
+            last_used: self.lru_clock,
+        });
         Ok(true)
     }
 
-    /// Unpins every L1 prefix (pages no slot maps go back to the free list). Returns how many.
-    pub fn evict_shared_prefixes(&mut self) -> usize {
-        let keys = std::mem::take(&mut self.pinned_prefixes);
-        keys.iter()
-            .filter(|&&key| self.pool.unpin_shared_prefix(key).is_ok())
-            .count()
+    /// [`Self::pin_l1_prefix`] for a leading system prompt found by [`auto_system_prefix_hint`],
+    /// counted in [`Self::auto_prefix_pins`].
+    pub fn pin_auto_prefix(
+        &mut self,
+        slot: usize,
+        prefix: L1PrefixHint,
+    ) -> Result<bool, qwen4_cache::paged_slot_pool::SlotPoolError> {
+        let pinned = self.pin_l1_prefix(slot, prefix)?;
+        self.auto_prefix_pins += u64::from(pinned);
+        Ok(pinned)
+    }
+
+    fn touch_prefix(&mut self, key: u64) {
+        self.lru_clock += 1;
+        if let Some(pin) = self.pinned_prefixes.iter_mut().find(|p| p.key == key) {
+            pin.last_used = self.lru_clock;
+        }
+    }
+
+    /// Unpins the least recently pinned-or-hit prefix (its pages that no slot maps go back to the
+    /// free list); `false` when nothing is pinned. Callers loop only until they have the pages
+    /// they need, so one KV shortage no longer drops every warm prefix at once.
+    pub fn evict_lru_shared_prefix(&mut self) -> bool {
+        let Some(idx) = self
+            .pinned_prefixes
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, p)| p.last_used)
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        let pin = self.pinned_prefixes.swap_remove(idx);
+        // The pool holds every key of `pinned_prefixes`, so the unpin cannot fail.
+        let _ = self.pool.unpin_shared_prefix(pin.key);
+        true
+    }
+
+    /// KV pages on the free list.
+    pub fn free_kv_pages(&self) -> usize {
+        let t = self.pool.telemetry();
+        t.kv_pages_total - t.kv_pages_used
+    }
+
+    pub fn auto_prefix_pins(&self) -> u64 {
+        self.auto_prefix_pins
+    }
+
+    pub fn kv_oom_truncations(&self) -> u64 {
+        self.kv_oom_truncations
+    }
+
+    pub fn spec_fallback_ticks(&self) -> u64 {
+        self.spec_fallback_ticks
+    }
+
+    pub fn record_spec_fallback_tick(&mut self) {
+        self.spec_fallback_ticks += 1;
+    }
+
+    pub fn thinking_budget_closures(&self) -> u64 {
+        self.thinking_budget_closures
+    }
+
+    pub fn record_thinking_closure(&mut self) {
+        self.thinking_budget_closures += 1;
+    }
+
+    /// Records one admission (prefill) of `ms` that ran while other slots were decoding.
+    pub fn record_decode_stall(&mut self, ms: f64) {
+        self.decode_stall_count += 1;
+        self.decode_stall_ms_total += ms;
+        self.recent_stall_ms += ms;
+    }
+
+    /// Records one decode tick of `ms`; older stall and decode time decay by
+    /// [`STALL_SHARE_DECAY`].
+    pub fn record_decode_tick(&mut self, ms: f64) {
+        self.recent_stall_ms *= STALL_SHARE_DECAY;
+        self.recent_decode_ms = self.recent_decode_ms * STALL_SHARE_DECAY + ms;
+    }
+
+    /// Share of recent wall time live streams spent waiting on prefills (`0` before any).
+    pub fn recent_stall_share(&self) -> f64 {
+        let total = self.recent_stall_ms + self.recent_decode_ms;
+        if total > 0.0 { self.recent_stall_ms / total } else { 0.0 }
+    }
+
+    pub fn decode_stall_count(&self) -> u64 {
+        self.decode_stall_count
+    }
+
+    pub fn decode_stall_ms_total(&self) -> f64 {
+        self.decode_stall_ms_total
     }
 
     /// KV pages saved by slots aliasing pinned prefix pages (live gauge: drops as slots release).
@@ -2705,8 +2946,9 @@ impl ConcurrentScheduler {
         Ok(())
     }
 
-    /// Records `n` decoded tokens, growing the slot's page table. Returns `true` once the slot
-    /// reached `max_tokens`.
+    /// Records `n` decoded tokens, growing the slot's page table (evicting LRU pinned prefixes
+    /// when the pool is short; [`Self::kv_oom_truncations`] counts growth that still failed).
+    /// Returns `true` once the slot reached `max_tokens`.
     pub fn record_decoded(
         &mut self,
         slot: usize,
@@ -2722,7 +2964,19 @@ impl ConcurrentScheduler {
         let rows = job.prompt_len + generated;
         // Pages reserved ahead by `reserve_ahead` already cover `rows`.
         if self.pool.slot(slot).is_some_and(|s| rows > s.seq_len) {
-            self.pool.grow(slot, rows)?;
+            loop {
+                match self.pool.grow(slot, rows) {
+                    Err(qwen4_cache::paged_slot_pool::SlotPoolError::OutOfKvPages { .. })
+                        if self.evict_lru_shared_prefix() => {}
+                    Err(err) => {
+                        if matches!(err, qwen4_cache::paged_slot_pool::SlotPoolError::OutOfKvPages { .. }) {
+                            self.kv_oom_truncations += 1;
+                        }
+                        return Err(err);
+                    }
+                    Ok(()) => break,
+                }
+            }
         }
         let job = self.job_mut(slot)?;
         job.generated = generated;
@@ -3100,6 +3354,17 @@ pub(crate) trait ConcurrentSlotBackend {
     fn l1_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<L1PrefixHint> {
         None
     }
+    /// The leading system prompt of `job` to share when it has no L1 prefix (see
+    /// [`auto_system_prefix_hint`]): the first request pins it, later ones alias its pages.
+    /// Default: none.
+    fn auto_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<L1PrefixHint> {
+        None
+    }
+    /// Milliseconds on a monotonic clock, for prefill stall accounting and job wait times.
+    fn now_ms(&mut self) -> f64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+    }
     /// One batched forward pass over `rows`; returns the next token of every row.
     fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>>;
     /// Tokens a speculative step may emit per row (`0` = no speculative decode). The driver
@@ -3184,6 +3449,11 @@ pub(crate) struct LiveConcurrentSlot {
     t_decode: std::time::Instant,
     /// ns since `t_decode` at which each completion token was emitted.
     emit_ns: Vec<u64>,
+    /// The request's thinking budget, `None` without one.
+    think: Option<ThinkingBudgetTracker>,
+    /// Whether the last emitted token's text ended a sentence (the soft thinking budget waits
+    /// for one).
+    last_text_ends_sentence: bool,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -3195,10 +3465,21 @@ impl LiveConcurrentSlot {
         generated: Vec<i32>,
         rope_pos: i32,
         prefill: GenerateSummary,
+        think_ids: (Option<i32>, Option<i32>),
     ) -> Self {
         let mut history = Vec::with_capacity(job.input.prompt_tokens.len() + generated.len());
         history.extend_from_slice(&job.input.prompt_tokens);
         history.extend_from_slice(&generated);
+        let mut think = ThinkingBudgetTracker::new(
+            &job.input.prompt_tokens,
+            think_ids.0,
+            think_ids.1,
+            job.ext.thinking_budget_soft,
+            job.ext.thinking_budget_hard,
+        );
+        if let Some(t) = think.as_mut() {
+            t.sync(&generated);
+        }
         Self {
             next_token: generated.last().copied().unwrap_or(0),
             emit_ns: Vec::with_capacity(job.input.max_tokens.saturating_sub(generated.len()).min(8192)),
@@ -3208,6 +3489,44 @@ impl LiveConcurrentSlot {
             generated,
             prefill,
             t_decode: std::time::Instant::now(),
+            think,
+            last_text_ends_sentence: false,
+        }
+    }
+
+    /// A freshly prefilled slot (nothing generated yet).
+    fn admitted(job: ConcurrentJob, rope_pos: i32, prefill: GenerateSummary, think_ids: (Option<i32>, Option<i32>)) -> Self {
+        let think = ThinkingBudgetTracker::new(
+            &job.input.prompt_tokens,
+            think_ids.0,
+            think_ids.1,
+            job.ext.thinking_budget_soft,
+            job.ext.thinking_budget_hard,
+        );
+        Self {
+            history: job.input.prompt_tokens.clone(),
+            emit_ns: Vec::with_capacity(job.input.max_tokens.min(8192)),
+            job,
+            next_token: 0,
+            rope_pos,
+            generated: Vec::new(),
+            prefill,
+            t_decode: std::time::Instant::now(),
+            think,
+            last_text_ends_sentence: false,
+        }
+    }
+
+    /// `tok`, or `</think>` when the thinking budget closes the block. Only for a token the
+    /// model has not consumed yet (the last of a step's block, which becomes the next feed), so
+    /// the forced `</think>` enters KV / SSM state exactly as the client sees it.
+    fn enforce_thinking_budget(&mut self, sched: &mut ConcurrentScheduler, tok: i32) -> i32 {
+        match self.think.as_ref() {
+            Some(t) if t.should_close_think(self.last_text_ends_sentence) => {
+                sched.record_thinking_closure();
+                t.think_close()
+            }
+            _ => tok,
         }
     }
 
@@ -3319,6 +3638,10 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
     ls.generated.push(tok);
     ls.history.push(tok);
     ls.next_token = tok;
+    if let Some(t) = ls.think.as_mut() {
+        t.observe(tok);
+        ls.last_text_ends_sentence = text_ends_sentence(&text);
+    }
     if !(ls.job.on_token)(tok, &text) {
         return Some("stop");
     }
@@ -3344,7 +3667,9 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
         return None;
     }
     let prompt_len = job.input.prompt_tokens.len();
-    let hint = backend.l1_prefix_hint(&job);
+    let l1_hint = backend.l1_prefix_hint(&job);
+    let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(&job) } else { None };
+    let hint = l1_hint.or(auto_hint);
     let admit = |sched: &mut ConcurrentScheduler| {
         sched.admit_with_shared_prefix(
             job.job_id,
@@ -3354,10 +3679,12 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             hint,
         )
     };
-    let admitted = match admit(sched) {
-        // Pinned prefixes no slot maps hold pages: drop them and retry once.
-        Err(SlotPoolError::OutOfKvPages { .. }) if sched.evict_shared_prefixes() > 0 => admit(sched),
-        other => other,
+    // Pinned prefixes hold pages: drop the least recently used one at a time until it fits.
+    let admitted = loop {
+        match admit(sched) {
+            Err(SlotPoolError::OutOfKvPages { .. }) if sched.evict_lru_shared_prefix() => {}
+            other => break other,
+        }
     };
     let admission = match admitted {
         Ok(admission) => admission,
@@ -3384,22 +3711,19 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             return None;
         }
     };
-    if let Some(h) = hint
+    if let Some(h) = l1_hint
         && let Err(err) = sched.pin_l1_prefix(slot, h)
     {
         tracing::warn!(slot, error = %err, "failed to pin the L1 prefix pages");
     }
-    let job_max_tokens = job.input.max_tokens;
-    let mut ls = LiveConcurrentSlot {
-        history: job.input.prompt_tokens.clone(),
-        job,
-        next_token: 0,
-        rope_pos: out.rope_pos,
-        generated: Vec::new(),
-        emit_ns: Vec::with_capacity(job_max_tokens.min(8192)),
-        prefill: out.summary,
-        t_decode: std::time::Instant::now(),
-    };
+    // The first request with this system prompt pins it while the pool has room to spare.
+    if let Some(h) = auto_hint
+        && sched.free_kv_pages() >= AUTO_PREFIX_PIN_MIN_FREE_PAGES
+        && let Err(err) = sched.pin_auto_prefix(slot, h)
+    {
+        tracing::warn!(slot, error = %err, "failed to pin the system prefix pages");
+    }
+    let mut ls = LiveConcurrentSlot::admitted(job, out.rope_pos, out.summary, backend.think_ids());
     let finished = match (sched.complete_prefill(slot, prompt_len), out.tok0) {
         (Err(err), _) => {
             release_concurrent_slot(backend, sched, slot, ls.zdr());
@@ -3415,7 +3739,10 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             (ls.job.on_done)(Ok(ls.prefill));
             return None;
         }
-        (Ok(()), Some(tok0)) => accept_concurrent_token(backend, sched, slot, &mut ls, tok0),
+        (Ok(()), Some(tok0)) => {
+            let tok0 = ls.enforce_thinking_budget(sched, tok0);
+            accept_concurrent_token(backend, sched, slot, &mut ls, tok0)
+        }
     };
     match finished {
         Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
@@ -3426,10 +3753,11 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     None
 }
 
-/// One iteration-level decode step over every live slot. With a speculative backend every slot
-/// first reserves `K` KV rows ahead and the step emits `1..=K` tokens per slot (stopping at the
-/// first EOS, `max_tokens` or the context limit); when a reservation fails the tick falls back to
-/// one token per slot.
+/// One iteration-level decode step over every live slot. With a speculative backend each slot
+/// first reserves `K` KV rows ahead (evicting one LRU pinned prefix when the pool is short) and
+/// emits `1..=K` tokens (stopping at the first EOS, `max_tokens` or the context limit); a slot
+/// that still cannot reserve them decodes one token in a separate plain step while every other
+/// slot keeps speculating, instead of the whole batch dropping to one token per slot.
 #[cfg(any(feature = "cuda", test))]
 fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     backend: &mut B,
@@ -3438,15 +3766,40 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
 ) {
     let k = backend.spec_lookahead();
     let max_seq_len = backend.max_seq_len();
-    let spec = k > 0
-        && live.iter().all(|(&slot, ls)| {
-            sched
-                .reserve_ahead(slot, (ls.history.len() + k).min(max_seq_len))
-                .is_ok()
-        });
-    let rows: Vec<DecodeRow<'_>> = live
+    let (mut spec_slots, mut plain_slots) = (Vec::new(), Vec::new());
+    for (&slot, ls) in live.iter() {
+        let rows = (ls.history.len() + k).min(max_seq_len);
+        let reserved = k > 0
+            && (sched.reserve_ahead(slot, rows).is_ok()
+                || (sched.evict_lru_shared_prefix() && sched.reserve_ahead(slot, rows).is_ok()));
+        if reserved { spec_slots.push(slot) } else { plain_slots.push(slot) }
+    }
+    if k > 0 && !plain_slots.is_empty() {
+        sched.record_spec_fallback_tick();
+    }
+    if !spec_slots.is_empty() {
+        concurrent_decode_group(backend, sched, live, &spec_slots, k);
+    }
+    if !plain_slots.is_empty() {
+        concurrent_decode_group(backend, sched, live, &plain_slots, 1);
+    }
+}
+
+/// One batched step over `slots`: speculative (`max_block = K`) or plain (`max_block = 1`).
+/// Emits each slot's block, the last token (the next feed, not yet consumed by the model) passing
+/// through the thinking budget; on a GPU error every slot of the step fails and is released.
+#[cfg(any(feature = "cuda", test))]
+fn concurrent_decode_group<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+    live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
+    slots: &[usize],
+    max_block: usize,
+) {
+    let rows: Vec<DecodeRow<'_>> = slots
         .iter()
-        .map(|(&slot, ls)| DecodeRow {
+        .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
+        .map(|(slot, ls)| DecodeRow {
             slot,
             token: ls.next_token,
             rope_pos: ls.rope_pos,
@@ -3459,16 +3812,12 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
             sampling: &ls.job.input.sampling,
         })
         .collect();
-    let slots: Vec<usize> = rows.iter().map(|r| r.slot).collect();
-    let (result, max_block) = if spec {
-        (backend.decode_spec_step(&rows), k)
+    let result = if max_block > 1 {
+        backend.decode_spec_step(&rows)
     } else {
-        (
-            backend
-                .decode_step(&rows)
-                .map(|toks| toks.into_iter().map(|t| vec![t]).collect()),
-            1,
-        )
+        backend
+            .decode_step(&rows)
+            .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
     };
     let result = result.and_then(|blocks: Vec<Vec<i32>>| {
         if blocks.len() != slots.len() {
@@ -3486,11 +3835,13 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     drop(rows);
     match result {
         Ok(blocks) => {
-            for (slot, block) in slots.into_iter().zip(blocks) {
+            for (&slot, block) in slots.iter().zip(blocks) {
                 let Some(mut ls) = live.remove(&slot) else {
                     continue;
                 };
-                let finished = block.into_iter().find_map(|tok| {
+                let last = block.len() - 1;
+                let finished = block.into_iter().enumerate().find_map(|(i, tok)| {
+                    let tok = if i == last { ls.enforce_thinking_budget(sched, tok) } else { tok };
                     ls.rope_pos += 1;
                     accept_concurrent_token(backend, sched, slot, &mut ls, tok)
                 });
@@ -3503,7 +3854,7 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
             }
         }
         Err(err) => {
-            for slot in slots {
+            for &slot in slots {
                 if let Some(ls) = live.remove(&slot) {
                     release_concurrent_slot(backend, sched, slot, ls.zdr());
                     (ls.job.on_done)(Err(anyhow::anyhow!("concurrent decode step: {err:#}")));
@@ -3591,28 +3942,62 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     };
 
     while let Some(job) = take_next_concurrent_job(&mut pending) {
-        if let Some(job) = admit_concurrent_job(backend, sched, &mut live, job) {
+        let decoding = !live.is_empty();
+        let t0 = backend.now_ms();
+        let rejected = admit_concurrent_job(backend, sched, &mut live, job);
+        if decoding {
+            let ms = backend.now_ms() - t0;
+            sched.record_decode_stall(ms);
+        }
+        if let Some(job) = rejected {
             pending.push_front(job);
             break;
         }
     }
 
+    // When each waiting job was first seen, for the stall budget's starvation guard.
+    let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
     loop {
         if live.len() < sched.capacity_slots()
             && let Some(job) = poll_new_jobs()
         {
             pending.push_back(job);
         }
-        // Interleaved admission: at most about one prefill chunk of prompts per decode round.
+        let now = backend.now_ms();
+        for job in &pending {
+            waiting_since.entry(job.job_id).or_insert(now);
+        }
+        // Interleaved admission: at most about one prefill chunk of prompts per decode round,
+        // within the stall budget while slots decode.
         let decoding = live.len();
         let order = concurrent_admission_order(&pending);
         let budget = sched.admit_chunked_prefill_budget(decoding, &order);
+        let mut background_admitted = 0usize;
         for _ in 0..budget.max(1) {
             let Some(job) = take_next_concurrent_job(&mut pending) else {
                 break;
             };
-            match admit_concurrent_job(backend, sched, &mut live, job) {
+            if decoding > 0 {
+                let priority = concurrent_job_priority(&job);
+                let waited = waiting_since.get(&job.job_id).map_or(0.0, |&t| now - t);
+                if !stall_budget_admits(priority, sched.recent_stall_share(), waited, background_admitted) {
+                    pending.push_front(job);
+                    break;
+                }
+                if priority == qwen4_cache::paged_slot_pool::SlotPriority::Background {
+                    background_admitted += 1;
+                }
+            }
+            let job_id = job.job_id;
+            let t0 = backend.now_ms();
+            let rejected = admit_concurrent_job(backend, sched, &mut live, job);
+            if decoding > 0 {
+                let ms = backend.now_ms() - t0;
+                sched.record_decode_stall(ms);
+            }
+            match rejected {
                 None => {
+                    waiting_since.remove(&job_id);
                     if decoding > 0 {
                         sched.record_interleaved_admissions(1);
                     }
@@ -3621,6 +4006,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     if live.is_empty() {
                         // Larger than the whole page pool: the contiguous single-stream cache
                         // serves it.
+                        waiting_since.remove(&job_id);
                         backend.serve_single(job);
                     } else {
                         pending.push_front(job);
@@ -3668,7 +4054,10 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 }
             }
         }
+        let t0 = backend.now_ms();
         concurrent_decode_tick(backend, sched, &mut live);
+        let ms = backend.now_ms() - t0;
+        sched.record_decode_tick(ms);
     }
 }
 
@@ -3690,6 +4079,127 @@ pub struct GenerateRequestExt {
     /// `x-perence-final-turn: true`: may read a checkpoint but saves none, and the blind run is
     /// closed once the request finishes.
     pub final_turn: bool,
+    /// Reasoning tokens after which `</think>` is forced at the next sentence end.
+    pub thinking_budget_soft: Option<usize>,
+    /// Reasoning tokens after which `</think>` is forced outright.
+    pub thinking_budget_hard: Option<usize>,
+}
+
+/// Tracks a request's open `<think>` block against its thinking budget. It starts open when the
+/// prompt left `<think>` open (as [`count_reasoning_tokens`] decides), counts every emitted token
+/// inside the block, and closes on `</think>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingBudgetTracker {
+    think_open: i32,
+    think_close: i32,
+    soft: Option<usize>,
+    hard: Option<usize>,
+    in_think: bool,
+    reasoning_tokens: usize,
+    /// Generated tokens consumed by [`Self::sync`].
+    synced: usize,
+}
+
+impl ThinkingBudgetTracker {
+    /// `None` without both think ids or without any budget.
+    pub fn new(
+        prompt: &[i32],
+        think_open: Option<i32>,
+        think_close: Option<i32>,
+        soft: Option<usize>,
+        hard: Option<usize>,
+    ) -> Option<Self> {
+        let (think_open, think_close) = (think_open?, think_close?);
+        if soft.is_none() && hard.is_none() {
+            return None;
+        }
+        let last_open = prompt.iter().rposition(|&t| t == think_open);
+        let last_close = prompt.iter().rposition(|&t| t == think_close);
+        Some(Self {
+            think_open,
+            think_close,
+            soft,
+            hard,
+            in_think: last_open.is_some_and(|o| last_close.is_none_or(|c| o > c)),
+            reasoning_tokens: 0,
+            synced: 0,
+        })
+    }
+
+    /// Accounts one emitted token.
+    pub fn observe(&mut self, tok: i32) {
+        if tok == self.think_close {
+            self.in_think = false;
+        } else if self.in_think {
+            self.reasoning_tokens += 1;
+        } else if tok == self.think_open {
+            self.in_think = true;
+        }
+    }
+
+    /// Observes the tokens of `generated` past those already synced.
+    pub fn sync(&mut self, generated: &[i32]) {
+        for &tok in generated.get(self.synced..).unwrap_or_default() {
+            self.observe(tok);
+        }
+        self.synced = self.synced.max(generated.len());
+    }
+
+    pub fn in_think(&self) -> bool {
+        self.in_think
+    }
+
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    pub fn think_close(&self) -> i32 {
+        self.think_close
+    }
+
+    /// `true` once the soft budget is reached, when the caller must say whether the last token's
+    /// text ends a sentence.
+    pub fn needs_sentence_check(&self) -> bool {
+        self.in_think && self.soft.is_some_and(|s| self.reasoning_tokens >= s)
+    }
+
+    /// `true` when the next emitted token must be `</think>`: inside the block and at the hard
+    /// budget, or at the soft budget right after a sentence end.
+    pub fn should_close_think(&self, last_tok_text_ends_sentence: bool) -> bool {
+        self.in_think
+            && (self.hard.is_some_and(|h| self.reasoning_tokens >= h)
+                || (last_tok_text_ends_sentence && self.soft.is_some_and(|s| self.reasoning_tokens >= s)))
+    }
+}
+
+/// `true` when `text` ends a sentence: its last non-space character is `.`, `!` or `?`, or it
+/// holds a newline.
+pub fn text_ends_sentence(text: &str) -> bool {
+    text.contains('\n') || text.trim_end().ends_with(['.', '!', '?'])
+}
+
+/// The single-stream thinking budget: `tok` is the round's last sampled token, not yet fed to
+/// the model. Returns `(</think>, true)` when the budget closes the block (the caller emits and
+/// feeds `</think>` in its place, so KV / SSM state sees exactly what the client saw), else
+/// `(tok, false)`. `last_text` decodes `generated`'s last token, only once the soft budget is
+/// reached.
+pub fn single_stream_think_override(
+    tracker: &mut Option<ThinkingBudgetTracker>,
+    generated: &[i32],
+    tok: i32,
+    last_text: impl FnOnce(i32) -> String,
+) -> (i32, bool) {
+    let Some(t) = tracker.as_mut() else {
+        return (tok, false);
+    };
+    t.sync(generated);
+    let ends_sentence = t.needs_sentence_check()
+        && generated.last().is_some_and(|&last| text_ends_sentence(&last_text(last)));
+    if t.should_close_think(ends_sentence) {
+        (t.think_close, true)
+    } else {
+        (tok, false)
+    }
 }
 
 /// Builds the XML tool-call grammar drafter from `tools_json`, applying the contract's
@@ -4049,7 +4559,7 @@ pub fn safe_session_checkpoint_depth(prompt_tokens: &[i32]) -> Option<usize> {
 
 /// Shared by the engine (seal / open around prefill) and the HTTP task (run deletion, stats),
 /// so `DELETE /v1/cache/run/{id}` never queues behind a GPU batch.
-pub type SharedBlindCache = std::sync::Arc<std::sync::Mutex<EngineBlindCache>>;
+pub type SharedBlindCache = std::sync::Arc<EngineBlindCache>;
 
 /// Counters exposed in `/debug/profile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4074,18 +4584,20 @@ impl BlindCacheStats {
 }
 
 /// L2 checkpoints of `x-perence-cache-key` requests, held only as two-factor ciphertext in RAM
-/// ([`qwen4_cache::EphemeralRunCache`]): the client key plus a server erase secret per object.
+/// ([`qwen4_cache::ConcurrentEphemeralRunCache`]): the client key plus a server erase secret per
+/// object. Encryption and decryption run lock-free in parallel across 256 KiB chunks so an in-flight
+/// seal never stalls opens or deletes on the GPU thread.
 ///
 /// The sealed plaintext is the checkpoint's prefix key followed by the session payload, so a
 /// restore matches tokens, image hashes and M-RoPE positions exactly as the plaintext store's
 /// key does. Nothing here touches disk or the plaintext [`EngineSessionCaches`].
 #[derive(Debug)]
 pub struct EngineBlindCache {
-    cache: qwen4_cache::EphemeralRunCache,
+    cache: qwen4_cache::ConcurrentEphemeralRunCache,
     weights_fingerprint: u64,
-    hits: u64,
-    seals: u64,
-    deletes: u64,
+    hits: std::sync::atomic::AtomicU64,
+    seals: std::sync::atomic::AtomicU64,
+    deletes: std::sync::atomic::AtomicU64,
 }
 
 /// The prompt a blind checkpoint is keyed by: tokens, `(position, raw image SHA-256)` pairs,
@@ -4115,14 +4627,16 @@ impl EngineBlindCache {
     /// RAM-only cache of `max_bytes`; erase secrets get best-effort `mlock` + `MADV_DONTDUMP`.
     pub fn new(max_bytes: usize, weights_fingerprint: u64) -> Self {
         Self {
-            cache: qwen4_cache::EphemeralRunCache::new(qwen4_cache::EphemeralRunCacheConfig {
-                max_bytes,
-                memory_protection: qwen4_cache::MemoryProtectionMode::BestEffort,
-            }),
+            cache: qwen4_cache::ConcurrentEphemeralRunCache::new(
+                qwen4_cache::EphemeralRunCacheConfig {
+                    max_bytes,
+                    memory_protection: qwen4_cache::MemoryProtectionMode::BestEffort,
+                },
+            ),
             weights_fingerprint,
-            hits: 0,
-            seals: 0,
-            deletes: 0,
+            hits: std::sync::atomic::AtomicU64::new(0),
+            seals: std::sync::atomic::AtomicU64::new(0),
+            deletes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -4136,9 +4650,9 @@ impl EngineBlindCache {
         BlindCacheStats {
             active_runs: self.cache.run_count(),
             bytes: self.cache.bytes_used(),
-            hits: self.hits,
-            seals: self.seals,
-            deletes: self.deletes,
+            hits: self.hits.load(std::sync::atomic::Ordering::Relaxed),
+            seals: self.seals.load(std::sync::atomic::Ordering::Relaxed),
+            deletes: self.deletes.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -4185,7 +4699,7 @@ impl EngineBlindCache {
     /// Seals the session `payload` captured after all of `prefix.tokens`. ZDR or a zero TTL
     /// seals nothing. The plaintext staging copy is wiped before returning.
     pub fn seal_checkpoint(
-        &mut self,
+        &self,
         client_key: &crate::tool_routing::BlindCacheKey,
         contract: &crate::tool_routing::RequestContract,
         turn: Option<u64>,
@@ -4218,7 +4732,8 @@ impl EngineBlindCache {
             &staging.0,
         )?;
         if matches!(outcome, qwen4_cache::SealOutcome::Sealed { .. }) {
-            self.seals += 1;
+            self.seals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(outcome)
     }
@@ -4228,7 +4743,7 @@ impl EngineBlindCache {
     /// or a prefix mismatch is an error that callers treat as a cold miss; the decrypted buffer
     /// zeroizes itself on drop.
     pub fn open_checkpoint(
-        &mut self,
+        &self,
         client_key: &crate::tool_routing::BlindCacheKey,
         contract: &crate::tool_routing::RequestContract,
         turn: Option<u64>,
@@ -4259,23 +4774,25 @@ impl EngineBlindCache {
         if request_key.as_ref() != Some(sealed_key) || !state.matches_prefix(prefix.tokens) {
             return Err(qwen4_cache::BlindCacheError::NotFound);
         }
-        self.hits += 1;
+        self.hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(state)
     }
 
     /// Zeroizes the run's erase secrets (its ciphertext becomes undecryptable) and tombstones
     /// it. `false` when the run does not exist or belongs to another tenant.
-    pub fn delete_run(&mut self, tenant_id: &str, run_id: &str) -> bool {
+    pub fn delete_run(&self, tenant_id: &str, run_id: &str) -> bool {
         let deleted = self.cache.delete_run(tenant_id, run_id);
         if deleted {
-            self.deletes += 1;
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         deleted
     }
 
     /// Closes a blind run once its final turn has finished. `true` when a run was closed.
     pub fn close_run_after_final_turn(
-        &mut self,
+        &self,
         contract: Option<&crate::tool_routing::RequestContract>,
         client_key: Option<&crate::tool_routing::BlindCacheKey>,
         final_turn: bool,
@@ -4288,7 +4805,7 @@ impl EngineBlindCache {
     }
 
     /// Erases runs past their deadline; returns how many.
-    pub fn evict_expired(&mut self, now_unix: u64) -> usize {
+    pub fn evict_expired(&self, now_unix: u64) -> usize {
         self.cache.evict_expired(now_unix)
     }
 }
@@ -4316,15 +4833,12 @@ pub struct RunCacheDeletion {
 /// lock nothing holds for long), then evicts plaintext checkpoints inline when the store is free
 /// or on a background thread when it is not, so the caller never waits behind a save.
 pub fn delete_run_caches(
-    blind: &std::sync::Mutex<EngineBlindCache>,
+    blind: &EngineBlindCache,
     sessions: &std::sync::Arc<std::sync::Mutex<EngineSessionCaches>>,
     tenant_id: &str,
     run_id: &str,
 ) -> RunCacheDeletion {
-    let blind_erased = blind
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .delete_run(tenant_id, run_id);
+    let blind_erased = blind.delete_run(tenant_id, run_id);
     let evict = |caches: &mut EngineSessionCaches| match caches.evict_run(tenant_id, run_id) {
         Ok(n) => CheckpointEviction::Evicted(n),
         Err(err) => CheckpointEviction::Failed(err.to_string()),
@@ -4497,7 +5011,7 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
 /// sealing, and nothing reaches the plaintext checkpoint store or disk.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
-    blind: &std::sync::Mutex<EngineBlindCache>,
+    blind: &EngineBlindCache,
     client_key: &crate::tool_routing::BlindCacheKey,
     turn: Option<u64>,
     job: &SessionSaveJob<B>,
@@ -4505,8 +5019,6 @@ pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
     let state = job.raw.build_state()?;
     let payload = WipeOnDrop(encode_session_payload(&state));
     blind
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .seal_checkpoint(
             client_key,
             &job.contract,
@@ -6745,20 +7257,30 @@ fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -
     .then_some(c)
 }
 
-/// Graphs kept per speculative pool, one entry per `(c, k, ple_active, w4a4_moe)` round shape.
-pub const CONCURRENT_SPEC_GRAPH_CACHE_MAX: usize = 16;
+/// Graphs kept per speculative pool, one entry per `(c, k, ple_active, w4a4_moe, splits)` round
+/// shape: `C = 1..=32` x `K` in `{8, 12, 16}` is about 51 live shapes on multi-turn traffic, which
+/// a 16-entry cache evicted and re-captured constantly.
+pub const CONCURRENT_SPEC_GRAPH_CACHE_MAX: usize = 64;
 /// Captured graphs per round shape: embed + Layer 0, PLE + Layers 1..40 + final HC mix,
 /// `lm_head` + stochastic verify, rollback. GPU timing events sit between them, outside capture.
 pub const CONCURRENT_SPEC_GRAPH_STAGES: usize = 4;
 
-/// `(c, k, ple_active, w4a4_moe)`: every scalar kernel argument of a concurrent speculative
-/// verify round is a function of this key, and every buffer it touches lives at a fixed address
-/// in `ConcurrentSpecPool` / `ScratchGpu`, so one capture replays for any slots of that shape.
-pub type ConcurrentSpecGraphKey = (usize, usize, bool, bool);
+/// `(c, k, ple_active, w4a4_moe, splits)`: every scalar kernel argument and grid of a concurrent
+/// speculative verify round is a function of this key (`splits` is the paged attention's
+/// `gridDim.y`), and every buffer it touches lives at a fixed address in `ConcurrentSpecPool` /
+/// `ScratchGpu`, so one capture replays for any slots of that shape.
+pub type ConcurrentSpecGraphKey = (usize, usize, bool, bool, usize);
 
-/// The graph cache key of a `c`-slot, `k`-row speculative round.
-pub fn concurrent_spec_graph_key(c: usize, k: usize, ple_active: bool, w4a4_moe: bool) -> ConcurrentSpecGraphKey {
-    (c, k, ple_active, w4a4_moe)
+/// The graph cache key of a `c`-slot, `k`-row speculative round whose verify attention runs
+/// `splits` split-KV partitions.
+pub fn concurrent_spec_graph_key(
+    c: usize,
+    k: usize,
+    ple_active: bool,
+    w4a4_moe: bool,
+    splits: usize,
+) -> ConcurrentSpecGraphKey {
+    (c, k, ple_active, w4a4_moe, splits)
 }
 
 /// `true` when a speculative round may capture or replay its verify graphs:
@@ -6832,15 +7354,18 @@ impl<G> SpecGraphCache<G> {
         }
     }
 
-    pub(crate) fn insert(&mut self, key: ConcurrentSpecGraphKey, graph: G) {
+    /// Caches `graph` for `key`; `true` when that evicted another shape's graphs.
+    pub(crate) fn insert(&mut self, key: ConcurrentSpecGraphKey, graph: G) -> bool {
         self.tick += 1;
         self.graphs.retain(|e| e.0 != key);
-        if self.graphs.len() >= CONCURRENT_SPEC_GRAPH_CACHE_MAX
-            && let Some(lru) = self.graphs.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i)
-        {
+        let lru = (self.graphs.len() >= CONCURRENT_SPEC_GRAPH_CACHE_MAX)
+            .then(|| self.graphs.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i))
+            .flatten();
+        if let Some(lru) = lru {
             self.graphs.swap_remove(lru);
         }
         self.graphs.push((key, graph, self.tick));
+        lru.is_some()
     }
 
     pub(crate) fn get(&self, key: ConcurrentSpecGraphKey) -> Option<&G> {
@@ -9589,10 +10114,11 @@ impl V29Switches {
 
 /// Frozen V30 kernel ABI of `qwen4_sm120_v30.cuh` (Track W6-K): `(name, parameter count)`.
 /// The `b16` kernels take the same arguments as the `B <= 8` kernels they widen (V17 / V18 /
-/// V20 / V21 / V28). All optional; loaded for `/debug/profile` only, because the single-stream
-/// `B = 9..=16` verify also needs a GDN verify that logs per-step replay rows and a `K <= 15`
-/// stochastic verify, and every current one stops at `B = 8`.
-pub const V30_KERNEL_ABI: [(&str, usize); 11] = [
+/// V20 / V21 / V28). All optional. The 2-warp GDN recurrence and the `m16` W4A4 MoE run when
+/// loaded (see [`V30Switches`]); the `b16` kernels are reported in `/debug/profile` only, because
+/// the single-stream `B = 9..=16` verify also needs a GDN verify that logs per-step replay rows and
+/// a `K <= 15` stochastic verify, and every current one stops at `B = 8`.
+pub const V30_KERNEL_ABI: [(&str, usize); 12] = [
     ("ple_conv_record_history_v30_sm120", 5),
     ("ple_conv_commit_history_v30_sm120", 4),
     ("full_attn_decode_fp8_batched4_v30_sm120", 13),
@@ -9604,12 +10130,13 @@ pub const V30_KERNEL_ABI: [(&str, usize); 11] = [
     ("gdn_recur_2warp_v30_sm120", 12),
     ("moe_gate_up_w4a4_m16_v30_sm120", 15),
     ("moe_down_w4a4_m16_v30_sm120", 13),
+    ("lmhead_nvfp4_w4a4_topk32_v30_sm120", 11),
 ];
 
 /// V30 / Wave 6 fields of `/debug/profile`. `v30_b16_enabled` stays `false` and the
 /// single-stream verify stays at `B <= MAX_DECODE_BATCH` until the `B = 9..=16` verify path has
 /// all of its kernels (see [`V30_KERNEL_ABI`]).
-pub fn v30_profile_fields(loaded: &[bool; 11], qsa_multimodal: bool) -> serde_json::Value {
+pub fn v30_profile_fields(loaded: &[bool; 12], qsa_multimodal: bool) -> serde_json::Value {
     let missing: Vec<&str> = V30_KERNEL_ABI
         .iter()
         .zip(loaded)
@@ -9623,6 +10150,135 @@ pub fn v30_profile_fields(loaded: &[bool; 11], qsa_multimodal: bool) -> serde_js
         "v30_b16_enabled": false,
         "single_stream_max_verify_b": MAX_DECODE_BATCH,
         "qsa_multimodal_enabled": qsa_multimodal,
+    })
+}
+
+/// Indices into [`V30_KERNEL_ABI`] (and `Kernels::v30`) of the kernels the engine dispatches.
+pub const V30_GDN_RECUR_2WARP: usize = 8;
+pub const V30_MOE_GATE_UP_W4A4_M16: usize = 9;
+pub const V30_MOE_DOWN_W4A4_M16: usize = 10;
+pub const V30_LMHEAD_W4A4_TOPK32: usize = 11;
+/// The only launch shape `gdn_recur_2warp_v30_sm120` accepts: 256 CTAs (32 heads x 8 tiles of 16
+/// value columns) of 2 warps, enough to cover all 170 RTX 5090 SMs where V28's 128 CTAs left 42
+/// idle. Any other shape returns without writing.
+pub const V30_GDN_RECUR_2WARP_DIMS: LaunchDims = ((32, 8, 1), (64, 1, 1));
+
+/// Launch shape of `lmhead_nvfp4_w4a4_topk32_v30_sm120`: 64 rows per CTA (four 16-row slabs
+/// sharing each loaded vocab weight tile, halving vocab weight rereads at `B = 256`).
+pub fn v30_lmhead_dims(b: usize, nvb: usize) -> LaunchDims {
+    ((nvb.max(1) as u32, (b.max(1) as u32).div_ceil(64), 1), (128, 1, 1))
+}
+
+/// V30 paths resolved against `use_sm120`, the `QWEN4_V30_*` switches and the loaded kernels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct V30Switches {
+    /// `QWEN4_V30_MOE_M16` (default on): the W4A4 routed MoE runs 16-row tiles (V28 planner + V30
+    /// gate/up and down) instead of the V26 32-row tiles, so experts holding a few rows (every
+    /// `C * K = 128..384` verify, most experts of a 2K prefill) waste less MMA work.
+    pub moe_m16: bool,
+    /// `QWEN4_V30_GDN_2WARP` (default on): the chunk-16 GDN prefill recurrence runs the 256-CTA
+    /// 2-warp kernel instead of V28's 128-CTA one (bit-identical outputs).
+    pub gdn_2warp: bool,
+    /// `QWEN4_V30_LMHEAD` (default on): 64-row-slab retiled W4A4 verify `lm_head` (halves 286 MB
+    /// vocab weight rereads at `B = 256..384` under `C = 16..32`).
+    pub lmhead: bool,
+}
+
+impl V30Switches {
+    /// `v28_plan_loaded`: `moe_plan_tiles_m16_v28_sm120`, which builds the 16-row tile table.
+    pub fn resolve(
+        get: impl Fn(&str) -> Option<String>,
+        loaded: [bool; 12],
+        v28_plan_loaded: bool,
+        use_sm120: bool,
+    ) -> Self {
+        let on = |key: &str| use_sm120 && parse_default_on_env(get(key).as_deref());
+        Self {
+            moe_m16: on("QWEN4_V30_MOE_M16")
+                && v28_plan_loaded
+                && loaded[V30_MOE_GATE_UP_W4A4_M16]
+                && loaded[V30_MOE_DOWN_W4A4_M16],
+            gdn_2warp: on("QWEN4_V30_GDN_2WARP") && loaded[V30_GDN_RECUR_2WARP],
+            lmhead: on("QWEN4_V30_LMHEAD") && loaded[V30_LMHEAD_W4A4_TOPK32],
+        }
+    }
+}
+
+/// `true` when a `b`-row W4A4 routed MoE runs the V30 16-row tiles: the switch is on and the
+/// [`v28_moe_max_tiles`] bound fits the `tile_capacity` plan buffers (sized for the scratch's
+/// `max_b`, so `1,264` tiles at `b = 2048`).
+pub fn should_use_v30_moe_m16(enabled: bool, b: i32, tile_capacity: usize) -> bool {
+    enabled && b > 0 && v28_moe_max_tiles(b as usize) <= tile_capacity
+}
+
+/// Split-KV partitions the concurrent paged verify attention may use (`1`, `2` or `4`, so CUDA
+/// Graph B is captured at most three times per round shape).
+pub const CONCURRENT_VERIFY_MAX_SPLITS: usize = 4;
+
+/// Split-KV partitions of a concurrent verify round whose longest slot holds `max_kv_len` rows:
+/// `1` below 2,048 rows, `2` up to 6,143 and `4` from 6,144, so an `8K..24K` slot no longer runs
+/// its whole KV scan in one CTA while short slots idle. `QWEN4_PAGED_VERIFY_SPLITS` pins it
+/// (`1`, `2..=3` -> `2`, `>= 4` -> `4`; `0` or junk keeps the automatic choice).
+pub fn choose_paged_verify_splits(max_kv_len: usize, env: Option<&str>) -> usize {
+    match env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(1) => 1,
+        Some(2 | 3) => 2,
+        Some(n) if n >= 4 => CONCURRENT_VERIFY_MAX_SPLITS,
+        _ if max_kv_len >= 6144 => 4,
+        _ if max_kv_len >= 2048 => 2,
+        _ => 1,
+    }
+}
+
+/// `true` when the `[B_max, 16, splits, 256]` F32 verify partials and their `[B_max, 16, splits]`
+/// `m` / `l` fit the DFlash2 drafter's split-KV buffers. The drafter only uses them while
+/// drafting, which finishes (its drafts are read back) before the verify starts, so the verify
+/// borrows them instead of allocating its own 24 MiB.
+pub fn concurrent_verify_splits_fit(layout: &ConcurrentSpecLayout, splits: usize) -> bool {
+    verify_split_partials_fit(layout.b_max, layout.splitkv_out, layout.splitkv_ml, splits)
+}
+
+/// [`concurrent_verify_splits_fit`] for `b_max` verify rows and buffers of `out_bytes` /
+/// `ml_bytes` (each of `m` and `l`).
+pub fn verify_split_partials_fit(b_max: usize, out_bytes: usize, ml_bytes: usize, splits: usize) -> bool {
+    let rows = b_max * 16 * splits;
+    out_bytes >= rows * 256 * 4 && ml_bytes >= rows * 4
+}
+
+/// Track W7-E (`C = 16..32`) state `/debug/profile` reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Wave7Profile {
+    pub v30: V30Switches,
+    /// Split-KV partitions of the last concurrent verify round.
+    pub paged_verify_splits: usize,
+    pub concurrent_spec_graph_captures: u64,
+    pub concurrent_spec_graph_eager: u64,
+    pub concurrent_spec_graph_evictions: u64,
+    pub decode_stall_ms_total: f64,
+    pub decode_stall_count: u64,
+    pub kv_oom_truncations: u64,
+    pub spec_fallback_ticks: u64,
+    pub thinking_budget_closures: u64,
+    pub auto_prefix_pins: u64,
+}
+
+/// Track W7-E fields of `/debug/profile`.
+pub fn wave7_profile_fields(p: &Wave7Profile) -> serde_json::Value {
+    serde_json::json!({
+        "v30_moe_m16_enabled": p.v30.moe_m16,
+        "v30_gdn_2warp_enabled": p.v30.gdn_2warp,
+        "v30_lmhead_enabled": p.v30.lmhead,
+        "paged_verify_splits": p.paged_verify_splits,
+        "concurrent_spec_graph_captures": p.concurrent_spec_graph_captures,
+        "concurrent_spec_graph_eager": p.concurrent_spec_graph_eager,
+        "concurrent_spec_graph_evictions": p.concurrent_spec_graph_evictions,
+        "concurrent_spec_graph_cache_max": CONCURRENT_SPEC_GRAPH_CACHE_MAX,
+        "decode_stall_ms_total": p.decode_stall_ms_total,
+        "decode_stall_count": p.decode_stall_count,
+        "kv_oom_truncations": p.kv_oom_truncations,
+        "spec_fallback_ticks": p.spec_fallback_ticks,
+        "thinking_budget_closures": p.thinking_budget_closures,
+        "auto_prefix_pins": p.auto_prefix_pins,
     })
 }
 
@@ -10485,6 +11141,11 @@ mod cuda_engine {
         verify_layer_profile_line, SpecGraphAction, SpecGraphCache, SpecVerifyStage,
         concurrent_spec_graph_key, concurrent_spec_verify_plan, CONCURRENT_SPEC_GRAPH_STAGES,
         V29_KERNEL_ABI, V29Switches, v29_profile_fields, V30_KERNEL_ABI, v30_profile_fields, cublaslt_prewarm_buckets,
+        V30Switches, V30_GDN_RECUR_2WARP, V30_GDN_RECUR_2WARP_DIMS, V30_MOE_GATE_UP_W4A4_M16, V30_MOE_DOWN_W4A4_M16,
+        V30_LMHEAD_W4A4_TOPK32, v30_lmhead_dims,
+        should_use_v30_moe_m16, choose_paged_verify_splits, verify_split_partials_fit,
+        Wave7Profile, wave7_profile_fields, single_stream_think_override, ThinkingBudgetTracker,
+        auto_system_prefix_hint,
         hc_stream0_gather_2d, l1_prefix_is_text_only, should_run_mtp_prefill_chunk,
         WarmupPauseGuard, single_stream_spec_active, VerifyProfileArm, PREFILL_PROFILE_MIN_ROWS, prefill_layer_profile_line, V29_DFLASH2_SHORTLIST_DYNLEN, V29_STOCH_VERIFY, V29_LMHEAD_TOPK32, v29_lmhead_dims, concurrent_verify_lmhead_blocks,
         V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, should_use_v29_hc_up_mix, v29_hc_inject_dims,
@@ -12042,6 +12703,8 @@ mod cuda_engine {
         v28: V28Switches,
         /// V29 paths (already gated on `use_sm120` and the loaded kernels).
         v29: V29Switches,
+        /// V30 paths (already gated on `use_sm120` and the loaded kernels).
+        v30: V30Switches,
         /// One F32 holding the NVFP4 `lm_head` tensor scale (the V27 kernel reads it by pointer).
         lm_head_ts: Option<DeviceBuffer>,
         qsa: Option<QsaGpu>,
@@ -12051,6 +12714,16 @@ mod cuda_engine {
         suffix_k12_rounds: u64,
         /// Concurrent speculative rounds that replayed captured verify graphs.
         concurrent_spec_graph_hits: u64,
+        /// Concurrent speculative rounds that captured their verify graphs.
+        concurrent_spec_graph_captures: u64,
+        /// Concurrent speculative rounds that ran their verify eagerly.
+        concurrent_spec_graph_eager: u64,
+        /// Captured verify graphs dropped to make room for another round shape.
+        concurrent_spec_graph_evictions: u64,
+        /// Split-KV partitions of the last concurrent verify round.
+        paged_verify_splits: usize,
+        /// `QWEN4_PAGED_VERIFY_SPLITS` (see [`choose_paged_verify_splits`]).
+        paged_verify_splits_env: Option<String>,
         /// Concurrent speculative rounds that replayed a captured draft graph (Graph A).
         concurrent_spec_draft_graph_hits: u64,
     }
@@ -12575,7 +13248,7 @@ mod cuda_engine {
         /// V29 kernels in [`V29_KERNEL_ABI`] order.
         v29: [Option<CudaFunction>; 6],
         /// V30 kernels in [`V30_KERNEL_ABI`] order.
-        v30: [Option<CudaFunction>; 11],
+        v30: [Option<CudaFunction>; 12],
     }
 
     impl Kernels {
@@ -13067,7 +13740,7 @@ mod cuda_engine {
             self.v29.each_ref().map(Option::is_some)
         }
 
-        fn v30_loaded(&self) -> [bool; 11] {
+        fn v30_loaded(&self) -> [bool; 12] {
             self.v30.each_ref().map(Option::is_some)
         }
 
@@ -16488,6 +17161,8 @@ mod cuda_engine {
         v28: V28Switches,
         /// V29 paths resolved at boot.
         v29: V29Switches,
+        /// V30 paths resolved at boot.
+        v30: V30Switches,
         /// Per-layer QSA indexer state, set by the single-stream prefill layer loop only.
         qsa: Option<QsaLayerCtx<'a>>,
         /// Stage marks of the one profiled concurrent verify forward
@@ -16600,6 +17275,12 @@ mod cuda_engine {
         max_pages_per_seq: i32,
         c: i32,
         k: i32,
+        /// Split-KV partitions (`gridDim.y`); above `1` the attention writes `[C * K, 16, splits,
+        /// 256]` F32 partials + `[C * K, 16, splits]` `m` / `l` and a merge kernel gates them.
+        splits: u32,
+        partial_out: u64,
+        partial_m: u64,
+        partial_l: u64,
     }
 
     /// Launches V25 kernel `idx` of [`V25_KERNEL_ABI`] (PDL when enabled: every V25 kernel opens
@@ -16716,6 +17397,27 @@ mod cuda_engine {
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
+    fn launch_v30(
+        k: &Kernels,
+        idx: usize,
+        dims: LaunchDims,
+        stream: *mut c_void,
+        use_pdl: bool,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let (name, n_args) = V30_KERNEL_ABI[idx];
+        let Some(func) = k.v30[idx].as_ref() else {
+            bail!("missing V30 kernel `{name}`");
+        };
+        if args.len() != n_args {
+            bail!("`{name}` takes {n_args} arguments, got {}", args.len());
+        }
+        // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
+        // `qwen4_sm120_v30.cuh` (count checked against `V30_KERNEL_ABI` above), with device
+        // pointers sized for the launch grid.
+        unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
+    }
+
     /// `nvfp4_quantize_rows_v26_sm120` of `rows` F32 (`src_bf16 == 0`) or BF16 rows of width `k`
     /// into `(packed, scales, row_gs)`.
     fn launch_v26_quantize_rows(
@@ -16802,7 +17504,8 @@ mod cuda_engine {
 
     /// V25 full-attention verify core for `C` slots x `K` rows: Q/K norm + mRoPE + FP8 K/V
     /// scatter of all `K` rows into each slot's pages (positions `seq_lens[c] + k`), then causal
-    /// paged attention (one split, gated) into `s.attn_out` (`[C * K, 4096]` F32).
+    /// paged attention into `s.attn_out` (`[C * K, 4096]` F32): gated in one pass with one split,
+    /// or `v.splits` split-KV partials merged and gated by `full_attn_splitkv_reduce_fp16_d256`.
     fn dispatch_paged_attn_verify_multi_slot(
         ctx: &DenseCtx<'_>,
         fa: &FullAttnGpu,
@@ -16844,19 +17547,40 @@ mod cuda_engine {
             ],
         )?;
         let mut p_out = s.attn_out.device_ptr();
-        let (mut p_out16, mut p_po, mut p_pm, mut p_pl) = (0u64, 0u64, 0u64, 0u64);
+        let mut p_out16 = 0u64;
+        let (mut p_po, mut p_pm, mut p_pl) = if v.splits > 1 {
+            (v.partial_out, v.partial_m, v.partial_l)
+        } else {
+            (0, 0, 0)
+        };
         let pairs = (v.k as u32).div_ceil(2);
         launch_v25(
             ctx.k,
             V25_FULL_ATTN_VERIFY,
-            ((2, 1, v.c as u32 * pairs), (128, 1, 1)),
+            ((2, v.splits, v.c as u32 * pairs), (128, 1, 1)),
             ctx.stream,
             ctx.use_pdl,
             &mut kernel_args![
                 p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_out, p_out16, p_po,
                 p_pm, p_pl, max_pages, page_shift, c_a, k_a
             ],
-        )
+        )?;
+        if v.splits == 1 {
+            return Ok(());
+        }
+        let Some(reduce_fn) = ctx.k.full_attn_splitkv_reduce_fp16_d256.as_ref() else {
+            bail!("split-KV verify attention needs `full_attn_splitkv_reduce_fp16_d256`");
+        };
+        let mut n_splits = v.splits as i32;
+        let mut rows = b;
+        // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args): the
+        // `[B, 16, splits(, 256)]` partials the verify attention just wrote (`B = C * K`), the
+        // `[B, 16, 256]` gate and output, no FP16 copy. It opens with `pdl_wait_primary()`.
+        unsafe {
+            let mut args: [*mut c_void; 8] =
+                kernel_args![p_po, p_pm, p_pl, p_gate, p_out, p_out16, n_splits, rows];
+            launch_pdl_if_supported(reduce_fn, (16, b as u32, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)
+        }
     }
 
     /// Device buffers and switches for the optional V13 decode kernels.
@@ -21352,22 +22076,35 @@ mod cuda_engine {
                             num_chunks
                         ],
                     )?;
-                    if should_use_v28_gdn(ctx.v28.gdn, has_gdn_norm, b) {
+                    if should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, b) {
                         // V28 full-warp recurrence (4 x 32 value columns per head, all 4 warps
-                        // on MMAs): raw `y` into `attn_out`, normalized by the `is_raw_gdn_out`
-                        // norm-gate path below.
+                        // on MMAs) or its bit-identical V30 2-warp split (8 x 16 columns, 256
+                        // CTAs): raw `y` into `attn_out`, normalized by the `is_raw_gdn_out`
+                        // norm-gate path below. Both take the same 12 arguments.
                         let mut p_raw_nw = 0u64;
-                        launch_v28(
-                            k,
-                            V28_GDN_RECUR,
-                            V28_GDN_RECUR_DIMS,
-                            stream,
-                            ctx.use_pdl,
-                            &mut kernel_args![
-                                p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_raw_nw, p_ssm, p_out,
-                                b_arg, num_chunks
-                            ],
-                        )?;
+                        let args = &mut kernel_args![
+                            p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_raw_nw, p_ssm, p_out, b_arg,
+                            num_chunks
+                        ];
+                        if ctx.v30.gdn_2warp {
+                            launch_v30(
+                                k,
+                                V30_GDN_RECUR_2WARP,
+                                V30_GDN_RECUR_2WARP_DIMS,
+                                stream,
+                                ctx.use_pdl,
+                                args,
+                            )?;
+                        } else {
+                            launch_v28(
+                                k,
+                                V28_GDN_RECUR,
+                                V28_GDN_RECUR_DIMS,
+                                stream,
+                                ctx.use_pdl,
+                                args,
+                            )?;
+                        }
                     } else {
                         launch_v27(
                             k,
@@ -22569,7 +23306,10 @@ mod cuda_engine {
             bail!("W4A4 MoE prefill needs `moe_group_experts_sm120` and `moe_reduce_8slots_shared_sm120`");
         };
         let rows = b as usize;
-        let tiles_y = (rows * 8 / 32 + 256) as u32;
+        // V30: 16-row tiles from the V28 planner (bounded by the `s.v28_max_tiles` plan buffers);
+        // otherwise the V26 32-row tiles.
+        let m16 = should_use_v30_moe_m16(ctx.v30.moe_m16, b, s.v28_max_tiles);
+        let tiles_y = if m16 { v28_moe_max_tiles(rows) } else { rows * 8 / 32 + 256 } as u32;
         launch_v26_quantize_rows(
             ctx,
             (s.x_in.device_ptr(), 0),
@@ -22590,14 +23330,29 @@ mod cuda_engine {
             launch_pdl_if_supported(group_fn, (1, 1, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
         let mut p_tiles = s.v26_tile_offsets.device_ptr();
-        launch_v26(
-            k,
-            V26_MOE_PLAN_TILES,
-            ((1, 1, 1), (256, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![p_cnt, p_tiles],
-        )?;
+        let mut p_te = s.v28_tile_expert.device_ptr();
+        let mut p_tst = s.v28_tile_start.device_ptr();
+        let mut p_tl = s.v28_tile_len.device_ptr();
+        let mut p_nt = s.v28_num_tiles.device_ptr();
+        if m16 {
+            launch_v28(
+                k,
+                V28_MOE_PLAN_TILES_M16,
+                ((1, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_cnt, p_off, p_te, p_tst, p_tl, p_nt],
+            )?;
+        } else {
+            launch_v26(
+                k,
+                V26_MOE_PLAN_TILES,
+                ((1, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_cnt, p_tiles],
+            )?;
+        }
         let mut p_gu8 = moe.gate_u8.device_ptr();
         let mut p_gsc = moe.gate_sc.device_ptr();
         let mut p_gts = moe.gate_ts.device_ptr();
@@ -22608,17 +23363,31 @@ mod cuda_engine {
         let mut p_xsc = s.v26_x_scales.device_ptr();
         let mut p_xgs = s.v26_x_gs.device_ptr();
         let mut p_mid = s.moe_mid.device_ptr();
-        launch_v26(
-            k,
-            V26_MOE_W4A4_GATE_UP,
-            ((8, tiles_y, 1), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![
-                p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
-                p_xsc, p_xgs, p_mid
-            ],
-        )?;
+        if m16 {
+            launch_v30(
+                k,
+                V30_MOE_GATE_UP_W4A4_M16,
+                ((8, tiles_y, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_te, p_tst, p_tl, p_nt, p_srt,
+                    p_xpk, p_xsc, p_xgs, p_mid
+                ],
+            )?;
+        } else {
+            launch_v26(
+                k,
+                V26_MOE_W4A4_GATE_UP,
+                ((8, tiles_y, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
+                    p_xsc, p_xgs, p_mid
+                ],
+            )?;
+        }
         launch_v26_quantize_rows(
             ctx,
             (0, s.moe_mid.device_ptr()),
@@ -22634,17 +23403,31 @@ mod cuda_engine {
         let mut p_msc = s.v26_mid_scales.device_ptr();
         let mut p_mgs = s.v26_mid_gs.device_ptr();
         let mut p_slot_bf = s.moe_slot_out_bf.device_ptr();
-        launch_v26(
-            k,
-            V26_MOE_W4A4_DOWN,
-            ((32, tiles_y, 1), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![
-                p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
-                p_slot_bf
-            ],
-        )?;
+        if m16 {
+            launch_v30(
+                k,
+                V30_MOE_DOWN_W4A4_M16,
+                ((32, tiles_y, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_du8, p_dsc, p_dts, p_te, p_tst, p_tl, p_nt, p_srt, p_w, p_mpk, p_msc, p_mgs,
+                    p_slot_bf
+                ],
+            )?;
+        } else {
+            launch_v26(
+                k,
+                V26_MOE_W4A4_DOWN,
+                ((32, tiles_y, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
+                    p_slot_bf
+                ],
+            )?;
+        }
         let mut p_sho = s.sh_out.device_ptr();
         let mut p_shg = s.sh_gate_scalar.device_ptr();
         let mut p_out = s.block_out.device_ptr();
@@ -24756,6 +25539,10 @@ mod cuda_engine {
         /// Set when a preemptible single-stream decode yielded at a round boundary: where its
         /// committed state ends, for the move into a concurrent slot.
         single_yield: Option<LiveSingleYield>,
+        /// The single-stream request's thinking budget (set per turn, `None` without one).
+        single_think: Option<ThinkingBudgetTracker>,
+        /// Thinking blocks the single-stream path closed on a thinking budget.
+        single_thinking_closures: u64,
         /// `QWEN4_SCRUB_VRAM_ON_RELEASE=1`: zero released slot / finished single-stream state
         /// for every request, not only ZDR ones.
         scrub_vram_on_release: bool,
@@ -25150,7 +25937,9 @@ mod cuda_engine {
         /// graph (Graph A) replays `dflash2_shortlist_lmhead_dynlen_v29_sm120` unchanged.
         d_short_len: DeviceBuffer,
         shortlist_appendix: DynamicShortlistAppendix,
-        /// Captured verify graphs per `(c, k, ple_active, w4a4_moe)` round shape.
+        /// Split-KV partitions of this round's verify attention (part of its graph key).
+        verify_attn_splits: usize,
+        /// Captured verify graphs per `(c, k, ple_active, w4a4_moe, splits)` round shape.
         spec_graphs: SpecGraphCache<SpecRoundGraphs>,
         /// Graph A: the captured DFlash2 draft per `c` (keyed `(c, 8, false, false)`).
         draft_graphs: SpecGraphCache<CapturedGraph>,
@@ -25251,6 +26040,7 @@ mod cuda_engine {
                 shortlist_ids,
                 d_short_len: zeroed(4, "shortlist length")?,
                 shortlist_appendix: DynamicShortlistAppendix::new(base_shortlist),
+                verify_attn_splits: 1,
                 spec_graphs: SpecGraphCache::default(),
                 draft_graphs: SpecGraphCache::default(),
             })
@@ -25625,7 +26415,7 @@ mod cuda_engine {
             self.decoders[res.slot] = Some(decoder);
             self.samplers[res.slot] = Some(TokenSampler::new(job.input.sampling.seed));
             info!(slot = res.slot, generated = generated.len(), "single-stream request yielded into a concurrent slot");
-            let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, y.rope_pos, summary));
+            let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, y.rope_pos, summary, self.think_ids()));
             SingleServeOutcome::Yielded { slot: res.slot, ls }
         }
 
@@ -25728,6 +26518,14 @@ mod cuda_engine {
             let tokens = l1_cow_prefix_tokens(Some(l1_tokens), l2_depth, compat_ctx.prompt_len, false)?;
             l1_prefix_is_text_only(&input.prompt_tokens, tokens, IMAGE_PAD_ID)
                 .then_some(L1PrefixHint { key, tokens })
+        }
+
+        /// The prompt's leading `system` block (see [`auto_system_prefix_hint`]). Its KV rows
+        /// depend only on its own tokens at positions `0..tokens`, so a later request with the
+        /// same block computes identical rows, and its prefill copy skips the aliased ones.
+        fn auto_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
+            let role = self.engine.tokenizer.tokenize_segment("system", false);
+            auto_system_prefix_hint(&job.input.prompt_tokens, &job.ext, &role)
         }
 
         fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
@@ -26891,11 +27689,22 @@ mod cuda_engine {
                         && kernels.f32_to_fp16_vec.is_some(),
                 ),
                 v29,
+                v30: V30Switches::resolve(
+                    |key| std::env::var(key).ok(),
+                    kernels.v30_loaded(),
+                    kernels.v28_loaded()[V28_MOE_PLAN_TILES_M16],
+                    use_sm120,
+                ),
                 lm_head_ts,
                 qsa,
                 qsa_multimodal: wave3c_knobs.qsa_multimodal,
                 suffix_k12_rounds: 0,
                 concurrent_spec_graph_hits: 0,
+                concurrent_spec_graph_captures: 0,
+                concurrent_spec_graph_eager: 0,
+                concurrent_spec_graph_evictions: 0,
+                paged_verify_splits: 1,
+                paged_verify_splits_env: std::env::var("QWEN4_PAGED_VERIFY_SPLITS").ok(),
                 concurrent_spec_draft_graph_hits: 0,
             };
 
@@ -27215,6 +28024,8 @@ mod cuda_engine {
                 vram_state_clean_key: None,
                 vram_kv_prefix_sig: None,
                 single_yield: None,
+                single_think: None,
+                single_thinking_closures: 0,
                 scrub_vram_on_release: parse_scrub_vram_env(
                     std::env::var("QWEN4_SCRUB_VRAM_ON_RELEASE").ok().as_deref(),
                 ),
@@ -27242,7 +28053,7 @@ mod cuda_engine {
                     std::env::var("QWEN4_V13_FUSED_STOCH_VERIFY").ok().as_deref(),
                 ),
                 session_caches: Arc::new(Mutex::new(session_caches)),
-                blind_cache: Arc::new(Mutex::new(EngineBlindCache::from_env(weights_fingerprint))),
+                blind_cache: Arc::new(EngineBlindCache::from_env(weights_fingerprint)),
                 session_saver: BackgroundSessionSaver::default(),
                 capture_pinned_pool: Vec::new(),
                 trace_ring: crate::telemetry::TraceRingBuffer::new(),
@@ -27732,11 +28543,7 @@ mod cuda_engine {
 
         /// Drops expired L2 checkpoints (RAM + SSD files), blind runs, and L3 vision embeddings.
         pub fn evict_expired_session_caches(&mut self) -> Result<usize> {
-            let blind = self
-                .blind_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .evict_expired(unix_now_secs());
+            let blind = self.blind_cache.evict_expired(unix_now_secs());
             lock_session_caches(&self.session_caches)
                 .evict_expired()
                 .map(|n| n + blind)
@@ -28470,10 +29277,14 @@ mod cuda_engine {
                     let args = &mut kernel_args![
                         p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg, blocks
                     ];
-                    let dims = v29_lmhead_dims(chunk, nvb);
-                    if v29 {
+                    if v29 && self.wave3c.v30.lmhead {
+                        let dims = v30_lmhead_dims(chunk, nvb);
+                        launch_v30(&self.kernels, V30_LMHEAD_W4A4_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
+                    } else if v29 {
+                        let dims = v29_lmhead_dims(chunk, nvb);
                         launch_v29(&self.kernels, V29_LMHEAD_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
                     } else {
+                        let dims = v29_lmhead_dims(chunk, nvb);
                         launch_v27(&self.kernels, V27_LMHEAD_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
                     }
                 }
@@ -28630,7 +29441,7 @@ mod cuda_engine {
         /// so with that kernel on, a `c`'s first round runs eagerly, its second captures and
         /// later rounds replay (bounded LRU, a failed capture keeps that `c` eager).
         fn launch_spec_draft_graphed(&mut self, spec: &mut ConcurrentSpecPool, c: usize) -> Result<()> {
-            let key = concurrent_spec_graph_key(c, CONCURRENT_SPEC_K, false, false);
+            let key = concurrent_spec_graph_key(c, CONCURRENT_SPEC_K, false, false, 1);
             let enabled = self.concurrent_spec_graphs_env && self.wave3c.v29.dflash2_dynlen;
             match spec.draft_graphs.action(key, enabled, self.use_cuda_graphs, false) {
                 SpecGraphAction::Replay => match spec.draft_graphs.get(key) {
@@ -29098,6 +29909,11 @@ mod cuda_engine {
                         max_pages_per_seq: pool.max_pages_per_seq as i32,
                         c: c as i32,
                         k: k_rows as i32,
+                        // The drafter's split-KV buffers are idle during the verify.
+                        splits: spec.verify_attn_splits as u32,
+                        partial_out: spec.dflash2_splitkv_out.device_ptr(),
+                        partial_m: spec.dflash2_splitkv_m.device_ptr(),
+                        partial_l: spec.dflash2_splitkv_l.device_ptr(),
                     })
                 }
             };
@@ -29613,17 +30429,35 @@ mod cuda_engine {
                 self.wave3c.w4a4_prefill_min_b,
                 self.use_sm120,
             );
-            let graph_key = concurrent_spec_graph_key(c, k, ple_active, w4a4_moe);
-            let action = {
+            // Split-KV partitions for the longest slot's `kv_len + k` causal scan, when the merge
+            // kernel is loaded and the partials fit the drafter's split-KV buffers.
+            let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0) + k;
+            let want_splits = choose_paged_verify_splits(max_kv_len, self.wave3c.paged_verify_splits_env.as_deref());
+            let (action, graph_key) = {
                 let Some(spec) = pool.spec.as_mut() else {
                     bail!("concurrent speculative step without a speculative pool");
                 };
-                spec.spec_graphs.action(
+                spec.verify_attn_splits = if want_splits > 1
+                    && self.kernels.full_attn_splitkv_reduce_fp16_d256.is_some()
+                    && verify_split_partials_fit(
+                        spec.b_max,
+                        spec.dflash2_splitkv_out.bytes(),
+                        spec.dflash2_splitkv_m.bytes(),
+                        want_splits,
+                    ) {
+                    want_splits
+                } else {
+                    1
+                };
+                self.wave3c.paged_verify_splits = spec.verify_attn_splits;
+                let graph_key = concurrent_spec_graph_key(c, k, ple_active, w4a4_moe, spec.verify_attn_splits);
+                let action = spec.spec_graphs.action(
                     graph_key,
                     self.concurrent_spec_graphs_env,
                     self.use_cuda_graphs,
                     self.verify_layer_prof.is_some(),
-                )
+                );
+                (action, graph_key)
             };
             let side_stream = self.spec_engram_overlap.as_ref().map(|(s, _)| s.raw());
             let mut captured: Vec<CapturedGraph> = Vec::with_capacity(CONCURRENT_SPEC_GRAPH_STAGES);
@@ -29725,13 +30559,16 @@ mod cuda_engine {
                 SpecGraphAction::Capture => {
                     if let Some(spec) = pool.spec.as_mut() {
                         if capture_ok && captured.len() == CONCURRENT_SPEC_GRAPH_STAGES {
-                            spec.spec_graphs.insert(graph_key, SpecRoundGraphs { stages: captured, hc_after_l0 });
+                            self.wave3c.concurrent_spec_graph_captures += 1;
+                            let evicted =
+                                spec.spec_graphs.insert(graph_key, SpecRoundGraphs { stages: captured, hc_after_l0 });
+                            self.wave3c.concurrent_spec_graph_evictions += u64::from(evicted);
                         } else {
                             spec.spec_graphs.mark_failed(graph_key);
                         }
                     }
                 }
-                SpecGraphAction::Eager => {}
+                SpecGraphAction::Eager => self.wave3c.concurrent_spec_graph_eager += 1,
             }
 
             // 5.2 + 5.3: flip every slot's bank (the alt bank now holds the committed state),
@@ -30975,21 +31812,17 @@ mod cuda_engine {
             self.finish_pending_session_save_for(sp.contract.run_id.as_deref());
             if let Some(key) = sp.blind_key {
                 // Blind mode never reads the plaintext store; any failure is a cold miss.
-                let opened = self
-                    .blind_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .open_checkpoint(
-                        key,
-                        sp.contract,
-                        sp.cache_turn,
-                        BlindPrefix {
-                            tokens,
-                            image_hashes: &sp.image_hashes,
-                            mrope_positions: &sp.mrope,
-                        },
-                        unix_now_secs(),
-                    );
+                let opened = self.blind_cache.open_checkpoint(
+                    key,
+                    sp.contract,
+                    sp.cache_turn,
+                    BlindPrefix {
+                        tokens,
+                        image_hashes: &sp.image_hashes,
+                        mrope_positions: &sp.mrope,
+                    },
+                    unix_now_secs(),
+                );
                 return match opened {
                     Ok(state) => snapshot_state_is_compatible(state.header(), compat).then_some(state),
                     Err(err) => {
@@ -31321,6 +32154,7 @@ mod cuda_engine {
                 v27_gdn_tc: self.wave3c.v27_gdn_tc,
                 v28: self.wave3c.v28,
                 v29: self.wave3c.v29,
+                v30: self.wave3c.v30,
                 qsa: None,
                 layer_prof: None,
             }
@@ -35033,6 +35867,13 @@ mod cuda_engine {
             let mut generated: Vec<i32> = Vec::with_capacity(input.max_tokens.min(8192));
             let mut emit_ns: Vec<u64> = Vec::with_capacity(input.max_tokens.min(8192));
             self.single_yield = None;
+            self.single_think = ThinkingBudgetTracker::new(
+                &input.prompt_tokens,
+                self.tokenizer.think_open_id(),
+                self.tokenizer.think_close_id(),
+                ext.thinking_budget_soft,
+                ext.thinking_budget_hard,
+            );
             let result = self.generate_stream_inner(
                 input,
                 tool_grammar.as_ref(),
@@ -35107,6 +35948,17 @@ mod cuda_engine {
         /// Asks `yield_gate` at a committed decode round boundary whether to hand this request
         /// to a concurrent slot; on `true` records [`LiveSingleYield`] and the caller stops
         /// decoding. Never yields off the boundary invariant ([`single_stream_can_yield`]).
+        /// `tok` (a round's last sampled token, not yet fed to the model), or `</think>` when the
+        /// request's thinking budget closes the block now (see [`single_stream_think_override`]).
+        /// The caller emits the returned token and feeds it next.
+        fn single_stream_think(&mut self, generated: &[i32], tok: i32) -> i32 {
+            let (tok, forced) = single_stream_think_override(&mut self.single_think, generated, tok, |last| {
+                self.tokenizer.decode(&[last])
+            });
+            self.single_thinking_closures += u64::from(forced);
+            tok
+        }
+
         fn try_yield_single_stream(
             &mut self,
             yield_gate: &mut Option<&mut dyn FnMut(usize) -> bool>,
@@ -35840,6 +36692,7 @@ mod cuda_engine {
                             finish_reason = "stop";
                             break;
                         }
+                        let next_tok = self.single_stream_think(&generated_tokens, next_tok);
                         decode_stats.total_emitted += 1;
                         generated_tokens.push(next_tok);
                         if !on_token(next_tok) {
@@ -36230,6 +37083,7 @@ mod cuda_engine {
                                 finish_reason = "stop";
                                 break;
                             }
+                            let corr = self.single_stream_think(&generated_tokens, corr);
                             emitted_this_round += 1;
                             generated_tokens.push(corr);
                             if let Some(ref mut dec) = lookahead_dec {
@@ -36411,6 +37265,7 @@ mod cuda_engine {
                                 finish_reason = "stop";
                                 break;
                             }
+                            let bonus = self.single_stream_think(&generated_tokens, bonus);
                             emitted_this_round += 1;
                             decode_stats.decode_rounds += 1;
                             decode_stats.total_emitted += emitted_this_round;
@@ -36735,7 +37590,21 @@ mod cuda_engine {
                         self.wave3c.concurrent_spec_draft_graph_hits,
                     );
                     let v30_fields = v30_profile_fields(&self.kernels.v30_loaded(), self.wave3c.qsa_multimodal);
-                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields, v29_fields, v30_fields] {
+                    let wave7_fields = wave7_profile_fields(&Wave7Profile {
+                        v30: self.wave3c.v30,
+                        paged_verify_splits: self.wave3c.paged_verify_splits,
+                        concurrent_spec_graph_captures: self.wave3c.concurrent_spec_graph_captures,
+                        concurrent_spec_graph_eager: self.wave3c.concurrent_spec_graph_eager,
+                        concurrent_spec_graph_evictions: self.wave3c.concurrent_spec_graph_evictions,
+                        decode_stall_ms_total: scheduler.map_or(0.0, ConcurrentScheduler::decode_stall_ms_total),
+                        decode_stall_count: scheduler.map_or(0, ConcurrentScheduler::decode_stall_count),
+                        kv_oom_truncations: scheduler.map_or(0, ConcurrentScheduler::kv_oom_truncations),
+                        spec_fallback_ticks: scheduler.map_or(0, ConcurrentScheduler::spec_fallback_ticks),
+                        thinking_budget_closures: self.single_thinking_closures
+                            + scheduler.map_or(0, ConcurrentScheduler::thinking_budget_closures),
+                        auto_prefix_pins: scheduler.map_or(0, ConcurrentScheduler::auto_prefix_pins),
+                    });
+                    for extra in [scaling, v25_fields, spec_fields, wave3c_fields, v29_fields, v30_fields, wave7_fields] {
                         if let serde_json::Value::Object(fields) = extra {
                             out.extend(fields);
                         }
@@ -42516,6 +43385,8 @@ mod tests {
         shared_rows: HashMap<usize, usize>,
         /// `(job, shared rows)` of every prefill.
         prefill_shared: Vec<(u64, usize)>,
+        /// `system` role tokens: when set, jobs get auto system-prefix hints (Track W7-E).
+        auto_role: Option<Vec<i32>>,
     }
 
     impl Wave2cBackend {
@@ -42533,6 +43404,7 @@ mod tests {
                 l1_hints: HashMap::new(),
                 shared_rows: HashMap::new(),
                 prefill_shared: Vec::new(),
+                auto_role: None,
             }
         }
 
@@ -42631,6 +43503,10 @@ mod tests {
 
         fn l1_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
             self.l1_hints.get(&job.job_id).copied()
+        }
+
+        fn auto_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
+            auto_system_prefix_hint(&job.input.prompt_tokens, &job.ext, self.auto_role.as_deref()?)
         }
 
         fn release_slot(&mut self, slot: usize) {
@@ -48153,7 +49029,8 @@ mod tests {
             s.release(slot).expect("release");
         }
         assert_eq!(s.telemetry().kv_pages_used, 4 + 5, "pins hold 4 + ceil(70 / 16) pages");
-        assert_eq!(s.evict_shared_prefixes(), 2);
+        assert!(s.evict_lru_shared_prefix() && s.evict_lru_shared_prefix());
+        assert!(!s.evict_lru_shared_prefix());
         assert_eq!(s.telemetry().kv_pages_used, 0);
     }
 
@@ -48200,7 +49077,8 @@ mod tests {
         assert!(sched.interleaved_prefill_admissions() >= 1, "arrivals were admitted mid-decode");
         // Only the pin outlives the requests, and eviction frees it.
         assert_eq!(sched.telemetry().kv_pages_used, 2);
-        assert_eq!(sched.evict_shared_prefixes(), 1);
+        assert!(sched.evict_lru_shared_prefix());
+        assert!(!sched.evict_lru_shared_prefix());
         assert_eq!(sched.telemetry().kv_pages_used, 0);
     }
 
@@ -48404,9 +49282,9 @@ mod tests {
 
     #[test]
     fn agent4a3_concurrent_spec_graph_key_and_gate() {
-        assert_eq!(concurrent_spec_graph_key(32, 12, true, false), (32, 12, true, false));
-        assert_ne!(concurrent_spec_graph_key(32, 8, true, false), concurrent_spec_graph_key(32, 12, true, false));
-        assert_ne!(concurrent_spec_graph_key(4, 8, true, false), concurrent_spec_graph_key(4, 8, false, false));
+        assert_eq!(concurrent_spec_graph_key(32, 12, true, false, 1), (32, 12, true, false, 1));
+        assert_ne!(concurrent_spec_graph_key(32, 8, true, false, 1), concurrent_spec_graph_key(32, 12, true, false, 1));
+        assert_ne!(concurrent_spec_graph_key(4, 8, true, false, 1), concurrent_spec_graph_key(4, 8, false, false, 1));
         assert!(should_use_concurrent_spec_graph(true, true, false, true));
         assert!(!should_use_concurrent_spec_graph(false, true, false, true), "QWEN4_CONCURRENT_SPEC_GRAPHS=0");
         assert!(!should_use_concurrent_spec_graph(true, false, false, true), "CUDA graphs off");
@@ -48417,7 +49295,7 @@ mod tests {
     #[test]
     fn agent4a3_spec_graph_cache_warms_then_captures_then_replays_and_stays_bounded() {
         let mut cache: SpecGraphCache<u32> = SpecGraphCache::default();
-        let key = concurrent_spec_graph_key(8, 8, true, false);
+        let key = concurrent_spec_graph_key(8, 8, true, false, 1);
         let on = |cache: &mut SpecGraphCache<u32>, key| cache.action(key, true, true, false);
         assert_eq!(on(&mut cache, key), SpecGraphAction::Eager, "1st round warms plans eagerly");
         assert_eq!(on(&mut cache, key), SpecGraphAction::Capture, "2nd round captures");
@@ -48429,7 +49307,7 @@ mod tests {
         assert_eq!(cache.action(key, false, true, false), SpecGraphAction::Eager);
         assert_eq!(cache.action(key, true, false, false), SpecGraphAction::Eager);
         // A failed capture keeps that key eager for good.
-        let bad = concurrent_spec_graph_key(16, 12, true, false);
+        let bad = concurrent_spec_graph_key(16, 12, true, false, 1);
         assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
         assert_eq!(on(&mut cache, bad), SpecGraphAction::Capture);
         cache.mark_failed(bad);
@@ -48437,7 +49315,7 @@ mod tests {
         assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
         // Bounded: the least recently replayed key is evicted past the cap.
         for c in 2..2 + CONCURRENT_SPEC_GRAPH_CACHE_MAX {
-            let k2 = concurrent_spec_graph_key(c, 12, false, false);
+            let k2 = concurrent_spec_graph_key(c, 12, false, false, 1);
             cache.insert(k2, c as u32);
             assert!(cache.len() <= CONCURRENT_SPEC_GRAPH_CACHE_MAX);
             // Keep `key` hot.
@@ -48445,7 +49323,7 @@ mod tests {
         }
         assert_eq!(cache.len(), CONCURRENT_SPEC_GRAPH_CACHE_MAX);
         assert_eq!(cache.get(key), Some(&7), "hot key survives");
-        assert_eq!(cache.get(concurrent_spec_graph_key(2, 12, false, false)), None, "LRU evicted");
+        assert_eq!(cache.get(concurrent_spec_graph_key(2, 12, false, false, 1)), None, "LRU evicted");
     }
 
     #[test]
@@ -48621,20 +49499,21 @@ mod tests {
         assert_eq!(V30_KERNEL_ABI[8].1, count(&V28_KERNEL_ABI, "gdn_prefill_tc_chunk16_recur_v28_sm120"));
         assert_eq!(V30_KERNEL_ABI[9].0, "moe_gate_up_w4a4_m16_v30_sm120");
         assert_eq!(V30_KERNEL_ABI[10].0, "moe_down_w4a4_m16_v30_sm120");
+        assert_eq!(V30_KERNEL_ABI[11], ("lmhead_nvfp4_w4a4_topk32_v30_sm120", 11));
     }
 
     #[test]
     fn w6e_v30_profile_reports_loaded_kernels_and_keeps_single_stream_at_b8() {
-        let mut loaded = [true; 11];
+        let mut loaded = [true; 12];
         loaded[10] = false;
         let f = v30_profile_fields(&loaded, true);
-        assert_eq!(f["v30_kernels_loaded"], 10);
-        assert_eq!(f["v30_kernels_total"], 11);
+        assert_eq!(f["v30_kernels_loaded"], 11);
+        assert_eq!(f["v30_kernels_total"], 12);
         assert_eq!(f["v30_kernels_missing"][0], "moe_down_w4a4_m16_v30_sm120");
         assert_eq!(f["v30_b16_enabled"], false, "B = 9..=16 verify still lacks its GDN / verify kernels");
         assert_eq!(f["single_stream_max_verify_b"], MAX_DECODE_BATCH);
         assert_eq!(f["qsa_multimodal_enabled"], true);
-        assert_eq!(v30_profile_fields(&[false; 11], false)["qsa_multimodal_enabled"], false);
+        assert_eq!(v30_profile_fields(&[false; 12], false)["qsa_multimodal_enabled"], false);
     }
 
     #[test]
@@ -49250,7 +50129,7 @@ mod tests {
                         ..GenerateSummary::default()
                     };
                     let rope_pos = (prompt_len + generated.len() - 1) as i32;
-                    let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, rope_pos, summary));
+                    let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, rope_pos, summary, (None, None)));
                     return SingleServeOutcome::Yielded { slot: res.slot, ls };
                 }
                 self.gate_calls += 1;
@@ -49490,7 +50369,7 @@ mod tests {
     #[test]
     fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
         use qwen4_cache::{BlindCacheError, SealOutcome};
-        let mut blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300);
         let (key_a, key_b) = (track_g_key(0x11), track_g_key(0x22));
         let tokens: Vec<i32> = (0..24).map(|t| t * 3 + 1).collect();
@@ -49571,7 +50450,7 @@ mod tests {
 
     #[test]
     fn track_g_blind_l2_checkpoint_is_bound_to_image_hashes() {
-        let mut blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let contract = wave2a_contract(Some("t"), Some("r"), false, 300);
         let key = track_g_key(0x33);
         let tokens: Vec<i32> = (0..16).collect();
@@ -49597,7 +50476,7 @@ mod tests {
 
     #[test]
     fn track_g_delete_run_caches_shreds_blind_run_and_evicts_plaintext_checkpoints() {
-        let blind = Mutex::new(EngineBlindCache::new(1 << 20, 0xfeed));
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let sessions = Arc::new(Mutex::new(wave2a_caches(None)));
         let key = track_g_key(0x44);
         let tokens: Vec<i32> = (0..12).collect();
@@ -49610,8 +50489,6 @@ mod tests {
                 .save_checkpoint(&c, &tokens, &[], &[], tokens.len(), &payload)
                 .expect("save");
             blind
-                .lock()
-                .unwrap()
                 .seal_checkpoint(&key, &c, None, track_g_prefix(&tokens, &[]), &payload, TRACK_G_T0)
                 .expect("seal");
         }
@@ -49620,13 +50497,13 @@ mod tests {
         assert!(deletion.blind_erased);
         assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
         assert_eq!(sessions.lock().unwrap().checkpoint_count(), 1);
-        assert_eq!(blind.lock().unwrap().stats().active_runs, 1);
+        assert_eq!(blind.stats().active_runs, 1);
 
         // A busy plaintext store never delays the blind shred; its eviction runs once free.
         let held = sessions.lock().unwrap();
         let deletion = delete_run_caches(&blind, &sessions, "t", "r2");
         assert!(deletion.blind_erased);
-        assert_eq!(blind.lock().unwrap().stats().active_runs, 0);
+        assert_eq!(blind.stats().active_runs, 0);
         let CheckpointEviction::Deferred(cleanup) = deletion.checkpoints else {
             panic!("store was locked, eviction must be deferred");
         };
@@ -49637,7 +50514,7 @@ mod tests {
 
     #[test]
     fn track_g_final_turn_reads_blind_checkpoint_seals_nothing_and_closes_run() {
-        let mut blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let key = track_g_key(0x55);
         let tokens: Vec<i32> = (0..20).collect();
         let state = track_g_state(&tokens);
@@ -49707,7 +50584,7 @@ mod tests {
 
     #[test]
     fn track_g_blind_background_save_seals_ciphertext_and_skips_the_plaintext_store() {
-        let blind = Mutex::new(EngineBlindCache::new(1 << 20, 0xfeed));
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let key = track_g_key(0x66);
         let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600);
         let tokens: Vec<i32> = (0..40).collect();
@@ -49722,8 +50599,6 @@ mod tests {
         let outcome = run_blind_session_save_job(&blind, &key, Some(1), &job).expect("seal");
         assert!(matches!(outcome, qwen4_cache::SealOutcome::Sealed { .. }), "{outcome:?}");
         let state = blind
-            .lock()
-            .unwrap()
             .open_checkpoint(&key, &contract, Some(2), track_g_prefix(&tokens, &[]), unix_now_secs())
             .expect("open");
         assert_eq!(state.payload(), expected.payload());
@@ -49746,5 +50621,650 @@ mod tests {
         ] {
             assert_eq!(json[field], 0, "{field}");
         }
+    }
+
+    // ========================================================================================
+    // Track W7-E: C = 16..32 engine (V30 dispatch, split-KV verify, graph cache, auto prefix
+    // pins, stall-budget admission, KV OOM safety, per-slot speculation, thinking budgets).
+    // ========================================================================================
+
+    #[test]
+    fn w7e_v30_switches_default_on_and_need_their_kernels() {
+        let all = [true; 12];
+        let on = V30Switches::resolve(|_| None, all, true, true);
+        assert_eq!(on, V30Switches { moe_m16: true, gdn_2warp: true, lmhead: true });
+        assert_eq!(V30Switches::resolve(|_| None, all, true, false), V30Switches::default(), "sm_120a only");
+        assert!(!V30Switches::resolve(|_| None, all, false, true).moe_m16, "needs the V28 tile planner");
+        let mut no_down = all;
+        no_down[V30_MOE_DOWN_W4A4_M16] = false;
+        assert!(!V30Switches::resolve(|_| None, no_down, true, true).moe_m16);
+        let mut no_gdn = all;
+        no_gdn[V30_GDN_RECUR_2WARP] = false;
+        let r = V30Switches::resolve(|_| None, no_gdn, true, true);
+        assert!(r.moe_m16 && !r.gdn_2warp && r.lmhead);
+        let mut no_lm = all;
+        no_lm[V30_LMHEAD_W4A4_TOPK32] = false;
+        assert!(!V30Switches::resolve(|_| None, no_lm, true, true).lmhead);
+        let off = |key: &'static str| move |k: &str| (k == key).then(|| "0".to_string());
+        assert!(!V30Switches::resolve(off("QWEN4_V30_MOE_M16"), all, true, true).moe_m16);
+        assert!(V30Switches::resolve(off("QWEN4_V30_MOE_M16"), all, true, true).gdn_2warp);
+        assert!(!V30Switches::resolve(off("QWEN4_V30_GDN_2WARP"), all, true, true).gdn_2warp);
+        assert!(!V30Switches::resolve(off("QWEN4_V30_LMHEAD"), all, true, true).lmhead);
+        assert_eq!(v30_lmhead_dims(256, 32), ((32, 4, 1), (128, 1, 1)));
+        assert_eq!(v30_lmhead_dims(384, 32), ((32, 6, 1), (128, 1, 1)));
+    }
+
+    #[test]
+    fn w7e_v30_kernel_indices_and_launch_contracts_match_the_abi() {
+        assert_eq!(V30_KERNEL_ABI[V30_GDN_RECUR_2WARP], ("gdn_recur_2warp_v30_sm120", 12));
+        assert_eq!(V30_KERNEL_ABI[V30_MOE_GATE_UP_W4A4_M16], ("moe_gate_up_w4a4_m16_v30_sm120", 15));
+        assert_eq!(V30_KERNEL_ABI[V30_MOE_DOWN_W4A4_M16], ("moe_down_w4a4_m16_v30_sm120", 13));
+        // 256 CTAs x 64 threads: the only shape the 2-warp recurrence accepts.
+        assert_eq!(V30_GDN_RECUR_2WARP_DIMS, ((32, 8, 1), (64, 1, 1)));
+        assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR].1, V30_KERNEL_ABI[V30_GDN_RECUR_2WARP].1);
+        let src = include_str!("gpu_engine.rs");
+        let body = |start: &str, end: &str| {
+            let from = src.find(start).expect(start);
+            &src[from..from + src[from..].find(end).expect(end)]
+        };
+        let w4a4 = body("    fn dispatch_moe_w4a4_prefill(", "\n    fn dispatch_moe_block(");
+        for name in ["V28_MOE_PLAN_TILES_M16,", "V30_MOE_GATE_UP_W4A4_M16,", "V30_MOE_DOWN_W4A4_M16,"] {
+            assert!(w4a4.contains(name), "the W4A4 MoE dispatcher never launches {name}");
+        }
+        let gdn = body("                    if should_use_v28_gdn(ctx.v28.gdn", "                    } else {");
+        assert!(gdn.contains("V30_GDN_RECUR_2WARP_DIMS,"), "the GDN prefill never launches the 2-warp recurrence");
+    }
+
+    #[test]
+    fn w7e_v30_m16_moe_tile_bound_covers_verify_and_2k_prefill() {
+        assert_eq!(v28_moe_max_tiles(2048), 1264);
+        assert_eq!(v28_moe_tile_scratch_bytes(2048), (3 * 1264 + 1) * 4);
+        let cap = v28_moe_max_tiles(2048);
+        for b in [64, 128, 384, 1024, 2048] {
+            assert!(should_use_v30_moe_m16(true, b, cap), "b = {b}");
+        }
+        assert!(!should_use_v30_moe_m16(true, 2049, cap), "past the tile plan buffers");
+        assert!(!should_use_v30_moe_m16(false, 384, cap));
+        assert!(!should_use_v30_moe_m16(true, 0, cap));
+    }
+
+    #[test]
+    fn w7e_paged_verify_splits_follow_the_longest_slot() {
+        assert_eq!(choose_paged_verify_splits(0, None), 1);
+        assert_eq!(choose_paged_verify_splits(2047, None), 1);
+        assert_eq!(choose_paged_verify_splits(2048, None), 2);
+        assert_eq!(choose_paged_verify_splits(6143, None), 2);
+        assert_eq!(choose_paged_verify_splits(6144, None), 4);
+        assert_eq!(choose_paged_verify_splits(24_576, None), 4);
+        // `QWEN4_PAGED_VERIFY_SPLITS` pins one of the three split counts graphs are captured at.
+        assert_eq!(choose_paged_verify_splits(24_576, Some("1")), 1);
+        assert_eq!(choose_paged_verify_splits(100, Some("4")), 4);
+        assert_eq!(choose_paged_verify_splits(100, Some("3")), 2);
+        assert_eq!(choose_paged_verify_splits(100, Some("16")), CONCURRENT_VERIFY_MAX_SPLITS);
+        assert_eq!(choose_paged_verify_splits(9000, Some("junk")), 4);
+        assert_eq!(choose_paged_verify_splits(9000, Some("0")), 4);
+    }
+
+    #[test]
+    fn w7e_verify_split_partials_fit_the_idle_drafter_splitkv_buffers() {
+        for slots in [2, 16, 32] {
+            let lay = ConcurrentSpecLayout::new(slots, 248_320);
+            for splits in [1, 2, 4] {
+                assert!(concurrent_verify_splits_fit(&lay, splits), "{slots} slots, {splits} splits");
+            }
+        }
+        // `[384, 16, 4, 256]` F32 partials are 24 MiB, inside the 48 MiB drafter buffer.
+        let lay = ConcurrentSpecLayout::new(32, 248_320);
+        assert_eq!(lay.b_max * 16 * CONCURRENT_VERIFY_MAX_SPLITS * 256 * 4, 24 * 1024 * 1024);
+        assert!(!concurrent_verify_splits_fit(&lay, 16), "16 splits outgrow the buffer");
+    }
+
+    #[test]
+    fn w7e_graph_key_carries_the_split_count_and_the_cache_holds_64_shapes() {
+        assert_eq!(CONCURRENT_SPEC_GRAPH_CACHE_MAX, 64);
+        assert_ne!(
+            concurrent_spec_graph_key(32, 12, true, false, 1),
+            concurrent_spec_graph_key(32, 12, true, false, 4),
+            "a round never replays a graph captured at another split count"
+        );
+        let mut cache = SpecGraphCache::<u32>::default();
+        let mut evictions = 0;
+        for c in 1..=32 {
+            for k in [8, 12] {
+                evictions += usize::from(cache.insert(concurrent_spec_graph_key(c, k, false, false, 1), c as u32));
+            }
+        }
+        assert_eq!((cache.len(), evictions), (64, 0), "C = 1..=32 x K = 8 / 12 never thrashes");
+        let extra = concurrent_spec_graph_key(1, 16, false, false, 1);
+        assert!(cache.insert(extra, 0), "the 65th shape evicts the LRU one");
+        assert!(!cache.insert(extra, 1), "re-inserting a cached shape evicts nothing");
+        assert_eq!(cache.len(), 64);
+    }
+
+    #[test]
+    fn w7e_profile_fields_report_wave7_switches_and_counters() {
+        let f = wave7_profile_fields(&Wave7Profile {
+            v30: V30Switches { moe_m16: true, gdn_2warp: false, lmhead: true },
+            paged_verify_splits: 4,
+            concurrent_spec_graph_captures: 3,
+            concurrent_spec_graph_eager: 5,
+            concurrent_spec_graph_evictions: 1,
+            decode_stall_ms_total: 12.5,
+            decode_stall_count: 2,
+            kv_oom_truncations: 0,
+            spec_fallback_ticks: 7,
+            thinking_budget_closures: 9,
+            auto_prefix_pins: 2,
+        });
+        assert_eq!(f["v30_moe_m16_enabled"], true);
+        assert_eq!(f["v30_gdn_2warp_enabled"], false);
+        assert_eq!(f["paged_verify_splits"], 4);
+        assert_eq!(f["concurrent_spec_graph_captures"], 3);
+        assert_eq!(f["concurrent_spec_graph_eager"], 5);
+        assert_eq!(f["concurrent_spec_graph_evictions"], 1);
+        assert_eq!(f["concurrent_spec_graph_cache_max"], 64);
+        assert_eq!(f["decode_stall_ms_total"], 12.5);
+        assert_eq!(f["decode_stall_count"], 2);
+        assert_eq!(f["kv_oom_truncations"], 0);
+        assert_eq!(f["spec_fallback_ticks"], 7);
+        assert_eq!(f["thinking_budget_closures"], 9);
+        assert_eq!(f["auto_prefix_pins"], 2);
+    }
+
+    #[test]
+    fn w7e_lru_eviction_unpins_only_the_least_recently_used_prefix() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+        let mut s = wave2c_scheduler(8, 1024);
+        let a = L1PrefixHint { key: 0xA, tokens: 32 };
+        let b = L1PrefixHint { key: 0xB, tokens: 48 };
+        for (id, h) in [(1, a), (2, b)] {
+            let adm = s.admit_with_shared_prefix(id, Interactive, 64, 4, Some(h)).expect("admit");
+            assert!(s.pin_l1_prefix(adm.slot, h).expect("pin"));
+            s.release(adm.slot).expect("release");
+        }
+        // A hit on `a` leaves `b` least recently used.
+        let hit = s.admit_with_shared_prefix(3, Interactive, 64, 4, Some(a)).expect("hit a");
+        assert_eq!(hit.shared_rows, 32);
+        s.release(hit.slot).expect("release");
+        assert_eq!(s.telemetry().kv_pages_used, 2 + 3);
+        assert!(s.evict_lru_shared_prefix());
+        assert_eq!(s.telemetry().kv_pages_used, 2, "only `b` went");
+        let miss = s.admit_with_shared_prefix(4, Interactive, 64, 4, Some(b)).expect("b gone");
+        assert_eq!(miss.shared_rows, 0);
+        s.release(miss.slot).expect("release");
+        let still = s.admit_with_shared_prefix(5, Interactive, 64, 4, Some(a)).expect("a kept");
+        assert_eq!(still.shared_rows, 32);
+        s.release(still.slot).expect("release");
+        assert!(s.evict_lru_shared_prefix());
+        assert!(!s.evict_lru_shared_prefix(), "nothing left to evict");
+        assert_eq!(s.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn w7e_admission_checks_output_headroom_without_reserving_it() {
+        use qwen4_cache::paged_slot_pool::{SlotPoolError, SlotPriority::Interactive};
+        assert_eq!(admission_kv_pages_needed(10, 4096), 10 + 256);
+        assert_eq!(admission_kv_pages_needed(10, 0), 10);
+        assert_eq!(admission_kv_pages_needed(10, 17), 12);
+        let mut s = wave2c_scheduler(4, 20);
+        // 160-token prompt (10 pages) + 256 headroom pages for 4,096 output tokens > 20 pages.
+        assert!(matches!(
+            s.admit_with_shared_prefix(1, Interactive, 160, 4096, None),
+            Err(SlotPoolError::OutOfKvPages { .. })
+        ));
+        assert_eq!(s.telemetry().kv_pages_used, 0, "nothing reserved on failure");
+        // 64 output tokens need 4 headroom pages: 10 + 4 <= 20, and only the prompt is reserved.
+        let a = s.admit_with_shared_prefix(1, Interactive, 160, 64, None).expect("fits");
+        assert_eq!(s.slot_state(a.slot).expect("a").page_table.len(), 10);
+        // A pinned prefix only needs headroom for its private pages.
+        let h = L1PrefixHint { key: 0xD, tokens: 64 };
+        let b = s.admit_with_shared_prefix(2, Interactive, 64, 16, Some(h)).expect("b");
+        assert!(s.pin_l1_prefix(b.slot, h).expect("pin"));
+        // 6 free pages: a 96-token prompt sharing 4 pinned pages needs 2 + 4 headroom.
+        let c = s.admit_with_shared_prefix(3, Interactive, 96, 64, Some(h)).expect("shared fits");
+        assert_eq!(c.shared_rows, 64);
+    }
+
+    #[test]
+    fn w7e_decode_growth_evicts_an_lru_prefix_before_truncating() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+        let mut s = wave2c_scheduler(4, 6);
+        let h = L1PrefixHint { key: 0xC, tokens: 32 };
+        let p = s.admit_with_shared_prefix(1, Interactive, 32, 1, Some(h)).expect("admit");
+        assert!(s.pin_l1_prefix(p.slot, h).expect("pin"));
+        s.release(p.slot).expect("release");
+        // The 2-page pin plus a 64-row slot fill all 6 pages.
+        let a = s.admit(2, Interactive, 64, 64).expect("admit a");
+        s.complete_prefill(a, 64).expect("prefill");
+        assert!(!s.record_decoded(a, 1).expect("row 65 evicts the pin"));
+        assert_eq!(s.kv_oom_truncations(), 0);
+        for n in 2..=32 {
+            assert!(!s.record_decoded(a, 1).expect("rows up to 96 fit"), "token {n}");
+        }
+        assert!(s.record_decoded(a, 1).is_err(), "row 97 needs a 7th page");
+        assert_eq!(s.kv_oom_truncations(), 1);
+    }
+
+    #[test]
+    fn w7e_auto_system_prefix_is_the_page_aligned_leading_system_block() {
+        use crate::qwen4_tokenizer::{IMAGE_PAD_ID, IM_END_ID, IM_START_ID};
+        const SYS: i32 = 9_001;
+        const USER: i32 = 9_002;
+        let role = [SYS];
+        let prompt = |role_tok: i32, sys_len: usize, total: usize| -> Vec<i32> {
+            let mut p = vec![IM_START_ID, role_tok];
+            p.extend((0..sys_len).map(|i| 1000 + i as i32));
+            p.push(IM_END_ID);
+            let n = p.len();
+            p.extend((n..total).map(|i| 50_000 + i as i32));
+            p
+        };
+        // `<|im_start|>system` + 600 tokens + `<|im_end|>` = 603 tokens, page-aligned down to 592.
+        assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 600, 1200), &role), Some(592));
+        // A 257-token block (first `<|im_end|>` at index 256) still qualifies.
+        assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 254, 600), &role), Some(256));
+        assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 100, 1200), &role), None, "system block < 256");
+        assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 300, 511), &role), None, "prompt < 512");
+        assert_eq!(auto_system_prefix_tokens(&prompt(USER, 600, 1200), &role), None, "first block is a user turn");
+        let mut no_end = prompt(SYS, 600, 1200);
+        no_end.retain(|&t| t != IM_END_ID);
+        assert_eq!(auto_system_prefix_tokens(&no_end, &role), None);
+        let mut image = prompt(SYS, 600, 1200);
+        image[40] = IMAGE_PAD_ID;
+        assert_eq!(auto_system_prefix_tokens(&image, &role), None, "text-only prefixes");
+        assert_eq!(auto_system_prefix_tokens(&prompt(SYS, 600, 1200), &[]), None, "no role tokens");
+        // The key is a function of the exact prefix tokens.
+        let p = prompt(SYS, 600, 1200);
+        let q = prompt(SYS, 600, 900);
+        assert_eq!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&q[..592]));
+        assert_ne!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&p[..576]));
+        let mut r = p.clone();
+        r[100] += 1;
+        assert_ne!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&r[..592]));
+    }
+
+    fn w7e_contract(zdr: bool, cache_ttl_secs: u64) -> crate::tool_routing::RequestContract {
+        crate::tool_routing::RequestContract {
+            tool: crate::tool_routing::ToolId::ChatAssistant,
+            release: "r1".into(),
+            run_id: None,
+            tenant_id: None,
+            priority: crate::tool_routing::RequestPriority::Interactive,
+            zdr,
+            cache_ttl_secs,
+            schema_hints: None,
+        }
+    }
+
+    #[test]
+    fn w7e_auto_prefix_pins_never_touch_zdr_or_no_write_requests() {
+        let ext = |contract, final_turn| GenerateRequestExt {
+            contract,
+            final_turn,
+            ..GenerateRequestExt::default()
+        };
+        assert!(auto_prefix_pin_allowed(&ext(Some(w7e_contract(false, 3600)), false)));
+        assert!(!auto_prefix_pin_allowed(&ext(Some(w7e_contract(true, 3600)), false)), "ZDR");
+        assert!(!auto_prefix_pin_allowed(&ext(Some(w7e_contract(false, 0)), false)), "no cache TTL");
+        assert!(!auto_prefix_pin_allowed(&ext(Some(w7e_contract(false, 3600)), true)), "final turn");
+        assert!(!auto_prefix_pin_allowed(&ext(None, false)), "no privacy contract");
+    }
+
+    /// A Wave 2C job with `prompt` and a non-ZDR (or ZDR) contract that allows cache writes.
+    fn w7e_job(id: u64, prompt: Vec<i32>, max_tokens: usize, zdr: bool, log: &Wave2cLogRef) -> ConcurrentJob {
+        let mut job = wave2c_job(id, prompt.len(), max_tokens, Some(crate::tool_routing::RequestPriority::Interactive), None, log);
+        let positions: Vec<i32> = (0..prompt.len() as i32).collect();
+        job.input.pos_t = positions.clone();
+        job.input.pos_h = positions.clone();
+        job.input.pos_w = positions;
+        job.input.prompt_tokens = prompt;
+        job.ext.contract = Some(w7e_contract(zdr, 3600));
+        job
+    }
+
+    fn w7e_system_prompt(user_turn: i32) -> Vec<i32> {
+        use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID};
+        let mut p = vec![IM_START_ID, 9_001];
+        p.extend((0..600).map(|i| 1000 + i));
+        p.push(IM_END_ID);
+        p.extend((0..100).map(|i| user_turn * 1000 + i));
+        p
+    }
+
+    #[test]
+    fn w7e_driver_auto_pins_the_system_prefix_on_request_one_and_shares_it() {
+        let log = Wave2cLogRef::default();
+        let mut be = Wave2cBackend::new();
+        be.auto_role = Some(vec![9_001]);
+        let mut sched = wave2c_scheduler(8, 8192);
+        let jobs = vec![
+            w7e_job(1, w7e_system_prompt(70), 4, false, &log),
+            w7e_job(2, w7e_system_prompt(71), 4, false, &log),
+        ];
+        let mut arrivals = vec![
+            w7e_job(4, w7e_system_prompt(73), 4, true, &log),
+            w7e_job(3, w7e_system_prompt(72), 4, false, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || arrivals.pop());
+        for id in 1..=4 {
+            assert_eq!(wave2c_done(&log, id).completion_tokens, 4, "job {id}");
+        }
+        // Job 1 pinned its 592-row system prefix; jobs 2 and 3 aliased it; ZDR job 4 never did.
+        let shared: HashMap<u64, usize> = be.prefill_shared.iter().copied().collect();
+        assert_eq!(shared, HashMap::from([(1, 0), (2, 592), (3, 592), (4, 0)]));
+        assert_eq!(sched.auto_prefix_pins(), 1);
+        assert_eq!(sched.shared_prefix_pages_saved_total(), 2 * 37);
+        assert_eq!(sched.telemetry().kv_pages_used, 37, "only the pin outlives the requests");
+    }
+
+    #[test]
+    fn w7e_driver_skips_auto_pins_without_pool_headroom() {
+        let log = Wave2cLogRef::default();
+        let mut be = Wave2cBackend::new();
+        be.auto_role = Some(vec![9_001]);
+        // 2,047 free pages after the first prompt is below the 2,048-page pin headroom.
+        let mut sched = wave2c_scheduler(8, 2047 + 44);
+        let jobs = vec![
+            w7e_job(1, w7e_system_prompt(70), 4, false, &log),
+            w7e_job(2, w7e_system_prompt(71), 4, false, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert_eq!(sched.auto_prefix_pins(), 0);
+        assert!(be.prefill_shared.iter().all(|&(_, rows)| rows == 0));
+        assert_eq!(sched.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn w7e_driver_admission_oom_evicts_lru_pins_one_at_a_time() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+        let log = Wave2cLogRef::default();
+        let mut be = Wave2cBackend::new();
+        let mut sched = wave2c_scheduler(4, 20);
+        // Two 4-page pins no slot maps: 0xA (older) and 0xB.
+        for (id, key) in [(90, 0xA), (91, 0xB)] {
+            let h = L1PrefixHint { key, tokens: 64 };
+            let adm = sched.admit_with_shared_prefix(id, Interactive, 64, 1, Some(h)).expect("admit");
+            assert!(sched.pin_l1_prefix(adm.slot, h).expect("pin"));
+            sched.release(adm.slot).expect("release");
+        }
+        // Job 2 needs 14 + 1 pages with 11 free: evicting 0xA alone is enough.
+        let jobs = vec![wave2c_job(1, 8, 2, None, None, &log), wave2c_job(2, 224, 2, None, None, &log)];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert!(be.single.is_empty(), "both jobs ran in slots");
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, 2);
+        assert_eq!(sched.telemetry().kv_pages_used, 4, "pin 0xB survived");
+    }
+
+    /// Mock GPU serving both speculative (`spec_n` tokens per row) and plain steps, with a fake
+    /// millisecond clock and an event log shared with the job poller.
+    struct W7MixedBackend {
+        inner: Wave2cBackend,
+        spec_n: usize,
+        spec_rows: Vec<Vec<usize>>,
+        plain_rows: Vec<Vec<usize>>,
+        think: (Option<i32>, Option<i32>),
+        fed: Vec<(usize, i32)>,
+        clock_ms: f64,
+        prefill_ms: f64,
+        decode_ms: f64,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl W7MixedBackend {
+        fn new(spec_n: usize) -> Self {
+            Self {
+                inner: Wave2cBackend::new(),
+                spec_n,
+                spec_rows: Vec::new(),
+                plain_rows: Vec::new(),
+                think: (None, None),
+                fed: Vec::new(),
+                clock_ms: 0.0,
+                prefill_ms: 0.0,
+                decode_ms: 0.0,
+                events: Arc::default(),
+            }
+        }
+    }
+
+    impl ConcurrentSlotBackend for W7MixedBackend {
+        fn max_seq_len(&self) -> usize {
+            self.inner.max_seq_len()
+        }
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            self.inner.serve_single(job);
+        }
+        fn prefill_slot(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.clock_ms += self.prefill_ms;
+            self.events.lock().unwrap().push(format!("prefill {}", job.job_id));
+            self.inner.prefill_slot(slot, page_table, shared_prefix_rows, job)
+        }
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.clock_ms += self.decode_ms;
+            self.events.lock().unwrap().push("tick".into());
+            self.plain_rows.push(rows.iter().map(|r| r.slot).collect());
+            self.fed.extend(rows.iter().map(|r| (r.slot, r.token)));
+            self.inner.decode_step(rows)
+        }
+        fn spec_lookahead(&self) -> usize {
+            if self.spec_n > 0 { DFLASH2_BLOCK_SIZE } else { 0 }
+        }
+        fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+            self.clock_ms += self.decode_ms;
+            self.events.lock().unwrap().push("tick".into());
+            self.spec_rows.push(rows.iter().map(|r| r.slot).collect());
+            let mut out = Vec::new();
+            for r in rows {
+                let (job, prompt_len) = self.inner.slot_job[&r.slot];
+                assert_eq!(r.kv_len, prompt_len + r.generated.len());
+                assert_eq!(r.history.last(), Some(&r.token));
+                assert!(r.page_table.len() * 16 >= r.kv_len + DFLASH2_BLOCK_SIZE, "K rows reserved");
+                self.fed.push((r.slot, r.token));
+                out.push((0..self.spec_n).map(|i| self.inner.token(job, r.generated.len() + i)).collect());
+            }
+            Ok(out)
+        }
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+        fn release_slot(&mut self, slot: usize) {
+            self.inner.release_slot(slot);
+        }
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            self.think
+        }
+        fn record_turn_trace(&mut self, trace: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+            self.inner.record_turn_trace(trace, zdr);
+        }
+        fn now_ms(&mut self) -> f64 {
+            self.clock_ms
+        }
+    }
+
+    #[test]
+    fn w7e_one_short_slot_falls_back_alone_while_the_rest_keep_speculating() {
+        let log = Wave2cLogRef::default();
+        let mut be = W7MixedBackend::new(3);
+        // 12 pages: job 1 (152-token prompt, 10 pages) and job 2 (8 tokens, 1 page) leave one free
+        // page; job 1 takes it for its K = 8 look-ahead, job 2 cannot reserve one.
+        let mut sched = wave2c_scheduler(4, 12);
+        let jobs = vec![wave2c_job(1, 152, 4, None, None, &log), wave2c_job(2, 8, 4, None, None, &log)];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert_eq!(be.spec_rows[0], vec![0], "slot 0 kept speculating");
+        assert_eq!(be.plain_rows[0], vec![1], "only slot 1 fell back to one token");
+        assert_eq!(sched.spec_fallback_ticks(), 1);
+        for id in 1..=2 {
+            let s = wave2c_done(&log, id);
+            assert_eq!((s.completion_tokens, s.finish_reason), (4, "length"), "job {id}");
+            assert_eq!(wave2c_tokens(&log, id), (0..4).map(|k| id as i32 * 1000 + k).collect::<Vec<_>>());
+        }
+        assert_eq!(sched.kv_oom_truncations(), 0);
+    }
+
+    #[test]
+    fn w7e_stall_budget_admission_policy_and_rolling_share() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::{Background, Interactive};
+        assert!(stall_budget_admits(Interactive, 0.99, 0.0, 5), "interactive always admits");
+        assert!(stall_budget_admits(Background, 0.10, 0.0, 0));
+        assert!(!stall_budget_admits(Background, 0.10, 0.0, 1), "one background job per tick");
+        assert!(!stall_budget_admits(Background, 0.35, 0.0, 0));
+        assert!(stall_budget_admits(Background, 0.90, 1500.0, 0), "starvation guard");
+        assert!(!stall_budget_admits(Background, 0.90, 1499.0, 0));
+        let mut s = wave2c_scheduler(4, 64);
+        assert_eq!(s.recent_stall_share(), 0.0);
+        s.record_decode_tick(10.0);
+        s.record_decode_stall(10.0);
+        assert!((s.recent_stall_share() - 0.5).abs() < 1e-9);
+        assert_eq!((s.decode_stall_count(), s.decode_stall_ms_total()), (1, 10.0));
+        for _ in 0..50 {
+            s.record_decode_tick(10.0);
+        }
+        assert!(s.recent_stall_share() < 0.01, "old stalls decay");
+    }
+
+    #[test]
+    fn w7e_driver_holds_background_admissions_while_decode_is_stalled() {
+        let log = Wave2cLogRef::default();
+        let mut be = W7MixedBackend::new(0);
+        be.prefill_ms = 1000.0;
+        be.decode_ms = 10.0;
+        let events = Arc::clone(&be.events);
+        let mut sched = wave2c_scheduler(8, 8192);
+        let bg = Some(crate::tool_routing::RequestPriority::Background);
+        let jobs = vec![wave2c_job(1, 20, 400, None, None, &log), wave2c_job(9, 20, 400, None, None, &log)];
+        let mut arrivals: HashMap<usize, ConcurrentJob> = HashMap::from([
+            (0, wave2c_job(2, 20, 4, bg, None, &log)),
+            (1, wave2c_job(3, 20, 4, bg, None, &log)),
+            (5, wave2c_job(4, 20, 4, None, None, &log)),
+        ]);
+        let mut polls = 0usize;
+        let poll_events = Arc::clone(&events);
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || {
+            let job = arrivals.remove(&polls);
+            if let Some(ref j) = job {
+                poll_events.lock().unwrap().push(format!("arrive {}", j.job_id));
+            }
+            polls += 1;
+            job
+        });
+        for id in [1, 2, 3, 4, 9] {
+            assert!(wave2c_done(&log, id).completion_tokens > 0, "job {id} finished");
+        }
+        let ev = events.lock().unwrap().clone();
+        let at = |e: &str| ev.iter().position(|x| x == e).unwrap_or_else(|| panic!("{e} in {ev:?}"));
+        let ticks = |from: usize, to: usize| ev[from..to].iter().filter(|e| *e == "tick").count();
+        // The initial prefills stalled decode, so background job 2 waits for the share to decay.
+        assert!(ticks(at("arrive 2"), at("prefill 2")) >= 10, "{ev:?}");
+        // Job 3 has waited past the 1,500 ms starvation guard by then (two 1,000 ms prefills
+        // went by), yet it still takes the next tick: one background admission per tick.
+        assert_eq!(ticks(at("prefill 2"), at("prefill 3")), 1, "{ev:?}");
+        // Interactive job 4 never waits for the stall budget.
+        assert_eq!(ticks(at("arrive 4"), at("prefill 4")), 0, "{ev:?}");
+        assert!(sched.decode_stall_count() >= 4);
+        assert!(sched.decode_stall_ms_total() >= 4000.0);
+    }
+
+    #[test]
+    fn w7e_thinking_budget_tracker_counts_reasoning_and_closes_at_budget() {
+        const OPEN: i32 = 7;
+        const CLOSE: i32 = 8;
+        assert!(ThinkingBudgetTracker::new(&[1, OPEN], None, Some(CLOSE), Some(2), Some(4)).is_none());
+        assert!(ThinkingBudgetTracker::new(&[1, OPEN], Some(OPEN), Some(CLOSE), None, None).is_none());
+        let mut t = ThinkingBudgetTracker::new(&[1, OPEN, 10], Some(OPEN), Some(CLOSE), Some(2), Some(4)).expect("t");
+        assert!(t.in_think(), "the prompt left <think> open");
+        t.observe(20);
+        assert_eq!(t.reasoning_tokens(), 1);
+        assert!(!t.should_close_think(true), "below the soft budget");
+        t.observe(21);
+        assert!(!t.should_close_think(false), "the soft budget waits for a sentence end");
+        assert!(t.should_close_think(true));
+        t.observe(22);
+        t.observe(23);
+        assert!(t.should_close_think(false), "the hard budget ignores sentence ends");
+        t.observe(CLOSE);
+        assert!(!t.in_think());
+        assert_eq!(t.reasoning_tokens(), 4, "</think> itself is not reasoning");
+        assert!(!t.should_close_think(true));
+        t.observe(30);
+        assert_eq!(t.reasoning_tokens(), 4);
+        // A think the prompt already closed stays closed until the model opens another.
+        let mut t = ThinkingBudgetTracker::new(&[OPEN, 5, CLOSE, 9], Some(OPEN), Some(CLOSE), None, Some(1)).expect("t");
+        assert!(!t.in_think());
+        t.observe(OPEN);
+        t.observe(40);
+        assert!(t.should_close_think(false));
+        // `sync` consumes only tokens it has not seen.
+        let mut t = ThinkingBudgetTracker::new(&[OPEN], Some(OPEN), Some(CLOSE), None, Some(3)).expect("t");
+        t.sync(&[1, 2]);
+        t.sync(&[1, 2, 3]);
+        assert_eq!(t.reasoning_tokens(), 3);
+        assert!(text_ends_sentence("done.") && text_ends_sentence("ok!\n") && text_ends_sentence("?"));
+        assert!(text_ends_sentence("a\n") && text_ends_sentence("end. "));
+        assert!(!text_ends_sentence("word") && !text_ends_sentence(""));
+    }
+
+    #[test]
+    fn w7e_single_stream_forced_close_is_emitted_then_fed_as_the_next_input() {
+        const OPEN: i32 = 7;
+        const CLOSE: i32 = 8;
+        let mut tracker = ThinkingBudgetTracker::new(&[OPEN], Some(OPEN), Some(CLOSE), None, Some(3));
+        let mut generated = vec![100];
+        let mut fed = Vec::new();
+        let mut cur = 100;
+        let mut closures = 0;
+        for step in 0..5 {
+            // The model consumes `cur`, then samples a token that has not been fed yet.
+            fed.push(cur);
+            let (tok, forced) = single_stream_think_override(&mut tracker, &generated, 200 + step, |_| String::new());
+            closures += usize::from(forced);
+            generated.push(tok);
+            cur = tok;
+        }
+        assert_eq!(generated, vec![100, 200, 201, CLOSE, 203, 204]);
+        assert_eq!(fed, generated[..5].to_vec(), "every emitted token, </think> included, is fed next");
+        assert_eq!(closures, 1);
+        let mut none = None;
+        assert_eq!(single_stream_think_override(&mut none, &[1], 5, |_| String::new()), (5, false));
+        // The soft budget asks for the last token's text only once it is reached.
+        let mut soft = ThinkingBudgetTracker::new(&[OPEN], Some(OPEN), Some(CLOSE), Some(2), Some(100));
+        assert_eq!(single_stream_think_override(&mut soft, &[1], 5, |_| panic!("not yet")), (5, false));
+        assert_eq!(single_stream_think_override(&mut soft, &[1, 2], 5, |t| format!("{t}.")), (CLOSE, true));
+    }
+
+    #[test]
+    fn w7e_driver_forces_think_close_on_the_unfed_token_of_a_block() {
+        const OPEN: i32 = 7;
+        const CLOSE: i32 = 8;
+        let log = Wave2cLogRef::default();
+        let mut be = W7MixedBackend::new(4);
+        be.think = (Some(OPEN), Some(CLOSE));
+        let mut sched = wave2c_scheduler(4, 4096);
+        let mut thinking = wave2c_job(1, 20, 12, None, None, &log);
+        thinking.input.prompt_tokens.push(OPEN);
+        let n = thinking.input.prompt_tokens.len() as i32;
+        thinking.input.pos_t = (0..n).collect();
+        thinking.input.pos_h = (0..n).collect();
+        thinking.input.pos_w = (0..n).collect();
+        thinking.ext.thinking_budget_hard = Some(5);
+        let jobs = vec![thinking, wave2c_job(2, 20, 12, None, None, &log)];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        // tok0 + 4 tokens reach 5 reasoning tokens; the next block's last token (index 8) is
+        // replaced by `</think>`.
+        let toks = wave2c_tokens(&log, 1);
+        assert_eq!(toks[..9], [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, CLOSE]);
+        assert_eq!(toks.len(), 12);
+        assert!(toks[9..].iter().all(|&t| t != CLOSE), "closed once");
+        // The forced `</think>` is the slot's next fed token: KV / SSM see what the client saw.
+        let slot = be.inner.prefills.iter().find(|p| p.1 == 1).expect("job 1").0;
+        assert!(be.fed.contains(&(slot, CLOSE)));
+        assert_eq!(wave2c_tokens(&log, 2), (0..12).map(|k| 2000 + k).collect::<Vec<_>>(), "no budget, no change");
+        assert_eq!(sched.thinking_budget_closures(), 1);
+        assert_eq!(wave2c_done(&log, 1).reasoning_tokens, 8);
     }
 }

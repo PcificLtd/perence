@@ -192,12 +192,16 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         .filter(|l| l.starts_with("#include"))
         .collect();
     assert_eq!(
-        includes[includes.len() - 2..],
-        ["#include \"qwen4_sm120_v29.cuh\"", "#include \"qwen4_sm120_v30.cuh\""]
+        includes[includes.len() - 3..],
+        [
+            "#include \"qwen4_sm120_v29.cuh\"",
+            "#include \"qwen4_sm120_v30.cuh\"",
+            "#include \"qwen4_sm120_v31.cuh\""
+        ]
     );
     assert_eq!(
         tu.trim_end().lines().last().unwrap().trim(),
-        "#include \"qwen4_sm120_v30.cuh\""
+        "#include \"qwen4_sm120_v31.cuh\""
     );
 
     // No headers, no inline PTX, every new symbol V30-namespaced and new to the TU.

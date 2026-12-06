@@ -20511,3 +20511,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
 //                   FP8 attention CTAs, PLE conv history, 2-warp GDN recurrence, W4A4 m16 MoE)
 // ============================================================================
 #include "qwen4_sm120_v30.cuh"
+
+// ============================================================================
+// Wave 9 (V31): Pre-top-32 grammar-masked lm_head, 64-row-tile W4A4 prefill MoE,
+//               and single-pass B <= 16 NVFP4 dense GEMV
+// ============================================================================
+#include "qwen4_sm120_v31.cuh"

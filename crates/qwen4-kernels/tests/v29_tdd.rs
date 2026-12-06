@@ -270,7 +270,7 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         );
     }
 
-    // Included in qwen4_sm120.cu right after the V28 prefill header (only the V30 header follows).
+    // Included in qwen4_sm120.cu right after the V28 prefill header (V30 and V31 follow).
     let tu = kernel_source("qwen4_sm120.cu");
     let includes: Vec<&str> = tu
         .lines()
@@ -278,11 +278,12 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         .filter(|l| l.starts_with("#include"))
         .collect();
     assert_eq!(
-        includes[includes.len() - 3..],
+        includes[includes.len() - 4..],
         [
             "#include \"qwen4_sm120_v28_prefill.cuh\"",
             "#include \"qwen4_sm120_v29.cuh\"",
-            "#include \"qwen4_sm120_v30.cuh\""
+            "#include \"qwen4_sm120_v30.cuh\"",
+            "#include \"qwen4_sm120_v31.cuh\""
         ]
     );
 

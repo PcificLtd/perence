@@ -4674,6 +4674,44 @@ pub(crate) trait ConcurrentSlotBackend {
     }
 }
 
+/// Whether a decode or verify round must build per-row grammar masks. Any row with a JSON
+/// grammar needs them, even one still thinking: a thinking row may not end the response, and a
+/// drafted `</think>` inside a verified block turns the rows after it into JSON rows.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn rows_need_grammar_masks(
+    slots: impl IntoIterator<Item = usize>,
+    slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+) -> bool {
+    slots
+        .into_iter()
+        .any(|slot| slot_grammars.get(slot).is_some_and(Option::is_some))
+}
+
+/// Applies a JSON grammar to host logits: while it is still thinking only the end-of-response
+/// tokens are removed (the thinking mask, without building it); afterwards every token the
+/// schema forbids.
+#[cfg(feature = "cuda")]
+fn mask_host_logits(
+    gram: &crate::json_grammar::JsonGrammarState,
+    vocab: &crate::json_grammar::GrammarVocab,
+    logits: &mut [f32],
+) {
+    if gram.is_in_thinking() {
+        for &id in &vocab.eos_ids {
+            if let Some(logit) = logits.get_mut(id) {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+        return;
+    }
+    let mask = gram.build_token_mask(vocab);
+    for (id, logit) in logits.iter_mut().enumerate() {
+        if !crate::json_grammar::mask_is_allowed(&mask, id) {
+            *logit = f32::NEG_INFINITY;
+        }
+    }
+}
+
 #[cfg(any(feature = "cuda", test))]
 fn concurrent_job_priority(job: &ConcurrentJob) -> qwen4_cache::paged_slot_pool::SlotPriority {
     use qwen4_cache::paged_slot_pool::SlotPriority;
@@ -32118,14 +32156,7 @@ mod cuda_engine {
                         start_in_think,
                         self.tokenizer.think_close_id(),
                     );
-                    if !gram.is_in_thinking() {
-                        let mask = gram.build_token_mask(&self.grammar_vocab);
-                        for (id, logit) in self.host_logits[..VOCAB_SIZE].iter_mut().enumerate() {
-                            if !crate::json_grammar::mask_is_allowed(&mask, id) {
-                                *logit = f32::NEG_INFINITY;
-                            }
-                        }
-                    }
+                    super::mask_host_logits(&gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
                 }
                 sampler.sample(&self.host_logits[..VOCAB_SIZE], &input.sampling, &[])
             };
@@ -33997,12 +34028,7 @@ mod cuda_engine {
             let side_stream = self.spec_engram_overlap.as_ref().map(|(s, _)| s.raw());
             let mut captured: Vec<CapturedGraph> = Vec::with_capacity(CONCURRENT_SPEC_GRAPH_STAGES);
             let mut capture_ok = action == SpecGraphAction::Capture;
-            let has_active_grammar = rows.iter().any(|r| {
-                slot_grammars
-                    .get(r.slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|g| !g.is_in_thinking())
-            });
+            let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
             let mut verify_grammar_mask: Option<(u64, usize)> = None;
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
@@ -34453,13 +34479,8 @@ mod cuda_engine {
             // (2 KiB pinned readback instead of 1 MiB pageable), then sampled per slot on the host.
             // Rows with active history penalties skip the top-32 and sample from full logits (6c).
             // 6a. Batched Stage-1 Top-32 path: used whenever `C >= 16` with `128x4` scales, OR
-            // whenever any row has an active non-thinking JSON grammar (pre-top-32 GPU masking!).
-            let has_active_grammar = rows.iter().any(|r| {
-                slot_grammars
-                    .get(r.slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|g| !g.is_in_thinking())
-            });
+            // whenever any row has a JSON grammar (pre-top-32 GPU masking!).
+            let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
             let row_masks: Option<Vec<Vec<u32>>> = has_active_grammar.then(|| {
                 let vocab = &self.grammar_vocab;
                 rows.iter()
@@ -40566,15 +40587,8 @@ mod cuda_engine {
                 self.sync_and_read_i32_ids(out_ptr, 1)?[0]
             } else {
                 self.sync_and_read_logits(1)?;
-                if let Some(ref gram) = single_grammar
-                    && !gram.is_in_thinking()
-                {
-                    let mask = gram.build_token_mask(&self.grammar_vocab);
-                    for (id, logit) in self.host_logits[..VOCAB_SIZE].iter_mut().enumerate() {
-                        if !crate::json_grammar::mask_is_allowed(&mask, id) {
-                            *logit = f32::NEG_INFINITY;
-                        }
-                    }
+                if let Some(ref gram) = single_grammar {
+                    super::mask_host_logits(gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
                 }
                 sampler.sample(
                     &self.host_logits[..VOCAB_SIZE],
@@ -40731,15 +40745,8 @@ mod cuda_engine {
                             self.sync_and_read_i32_ids(out_ptr, 1)?[0]
                         } else {
                             self.sync_and_read_logits(1)?;
-                            if let Some(ref gram) = single_grammar
-                                && !gram.is_in_thinking()
-                            {
-                                let mask = gram.build_token_mask(&self.grammar_vocab);
-                                for (id, logit) in self.host_logits[..VOCAB_SIZE].iter_mut().enumerate() {
-                                    if !crate::json_grammar::mask_is_allowed(&mask, id) {
-                                        *logit = f32::NEG_INFINITY;
-                                    }
-                                }
+                            if let Some(ref gram) = single_grammar {
+                                super::mask_host_logits(gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
                             }
                             sampler.sample(
                                 &self.host_logits[..VOCAB_SIZE],

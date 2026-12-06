@@ -1135,6 +1135,8 @@ pub struct Qwen4ResponseStreamParser {
     buf: String,
     tools: HashMap<String, OfferedTool>,
     next_tool_call_index: usize,
+    /// Set by `finish` when generation stopped inside a `<tool_call>` that never completed.
+    unfinished_tool_call: bool,
 }
 
 impl Qwen4ResponseStreamParser {
@@ -1153,6 +1155,7 @@ impl Qwen4ResponseStreamParser {
             buf: String::new(),
             tools: HashMap::new(),
             next_tool_call_index: 0,
+            unfinished_tool_call: false,
         }
     }
 
@@ -1280,12 +1283,17 @@ impl Qwen4ResponseStreamParser {
                 // recover the complete tool call instead of dropping it.
                 match self.parse_xml_tool_call(&remaining) {
                     Ok(parsed) => out.tool_calls.push(parsed),
-                    Err(ToolCallError::Incomplete) => {}
+                    Err(ToolCallError::Incomplete) => self.unfinished_tool_call = true,
                     Err(ToolCallError::Invalid(msg)) => out.tool_call_errors.push(msg),
                 }
             }
         }
         out
+    }
+
+    /// Whether `finish` found a `<tool_call>` cut off before its `</function>`.
+    pub fn ended_inside_tool_call(&self) -> bool {
+        self.unfinished_tool_call
     }
 
     fn parse_xml_tool_call(&mut self, raw_body: &str) -> Result<ParsedToolCall, ToolCallError> {

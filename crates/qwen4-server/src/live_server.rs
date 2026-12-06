@@ -1131,7 +1131,7 @@ mod protocol {
                         properties: std::collections::BTreeMap::new(),
                         ordered_keys: Vec::new(),
                         required: Vec::new(),
-                        additional_properties: true,
+                        additional_properties: Some(crate::json_grammar::SchemaNode::Any),
                     },
                 )),
             )),
@@ -2377,6 +2377,9 @@ mod protocol {
 
         /// Flushes the UTF-8, stop-filter and parser tails once the GPU reports the turn done,
         /// and picks the OpenAI `finish_reason`: `tool_calls`, then `stop`, then the engine's.
+        /// A tool call cut off mid-markup keeps the truncation's reason (`stop` for a stop
+        /// sequence, `length` for the token limit) so the client neither runs a partial batch
+        /// nor skips a retry; a call the model itself left open is a tool-call error.
         pub fn finish(
             &mut self,
             engine_finish_reason: &'static str,
@@ -2390,7 +2393,15 @@ mod protocol {
             out.reasoning_content.push_str(&tail.reasoning_content);
             out.content.push_str(&tail.content);
             out.tool_calls.extend(tail.tool_calls);
-            let finish_reason = if self.saw_tool_calls {
+            out.tool_call_errors.extend(tail.tool_call_errors);
+            let truncated_call = self.parser.ended_inside_tool_call();
+            if truncated_call && !self.stop_filter.matched() && engine_finish_reason != "length" {
+                out.tool_call_errors
+                    .push("the model ended inside an unfinished tool call".to_string());
+            }
+            let finish_reason = if truncated_call {
+                if self.stop_filter.matched() { "stop" } else { engine_finish_reason }
+            } else if self.saw_tool_calls {
                 "tool_calls"
             } else if self.stop_filter.matched() {
                 "stop"
@@ -4163,10 +4174,8 @@ mod server_impl {
                 }
             }
 
-            // Channel closed unexpectedly before Done.
-            write_http_chunk(stream, b"data: [DONE]\n\n").await?;
-            stream.write_all(b"0\r\n\r\n").await?;
-            stream.flush().await?;
+            // The worker dropped the job without a final event, so the answer is incomplete.
+            write_sse_error(stream, WORKER_GONE).await?;
         } else {
             let mut reasoning = String::new();
             let mut content = String::new();
@@ -4178,7 +4187,10 @@ mod server_impl {
             loop {
                 let ev = match next_event(stream, &mut event_rx, &mut watch_peer).await {
                     Next::Event(ev) => ev,
-                    Next::WorkerGone => break,
+                    Next::WorkerGone => {
+                        write_error_json(stream, 500, "Internal Server Error", WORKER_GONE).await?;
+                        return Ok(());
+                    }
                     Next::ClientGone => return Ok(()),
                 };
                 let (parsed, done) = match ev {
@@ -4482,6 +4494,9 @@ mod server_impl {
         stream.write_all(b"0\r\n\r\n").await?;
         stream.flush().await
     }
+
+    /// Sent when the GPU worker drops a job's event channel before `Done` or `Error`.
+    const WORKER_GONE: &str = "the GPU worker stopped before finishing this request";
 
     fn invalid_tool_call_message(err: &str) -> String {
         format!("the model produced an invalid tool call: {err}")
@@ -4886,6 +4901,29 @@ mod server_impl {
             assert!(!response.contains("\"tool_calls\""), "{response}");
             assert!(response.contains("finish_reason\":\"stop"), "{response}");
             assert_eq!(sse_content(&response), text);
+        }
+
+        /// A worker that streams one token and then drops its job without a final event.
+        fn vanish(job: Box<GenerateJob>) {
+            job.event_tx.send(StreamEvent::Token(i32::from(b'x'))).ok().unwrap();
+        }
+
+        fn hello(stream: bool) -> serde_json::Value {
+            serde_json::json!({"messages":[{"role":"user","content":"Hello"}],
+                "reasoning_effort":"none","stream":stream})
+        }
+
+        #[tokio::test]
+        async fn area4_closed_channel_is_an_http_error() {
+            let response = chat_over_http(hello(false), vanish).await;
+            assert!(response.starts_with("HTTP/1.1 5"), "{response}");
+        }
+
+        #[tokio::test]
+        async fn area4_closed_channel_sends_a_stream_error() {
+            let response = chat_over_http(hello(true), vanish).await;
+            assert!(response.contains("\"error\""), "{response}");
+            assert!(!response.contains("finish_reason\":\"stop"), "{response}");
         }
 
         #[tokio::test]
@@ -6399,6 +6437,27 @@ mod tests {
         let (out, reason, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &[], "stop");
         assert!(out.tool_calls.is_empty());
         assert_ne!(reason, "tool_calls");
+    }
+
+    #[test]
+    fn area4_truncated_second_call_keeps_length_finish_reason() {
+        let tok = byte_level_test_tokenizer();
+        let tools = weather_tools();
+        let text = "<tool_call><function=get_weather></function></tool_call><tool_call><function=get_weather><parameter=city>Lon";
+        let ids = tok.tokenize_segment(text, true);
+        let (out, reason, _) = run_token_stream_consumer(&tok, &ids, vec![], false, &tools, "length");
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(reason, "length");
+        assert!(token_stream_tool_call_errors(&tok, &ids, &tools, "length").is_empty());
+    }
+
+    #[test]
+    fn area4_call_left_open_when_the_model_stops_is_an_error() {
+        let tok = byte_level_test_tokenizer();
+        let text = "<tool_call><function=get_weather><parameter=city>Lon";
+        let ids = tok.tokenize_segment(text, true);
+        let errors = token_stream_tool_call_errors(&tok, &ids, &weather_tools(), "stop");
+        assert_eq!(errors.len(), 1, "{errors:?}");
     }
 
     #[test]

@@ -3,11 +3,11 @@
 Running a modern 35-billion-parameter language model fast enough for live, concurrent users on a single GPU (graphics processing unit, the chip that runs neural-network math in parallel) usually fails for two reasons: the Python serving stack spends milliseconds per step in host overhead, and generic GPU kernels (small programs that run directly on the GPU) leave memory bandwidth unused when mixing short interactive chats with long documents. Perence is a native inference server (the software that loads a trained model and turns prompts into streamed replies) written from scratch in Rust and CUDA (NVIDIA's GPU programming interface). It replaces heavy Python runtimes and general-purpose serving layers with a single compiled binary purpose-built for `Qwen4-35B-A3B-NVFP4` and its `DFlash2` drafter on NVIDIA Blackwell GPUs. It works by loading pre-packed 4-bit weights directly from NVMe storage (high-speed solid-state drives), batching concurrent requests in a lock-free Rust scheduler, running custom Blackwell kernels for attention and sparse experts, and guessing several future tokens at once through speculative decoding (drafting candidate words ahead of time and checking them in a single pass). Every request stays fast because the host scheduling loop takes under a microsecond (`69-655 ns` measured across `exp-032` to `exp-040`, or `0.0003%` of a decode step in `exp-032`), keeping the GPU `93.8%-97.5%` busy (`exp-033`, `exp-035`) instead of waiting on the CPU.
 
 <p align="center">
-  <!-- Logo concept swap: replace "monolith" with "prism" or "lanes" below (see assets/README.md) -->
+  <!-- Logo concept swap: replace "cart" with "monolith", "prism" or "lanes" below (see assets/README.md) -->
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/perence-monolith-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/perence-monolith-light.svg">
-    <img alt="Perence" src="assets/perence-monolith-light.svg" height="72">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/perence-cart-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/perence-cart-light.svg">
+    <img alt="Perence" src="assets/perence-cart-light.svg" height="72">
   </picture>
 </p>
 

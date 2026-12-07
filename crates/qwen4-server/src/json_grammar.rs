@@ -4,7 +4,8 @@
 //! designed for Perence's concurrent batched decode and speculative verification.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
@@ -12,6 +13,8 @@ const MAX_COMPILE_DEPTH: usize = 12;
 const MAX_COMPILE_NODES: usize = 2_048;
 const MAX_ACTIVE_BRANCHES: usize = 64;
 const MAX_TRAILING_WS_BYTES: usize = 2;
+/// Masks kept per vocabulary. A 248K-token mask is 31 KiB, so the cache holds at most ~16 MiB.
+const MAX_CACHED_MASKS: usize = 512;
 
 /// Number of 32-bit mask words required to cover `vocab_size` tokens.
 #[inline]
@@ -375,12 +378,12 @@ pub struct GrammarVocab {
     pub whitespace_ids: Vec<usize>,
     /// Precomputed bitmask of ALL vocabulary tokens `0..vocab_size` (used for unconstrained rows,
     /// so batching never drops any token from another request!).
-    pub all_tokens_mask: Vec<u32>,
+    pub all_tokens_mask: Arc<[u32]>,
     /// Every token except EOS: a structured request still inside `<think>` may not end before
     /// its answer.
-    pub non_eos_mask: Vec<u32>,
+    pub non_eos_mask: Arc<[u32]>,
     /// Precomputed bitmask allowing only EOS tokens (used once the root JSON value is complete).
-    pub eos_only_mask: Vec<u32>,
+    pub eos_only_mask: Arc<[u32]>,
     /// Precomputed candidate IDs starting with a valid JSON escape character (`"\/bfnrtu`).
     pub escape_candidates: Vec<usize>,
     /// Precomputed candidate IDs starting with an ASCII hex digit (`0-9a-fA-F`).
@@ -393,6 +396,8 @@ pub struct GrammarVocab {
     /// Fast first-byte bucket index (`first_byte -> token IDs`) for O(matching) restricted-string
     /// / enum / key masking without scanning all 248K vocabulary tokens.
     by_first_byte: Vec<Vec<usize>>,
+    /// Masks already built over this vocabulary, keyed by the exact grammar state.
+    mask_cache: MaskCache,
 }
 
 impl GrammarVocab {
@@ -531,14 +536,21 @@ impl GrammarVocab {
                 .zip(&eos_only_mask)
                 .map(|(&all, &eos)| all & !eos)
                 .collect(),
-            all_tokens_mask,
-            eos_only_mask,
+            all_tokens_mask: all_tokens_mask.into(),
+            eos_only_mask: eos_only_mask.into(),
             escape_candidates,
             hex_candidates,
             structural_candidates,
             string_boundary_candidates,
             by_first_byte,
+            mask_cache: MaskCache::default(),
         }
+    }
+
+    /// Number of grammar-state masks currently cached for this vocabulary.
+    #[cfg(test)]
+    fn cached_mask_count(&self) -> usize {
+        self.mask_cache.lock().len
     }
 
     /// Returns raw byte slice for `token_id`, empty if out of range.
@@ -644,7 +656,7 @@ enum Frame {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ObjPhase {
     StartOrEnd,
     ExpectKey,
@@ -652,14 +664,14 @@ enum ObjPhase {
     AfterValue,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ArrPhase {
     StartOrEnd,
     ExpectElem,
     AfterElem,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NumPhase {
     AfterMinus,
     LeadingZero,
@@ -1004,6 +1016,8 @@ impl JsonGrammarState {
 
     /// Tests whether a token's raw bytes are legal from the current state without mutating.
     pub fn allows_bytes(&self, _token_id: i32, bytes: &[u8], is_eos: bool) -> bool {
+        #[cfg(test)]
+        CANDIDATE_CHECKS.with(|n| n.set(n.get() + 1));
         if self.in_thinking {
             return !is_eos;
         }
@@ -1013,15 +1027,27 @@ impl JsonGrammarState {
         !bytes.is_empty() && self.step_bytes(bytes).is_some()
     }
 
-    /// Computes a packed 32-bit allowed-token bitmask over `vocab`.
-    pub fn build_token_mask(&self, vocab: &GrammarVocab) -> Vec<u32> {
+    /// Packed 32-bit allowed-token bitmask over `vocab`. A state seen before (another row with
+    /// the same schema position, a rolled-back draft, the next step of an unchanged prefix) is
+    /// served from `vocab`'s cache without re-checking any candidate token.
+    pub fn build_token_mask(&self, vocab: &GrammarVocab) -> Arc<[u32]> {
         if self.in_thinking {
-            return vocab.non_eos_mask.clone();
+            return Arc::clone(&vocab.non_eos_mask);
+        }
+        vocab
+            .mask_cache
+            .get_or_compute(self.trailing_ws_bytes, &self.branches, || self.compute_token_mask(vocab))
+    }
+
+    /// Computes the mask by checking candidate tokens against this state, without the cache.
+    fn compute_token_mask(&self, vocab: &GrammarVocab) -> Vec<u32> {
+        if self.in_thinking {
+            return vocab.non_eos_mask.to_vec();
         }
         // Complete with no further non-whitespace continuation possible: EOS, or whitespace that
         // still fits the trailing allowance.
         if self.branches.len() == 1 && self.branches[0].is_empty() {
-            let mut mask = vocab.eos_only_mask.clone();
+            let mut mask = vocab.eos_only_mask.to_vec();
             let remaining = MAX_TRAILING_WS_BYTES.saturating_sub(self.trailing_ws_bytes);
             for &id in &vocab.whitespace_ids {
                 if vocab.raw_pieces[id].len() <= remaining {
@@ -1058,7 +1084,7 @@ impl JsonGrammarState {
         // start, and each candidate is then checked against the whole state, so a token legal
         // in any branch stays legal.
         let mut mask = if self.is_complete() {
-            vocab.eos_only_mask.clone()
+            vocab.eos_only_mask.to_vec()
         } else {
             vec![0u32; vocab.mask_words]
         };
@@ -1132,7 +1158,7 @@ impl JsonGrammarState {
                 }
             }
             if mask.iter().all(|&w| w == 0) {
-                return vocab.eos_only_mask.clone();
+                return vocab.eos_only_mask.to_vec();
             }
         }
         mask
@@ -1720,6 +1746,327 @@ impl JsonGrammarState {
 
 /// Bounded cache of compiled [`SchemaNode`] trees keyed by exact serialized schema JSON bytes
 /// (zero hash-collision risk).
+/// Allowed-token masks already built over one vocabulary. Each entry stores the complete grammar
+/// state that produced it (every branch's full frame stack plus the trailing-whitespace count),
+/// and a lookup compares that state exactly, so two states sharing a 64-bit hash can never share
+/// a mask. Bounded to [`MAX_CACHED_MASKS`] entries; the least recently used entry is evicted.
+#[derive(Default)]
+struct MaskCache(Mutex<MaskCacheEntries>);
+
+#[derive(Default)]
+struct MaskCacheEntries {
+    by_hash: HashMap<u64, Vec<CachedMask>>,
+    len: usize,
+    clock: u64,
+}
+
+struct CachedMask {
+    trailing_ws_bytes: usize,
+    branches: Vec<Vec<Frame>>,
+    mask: Arc<[u32]>,
+    last_used: u64,
+}
+
+/// A clone is a different vocabulary instance, so it starts with an empty cache.
+impl Clone for MaskCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for MaskCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskCache").field("len", &self.lock().len).finish()
+    }
+}
+
+impl MaskCache {
+    /// Every entry is complete between operations, so a panic elsewhere cannot leave it torn.
+    fn lock(&self) -> std::sync::MutexGuard<'_, MaskCacheEntries> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the cached mask for this exact state, or computes it outside the lock and keeps it.
+    fn get_or_compute(
+        &self,
+        trailing_ws_bytes: usize,
+        branches: &[Vec<Frame>],
+        compute: impl FnOnce() -> Vec<u32>,
+    ) -> Arc<[u32]> {
+        let hash = state_hash(trailing_ws_bytes, branches);
+        if let Some(mask) = self.lock().touch(hash, trailing_ws_bytes, branches) {
+            return mask;
+        }
+        let mask: Arc<[u32]> = compute().into();
+        let mut entries = self.lock();
+        // Another thread may have built the same state meanwhile; keep the first copy.
+        if let Some(existing) = entries.touch(hash, trailing_ws_bytes, branches) {
+            return existing;
+        }
+        if entries.len == MAX_CACHED_MASKS {
+            entries.evict_least_recently_used();
+        }
+        entries.clock += 1;
+        let last_used = entries.clock;
+        entries.by_hash.entry(hash).or_default().push(CachedMask {
+            trailing_ws_bytes,
+            branches: branches.to_vec(),
+            mask: Arc::clone(&mask),
+            last_used,
+        });
+        entries.len += 1;
+        mask
+    }
+}
+
+impl MaskCacheEntries {
+    fn touch(&mut self, hash: u64, trailing_ws_bytes: usize, branches: &[Vec<Frame>]) -> Option<Arc<[u32]>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self
+            .by_hash
+            .get_mut(&hash)?
+            .iter_mut()
+            .find(|e| same_state((e.trailing_ws_bytes, &e.branches), (trailing_ws_bytes, branches)))?;
+        entry.last_used = clock;
+        Some(Arc::clone(&entry.mask))
+    }
+
+    fn evict_least_recently_used(&mut self) {
+        let Some((hash, index)) = self
+            .by_hash
+            .iter()
+            .flat_map(|(&h, bucket)| bucket.iter().enumerate().map(move |(i, e)| (e.last_used, h, i)))
+            .min()
+            .map(|(_, h, i)| (h, i))
+        else {
+            return;
+        };
+        let bucket = self.by_hash.get_mut(&hash).expect("bucket found by the scan above");
+        bucket.swap_remove(index);
+        if bucket.is_empty() {
+            self.by_hash.remove(&hash);
+        }
+        self.len -= 1;
+    }
+}
+
+/// Hash of a grammar state, consistent with [`same_state`]: equal states hash equally.
+/// Schema subtrees contribute only their shape, since [`same_state`] settles equality.
+fn state_hash(trailing_ws_bytes: usize, branches: &[Vec<Frame>]) -> u64 {
+    let mut h = DefaultHasher::new();
+    trailing_ws_bytes.hash(&mut h);
+    branches.len().hash(&mut h);
+    for stack in branches {
+        stack.len().hash(&mut h);
+        for frame in stack {
+            hash_frame(frame, &mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_frame(frame: &Frame, h: &mut DefaultHasher) {
+    std::mem::discriminant(frame).hash(h);
+    match frame {
+        Frame::Value(node) => hash_node(node, h),
+        Frame::Object { spec, seen, phase } => {
+            spec.properties.len().hash(h);
+            seen.hash(h);
+            phase.hash(h);
+        }
+        Frame::Array { spec, count, phase } => {
+            (spec.min_items, spec.max_items, count, phase).hash(h);
+        }
+        Frame::String {
+            is_key,
+            escaped,
+            unicode_left,
+            unicode_acc,
+            high_surrogate,
+            buf,
+            allowed,
+        } => {
+            (is_key, escaped, unicode_left, unicode_acc, high_surrogate, buf).hash(h);
+            allowed.as_ref().map(|a| a.len()).hash(h);
+        }
+        Frame::Number {
+            integer_only,
+            phase,
+            bounds,
+            text,
+        } => {
+            (integer_only, phase, bounds_bits(bounds), text).hash(h);
+        }
+        Frame::Literal { expected, pos } => (expected, pos).hash(h),
+        Frame::OneOf { alt } => alt.hash(h),
+    }
+}
+
+fn hash_node(node: &SchemaNode, h: &mut DefaultHasher) {
+    std::mem::discriminant(node).hash(h);
+    match node {
+        SchemaNode::Any | SchemaNode::Null | SchemaNode::Boolean | SchemaNode::Const(_) => {}
+        SchemaNode::Integer(bounds) | SchemaNode::Number(bounds) => bounds_bits(bounds).hash(h),
+        SchemaNode::String { enum_values } => enum_values.as_ref().map(|v| v.len()).hash(h),
+        SchemaNode::Enum(values) => values.len().hash(h),
+        SchemaNode::Array(spec) => (spec.min_items, spec.max_items).hash(h),
+        SchemaNode::Object(spec) => spec.properties.len().hash(h),
+        SchemaNode::Union(branches) | SchemaNode::OneOf(branches) => branches.len().hash(h),
+    }
+}
+
+/// Bounds compared by their exact bits, so `0.0` and `-0.0` never share an entry.
+fn bounds_bits(bounds: &Option<NumBounds>) -> Option<(Option<u64>, bool, Option<u64>, bool)> {
+    bounds.map(|b| (b.min.map(f64::to_bits), b.min_exclusive, b.max.map(f64::to_bits), b.max_exclusive))
+}
+
+/// Whether two `(trailing whitespace, branches)` pairs are the same grammar state. Shared schema
+/// `Arc`s match by pointer first; otherwise their contents are compared in full.
+fn same_state((ws_a, a): (usize, &[Vec<Frame>]), (ws_b, b): (usize, &[Vec<Frame>])) -> bool {
+    ws_a == ws_b
+        && a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.len() == y.len() && x.iter().zip(y).all(|(f, g)| same_frame(f, g))
+        })
+}
+
+fn same_frame(a: &Frame, b: &Frame) -> bool {
+    match (a, b) {
+        (Frame::Value(x), Frame::Value(y)) => same_node(x, y),
+        (
+            Frame::Object { spec, seen, phase },
+            Frame::Object {
+                spec: spec2,
+                seen: seen2,
+                phase: phase2,
+            },
+        ) => phase == phase2 && seen == seen2 && same_object(spec, spec2),
+        (
+            Frame::Array { spec, count, phase },
+            Frame::Array {
+                spec: spec2,
+                count: count2,
+                phase: phase2,
+            },
+        ) => count == count2 && phase == phase2 && same_array(spec, spec2),
+        (
+            Frame::String {
+                is_key,
+                escaped,
+                unicode_left,
+                unicode_acc,
+                high_surrogate,
+                buf,
+                allowed,
+            },
+            Frame::String {
+                is_key: is_key2,
+                escaped: escaped2,
+                unicode_left: unicode_left2,
+                unicode_acc: unicode_acc2,
+                high_surrogate: high_surrogate2,
+                buf: buf2,
+                allowed: allowed2,
+            },
+        ) => {
+            (is_key, escaped, unicode_left, unicode_acc, high_surrogate, buf)
+                == (is_key2, escaped2, unicode_left2, unicode_acc2, high_surrogate2, buf2)
+                && same_strings(allowed, allowed2)
+        }
+        (
+            Frame::Number {
+                integer_only,
+                phase,
+                bounds,
+                text,
+            },
+            Frame::Number {
+                integer_only: integer_only2,
+                phase: phase2,
+                bounds: bounds2,
+                text: text2,
+            },
+        ) => {
+            integer_only == integer_only2
+                && phase == phase2
+                && text == text2
+                && bounds_bits(bounds) == bounds_bits(bounds2)
+        }
+        (Frame::Literal { expected, pos }, Frame::Literal { expected: e2, pos: p2 }) => {
+            pos == p2 && expected == e2
+        }
+        (Frame::OneOf { alt }, Frame::OneOf { alt: alt2 }) => alt == alt2,
+        _ => false,
+    }
+}
+
+fn same_node(a: &SchemaNode, b: &SchemaNode) -> bool {
+    match (a, b) {
+        (SchemaNode::Any, SchemaNode::Any)
+        | (SchemaNode::Null, SchemaNode::Null)
+        | (SchemaNode::Boolean, SchemaNode::Boolean) => true,
+        (SchemaNode::Integer(x), SchemaNode::Integer(y)) | (SchemaNode::Number(x), SchemaNode::Number(y)) => {
+            bounds_bits(x) == bounds_bits(y)
+        }
+        (SchemaNode::String { enum_values: x }, SchemaNode::String { enum_values: y }) => same_strings(x, y),
+        (SchemaNode::Const(x), SchemaNode::Const(y)) => Arc::ptr_eq(x, y) || same_value(x, y),
+        (SchemaNode::Enum(x), SchemaNode::Enum(y)) => {
+            Arc::ptr_eq(x, y) || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(v, w)| same_value(v, w)))
+        }
+        (SchemaNode::Array(x), SchemaNode::Array(y)) => same_array(x, y),
+        (SchemaNode::Object(x), SchemaNode::Object(y)) => same_object(x, y),
+        (SchemaNode::Union(x), SchemaNode::Union(y)) | (SchemaNode::OneOf(x), SchemaNode::OneOf(y)) => {
+            Arc::ptr_eq(x, y) || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(m, n)| same_node(m, n)))
+        }
+        _ => false,
+    }
+}
+
+fn same_array(a: &Arc<ArraySpec>, b: &Arc<ArraySpec>) -> bool {
+    Arc::ptr_eq(a, b) || (a.min_items == b.min_items && a.max_items == b.max_items && same_node(&a.items, &b.items))
+}
+
+fn same_object(a: &Arc<ObjectSpec>, b: &Arc<ObjectSpec>) -> bool {
+    Arc::ptr_eq(a, b)
+        || (a.ordered_keys == b.ordered_keys
+            && a.required == b.required
+            && a.properties.len() == b.properties.len()
+            && a.properties
+                .iter()
+                .zip(&b.properties)
+                .all(|((k, x), (l, y))| k == l && same_node(x, y))
+            && match (&a.additional_properties, &b.additional_properties) {
+                (None, None) => true,
+                (Some(x), Some(y)) => same_node(x, y),
+                _ => false,
+            })
+}
+
+fn same_strings(a: &Option<Arc<Vec<String>>>, b: &Option<Arc<Vec<String>>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y) || x == y,
+        _ => false,
+    }
+}
+
+/// Constants match when they serialize identically, because the grammar matches a constant by
+/// exactly that text. Numbers compare by their printed form, keeping `1` and `1.0` (and `0.0` and
+/// `-0.0`) apart where `Value`'s own equality would not.
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.to_string() == y.to_string(),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(v, w)| same_value(v, w))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|((k, v), (l, w))| k == l && same_value(v, w))
+        }
+        _ => a == b,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct JsonGrammarCache {
     entries: HashMap<Vec<u8>, Arc<SchemaNode>>,
@@ -1746,6 +2093,13 @@ impl JsonGrammarCache {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+// Counts `allows_bytes` simulations on this thread, so tests can prove a mask was served
+// without re-checking any candidate.
+#[cfg(test)]
+thread_local! {
+    static CANDIDATE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1995,6 +2349,291 @@ mod tests {
         assert!(after.advance_bytes(1, b"</think>", false));
         let mask = if active { after.build_token_mask(&vocab) } else { vocab.all_tokens_mask.clone() };
         assert!(!mask_is_allowed(&mask, 2));
+    }
+
+    #[test]
+    fn area4_warm_mask_does_not_resimulate_the_same_candidates() {
+        let g = JsonGrammarState::new(SchemaNode::Boolean, false, None);
+        let vocab = GrammarVocab::build(vec!["true".into(), "false".into(), "x".into()], vec![]);
+        let cold = g.build_token_mask(&vocab);
+        CANDIDATE_CHECKS.with(|n| n.set(0));
+        assert_eq!(cold, g.build_token_mask(&vocab));
+        assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0);
+    }
+
+    /// Fragments that reach every grammar position the parity schemas below can produce:
+    /// keys, escapes and surrogates, numbers, literals, whitespace and multi-byte text.
+    fn parity_vocab() -> GrammarVocab {
+        let pieces = [
+            "<|im_end|>", "</think>", "{", "}", "[", "]", ":", ",", "\"", " ", "  ", "\n", "\\",
+            "\\\"", "\\u", "u", "00", "41", "6f", "d83d", "D83D", "de00", "DE00", "\\uD83D",
+            "\\uDE00", "a", "b", "c", "\"a", "\"b\"", "\"name\"", "\"tags\"", "\"kind\":",
+            "\"score\"", "\"ratio\"", "\"extra\"", "\"status\"", "name", "tags", "kind", "score",
+            "12", "\\\" x", "12\\\" x", "x", "-", "0", "1", "5", "9", "100", ".", "e", "E", "+",
+            "true", "false", "null", "tr", "fa", "nu", "ue", "\":", "\",", "\"}", "}}", "]}", "1,",
+            "é", "日",
+        ];
+        GrammarVocab::build(pieces.iter().map(|p| p.to_string()).collect(), vec![0])
+    }
+
+    fn parity_schemas() -> Vec<serde_json::Value> {
+        vec![
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": {"enum": ["ok", "12\" x", "a"]},
+                    "name": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+                    "score": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "ratio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+                },
+                "required": ["status", "score"],
+                "additionalProperties": {"type": "integer"}
+            }),
+            json!({"oneOf": [
+                {"type": "integer", "maximum": 10},
+                {"type": "number", "minimum": 5},
+                {"type": "object", "properties": {"kind": {"const": "a"}}, "required": ["kind"]},
+                {"type": "string", "enum": ["a", "b"]}
+            ]}),
+            json!({"anyOf": [
+                {"type": "string"},
+                {"type": "null"},
+                {"type": "array", "items": {"type": "boolean"}, "minItems": 1}
+            ]}),
+            json!({}),
+            json!({
+                "$defs": {"Leaf": {"type": "object", "properties": {
+                    "kind": {"const": "a"}, "score": {"type": ["integer", "null"]}
+                }, "additionalProperties": false}},
+                "type": "array",
+                "items": {"$ref": "#/$defs/Leaf"},
+                "maxItems": 2
+            }),
+        ]
+    }
+
+    /// Deterministic linear congruential generator, so every walk is reproducible.
+    fn lcg(seed: &mut u64) -> usize {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as usize
+    }
+
+    #[test]
+    fn cached_masks_are_bit_identical_to_fresh_masks_through_walks_and_rollback() {
+        let vocab = parity_vocab();
+        let mut seed = 0x5eed_u64;
+        for schema in parity_schemas() {
+            let compiled = SchemaNode::from_json_schema(&schema);
+            for start_in_thinking in [false, true] {
+                for _walk in 0..8 {
+                    let mut state = JsonGrammarState::new(compiled.clone(), start_in_thinking, Some(1));
+                    let mut history = vec![state.clone()];
+                    for _step in 0..48 {
+                        let fresh = state.compute_token_mask(&vocab);
+                        assert_eq!(&*state.build_token_mask(&vocab), fresh.as_slice(), "{schema}");
+                        let allowed: Vec<usize> =
+                            (0..vocab.vocab_size).filter(|&id| mask_is_allowed(&fresh, id)).collect();
+                        assert!(!allowed.is_empty(), "{schema}: a live state allows no token");
+                        let id = allowed[lcg(&mut seed) % allowed.len()];
+                        if vocab.eos_ids.contains(&id) {
+                            break;
+                        }
+                        // `</think>` ends thinking, so prefer it once in a while to reach the answer.
+                        let id = if state.is_in_thinking() && lcg(&mut seed).is_multiple_of(3) { 1 } else { id };
+                        assert!(state.advance_bytes(id as i32, &vocab.raw_pieces[id], false), "{schema}");
+                        history.push(state.clone());
+                        if lcg(&mut seed).is_multiple_of(7) {
+                            state = history[lcg(&mut seed) % history.len()].clone();
+                        }
+                    }
+                    // Revisited and rolled-back states are served from the cache unchanged.
+                    for earlier in &history {
+                        assert_eq!(
+                            &*earlier.build_token_mask(&vocab),
+                            earlier.compute_token_mask(&vocab).as_slice(),
+                            "{schema}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(vocab.cached_mask_count() <= MAX_CACHED_MASKS);
+    }
+
+    #[test]
+    fn mask_cache_key_matches_exactly_the_states_that_are_equal() {
+        // Every answer-phase state the parity walks reach, including escapes, surrogate halves,
+        // number prefixes, `oneOf` tags, seen keys and trailing whitespace.
+        let vocab = parity_vocab();
+        let mut seed = 0xc0ffee_u64;
+        let mut states: Vec<JsonGrammarState> = Vec::new();
+        for schema in parity_schemas() {
+            let compiled = SchemaNode::from_json_schema(&schema);
+            for _walk in 0..12 {
+                let mut state = JsonGrammarState::new(compiled.clone(), false, None);
+                for _step in 0..32 {
+                    states.push(state.clone());
+                    let mask = state.compute_token_mask(&vocab);
+                    let allowed: Vec<usize> = (1..vocab.vocab_size).filter(|&id| mask_is_allowed(&mask, id)).collect();
+                    if allowed.is_empty() {
+                        break;
+                    }
+                    let id = allowed[lcg(&mut seed) % allowed.len()];
+                    assert!(state.advance_bytes(id as i32, &vocab.raw_pieces[id], false));
+                }
+            }
+        }
+        let mut distinct: Vec<&JsonGrammarState> = Vec::new();
+        for state in &states {
+            if !distinct.contains(&state) {
+                distinct.push(state);
+            }
+        }
+        assert!(distinct.len() > 200, "walks reached only {} distinct states", distinct.len());
+        let key = |g: &JsonGrammarState| (g.trailing_ws_bytes, g.branches.clone());
+        for (i, a) in distinct.iter().enumerate() {
+            for b in &distinct[i..] {
+                let (ka, kb) = (key(a), key(b));
+                let equal = same_state((ka.0, &ka.1), (kb.0, &kb.1));
+                assert_eq!(equal, ka == kb, "key comparison disagrees with state equality");
+                if equal {
+                    assert_eq!(state_hash(ka.0, &ka.1), state_hash(kb.0, &kb.1));
+                }
+            }
+        }
+        // Equal states built separately (fresh `Arc`s for allowed keys and literals) still match.
+        for state in &states {
+            let twin = distinct.iter().find(|d| **d == state).unwrap();
+            let (ka, kb) = (key(state), key(twin));
+            assert!(same_state((ka.0, &ka.1), (kb.0, &kb.1)));
+            assert_eq!(state_hash(ka.0, &ka.1), state_hash(kb.0, &kb.1));
+        }
+    }
+
+    #[test]
+    fn mask_cache_key_separates_frames_that_differ_in_any_single_field() {
+        // A key string frame: `(escaped, unicode_left, unicode_acc, high_surrogate)`, text so far
+        // and allowed keys.
+        let string = |is_key, (escaped, unicode_left, unicode_acc, high_surrogate), buf: &[u8], allowed: Option<&str>| {
+            Frame::String {
+                is_key,
+                escaped,
+                unicode_left,
+                unicode_acc,
+                high_surrogate,
+                buf: buf.to_vec(),
+                allowed: allowed.map(|a| Arc::new(vec![a.to_string()])),
+            }
+        };
+        let plain = (false, 0, 0, None);
+        let base = string(true, plain, b"", Some("ab"));
+        let bounds = |min: f64| {
+            Some(NumBounds { min: Some(min), min_exclusive: false, max: None, max_exclusive: false })
+        };
+        let object = |additional: Option<SchemaNode>| {
+            Arc::new(ObjectSpec {
+                properties: BTreeMap::new(),
+                ordered_keys: Vec::new(),
+                required: Vec::new(),
+                additional_properties: additional,
+            })
+        };
+        let array = |max_items| Arc::new(ArraySpec { items: SchemaNode::Null, min_items: 0, max_items });
+        let literal = |text: &[u8], pos| Frame::Literal { expected: Arc::from(text), pos };
+        let number = |integer_only, bounds, text: &[u8]| Frame::Number {
+            integer_only,
+            phase: NumPhase::IntDigits,
+            bounds,
+            text: text.to_vec(),
+        };
+        let pairs: Vec<(Frame, Frame)> = vec![
+            (Frame::OneOf { alt: 0 }, Frame::OneOf { alt: 1 }),
+            (literal(b"true", 2), literal(b"null", 2)),
+            (literal(b"true", 2), literal(b"true", 3)),
+            (string(false, plain, b"", Some("ab")), base.clone()),
+            (string(true, (true, 0, 0, None), b"", Some("ab")), base.clone()),
+            (string(true, (false, 2, 0, None), b"", Some("ab")), base.clone()),
+            (string(true, (false, 2, 0xD8, None), b"", Some("ab")), string(true, (false, 2, 0, None), b"", Some("ab"))),
+            (string(true, (false, 0, 0, Some(0xD83D)), b"", Some("ab")), base.clone()),
+            (string(true, plain, b"a", Some("ab")), base.clone()),
+            (string(true, plain, b"", Some("ac")), base.clone()),
+            (string(true, plain, b"", None), base.clone()),
+            (number(true, bounds(0.0), b"1"), number(true, bounds(-0.0), b"1")),
+            (number(true, None, b""), number(false, None, b"")),
+            (number(true, bounds(0.0), b"1"), number(true, bounds(0.0), b"12")),
+            (
+                Frame::Object { spec: object(None), seen: vec!["a".into()], phase: ObjPhase::AfterValue },
+                Frame::Object { spec: object(None), seen: vec!["b".into()], phase: ObjPhase::AfterValue },
+            ),
+            (
+                Frame::Object { spec: object(None), seen: Vec::new(), phase: ObjPhase::ExpectKey },
+                Frame::Object { spec: object(Some(SchemaNode::Any)), seen: Vec::new(), phase: ObjPhase::ExpectKey },
+            ),
+            (
+                Frame::Array { spec: array(Some(1)), count: 0, phase: ArrPhase::ExpectElem },
+                Frame::Array { spec: array(Some(2)), count: 0, phase: ArrPhase::ExpectElem },
+            ),
+            (
+                Frame::Array { spec: array(None), count: 0, phase: ArrPhase::AfterElem },
+                Frame::Array { spec: array(None), count: 1, phase: ArrPhase::AfterElem },
+            ),
+            (
+                Frame::Value(SchemaNode::Const(Arc::new(json!(0.0)))),
+                Frame::Value(SchemaNode::Const(Arc::new(json!(-0.0)))),
+            ),
+            (
+                Frame::Value(SchemaNode::Const(Arc::new(json!({"a": [1]})))),
+                Frame::Value(SchemaNode::Const(Arc::new(json!({"a": [1.0]})))),
+            ),
+            (
+                Frame::Value(SchemaNode::Enum(Arc::new(vec![json!(1)]))),
+                Frame::Value(SchemaNode::Enum(Arc::new(vec![json!(1.0)]))),
+            ),
+            (
+                Frame::Value(SchemaNode::Union(Arc::new(vec![SchemaNode::Null]))),
+                Frame::Value(SchemaNode::OneOf(Arc::new(vec![SchemaNode::Null]))),
+            ),
+            (Frame::Value(SchemaNode::Integer(None)), Frame::Value(SchemaNode::Number(None))),
+        ];
+        let stacks = |f: &Frame| vec![vec![Frame::Value(SchemaNode::Null), f.clone()]];
+        for (a, b) in &pairs {
+            let (sa, sb) = (stacks(a), stacks(b));
+            assert!(!same_state((0, &sa), (0, &sb)), "{a:?} and {b:?} must not share a mask");
+            // Rebuilt copies of the same frame, with their own `Arc`s, still share one.
+            for f in [a, b] {
+                let rebuilt = vec![vec![Frame::Value(SchemaNode::Null), f.clone()]];
+                assert!(same_state((0, &stacks(f)), (0, &rebuilt)));
+                assert_eq!(state_hash(0, &stacks(f)), state_hash(0, &rebuilt));
+            }
+        }
+        let sa = stacks(&pairs[0].0);
+        assert!(!same_state((0, &sa), (1, &sa)), "trailing whitespace is part of the state");
+    }
+
+    #[test]
+    fn mask_cache_evicts_the_least_recently_used_state_beyond_its_bound() {
+        let vocab = parity_vocab();
+        let schema = SchemaNode::from_json_schema(&json!({"type": "integer", "minimum": 0}));
+        let states: Vec<JsonGrammarState> = (0..MAX_CACHED_MASKS + 64)
+            .map(|n| {
+                let mut g = JsonGrammarState::new(schema.clone(), false, None);
+                assert!(g.advance_bytes(0, (n + 1).to_string().as_bytes(), false));
+                g
+            })
+            .collect();
+        for g in &states {
+            let _ = g.build_token_mask(&vocab);
+            assert!(vocab.cached_mask_count() <= MAX_CACHED_MASKS);
+        }
+        assert_eq!(vocab.cached_mask_count(), MAX_CACHED_MASKS);
+        CANDIDATE_CHECKS.with(|n| n.set(0));
+        let _ = states.last().unwrap().build_token_mask(&vocab);
+        assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0, "the newest state must still be cached");
+        let _ = states[0].build_token_mask(&vocab);
+        assert!(CANDIDATE_CHECKS.with(|n| n.get()) > 0, "the oldest state must have been evicted");
+        // A cloned vocabulary starts with its own empty cache.
+        assert_eq!(vocab.clone().cached_mask_count(), 0);
     }
 
     #[test]

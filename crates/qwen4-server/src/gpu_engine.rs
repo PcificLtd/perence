@@ -32523,7 +32523,7 @@ mod cuda_engine {
         /// allocation and CUDA pageable staging-buffer synchronization).
         fn upload_grammar_masks(
             &mut self,
-            row_masks: &[Vec<u32>],
+            row_masks: &[Arc<[u32]>],
             stream: *mut c_void,
         ) -> Result<(u64, usize)> {
             let b = row_masks.len();
@@ -32548,7 +32548,7 @@ mod cuda_engine {
             let dst = &mut pinned.as_mut_slice()[..byte_len];
             let mut off = 0usize;
             for m in row_masks {
-                for &w in m {
+                for &w in m.iter() {
                     dst[off..off + 4].copy_from_slice(&w.to_le_bytes());
                     off += 4;
                 }
@@ -34184,7 +34184,7 @@ mod cuda_engine {
                         // (which take ~20-32 ms on the device) right before launching Stage 2 (LmHeadVerify).
                         if g == 2 && has_active_grammar {
                             let vocab = Arc::clone(&self.grammar_vocab);
-                            let mut row_masks: Vec<Vec<u32>> = vec![Vec::new(); c * k];
+                            let mut row_masks: Vec<Arc<[u32]>> = vec![Arc::clone(&vocab.all_tokens_mask); c * k];
                             let d_stride = k - 1;
                             for (ci, r) in rows.iter().enumerate() {
                                 let base_g = slot_grammars.get(r.slot).and_then(Option::as_ref);
@@ -34199,12 +34199,8 @@ mod cuda_engine {
                                         if sim.advance_bytes(dtok, raw, is_eos) {
                                             row_masks[ci * k + j + 1] = sim.build_token_mask(&vocab);
                                         } else {
-                                            row_masks[ci * k + j + 1] = vocab.eos_only_mask.clone();
+                                            row_masks[ci * k + j + 1] = Arc::clone(&vocab.eos_only_mask);
                                         }
-                                    }
-                                } else {
-                                    for j in 0..k {
-                                        row_masks[ci * k + j] = vocab.all_tokens_mask.clone();
                                     }
                                 }
                             }
@@ -34589,12 +34585,12 @@ mod cuda_engine {
             // whenever any row has a JSON grammar (pre-top-32 GPU masking!); its `[C, nvb, 32]`
             // partials are merged on the GPU the same way.
             let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
-            let row_masks: Option<Vec<Vec<u32>>> = has_active_grammar.then(|| {
+            let row_masks: Option<Vec<Arc<[u32]>>> = has_active_grammar.then(|| {
                 let vocab = &self.grammar_vocab;
                 rows.iter()
                     .map(|r| match slot_grammars.get(r.slot).and_then(Option::as_ref) {
                         Some(g) => g.build_token_mask(vocab),
-                        None => vocab.all_tokens_mask.clone(),
+                        None => Arc::clone(&vocab.all_tokens_mask),
                     })
                     .collect()
             });
@@ -34652,7 +34648,7 @@ mod cuda_engine {
                     let cands = concurrent_topk_readback_row(rb, i);
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                    let mask_ref = row_masks.as_ref().map(|m| m[i].as_slice());
+                    let mask_ref = row_masks.as_ref().map(|m| &*m[i]);
                     next[i] = sample_from_topk_candidates_masked(
                         sampler,
                         &cands,
@@ -34818,7 +34814,7 @@ mod cuda_engine {
             rows: &[DecodeRow<'_>],
             samplers: &mut [Option<TokenSampler>],
             full_rows: &[usize],
-            masks: Option<&[Vec<u32>]>,
+            masks: Option<&[Arc<[u32]>]>,
             next: &mut [i32],
         ) -> Result<()> {
             let x_f32 = self.scratch.x_in.device_ptr();
@@ -34844,7 +34840,7 @@ mod cuda_engine {
                         &mut self.host_logits[i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE],
                         row.sampling,
                         row.generated,
-                        masks.map(|m| m[r].as_slice()),
+                        masks.map(|m| &*m[r]),
                     );
                 }
             }

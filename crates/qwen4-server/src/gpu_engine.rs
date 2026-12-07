@@ -2300,6 +2300,28 @@ impl SlotSpecTracker {
     }
 }
 
+/// Advances per-slot speculative acceptance trackers for a plain decode step, skipping any slot
+/// in `forced_plain_slots` (spec-eligible slots folded into a unified plain pass only because
+/// another slot had a hard or KV-page veto). Skipped slots preserve their Schmitt stay-band state
+/// (`last_was_spec`) and do not accumulate `plain_ticks_unprobed`, while `LowAcceptance` and
+/// vetoed slots still count down their cooldowns normally.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn record_plain_tick_trackers(
+    trackers: &mut [SlotSpecTracker],
+    slots: impl IntoIterator<Item = usize>,
+    forced_plain_slots: &[usize],
+    unified_memory: bool,
+) {
+    for slot in slots {
+        if forced_plain_slots.contains(&slot) {
+            continue;
+        }
+        if let Some(tr) = trackers.get_mut(slot) {
+            tr.record_plain_tick_for_hw(unified_memory);
+        }
+    }
+}
+
 /// Pure ECU-adaptive speculative admission decision for one slot at concurrency `active_c` and
 /// verify width `k`. Ensures:
 /// 1. Slots in active cooldown stay plain.
@@ -4552,7 +4574,7 @@ pub(crate) fn sample_from_topk_candidates_forbid_ids(
     let filtered: Vec<(i32, f32)> = cands
         .iter()
         .copied()
-        .filter(|&(id, _)| id < 0 || !forbidden.contains(&(id as usize)))
+        .filter(|&(id, _)| id >= 0 && !forbidden.contains(&(id as usize)))
         .collect();
     if filtered.is_empty() {
         return None;
@@ -4996,6 +5018,11 @@ pub(crate) trait ConcurrentSlotBackend {
     fn record_split_spec_tick(&mut self) {}
     /// Telemetry hook called when a slot fails KV page reservation for speculation.
     fn record_spec_kv_veto(&mut self) {}
+    /// Marks spec-eligible slots that are forced into the upcoming unified plain pass only
+    /// because another slot had a hard or KV-page veto. Backends with per-slot speculative
+    /// trackers skip `record_plain_tick_for_hw` for these slots on that plain pass so their
+    /// Schmitt stay-band state and unprobed-tick counters are not corrupted. Default: no-op.
+    fn set_forced_plain_slots(&mut self, _slots: &[usize]) {}
     /// One speculative step over `rows`: `1..=spec_lookahead()` accepted tokens per row, in
     /// order. Defaults to [`Self::decode_step`] (one token per row).
     fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
@@ -5081,7 +5108,13 @@ pub(crate) fn spec_rows_need_grammar_masks(
 /// Returns `(row_index, verify_row_in_x_in)` for every thinking-grammar slot whose unmasked
 /// speculative verify emitted an EOS token as its final (not-yet-consumed) token. Because
 /// `spec_rows_need_grammar_masks` guarantees no draft of a thinking slot is EOS or `</think>`,
-/// only the final bonus/correction token can be EOS and it has not entered KV/SSM/PLE state yet.
+/// only the final bonus or rejected-draft correction token can be EOS and it has not entered
+/// KV/SSM/PLE state yet. Resampling from full logits with EOS forbidden (`p(x | x != EOS)`) is
+/// exact conditional sampling on a bonus token; on the negligible edge case where a rejected
+/// draft's residual correction (`norm(max(0, p - q))`) drew EOS (near-zero probability inside
+/// `<think>`), it resamples that single unconsumed token from `p(x | x != EOS)` without
+/// subtracting `q`, preventing premature termination before `</think>` + JSON while keeping
+/// KV/SSM/grammar state aligned.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn spec_thinking_eos_rows(
     slots: &[usize],
@@ -5723,9 +5756,10 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
 
 /// One iteration-level decode step over every live slot. With a speculative backend each slot
 /// first reserves `K` KV rows ahead (evicting one LRU pinned prefix when the pool is short) and
-/// emits `1..=K` tokens (stopping at the first EOS, `max_tokens` or the context limit); a slot
-/// that still cannot reserve them decodes one token in a separate plain step while every other
-/// slot keeps speculating, instead of the whole batch dropping to one token per slot.
+/// emits `1..=K` tokens (stopping at the first EOS, `max_tokens` or the context limit). If any
+/// slot fails `reserve_ahead` or hits a hard plain veto, every ready slot folds into one unified
+/// plain pass (`split_spec_ticks == 0`) instead of paying for two 40-layer forward passes, while
+/// spec-eligible slots are marked forced-plain so their per-slot hysteresis state is preserved.
 #[cfg(any(feature = "cuda", test))]
 fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     backend: &mut B,
@@ -5750,7 +5784,9 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
             plain_slots.push(slot);
         }
     }
+    let has_kv_veto = k > 0 && !plain_slots.is_empty();
     let mut spec_slots = Vec::new();
+    let mut forced_plain_slots = Vec::new();
     if k > 0 && !kv_ready_slots.is_empty() {
         let kv_rows: Vec<DecodeRow<'_>> = kv_ready_slots
             .iter()
@@ -5782,16 +5818,21 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
                 hard_plain_slots.push(kv_ready_slots[idx]);
             }
         }
-        if !hard_plain_slots.is_empty() {
+        if has_kv_veto || !hard_plain_slots.is_empty() {
             // Never split a tick into TWO 40-layer forward passes when any slot has a hard plain
-            // veto (e.g., RingCoverage, Sampling, BatchBounds): route every ready slot into one
-            // unified plain pass without flipping `sched.last_tick_was_spec`, so eligible slots
-            // stay inside their hysteresis band and resume speculating once the hard veto clears.
+            // veto (e.g., RingCoverage, Sampling, BatchBounds) or a KV-page reserve_ahead veto:
+            // route every ready slot into one unified plain pass without flipping
+            // `sched.last_tick_was_spec`, and mark spec-eligible slots as forced-plain so their
+            // per-slot trackers preserve Schmitt stay-band hysteresis and do not count unprobed
+            // plain ticks while `low_acc_slots` continue counting down cooldown normally.
             for idx in part.spec_indices {
-                plain_slots.push(kv_ready_slots[idx]);
+                let slot = kv_ready_slots[idx];
+                forced_plain_slots.push(slot);
+                plain_slots.push(slot);
             }
             plain_slots.extend(low_acc_slots);
             plain_slots.extend(hard_plain_slots);
+            plain_slots.sort_unstable();
         } else {
             let spec_mode = choose_tick_spec_mode(
                 part.spec_indices.len(),
@@ -5813,7 +5854,7 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
                 spec_slots.extend(low_acc_slots);
             }
         }
-    } else {
+    } else if !has_kv_veto {
         spec_slots = kv_ready_slots;
     }
     if k > 0 && !plain_slots.is_empty() {
@@ -5827,7 +5868,9 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
     }
     if !plain_slots.is_empty() {
         backend.record_plain_decode_step(plain_slots.len());
+        backend.set_forced_plain_slots(&forced_plain_slots);
         concurrent_decode_group(backend, sched, live, &plain_slots, 1);
+        backend.set_forced_plain_slots(&[]);
     }
 }
 
@@ -6075,6 +6118,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
                     (bg.job.on_done)(Err(err));
                     interactive_blocked = false;
+                    if pending_long_prompt_count(&pending) == 0 {
+                        prefill_burst_active = false;
+                    }
                 }
             }
         }
@@ -6138,6 +6184,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     sched.record_chunked_prefill_chunk(false);
                     bg_decode_cooldown = 0;
                     interactive_blocked = false;
+                    if pending_long_prompt_count(&pending) == 0 {
+                        prefill_burst_active = false;
+                    }
                     retire_single_stream_copy(backend, bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr));
                     finalize_admitted_slot(
                         backend,
@@ -6150,6 +6199,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 }
                 Err(err) => {
                     bg_decode_cooldown = 0;
+                    if pending_long_prompt_count(&pending) == 0 {
+                        prefill_burst_active = false;
+                    }
                     let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
                     retire_single_stream_copy(backend, zdr);
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
@@ -10256,6 +10308,7 @@ pub(crate) struct SpecGraphCache<G> {
     graphs: Vec<(ConcurrentSpecGraphKey, G, u64)>,
     warm: std::collections::HashSet<ConcurrentSpecGraphKey>,
     failed: std::collections::HashSet<ConcurrentSpecGraphKey>,
+    stage2_failed: std::collections::HashSet<ConcurrentSpecGraphKey>,
     tick: u64,
 }
 
@@ -10266,6 +10319,7 @@ impl<G> Default for SpecGraphCache<G> {
             graphs: Vec::new(),
             warm: std::collections::HashSet::new(),
             failed: std::collections::HashSet::new(),
+            stage2_failed: std::collections::HashSet::new(),
             tick: 0,
         }
     }
@@ -10323,6 +10377,17 @@ impl<G> SpecGraphCache<G> {
         self.graphs.retain(|e| e.0 != key);
     }
 
+    /// Marks only stage 2 (`LmHeadVerify`) failed for `key` while preserving any already-captured
+    /// stages (`0, 1, 3`) in `self.graphs` so those stages keep replaying and only stage 2 stays
+    /// eager.
+    pub(crate) fn mark_stage2_failed(&mut self, key: ConcurrentSpecGraphKey) {
+        self.stage2_failed.insert(key);
+    }
+
+    pub(crate) fn is_stage2_failed(&self, key: ConcurrentSpecGraphKey) -> bool {
+        self.stage2_failed.contains(&key)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.graphs.len()
@@ -10351,6 +10416,7 @@ pub(crate) fn plan_spec_stage_exec(
     has_cached_stage: bool,
     masked_round: bool,
     capture_ok: bool,
+    stage2_failed: bool,
 ) -> SpecStageExec {
     if stage == 2 && masked_round {
         return SpecStageExec::MaskedEager;
@@ -10359,14 +10425,14 @@ pub(crate) fn plan_spec_stage_exec(
         SpecGraphAction::Replay => {
             if has_cached_stage {
                 SpecStageExec::Replay
-            } else if stage == 2 && capture_ok {
+            } else if stage == 2 && capture_ok && !stage2_failed {
                 SpecStageExec::Capture
             } else {
                 SpecStageExec::Eager
             }
         }
         SpecGraphAction::Capture => {
-            if capture_ok {
+            if capture_ok && !(stage == 2 && stage2_failed) {
                 SpecStageExec::Capture
             } else {
                 SpecStageExec::Eager
@@ -30217,6 +30283,9 @@ mod cuda_engine {
         slot_drafts: Vec<Option<SlotDraftState>>,
         /// Per-slot hard-constrained JSON Schema grammar state (all concurrent slots).
         slot_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>>,
+        /// Spec-eligible slots forced into the upcoming unified plain pass by another slot's hard
+        /// or KV-page veto; drained at the start of `decode_step`.
+        forced_plain_slots: Vec<usize>,
         /// Optional inter-tick control callback (services `/v1/prewarm` without draining active slots).
         on_control: Option<&'a mut dyn FnMut(&mut LiveQwen4Engine)>,
     }
@@ -30749,7 +30818,13 @@ mod cuda_engine {
             self.engine.concurrent_spec_stats.record_veto(SpecRowVeto::KvPages);
         }
 
+        fn set_forced_plain_slots(&mut self, slots: &[usize]) {
+            self.forced_plain_slots.clear();
+            self.forced_plain_slots.extend_from_slice(slots);
+        }
+
         fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            let forced_plain = std::mem::take(&mut self.forced_plain_slots);
             let pool = self
                 .pool
                 .as_deref_mut()
@@ -30764,11 +30839,12 @@ mod cuda_engine {
                     })
             });
             if let Some(spec) = pool.spec.as_mut() {
-                for r in rows {
-                    if let Some(tr) = spec.slot_spec_trackers.get_mut(r.slot) {
-                        tr.record_plain_tick_for_hw(unified);
-                    }
-                }
+                super::record_plain_tick_trackers(
+                    &mut spec.slot_spec_trackers,
+                    rows.iter().map(|r| r.slot),
+                    &forced_plain,
+                    unified,
+                );
             }
             let t_step = std::time::Instant::now();
             let res = self.engine.decode_concurrent_step(
@@ -33299,6 +33375,7 @@ mod cuda_engine {
                 samplers: (0..slots).map(|_| None).collect(),
                 slot_drafts: (0..slots).map(|_| None).collect(),
                 slot_grammars: (0..slots).map(|_| None).collect(),
+                forced_plain_slots: Vec::new(),
                 on_control: Some(&mut on_control),
             };
             run_concurrent_batch_with(&mut backend, scheduler, initial_jobs, poll_new_jobs);
@@ -35779,12 +35856,14 @@ mod cuda_engine {
                             _ => None,
                         };
                         let has_cached_stage = replay.is_some_and(|gr| gr.stages[g].is_some());
+                        let stage2_failed = spec.spec_graphs.is_stage2_failed(graph_key);
                         match plan_spec_stage_exec(
                             action,
                             g,
                             has_cached_stage,
                             verify_grammar_mask.is_some(),
                             capture_ok,
+                            stage2_failed,
                         ) {
                             SpecStageExec::MaskedEager => {
                                 // Stage 2 with an active grammar runs eagerly with the fresh
@@ -35821,16 +35900,22 @@ mod cuda_engine {
                                         hc_state = next;
                                     }
                                     (launched, graph) => {
+                                        let partial_stage2 = action == SpecGraphAction::Replay && g == 2;
                                         warn!(
                                             c,
                                             k,
                                             stage = g,
                                             capture = ?launched.err(),
                                             instantiate = ?graph.err(),
-                                            "concurrent speculative graph capture failed; shape stays eager"
+                                            "{}",
+                                            if partial_stage2 {
+                                                "concurrent speculative stage-2 graph capture failed; stage 2 stays eager while stages 0/1/3 stay cached"
+                                            } else {
+                                                "concurrent speculative graph capture failed; shape stays eager"
+                                            }
                                         );
                                         capture_ok = false;
-                                        if action == SpecGraphAction::Replay && g == 2 {
+                                        if partial_stage2 {
                                             stage2_capture_failed = true;
                                         }
                                         hc_state = self.launch_spec_graph_stage(
@@ -35869,9 +35954,10 @@ mod cuda_engine {
                         if let Some(g2) = completed_stage2 {
                             if let Some(entry) = spec.spec_graphs.get_mut(graph_key) {
                                 entry.stages[2] = Some(g2);
+                                self.wave3c.concurrent_spec_graph_captures += 1;
                             }
                         } else if stage2_capture_failed {
-                            spec.spec_graphs.mark_failed(graph_key);
+                            spec.spec_graphs.mark_stage2_failed(graph_key);
                         }
                     }
                     self.wave3c.concurrent_spec_graph_hits += 1;
@@ -35879,7 +35965,9 @@ mod cuda_engine {
                 SpecGraphAction::Capture => {
                     if let Some(spec) = pool.spec.as_mut() {
                         let present = std::array::from_fn(|i| captured[i].is_some());
-                        if capture_ok && spec_round_capture_complete(present, has_active_grammar) {
+                        let stage2_optional =
+                            has_active_grammar || spec.spec_graphs.is_stage2_failed(graph_key);
+                        if capture_ok && spec_round_capture_complete(present, stage2_optional) {
                             self.wave3c.concurrent_spec_graph_captures += 1;
                             let evicted = spec
                                 .spec_graphs
@@ -35932,8 +36020,11 @@ mod cuda_engine {
             }
             if !has_active_grammar {
                 // Unmasked verify guard: if a thinking-grammar slot's final (unconsumed) bonus or
-                // correction token happens to be EOS, resample that single row from `scratch.x_in`
-                // with EOS forbidden so KV/SSM/grammar state never desyncs and EOS never terminates
+                // rejected-draft correction token happens to be EOS, resample that single row from
+                // `scratch.x_in` under `p(x | x != EOS)` (exact on a bonus token; on the negligible
+                // edge case of a rejected draft whose residual `norm(max(0, p - q))` drew EOS
+                // despite near-zero thinking EOS probability, replaces that single token without
+                // subtracting `q`) so KV/SSM/grammar state stays aligned and EOS never terminates
                 // before `</think>` + JSON.
                 let eos_rows = super::spec_thinking_eos_rows(
                     &slots,
@@ -49400,6 +49491,9 @@ mod tests {
         auto_role: Option<Vec<i32>>,
         /// `(tenant, run)` deletions the next admission must apply to automatic prefix pins.
         deleted_runs: Vec<(String, String)>,
+        /// When wrapped by a speculative backend (`k > 0`), `reserve_ahead` may have already
+        /// allocated lookahead pages ahead of `kv_len.div_ceil(16)` before a unified plain pass.
+        allow_reserved_ahead: bool,
     }
 
     impl Wave2cBackend {
@@ -49419,6 +49513,7 @@ mod tests {
                 prefill_shared: Vec::new(),
                 auto_role: None,
                 deleted_runs: Vec::new(),
+                allow_reserved_ahead: false,
             }
         }
 
@@ -49490,7 +49585,14 @@ mod tests {
                 let (job, prompt_len) = self.slot_job[&r.slot];
                 // KV rows = prompt + generated (the fed token is the last generated one).
                 assert_eq!(r.kv_len, prompt_len + r.generated.len());
-                assert_eq!(r.page_table.len(), r.kv_len.div_ceil(16), "page growth at 16-token boundaries");
+                if self.allow_reserved_ahead {
+                    assert!(
+                        r.page_table.len() >= r.kv_len.div_ceil(16),
+                        "reserved-ahead page table must cover kv_len"
+                    );
+                } else {
+                    assert_eq!(r.page_table.len(), r.kv_len.div_ceil(16), "page growth at 16-token boundaries");
+                }
                 assert_eq!(r.rope_pos as usize, r.kv_len - 1);
                 assert_eq!(r.history.len(), r.kv_len);
                 assert_eq!(r.history.last(), Some(&r.token));
@@ -55820,18 +55922,18 @@ mod tests {
         // Every subsequent masked round replays stages 0, 1, and 3.
         assert_eq!(pick(&mut cache), SpecGraphAction::Replay);
         assert_eq!(
-            plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, true, true),
+            plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, true, true, false),
             SpecStageExec::MaskedEager
         );
         // First unmasked round replays 0/1/3 and captures stage 2 to complete the entry.
         assert_eq!(pick(&mut cache), SpecGraphAction::Replay);
         assert_eq!(
-            plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, false, true),
+            plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, false, true, false),
             SpecStageExec::Capture
         );
         cache.get_mut(key).expect("cached")[2] = Some(2);
         assert_eq!(
-            plan_spec_stage_exec(SpecGraphAction::Replay, 2, true, false, true),
+            plan_spec_stage_exec(SpecGraphAction::Replay, 2, true, false, true, false),
             SpecStageExec::Replay
         );
         // A real recording error still keeps the shape eager.
@@ -55847,7 +55949,7 @@ mod tests {
         // Warm masked round captures stages 0, 1, and 3 immediately.
         assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Capture);
         assert_eq!(
-            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true)),
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true, false)),
             [SpecStageExec::Capture, SpecStageExec::Capture, SpecStageExec::MaskedEager, SpecStageExec::Capture]
         );
         assert!(spec_round_capture_complete([true, true, false, true], true));
@@ -58372,8 +58474,10 @@ mod tests {
 
     impl W7MixedBackend {
         fn new(spec_n: usize) -> Self {
+            let mut inner = Wave2cBackend::new();
+            inner.allow_reserved_ahead = spec_n > 0;
             Self {
-                inner: Wave2cBackend::new(),
+                inner,
                 spec_n,
                 spec_rows: Vec::new(),
                 plain_rows: Vec::new(),
@@ -58448,18 +58552,22 @@ mod tests {
     }
 
     #[test]
-    fn w7e_one_short_slot_falls_back_alone_while_the_rest_keep_speculating() {
+    fn w7e_one_short_slot_falls_back_to_unified_plain_pass_without_kv_oom() {
         let log = Wave2cLogRef::default();
         let mut be = W7MixedBackend::new(3);
         // 13 pages: job 1 (166-token prompt, 11 pages) decodes its first tick alone; job 2
         // (8 tokens) is then admitted into 1 of the 2 free pages. On the next tick job 1's K = 8
-        // look-ahead takes the last page and job 2 cannot reserve its own.
+        // look-ahead takes the last page and job 2 cannot reserve its own, so both slots fold into
+        // one unified plain pass instead of splitting into two 40-layer forward passes.
         let mut sched = wave2c_scheduler(4, 13);
         let jobs = vec![wave2c_job(1, 166, 7, None, None, &log), wave2c_job(2, 8, 4, None, None, &log)];
         run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
-        assert_eq!(be.spec_rows[..2], [vec![0], vec![0]], "slot 0 kept speculating");
-        assert_eq!(be.plain_rows[0], vec![1], "only slot 1 fell back to one token");
-        assert_eq!(sched.spec_fallback_ticks(), 1);
+        assert_eq!(be.spec_rows[0], vec![0], "slot 0 speculated alone before job 2 arrived");
+        assert!(
+            be.plain_rows.iter().any(|r| r == &[0, 1]),
+            "KV-page reserve_ahead veto folds both live slots into a unified plain pass"
+        );
+        assert!(sched.spec_fallback_ticks() >= 1);
         for (id, n) in [(1, 7), (2, 4)] {
             let s = wave2c_done(&log, id);
             assert_eq!((s.completion_tokens, s.finish_reason), (n, "length"), "job {id}");
@@ -60920,6 +61028,23 @@ mod tests {
             sample_from_topk_candidates_forbid_ids(&mut sampler, &cands, &greedy, &[], &eos_ids),
             Some(42)
         );
+        // Negative sentinel IDs are filtered out consistently with sample_from_topk_candidates_masked.
+        let with_neg = [(-1i32, 100.0f32), (151645, 10.0), (42, 5.0)];
+        assert_eq!(
+            sample_from_topk_candidates_forbid_ids(&mut sampler, &with_neg, &greedy, &[], &eos_ids),
+            Some(42)
+        );
+        let only_neg_and_eos = [(-1i32, 100.0f32), (151645, 10.0)];
+        assert_eq!(
+            sample_from_topk_candidates_forbid_ids(
+                &mut sampler,
+                &only_neg_and_eos,
+                &greedy,
+                &[],
+                &eos_ids,
+            ),
+            None
+        );
         // Degenerate case: all candidates are EOS -> returns None to trigger full-logits fallback.
         let all_eos = [(151645i32, 10.0f32), (151643, 9.0)];
         assert_eq!(
@@ -61001,7 +61126,7 @@ mod tests {
             "a warm masked shape must capture stages 0/1/3 immediately instead of staying eager forever"
         );
         assert_eq!(
-            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true)),
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true, false)),
             [SpecStageExec::Capture, SpecStageExec::Capture, SpecStageExec::MaskedEager, SpecStageExec::Capture]
         );
         assert!(spec_round_capture_complete([true, true, false, true], true));
@@ -61012,14 +61137,28 @@ mod tests {
         assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
         let cached = *cache.get(key).expect("cached");
         assert_eq!(
-            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Replay, g, cached[g].is_some(), true, true)),
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
+                SpecGraphAction::Replay,
+                g,
+                cached[g].is_some(),
+                true,
+                true,
+                cache.is_stage2_failed(key),
+            )),
             [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::MaskedEager, SpecStageExec::Replay]
         );
 
         // 4th round (first unmasked round): replays 0/1/3 and captures stage 2 to complete the entry.
         assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
         assert_eq!(
-            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Replay, g, cached[g].is_some(), false, true)),
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
+                SpecGraphAction::Replay,
+                g,
+                cached[g].is_some(),
+                false,
+                true,
+                cache.is_stage2_failed(key),
+            )),
             [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Capture, SpecStageExec::Replay]
         );
         cache.get_mut(key).expect("cached")[2] = Some(2);
@@ -61027,7 +61166,14 @@ mod tests {
         // 5th round (unmasked): replays all 4 stages.
         let full = cache.get(key).expect("cached");
         assert_eq!(
-            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Replay, g, full[g].is_some(), false, true)),
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
+                SpecGraphAction::Replay,
+                g,
+                full[g].is_some(),
+                false,
+                true,
+                cache.is_stage2_failed(key),
+            )),
             [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Replay]
         );
 
@@ -61291,5 +61437,451 @@ mod tests {
             "tick A spec -> tick B unified plain (no split) -> tick C resumes spec inside 50% stay band"
         );
         assert_eq!(log.lock().unwrap().done.len(), 4);
+    }
+
+    #[test]
+    fn f7_lone_long_arrival_immediately_after_burst_finish_obeys_protective_cadence() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend { ms_per_tick: 40.0, ..Default::default() };
+        let ticks = backend.ticks.clone();
+        let mut sched = ConcurrentScheduler::new(
+            &SlotCapacityPlan { slots: 8, kv_pages: 8192, kv_bytes: 0, ssm_slot_bytes: 0, ssm_bytes: 0 },
+            KvCacheDType::FP8E4M3,
+            2048,
+        )
+        .expect("scheduler");
+        // Burst: 2 short decoders + 2 long prompts (4096 each). Job 4 finishes its final 2048-token
+        // chunk on tick T (decode tick 6); job 5 arrives on tick T+1 (ticks == 6) with zero idle
+        // ticks between the burst finishing and the lone arrival.
+        let jobs = vec![
+            wave2c_job(1, 16, 80, None, None, &log),
+            wave2c_job(2, 16, 80, None, None, &log),
+            wave2c_job(3, 4096, 80, None, None, &log),
+            wave2c_job(4, 4096, 80, None, None, &log),
+        ];
+        let mut lone_next_tick = Some(wave2c_job(5, 4096, 2, None, None, &log));
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || {
+            if ticks.get() >= 6 {
+                lone_next_tick.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(log.lock().unwrap().done.len(), 5);
+        // Confirm job 5's first chunk happened on the very next tick after job 4's last chunk.
+        let job4_last_chunk = backend
+            .work
+            .iter()
+            .rposition(|w| w.0 == 4 && w.1 == "chunk")
+            .expect("job 4 chunk");
+        let job5_first_chunk = backend
+            .work
+            .iter()
+            .position(|w| w.0 == 5 && w.1 == "chunk")
+            .expect("job 5 chunk");
+        let decodes_between_burst_end_and_lone = backend.work[job4_last_chunk + 1..job5_first_chunk]
+            .iter()
+            .filter(|w| w.1 == "decode")
+            .count();
+        assert_eq!(
+            decodes_between_burst_end_and_lone, 1,
+            "job 5 must arrive on tick T+1 immediately after job 4 finished on tick T"
+        );
+        // Job 5 must NOT inherit burst_mode: must run protective (128, 20) cadence.
+        let lone_chunks: Vec<_> = backend
+            .work
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.0 == 5 && w.1 == "chunk")
+            .collect();
+        let (first, second) = (lone_chunks[0].0, lone_chunks[1].0);
+        let ticks_between = backend.work[first + 1..second]
+            .iter()
+            .filter(|w| w.1 == "decode")
+            .count();
+        assert_eq!((lone_chunks[0].1.2, ticks_between), (128, 20));
+    }
+
+    #[test]
+    fn f14_kv_page_reserve_ahead_veto_runs_unified_plain_pass_without_split() {
+        struct KvVetoBackend {
+            split_ticks: usize,
+            kv_vetoes: usize,
+            forced_plain_slots: Vec<usize>,
+            observed_forced_plain: Vec<Vec<usize>>,
+            passes: Vec<(&'static str, Vec<usize>)>,
+        }
+        impl ConcurrentSlotBackend for KvVetoBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn spec_lookahead(&self) -> usize {
+                DFLASH2_BLOCK_SIZE
+            }
+            fn record_split_spec_tick(&mut self) {
+                self.split_ticks += 1;
+            }
+            fn record_spec_kv_veto(&mut self) {
+                self.kv_vetoes += 1;
+            }
+            fn set_forced_plain_slots(&mut self, slots: &[usize]) {
+                self.forced_plain_slots.clear();
+                self.forced_plain_slots.extend_from_slice(slots);
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                let forced = std::mem::take(&mut self.forced_plain_slots);
+                self.observed_forced_plain.push(forced);
+                self.passes.push(("plain", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![11; rows.len()])
+            }
+            fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+                self.passes.push(("spec", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![vec![12, 13, 14]; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+
+        let log = Wave2cLogRef::default();
+        let mut backend = KvVetoBackend {
+            split_ticks: 0,
+            kv_vetoes: 0,
+            forced_plain_slots: Vec::new(),
+            observed_forced_plain: Vec::new(),
+            passes: Vec::new(),
+        };
+        // 13 pages: job 1 (166 prompt tokens -> 11 pages) decodes tick 1 alone; job 2 (8 prompt
+        // tokens -> 1 page) admits on tick 2; job 1's K=8 reserve_ahead takes the 13th page and
+        // job 2 fails reserve_ahead (KV-page veto). Both slots must fold into one unified plain
+        // pass with zero split_spec_ticks and slot 0 marked forced-plain.
+        let mut sched = wave2c_scheduler(4, 13);
+        let jobs = vec![
+            wave2c_job(1, 166, 7, None, None, &log),
+            wave2c_job(2, 8, 4, None, None, &log),
+        ];
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+
+        assert!(backend.kv_vetoes >= 1, "expected at least one KV-page reserve_ahead veto");
+        assert_eq!(
+            backend.split_ticks, 0,
+            "KV-page reserve_ahead veto must never split a tick into two forward passes (passes: {:?})",
+            backend.passes
+        );
+        assert!(
+            backend
+                .passes
+                .iter()
+                .any(|(kind, slots)| *kind == "plain" && slots == &[0, 1]),
+            "expected a unified 2-slot plain pass on the KV-page veto tick, got {:?}",
+            backend.passes
+        );
+        assert!(
+            backend.observed_forced_plain.iter().any(|forced| forced == &[0]),
+            "spec-eligible kv_ready slot 0 must be marked forced-plain on the KV-page veto tick, got {:?}",
+            backend.observed_forced_plain
+        );
+        assert_eq!(log.lock().unwrap().done.len(), 2);
+    }
+
+    #[test]
+    fn f9_stage2_capture_failure_preserves_cached_stages_0_1_3_and_counts_completion() {
+        let mut cache = SpecGraphCache::<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>::default();
+        let key = concurrent_spec_graph_key(16, 4, true, true, 1);
+        // Warmup -> masked capture caches stages 0, 1, 3 with stage 2 missing.
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Capture);
+        cache.insert(key, [Some(0), Some(1), None, Some(3)]);
+
+        // First unmasked round attempts stage 2 capture, which fails -> mark_stage2_failed only!
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
+        let cached = *cache.get(key).expect("partial entry cached");
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
+                SpecGraphAction::Replay,
+                g,
+                cached[g].is_some(),
+                false,
+                true,
+                cache.is_stage2_failed(key),
+            )),
+            [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Capture, SpecStageExec::Replay]
+        );
+        cache.mark_stage2_failed(key);
+        assert!(cache.is_stage2_failed(key));
+
+        // Subsequent unmasked rounds keep replaying stages 0, 1, 3 and run stage 2 Eager (no retry).
+        assert_eq!(
+            cache.action(key, true, true, false),
+            SpecGraphAction::Replay,
+            "stage-2 failure must keep the shape in Replay mode for stages 0/1/3"
+        );
+        let still_cached = *cache.get(key).expect("stages 0/1/3 must stay cached");
+        assert_eq!(still_cached, [Some(0), Some(1), None, Some(3)]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
+                SpecGraphAction::Replay,
+                g,
+                still_cached[g].is_some(),
+                false,
+                true,
+                cache.is_stage2_failed(key),
+            )),
+            [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Eager, SpecStageExec::Replay]
+        );
+        // Subsequent masked rounds also keep replaying stages 0, 1, 3 with MaskedEager stage 2.
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(
+                SpecGraphAction::Replay,
+                g,
+                still_cached[g].is_some(),
+                true,
+                true,
+                cache.is_stage2_failed(key),
+            )),
+            [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::MaskedEager, SpecStageExec::Replay]
+        );
+
+        let src = include_str!("gpu_engine.rs");
+        let start = src.find("fn decode_concurrent_spec_step(").expect("spec step");
+        let body = &src[start..start + src[start..].find("fn decode_concurrent_step(").expect("end")];
+        let replay_arm = &body[body.find("SpecGraphAction::Replay => {").expect("replay arm")..];
+        let replay_arm = &replay_arm[..replay_arm.find("SpecGraphAction::Capture => {").expect("capture arm")];
+        assert!(
+            !replay_arm.contains("mark_failed(graph_key)"),
+            "stage-2 failure on an already-captured partial entry must NOT destroy stages 0/1/3 via mark_failed"
+        );
+        assert!(
+            replay_arm.contains("mark_stage2_failed(graph_key)"),
+            "stage-2 failure must isolate failure via mark_stage2_failed"
+        );
+        assert!(
+            replay_arm.contains("concurrent_spec_graph_captures += 1"),
+            "completing stage 2 into an existing partial entry must increment concurrent_spec_graph_captures"
+        );
+    }
+
+    #[test]
+    fn f14_forced_plain_preserves_slot_tracker_hysteresis_and_ticks_low_acc_cooldown() {
+        use crate::adaptive_ecu::{BlackwellCostModel, OnlineStepTimers};
+
+        // Setup: UMA timers with breakeven e* = 2.0 (stay band [1.8, 2.2]).
+        // Slot 0 & 1: proven spec slots inside the stay band (ema_emit = 2.0, last_was_spec = true).
+        // Slot 2: LowAcceptance slot in cooldown (cooldown = SLOT_SPEC_COOLDOWN_TICKS_UMA).
+        // Slot 3: hard veto (RingCoverage) for 50 ticks (> 48 unprobed-tick threshold), then clears.
+        struct TrackerForcedPlainBackend {
+            timers: OnlineStepTimers,
+            model: BlackwellCostModel,
+            trackers: Vec<SlotSpecTracker>,
+            forced_plain_slots: Vec<usize>,
+            hard_veto_ticks_left: usize,
+            split_ticks: usize,
+            passes: Vec<(&'static str, Vec<usize>)>,
+            stay_band_eligible_after_veto: Option<bool>,
+            stay_band_last_was_spec_after_50_forced: Option<bool>,
+            stay_band_unprobed_after_50_forced: Option<u32>,
+            stay_band_probe_pending_after_50_forced: Option<bool>,
+            low_acc_cooldown_after_50_forced: Option<u32>,
+            low_acc_probe_pending_after_50_forced: Option<bool>,
+        }
+        impl ConcurrentSlotBackend for TrackerForcedPlainBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn spec_lookahead(&self) -> usize {
+                4
+            }
+            fn record_split_spec_tick(&mut self) {
+                self.split_ticks += 1;
+            }
+            fn set_forced_plain_slots(&mut self, slots: &[usize]) {
+                self.forced_plain_slots.clear();
+                self.forced_plain_slots.extend_from_slice(slots);
+            }
+            fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], _k: usize) -> ConcurrentSpecPartition {
+                if rows.len() < 4 {
+                    return ConcurrentSpecPartition {
+                        spec_indices: (0..rows.len()).collect(),
+                        plain_vetoes: Vec::new(),
+                    };
+                }
+                let mut part = ConcurrentSpecPartition::default();
+                let hard_veto_now = self.hard_veto_ticks_left > 0;
+                if hard_veto_now {
+                    self.hard_veto_ticks_left -= 1;
+                } else if self.stay_band_eligible_after_veto.is_none() {
+                    let tr0 = &self.trackers[rows[0].slot];
+                    let tr2 = &self.trackers[rows[2].slot];
+                    self.stay_band_last_was_spec_after_50_forced = Some(tr0.last_was_spec);
+                    self.stay_band_unprobed_after_50_forced = Some(tr0.plain_ticks_unprobed);
+                    self.stay_band_probe_pending_after_50_forced = Some(tr0.probe_pending);
+                    self.stay_band_eligible_after_veto = Some(ecu_slot_allow_spec(
+                        tr0,
+                        4,
+                        4,
+                        false,
+                        true,
+                        &self.timers,
+                        &self.model,
+                    ));
+                    self.low_acc_cooldown_after_50_forced = Some(tr2.cooldown);
+                    self.low_acc_probe_pending_after_50_forced = Some(tr2.probe_pending);
+                }
+                for (i, r) in rows.iter().enumerate() {
+                    if i == 3 && hard_veto_now {
+                        part.plain_vetoes.push((i, SpecRowVeto::RingCoverage));
+                        continue;
+                    }
+                    let allow = ecu_slot_allow_spec(
+                        &self.trackers[r.slot],
+                        rows.len(),
+                        4,
+                        false,
+                        true,
+                        &self.timers,
+                        &self.model,
+                    );
+                    if allow {
+                        part.spec_indices.push(i);
+                    } else {
+                        part.plain_vetoes.push((i, SpecRowVeto::LowAcceptance));
+                    }
+                }
+                part
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                let forced = std::mem::take(&mut self.forced_plain_slots);
+                record_plain_tick_trackers(
+                    &mut self.trackers,
+                    rows.iter().map(|r| r.slot),
+                    &forced,
+                    true,
+                );
+                self.passes.push(("plain", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![11; rows.len()])
+            }
+            fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+                self.passes.push(("spec", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![vec![12, 13]; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+
+        let mut timers = OnlineStepTimers::default();
+        for _ in 0..8 {
+            timers.record_plain_step(4, 10.0);
+            timers.record_verify_round_k(4, 4, 20.0);
+        }
+        let model = BlackwellCostModel::from_profile(&qwen4_core::HardwareProfile::gb10_spark(), 8);
+        // Verify breakeven is ~2.0 so ema_emit = 2.0 sits strictly inside the [1.8, 2.2] stay band.
+        let stay_band_tr = SlotSpecTracker {
+            ema_emit: 2.0,
+            rounds: 6,
+            cooldown: 0,
+            last_was_spec: true,
+            probe_pending: false,
+            plain_ticks_unprobed: 0,
+        };
+        assert!(ecu_slot_allow_spec(&stay_band_tr, 4, 4, false, true, &timers, &model));
+        let mut flipped = stay_band_tr;
+        flipped.last_was_spec = false;
+        assert!(
+            !ecu_slot_allow_spec(&flipped, 4, 4, false, true, &timers, &model),
+            "if forced plain flips last_was_spec=false, a 2.0 stay-band slot loses spec eligibility"
+        );
+        let low_acc_tr = SlotSpecTracker {
+            ema_emit: 1.2,
+            rounds: 6,
+            cooldown: SLOT_SPEC_COOLDOWN_TICKS_UMA,
+            last_was_spec: false,
+            probe_pending: false,
+            plain_ticks_unprobed: 0,
+        };
+        let mut backend = TrackerForcedPlainBackend {
+            timers,
+            model,
+            trackers: vec![stay_band_tr, stay_band_tr, low_acc_tr, stay_band_tr],
+            forced_plain_slots: Vec::new(),
+            hard_veto_ticks_left: SLOT_SPEC_COOLDOWN_TICKS_UMA as usize + 2,
+            split_ticks: 0,
+            passes: Vec::new(),
+            stay_band_eligible_after_veto: None,
+            stay_band_last_was_spec_after_50_forced: None,
+            stay_band_unprobed_after_50_forced: None,
+            stay_band_probe_pending_after_50_forced: None,
+            low_acc_cooldown_after_50_forced: None,
+            low_acc_probe_pending_after_50_forced: None,
+        };
+        let log = Wave2cLogRef::default();
+        let mut sched = wave2c_scheduler(4, 2048);
+        let jobs = (1..=4).map(|id| wave2c_job(id, 16, 65, None, None, &log)).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+
+        assert_eq!(backend.split_ticks, 0);
+        // (a) Stay-band slot kept last_was_spec == true and stayed spec-eligible once veto cleared.
+        assert_eq!(backend.stay_band_last_was_spec_after_50_forced, Some(true));
+        assert_eq!(backend.stay_band_eligible_after_veto, Some(true));
+        // (b) Forced-plain healthy slot never incremented plain_ticks_unprobed or armed probe_pending.
+        assert_eq!(backend.stay_band_unprobed_after_50_forced, Some(0));
+        assert_eq!(backend.stay_band_probe_pending_after_50_forced, Some(false));
+        // (c) LowAcceptance slot STILL counted down its 48-tick cooldown and armed probe_pending.
+        assert_eq!(backend.low_acc_cooldown_after_50_forced, Some(0));
+        assert_eq!(backend.low_acc_probe_pending_after_50_forced, Some(true));
+        // Tick immediately after the 50 forced-plain ticks resumed a unified spec pass!
+        let full_passes: Vec<_> = backend
+            .passes
+            .iter()
+            .filter(|(_, slots)| slots.len() == 4)
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert_eq!(
+            full_passes[SLOT_SPEC_COOLDOWN_TICKS_UMA as usize + 2],
+            "spec",
+            "batch must immediately resume speculating once the hard veto clears"
+        );
     }
 }

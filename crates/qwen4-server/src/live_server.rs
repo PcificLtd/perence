@@ -5359,8 +5359,13 @@ mod server_impl {
 
         fn chat_request(headers: &str, body: &serde_json::Value) -> String {
             let body = body.to_string();
+            let conn = if headers.to_ascii_lowercase().contains("connection:") {
+                ""
+            } else {
+                "Connection: close\r\n"
+            };
             format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{conn}{headers}Content-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         }
@@ -5599,6 +5604,7 @@ mod server_impl {
             let mut client = TcpStream::connect(addr).await.unwrap();
             let body = serde_json::json!({
                 "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "none",
                 "stream": false
             })
             .to_string();

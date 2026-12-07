@@ -6151,6 +6151,7 @@ pub struct EngineSessionCaches {
     checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore,
     vision: qwen4_cache::ttl_session_cache::VisionCacheStore,
     session_patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
+    draft_ring_purges: std::sync::Arc<Dflash2RingPurgeQueue>,
     weights_fingerprint: u64,
 }
 
@@ -6172,8 +6173,14 @@ impl EngineSessionCaches {
             session_patterns: std::sync::Arc::new(std::sync::Mutex::new(
                 qwen4_cache::SessionPatternStore::default(),
             )),
+            draft_ring_purges: std::sync::Arc::default(),
             weights_fingerprint,
         })
+    }
+
+    /// Shared queue of deleted runs whose DFlash2 ring snapshots the GPU worker must purge.
+    pub fn draft_ring_purges(&self) -> std::sync::Arc<Dflash2RingPurgeQueue> {
+        std::sync::Arc::clone(&self.draft_ring_purges)
     }
 
     /// Shared handle to the RAM-only session pattern store (dedicated lock so decode hot paths
@@ -6346,12 +6353,14 @@ impl EngineSessionCaches {
     }
 
     /// Removes every plaintext checkpoint and RAM-only session pattern ring of
-    /// `(tenant_id, run_id)`; returns how many checkpoints were removed.
+    /// `(tenant_id, run_id)` and queues its DFlash2 ring snapshots for the GPU worker to purge;
+    /// returns how many checkpoints were removed.
     pub fn evict_run(
         &mut self,
         tenant_id: &str,
         run_id: &str,
     ) -> Result<usize, qwen4_cache::ttl_session_cache::SessionCacheError> {
+        self.draft_ring_purges.push(tenant_id, run_id);
         {
             let mut patterns = self
                 .session_patterns
@@ -9885,30 +9894,239 @@ impl Dflash2Coverage {
     }
 }
 
-/// Exact token prefix a ring snapshot was taken at: `(len, FNV-1a of the token bytes)`.
+/// Exact prefix a ring snapshot was taken at: its length and a SHA-256 over every token, its
+/// M-RoPE position and the raw hash of any image starting there (the same digest the plaintext
+/// checkpoint store keys by). Two prompts that render the same placeholder tokens for different
+/// images, or the same tokens at different positions, get different keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Dflash2RingKey {
     pub len: usize,
-    pub hash: u64,
+    pub digest: [u8; 32],
 }
 
 impl Dflash2RingKey {
+    /// Text-only prefix: positions `(i, i, i)`, no images.
     pub fn new(tokens: &[i32]) -> Self {
-        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        Self {
-            len: tokens.len(),
-            hash: qwen4_cache::fnv1a64_bytes(&bytes),
+        Self::for_prefix(tokens, &[], &[]).expect("a text-only prefix is always well formed")
+    }
+
+    /// Prefix `tokens` with `(position, raw image SHA-256)` pairs and per-token M-RoPE positions
+    /// (empty for text-only). Image hashes at or past `tokens.len()` and positions past it are
+    /// ignored, so a turn-boundary prefix shorter than the prompt keys on its own rows. `None`
+    /// when the inputs are malformed (then nothing is stored or restored).
+    pub fn for_prefix(
+        tokens: &[i32],
+        image_hashes: &[(usize, [u8; 32])],
+        mrope_positions: &[[i32; 3]],
+    ) -> Option<Self> {
+        let n = tokens.len();
+        let images: Vec<(usize, [u8; 32])> =
+            image_hashes.iter().filter(|(pos, _)| *pos < n).copied().collect();
+        let mrope = &mrope_positions[..n.min(mrope_positions.len())];
+        let key = qwen4_cache::ttl_session_cache::PrefixKeyInput {
+            tenant_salt: b"perence.dflash2.ring",
+            weights_fingerprint: 0,
+            token_ids: tokens,
+            image_hashes: &images,
+            mrope_positions: mrope,
         }
+        .key()
+        .ok()?;
+        Some(Self {
+            len: n,
+            digest: key.0,
+        })
+    }
+}
+
+/// Who owns a ring snapshot. It bounds who may restore the snapshot (only a request restoring
+/// a checkpoint of the same scope) and which deletion or expiry purges it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Dflash2RingScope {
+    /// Beside a baked L1 tool state, which every request of that tool shares; never expires.
+    ToolBank,
+    /// Beside a tenant's static system prefix state.
+    StaticPrefix { tenant: Option<String> },
+    /// Beside one run's L2 session checkpoint.
+    Session { tenant: Option<String>, run: String },
+}
+
+impl Dflash2RingScope {
+    pub fn owner_tenant(&self) -> Option<&str> {
+        match self {
+            Self::ToolBank => None,
+            Self::StaticPrefix { tenant } | Self::Session { tenant, .. } => tenant.as_deref(),
+        }
+    }
+
+    pub fn owner_run(&self) -> Option<&str> {
+        match self {
+            Self::Session { run, .. } => Some(run),
+            Self::ToolBank | Self::StaticPrefix { .. } => None,
+        }
+    }
+
+    /// `true` for the session scope of `(tenant_id, run_id)` as `DELETE /v1/cache/run` names it
+    /// (an empty tenant id names a tenant-less run, as in [`EngineSessionCaches::evict_run`]).
+    pub fn is_run(&self, tenant_id: &str, run_id: &str) -> bool {
+        matches!(self, Self::Session { tenant, run }
+            if run == run_id && tenant.as_deref().unwrap_or("") == tenant_id)
+    }
+}
+
+/// Validated identity of a ring snapshot: the exact prefix and its owner. A lookup hits only on
+/// an entry equal in both.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Dflash2RingId {
+    pub key: Dflash2RingKey,
+    pub scope: Dflash2RingScope,
+}
+
+/// Ring identity beside a baked L1 tool state of text prompt `tokens`.
+pub fn dflash2_tool_bank_ring_id(tokens: &[i32]) -> Dflash2RingId {
+    Dflash2RingId {
+        key: Dflash2RingKey::new(tokens),
+        scope: Dflash2RingScope::ToolBank,
+    }
+}
+
+/// Ring identity beside the static system prefix `tokens` of `tenant` (a leading text block).
+pub fn dflash2_static_prefix_ring_id(tenant: Option<&str>, tokens: &[i32]) -> Dflash2RingId {
+    Dflash2RingId {
+        key: Dflash2RingKey::new(tokens),
+        scope: Dflash2RingScope::StaticPrefix {
+            tenant: tenant.map(str::to_owned),
+        },
+    }
+}
+
+/// Ring identity beside the L2 session checkpoint of `tokens` (with its images and positions)
+/// for the run of `contract`. `None` without a run or with malformed inputs.
+pub fn dflash2_session_ring_id(
+    contract: &crate::tool_routing::RequestContract,
+    tokens: &[i32],
+    image_hashes: &[(usize, [u8; 32])],
+    mrope_positions: &[[i32; 3]],
+) -> Option<Dflash2RingId> {
+    Some(Dflash2RingId {
+        key: Dflash2RingKey::for_prefix(tokens, image_hashes, mrope_positions)?,
+        scope: Dflash2RingScope::Session {
+            tenant: contract.tenant_id.clone(),
+            run: contract.run_id.clone()?,
+        },
+    })
+}
+
+/// One ring snapshot write: what it is, whether it may ever be copied to host RAM, and when it
+/// must be gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dflash2RingWrite {
+    pub id: Dflash2RingId,
+    pub allow_host_spill: bool,
+    pub expires_at: Option<std::time::Instant>,
+}
+
+/// The ring snapshot write beside an L2 session checkpoint, or `None` when none may be stored:
+/// a blind run (its state exists only encrypted under the client key, so a shared plaintext
+/// draft ring may not outlive the request), ZDR, a zero TTL, or no run. A blind or ZDR request
+/// rebuilds its ring from the live request instead.
+pub fn dflash2_session_ring_write(
+    contract: &crate::tool_routing::RequestContract,
+    blind: bool,
+    tokens: &[i32],
+    image_hashes: &[(usize, [u8; 32])],
+    mrope_positions: &[[i32; 3]],
+    now: std::time::Instant,
+) -> Option<Dflash2RingWrite> {
+    if blind || contract.zdr || contract.cache_ttl_secs == 0 {
+        return None;
+    }
+    Some(Dflash2RingWrite {
+        id: dflash2_session_ring_id(contract, tokens, image_hashes, mrope_positions)?,
+        allow_host_spill: true,
+        expires_at: Some(now + std::time::Duration::from_secs(contract.cache_ttl_secs)),
+    })
+}
+
+/// A stored ring snapshot's metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dflash2RingEntry {
+    pub id: Dflash2RingId,
+    pub coverage: Dflash2Coverage,
+    /// The owner's own decision: whether this snapshot may ever be copied to host RAM.
+    pub allow_host_spill: bool,
+    pub expires_at: Option<std::time::Instant>,
+}
+
+impl Dflash2RingEntry {
+    pub fn is_expired(&self, now: std::time::Instant) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
+/// `true` when the snapshot `displaced` by a new write may be copied to host RAM: only when its
+/// own owner allowed host spill and it has not expired. The incoming writer's permission never
+/// decides the fate of another owner's data.
+pub fn dflash2_may_spill_displaced(
+    displaced: &Dflash2RingEntry,
+    incoming: &Dflash2RingWrite,
+    now: std::time::Instant,
+) -> bool {
+    displaced.allow_host_spill && displaced.id != incoming.id && !displaced.is_expired(now)
+}
+
+/// Bytes of one ring row (one position of one layer's K or V).
+pub const DFLASH2_RING_ROW_BYTES: usize = DFLASH2_RING_KV_LAYER_BYTES / DFLASH2_SLIDING_WINDOW;
+
+/// How a ring snapshot is filled from the live ring: zero it in full first when some rows are
+/// outside the coverage, then copy only the byte ranges of covered rows. Stale rows from earlier
+/// requests never enter a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dflash2RingCopyPlan {
+    pub zero_first: bool,
+    pub copies: Vec<std::ops::Range<usize>>,
+}
+
+/// Plans the copy of the rows `coverage` holds: positions `[max(from, end - window), end)`, at
+/// ring slots `p & (window - 1)`, in each of the 10 K / V layer regions.
+pub fn dflash2_ring_copy_plan(coverage: Dflash2Coverage) -> Dflash2RingCopyPlan {
+    let window = DFLASH2_SLIDING_WINDOW;
+    let first = coverage.from.max(coverage.end.saturating_sub(window));
+    let rows = coverage.end.saturating_sub(first);
+    if rows >= window {
+        return Dflash2RingCopyPlan {
+            zero_first: false,
+            copies: std::iter::once(0..dflash2_ring_kv_bytes()).collect(),
+        };
+    }
+    // Covered slots `[start, end)`: one run, or two when the positions wrap past the ring's end.
+    let start = first & (window - 1);
+    let tail = (start + rows).saturating_sub(window);
+    let slot_runs = [(start, (start + rows).min(window)), (0, tail)];
+    let copies = (0..2 * DFLASH2_NUM_LAYERS)
+        .flat_map(|region| {
+            let base = region * DFLASH2_RING_KV_LAYER_BYTES;
+            slot_runs
+                .into_iter()
+                .filter(|(from, to)| from < to)
+                .map(move |(from, to)| {
+                    base + from * DFLASH2_RING_ROW_BYTES..base + to * DFLASH2_RING_ROW_BYTES
+                })
+        })
+        .collect();
+    Dflash2RingCopyPlan {
+        zero_first: true,
+        copies,
     }
 }
 
 /// Small LRU of DFlash2 ring snapshots taken next to the L1 / L2 session snapshots, so a
-/// restored prefix also restores the drafter's 10 MiB ring with one DtoD copy.
+/// restored prefix also restores the drafter's 10 MiB ring with one copy.
 #[derive(Debug)]
 pub struct Dflash2RingLru<T> {
     cap: usize,
     tick: u64,
-    entries: Vec<(Dflash2RingKey, T, Dflash2Coverage, u64)>,
+    entries: Vec<(Dflash2RingEntry, T, u64)>,
 }
 
 impl<T> Dflash2RingLru<T> {
@@ -9928,45 +10146,173 @@ impl<T> Dflash2RingLru<T> {
         self.entries.is_empty()
     }
 
-    /// Removes and returns the payload `key` would overwrite: its own entry, else the least
-    /// recently used one when full. The caller refills it, so VRAM is reused.
-    pub fn take_for_overwrite(&mut self, key: &Dflash2RingKey) -> Option<T> {
-        self.take_for_overwrite_with_meta(key).map(|(_, v, _)| v)
-    }
-
-    /// Like [`Self::take_for_overwrite`], also returning the evicted entry's key and coverage so
-    /// callers can spill the evicted ring to host RAM under its original key before reusing VRAM.
-    pub fn take_for_overwrite_with_meta(
+    /// Removes and returns the entry a write of `id` would overwrite: its own entry, else an
+    /// expired one, else the least recently used one when full. The caller refills the payload,
+    /// so VRAM is reused, and decides from the returned metadata what happens to the old data.
+    pub fn take_for_overwrite(
         &mut self,
-        key: &Dflash2RingKey,
-    ) -> Option<(Dflash2RingKey, T, Dflash2Coverage)> {
-        let idx = self.entries.iter().position(|e| e.0 == *key).or_else(|| {
-            (self.entries.len() >= self.cap).then(|| {
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.3)
-                    .map_or(0, |(i, _)| i)
-            })
-        })?;
-        let (old_key, val, cov, _) = self.entries.swap_remove(idx);
-        Some((old_key, val, cov))
+        id: &Dflash2RingId,
+        now: std::time::Instant,
+    ) -> Option<(Dflash2RingEntry, T)> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| e.0.id == *id)
+            .or_else(|| self.entries.iter().position(|e| e.0.is_expired(now)))
+            .or_else(|| {
+                (self.entries.len() >= self.cap).then(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.2)
+                        .map_or(0, |(i, _)| i)
+                })
+            })?;
+        let (entry, val, _) = self.entries.swap_remove(idx);
+        Some((entry, val))
     }
 
-    /// Inserts `payload` for `key`; returns the payload it replaced or evicted.
-    pub fn insert(&mut self, key: Dflash2RingKey, payload: T, cov: Dflash2Coverage) -> Option<T> {
-        let old = self.take_for_overwrite(&key);
+    /// Inserts `payload` for `entry`; returns the entry it replaced or evicted.
+    pub fn insert(
+        &mut self,
+        entry: Dflash2RingEntry,
+        payload: T,
+        now: std::time::Instant,
+    ) -> Option<(Dflash2RingEntry, T)> {
+        let old = self.take_for_overwrite(&entry.id, now);
         self.tick += 1;
-        self.entries.push((key, payload, cov, self.tick));
+        self.entries.push((entry, payload, self.tick));
         old
     }
 
-    pub fn get(&mut self, key: &Dflash2RingKey) -> Option<(&T, Dflash2Coverage)> {
+    /// The snapshot of exactly `id` (same prefix and owner) that has not expired.
+    pub fn get(
+        &mut self,
+        id: &Dflash2RingId,
+        now: std::time::Instant,
+    ) -> Option<(&T, Dflash2Coverage)> {
         self.tick += 1;
         let tick = self.tick;
-        let e = self.entries.iter_mut().find(|e| e.0 == *key)?;
-        e.3 = tick;
-        Some((&e.1, e.2))
+        let e = self
+            .entries
+            .iter_mut()
+            .find(|e| e.0.id == *id && !e.0.is_expired(now))?;
+        e.2 = tick;
+        Some((&e.1, e.0.coverage))
+    }
+
+    /// Removes every snapshot of the run `(tenant_id, run_id)`.
+    pub fn purge_run(&mut self, tenant_id: &str, run_id: &str) -> Vec<(Dflash2RingEntry, T)> {
+        self.remove_where(|e| e.id.scope.is_run(tenant_id, run_id))
+    }
+
+    /// Removes every expired snapshot.
+    pub fn purge_expired(&mut self, now: std::time::Instant) -> Vec<(Dflash2RingEntry, T)> {
+        self.remove_where(|e| e.is_expired(now))
+    }
+
+    fn remove_where(
+        &mut self,
+        mut doomed: impl FnMut(&Dflash2RingEntry) -> bool,
+    ) -> Vec<(Dflash2RingEntry, T)> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if doomed(&self.entries[i].0) {
+                let (entry, val, _) = self.entries.swap_remove(i);
+                removed.push((entry, val));
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+}
+
+/// A ring snapshot held in host RAM; its bytes are wiped when it is dropped.
+pub type Dflash2HostRingSnapshot = zeroize::Zeroizing<Vec<u8>>;
+
+/// Device operations a ring snapshot write needs. The engine implements them with CUDA copies;
+/// tests implement them over host vectors to count and inspect every transfer.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) trait Dflash2RingDevice {
+    type Snapshot;
+    fn alloc_snapshot(&mut self) -> anyhow::Result<Self::Snapshot>;
+    /// Zeroes `snap` in full.
+    fn zero_snapshot(&mut self, snap: &Self::Snapshot) -> anyhow::Result<()>;
+    /// Copies bytes `range` of the live ring into the same bytes of `snap`.
+    fn copy_ring_bytes(
+        &mut self,
+        snap: &Self::Snapshot,
+        range: std::ops::Range<usize>,
+    ) -> anyhow::Result<()>;
+    /// Copies all of `snap` to host RAM, waiting until the copy has landed.
+    fn read_snapshot(&mut self, snap: &Self::Snapshot) -> anyhow::Result<Vec<u8>>;
+}
+
+/// Stores the live ring (valid over `coverage`) as the snapshot `write`. The device entry it
+/// displaces moves to the host tier only when [`dflash2_may_spill_displaced`] allows it, under
+/// its own identity and coverage; otherwise its buffer is overwritten in place.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn dflash2_store_ring_snapshot<D: Dflash2RingDevice>(
+    dev: &mut D,
+    device_tier: &mut Dflash2RingLru<D::Snapshot>,
+    host_tier: &mut Dflash2RingLru<Dflash2HostRingSnapshot>,
+    write: Dflash2RingWrite,
+    coverage: Dflash2Coverage,
+    now: std::time::Instant,
+) -> anyhow::Result<()> {
+    let snap = match device_tier.take_for_overwrite(&write.id, now) {
+        Some((old, buf)) => {
+            if dflash2_may_spill_displaced(&old, &write, now)
+                && let Ok(bytes) = dev.read_snapshot(&buf)
+            {
+                let _ = host_tier.insert(old, zeroize::Zeroizing::new(bytes), now);
+            }
+            buf
+        }
+        None => dev.alloc_snapshot()?,
+    };
+    let plan = dflash2_ring_copy_plan(coverage);
+    if plan.zero_first {
+        dev.zero_snapshot(&snap)?;
+    }
+    for range in plan.copies {
+        dev.copy_ring_bytes(&snap, range)?;
+    }
+    let entry = Dflash2RingEntry {
+        id: write.id,
+        coverage,
+        allow_host_spill: write.allow_host_spill,
+        expires_at: write.expires_at,
+    };
+    let _ = device_tier.insert(entry, snap, now);
+    Ok(())
+}
+
+/// Runs deleted through `DELETE /v1/cache/run` whose DFlash2 ring snapshots the GPU worker,
+/// which owns the rings, still has to purge. [`EngineSessionCaches::evict_run`] queues; the
+/// worker drains before every ring lookup or write and on the periodic expiry sweep.
+#[derive(Debug, Default)]
+pub struct Dflash2RingPurgeQueue {
+    runs: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl Dflash2RingPurgeQueue {
+    pub fn push(&self, tenant_id: &str, run_id: &str) {
+        self.runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((tenant_id.to_owned(), run_id.to_owned()));
+    }
+
+    pub fn drain(&self) -> Vec<(String, String)> {
+        std::mem::take(
+            &mut *self
+                .runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -13495,7 +13841,10 @@ mod cuda_engine {
         DFLASH2_SELECTOR_RANK, DFLASH2_SELECTOR_TOP_K, DFLASH2_SLIDING_WINDOW,
         DFLASH2_SPLITKV_ML_F32S, DFLASH2_SPLITKV_OUT_F32S,
         DFLASH2_TAP_ROW_ELEMS, Dflash2Config, Dflash2Coverage, Dflash2Layout,
-        Dflash2RingKey, Dflash2RingLru, Dflash2RoundKind, LaunchDims, PROFILE_COMPONENT_BATCHES,
+        Dflash2HostRingSnapshot, Dflash2RingDevice, Dflash2RingId, Dflash2RingLru,
+        Dflash2RingPurgeQueue, Dflash2RingWrite, Dflash2RoundKind, dflash2_session_ring_id,
+        dflash2_session_ring_write, dflash2_static_prefix_ring_id, dflash2_store_ring_snapshot,
+        dflash2_tool_bank_ring_id, LaunchDims, PROFILE_COMPONENT_BATCHES,
         V15_DFLASH2_ATTN_REDUCE, V15_DFLASH2_ATTN_SLIDING, V15_DFLASH2_BF16_TO_F32,
         V15_DFLASH2_CAPTURE_TAP, V15_DFLASH2_EMBED_BLOCK, V15_DFLASH2_GEMV_B8,
         V15_DFLASH2_GROUPED_CONV, V15_DFLASH2_QK_NORM_ROPE_KV, V15_DFLASH2_RMSNORM,
@@ -16424,9 +16773,53 @@ mod cuda_engine {
         ingest_graphs_failed: [bool; DFLASH2_BLOCK_SIZE],
         coverage: Dflash2Coverage,
         ring_snapshots: Dflash2RingLru<DeviceBuffer>,
-        /// Non-ZDR host-RAM spillover tier for DFlash2 ring snapshots (zero GPU VRAM).
-        host_ring_snapshots: Dflash2RingLru<Vec<u8>>,
+        /// Host-RAM spillover tier for ring snapshots whose owners allowed host spill (zero GPU
+        /// VRAM); bytes are wiped when an entry goes.
+        host_ring_snapshots: Dflash2RingLru<Dflash2HostRingSnapshot>,
         draft_len: usize,
+    }
+
+    /// [`Dflash2RingDevice`] over the engine stream: snapshots are device buffers of
+    /// [`dflash2_ring_kv_bytes`] and `ring` is the live ring.
+    struct CudaDflash2RingDevice<'a> {
+        backend: &'a CudaBackend,
+        mem_ops: &'a CudaMemOps,
+        ring: u64,
+    }
+
+    impl Dflash2RingDevice for CudaDflash2RingDevice<'_> {
+        type Snapshot = DeviceBuffer;
+
+        fn alloc_snapshot(&mut self) -> Result<DeviceBuffer> {
+            self.backend
+                .alloc_device_bytes_raw(dflash2_ring_kv_bytes())
+                .context("alloc DFlash2 ring snapshot")
+        }
+
+        fn zero_snapshot(&mut self, snap: &DeviceBuffer) -> Result<()> {
+            self.mem_ops.memset_zero_async(
+                snap.device_ptr(),
+                dflash2_ring_kv_bytes(),
+                self.backend.raw_stream(),
+            )
+        }
+
+        fn copy_ring_bytes(&mut self, snap: &DeviceBuffer, range: std::ops::Range<usize>) -> Result<()> {
+            self.mem_ops.memcpy_dtod_async(
+                snap.device_ptr() + range.start as u64,
+                self.ring + range.start as u64,
+                range.len(),
+                self.backend.raw_stream(),
+            )
+        }
+
+        fn read_snapshot(&mut self, snap: &DeviceBuffer) -> Result<Vec<u8>> {
+            let mut host = vec![0u8; dflash2_ring_kv_bytes()];
+            self.mem_ops
+                .memcpy_dtoh_async(&mut host, snap.device_ptr(), self.backend.raw_stream())?;
+            self.backend.synchronize()?;
+            Ok(host)
+        }
     }
 
     /// `(draft_tokens, draft_dists, used_mtp_drafts)` of one speculative round.
@@ -28078,6 +28471,8 @@ mod cuda_engine {
         v13_fused_stoch_verify: bool,
         /// Shared with the background L2 saver thread; see [`BackgroundSessionSaver`].
         session_caches: Arc<Mutex<EngineSessionCaches>>,
+        /// Deleted runs whose DFlash2 ring snapshots this worker must purge.
+        draft_ring_purges: Arc<Dflash2RingPurgeQueue>,
         /// Blind encrypted L2 checkpoints of `x-perence-cache-key` requests, shared with the
         /// HTTP task for run deletion and stats.
         blind_cache: SharedBlindCache,
@@ -31031,6 +31426,7 @@ mod cuda_engine {
                 v13_fused_stoch_verify: parse_fused_stoch_verify_env(
                     std::env::var("QWEN4_V13_FUSED_STOCH_VERIFY").ok().as_deref(),
                 ),
+                draft_ring_purges: session_caches.draft_ring_purges(),
                 session_caches: Arc::new(Mutex::new(session_caches)),
                 blind_cache: Arc::new(EngineBlindCache::from_env(weights_fingerprint)),
                 session_saver: BackgroundSessionSaver::default(),
@@ -31541,9 +31937,10 @@ mod cuda_engine {
         /// Drops expired L2 checkpoints (RAM + SSD files), blind runs, and L3 vision embeddings.
         pub fn evict_expired_session_caches(&mut self) -> Result<usize> {
             let blind = self.blind_cache.evict_expired(unix_now_secs());
+            let rings = self.dflash2_apply_ring_purges()?;
             lock_session_caches(&self.session_caches)
                 .evict_expired()
-                .map(|n| n + blind)
+                .map(|n| n + blind + rings)
                 .map_err(|err| anyhow!("evict session caches: {err}"))
         }
 
@@ -32198,6 +32595,8 @@ mod cuda_engine {
                 let mut state_restore_ms = 0.0f64;
                 let mut prefix_reused_tokens = 0usize;
                 let mut session_cache_reused_tokens = 0usize;
+                // Ring identity of the checkpoint the prefix came from.
+                let mut ring_id: Option<Dflash2RingId> = None;
                 let start = if use_static_prefix
                     && let Some(state) = static_prefix_state
                 {
@@ -32210,6 +32609,9 @@ mod cuda_engine {
                             prefill_breakdown.restore_us = rest_us;
                             prefix_reused_tokens = depth;
                             self.static_prefix_hits += 1;
+                            ring_id = static_prefix_policy.map(|(tenant_id, _, _)| {
+                                dflash2_static_prefix_ring_id(tenant_id, &input.prompt_tokens[..depth])
+                            });
                             depth
                         }
                         Err(_) => {
@@ -32225,6 +32627,14 @@ mod cuda_engine {
                             state_restore_ms = rest_us as f64 / 1000.0;
                             prefill_breakdown.restore_us = rest_us;
                             session_cache_reused_tokens = depth;
+                            ring_id = session.as_ref().and_then(|sp| {
+                                dflash2_session_ring_id(
+                                    sp.contract,
+                                    &input.prompt_tokens[..depth],
+                                    &sp.image_hashes,
+                                    &sp.mrope,
+                                )
+                            });
                             depth
                         }
                         Err(_) => {
@@ -32241,6 +32651,7 @@ mod cuda_engine {
                             state_restore_ms = rest_us as f64 / 1000.0;
                             prefill_breakdown.restore_us = rest_us;
                             prefix_reused_tokens = slen;
+                            ring_id = Some(dflash2_tool_bank_ring_id(&input.prompt_tokens[..slen]));
                             slen
                         }
                         Err(_) => {
@@ -32256,7 +32667,7 @@ mod cuda_engine {
                 let need_dflash2_prefill =
                     should_run_speculative_prefill(input.max_tokens) || force_dflash2_prefill;
                 if need_dflash2_prefill {
-                    self.dflash2_begin_request(&input.prompt_tokens[..start])?;
+                    self.dflash2_begin_request(ring_id.as_ref())?;
                 } else if let Some(ref mut d) = self.dflash2 {
                     d.coverage.reset();
                 }
@@ -35466,7 +35877,7 @@ mod cuda_engine {
             self.reset_request_state()?;
             // The DFlash2 ring fills alongside the prefill so the baked prefix gets a ring
             // snapshot every L1 hit restores (otherwise those hits draft with MTP only).
-            self.dflash2_begin_request(&[])?;
+            self.dflash2_begin_request(None)?;
             let positions: Vec<i32> = (0..prompt_len as i32).collect();
             let mtp_active = self.mtp.is_some();
 
@@ -35530,7 +35941,11 @@ mod cuda_engine {
                 }
                 start = end;
             }
-            self.dflash2_snapshot_ring(prompt_tokens, false)?;
+            self.dflash2_snapshot_ring(Dflash2RingWrite {
+                id: dflash2_tool_bank_ring_id(prompt_tokens),
+                allow_host_spill: false,
+                expires_at: None,
+            })?;
 
             let state = self.capture_live_state(
                 tool_id,
@@ -36040,9 +36455,15 @@ mod cuda_engine {
                     return;
                 }
             };
-            let allow_host_spill =
-                !sp.contract.zdr && sp.blind_key.is_none() && sp.contract.cache_ttl_secs > 0;
-            if let Err(err) = self.dflash2_snapshot_ring(tokens, allow_host_spill) {
+            if let Some(write) = dflash2_session_ring_write(
+                sp.contract,
+                sp.blind_key.is_some(),
+                tokens,
+                &sp.image_hashes,
+                &sp.mrope,
+                Instant::now(),
+            ) && let Err(err) = self.dflash2_snapshot_ring(write)
+            {
                 warn!(error = %err, "failed to snapshot the DFlash2 ring");
             }
             let num_full_layers = self
@@ -36105,7 +36526,12 @@ mod cuda_engine {
                     return;
                 }
             };
-            if let Err(err) = self.dflash2_snapshot_ring(tokens, true) {
+            let write = Dflash2RingWrite {
+                id: dflash2_static_prefix_ring_id(tenant_id, tokens),
+                allow_host_spill: true,
+                expires_at: Some(Instant::now() + std::time::Duration::from_secs(ttl_secs)),
+            };
+            if let Err(err) = self.dflash2_snapshot_ring(write) {
                 warn!(error = %err, "failed to snapshot DFlash2 ring for static system prefix");
             }
             let num_full_layers = self
@@ -40477,6 +40903,8 @@ mod cuda_engine {
                 .is_some_and(|st| st.header().prompt_token_len > source_depth);
             let mut session_cache_reused_tokens = 0usize;
             let mut restored_state: Option<Arc<FrozenToolState>> = None;
+            // Ring identity of the checkpoint the prefix came from.
+            let mut ring_id: Option<Dflash2RingId> = None;
             let mut start = if use_static_prefix
                 && let Some(state) = static_prefix_state
             {
@@ -40490,6 +40918,9 @@ mod cuda_engine {
                         prefix_reused_tokens = depth;
                         self.static_prefix_hits += 1;
                         restored_state = Some(state);
+                        ring_id = static_prefix_policy.map(|(tenant_id, _, _)| {
+                            dflash2_static_prefix_ring_id(tenant_id, &input.prompt_tokens[..depth])
+                        });
                         depth
                     }
                     Err(err) => {
@@ -40512,6 +40943,14 @@ mod cuda_engine {
                         prefill_breakdown.restore_us = rest_us;
                         session_cache_reused_tokens = depth;
                         restored_state = Some(Arc::new(state));
+                        ring_id = session.and_then(|sp| {
+                            dflash2_session_ring_id(
+                                sp.contract,
+                                &input.prompt_tokens[..depth],
+                                &sp.image_hashes,
+                                &sp.mrope,
+                            )
+                        });
                         depth
                     }
                     Err(err) => {
@@ -40532,6 +40971,7 @@ mod cuda_engine {
                 if self.vram_state_clean_key.as_ref() == Some(&key) && self.cur_pos == slen as i32 {
                     prefix_reused_tokens = slen;
                     restored_state = Some(state);
+                    ring_id = Some(dflash2_tool_bank_ring_id(&input.prompt_tokens[..slen]));
                     slen
                 } else {
                     let t_rest = Instant::now();
@@ -40542,6 +40982,7 @@ mod cuda_engine {
                             prefill_breakdown.restore_us = rest_us;
                             prefix_reused_tokens = slen;
                             restored_state = Some(state);
+                            ring_id = Some(dflash2_tool_bank_ring_id(&input.prompt_tokens[..slen]));
                             slen
                         }
                         Err(err) => {
@@ -40570,7 +41011,7 @@ mod cuda_engine {
             // Calls with `max_tokens <= 1` skip speculative prefill unless `force_dflash2_prefill`
             // keeps the ring warm for concurrent multi-slot speculative decoding.
             if need_dflash2_prefill {
-                self.dflash2_begin_request(&input.prompt_tokens[..start])?;
+                self.dflash2_begin_request(ring_id.as_ref())?;
             } else if let Some(ref mut d) = self.dflash2 {
                 d.coverage.reset();
             }
@@ -43558,28 +43999,56 @@ mod cuda_engine {
     }
 
     impl LiveQwen4Engine {
-        /// Starts a request whose first `prefix.len()` tokens came from a snapshot (or none).
-        /// Restores the ring with one DtoD copy when a snapshot of exactly that prefix exists.
-        fn dflash2_begin_request(&mut self, prefix: &[i32]) -> Result<()> {
+        /// Starts a request. `restored` is the ring identity of the checkpoint its prefix was
+        /// restored from (`None` for a cold start); the ring is restored with one copy only from
+        /// an unexpired snapshot of exactly that prefix and owner.
+        fn dflash2_begin_request(&mut self, restored: Option<&Dflash2RingId>) -> Result<()> {
+            self.dflash2_apply_ring_purges()?;
             let stream = self.backend.raw_stream();
             let Some(d) = self.dflash2.as_mut() else {
                 return Ok(());
             };
             d.coverage.reset();
-            if prefix.is_empty() {
+            let Some(id) = restored.filter(|id| id.key.len > 0) else {
                 return Ok(());
-            }
+            };
+            let now = Instant::now();
             let ring = d.ring.device_ptr();
-            let key = Dflash2RingKey::new(prefix);
-            if let Some((snap, cov)) = d.ring_snapshots.get(&key) {
+            if let Some((snap, cov)) = d.ring_snapshots.get(id, now) {
                 self.mem_ops
                     .memcpy_dtod_async(ring, snap.device_ptr(), dflash2_ring_kv_bytes(), stream)?;
                 d.coverage = cov;
-            } else if let Some((host_snap, cov)) = d.host_ring_snapshots.get(&key) {
+            } else if let Some((host_snap, cov)) = d.host_ring_snapshots.get(id, now) {
                 self.mem_ops.memcpy_htod_async(ring, host_snap, stream)?;
                 d.coverage = cov;
             }
             Ok(())
+        }
+
+        /// Purges the ring snapshots of runs deleted since the last call and every expired
+        /// snapshot, from both tiers. Device snapshots are zeroed before their VRAM is freed;
+        /// host snapshots wipe themselves on drop. Returns how many snapshots went.
+        fn dflash2_apply_ring_purges(&mut self) -> Result<usize> {
+            let runs = self.draft_ring_purges.drain();
+            let Some(d) = self.dflash2.as_mut() else {
+                return Ok(0);
+            };
+            let now = Instant::now();
+            let mut device = d.ring_snapshots.purge_expired(now);
+            let mut host = d.host_ring_snapshots.purge_expired(now);
+            for (tenant_id, run_id) in &runs {
+                device.extend(d.ring_snapshots.purge_run(tenant_id, run_id));
+                host.extend(d.host_ring_snapshots.purge_run(tenant_id, run_id));
+            }
+            if !device.is_empty() {
+                let stream = self.backend.raw_stream();
+                for (_, snap) in &device {
+                    self.mem_ops
+                        .memset_zero_async(snap.device_ptr(), dflash2_ring_kv_bytes(), stream)?;
+                }
+                self.backend.synchronize()?;
+            }
+            Ok(device.len() + host.len())
         }
 
         /// Projects the taps of the last target forward (`count` tokens at `start_pos`) that fall
@@ -43718,53 +44187,38 @@ mod cuda_engine {
             Ok(graph)
         }
 
-        /// Snapshots the ring next to an L2 session checkpoint of `tokens` (DtoD, no sync).
-        /// Accepts partial valid rings when V31 partial-ring attention is loaded and spills evicted
-        /// non-ZDR non-blind snapshots (under their ORIGINAL evicted key & coverage) into the
-        /// 64-entry host-RAM tier (zero extra GPU VRAM).
-        fn dflash2_snapshot_ring(&mut self, tokens: &[i32], allow_host_spill: bool) -> Result<()> {
-            let stream = self.backend.raw_stream();
+        /// Snapshots the ring as `write` (the prefix it ends at, its owner, spill permission and
+        /// deadline) next to the checkpoint it belongs to. Accepts partial valid rings when V31
+        /// partial-ring attention is loaded. Only covered rows are copied; see
+        /// [`dflash2_store_ring_snapshot`] for what happens to the displaced snapshot.
+        fn dflash2_snapshot_ring(&mut self, write: Dflash2RingWrite) -> Result<()> {
+            self.dflash2_apply_ring_purges()?;
             let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
             let Some(d) = self.dflash2.as_mut() else {
                 return Ok(());
             };
+            let len = write.id.key.len;
             let valid = if allow_partial {
-                d.coverage.is_partial_valid(tokens.len())
+                d.coverage.is_partial_valid(len)
             } else {
-                d.coverage.is_valid(DFLASH2_SLIDING_WINDOW, tokens.len())
+                d.coverage.is_valid(DFLASH2_SLIDING_WINDOW, len)
             };
             if !valid {
                 return Ok(());
             }
-            let key = Dflash2RingKey::new(tokens);
-            let snap = match d.ring_snapshots.take_for_overwrite_with_meta(&key) {
-                Some((old_key, buf, old_cov)) => {
-                    if allow_host_spill && old_key != key {
-                        let mut host_buf = vec![0u8; dflash2_ring_kv_bytes()];
-                        if self
-                            .mem_ops
-                            .memcpy_dtoh_async(&mut host_buf, buf.device_ptr(), stream)
-                            .is_ok()
-                            && self.backend.synchronize().is_ok()
-                        {
-                            d.host_ring_snapshots.insert(old_key, host_buf, old_cov);
-                        }
-                    }
-                    buf
-                }
-                None => self
-                    .backend
-                    .alloc_device_bytes_raw(dflash2_ring_kv_bytes())
-                    .context("alloc DFlash2 ring snapshot")?,
+            let mut dev = CudaDflash2RingDevice {
+                backend: &self.backend,
+                mem_ops: &self.mem_ops,
+                ring: d.ring.device_ptr(),
             };
-            self.mem_ops.memcpy_dtod_async(
-                snap.device_ptr(),
-                d.ring.device_ptr(),
-                dflash2_ring_kv_bytes(),
-                stream,
-            )?;
-            let _ = d.ring_snapshots.insert(key, snap, d.coverage);
-            Ok(())
+            dflash2_store_ring_snapshot(
+                &mut dev,
+                &mut d.ring_snapshots,
+                &mut d.host_ring_snapshots,
+                write,
+                d.coverage,
+                Instant::now(),
+            )
         }
 
         /// `(device ptr, len)` of the target's 32K `lm_head` shortlist ids, when uploaded.
@@ -49235,38 +49689,292 @@ mod tests {
         assert_eq!(cov, Dflash2Coverage::default());
     }
 
+    /// Metadata of a ring snapshot entry for LRU tests.
+    fn ring_entry(
+        id: Dflash2RingId,
+        coverage: Dflash2Coverage,
+        allow_host_spill: bool,
+        expires_at: Option<std::time::Instant>,
+    ) -> Dflash2RingEntry {
+        Dflash2RingEntry {
+            id,
+            coverage,
+            allow_host_spill,
+            expires_at,
+        }
+    }
+
+    /// Host-memory stand-in for the device side of ring snapshots. Freshly allocated snapshots
+    /// hold sentinel bytes, as reused VRAM would hold an earlier owner's rows, and every
+    /// device-to-host read is counted.
+    struct T3aRingDevice {
+        ring: Vec<u8>,
+        host_reads: usize,
+    }
+
+    type T3aSnap = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+
+    impl T3aRingDevice {
+        fn new(fill: u8) -> Self {
+            Self {
+                ring: vec![fill; dflash2_ring_kv_bytes()],
+                host_reads: 0,
+            }
+        }
+    }
+
+    impl Dflash2RingDevice for T3aRingDevice {
+        type Snapshot = T3aSnap;
+
+        fn alloc_snapshot(&mut self) -> anyhow::Result<T3aSnap> {
+            Ok(std::rc::Rc::new(std::cell::RefCell::new(vec![0xee; dflash2_ring_kv_bytes()])))
+        }
+
+        fn zero_snapshot(&mut self, snap: &T3aSnap) -> anyhow::Result<()> {
+            snap.borrow_mut().fill(0);
+            Ok(())
+        }
+
+        fn copy_ring_bytes(&mut self, snap: &T3aSnap, range: std::ops::Range<usize>) -> anyhow::Result<()> {
+            snap.borrow_mut()[range.clone()].copy_from_slice(&self.ring[range]);
+            Ok(())
+        }
+
+        fn read_snapshot(&mut self, snap: &T3aSnap) -> anyhow::Result<Vec<u8>> {
+            self.host_reads += 1;
+            Ok(snap.borrow().clone())
+        }
+    }
+
+    fn t3a_session_write(
+        tenant: &str,
+        run: &str,
+        tokens: &[i32],
+        allow_host_spill: bool,
+        expires_at: Option<std::time::Instant>,
+    ) -> Dflash2RingWrite {
+        let contract = wave2a_contract(Some(tenant), Some(run), false, 300);
+        Dflash2RingWrite {
+            id: dflash2_session_ring_id(&contract, tokens, &[], &[]).expect("id"),
+            allow_host_spill,
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn t3a_spill_allowed_write_never_copies_a_displaced_private_ring_to_host() {
+        let now = std::time::Instant::now();
+        let later = Some(now + std::time::Duration::from_secs(300));
+        let full = Dflash2Coverage { from: 0, end: 4096 };
+        let mut dev = T3aRingDevice::new(0x11);
+        let mut device_tier: Dflash2RingLru<T3aSnap> = Dflash2RingLru::new(1);
+        let mut host_tier: Dflash2RingLru<Dflash2HostRingSnapshot> = Dflash2RingLru::new(4);
+
+        // The owner of run-a forbade host spill.
+        let private = t3a_session_write("tenant-a", "run-a", &[1, 2, 3], false, later);
+        dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, private.clone(), full, now)
+            .expect("store");
+        // Another tenant's spill-allowed write displaces it from the one-entry device tier.
+        dev.ring.fill(0x22);
+        let public = t3a_session_write("tenant-b", "run-b", &[4, 5, 6], true, later);
+        dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, public.clone(), full, now)
+            .expect("store");
+        assert_eq!(dev.host_reads, 0, "a private ring was copied to host RAM");
+        assert!(host_tier.is_empty());
+        assert!(host_tier.get(&private.id, now).is_none());
+
+        // The reverse: the displaced owner allowed spill, the incoming writer did not. The
+        // displaced ring spills under its own identity and coverage.
+        dev.ring.fill(0x33);
+        let private2 = t3a_session_write("tenant-a", "run-c", &[7, 8, 9], false, later);
+        dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, private2, full, now)
+            .expect("store");
+        assert_eq!(dev.host_reads, 1);
+        let (bytes, cov) = host_tier.get(&public.id, now).expect("spilled under its own id");
+        assert_eq!(cov, full);
+        assert!(bytes.iter().all(|b| *b == 0x22), "the displaced owner's bytes, not the writer's");
+
+        // An expired displaced entry never spills, even when it allowed spill.
+        let mut device_tier: Dflash2RingLru<T3aSnap> = Dflash2RingLru::new(1);
+        let mut host_tier: Dflash2RingLru<Dflash2HostRingSnapshot> = Dflash2RingLru::new(4);
+        let mut dev = T3aRingDevice::new(0x44);
+        let short = t3a_session_write("tenant-a", "run-d", &[1], true, Some(now + std::time::Duration::from_secs(1)));
+        dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, short, full, now).expect("store");
+        let after = now + std::time::Duration::from_secs(2);
+        let next = t3a_session_write("tenant-a", "run-e", &[2], true, later);
+        dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, next, full, after).expect("store");
+        assert_eq!(dev.host_reads, 0, "an expired ring was copied to host RAM");
+    }
+
+    #[test]
+    fn t3a_ring_identity_separates_tenants_runs_images_and_positions() {
+        let now = std::time::Instant::now();
+        let tokens: Vec<i32> = (0..64).collect();
+        let a = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300);
+        let b = wave2a_contract(Some("tenant-b"), Some("run-1"), false, 300);
+        let a2 = wave2a_contract(Some("tenant-a"), Some("run-2"), false, 300);
+        let img_x = [(4usize, [0x01u8; 32])];
+        let img_y = [(4usize, [0x02u8; 32])];
+        let pos_text: Vec<[i32; 3]> = (0..64).map(|i| [i, i, i]).collect();
+        let mut pos_shifted = pos_text.clone();
+        pos_shifted[10] = [10, 3, 7];
+
+        let base = dflash2_session_ring_id(&a, &tokens, &img_x, &pos_text).expect("id");
+        let variants = [
+            ("tenant", dflash2_session_ring_id(&b, &tokens, &img_x, &pos_text).expect("id")),
+            ("run", dflash2_session_ring_id(&a2, &tokens, &img_x, &pos_text).expect("id")),
+            ("image", dflash2_session_ring_id(&a, &tokens, &img_y, &pos_text).expect("id")),
+            ("positions", dflash2_session_ring_id(&a, &tokens, &img_x, &pos_shifted).expect("id")),
+            ("no image", dflash2_session_ring_id(&a, &tokens, &[], &pos_text).expect("id")),
+            ("static prefix", dflash2_static_prefix_ring_id(Some("tenant-a"), &tokens)),
+            ("tool bank", dflash2_tool_bank_ring_id(&tokens)),
+        ];
+        let mut lru: Dflash2RingLru<u32> = Dflash2RingLru::new(16);
+        lru.insert(ring_entry(base.clone(), Dflash2Coverage { from: 0, end: 64 }, true, None), 1, now);
+        for (what, id) in &variants {
+            assert_ne!(*id, base, "{what} must change the ring identity");
+            assert!(lru.get(id, now).is_none(), "distinct {what} hit another owner's ring");
+        }
+        // The save and the restore of the same checkpoint agree: images past the prefix and the
+        // positions of later tokens do not enter the identity of a shorter prefix.
+        let longer_pos: Vec<[i32; 3]> = (0..80).map(|i| [i, i, i]).collect();
+        let later_image = [(4usize, [0x01u8; 32]), (70usize, [0x09u8; 32])];
+        assert_eq!(
+            dflash2_session_ring_id(&a, &tokens, &later_image, &longer_pos).expect("id"),
+            base
+        );
+        assert!(lru.get(&base, now).is_some());
+        // Same text, text-only identity from both helpers: the L1 key is stable.
+        assert_eq!(dflash2_tool_bank_ring_id(&tokens).key, Dflash2RingKey::new(&tokens));
+    }
+
+    #[test]
+    fn t3a_deleted_and_expired_run_rings_are_purged_and_never_hit() {
+        let now = std::time::Instant::now();
+        let cov = Dflash2Coverage { from: 0, end: 8 };
+        let ttl = Some(now + std::time::Duration::from_secs(10));
+        let gone = t3a_session_write("t", "r1", &[1, 2], true, ttl);
+        let kept = t3a_session_write("t", "r2", &[1, 2], true, ttl);
+        let other_tenant = t3a_session_write("u", "r1", &[1, 2], true, ttl);
+        let prefix = dflash2_static_prefix_ring_id(Some("t"), &[1, 2]);
+        let mut lru: Dflash2RingLru<u32> = Dflash2RingLru::new(8);
+        for (i, id) in [&gone.id, &kept.id, &other_tenant.id, &prefix].into_iter().enumerate() {
+            lru.insert(ring_entry(id.clone(), cov, true, ttl), i as u32, now);
+        }
+
+        // DELETE /v1/cache/run/r1 for tenant t queues the run for the GPU worker's purge.
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let sessions = Arc::new(Mutex::new(wave2a_caches(None)));
+        let queue = sessions.lock().unwrap().draft_ring_purges();
+        let _ = delete_run_caches(&blind, &sessions, "t", "r1");
+        let runs = queue.drain();
+        assert_eq!(runs, vec![("t".to_string(), "r1".to_string())]);
+        for (tenant_id, run_id) in &runs {
+            let purged = lru.purge_run(tenant_id, run_id);
+            assert_eq!(purged.iter().map(|(e, _)| e.id.clone()).collect::<Vec<_>>(), vec![gone.id.clone()]);
+        }
+        assert!(lru.get(&gone.id, now).is_none(), "a deleted run's ring was hit");
+        assert!(lru.get(&kept.id, now).is_some());
+        assert!(lru.get(&other_tenant.id, now).is_some());
+        assert!(lru.get(&prefix, now).is_some());
+        assert!(queue.drain().is_empty(), "draining empties the queue");
+
+        // Past the deadline nothing is hit, and the periodic sweep removes it all.
+        let after = now + std::time::Duration::from_secs(11);
+        assert!(lru.get(&kept.id, after).is_none(), "an expired ring was hit");
+        assert_eq!(lru.purge_expired(after).len(), 3);
+        assert!(lru.is_empty());
+    }
+
+    #[test]
+    fn t3a_blind_and_zdr_runs_store_no_shared_draft_ring() {
+        let now = std::time::Instant::now();
+        let tokens: Vec<i32> = (0..32).collect();
+        let plain = wave2a_contract(Some("t"), Some("r"), false, 300);
+        let zdr = wave2a_contract(Some("t"), Some("r"), true, 300);
+        let no_ttl = wave2a_contract(Some("t"), Some("r"), false, 0);
+        assert!(dflash2_session_ring_write(&plain, true, &tokens, &[], &[], now).is_none(), "blind");
+        assert!(dflash2_session_ring_write(&zdr, false, &tokens, &[], &[], now).is_none(), "ZDR");
+        assert!(dflash2_session_ring_write(&no_ttl, false, &tokens, &[], &[], now).is_none(), "TTL 0");
+        let write = dflash2_session_ring_write(&plain, false, &tokens, &[], &[], now).expect("plain run");
+        assert!(write.allow_host_spill);
+        assert_eq!(write.expires_at, Some(now + std::time::Duration::from_secs(300)));
+        assert_eq!(write.id.scope.owner_tenant(), Some("t"));
+        assert_eq!(write.id.scope.owner_run(), Some("r"));
+    }
+
+    #[test]
+    fn t3a_ring_snapshot_keeps_only_covered_rows() {
+        let now = std::time::Instant::now();
+        let row = DFLASH2_RING_ROW_BYTES;
+        assert_eq!(row * DFLASH2_SLIDING_WINDOW, DFLASH2_RING_KV_LAYER_BYTES);
+        // A short prompt (positions 100..300) and one that wraps the ring (2000..2100).
+        for (cov, covered) in [
+            (Dflash2Coverage { from: 100, end: 300 }, [(100, 300), (0, 0)]),
+            (Dflash2Coverage { from: 2000, end: 2100 }, [(2000, 2048), (0, 52)]),
+        ] {
+            let mut dev = T3aRingDevice::new(0x5a);
+            let mut device_tier: Dflash2RingLru<T3aSnap> = Dflash2RingLru::new(1);
+            let mut host_tier: Dflash2RingLru<Dflash2HostRingSnapshot> = Dflash2RingLru::new(1);
+            let write = t3a_session_write("t", "r", &[1], false, None);
+            dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, write.clone(), cov, now)
+                .expect("store");
+            let (snap, got) = device_tier.get(&write.id, now).expect("stored");
+            assert_eq!(got, cov);
+            let snap = snap.borrow();
+            for region in 0..2 * DFLASH2_NUM_LAYERS {
+                for slot in 0..DFLASH2_SLIDING_WINDOW {
+                    let at = region * DFLASH2_RING_KV_LAYER_BYTES + slot * row;
+                    let want = if covered.iter().any(|&(lo, hi)| (lo..hi).contains(&slot)) { 0x5a } else { 0 };
+                    assert!(
+                        snap[at..at + row].iter().all(|b| *b == want),
+                        "{cov:?}: region {region} slot {slot} should hold {want:#x}"
+                    );
+                }
+            }
+        }
+        // A ring covering the whole window is one plain copy.
+        let plan = dflash2_ring_copy_plan(Dflash2Coverage { from: 0, end: 5000 });
+        assert!(!plan.zero_first);
+        assert_eq!(plan.copies.len(), 1);
+        assert_eq!(plan.copies[0], 0..dflash2_ring_kv_bytes());
+    }
+
     #[test]
     fn wave5b_dflash2_ring_snapshots_restore_only_the_exact_token_prefix() {
+        let now = std::time::Instant::now();
         let toks: Vec<i32> = (0..300).collect();
+        let id = |t: &[i32]| dflash2_tool_bank_ring_id(t);
         let mut lru: Dflash2RingLru<u32> = Dflash2RingLru::new(2);
-        let key_a = Dflash2RingKey::new(&toks[..100]);
-        lru.insert(key_a, 7, Dflash2Coverage { from: 0, end: 100 });
-        assert_eq!(lru.get(&Dflash2RingKey::new(&toks[..100])).map(|(v, c)| (*v, c)), Some((7, Dflash2Coverage { from: 0, end: 100 })));
+        let key_a = id(&toks[..100]);
+        lru.insert(ring_entry(key_a.clone(), Dflash2Coverage { from: 0, end: 100 }, false, None), 7, now);
+        assert_eq!(lru.get(&id(&toks[..100]), now).map(|(v, c)| (*v, c)), Some((7, Dflash2Coverage { from: 0, end: 100 })));
         // Same length, different tokens => miss.
         let mut other = toks[..100].to_vec();
         other[50] = -1;
-        assert!(lru.get(&Dflash2RingKey::new(&other)).is_none());
+        assert!(lru.get(&id(&other), now).is_none());
         // Different length => miss.
-        assert!(lru.get(&Dflash2RingKey::new(&toks[..99])).is_none());
+        assert!(lru.get(&id(&toks[..99]), now).is_none());
         // Capacity 2 evicts the least recently used entry.
-        lru.insert(Dflash2RingKey::new(&toks[..200]), 8, Dflash2Coverage { from: 0, end: 200 });
-        let _ = lru.get(&key_a);
-        lru.insert(Dflash2RingKey::new(&toks[..300]), 9, Dflash2Coverage { from: 0, end: 300 });
-        assert!(lru.get(&key_a).is_some());
-        assert!(lru.get(&Dflash2RingKey::new(&toks[..200])).is_none());
+        lru.insert(ring_entry(id(&toks[..200]), Dflash2Coverage { from: 0, end: 200 }, false, None), 8, now);
+        let _ = lru.get(&key_a, now);
+        lru.insert(ring_entry(id(&toks[..300]), Dflash2Coverage { from: 0, end: 300 }, false, None), 9, now);
+        assert!(lru.get(&key_a, now).is_some());
+        assert!(lru.get(&id(&toks[..200]), now).is_none());
         assert_eq!(lru.len(), 2);
         // Re-inserting a key replaces its payload without growing.
-        lru.insert(key_a, 70, Dflash2Coverage { from: 0, end: 100 });
+        lru.insert(ring_entry(key_a.clone(), Dflash2Coverage { from: 0, end: 100 }, false, None), 70, now);
         assert_eq!(lru.len(), 2);
-        assert_eq!(lru.get(&key_a).map(|(v, _)| *v), Some(70));
+        assert_eq!(lru.get(&key_a, now).map(|(v, _)| *v), Some(70));
         // A recycled payload is handed back on eviction so VRAM is reused, not reallocated.
         let mut lru1: Dflash2RingLru<u32> = Dflash2RingLru::new(1);
-        assert_eq!(lru1.insert(key_a, 1, Dflash2Coverage::default()), None);
-        assert_eq!(lru1.insert(Dflash2RingKey::new(&toks[..5]), 2, Dflash2Coverage::default()), Some(1));
-        // `take_for_overwrite` hands back the victim before the caller refills it.
-        assert_eq!(lru1.take_for_overwrite(&key_a), Some(2));
+        assert!(lru1.insert(ring_entry(key_a.clone(), Dflash2Coverage::default(), false, None), 1, now).is_none());
+        let evicted = lru1.insert(ring_entry(id(&toks[..5]), Dflash2Coverage::default(), false, None), 2, now);
+        assert_eq!(evicted.map(|(e, v)| (e.id, v)), Some((key_a.clone(), 1)));
+        // `take_for_overwrite` hands back the victim (with its own metadata) before the refill.
+        assert_eq!(lru1.take_for_overwrite(&key_a, now).map(|(e, v)| (e.id, v)), Some((id(&toks[..5]), 2)));
         assert!(lru1.is_empty());
-        assert_eq!(lru1.take_for_overwrite(&key_a), None);
+        assert!(lru1.take_for_overwrite(&key_a, now).is_none());
     }
 
     #[test]
@@ -49441,17 +50149,20 @@ mod tests {
     fn wave6b_ring_snapshot_lru_keeps_three_l1_prefixes_next_to_thirteen_l2_sessions() {
         assert_eq!(DFLASH2_RING_SNAPSHOTS, 16);
         assert_eq!(DFLASH2_RING_SNAPSHOTS * dflash2_ring_kv_bytes(), 160 * 1024 * 1024);
+        let now = std::time::Instant::now();
         let mut lru: Dflash2RingLru<u32> = Dflash2RingLru::new(DFLASH2_RING_SNAPSHOTS);
         let cov = Dflash2Coverage { from: 0, end: 10 };
         let l1: Vec<Vec<i32>> = (0..3).map(|t| vec![t, 1, 2]).collect();
         for (i, toks) in l1.iter().enumerate() {
-            lru.insert(Dflash2RingKey::new(toks), i as u32, cov);
+            lru.insert(ring_entry(dflash2_tool_bank_ring_id(toks), cov, false, None), i as u32, now);
         }
+        let contract = wave2a_contract(Some("t"), Some("run"), false, 300);
         for s in 0..13 {
-            lru.insert(Dflash2RingKey::new(&[100 + s, 7]), 10 + s as u32, cov);
+            let id = dflash2_session_ring_id(&contract, &[100 + s, 7], &[], &[]).expect("id");
+            lru.insert(ring_entry(id, cov, true, None), 10 + s as u32, now);
         }
         for toks in &l1 {
-            assert!(lru.get(&Dflash2RingKey::new(toks)).is_some(), "{toks:?} evicted");
+            assert!(lru.get(&dflash2_tool_bank_ring_id(toks), now).is_some(), "{toks:?} evicted");
         }
     }
 

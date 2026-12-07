@@ -1841,6 +1841,10 @@ impl<T> StaticPrefixStateCache<T> {
         })
     }
 
+    /// The deepest live entry of `tenant_id` whose exact tokens lead `prompt_tokens` and end at
+    /// or before `prefix_len`. An earlier, shorter boundary (for example a system prompt cached
+    /// before another system block was appended to it) still matches, so its prefill is
+    /// skipped; the caller restores the depth the returned state carries.
     pub fn lookup_prefix(
         &mut self,
         tenant_id: Option<&str>,
@@ -1852,16 +1856,21 @@ impl<T> StaticPrefixStateCache<T> {
             return None;
         }
         self.prune_expired(now);
-        let prefix = &prompt_tokens[..prefix_len];
-        let k = Self::key(prefix);
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        let idx = self.entries.iter().position(|e| {
-            e.expires_at > now
-                && e.tenant_id.as_deref() == tenant_id
-                && e.key == k
-                && e.tokens.as_slice() == prefix
-        })?;
+        let idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let len = e.tokens.len();
+                e.expires_at > now
+                    && e.tenant_id.as_deref() == tenant_id
+                    && len <= prefix_len
+                    && e.tokens.as_slice() == &prompt_tokens[..len]
+            })
+            .max_by_key(|(_, e)| e.tokens.len())
+            .map(|(i, _)| i)?;
         self.entries[idx].last_used = tick;
         Some(&self.entries[idx].value)
     }
@@ -3436,10 +3445,76 @@ pub fn stall_budget_admits(
 }
 
 /// A pinned shared prefix and the scheduler clock of its last pin or hit.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PinnedPrefix {
     key: u64,
     last_used: u64,
+    /// Who an automatic system-prefix pin belongs to (`None` for an L1 `.q4state` prefix).
+    auto: Option<AutoPinOwner>,
+}
+
+/// The owner of an automatically pinned system prefix: only a request of the same tenant scope
+/// with exactly these tokens may alias its pages, and only while some claim on it is live.
+#[derive(Debug, Clone)]
+struct AutoPinOwner {
+    tenant: Option<String>,
+    prefix: std::sync::Arc<[i32]>,
+    claims: Vec<PrefixClaim>,
+}
+
+impl AutoPinOwner {
+    fn matches(&self, hint: &AutoPrefixHint, now: std::time::Instant) -> bool {
+        self.tenant == hint.tenant
+            && *self.prefix == *hint.prefix
+            && self.claims.iter().any(|c| c.expires_at > now)
+    }
+
+    /// Adds the claim of `hint`'s run until `now + hint.ttl`, replacing that run's earlier one
+    /// (a run's claim lasts until its latest request's deadline).
+    fn claim(&mut self, hint: &AutoPrefixHint, now: std::time::Instant) {
+        let expires_at = now + hint.ttl;
+        match self.claims.iter_mut().find(|c| c.run_id == hint.run_id) {
+            Some(c) => c.expires_at = expires_at,
+            None => self.claims.push(PrefixClaim {
+                run_id: hint.run_id.clone(),
+                expires_at,
+            }),
+        }
+    }
+}
+
+/// One request's hold on an automatic pin: its run (`None` when it names none) and deadline.
+#[derive(Debug, Clone)]
+struct PrefixClaim {
+    run_id: Option<String>,
+    expires_at: std::time::Instant,
+}
+
+/// The leading system prompt a request may share (see [`auto_system_prefix_hint`]), with the
+/// owner, exact tokens and lifetime its pin is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoPrefixHint {
+    /// [`auto_system_prefix_key`] of `tenant` and `prefix`.
+    pub key: u64,
+    /// `prefix.len()`: whole 16-token pages.
+    pub tokens: usize,
+    /// Tenant scope; requests of another scope (or the anonymous one) never share the pin.
+    pub tenant: Option<String>,
+    /// Run whose claim the pin carries, so deleting the run releases it.
+    pub run_id: Option<String>,
+    /// The exact prefix tokens; a lookup compares them, so a key collision never aliases.
+    pub prefix: std::sync::Arc<[i32]>,
+    /// How long this request may keep the pin alive.
+    pub ttl: std::time::Duration,
+}
+
+impl AutoPrefixHint {
+    fn shared(&self) -> L1PrefixHint {
+        L1PrefixHint {
+            key: self.key,
+            tokens: self.tokens,
+        }
+    }
 }
 
 /// Shortest prompt whose leading system block is pinned automatically.
@@ -3490,12 +3565,18 @@ pub fn auto_system_prefix_tokens(prompt: &[i32], system_role: &[i32]) -> Option<
         .then_some(tokens)
 }
 
-/// Shared-prefix key of an automatically pinned prefix: FNV-1a over its tokens, in a domain of
-/// its own so it never equals an L1 snapshot key of the same tokens.
-pub fn auto_system_prefix_key(prefix: &[i32]) -> u64 {
-    prefix
-        .iter()
-        .flat_map(|t| t.to_le_bytes())
+/// Shared-prefix key of an automatically pinned prefix: FNV-1a over its tenant scope and then
+/// its tokens, in a domain of its own so it never equals an L1 snapshot key of the same tokens.
+/// The scope is length-prefixed and tagged, so the same system prompt gets a different key in
+/// every tenant and in the anonymous scope. The pin still verifies owner and exact tokens.
+pub fn auto_system_prefix_key(tenant: Option<&str>, prefix: &[i32]) -> u64 {
+    let scope: Vec<u8> = match tenant {
+        None => vec![0],
+        Some(t) => [&[1u8][..], &(t.len() as u64).to_le_bytes(), t.as_bytes()].concat(),
+    };
+    scope
+        .into_iter()
+        .chain(prefix.iter().flat_map(|t| t.to_le_bytes()))
         .fold(0xcbf2_9ce4_8422_2325_u64 ^ 0x5359_5350_5245_4649, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         })
@@ -3584,19 +3665,33 @@ pub fn choose_tick_spec_mode(
 }
 
 /// The shared-prefix hint of `prompt`'s leading system block (see [`auto_system_prefix_tokens`])
-/// when [`auto_prefix_pin_allowed`].
+/// when [`auto_prefix_pin_allowed`], owned by the request's tenant and run (the contract's, or
+/// the generic request's) for the request's cache lifetime.
 pub fn auto_system_prefix_hint(
     prompt: &[i32],
     ext: &GenerateRequestExt,
     system_role: &[i32],
-) -> Option<L1PrefixHint> {
+) -> Option<AutoPrefixHint> {
     if !auto_prefix_pin_allowed(ext) {
         return None;
     }
     let tokens = auto_system_prefix_tokens(prompt, system_role)?;
-    Some(L1PrefixHint {
-        key: auto_system_prefix_key(&prompt[..tokens]),
+    let (tenant, run_id, ttl_secs) = match ext.contract.as_ref() {
+        Some(c) => (c.tenant_id.clone(), c.run_id.clone(), c.cache_ttl_secs),
+        None => (
+            ext.generic_prefix_cache_tenant.clone(),
+            ext.generic_run_id.clone(),
+            ext.generic_prefix_cache_ttl_secs.unwrap_or(0),
+        ),
+    };
+    let prefix = &prompt[..tokens];
+    Some(AutoPrefixHint {
+        key: auto_system_prefix_key(tenant.as_deref(), prefix),
         tokens,
+        tenant,
+        run_id,
+        prefix: prefix.into(),
+        ttl: std::time::Duration::from_secs(ttl_secs),
     })
 }
 
@@ -3705,7 +3800,53 @@ impl ConcurrentScheduler {
     /// for an unaligned tail, and private pages for the rest of the prompt. Fails with
     /// `OutOfKvPages` unless the free pages also cover [`admission_kv_pages_needed`]'s output
     /// headroom. Nothing is reserved on failure.
+    /// An automatic pin under the same key is never aliased through an L1 hint.
     pub fn admit_with_shared_prefix(
+        &mut self,
+        job_id: u64,
+        priority: qwen4_cache::paged_slot_pool::SlotPriority,
+        prompt_len: usize,
+        max_tokens: usize,
+        prefix: Option<L1PrefixHint>,
+    ) -> Result<SharedPrefixAdmission, qwen4_cache::paged_slot_pool::SlotPoolError> {
+        let prefix = prefix.filter(|h| {
+            !self.pinned_prefixes.iter().any(|p| p.key == h.key && p.auto.is_some())
+        });
+        self.admit_aliasing(job_id, priority, prompt_len, max_tokens, prefix)
+    }
+
+    /// [`Self::admit`] for a request whose leading system prompt is `prefix`: it aliases the
+    /// automatic pin under `prefix.key` only when that pin belongs to the same tenant scope,
+    /// holds exactly the same tokens and is still claimed at `now`; the admission then adds the
+    /// request's own claim (its run, until `now + prefix.ttl`). Otherwise it gets private pages.
+    pub fn admit_with_auto_prefix(
+        &mut self,
+        job_id: u64,
+        priority: qwen4_cache::paged_slot_pool::SlotPriority,
+        prompt_len: usize,
+        max_tokens: usize,
+        prefix: &AutoPrefixHint,
+        now: std::time::Instant,
+    ) -> Result<SharedPrefixAdmission, qwen4_cache::paged_slot_pool::SlotPoolError> {
+        let owned = self.pinned_prefixes.iter().position(|p| {
+            p.key == prefix.key && p.auto.as_ref().is_some_and(|o| o.matches(prefix, now))
+        });
+        let admission = self.admit_aliasing(
+            job_id,
+            priority,
+            prompt_len,
+            max_tokens,
+            owned.map(|_| prefix.shared()),
+        )?;
+        if let Some(owner) = owned.and_then(|i| self.pinned_prefixes[i].auto.as_mut())
+            && admission.shared_rows > 0
+        {
+            owner.claim(prefix, now);
+        }
+        Ok(admission)
+    }
+
+    fn admit_aliasing(
         &mut self,
         job_id: u64,
         priority: qwen4_cache::paged_slot_pool::SlotPriority,
@@ -3767,6 +3908,15 @@ impl ConcurrentScheduler {
         slot: usize,
         prefix: L1PrefixHint,
     ) -> Result<bool, qwen4_cache::paged_slot_pool::SlotPoolError> {
+        self.pin_prefix(slot, prefix, None)
+    }
+
+    fn pin_prefix(
+        &mut self,
+        slot: usize,
+        prefix: L1PrefixHint,
+        auto: Option<AutoPinOwner>,
+    ) -> Result<bool, qwen4_cache::paged_slot_pool::SlotPoolError> {
         use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, SlotPoolError};
         if self.pool.shared_prefix(prefix.key).is_some() {
             return Ok(false);
@@ -3785,20 +3935,93 @@ impl ConcurrentScheduler {
         self.pinned_prefixes.push(PinnedPrefix {
             key: prefix.key,
             last_used: self.lru_clock,
+            auto,
         });
         Ok(true)
     }
 
     /// [`Self::pin_l1_prefix`] for a leading system prompt found by [`auto_system_prefix_hint`],
-    /// counted in [`Self::auto_prefix_pins`].
+    /// owned by its tenant scope and exact tokens and claimed by its run until
+    /// `now + prefix.ttl`; counted in [`Self::auto_prefix_pins`]. When the same owner already
+    /// pinned it, the request's claim joins that pin instead (`Ok(false)`).
     pub fn pin_auto_prefix(
         &mut self,
         slot: usize,
-        prefix: L1PrefixHint,
+        prefix: &AutoPrefixHint,
+        now: std::time::Instant,
     ) -> Result<bool, qwen4_cache::paged_slot_pool::SlotPoolError> {
-        let pinned = self.pin_l1_prefix(slot, prefix)?;
+        if let Some(owner) = self
+            .pinned_prefixes
+            .iter_mut()
+            .find(|p| p.key == prefix.key)
+            .and_then(|p| p.auto.as_mut())
+        {
+            if owner.tenant == prefix.tenant && *owner.prefix == *prefix.prefix {
+                owner.claim(prefix, now);
+            }
+            return Ok(false);
+        }
+        let mut owner = AutoPinOwner {
+            tenant: prefix.tenant.clone(),
+            prefix: std::sync::Arc::clone(&prefix.prefix),
+            claims: Vec::new(),
+        };
+        owner.claim(prefix, now);
+        let pinned = self.pin_prefix(slot, prefix.shared(), Some(owner))?;
         self.auto_prefix_pins += u64::from(pinned);
         Ok(pinned)
+    }
+
+    /// Drops lapsed claims on automatic pins and unpins every pin left without one; returns
+    /// how many were unpinned. Slots that alias an unpinned prefix keep its pages (each page
+    /// holds one reference per mapping slot) until they release them.
+    pub fn expire_auto_prefixes(&mut self, now: std::time::Instant) -> usize {
+        self.unpin_unclaimed(|_, c| c.expires_at > now)
+    }
+
+    /// Drops the claims `run_id` of `tenant_id` holds on automatic pins and unpins every pin
+    /// left without one; returns how many were unpinned. Pages stay mapped by live slots.
+    pub fn release_run_prefixes(&mut self, tenant_id: &str, run_id: &str) -> usize {
+        self.unpin_unclaimed(|owner, c| {
+            !(owner.tenant.as_deref() == Some(tenant_id) && c.run_id.as_deref() == Some(run_id))
+        })
+    }
+
+    /// [`Self::release_run_prefixes`] for every deleted `(tenant, run)`, then
+    /// [`Self::expire_auto_prefixes`]; returns how many pins went.
+    pub fn release_stale_auto_prefixes(&mut self, deleted_runs: &[(String, String)], now: std::time::Instant) -> usize {
+        deleted_runs
+            .iter()
+            .map(|(tenant_id, run_id)| self.release_run_prefixes(tenant_id, run_id))
+            .sum::<usize>()
+            + self.expire_auto_prefixes(now)
+    }
+
+    fn unpin_unclaimed(&mut self, mut keep: impl FnMut(&AutoPinOwner, &PrefixClaim) -> bool) -> usize {
+        let mut unpinned = Vec::new();
+        self.pinned_prefixes.retain_mut(|p| {
+            let Some(owner) = p.auto.as_mut() else {
+                return true;
+            };
+            let kept: Vec<PrefixClaim> =
+                owner.claims.iter().filter(|c| keep(owner, c)).cloned().collect();
+            owner.claims = kept;
+            if owner.claims.is_empty() {
+                unpinned.push(p.key);
+                return false;
+            }
+            true
+        });
+        for key in &unpinned {
+            // The pool holds every key of `pinned_prefixes`, so the unpin cannot fail.
+            let _ = self.pool.unpin_shared_prefix(*key);
+        }
+        unpinned.len()
+    }
+
+    /// References to KV `page` (one per slot mapping it, plus one while a prefix pins it).
+    pub fn page_refcount(&self, page: u32) -> u32 {
+        self.pool.page_refcount(page)
     }
 
     fn touch_prefix(&mut self, key: u64) {
@@ -4671,10 +4894,15 @@ pub(crate) trait ConcurrentSlotBackend {
         None
     }
     /// The leading system prompt of `job` to share when it has no L1 prefix (see
-    /// [`auto_system_prefix_hint`]): the first request pins it, later ones alias its pages.
-    /// Default: none.
-    fn auto_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<L1PrefixHint> {
+    /// [`auto_system_prefix_hint`]): the first request pins it, later ones of the same owner
+    /// alias its pages. Default: none.
+    fn auto_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<AutoPrefixHint> {
         None
+    }
+    /// `(tenant, run)` pairs deleted since the last call whose automatic prefix pin claims the
+    /// scheduler must drop before its next admission. Default: none.
+    fn take_deleted_prefix_runs(&mut self) -> Vec<(String, String)> {
+        Vec::new()
     }
     /// Milliseconds on a monotonic clock, for prefill stall accounting and job wait times.
     fn now_ms(&mut self) -> f64 {
@@ -5132,18 +5360,11 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
         backend.serve_single(job);
         return None;
     }
-    let prompt_len = job.input.prompt_tokens.len();
+    let now = release_stale_auto_prefixes(backend, sched);
     let l1_hint = backend.l1_prefix_hint(&job);
     let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(&job) } else { None };
-    let hint = l1_hint.or(auto_hint);
     let admit = |sched: &mut ConcurrentScheduler| {
-        sched.admit_with_shared_prefix(
-            job.job_id,
-            concurrent_job_priority(&job),
-            prompt_len,
-            job.input.max_tokens,
-            hint,
-        )
+        admit_with_prefix_hints(sched, &job, l1_hint, auto_hint.as_ref(), now)
     };
     // Pinned prefixes hold pages: drop the least recently used one at a time until it fits.
     let admitted = loop {
@@ -5193,13 +5414,42 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     None
 }
 
+/// Drops the automatic prefix pin claims of runs deleted since the last admission and of lapsed
+/// deadlines, so no later admission aliases them; returns the time the sweep used.
+#[cfg(any(feature = "cuda", test))]
+fn release_stale_auto_prefixes<B: ConcurrentSlotBackend>(
+    backend: &mut B,
+    sched: &mut ConcurrentScheduler,
+) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    sched.release_stale_auto_prefixes(&backend.take_deleted_prefix_runs(), now);
+    now
+}
+
+/// Admits `job` aliasing its L1 prefix, or else its owner-verified automatic system prefix.
+#[cfg(any(feature = "cuda", test))]
+fn admit_with_prefix_hints(
+    sched: &mut ConcurrentScheduler,
+    job: &ConcurrentJob,
+    l1_hint: Option<L1PrefixHint>,
+    auto_hint: Option<&AutoPrefixHint>,
+    now: std::time::Instant,
+) -> Result<SharedPrefixAdmission, qwen4_cache::paged_slot_pool::SlotPoolError> {
+    let (priority, prompt_len, max_tokens) =
+        (concurrent_job_priority(job), job.input.prompt_tokens.len(), job.input.max_tokens);
+    match (l1_hint, auto_hint) {
+        (None, Some(auto)) => sched.admit_with_auto_prefix(job.job_id, priority, prompt_len, max_tokens, auto, now),
+        (l1, _) => sched.admit_with_shared_prefix(job.job_id, priority, prompt_len, max_tokens, l1),
+    }
+}
+
 /// Finalizes a slot whose prompt prefill just completed (either single-shot or chunked).
 #[cfg(any(feature = "cuda", test))]
 fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
     backend: &mut B,
     sched: &mut ConcurrentScheduler,
     live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
-    slot_hints: (usize, Option<L1PrefixHint>, Option<L1PrefixHint>),
+    slot_hints: (usize, Option<L1PrefixHint>, Option<AutoPrefixHint>),
     job: ConcurrentJob,
     out: SlotPrefillOutcome,
 ) {
@@ -5213,7 +5463,7 @@ fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
     // The first request with this system prompt pins it while the pool has room to spare.
     if let Some(h) = auto_hint
         && sched.free_kv_pages() >= AUTO_PREFIX_PIN_MIN_FREE_PAGES
-        && let Err(err) = sched.pin_auto_prefix(slot, h)
+        && let Err(err) = sched.pin_auto_prefix(slot, &h, std::time::Instant::now())
     {
         tracing::warn!(slot, error = %err, "failed to pin the system prefix pages");
     }
@@ -5254,7 +5504,7 @@ struct PendingBgPrefill {
     page_table: Vec<u32>,
     shared_rows: usize,
     l1_hint: Option<L1PrefixHint>,
-    auto_hint: Option<L1PrefixHint>,
+    auto_hint: Option<AutoPrefixHint>,
     job: ConcurrentJob,
     cursor: usize,
     parked_in_slot: bool,
@@ -5274,18 +5524,11 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
     chunk_limit: usize,
 ) -> Result<Option<Box<PendingBgPrefill>>, Box<ConcurrentJob>> {
     use qwen4_cache::paged_slot_pool::SlotPoolError;
-    let prompt_len = job.input.prompt_tokens.len();
+    let now = release_stale_auto_prefixes(backend, sched);
     let l1_hint = backend.l1_prefix_hint(&job);
     let auto_hint = if l1_hint.is_none() { backend.auto_prefix_hint(&job) } else { None };
-    let hint = l1_hint.or(auto_hint);
     let admit = |sched: &mut ConcurrentScheduler| {
-        sched.admit_with_shared_prefix(
-            job.job_id,
-            concurrent_job_priority(&job),
-            prompt_len,
-            job.input.max_tokens,
-            hint,
-        )
+        admit_with_prefix_hints(sched, &job, l1_hint, auto_hint.as_ref(), now)
     };
     let admitted = loop {
         match admit(sched) {
@@ -5638,6 +5881,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         if bg_prefill.as_ref().is_none_or(|b| b.parked_in_slot) {
             backend.service_control();
         }
+        // Idle pins of deleted runs or past their deadline release their pages every tick.
+        release_stale_auto_prefixes(backend, sched);
         // Drain EVERY newly arrived job up to pool capacity before scheduling this tick so bursts
         // (e.g. C=32 simultaneous arrivals) do not suffer 1-job-per-tick queue starvation and
         // Interactive short prompts waiting behind Background jobs are seen immediately.
@@ -5982,9 +6227,16 @@ pub struct GenerateRequestExt {
     pub generic_prefix_cache_ttl_secs: Option<u64>,
     /// Whether a non-contract, non-ZDR generic OpenAI request may write/pin its system prefix.
     pub generic_prefix_cache_write: bool,
-    /// Optional `x-perence-tenant-id` header for generic non-contract requests so static prefix
-    /// caching stays strictly isolated per tenant.
+    /// `x-perence-tenant-id` of a request without a contract: the tenant scope of its static
+    /// prefixes, automatic prefix pins and image embeddings.
     pub generic_prefix_cache_tenant: Option<String>,
+    /// `x-perence-run-id` of a request without a contract: the run whose claims its cached
+    /// prefixes and image embeddings carry, so `DELETE /v1/cache/run/{id}` releases them.
+    pub generic_run_id: Option<String>,
+    /// Host embeddings the HTTP task claimed for images it sends as zero-pixel placeholders
+    /// (index `i` matches `GenerateInput::images[i]`), so an eviction between admission and
+    /// execution cannot leave a placeholder without its embedding.
+    pub vision_claims: Vec<Option<std::sync::Arc<qwen4_cache::ttl_session_cache::VisionEmbedding>>>,
 }
 
 /// Tracks a request's open `<think>` block against its thinking budget. It starts open when the
@@ -6186,12 +6438,120 @@ pub const DEFAULT_SESSION_CHECKPOINT_RAM_BYTES: usize = 8 * 1024 * 1024 * 1024;
 /// Default host RAM budget for L3 BF16 vision embeddings.
 pub const DEFAULT_VISION_CACHE_RAM_BYTES: usize = 1024 * 1024 * 1024;
 
+/// Who owns the image embeddings a request leaves behind and whether it may leave any, resolved
+/// once per request so the host store, the device cache and the HTTP index agree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionCachePolicy {
+    /// Tenant scope (`None` = the anonymous shared scope).
+    pub tenant: Option<String>,
+    /// Run whose claim each stored embedding carries, so deleting the run releases it.
+    pub run_id: Option<String>,
+    /// Lifetime of what the request may store; `None` when it may store nothing (ZDR, read-only,
+    /// zero TTL, blind-key encrypted runs, final turns, or no cache policy at all).
+    pub write_ttl_secs: Option<u64>,
+}
+
+impl VisionCachePolicy {
+    /// A contract's tenant, run and TTL; otherwise the generic request's. Blind runs keep
+    /// their image state out of the plaintext stores, and a final turn stores nothing.
+    pub fn for_request(ext: &GenerateRequestExt) -> Self {
+        let may_write = ext.blind_cache_key.is_none() && !ext.final_turn;
+        match ext.contract.as_ref() {
+            Some(c) => Self {
+                tenant: c.tenant_id.clone(),
+                run_id: c.run_id.clone(),
+                write_ttl_secs: (may_write && !c.zdr && c.cache_ttl_secs > 0)
+                    .then_some(c.cache_ttl_secs),
+            },
+            None => Self {
+                tenant: ext.generic_prefix_cache_tenant.clone(),
+                run_id: ext.generic_run_id.clone(),
+                write_ttl_secs: ext
+                    .generic_prefix_cache_ttl_secs
+                    .filter(|&t| may_write && ext.generic_prefix_cache_write && t > 0),
+            },
+        }
+    }
+
+    /// `POST /v1/prewarm`: the contract's owner and TTL, or the shared scope under the default
+    /// ephemeral TTL without one.
+    pub fn for_prewarm(contract: Option<&crate::tool_routing::RequestContract>) -> Self {
+        match contract {
+            Some(c) => Self {
+                tenant: c.tenant_id.clone(),
+                run_id: c.run_id.clone(),
+                write_ttl_secs: (!c.zdr && c.cache_ttl_secs > 0).then_some(c.cache_ttl_secs),
+            },
+            None => Self {
+                tenant: None,
+                run_id: None,
+                write_ttl_secs: Some(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS),
+            },
+        }
+    }
+}
+
+/// Key of an image embedding in the host store. A tenant only sees its own scope, and
+/// anonymous requests only the shared scope, so a `perence-sha256:` reference can never probe
+/// whether another tenant uploaded an image.
+pub fn vision_cache_key(
+    tenant: Option<&str>,
+    sha256: &[u8; 32],
+) -> qwen4_cache::ttl_session_cache::VisionCacheKey {
+    use qwen4_cache::ttl_session_cache::{VisionCacheKey, VisionScope};
+    VisionCacheKey {
+        scope: tenant.map_or(VisionScope::Shared, |t| VisionScope::Tenant(t.to_string())),
+        preprocess_version: VISION_PREPROCESS_VERSION,
+        raw_image_sha256: *sha256,
+    }
+}
+
+/// Runs deleted through `DELETE /v1/cache/run/{id}` whose GPU-side state the GPU worker still
+/// has to release: device image claims and automatic prefix pins. The HTTP task records each
+/// deletion here before answering, and the worker drains it before its next lookup.
+#[derive(Debug, Default)]
+pub struct PendingRunDeletions {
+    prefix_pins: Vec<(String, String)>,
+    device_images: Vec<(String, String)>,
+}
+
+impl PendingRunDeletions {
+    pub fn record(&mut self, tenant_id: &str, run_id: &str) {
+        let run = (tenant_id.to_string(), run_id.to_string());
+        self.prefix_pins.push(run.clone());
+        self.device_images.push(run);
+    }
+
+    /// `(tenant, run)` pairs whose automatic prefix pin claims are still to be dropped.
+    pub fn take_prefix_pins(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.prefix_pins)
+    }
+
+    /// `(tenant, run)` pairs whose device image claims are still to be dropped.
+    pub fn take_device_images(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.device_images)
+    }
+}
+
+/// The run-scoped caches the HTTP task reaches without the checkpoint store's lock: the host
+/// image store (claimed by the HTTP image probe) and the GPU-side deletion queue.
+#[derive(Debug, Clone)]
+pub struct RunScopedCacheHandles {
+    pub vision: std::sync::Arc<std::sync::Mutex<qwen4_cache::ttl_session_cache::VisionCacheStore>>,
+    pub run_deletions: std::sync::Arc<std::sync::Mutex<PendingRunDeletions>>,
+}
+
+/// Locks a run-scoped cache, recovering it from a poisoned lock.
+pub fn lock_run_scoped<T>(lock: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// L2 conversation checkpoints + L3 pre-decode vision cache + RAM-only session pattern store,
 /// all honoring client TTL, explicit run deletion, and ZDR.
 #[derive(Debug)]
 pub struct EngineSessionCaches {
     checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore,
-    vision: qwen4_cache::ttl_session_cache::VisionCacheStore,
+    run_scoped: RunScopedCacheHandles,
     session_patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
     draft_ring_purges: std::sync::Arc<Dflash2RingPurgeQueue>,
     weights_fingerprint: u64,
@@ -6208,10 +6568,15 @@ impl EngineSessionCaches {
             checkpoints: qwen4_cache::ttl_session_cache::ConversationCheckpointStore::new(
                 checkpoint_config,
             )?,
-            vision: qwen4_cache::ttl_session_cache::VisionCacheStore::new(
-                vision_budget_bytes,
-                max_ttl,
-            ),
+            run_scoped: RunScopedCacheHandles {
+                vision: std::sync::Arc::new(std::sync::Mutex::new(
+                    qwen4_cache::ttl_session_cache::VisionCacheStore::new(
+                        vision_budget_bytes,
+                        max_ttl,
+                    ),
+                )),
+                run_deletions: std::sync::Arc::default(),
+            },
             session_patterns: std::sync::Arc::new(std::sync::Mutex::new(
                 qwen4_cache::SessionPatternStore::default(),
             )),
@@ -6243,18 +6608,10 @@ impl EngineSessionCaches {
         )
     }
 
-    /// A tenant only sees its own scope, and anonymous requests only the shared scope, so a
-    /// `perence-sha256:` reference can never probe whether another tenant uploaded an image.
-    fn vision_key(
-        tenant: Option<&str>,
-        sha256: &[u8; 32],
-    ) -> qwen4_cache::ttl_session_cache::VisionCacheKey {
-        use qwen4_cache::ttl_session_cache::{VisionCacheKey, VisionScope};
-        VisionCacheKey {
-            scope: tenant.map_or(VisionScope::Shared, |t| VisionScope::Tenant(t.to_string())),
-            preprocess_version: VISION_PREPROCESS_VERSION,
-            raw_image_sha256: *sha256,
-        }
+    /// Handles to the host image store and the GPU-side run deletion queue, which have locks of
+    /// their own so the HTTP task never waits behind checkpoint I/O.
+    pub fn run_scoped_handles(&self) -> RunScopedCacheHandles {
+        self.run_scoped.clone()
     }
 
     /// `true` when a live BF16 embedding for this raw-image hash exists in the caller's scope.
@@ -6284,31 +6641,31 @@ impl EngineSessionCaches {
         tenant: Option<&str>,
         sha256: &[u8; 32],
     ) -> Option<std::sync::Arc<qwen4_cache::ttl_session_cache::VisionEmbedding>> {
-        self.vision.lookup_by_hash(
-            &Self::vision_key(tenant, sha256),
+        lock_run_scoped(&self.run_scoped.vision).lookup_by_hash(
+            &vision_cache_key(tenant, sha256),
             std::time::SystemTime::now(),
         )
     }
 
-    /// Stores an embedding under the contract's tenant (shared scope when anonymous). Requests
-    /// without a contract get the default ephemeral TTL.
+    /// Stores an embedding in `policy`'s tenant scope, claimed by its run until its TTL; a
+    /// policy that may not write stores nothing (`SkippedZeroDataRetention`).
     pub fn put_vision(
         &mut self,
-        contract: Option<&crate::tool_routing::RequestContract>,
+        policy: &VisionCachePolicy,
         sha256: &[u8; 32],
         embedding: qwen4_cache::ttl_session_cache::VisionEmbedding,
     ) -> Result<
         qwen4_cache::ttl_session_cache::PutOutcome,
         qwen4_cache::ttl_session_cache::SessionCacheError,
     > {
-        let policy = contract.map_or(
-            qwen4_cache::ttl_session_cache::CacheRetentionPolicy::from_client(false, None),
-            Self::retention_policy,
-        );
-        let tenant = contract.and_then(|c| c.tenant_id.as_deref());
-        self.vision.put(
-            Self::vision_key(tenant, sha256),
-            policy,
+        use qwen4_cache::ttl_session_cache::CacheRetentionPolicy;
+        let retention = policy.write_ttl_secs.map_or(CacheRetentionPolicy::ZeroDataRetention, |t| {
+            CacheRetentionPolicy::from_client(false, Some(std::time::Duration::from_secs(t)))
+        });
+        lock_run_scoped(&self.run_scoped.vision).put(
+            vision_cache_key(policy.tenant.as_deref(), sha256),
+            policy.run_id.as_deref(),
+            retention,
             embedding,
             std::time::SystemTime::now(),
         )
@@ -6429,7 +6786,8 @@ impl EngineSessionCaches {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_expired(std::time::Instant::now());
-        Ok(self.checkpoints.evict_expired(now)? + self.vision.evict_expired(now) + pat_evicted)
+        let vision_evicted = lock_run_scoped(&self.run_scoped.vision).evict_expired(now);
+        Ok(self.checkpoints.evict_expired(now)? + vision_evicted + pat_evicted)
     }
 
     pub fn checkpoint_ram_bytes(&self) -> usize {
@@ -6445,7 +6803,7 @@ impl EngineSessionCaches {
     }
 
     pub fn vision_bytes(&self) -> usize {
-        self.vision.bytes_used()
+        lock_run_scoped(&self.run_scoped.vision).bytes_used()
     }
 }
 
@@ -6774,15 +7132,20 @@ pub struct RunCacheDeletion {
 }
 
 /// `DELETE /v1/cache/run/{id}`: shreds the blind run first (zeroizing 32-byte secrets under a
-/// lock nothing holds for long), then evicts plaintext checkpoints inline when the store is free
-/// or on a background thread when it is not, so the caller never waits behind a save.
+/// lock nothing holds for long), drops the run's claims on host image embeddings, queues its
+/// device image claims and automatic prefix pins for the GPU worker (which drains the queue
+/// before its next lookup), then evicts plaintext checkpoints inline when the store is free or
+/// on a background thread when it is not, so the caller never waits behind a save.
 pub fn delete_run_caches(
     blind: &EngineBlindCache,
     sessions: &std::sync::Arc<std::sync::Mutex<EngineSessionCaches>>,
+    run_scoped: &RunScopedCacheHandles,
     tenant_id: &str,
     run_id: &str,
 ) -> RunCacheDeletion {
     let blind_erased = blind.delete_run(tenant_id, run_id);
+    lock_run_scoped(&run_scoped.run_deletions).record(tenant_id, run_id);
+    lock_run_scoped(&run_scoped.vision).evict_run(tenant_id, run_id);
     let evict = |caches: &mut EngineSessionCaches| match caches.evict_run(tenant_id, run_id) {
         Ok(n) => CheckpointEviction::Evicted(n),
         Err(err) => CheckpointEviction::Failed(err.to_string()),
@@ -8964,6 +9327,183 @@ pub(crate) fn vram_vision_key(
         d
     });
     (tenant.map(str::to_string), digest)
+}
+
+#[cfg(any(feature = "cuda", test))]
+/// One owner's hold on a device image entry: the run that cached or reused it (`None` for
+/// requests that name no run) and when that hold lapses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VisionRunClaim {
+    pub run_id: Option<String>,
+    pub expires_at: std::time::Instant,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl VisionCachePolicy {
+    /// The claim a device entry this request caches or reuses carries; `None` when the request
+    /// may not leave image state behind.
+    pub(crate) fn device_claim(&self, now: std::time::Instant) -> Option<VisionRunClaim> {
+        self.write_ttl_secs.map(|ttl| VisionRunClaim {
+            run_id: self.run_id.clone(),
+            expires_at: now + std::time::Duration::from_secs(ttl),
+        })
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug)]
+struct DeviceVisionEntry<B> {
+    key: VramVisionKey,
+    grid_thw: (usize, usize, usize),
+    buf: B,
+    bytes: usize,
+    /// No claim: encoded or uploaded by the current turn of a request that may not cache it,
+    /// so [`DeviceVisionCache::drop_unclaimed`] removes it when that turn ends.
+    claims: Vec<VisionRunClaim>,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B> DeviceVisionEntry<B> {
+    fn is_live(&self, now: std::time::Instant) -> bool {
+        self.claims.is_empty() || self.claims.iter().any(|c| c.expires_at > now)
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+/// LRU cache of image embeddings already on the device (`B` is the device buffer), keyed by
+/// tenant scope + raw-image SHA-256 + patch grid. Each entry carries the claims of the runs that
+/// cached or reused it, so run deletion and expiry release it like the host store does, while
+/// an entry written by a request that may not cache lives only until its turn ends.
+#[derive(Debug)]
+pub(crate) struct DeviceVisionCache<B> {
+    entries: std::collections::VecDeque<DeviceVisionEntry<B>>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B: Clone> DeviceVisionCache<B> {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::VecDeque::with_capacity(max_entries),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn position(&self, key: &VramVisionKey, grid_thw: (usize, usize, usize), now: std::time::Instant) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.key == *key && e.grid_thw == grid_thw && e.is_live(now))
+    }
+
+    /// Whether a live entry for `key` and `grid_thw` is cached.
+    pub(crate) fn contains(&self, key: &VramVisionKey, grid_thw: (usize, usize, usize), now: std::time::Instant) -> bool {
+        self.position(key, grid_thw, now).is_some()
+    }
+
+    /// Whether a live entry for `key` is cached under any grid.
+    pub(crate) fn contains_key(&self, key: &VramVisionKey, now: std::time::Instant) -> bool {
+        self.entries.iter().any(|e| e.key == *key && e.is_live(now))
+    }
+
+    /// The buffer of a live entry, without touching its LRU position.
+    pub(crate) fn peek(&self, key: &VramVisionKey, grid_thw: (usize, usize, usize), now: std::time::Instant) -> Option<B> {
+        self.position(key, grid_thw, now).map(|i| self.entries[i].buf.clone())
+    }
+
+    /// The buffer of a live entry and its embedding bytes, made most recently used.
+    pub(crate) fn get(
+        &mut self,
+        key: &VramVisionKey,
+        grid_thw: (usize, usize, usize),
+        now: std::time::Instant,
+    ) -> Option<(B, usize)> {
+        let entry = self.entries.remove(self.position(key, grid_thw, now)?)?;
+        let hit = (entry.buf.clone(), entry.bytes);
+        self.entries.push_back(entry);
+        Some(hit)
+    }
+
+    /// Caches `buf`, evicting least recently used entries until it fits; `claim` is `None` for
+    /// a request that may not cache it. An entry larger than the whole budget is not cached.
+    pub(crate) fn insert(
+        &mut self,
+        key: VramVisionKey,
+        grid_thw: (usize, usize, usize),
+        buf: B,
+        bytes: usize,
+        claim: Option<VisionRunClaim>,
+    ) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= evicted.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push_back(DeviceVisionEntry {
+            key,
+            grid_thw,
+            buf,
+            bytes,
+            claims: claim.into_iter().collect(),
+        });
+    }
+
+    /// Adds `claim` to the cached entry, replacing the same run's earlier claim.
+    pub(crate) fn claim(&mut self, key: &VramVisionKey, grid_thw: (usize, usize, usize), claim: VisionRunClaim) {
+        let Some(entry) = self.entries.iter_mut().find(|e| e.key == *key && e.grid_thw == grid_thw) else {
+            return;
+        };
+        match entry.claims.iter_mut().find(|c| c.run_id == claim.run_id) {
+            Some(held) => held.expires_at = claim.expires_at,
+            None => entry.claims.push(claim),
+        }
+    }
+
+    /// Removes every entry the current turn could use but may not leave behind.
+    pub(crate) fn drop_unclaimed(&mut self) {
+        self.retain_claimed(|_, _| true);
+    }
+
+    /// Drops the claims `run_id` of `tenant_id` holds; returns how many entries that freed.
+    pub(crate) fn release_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
+        self.retain_claimed(|key, c| {
+            !(key.0.as_deref() == Some(tenant_id) && c.run_id.as_deref() == Some(run_id))
+        })
+    }
+
+    /// Drops lapsed claims; returns how many entries that freed.
+    pub(crate) fn expire(&mut self, now: std::time::Instant) -> usize {
+        self.retain_claimed(|_, c| c.expires_at > now)
+    }
+
+    /// Keeps the claims `keep` accepts and removes every entry left without one.
+    fn retain_claimed(&mut self, mut keep: impl FnMut(&VramVisionKey, &VisionRunClaim) -> bool) -> usize {
+        let before = self.entries.len();
+        let mut freed = 0usize;
+        self.entries.retain_mut(|e| {
+            e.claims.retain(|c| keep(&e.key, c));
+            let live = !e.claims.is_empty();
+            if !live {
+                freed += e.bytes;
+            }
+            live
+        });
+        self.bytes -= freed;
+        before - self.entries.len()
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -13773,13 +14313,13 @@ mod cuda_engine {
         V30_LMHEAD_W4A4_TOPK32, v30_lmhead_dims,
         should_use_v30_moe_m16, choose_paged_verify_splits, verify_split_partials_fit,
         Wave7Profile, wave7_profile_fields, single_stream_think_override, ThinkingBudgetTracker,
-        auto_system_prefix_hint,
+        auto_system_prefix_hint, AutoPrefixHint, VisionCachePolicy,
         hc_stream0_gather_2d, l1_prefix_is_text_only, should_run_mtp_prefill_chunk,
         WarmupPauseGuard, single_stream_spec_active, VerifyProfileArm, PREFILL_PROFILE_MIN_ROWS, prefill_layer_profile_line, V29_DFLASH2_SHORTLIST_DYNLEN, V29_STOCH_VERIFY, V29_LMHEAD_TOPK32, v29_lmhead_dims, concurrent_verify_lmhead_blocks,
         V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, should_use_v29_hc_up_mix, v29_hc_inject_dims,
         V29_SHARED_GATE_DOT, should_use_v29_shared_gate, v29_shared_gate_dims,
     };
-    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
@@ -28153,14 +28693,6 @@ mod cuda_engine {
         req_seed: u64,
     }
 
-    struct VisionCacheEntry {
-        /// Tenant scope + raw-image SHA-256 (see [`vram_vision_key`]).
-        key: VramVisionKey,
-        grid_thw: (usize, usize, usize),
-        embeds_dev: Arc<DeviceBuffer>,
-        bytes: usize,
-    }
-
     /// Multi-tool VRAM-resident `.q4state` payload for `< 0.1 ms` async GDDR7 DtoD cross-tool
     /// switching with zero `cuMemHostAlloc`, zero H2D transfer, and zero `backend.synchronize()`.
     struct VramToolState {
@@ -28487,8 +29019,10 @@ mod cuda_engine {
         decode_step_pinned: Option<PinnedHostBuffer>,
         decode_out_pinned: Option<PinnedHostBuffer>,
         ssd_engram: Option<Arc<SsdEngramRuntime>>,
-        vision_cache: VecDeque<VisionCacheEntry>,
-        vision_cache_bytes: usize,
+        /// Device image embeddings, keyed by tenant scope + raw-image SHA-256 + grid.
+        vision_cache: super::DeviceVisionCache<Arc<DeviceBuffer>>,
+        /// Host image store and the GPU-side run deletion queue (see [`RunScopedCacheHandles`]).
+        run_scoped: super::RunScopedCacheHandles,
         tokenizer: Arc<Qwen4Tokenizer>,
         /// Pre-indexed vocabulary metadata for fast per-slot JSON Schema bitmask generation.
         grammar_vocab: Arc<crate::json_grammar::GrammarVocab>,
@@ -28684,10 +29218,15 @@ mod cuda_engine {
         cache_turn: Option<u64>,
     }
 
-    /// Scoped VRAM vision key per image: the contract's tenant plus the image's raw SHA-256
-    /// (falling back to `content_hash` when the request carries no hashed image inputs).
-    fn request_vision_keys(input: &GenerateInput, ext: &GenerateRequestExt) -> Vec<VramVisionKey> {
-        let tenant = ext.contract.as_ref().and_then(|c| c.tenant_id.as_deref());
+    /// Scoped VRAM vision key per image: the request's resolved tenant (see
+    /// [`VisionCachePolicy::for_request`]) plus the image's raw SHA-256 (falling back to
+    /// `content_hash` when the request carries no hashed image inputs).
+    fn request_vision_keys(
+        input: &GenerateInput,
+        ext: &GenerateRequestExt,
+        policy: &VisionCachePolicy,
+    ) -> Vec<VramVisionKey> {
+        let tenant = policy.tenant.as_deref();
         let refs = ext
             .vision_inputs
             .as_deref()
@@ -29778,9 +30317,13 @@ mod cuda_engine {
         /// The prompt's leading `system` block (see [`auto_system_prefix_hint`]). Its KV rows
         /// depend only on its own tokens at positions `0..tokens`, so a later request with the
         /// same block computes identical rows, and its prefill copy skips the aliased ones.
-        fn auto_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
+        fn auto_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<AutoPrefixHint> {
             let role = self.engine.tokenizer.tokenize_segment("system", false);
             auto_system_prefix_hint(&job.input.prompt_tokens, &job.ext, &role)
+        }
+
+        fn take_deleted_prefix_runs(&mut self) -> Vec<(String, String)> {
+            super::lock_run_scoped(&self.engine.run_scoped.run_deletions).take_prefix_pins()
         }
 
         fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], k: usize) -> ConcurrentSpecPartition {
@@ -31436,10 +31979,11 @@ mod cuda_engine {
                 decode_step_pinned: None,
                 decode_out_pinned: None,
                 ssd_engram,
-                vision_cache: VecDeque::with_capacity(
-                    super::vision_vram_cache_limits(unified_memory).0,
-                ),
-                vision_cache_bytes: 0,
+                vision_cache: {
+                    let (max_entries, max_bytes) = super::vision_vram_cache_limits(unified_memory);
+                    super::DeviceVisionCache::new(max_entries, max_bytes)
+                },
+                run_scoped: session_caches.run_scoped_handles(),
                 grammar_vocab: Arc::new(crate::json_grammar::GrammarVocab::from_tokenizer(
                     &tokenizer,
                 )),
@@ -31969,8 +32513,23 @@ mod cuda_engine {
             self.nvml.latest()
         }
 
-        /// Drops expired L2 checkpoints (RAM + SSD files), blind runs, and L3 vision embeddings.
+        /// Drops expired L2 checkpoints (RAM + SSD files), blind runs, L3 vision embeddings,
+        /// device image claims and automatic prefix pins (also those of deleted runs).
         pub fn evict_expired_session_caches(&mut self) -> Result<usize> {
+            self.release_stale_device_images();
+            match self.concurrent.as_mut() {
+                Some(cb) => {
+                    let deleted =
+                        super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
+                    cb.scheduler.release_stale_auto_prefixes(&deleted, Instant::now());
+                }
+                // Without a slot pool nothing is ever pinned, so pin deletions are moot.
+                None if self.concurrent_telemetry_snapshot.is_none() => {
+                    super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
+                }
+                // A running batch's driver releases them before each admission and tick.
+                None => {}
+            }
             let blind = self.blind_cache.evict_expired(unix_now_secs());
             let rings = self.dflash2_apply_ring_purges()?;
             lock_session_caches(&self.session_caches)
@@ -31987,8 +32546,8 @@ mod cuda_engine {
 
         /// `POST /v1/prewarm`: uploads the contract's `.q4state` tool snapshot into the VRAM bank
         /// and runs the ViT on `images` (raw SHA-256 + preprocessed image) whose BF16 embeddings
-        /// are not cached yet, storing them under the contract's TTL. Under ZDR nothing may be
-        /// retained, so images are neither encoded nor stored.
+        /// are not cached yet, storing them under the contract's TTL. When nothing may be
+        /// retained (ZDR or a zero TTL), images are neither encoded nor stored.
         pub fn prewarm_request(
             &mut self,
             contract: Option<&crate::tool_routing::RequestContract>,
@@ -32017,17 +32576,19 @@ mod cuda_engine {
             }
             stats.state_ms = t_state.elapsed().as_secs_f64() * 1000.0;
 
-            if contract.is_some_and(|c| c.zdr) || images.is_empty() {
+            let policy = super::VisionCachePolicy::for_prewarm(contract);
+            if policy.write_ttl_secs.is_none() || images.is_empty() {
                 return Ok(stats);
             }
             let vit = self
                 .vision
                 .as_ref()
                 .ok_or_else(|| anyhow!("prewarm with images requires the vision encoder"))?;
-            let tenant = contract.and_then(|c| c.tenant_id.as_deref());
             let t_vis = Instant::now();
             for (sha, img) in images {
-                if lock_session_caches(&self.session_caches).lookup_vision_hash(tenant, sha) {
+                if lock_session_caches(&self.session_caches)
+                    .lookup_vision_hash(policy.tenant.as_deref(), sha)
+                {
                     stats.images_already_cached += 1;
                     continue;
                 }
@@ -32036,7 +32597,7 @@ mod cuda_engine {
                     .context("encode prewarm image with VisionEncoderGpu")?;
                 stats.images_encoded += 1;
                 let outcome = lock_session_caches(&self.session_caches)
-                    .put_vision(contract, sha, vision_embedding_from_f32(img, &embeds)?)
+                    .put_vision(&policy, sha, vision_embedding_from_f32(img, &embeds)?)
                     .map_err(|err| anyhow!("store prewarm vision embedding: {err}"))?;
                 if matches!(outcome, qwen4_cache::ttl_session_cache::PutOutcome::Stored(_)) {
                     stats.images_stored += 1;
@@ -32046,30 +32607,33 @@ mod cuda_engine {
             Ok(stats)
         }
 
-        /// Uploads L3 BF16 embeddings into the VRAM vision cache for images the VRAM cache does
-        /// not hold, so the prefill path sees a cache hit and skips the ViT. Returns the count.
+        /// Uploads host BF16 embeddings into the VRAM vision cache for images the VRAM cache does
+        /// not hold, so the prefill path sees a cache hit and skips the ViT: the embedding the
+        /// HTTP task claimed for a placeholder image, else the host store's copy in the
+        /// request's scope. Each upload carries `claim` (`None` for a request that may not cache
+        /// it, so it leaves with the turn). Returns the count.
         fn inject_l3_vision_embeddings(
             &mut self,
             input: &GenerateInput,
             ext: &GenerateRequestExt,
-            vision_keys: &[VramVisionKey],
+            (policy, vision_keys, claim): (&VisionCachePolicy, &[VramVisionKey], Option<&super::VisionRunClaim>),
         ) -> Result<usize> {
             let Some(refs) = ext.vision_inputs.as_ref().filter(|r| r.len() == input.images.len())
             else {
                 return Ok(0);
             };
-            let tenant = ext.contract.as_ref().and_then(|c| c.tenant_id.clone());
+            let now = Instant::now();
             let mut injected = 0usize;
-            for ((img, vref), key) in input.images.iter().zip(refs).zip(vision_keys) {
-                if self
-                    .vision_cache
-                    .iter()
-                    .any(|e| e.key == *key && e.grid_thw == img.grid_thw)
-                {
+            for (i, ((img, vref), key)) in input.images.iter().zip(refs).zip(vision_keys).enumerate() {
+                if self.vision_cache.contains(key, img.grid_thw, now) {
                     continue;
                 }
-                let Some(emb) = lock_session_caches(&self.session_caches)
-                    .lookup_vision(tenant.as_deref(), &vref.sha256())
+                let claimed = ext.vision_claims.get(i).cloned().flatten();
+                let Some(emb) = claimed
+                    .or_else(|| {
+                        lock_session_caches(&self.session_caches)
+                            .lookup_vision(policy.tenant.as_deref(), &vref.sha256())
+                    })
                     .filter(|e| {
                         e.num_tokens == img.num_merged_tokens
                             && e.bf16_embeddings.len() == e.num_tokens * HIDDEN_SIZE
@@ -32084,75 +32648,61 @@ mod cuda_engine {
                     .collect();
                 let mut dev = self.backend.alloc_device_bytes_raw(host.len())?;
                 dev.copy_from_host(&host)?;
-                self.push_vram_vision_entry(VisionCacheEntry {
-                    key: key.clone(),
-                    grid_thw: img.grid_thw,
-                    embeds_dev: Arc::new(dev),
-                    bytes: host.len(),
-                });
+                self.vision_cache
+                    .insert(key.clone(), img.grid_thw, Arc::new(dev), host.len(), claim.cloned());
                 injected += 1;
             }
             Ok(injected)
         }
 
-        fn push_vram_vision_entry(&mut self, entry: VisionCacheEntry) {
-            let (max_entries, max_bytes) =
-                super::vision_vram_cache_limits(self.hardware_profile.unified_memory);
-            if entry.bytes > max_bytes {
-                return;
+        /// Releases device image claims of runs deleted since the last turn and of lapsed
+        /// deadlines, before any lookup can reuse them.
+        fn release_stale_device_images(&mut self) {
+            let deleted = super::lock_run_scoped(&self.run_scoped.run_deletions).take_device_images();
+            for (tenant_id, run_id) in &deleted {
+                self.vision_cache.release_run(tenant_id, run_id);
             }
-            while self.vision_cache.len() >= max_entries
-                || self.vision_cache_bytes + entry.bytes > max_bytes
-            {
-                let Some(evicted) = self.vision_cache.pop_front() else {
-                    break;
-                };
-                self.vision_cache_bytes = self.vision_cache_bytes.saturating_sub(evicted.bytes);
-            }
-            self.vision_cache_bytes += entry.bytes;
-            self.vision_cache.push_back(entry);
+            self.vision_cache.expire(Instant::now());
         }
 
         /// Writes every image embedding this request has in VRAM (fresh ViT output or a VRAM
         /// hit under this request's scoped key) into the request's L3 scope when that scope does
-        /// not hold it yet, under the contract's TTL. Runs after the last token, so the
-        /// device-to-host copy is off the critical path; skipped entirely under ZDR / zero TTL.
+        /// not hold it yet, under the request's TTL and run claim. Runs after the last token, so
+        /// the device-to-host copy is off the critical path; skipped entirely when the request
+        /// may not cache images.
         fn store_new_vision_embeddings(
             &mut self,
             input: &GenerateInput,
             ext: &GenerateRequestExt,
+            policy: &VisionCachePolicy,
             vision_keys: &[VramVisionKey],
         ) -> Result<()> {
             let Some(refs) = ext.vision_inputs.as_ref().filter(|r| r.len() == input.images.len())
             else {
                 return Ok(());
             };
-            let contract = ext.contract.as_ref();
-            let retain = !contract.is_some_and(|c| c.zdr || c.cache_ttl_secs == 0);
-            let tenant = contract.and_then(|c| c.tenant_id.clone());
+            let now = Instant::now();
             let shas: Vec<[u8; 32]> = refs
                 .iter()
                 .map(crate::qwen4_vision::VisionImageInput::sha256)
                 .collect();
-            let find = |cache: &VecDeque<VisionCacheEntry>, i: usize| {
-                cache
-                    .iter()
-                    .find(|e| e.key == vision_keys[i] && e.grid_thw == input.images[i].grid_thw)
-                    .map(|e| Arc::clone(&e.embeds_dev))
-            };
             let writes = plan_vision_l3_write_through(
-                retain,
+                policy.write_ttl_secs.is_some(),
                 &shas,
                 vision_keys,
-                |key| self.vision_cache.iter().any(|e| e.key == *key),
-                |sha| lock_session_caches(&self.session_caches).lookup_vision_hash(tenant.as_deref(), sha),
+                |key| self.vision_cache.contains_key(key, now),
+                |sha| {
+                    lock_session_caches(&self.session_caches)
+                        .lookup_vision_hash(policy.tenant.as_deref(), sha)
+                },
             );
             if writes.is_empty() {
                 return Ok(());
             }
             self.backend.synchronize()?;
             for i in writes {
-                let Some(dev) = find(&self.vision_cache, i) else {
+                let Some(dev) = self.vision_cache.peek(&vision_keys[i], input.images[i].grid_thw, now)
+                else {
                     continue;
                 };
                 let mut host = vec![0u8; dev.bytes()];
@@ -32162,7 +32712,7 @@ mod cuda_engine {
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
                 lock_session_caches(&self.session_caches)
-                    .put_vision(contract, &shas[i], vision_embedding_from_f32(&input.images[i], &floats)?)
+                    .put_vision(policy, &shas[i], vision_embedding_from_f32(&input.images[i], &floats)?)
                     .map_err(|err| anyhow!("store vision embedding: {err}"))?;
             }
             Ok(())
@@ -40527,22 +41077,26 @@ mod cuda_engine {
             let tool_grammar = build_tool_call_drafter(ext);
             let turn_start = Instant::now();
             let hw_from_ms = self.nvml.now_ms();
-            let vision_keys = request_vision_keys(input, ext);
-            let vision_keys_before: HashSet<(VramVisionKey, (usize, usize, usize))> = self
-                .vision_cache
-                .iter()
-                .map(|e| (e.key.clone(), e.grid_thw))
-                .collect();
-            let l3_hits = self.inject_l3_vision_embeddings(input, ext, &vision_keys)?;
+            let vision_policy = VisionCachePolicy::for_request(ext);
+            let vision_claim = vision_policy.device_claim(turn_start);
+            self.release_stale_device_images();
+            let vision_keys = request_vision_keys(input, ext, &vision_policy);
+            let l3_hits = match self.inject_l3_vision_embeddings(
+                input,
+                ext,
+                (&vision_policy, &vision_keys, vision_claim.as_ref()),
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    self.vision_cache.drop_unclaimed();
+                    return Err(err);
+                }
+            };
             let vision_cache_hits = input
                 .images
                 .iter()
                 .zip(&vision_keys)
-                .filter(|(img, key)| {
-                    self.vision_cache
-                        .iter()
-                        .any(|e| e.key == **key && e.grid_thw == img.grid_thw)
-                })
+                .filter(|(img, key)| self.vision_cache.contains(key, img.grid_thw, turn_start))
                 .count();
             if let Some(ref hist) = self.moe_hist {
                 self.mem_ops.memset_zero_async(
@@ -40585,14 +41139,10 @@ mod cuda_engine {
             );
 
             // Everything below runs after the last token reached the client.
-            let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
-            let stored = self.store_new_vision_embeddings(input, ext, &vision_keys);
-            if zdr {
-                // ZDR: embeddings this request put in the VRAM cache must not outlive it.
-                self.vision_cache
-                    .retain(|e| vision_keys_before.contains(&(e.key.clone(), e.grid_thw)));
-                self.vision_cache_bytes = self.vision_cache.iter().map(|e| e.bytes).sum();
-            }
+            let stored = self.store_new_vision_embeddings(input, ext, &vision_policy, &vision_keys);
+            // Image state a request may not cache (ZDR, read-only, blind, final turn) leaves
+            // the device with its turn.
+            self.vision_cache.drop_unclaimed();
             let mut summary = result?;
             stored?;
             summary.reasoning_tokens = count_reasoning_tokens(
@@ -40632,6 +41182,7 @@ mod cuda_engine {
                 http: crate::telemetry::HttpPhase::default(),
             });
             // A yielded turn keeps decoding in a slot, which publishes its trace at finish.
+            let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
             if publish_trace && !zdr && self.single_yield.is_none() {
                 self.trace_ring.push(Arc::clone(&trace));
             }
@@ -40743,19 +41294,18 @@ mod cuda_engine {
                     .map(|(img, key)| (key.clone(), img.grid_thw))
                     .collect();
 
+                let now = Instant::now();
+                let vision_claim = VisionCachePolicy::for_request(ext).device_claim(now);
                 let mut hit_devs: Vec<(Arc<DeviceBuffer>, usize)> = Vec::new();
                 let plan = plan_vision_batch(&img_keys, |(h, grid_thw)| {
-                    if let Some(pos) = self
-                        .vision_cache
-                        .iter()
-                        .position(|e| e.key == h && e.grid_thw == grid_thw)
-                        && let Some(entry) = self.vision_cache.remove(pos)
-                    {
-                        hit_devs.push((Arc::clone(&entry.embeds_dev), entry.bytes));
-                        self.vision_cache.push_back(entry);
-                        return true;
+                    let Some(hit) = self.vision_cache.get(&h, grid_thw, now) else {
+                        return false;
+                    };
+                    if let Some(claim) = &vision_claim {
+                        self.vision_cache.claim(&h, grid_thw, claim.clone());
                     }
-                    false
+                    hit_devs.push(hit);
+                    true
                 });
 
                 // Batch ALL unique cache-miss images into ONE zero-clone `encode_image_refs_to_device`.
@@ -40783,12 +41333,7 @@ mod cuda_engine {
                         let bytes = input.images[img_idx].num_merged_tokens * HIDDEN_SIZE * 4;
                         let arc_dev = Arc::new(batched_dev);
                         let (h, grid_thw) = img_keys[img_idx].clone();
-                        self.push_vram_vision_entry(VisionCacheEntry {
-                            key: h.clone(),
-                            grid_thw,
-                            embeds_dev: Arc::clone(&arc_dev),
-                            bytes,
-                        });
+                        self.vision_cache.insert(h, grid_thw, Arc::clone(&arc_dev), bytes, vision_claim.clone());
                         miss_devs.push((arc_dev, bytes));
                     } else {
                         let mut byte_off = 0usize;
@@ -40807,12 +41352,7 @@ mod cuda_engine {
                             byte_off += bytes;
                             let arc_dev = Arc::new(per_img_dev);
                             let (h, grid_thw) = img_keys[img_idx].clone();
-                            self.push_vram_vision_entry(VisionCacheEntry {
-                                key: h.clone(),
-                                grid_thw,
-                                embeds_dev: Arc::clone(&arc_dev),
-                                bytes,
-                            });
+                            self.vision_cache.insert(h, grid_thw, Arc::clone(&arc_dev), bytes, vision_claim.clone());
                             miss_devs.push((arc_dev, bytes));
                         }
                         // Keep `batched_dev` alive until after prefill completes on this same stream
@@ -47735,7 +48275,7 @@ mod tests {
             num_tokens: 1,
             bf16_embeddings: vec![1, 2, 3, 4],
         };
-        let out = caches.put_vision(Some(&zdr), &[9u8; 32], emb).expect("put");
+        let out = caches.put_vision(&VisionCachePolicy::for_prewarm(Some(&zdr)), &[9u8; 32], emb).expect("put");
         assert_eq!(
             out,
             qwen4_cache::ttl_session_cache::PutOutcome::SkippedZeroDataRetention
@@ -47818,7 +48358,7 @@ mod tests {
             bf16_embeddings: vec![0; 16],
         };
         assert_eq!(
-            caches.put_vision(Some(&a), &sha, emb.clone()).expect("put"),
+            caches.put_vision(&VisionCachePolicy::for_prewarm(Some(&a)), &sha, emb.clone()).expect("put"),
             PutOutcome::Stored(Tier::HostRam)
         );
         assert!(caches.lookup_vision_hash(Some("tenant-a"), &sha));
@@ -47826,7 +48366,7 @@ mod tests {
         // Anonymous requests use the shared scope, which tenants never probe.
         assert!(!caches.lookup_vision_hash(None, &sha));
         assert_eq!(
-            caches.put_vision(None, &sha, emb).expect("put"),
+            caches.put_vision(&VisionCachePolicy::for_prewarm(None), &sha, emb).expect("put"),
             PutOutcome::Stored(Tier::HostRam)
         );
         assert!(caches.lookup_vision_hash(None, &sha));
@@ -48264,6 +48804,8 @@ mod tests {
         prefill_shared: Vec<(u64, usize)>,
         /// `system` role tokens: when set, jobs get auto system-prefix hints (Track W7-E).
         auto_role: Option<Vec<i32>>,
+        /// `(tenant, run)` deletions the next admission must apply to automatic prefix pins.
+        deleted_runs: Vec<(String, String)>,
     }
 
     impl Wave2cBackend {
@@ -48282,6 +48824,7 @@ mod tests {
                 shared_rows: HashMap::new(),
                 prefill_shared: Vec::new(),
                 auto_role: None,
+                deleted_runs: Vec::new(),
             }
         }
 
@@ -48382,8 +48925,12 @@ mod tests {
             self.l1_hints.get(&job.job_id).copied()
         }
 
-        fn auto_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<L1PrefixHint> {
+        fn auto_prefix_hint(&mut self, job: &ConcurrentJob) -> Option<AutoPrefixHint> {
             auto_system_prefix_hint(&job.input.prompt_tokens, &job.ext, self.auto_role.as_deref()?)
+        }
+
+        fn take_deleted_prefix_runs(&mut self) -> Vec<(String, String)> {
+            std::mem::take(&mut self.deleted_runs)
         }
 
         fn release_slot(&mut self, slot: usize) {
@@ -48731,7 +49278,7 @@ mod tests {
         );
         for &i in &writes {
             let _ = i;
-            caches.put_vision(contract, &sha, wave3b_emb()).expect("put");
+            caches.put_vision(&VisionCachePolicy::for_prewarm(contract), &sha, wave3b_emb()).expect("put");
         }
         if contract.is_some_and(|c| c.zdr) {
             vram.retain(|k| before.contains(k));
@@ -56214,7 +56761,8 @@ mod tests {
                 .expect("seal");
         }
 
-        let deletion = delete_run_caches(&blind, &sessions, "t", "r1");
+        let handles = sessions.lock().unwrap().run_scoped_handles();
+        let deletion = delete_run_caches(&blind, &sessions, &handles, "t", "r1");
         assert!(deletion.blind_erased);
         assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
         assert_eq!(sessions.lock().unwrap().checkpoint_count(), 1);
@@ -56222,7 +56770,7 @@ mod tests {
 
         // A busy plaintext store never delays the blind shred; its eviction runs once free.
         let held = sessions.lock().unwrap();
-        let deletion = delete_run_caches(&blind, &sessions, "t", "r2");
+        let deletion = delete_run_caches(&blind, &sessions, &handles, "t", "r2");
         assert!(deletion.blind_erased);
         assert_eq!(blind.stats().active_runs, 0);
         let CheckpointEviction::Deferred(cleanup) = deletion.checkpoints else {
@@ -56804,11 +57352,11 @@ mod tests {
         // The key is a function of the exact prefix tokens.
         let p = prompt(SYS, 600, 1200);
         let q = prompt(SYS, 600, 900);
-        assert_eq!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&q[..592]));
-        assert_ne!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&p[..576]));
+        assert_eq!(auto_system_prefix_key(None, &p[..592]), auto_system_prefix_key(None, &q[..592]));
+        assert_ne!(auto_system_prefix_key(None, &p[..592]), auto_system_prefix_key(None, &p[..576]));
         let mut r = p.clone();
         r[100] += 1;
-        assert_ne!(auto_system_prefix_key(&p[..592]), auto_system_prefix_key(&r[..592]));
+        assert_ne!(auto_system_prefix_key(None, &p[..592]), auto_system_prefix_key(None, &r[..592]));
         // Two consecutive leading system turns (Qwen4 reasoning-effort header + real system block).
         let mut two_sys = vec![IM_START_ID, SYS, 11, 12, 13, IM_END_ID, 198, IM_START_ID, SYS];
         two_sys.extend((0..500).map(|i| 2000 + i));
@@ -57764,7 +58312,8 @@ mod tests {
             assert_eq!(s.session_count(), 1);
             k
         };
-        let _ = delete_run_caches(&blind, &sessions, "acme", "run-del");
+        let handles = sessions.lock().unwrap().run_scoped_handles();
+        let _ = delete_run_caches(&blind, &sessions, &handles, "acme", "run-del");
         assert_eq!(
             pat_arc.lock().unwrap().session_count(),
             0,
@@ -59080,5 +59629,354 @@ mod tests {
             legacy.record_spec_round_for_hw(3, 16, true);
         }
         assert_eq!(legacy.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
+    }
+
+    #[test]
+    fn a3_lookup_finds_the_still_valid_shorter_system_prefix() {
+        use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID};
+        let block = |fill| {
+            let mut tokens = vec![IM_START_ID, 7];
+            tokens.resize(319, fill);
+            tokens.push(IM_END_ID);
+            tokens
+        };
+        let mut prompt = block(11);
+        let now = std::time::Instant::now();
+        let mut cache = StaticPrefixStateCache::new(2);
+        cache.insert(Some("fixture"), &prompt, 320usize, now, 60);
+        prompt.extend(block(12));
+        prompt.extend([IM_START_ID, 8, 10, IM_END_ID]);
+        let candidate = auto_system_prefix_tokens(&prompt, &[7]).unwrap();
+        assert_eq!(cache.lookup_prefix(Some("fixture"), &prompt, candidate, now), Some(&320));
+    }
+
+    #[test]
+    fn a3_lookup_prefers_the_deepest_live_boundary_of_the_same_tenant() {
+        let now = std::time::Instant::now();
+        let prompt: Vec<i32> = (0..700).collect();
+        let mut cache = StaticPrefixStateCache::new(4);
+        cache.insert(Some("fixture"), &prompt[..320], 320usize, now, 60);
+        cache.insert(Some("fixture"), &prompt[..640], 640usize, now, 5);
+        cache.insert(Some("other"), &prompt[..656], 656usize, now, 60);
+        assert_eq!(cache.lookup_prefix(Some("fixture"), &prompt, 656, now), Some(&640));
+        // Once the deeper boundary expires, the shorter one still serves.
+        let later = now + std::time::Duration::from_secs(6);
+        assert_eq!(cache.lookup_prefix(Some("fixture"), &prompt, 656, later), Some(&320));
+        // A boundary past the candidate depth, or with different leading tokens, never matches.
+        assert_eq!(cache.lookup_prefix(Some("other"), &prompt, 640, now), None);
+        let mut edited = prompt.clone();
+        edited[100] = -1;
+        assert_eq!(cache.lookup_prefix(Some("fixture"), &edited, 656, now), None);
+    }
+
+    #[test]
+    fn a3_auto_hint_respects_the_namespace_of_its_policy() {
+        use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID};
+        let mut prompt = vec![IM_START_ID, 7];
+        prompt.resize(319, 11);
+        prompt.push(IM_END_ID);
+        prompt.resize(512, 10);
+        let key = |name: &str| {
+            let ext = GenerateRequestExt {
+                generic_prefix_cache_ttl_secs: Some(17),
+                generic_prefix_cache_write: true,
+                generic_prefix_cache_tenant: Some(name.to_owned()),
+                ..Default::default()
+            };
+            auto_system_prefix_hint(&prompt, &ext, &[7]).unwrap().key
+        };
+        assert_ne!(key("namespace-a"), key("namespace-b"));
+    }
+
+    fn a3_auto_hint(tenant: Option<&str>, run: Option<&str>, prefix: &[i32], ttl_secs: u64) -> AutoPrefixHint {
+        AutoPrefixHint {
+            key: auto_system_prefix_key(tenant, prefix),
+            tokens: prefix.len(),
+            tenant: tenant.map(str::to_string),
+            run_id: run.map(str::to_string),
+            prefix: prefix.into(),
+            ttl: std::time::Duration::from_secs(ttl_secs),
+        }
+    }
+
+    #[test]
+    fn a3_auto_hint_binds_owner_exact_tokens_and_lifetime() {
+        use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID};
+        let mut prompt = vec![IM_START_ID, 7];
+        prompt.resize(319, 11);
+        prompt.push(IM_END_ID);
+        prompt.resize(512, 10);
+        let hint = |tenant: Option<&str>| {
+            let ext = GenerateRequestExt {
+                generic_prefix_cache_ttl_secs: Some(17),
+                generic_prefix_cache_write: true,
+                generic_prefix_cache_tenant: tenant.map(str::to_owned),
+                generic_run_id: Some("turn".into()),
+                ..Default::default()
+            };
+            auto_system_prefix_hint(&prompt, &ext, &[7]).unwrap()
+        };
+        let named = hint(Some("namespace-a"));
+        assert_ne!(hint(None).key, named.key, "anonymous requests never alias a named tenant");
+        assert_eq!(named.tokens, 320);
+        assert_eq!(&*named.prefix, &prompt[..320]);
+        assert_eq!(named.tenant.as_deref(), Some("namespace-a"));
+        assert_eq!(named.run_id.as_deref(), Some("turn"));
+        assert_eq!(named.ttl, std::time::Duration::from_secs(17));
+        // A contract's owner and lifetime win over the generic fields.
+        let mut contract = w7e_contract(false, 90);
+        contract.tenant_id = Some("acme".into());
+        contract.run_id = Some("run-1".into());
+        let ext = GenerateRequestExt { contract: Some(contract), ..Default::default() };
+        let h = auto_system_prefix_hint(&prompt, &ext, &[7]).unwrap();
+        assert_eq!((h.tenant.as_deref(), h.run_id.as_deref()), (Some("acme"), Some("run-1")));
+        assert_eq!(h.ttl, std::time::Duration::from_secs(90));
+        assert_eq!(h.key, auto_system_prefix_key(Some("acme"), &prompt[..320]));
+    }
+
+    #[test]
+    fn a3_auto_pin_shares_pages_only_with_the_same_owner_and_exact_tokens() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+        let now = std::time::Instant::now();
+        let prefix: Vec<i32> = (0..64).collect();
+        let owner = a3_auto_hint(Some("acme"), Some("run-1"), &prefix, 60);
+        let mut s = wave2c_scheduler(8, 64);
+        let a = s.admit_with_auto_prefix(1, Interactive, 80, 4, &owner, now).expect("admit");
+        assert_eq!(a.shared_rows, 0, "nothing pinned yet");
+        assert!(s.pin_auto_prefix(a.slot, &owner, now).expect("pin"));
+        // Same key and length, different tokens (a 64-bit fingerprint collision): no sharing.
+        let mut other: Vec<i32> = prefix.clone();
+        other[10] = 999;
+        let collision = AutoPrefixHint { prefix: other.into(), ..owner.clone() };
+        let b = s.admit_with_auto_prefix(2, Interactive, 80, 4, &collision, now).expect("admit");
+        assert_eq!(b.shared_rows, 0, "a fingerprint collision must not alias pages");
+        // Same key and tokens, another tenant: no sharing.
+        let intruder = AutoPrefixHint { tenant: Some("globex".into()), ..owner.clone() };
+        let c = s.admit_with_auto_prefix(3, Interactive, 80, 4, &intruder, now).expect("admit");
+        assert_eq!(c.shared_rows, 0, "another tenant must not alias pages");
+        // An L1 hint that happens to carry the auto key never aliases the auto pin either.
+        let l1 = L1PrefixHint { key: owner.key, tokens: 64 };
+        let d = s.admit_with_shared_prefix(4, Interactive, 80, 4, Some(l1)).expect("admit");
+        assert_eq!(d.shared_rows, 0);
+        // The owner itself shares.
+        let e = s.admit_with_auto_prefix(5, Interactive, 80, 4, &owner, now).expect("admit");
+        assert_eq!(e.shared_rows, 64);
+    }
+
+    #[test]
+    fn a3_auto_pin_expires_without_breaking_slots_that_map_it() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+        use std::time::Duration;
+        let now = std::time::Instant::now();
+        let prefix: Vec<i32> = (0..64).collect();
+        let first = a3_auto_hint(Some("acme"), Some("run-1"), &prefix, 10);
+        let mut s = wave2c_scheduler(8, 64);
+        let a = s.admit_with_auto_prefix(1, Interactive, 80, 4, &first, now).expect("admit");
+        assert!(s.pin_auto_prefix(a.slot, &first, now).expect("pin"));
+        // A hit five seconds later extends the pin by its own lifetime (until now + 15 s).
+        let later = a3_auto_hint(Some("acme"), Some("run-2"), &prefix, 10);
+        let b = s
+            .admit_with_auto_prefix(2, Interactive, 80, 4, &later, now + Duration::from_secs(5))
+            .expect("admit");
+        assert_eq!(b.shared_rows, 64);
+        assert_eq!(s.expire_auto_prefixes(now + Duration::from_secs(12)), 0, "run-2 still claims it");
+        // Past every claim's deadline, lookups miss even before the sweep runs...
+        let at = now + Duration::from_secs(16);
+        let c = s.admit_with_auto_prefix(3, Interactive, 80, 4, &later, at).expect("admit");
+        assert_eq!(c.shared_rows, 0, "an expired pin must not be shared");
+        // ...and the sweep unpins it while the slots that alias its pages keep them.
+        let page = s.slot_state(b.slot).expect("slot b").page_table[0];
+        assert_eq!(s.expire_auto_prefixes(at), 1);
+        assert!(s.slot_state(b.slot).is_some());
+        assert_eq!(s.page_refcount(page), 2, "slots a and b still map the prefix page");
+        s.release(a.slot).expect("release a");
+        s.release(b.slot).expect("release b");
+        assert_eq!(s.page_refcount(page), 0, "the page is free once no slot maps it");
+    }
+
+    #[test]
+    fn a3_deleting_a_run_drops_only_its_claim_on_an_auto_pin() {
+        use qwen4_cache::paged_slot_pool::SlotPriority::Interactive;
+        let now = std::time::Instant::now();
+        let prefix: Vec<i32> = (0..64).collect();
+        let run1 = a3_auto_hint(Some("acme"), Some("run-1"), &prefix, 60);
+        let run2 = a3_auto_hint(Some("acme"), Some("run-2"), &prefix, 60);
+        let mut s = wave2c_scheduler(8, 64);
+        let a = s.admit_with_auto_prefix(1, Interactive, 80, 4, &run1, now).expect("admit");
+        assert!(s.pin_auto_prefix(a.slot, &run1, now).expect("pin"));
+        let b = s.admit_with_auto_prefix(2, Interactive, 80, 4, &run2, now).expect("admit");
+        assert_eq!(b.shared_rows, 64);
+        s.release(a.slot).expect("release");
+        s.release(b.slot).expect("release");
+        assert_eq!(s.release_run_prefixes("globex", "run-1"), 0, "another tenant's run");
+        assert_eq!(s.release_run_prefixes("acme", "run-1"), 0, "run-2 independently claims it");
+        let c = s.admit_with_auto_prefix(3, Interactive, 80, 4, &run2, now).expect("admit");
+        assert_eq!(c.shared_rows, 64);
+        s.release(c.slot).expect("release");
+        assert_eq!(s.release_run_prefixes("acme", "run-2"), 1);
+        assert_eq!(s.telemetry().kv_pages_used, 0, "the unpinned prefix pages are free");
+        let d = s.admit_with_auto_prefix(4, Interactive, 80, 4, &run2, now).expect("admit");
+        assert_eq!(d.shared_rows, 0);
+    }
+
+    #[test]
+    fn a3_driver_invalidates_a_deleted_runs_auto_pin_before_the_next_admission() {
+        let log = Wave2cLogRef::default();
+        let mut be = Wave2cBackend::new();
+        be.auto_role = Some(vec![9_001]);
+        let mut sched = wave2c_scheduler(8, 8192);
+        let job = |id: u64, run: &str| {
+            let mut j = w7e_job(id, w7e_system_prompt(70 + id as i32), 4, false, &log);
+            let c = j.ext.contract.as_mut().expect("contract");
+            c.tenant_id = Some("acme".into());
+            c.run_id = Some(run.into());
+            j
+        };
+        run_concurrent_batch_with(&mut be, Some(&mut sched), vec![job(1, "run-1"), job(2, "run-1")], || None);
+        be.deleted_runs.push(("acme".into(), "run-1".into()));
+        run_concurrent_batch_with(&mut be, Some(&mut sched), vec![job(3, "run-2"), job(4, "run-2")], || None);
+        let shared: HashMap<u64, usize> = be.prefill_shared.iter().copied().collect();
+        assert_eq!(shared, HashMap::from([(1, 0), (2, 592), (3, 0), (4, 592)]));
+        assert_eq!(sched.auto_prefix_pins(), 2, "run-2 pinned its own copy");
+        assert_eq!(sched.telemetry().kv_pages_used, 37, "only run-2's pin remains");
+    }
+
+    fn a3_ext(contract: Option<crate::tool_routing::RequestContract>) -> GenerateRequestExt {
+        GenerateRequestExt { contract, ..Default::default() }
+    }
+
+    #[test]
+    fn a3_vision_policy_resolves_scope_and_write_permission_for_every_tier() {
+        // A named generic tenant keeps its own scope and run, with its own lifetime.
+        let generic = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(40),
+            generic_prefix_cache_write: true,
+            generic_prefix_cache_tenant: Some("acme".into()),
+            generic_run_id: Some("run-1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            VisionCachePolicy::for_request(&generic),
+            VisionCachePolicy {
+                tenant: Some("acme".into()),
+                run_id: Some("run-1".into()),
+                write_ttl_secs: Some(40),
+            }
+        );
+        // Read-only generic request: same scope, nothing written.
+        let read_only = GenerateRequestExt { generic_prefix_cache_write: false, ..generic.clone() };
+        assert_eq!(VisionCachePolicy::for_request(&read_only).write_ttl_secs, None);
+        // Write-disabled request admitted with a synthesised zero-TTL contract.
+        let synth = a3_ext(Some(wave2a_contract(Some("acme"), Some("run-1"), false, 0)));
+        let p = VisionCachePolicy::for_request(&synth);
+        assert_eq!((p.tenant.as_deref(), p.write_ttl_secs), (Some("acme"), None));
+        assert_eq!(VisionCachePolicy::for_request(&a3_ext(Some(wave2a_contract(Some("acme"), None, true, 60)))).write_ttl_secs, None, "ZDR");
+        let ok = a3_ext(Some(wave2a_contract(Some("acme"), Some("run-1"), false, 60)));
+        assert_eq!(VisionCachePolicy::for_request(&ok).write_ttl_secs, Some(60));
+        let final_turn = GenerateRequestExt { final_turn: true, ..ok.clone() };
+        assert_eq!(VisionCachePolicy::for_request(&final_turn).write_ttl_secs, None, "final turn");
+        let blind = GenerateRequestExt {
+            blind_cache_key: crate::tool_routing::BlindCacheKey::parse("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ..ok
+        };
+        assert_eq!(VisionCachePolicy::for_request(&blind).write_ttl_secs, None, "blind run");
+        // No policy at all writes nothing to the shared scope.
+        assert_eq!(VisionCachePolicy::for_request(&GenerateRequestExt::default()).write_ttl_secs, None);
+    }
+
+    #[test]
+    fn a3_vision_keys_take_the_resolved_generic_tenant() {
+        let sha = [4u8; 32];
+        let ext = GenerateRequestExt {
+            generic_prefix_cache_tenant: Some("acme".into()),
+            vision_inputs: Some(vec![crate::qwen4_vision::VisionImageInput::HashRef(sha)]),
+            ..Default::default()
+        };
+        let policy = VisionCachePolicy::for_request(&ext);
+        assert_eq!(vram_vision_key(policy.tenant.as_deref(), Some(&sha), 0), (Some("acme".into()), sha));
+    }
+
+    #[test]
+    fn a3_read_only_turn_leaves_no_device_image_behind() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut cache: DeviceVisionCache<u32> = DeviceVisionCache::new(8, 1 << 20);
+        let kept = vram_vision_key(Some("acme"), Some(&[1; 32]), 0);
+        let temp = vram_vision_key(Some("acme"), Some(&[2; 32]), 0);
+        let writer = VisionCachePolicy {
+            tenant: Some("acme".into()),
+            run_id: Some("run-1".into()),
+            write_ttl_secs: Some(60),
+        };
+        let claim = writer.device_claim(now);
+        assert_eq!(claim, Some(VisionRunClaim { run_id: Some("run-1".into()), expires_at: now + Duration::from_secs(60) }));
+        cache.insert(kept.clone(), (1, 4, 4), 1, 64, claim);
+        // A write-disabled request encodes an image: usable during its turn only.
+        let reader = VisionCachePolicy { write_ttl_secs: None, ..writer };
+        cache.insert(temp.clone(), (1, 4, 4), 2, 64, reader.device_claim(now));
+        assert!(cache.contains(&temp, (1, 4, 4), now) && cache.contains_key(&temp, now));
+        assert_eq!(cache.peek(&temp, (1, 4, 4), now), Some(2));
+        assert!(!cache.contains(&temp, (1, 8, 8), now), "the grid is part of the key");
+        cache.drop_unclaimed();
+        assert!(!cache.contains_key(&temp, now), "read-only image must not survive the turn");
+        assert_eq!(cache.get(&kept, (1, 4, 4), now), Some((1, 64)));
+        assert_eq!(cache.bytes(), 64);
+    }
+
+    #[test]
+    fn a3_device_images_follow_run_deletion_and_expiry_but_keep_other_claims() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut cache: DeviceVisionCache<u32> = DeviceVisionCache::new(8, 1 << 20);
+        let key = vram_vision_key(Some("acme"), Some(&[1; 32]), 0);
+        let claim = |run: &str, secs| VisionRunClaim {
+            run_id: Some(run.into()),
+            expires_at: now + Duration::from_secs(secs),
+        };
+        cache.insert(key.clone(), (1, 4, 4), 1, 64, Some(claim("run-1", 60)));
+        cache.claim(&key, (1, 4, 4), claim("run-2", 30));
+        assert_eq!(cache.release_run("globex", "run-1"), 0);
+        assert_eq!(cache.release_run("acme", "run-1"), 0, "run-2 still owns its copy");
+        assert_eq!(cache.get(&key, (1, 4, 4), now), Some((1, 64)));
+        assert_eq!(cache.get(&key, (1, 4, 4), now + Duration::from_secs(31)), None, "past every deadline");
+        assert_eq!(cache.expire(now + Duration::from_secs(31)), 1);
+        assert_eq!(cache.bytes(), 0);
+        cache.insert(key.clone(), (1, 4, 4), 3, 64, Some(claim("run-3", 60)));
+        assert_eq!(cache.release_run("acme", "run-3"), 1);
+        assert_eq!(cache.get(&key, (1, 4, 4), now), None);
+    }
+
+    #[test]
+    fn a3_deleting_a_run_purges_its_host_embeddings_and_queues_device_purges() {
+        let caches = std::sync::Arc::new(std::sync::Mutex::new(wave2a_caches(None)));
+        let handles = caches.lock().unwrap().run_scoped_handles();
+        let sha = [9u8; 32];
+        let policy = |run: &str| VisionCachePolicy {
+            tenant: Some("acme".into()),
+            run_id: Some(run.into()),
+            write_ttl_secs: Some(60),
+        };
+        for run in ["run-1", "run-2"] {
+            caches.lock().unwrap().put_vision(&policy(run), &sha, wave3b_emb()).expect("put");
+        }
+        let blind = EngineBlindCache::new(1 << 20, 7);
+        delete_run_caches(&blind, &caches, &handles, "acme", "run-1");
+        assert!(caches.lock().unwrap().lookup_vision_hash(Some("acme"), &sha), "run-2's claim survives");
+        delete_run_caches(&blind, &caches, &handles, "acme", "run-2");
+        assert!(!caches.lock().unwrap().lookup_vision_hash(Some("acme"), &sha));
+        let mut pending = handles.run_deletions.lock().unwrap();
+        let expected = vec![("acme".to_string(), "run-1".to_string()), ("acme".to_string(), "run-2".to_string())];
+        assert_eq!(pending.take_device_images(), expected);
+        assert_eq!(pending.take_prefix_pins(), expected);
+        assert!(pending.take_prefix_pins().is_empty());
+    }
+
+    #[test]
+    fn a3_write_disabled_requests_store_no_host_embedding() {
+        let mut caches = wave2a_caches(None);
+        let policy = VisionCachePolicy { tenant: Some("acme".into()), run_id: None, write_ttl_secs: None };
+        let out = caches.put_vision(&policy, &[3; 32], wave3b_emb()).expect("put");
+        assert_eq!(out, qwen4_cache::ttl_session_cache::PutOutcome::SkippedZeroDataRetention);
+        assert_eq!(caches.vision_bytes(), 0);
     }
 }

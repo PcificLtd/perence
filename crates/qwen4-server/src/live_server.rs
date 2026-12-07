@@ -852,6 +852,9 @@ mod protocol {
         /// Optional `x-perence-tenant-id` header preserved for generic non-contract requests so
         /// automatic static-prefix caching stays isolated per tenant.
         pub generic_tenant: Option<String>,
+        /// `x-perence-run-id` preserved for generic non-contract requests, so what they cache is
+        /// claimed by their run and `DELETE /v1/cache/run/{id}` releases it.
+        pub generic_run: Option<String>,
     }
 
     impl EngineAdmission {
@@ -917,6 +920,7 @@ mod protocol {
             let final_turn = privacy.final_turn;
             let cache_key = if cache_read { privacy.cache_key } else { None };
             let generic_tenant = hdr_tenant.clone();
+            let generic_run = hdr_run.clone();
             let contract = if cache_write {
                 match contract {
                     Some(mut c) => {
@@ -971,6 +975,7 @@ mod protocol {
                 cache_turn,
                 final_turn,
                 generic_tenant,
+                generic_run,
             }
         }
 
@@ -982,7 +987,10 @@ mod protocol {
         }
 
         pub fn run_id(&self) -> Option<&str> {
-            self.contract.as_ref().and_then(|c| c.run_id.as_deref())
+            self.contract
+                .as_ref()
+                .and_then(|c| c.run_id.as_deref())
+                .or(self.generic_run.as_deref())
         }
 
         /// How long anything this request caches lives (`None` when it may not cache).
@@ -1321,6 +1329,11 @@ mod protocol {
             before - self.entries.len()
         }
 
+        /// Drops the entry of `sha256` in `tenant`'s scope (one whose embedding is gone).
+        fn remove(&mut self, tenant: Option<&str>, sha256: &[u8; 32]) {
+            self.entries.remove(&(tenant.map(str::to_string), *sha256));
+        }
+
         /// Drops every entry `run_id` of `tenant` cached; returns how many.
         pub fn remove_run(&mut self, tenant: &str, run_id: &str) -> usize {
             let before = self.entries.len();
@@ -1358,6 +1371,91 @@ mod protocol {
         }
     }
 
+    /// A durable hold on each indexed image's host embedding, so the request may send that image
+    /// as a zero-pixel placeholder: `Some(embedding)` for an index hit whose embedding the host
+    /// store still holds in `tenant`'s scope, `None` for an image to decode from its bytes (an
+    /// index miss, or a stale hit whose embedding was evicted; its index entry is dropped). A
+    /// `perence-sha256:` reference without a live embedding is returned in `Err` for a `409`.
+    pub fn claim_vision_embeddings(
+        index: &mut VisionHashIndex,
+        store: &mut qwen4_cache::ttl_session_cache::VisionCacheStore,
+        tenant: Option<&str>,
+        inputs: &[VisionImageInput],
+        cache_read: bool,
+        now: std::time::Instant,
+        wall_now: std::time::SystemTime,
+    ) -> Result<Vec<Option<VisionClaim>>, Vec<[u8; 32]>> {
+        let grids = probe_vision_index(index, tenant, inputs, cache_read, now)?;
+        let claims: Vec<Option<VisionClaim>> = grids
+            .iter()
+            .zip(inputs)
+            .map(|(grid, input)| {
+                let sha = input.sha256();
+                grid.and_then(|_| {
+                    let claim = store
+                        .lookup_by_hash(&crate::gpu_engine::vision_cache_key(tenant, &sha), wall_now);
+                    if claim.is_none() {
+                        index.remove(tenant, &sha);
+                    }
+                    claim
+                })
+            })
+            .collect();
+        let held: Vec<bool> = claims.iter().map(Option::is_some).collect();
+        let missing = missing_hash_refs(inputs, &held);
+        if missing.is_empty() {
+            Ok(claims)
+        } else {
+            Err(missing)
+        }
+    }
+
+    /// An image embedding the host store holds, claimed for the duration of one request.
+    pub type VisionClaim = std::sync::Arc<qwen4_cache::ttl_session_cache::VisionEmbedding>;
+
+    /// Builds per-image [`PreprocessedImage`]s: an image with a durable embedding claim (see
+    /// [`claim_vision_embeddings`]), whether sent as bytes or as a `perence-sha256:` reference,
+    /// becomes a zero-pixel placeholder sized from the claimed embedding; every other image runs
+    /// the full CPU decode + resize, in parallel.
+    pub fn prepare_images(
+        inputs: &[VisionImageInput],
+        claims: &[Option<VisionClaim>],
+        max_image_pixels: u64,
+    ) -> anyhow::Result<Vec<PreprocessedImage>> {
+        let miss_bytes: Vec<&[u8]> = inputs
+            .iter()
+            .zip(claims)
+            .filter_map(|(input, claim)| match input {
+                VisionImageInput::Bytes { bytes, .. } if claim.is_none() => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .collect();
+        let mut decoded =
+            crate::qwen4_vision::preprocess_images_bytes_parallel(&miss_bytes, max_image_pixels)?
+                .into_iter();
+        inputs
+            .iter()
+            .zip(claims)
+            .enumerate()
+            .map(|(idx, (input, claim))| match (input, claim) {
+                (_, Some(embedding)) => {
+                    let [t, h, w] = embedding.grid_thw;
+                    Ok(cached_image_placeholder_from_grid(
+                        &input.sha256(),
+                        (t as usize, h as usize, w as usize),
+                    ))
+                }
+                (VisionImageInput::Bytes { .. }, None) => decoded
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing decoded image {idx}")),
+                (VisionImageInput::HashRef(sha), None) => Err(anyhow::anyhow!(
+                    "image {idx} is an uncached perence-sha256:{} reference without bytes",
+                    crate::qwen4_vision::sha256_hex(sha)
+                )),
+            })
+            .collect()
+    }
+
     /// Runs deleted with `DELETE /v1/cache/run/{run_id}`. Every cache write lives at most
     /// [`MAX_EPHEMERAL_CACHE_TTL_SECS`], so a tombstone that long guarantees no later request
     /// reads anything the run cached, even before the engine itself can evict it.
@@ -1389,14 +1487,18 @@ mod protocol {
     }
 
     /// The cache side of `DELETE /v1/cache/run/{run_id}`: tombstones the run (every later request
-    /// of it is ZDR), drops its vision-index entries, shreds its blind erase secrets and evicts
-    /// its plaintext L2 checkpoints (on a background thread when the store is busy). Returns the
-    /// deletion and how many vision-index entries went.
+    /// of it is ZDR), drops its vision-index entries and host image claims, queues its device
+    /// image claims and automatic prefix pins for the GPU worker, shreds its blind erase secrets
+    /// and evicts its plaintext L2 checkpoints (on a background thread when the store is busy).
+    /// Returns the deletion and how many vision-index entries went.
     pub fn delete_run_caches_now(
         tombstones: &std::sync::RwLock<RunTombstones>,
         vision_index: &std::sync::RwLock<VisionHashIndex>,
         blind: &crate::gpu_engine::EngineBlindCache,
-        sessions: &std::sync::Arc<std::sync::Mutex<crate::gpu_engine::EngineSessionCaches>>,
+        (sessions, run_scoped): (
+            &std::sync::Arc<std::sync::Mutex<crate::gpu_engine::EngineSessionCaches>>,
+            &crate::gpu_engine::RunScopedCacheHandles,
+        ),
         tenant: &str,
         run_id: &str,
         now: std::time::Instant,
@@ -1405,7 +1507,8 @@ mod protocol {
             .write()
             .expect("run tombstone lock")
             .insert(tenant, run_id, now);
-        let deletion = crate::gpu_engine::delete_run_caches(blind, sessions, tenant, run_id);
+        let deletion =
+            crate::gpu_engine::delete_run_caches(blind, sessions, run_scoped, tenant, run_id);
         let dropped = vision_index
             .write()
             .expect("vision index lock")
@@ -2450,7 +2553,8 @@ mod server_impl {
     use anyhow::{Context, Result, anyhow};
     use crate::gpu_engine::{
         CheckpointEviction, ConcurrentJob, EngineSessionCaches, GenerateInput, GenerateRequestExt,
-        GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, SharedBlindCache,
+        GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, RunScopedCacheHandles,
+        SharedBlindCache,
     };
     use crate::qwen4_chat::{
         ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget, ToolDefinition,
@@ -2458,8 +2562,7 @@ mod server_impl {
     };
     use crate::qwen4_tokenizer::{IMAGE_PAD_ID, Qwen4Tokenizer};
     use crate::qwen4_vision::{
-        PreprocessedImage, VisionImageInput, VisionUrlPolicy, preprocess_images_bytes_parallel,
-        resolve_image_input_with_aliases, sha256_hex,
+        PreprocessedImage, VisionImageInput, VisionUrlPolicy, resolve_image_input_with_aliases,
     };
     use crate::tool_routing::RequestContract;
     use serde::Serialize;
@@ -2474,7 +2577,7 @@ mod server_impl {
         PrewarmRequest, PriorityLanes, RunTombstones, StreamChoicePayload, StreamChunkPayload,
         StreamDeltaPayload, StreamToolCallDelta, TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
         ToolCallFunctionPayload, ToolCallPayload, TurnTelemetryRecord, VisionGrid, VisionHashIndex,
-        cached_image_placeholder_from_grid, check_prewarm_privacy_with_ext, delete_run_caches_now,
+        VisionClaim, check_prewarm_privacy_with_ext, claim_vision_embeddings, delete_run_caches_now,
         encode_bake_state_prompt_tokens,
         encode_http_chunk, error_body, export_turn_telemetry, format_debug_profile_response,
         format_json_response_head, format_no_content_response, format_perence_cache_headers,
@@ -2482,7 +2585,7 @@ mod server_impl {
         format_sse_response_headers, format_vision_cache_miss_response, is_debug_profile_route,
         log_turn_telemetry, parse_allow_live_l1_bake, parse_cache_run_path, parse_cli,
         parse_request_envelope_with_ext, parse_thinking_budget_header_with_ext, prepare_prewarm_bake_tokens,
-        prewarm_response_json, probe_vision_index, resolve_thinking_budget, usage,
+        prepare_images, prewarm_response_json, resolve_thinking_budget, usage,
         usage_from_summary,
     };
 
@@ -2560,6 +2663,7 @@ mod server_impl {
         /// Slots of the allocated continuous-batching pool (`1` without one).
         max_concurrent_slots: usize,
         session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
+        run_scoped: RunScopedCacheHandles,
         blind_cache: SharedBlindCache,
     }
 
@@ -2583,6 +2687,8 @@ mod server_impl {
         /// The engine's plaintext L2 / L3 caches and blind L2 cache, reached directly so run
         /// deletion and cache stats never queue behind a GPU batch.
         session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
+        /// The host image store (claimed by image probes) and the GPU-side run deletion queue.
+        run_scoped: RunScopedCacheHandles,
         blind_cache: SharedBlindCache,
         /// `QWEN4_ALLOW_LIVE_L1_BAKE`, read once at startup.
         allow_live_l1_bake: Option<bool>,
@@ -2796,6 +2902,7 @@ mod server_impl {
                                 vision_index: std::sync::RwLock::default(),
                                 run_tombstones: std::sync::RwLock::default(),
                                 session_caches: ready.session_caches,
+                                run_scoped: ready.run_scoped,
                                 blind_cache: ready.blind_cache,
                                 allow_live_l1_bake: parse_allow_live_l1_bake(
                                     std::env::var("QWEN4_ALLOW_LIVE_L1_BAKE").ok().as_deref(),
@@ -2979,6 +3086,10 @@ mod server_impl {
         let concurrent_enabled = max_concurrent_slots > 1;
 
         let (session_caches, blind_cache) = engine.session_cache_handles();
+        let run_scoped = session_caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .run_scoped_handles();
         let ready = WorkerReady {
             tokenizer: Arc::clone(engine.tokenizer()),
             vision_enabled: engine.vision_enabled(),
@@ -2993,6 +3104,7 @@ mod server_impl {
             max_image_pixels: engine.config().max_image_pixels,
             max_concurrent_slots,
             session_caches,
+            run_scoped,
             blind_cache,
         };
         if ready_tx.send(Ok(ready)).is_err() {
@@ -3552,7 +3664,7 @@ mod server_impl {
             &state.run_tombstones,
             &state.vision_index,
             &state.blind_cache,
-            &state.session_caches,
+            (&state.session_caches, &state.run_scoped),
             tenant,
             &run_id,
             Instant::now(),
@@ -3584,8 +3696,8 @@ mod server_impl {
 
     /// Outcome of probing the L3 vision cache for a request's images.
     enum VisionProbe {
-        /// `cached[i]` is the cached `(t, h, w)` patch grid of image `i`, or `None` on a miss.
-        Ready(Vec<Option<(usize, usize, usize)>>),
+        /// `claims[i]` holds the host embedding of image `i`, or `None` when it must be decoded.
+        Ready(Vec<Option<VisionClaim>>),
         /// Hash-only images the cache does not hold; already answered with `409 Conflict`.
         Answered,
     }
@@ -3607,20 +3719,24 @@ mod server_impl {
     }
 
     /// Probes the HTTP-side [`VisionHashIndex`] (never the GPU worker, which may be busy with a
-    /// whole batch) and answers `409 Conflict` when a `perence-sha256:` reference is not cached,
-    /// or is sent by a request that may not read caches, so the client resends those bytes.
+    /// whole batch) and claims each indexed image's host embedding (see
+    /// [`claim_vision_embeddings`]); index entries whose embedding is gone are dropped. Answers
+    /// `409 Conflict` when a `perence-sha256:` reference has no live embedding, or is sent by a
+    /// request that may not read caches, so the client resends those bytes.
     async fn probe_vision_cache(
         stream: &mut TcpStream,
         state: &AppState,
         admission: &EngineAdmission,
         inputs: &[VisionImageInput],
     ) -> std::io::Result<VisionProbe> {
-        let probe = probe_vision_index(
-            &state.vision_index.read().expect("vision index lock"),
+        let probe = claim_vision_embeddings(
+            &mut state.vision_index.write().expect("vision index lock"),
+            &mut crate::gpu_engine::lock_run_scoped(&state.run_scoped.vision),
             admission.tenant_id(),
             inputs,
             admission.cache_read,
             Instant::now(),
+            SystemTime::now(),
         );
         match probe {
             Ok(cached) => Ok(VisionProbe::Ready(cached)),
@@ -3693,44 +3809,6 @@ mod server_impl {
                 },
             }
         }
-    }
-
-    /// Builds per-image [`PreprocessedImage`]s: cached images (whether sent as bytes or as
-    /// `perence-sha256:` references) skip CPU decode + resize completely using the cached grid;
-    /// uncached ones run the full CPU decode + resize in parallel.
-    fn prepare_images(
-        inputs: &[VisionImageInput],
-        cached: &[Option<(usize, usize, usize)>],
-        max_image_pixels: u64,
-    ) -> Result<Vec<PreprocessedImage>> {
-        let miss_bytes: Vec<&[u8]> = inputs
-            .iter()
-            .zip(cached)
-            .filter_map(|(input, grid)| match input {
-                VisionImageInput::Bytes { bytes, .. } if grid.is_none() => Some(bytes.as_slice()),
-                _ => None,
-            })
-            .collect();
-        let mut decoded =
-            preprocess_images_bytes_parallel(&miss_bytes, max_image_pixels)?.into_iter();
-        inputs
-            .iter()
-            .zip(cached)
-            .enumerate()
-            .map(|(idx, (input, grid))| match (input, *grid) {
-                (VisionImageInput::Bytes { sha256, .. }, Some(grid_thw))
-                | (VisionImageInput::HashRef(sha256), Some(grid_thw)) => {
-                    Ok(cached_image_placeholder_from_grid(sha256, grid_thw))
-                }
-                (VisionImageInput::Bytes { .. }, None) => decoded
-                    .next()
-                    .ok_or_else(|| anyhow!("missing decoded image {idx}")),
-                (VisionImageInput::HashRef(sha), None) => Err(anyhow!(
-                    "image {idx} is an uncached perence-sha256:{} reference without bytes",
-                    sha256_hex(sha)
-                )),
-            })
-            .collect()
     }
 
     /// [`EngineAdmission`] for a request, checking deleted runs against the tombstones.
@@ -3879,19 +3957,19 @@ mod server_impl {
         };
 
         let t_probe = Instant::now();
-        let cached = match probe_vision_cache(stream, state, &admission, &vision_inputs).await? {
-            VisionProbe::Ready(cached) => cached,
+        let claims = match probe_vision_cache(stream, state, &admission, &vision_inputs).await? {
+            VisionProbe::Ready(claims) => claims,
             VisionProbe::Answered => return Ok(()),
         };
         let probe_us = t_probe.elapsed().as_micros() as u64;
-        let index_misses: Vec<bool> = cached.iter().map(Option::is_none).collect();
+        let index_misses: Vec<bool> = claims.iter().map(Option::is_none).collect();
 
         let max_image_pixels = state.max_image_pixels;
         let max_seq_len = state.max_seq_len;
         let tok_ref = Arc::clone(&state.tokenizer);
         let prepared = tokio::task::spawn_blocking(move || {
             let t_decode = Instant::now();
-            let images = prepare_images(&vision_inputs, &cached, max_image_pixels)?;
+            let images = prepare_images(&vision_inputs, &claims, max_image_pixels)?;
             let mut tokens = encoded.to_tokens(&tok_ref);
             let grids: Vec<(usize, usize, usize)> = images.iter().map(|im| im.grid_thw).collect();
             if !grids.is_empty() {
@@ -3931,7 +4009,7 @@ mod server_impl {
                     json_lookahead,
                     json_schema,
                 },
-                image_hashes,
+                (image_hashes, claims),
                 fresh_grids,
                 encoded.effective_effort,
                 t_decode.elapsed().as_micros() as u64,
@@ -3939,7 +4017,7 @@ mod server_impl {
         })
         .await;
 
-        let (gen_input, image_hashes, fresh_grids, effective_effort, decode_us) = match prepared {
+        let (gen_input, (image_hashes, vision_claims), fresh_grids, effective_effort, decode_us) = match prepared {
             Ok(Ok(v)) => v,
             Ok(Err(err)) => {
                 write_error_json(stream, 400, "Bad Request", &format!("{err:#}")).await?;
@@ -4006,11 +4084,18 @@ mod server_impl {
                 generic_prefix_cache_write: admission.contract.is_none()
                     && admission.cache_write
                     && admission.cache_key.is_none(),
-                generic_prefix_cache_tenant: (admission.contract.is_none()
-                    && admission.cache_read
-                    && admission.cache_key.is_none())
-                .then(|| admission.generic_tenant.clone())
-                .flatten(),
+                // The resolved owner of everything a contract-less request may cache.
+                generic_prefix_cache_tenant: admission
+                    .contract
+                    .is_none()
+                    .then(|| admission.generic_tenant.clone())
+                    .flatten(),
+                generic_run_id: admission
+                    .contract
+                    .is_none()
+                    .then(|| admission.generic_run.clone())
+                    .flatten(),
+                vision_claims,
             },
             enqueued_at: Instant::now(),
             event_tx,
@@ -4379,11 +4464,11 @@ mod server_impl {
             }
         };
 
-        let cached = match probe_vision_cache(stream, state, &admission, &inputs).await? {
-            VisionProbe::Ready(cached) => cached,
+        let claims = match probe_vision_cache(stream, state, &admission, &inputs).await? {
+            VisionProbe::Ready(claims) => claims,
             VisionProbe::Answered => return Ok(()),
         };
-        let server_hits = cached.iter().filter(|grid| grid.is_some()).count();
+        let server_hits = claims.iter().filter(|claim| claim.is_some()).count();
 
         // Only uncached raw-byte images are decoded and sent to the ViT.
         let max_image_pixels = state.max_image_pixels;
@@ -4391,8 +4476,8 @@ mod server_impl {
             tokio::task::spawn_blocking(move || -> Result<Vec<([u8; 32], PreprocessedImage)>> {
                 let misses: Vec<VisionImageInput> = inputs
                     .into_iter()
-                    .zip(cached)
-                    .filter_map(|(input, grid)| grid.is_none().then_some(input))
+                    .zip(claims)
+                    .filter_map(|(input, claim)| claim.is_none().then_some(input))
                     .collect();
                 let shas: Vec<[u8; 32]> = misses.iter().map(VisionImageInput::sha256).collect();
                 let images = prepare_images(&misses, &vec![None; misses.len()], max_image_pixels)?;
@@ -4764,6 +4849,16 @@ mod server_impl {
             body: serde_json::Value,
             worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
         ) -> String {
+            chat_over_http_seeded(headers, body, |_| {}, worker).await
+        }
+
+        /// [`chat_over_http_with_headers`] after `seed` prepared the server's caches.
+        async fn chat_over_http_seeded(
+            headers: &str,
+            body: serde_json::Value,
+            seed: impl FnOnce(&AppState),
+            worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
+        ) -> String {
             let (job_tx, mut jobs) = mpsc::channel(1);
             let (telemetry_tx, _telemetry) = mpsc::channel(1);
             let cache = EngineSessionCaches::new(
@@ -4778,18 +4873,23 @@ mod server_impl {
             .unwrap();
             let tokenizer = Qwen4Tokenizer::from_in_memory(
                 (0u8..=255).map(|n| (vec![n], i32::from(n))).collect(),
-                HashMap::new(),
+                HashMap::from([
+                    (crate::qwen4_tokenizer::VISION_START_ID, "<|vision_start|>".to_string()),
+                    (crate::qwen4_tokenizer::VISION_END_ID, "<|vision_end|>".to_string()),
+                    (IMAGE_PAD_ID, "<|image_pad|>".to_string()),
+                ]),
             )
             .unwrap();
+            let run_scoped = cache.run_scoped_handles();
             let state = Arc::new(AppState {
                 served_model_name: "review".into(),
                 tokenizer: Arc::new(tokenizer),
-                vision_enabled: false,
+                vision_enabled: true,
                 mtp_enabled: false,
                 mtp_steps: 0,
                 ssd_engram_enabled: false,
                 max_seq_len: 4096,
-                max_image_pixels: 1,
+                max_image_pixels: 1_048_576,
                 max_concurrent_slots: 1,
                 url_policy: VisionUrlPolicy::default(),
                 job_tx,
@@ -4798,10 +4898,12 @@ mod server_impl {
                 vision_index: Default::default(),
                 run_tombstones: Default::default(),
                 session_caches: Arc::new(std::sync::Mutex::new(cache)),
+                run_scoped,
                 blind_cache: Arc::new(crate::gpu_engine::EngineBlindCache::new(1024, 1)),
                 allow_live_l1_bake: None,
                 extension: Arc::new(crate::extension::DefaultRequestExtension),
             });
+            seed(&state);
             let readiness = Arc::new(ServerReadiness::new());
             readiness.set_ready(state).await;
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4967,6 +5069,129 @@ mod server_impl {
             })
             .await;
             rx.recv().unwrap()
+        }
+
+        fn a3_png() -> Vec<u8> {
+            let img = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([x as u8, y as u8, 7]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        }
+
+        fn a3_image_request(url: &str) -> serde_json::Value {
+            serde_json::json!({
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": url}},
+                    {"type": "text", "text": "Describe it"}
+                ]}],
+                "reasoning_effort": "none", "stream": false
+            })
+        }
+
+        /// Indexes `sha` for tenant `acme` while the host store holds nothing for it, the state
+        /// the HTTP task sees after the store evicted an embedding the index still remembers.
+        fn a3_stale_index(sha: [u8; 32]) -> impl FnOnce(&AppState) {
+            move |state| {
+                state.vision_index.write().unwrap().insert(
+                    Some("acme"),
+                    sha,
+                    (1, 4, 4),
+                    None,
+                    Instant::now() + Duration::from_secs(60),
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn area4_stale_image_index_still_sends_the_supplied_pixels() {
+            use base64::Engine as _;
+            let png = a3_png();
+            let sha = crate::qwen4_vision::hash_image_bytes_sha256(&png);
+            let url = format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&png)
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let response = chat_over_http_seeded(
+                "X-Perence-Tenant-Id: acme\r\nX-Perence-Run-Id: run-1\r\n",
+                a3_image_request(&url),
+                a3_stale_index(sha),
+                move |job| {
+                    let img = &job.input.images[0];
+                    tx.send((
+                        img.patches_f32.len(),
+                        job.ext.vision_claims.first().is_some_and(Option::is_some),
+                        job.ext.generic_prefix_cache_tenant.clone(),
+                        job.ext.generic_run_id.clone(),
+                    ))
+                    .unwrap();
+                    emit("ok", "stop")(job);
+                },
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let (patches, claimed, tenant, run) = rx.recv().unwrap();
+            assert!(patches > 0, "the encoder must get the decoded pixels, not a placeholder");
+            assert!(!claimed);
+            assert_eq!((tenant.as_deref(), run.as_deref()), (Some("acme"), Some("run-1")));
+        }
+
+        #[tokio::test]
+        async fn area4_stale_image_index_hash_only_ref_asks_for_the_bytes() {
+            let sha = crate::qwen4_vision::hash_image_bytes_sha256(&a3_png());
+            let url = format!("perence-sha256:{}", crate::qwen4_vision::sha256_hex(&sha));
+            let response = chat_over_http_seeded(
+                "X-Perence-Tenant-Id: acme\r\n",
+                a3_image_request(&url),
+                a3_stale_index(sha),
+                |_| panic!("an evicted hash-only image must never reach the GPU"),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+            assert!(response.contains(&crate::qwen4_vision::sha256_hex(&sha)), "{response}");
+        }
+
+        #[tokio::test]
+        async fn area4_indexed_image_rides_with_a_durable_embedding_claim() {
+            let png = a3_png();
+            let sha = crate::qwen4_vision::hash_image_bytes_sha256(&png);
+            let grid = crate::qwen4_vision::preprocess_image_bytes(&png, 1_048_576).unwrap().grid_thw;
+            let url = format!("perence-sha256:{}", crate::qwen4_vision::sha256_hex(&sha));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let response = chat_over_http_seeded(
+                "X-Perence-Tenant-Id: acme\r\n",
+                a3_image_request(&url),
+                move |state| {
+                    a3_stale_index(sha)(state);
+                    let merged = grid.0 * (grid.1 / 2) * (grid.2 / 2);
+                    let embedding = qwen4_cache::ttl_session_cache::VisionEmbedding {
+                        grid_thw: [grid.0 as u32, grid.1 as u32, grid.2 as u32],
+                        num_tokens: merged,
+                        bf16_embeddings: vec![1; merged],
+                    };
+                    let policy = crate::gpu_engine::VisionCachePolicy {
+                        tenant: Some("acme".into()),
+                        run_id: None,
+                        write_ttl_secs: Some(60),
+                    };
+                    state.session_caches.lock().unwrap().put_vision(&policy, &sha, embedding).unwrap();
+                },
+                move |job| {
+                    tx.send((
+                        job.input.images[0].grid_thw,
+                        job.ext.vision_claims[0].as_ref().map(|c| c.grid_thw),
+                    ))
+                    .unwrap();
+                    emit("ok", "stop")(job);
+                },
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let (placeholder_grid, claim_grid) = rx.recv().unwrap();
+            assert_eq!(placeholder_grid, grid, "the placeholder is sized from the claimed embedding");
+            assert_eq!(claim_grid, Some([grid.0 as u32, grid.1 as u32, grid.2 as u32]));
         }
 
         #[tokio::test]
@@ -7502,6 +7727,7 @@ mod tests {
             .expect("seal");
         let tombstones = RwLock::new(RunTombstones::default());
         let vision = RwLock::new(VisionHashIndex::default());
+        let handles = sessions.lock().unwrap().run_scoped_handles();
         let now = Instant::now();
         vision.write().unwrap().insert(
             Some("acme"),
@@ -7512,7 +7738,7 @@ mod tests {
         );
 
         let (deletion, vision_dropped) =
-            delete_run_caches_now(&tombstones, &vision, &blind, &sessions, "acme", "run-9", now);
+            delete_run_caches_now(&tombstones, &vision, &blind, (&sessions, &handles), "acme", "run-9", now);
         assert!(deletion.blind_erased);
         assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
         assert_eq!(vision_dropped, 1);
@@ -7768,5 +7994,81 @@ mod tests {
         let adm = super::protocol::EngineAdmission::new(env, headers, |_, _| false);
         assert!(adm.contract.is_none());
         assert_eq!(adm.tenant_id(), Some("tenant-a"));
+    }
+
+    #[test]
+    fn a3_generic_named_run_is_preserved_for_image_accounting() {
+        let headers = [("x-perence-tenant-id", "fixture"), ("x-perence-run-id", "turn")];
+        let admission = admit(&headers, b"{}", false);
+        assert_eq!(admission.run_id(), Some("turn"));
+    }
+
+    #[test]
+    fn a3_generic_named_tenant_and_run_reach_the_engine_scope() {
+        let headers = [("x-perence-tenant-id", "fixture"), ("x-perence-run-id", "turn")];
+        let admission = admit(&headers, b"{}", false);
+        assert!(admission.contract.is_none(), "a plain generic request synthesises no contract");
+        assert_eq!(admission.tenant_id(), Some("fixture"));
+        // Read-only generic requests keep their run for accounting as well.
+        let ro = [("x-perence-tenant-id", "fixture"), ("x-perence-run-id", "turn"), ("x-perence-cache-write", "false")];
+        assert_eq!(admit(&ro, b"{}", false).run_id(), Some("turn"));
+    }
+
+    fn a3_embedding(grid: (usize, usize, usize)) -> qwen4_cache::ttl_session_cache::VisionEmbedding {
+        let merged = grid.0 * (grid.1 / 2) * (grid.2 / 2);
+        qwen4_cache::ttl_session_cache::VisionEmbedding {
+            grid_thw: [grid.0 as u32, grid.1 as u32, grid.2 as u32],
+            num_tokens: merged,
+            bf16_embeddings: vec![1; merged * 4],
+        }
+    }
+
+    #[test]
+    fn a3_stale_image_index_hit_never_turns_into_an_empty_patch_image() {
+        use crate::qwen4_vision::{VisionImageInput, hash_image_bytes_sha256, preprocess_image_bytes};
+        use qwen4_cache::ttl_session_cache::{CacheRetentionPolicy, VisionCacheStore};
+        use std::time::{Duration, Instant, SystemTime};
+
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let bytes = png_bytes(64, 64);
+        let sha = hash_image_bytes_sha256(&bytes);
+        let grid = preprocess_image_bytes(&bytes, 1_048_576).expect("decode").grid_thw;
+        let mut index = super::protocol::VisionHashIndex::default();
+        index.insert(Some("acme"), sha, grid, Some("run-1"), now + Duration::from_secs(60));
+        // The host store evicted the embedding after the index recorded it.
+        let mut store = VisionCacheStore::new(1 << 20, Duration::from_secs(300));
+        let raw = vec![VisionImageInput::Bytes { sha256: sha, bytes: bytes.clone() }];
+        let hash_only = vec![VisionImageInput::HashRef(sha)];
+        let claims = super::protocol::claim_vision_embeddings(&mut index, &mut store, Some("acme"), &raw, true, now, wall)
+            .expect("raw bytes never need a resend");
+        assert!(claims[0].is_none(), "a stale index hit is a miss");
+        assert_eq!(index.lookup(Some("acme"), &sha, now), None, "the stale entry is dropped");
+        index.insert(Some("acme"), sha, grid, Some("run-1"), now + Duration::from_secs(60));
+        let images = super::protocol::prepare_images(&raw, &claims, 1_048_576).expect("prepare");
+        assert!(!images[0].patches_f32.is_empty(), "the supplied bytes are decoded for the encoder");
+        assert_eq!(
+            super::protocol::claim_vision_embeddings(&mut index, &mut store, Some("acme"), &hash_only, true, now, wall),
+            Err(vec![sha]),
+            "a hash-only reference to an evicted embedding asks for the bytes"
+        );
+
+        // A live embedding is claimed, and the claim outlives a later eviction from the store.
+        index.insert(Some("acme"), sha, grid, Some("run-1"), now + Duration::from_secs(60));
+        let key = crate::gpu_engine::vision_cache_key(Some("acme"), &sha);
+        let ttl = CacheRetentionPolicy::from_client(false, Some(Duration::from_secs(60)));
+        store.put(key, Some("run-1"), ttl, a3_embedding(grid), wall).expect("put");
+        let claims = super::protocol::claim_vision_embeddings(&mut index, &mut store, Some("acme"), &hash_only, true, now, wall)
+            .expect("cached");
+        assert_eq!(store.evict_run("acme", "run-1"), 1);
+        let claim = claims[0].as_ref().expect("durable claim");
+        assert_eq!(claim.grid_thw, [grid.0 as u32, grid.1 as u32, grid.2 as u32]);
+        let images = super::protocol::prepare_images(&hash_only, &claims, 1_048_576).expect("prepare");
+        assert_eq!(images[0].grid_thw, grid);
+        // Another tenant's index entry for the same image never yields acme's embedding.
+        assert_eq!(
+            super::protocol::claim_vision_embeddings(&mut index, &mut store, Some("globex"), &hash_only, true, now, wall),
+            Err(vec![sha])
+        );
     }
 }

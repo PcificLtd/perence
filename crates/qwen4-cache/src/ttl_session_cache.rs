@@ -778,11 +778,27 @@ impl VisionEmbedding {
     }
 }
 
+/// One owner's hold on an embedding: the run that stored or reused it (`None` for requests that
+/// name no run) and when that hold lapses.
+#[derive(Debug)]
+struct VisionClaim {
+    run_id: Option<String>,
+    expires_at: SystemTime,
+}
+
+/// An embedding lives while any claim on it does, so deleting one run drops only that run's
+/// claim and keeps a copy another owner stored independently.
 #[derive(Debug)]
 struct VisionEntry {
     embedding: Arc<VisionEmbedding>,
-    expires_at: SystemTime,
+    claims: Vec<VisionClaim>,
     last_access: u64,
+}
+
+impl VisionEntry {
+    fn is_live(&self, now: SystemTime) -> bool {
+        self.claims.iter().any(|c| !is_expired(c.expires_at, now))
+    }
 }
 
 #[derive(Debug)]
@@ -817,9 +833,12 @@ impl VisionCacheStore {
         self.entries.is_empty()
     }
 
+    /// Stores `embedding` under `key`, claimed by `run_id` until the policy's TTL. An embedding
+    /// already stored under `key` keeps its bytes and gains (or refreshes) that run's claim.
     pub fn put(
         &mut self,
         key: VisionCacheKey,
+        run_id: Option<&str>,
         policy: CacheRetentionPolicy,
         embedding: VisionEmbedding,
         now: SystemTime,
@@ -840,11 +859,24 @@ impl VisionCacheStore {
         let Some(ttl) = policy.clamped_ttl(self.max_ttl) else {
             return Ok(PutOutcome::SkippedZeroDataRetention);
         };
+        let expires_at = now + ttl;
+        self.tick += 1;
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_access = self.tick;
+            entry.claims.retain(|c| !is_expired(c.expires_at, now));
+            match entry.claims.iter_mut().find(|c| c.run_id.as_deref() == run_id) {
+                Some(claim) => claim.expires_at = expires_at,
+                None => entry.claims.push(VisionClaim {
+                    run_id: run_id.map(str::to_string),
+                    expires_at,
+                }),
+            }
+            return Ok(PutOutcome::Stored(Tier::HostRam));
+        }
         let bytes = embedding.bytes();
         if bytes > self.budget_bytes {
             return Ok(PutOutcome::Dropped);
         }
-        self.remove(&key);
         while self.bytes_used + bytes > self.budget_bytes {
             let Some(lru) = self
                 .entries
@@ -856,13 +888,15 @@ impl VisionCacheStore {
             };
             self.remove(&lru);
         }
-        self.tick += 1;
         self.bytes_used += bytes;
         self.entries.insert(
             key,
             VisionEntry {
                 embedding: Arc::new(embedding),
-                expires_at: now + ttl,
+                claims: vec![VisionClaim {
+                    run_id: run_id.map(str::to_string),
+                    expires_at,
+                }],
                 last_access: self.tick,
             },
         );
@@ -877,24 +911,39 @@ impl VisionCacheStore {
         self.tick += 1;
         let tick = self.tick;
         let entry = self.entries.get_mut(key)?;
-        if is_expired(entry.expires_at, now) {
+        if !entry.is_live(now) {
             return None;
         }
         entry.last_access = tick;
         Some(Arc::clone(&entry.embedding))
     }
 
+    /// Drops lapsed claims and every embedding left without one; returns how many embeddings went.
     pub fn evict_expired(&mut self, now: SystemTime) -> usize {
-        let expired: Vec<VisionCacheKey> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| is_expired(e.expires_at, now))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in &expired {
-            self.remove(k);
+        self.drop_claims(|_, c| is_expired(c.expires_at, now))
+    }
+
+    /// Drops the claims `run_id` of `tenant_id` holds and every embedding left without one;
+    /// returns how many embeddings went.
+    pub fn evict_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
+        self.drop_claims(|key, c| {
+            key.scope == VisionScope::Tenant(tenant_id.to_string())
+                && c.run_id.as_deref() == Some(run_id)
+        })
+    }
+
+    fn drop_claims(&mut self, mut dropped: impl FnMut(&VisionCacheKey, &VisionClaim) -> bool) -> usize {
+        let mut orphaned = Vec::new();
+        for (key, entry) in &mut self.entries {
+            entry.claims.retain(|c| !dropped(key, c));
+            if entry.claims.is_empty() {
+                orphaned.push(key.clone());
+            }
         }
-        expired.len()
+        for key in &orphaned {
+            self.remove(key);
+        }
+        orphaned.len()
     }
 
     fn remove(&mut self, key: &VisionCacheKey) {
@@ -1448,7 +1497,7 @@ mod tests {
         let acme = VisionScope::Tenant("acme".into());
         let k = vkey(acme.clone(), 1, b"jpeg-bytes");
         assert_eq!(
-            v.put(k.clone(), ttl(3600), emb(7), t(0)).unwrap(),
+            v.put(k.clone(), None, ttl(3600), emb(7), t(0)).unwrap(),
             PutOutcome::Stored(Tier::HostRam)
         );
         assert_eq!(v.bytes_used(), 4 * 8 * 2);
@@ -1489,6 +1538,7 @@ mod tests {
         assert_eq!(
             v.put(
                 k1.clone(),
+                None,
                 CacheRetentionPolicy::ZeroDataRetention,
                 emb(1),
                 t(0)
@@ -1499,15 +1549,40 @@ mod tests {
         assert_eq!(v.bytes_used(), 0);
         assert!(v.lookup_by_hash(&k1, t(0)).is_none());
 
-        v.put(k1.clone(), ttl(10), emb(1), t(0)).unwrap();
-        v.put(k2.clone(), ttl(100), emb(2), t(0)).unwrap();
+        v.put(k1.clone(), None, ttl(10), emb(1), t(0)).unwrap();
+        v.put(k2.clone(), None, ttl(100), emb(2), t(0)).unwrap();
         assert!(v.lookup_by_hash(&k1, t(1)).is_some()); // k1 now most recent
-        v.put(k3.clone(), ttl(100), emb(3), t(2)).unwrap(); // evicts LRU k2
+        v.put(k3.clone(), None, ttl(100), emb(3), t(2)).unwrap(); // evicts LRU k2
         assert!(v.lookup_by_hash(&k2, t(3)).is_none());
         assert!(v.lookup_by_hash(&k3, t(3)).is_some());
         assert!(v.lookup_by_hash(&k1, t(10)).is_none()); // expired
         assert_eq!(v.evict_expired(t(10)), 1);
         assert_eq!(v.len(), 1);
+    }
+
+    #[test]
+    fn vision_cache_run_claims_expire_and_delete_independently() {
+        let mut v = VisionCacheStore::new(1 << 20, DEFAULT_MAX_TTL);
+        let acme = VisionScope::Tenant("acme".into());
+        let k = vkey(acme, 1, b"photo");
+        v.put(k.clone(), Some("run-1"), ttl(100), emb(1), t(0)).unwrap();
+        v.put(k.clone(), Some("run-2"), ttl(10), emb(1), t(0)).unwrap();
+        assert_eq!(v.len(), 1, "one embedding, two owners");
+        assert_eq!(v.evict_run("globex", "run-1"), 0, "another tenant's run");
+        assert_eq!(v.evict_run("acme", "run-1"), 0, "run-2 still owns the embedding");
+        assert!(v.lookup_by_hash(&k, t(1)).is_some());
+        assert!(v.lookup_by_hash(&k, t(10)).is_none(), "run-2's deadline passed");
+        assert_eq!(v.evict_expired(t(10)), 1);
+        assert_eq!(v.bytes_used(), 0);
+        v.put(k.clone(), Some("run-3"), ttl(100), emb(1), t(0)).unwrap();
+        v.put(k.clone(), None, ttl(5), emb(1), t(0)).unwrap();
+        assert_eq!(v.evict_run("acme", "run-3"), 0, "the runless claim keeps it until it expires");
+        assert!(v.lookup_by_hash(&k, t(4)).is_some());
+        assert!(v.lookup_by_hash(&k, t(5)).is_none());
+        v.put(k.clone(), Some("run-4"), ttl(100), emb(1), t(6)).unwrap();
+        assert_eq!(v.evict_run("acme", "run-4"), 1);
+        assert!(v.is_empty());
+        assert_eq!(v.bytes_used(), 0);
     }
 
     #[test]
@@ -1519,13 +1594,13 @@ mod tests {
             num_tokens: 3,
             bf16_embeddings: vec![0; 32],
         };
-        assert!(v.put(k.clone(), ttl(10), bad, t(0)).is_err());
+        assert!(v.put(k.clone(), None, ttl(10), bad, t(0)).is_err());
         let empty = VisionEmbedding {
             grid_thw: [1, 4, 4],
             num_tokens: 0,
             bf16_embeddings: vec![],
         };
-        assert!(v.put(k, ttl(10), empty, t(0)).is_err());
+        assert!(v.put(k, None, ttl(10), empty, t(0)).is_err());
     }
 
     // ---------------- Run eviction and tenant static prefixes ----------------

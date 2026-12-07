@@ -2538,7 +2538,7 @@ pub fn concurrent_spec_profile_fields(
 /// `K - 1 = 7` DFlash2 drafts, so one round emits `1..=K` tokens per slot.
 pub const CONCURRENT_SPEC_K: usize = DFLASH2_BLOCK_SIZE;
 
-/// One active slot as [`can_run_concurrent_spec`] sees it.
+/// One active slot as [`partition_concurrent_spec_slots`] sees it.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConcurrentSpecRowView<'a> {
@@ -2777,37 +2777,6 @@ pub fn select_adaptive_spec_k_v10(
 
 /// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
 /// one-token-per-slot decode. `spec_slots` is `None` without a speculative pool or DFlash2.
-/// Every slot must sit inside the pool, have a ring that ends at its fed token's position and
-/// holds the whole window (the single-stream `dflash2_ring_ready` rule), use GPU-exact sampling
-/// (no repetition / presence penalty, top-k within the Top-32), have KV pages for all `K` verify
-/// rows, and stay clear of the context end (`pos + K < max_seq_len`). `C * K` rows must fit the
-/// forward scratch (`max_rows`). `k` is the round's verify rows per slot (8, 12 or 16).
-#[cfg(any(feature = "cuda", test))]
-pub(crate) fn can_run_concurrent_spec(
-    spec_slots: Option<usize>,
-    max_seq_len: usize,
-    max_rows: usize,
-    rows: &[ConcurrentSpecRowView<'_>],
-    k: usize,
-) -> bool {
-    let Some(spec_slots) = spec_slots else {
-        return false;
-    };
-    let c = rows.len();
-    (2..=spec_slots).contains(&c)
-        && c * k <= max_rows
-        && rows.iter().all(|r| {
-            let Some(pos) = r.kv_len.checked_sub(1) else {
-                return false;
-            };
-            r.slot < spec_slots
-                && r.coverage.is_valid(DFLASH2_SLIDING_WINDOW, pos)
-                && can_use_gpu_stochastic_sampling(r.sampling, true)
-                && pos + k < max_seq_len
-                && r.reserved_kv_rows >= pos + k
-        })
-}
-
 /// Widest verify width (`16`, `12` or `8` rows per slot) a `c`-slot round may use: `c * K` must
 /// fit both the forward scratch (`max_rows`) and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`], past which
 /// the W4A16 MoE verify crosses a tile cliff. So `C = 1..=24` reach `K = 16` and `C = 25..=32`
@@ -2825,7 +2794,7 @@ pub fn widest_concurrent_spec_k(c: usize, max_rows: usize) -> usize {
 /// Stage A or the post-DFlash2 extension): the narrowest of `8 / 12 / 16` that covers the
 /// [`adaptive_spec_k_quorum`]-th longest slot, so a few long slots never widen every slot's
 /// verify. Capped by [`widest_concurrent_spec_k`] and by `k_fit`, the widest `K` every slot has
-/// KV pages and context room for (see [`can_run_concurrent_spec`]). Slots with fewer drafts than
+/// KV pages and context room for (see [`partition_concurrent_spec_slots`]). Slots with fewer drafts than
 /// `K - 1` stop at their own count through `slot_draft_lens`.
 pub fn select_hybrid_spec_k(lens: &[usize], max_rows: usize, c: usize, k_fit: usize) -> usize {
     let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(2));
@@ -5502,29 +5471,6 @@ fn take_next_concurrent_job_srpt_lpm(
 
 /// Picks the next job from `pending` with Interactive priority and Shortest-Remaining-Prefill
 /// fairness: within each priority lane, prefers short prompts (`<= short_limit`) ahead of huge
-/// prompts so a 4K-16K prompt never starves short interactive bursts, unless the oldest huge prompt
-/// has waited `>= 1,500 ms` (anti-starvation aging). Only jobs `runnable` accepts are candidates,
-/// so an aged job that cannot start right now never holds back one that can; `None` when no
-/// job is runnable.
-#[cfg(any(feature = "cuda", test))]
-fn take_next_concurrent_job_fair(
-    pending: &mut std::collections::VecDeque<ConcurrentJob>,
-    short_limit: usize,
-    waiting_since: &std::collections::HashMap<u64, f64>,
-    now_ms: f64,
-    runnable: impl Fn(&ConcurrentJob) -> bool,
-) -> Option<ConcurrentJob> {
-    take_next_concurrent_job_srpt_lpm(
-        pending,
-        short_limit,
-        waiting_since,
-        now_ms,
-        LpmCoalesceState::default(),
-        |_| 0,
-        runnable,
-    )
-}
-
 /// Whether the in-flight chunked prefill `bg` keeps `job` from being admitted now: only one
 /// chunked prefill runs at a time, so Background jobs wait for it, and so do long Interactive
 /// prompts that would themselves be chunked beside an Interactive prompt mid-prefill.
@@ -10854,16 +10800,6 @@ fn parse_mtp_verify_readback(raw: &[u8], k_drafts: usize) -> ([i32; MAX_DECODE_B
     (ids, n)
 }
 
-/// Graph bucket of a `C`-slot concurrent decode step: `Some(C)` for `C = 1..=64` when CUDA
-/// graphs are on and `QWEN4_CONCURRENT_GRAPHS` is not `0`, so even a lone slot stays graphed.
-#[cfg(any(feature = "cuda", test))]
-fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -> Option<usize> {
-    (use_cuda_graphs
-        && env_enabled
-        && (1..=qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS).contains(&c))
-    .then_some(c)
-}
-
 /// Cliff-aware bucketed concurrent decode graph ladder (`[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]`):
 /// maps any active concurrency `c in 1..=max_slots` into at most 10 fixed CUDA graph shapes
 /// without ever padding `c <= b_cliff` across the MoE W4A16/W4A4 threshold `b_cliff`.
@@ -15601,7 +15537,6 @@ mod cuda_engine {
     };
     use super::cuda_memcpy2d_abi::CuMemcpy2D;
     use super::{
-        CONCURRENT_BATCHED_LMHEAD_MIN_C,
         CONCURRENT_SPEC_LMHEAD_BLOCKS,
         CONCURRENT_SPEC_LOGITS_ROWS, CONCURRENT_SPEC_PINNED_READBACK_BYTES,
         CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS,
@@ -15642,13 +15577,15 @@ mod cuda_engine {
         V31_DFLASH2_ATTN_PARTIAL, V31_KERNEL_ABI, V31_LMHEAD_MASKED, V31_MOE_DOWN_M64,
         V31_MOE_DOWN_W4A16, V31_MOE_GATE_UP_M64, V31_MOE_GATE_UP_W4A16, V31_MOE_PLAN_M64,
         V31_NVFP4_GEMV_B16,
-        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, MixedPrefillArgs, StaticPrefixStateCache,
-        allocate_per_slot_draft_cap, auto_system_prefix_tokens, can_run_concurrent_spec,
-        can_run_concurrent_spec_memory_bounds, concurrent_decode_graph_bucket,
-        concurrent_spec_ingest_rows, piecewise_prefill_graph_bucket, plan_piggyback_prefill_tokens,
+        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, GraphCaptureFailureTracker,
+        MixedPrefillArgs, StaticPrefixStateCache, allocate_per_slot_draft_cap,
+        auto_system_prefix_tokens, can_run_concurrent_spec_memory_bounds,
+        can_use_gpu_stochastic_sampling, concurrent_decode_graph_bucket,
+        concurrent_spec_ingest_rows, f32_to_bf16_bits, piecewise_prefill_graph_bucket,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
-        sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
+        sample_from_topk_candidates_masked, should_use_batched_lmhead_concurrent,
+        CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
         V30_LMHEAD_TOPK_B16, CONCURRENT_TOPK_ROWS, concurrent_topk_readback_row, concurrent_topk_readback_spans,
         select_adaptive_spec_k_for_hw, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
@@ -15666,7 +15603,7 @@ mod cuda_engine {
         BackgroundSessionSaver, CaptureSizes, CaptureSpans, RawCapturedSessionState,
         SESSION_PINNED_POOL_MAX_IDLE, SessionSaveJob, lock_session_caches, plan_capture_spans,
         push_pinned_buf_capped,
-        combine_v14_drafts, concurrent_graph_bucket, concurrent_graph_reusable,
+        combine_v14_drafts, concurrent_graph_reusable,
         concurrent_pool_view, is_exact_l1_hit, parse_default_on_env, parse_mtp_verify_readback,
         plan_l1_bake, plan_vision_l3_write_through, select_v14_gdn_verify, select_v14_hc_pair,
         select_v14_moe_down_shared, v14_gdn_verify_norm_gate_launch,
@@ -16802,6 +16739,12 @@ mod cuda_engine {
     #[inline]
     fn i32_slice_as_bytes(s: &[i32]) -> &[u8] {
         // SAFETY: `i32` has no padding bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
+    }
+
+    #[inline]
+    fn u32_slice_as_bytes(s: &[u32]) -> &[u8] {
+        // SAFETY: `u32` has no padding bytes.
         unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
     }
 
@@ -31191,7 +31134,7 @@ mod cuda_engine {
                     .alloc_device_bytes(CONCURRENT_CONV_LAYER_BYTES)
                     .context("alloc dummy conv scratch")?,
                 dummy_ple_conv: backend
-                    .alloc_device_bytes(CONCURRENT_PLE_BYTES)
+                    .alloc_device_bytes(CONCURRENT_PLE_CONV_BYTES)
                     .context("alloc dummy PLE conv scratch")?,
                 dummy_kv_page_id,
                 spec: None,
@@ -31442,10 +31385,12 @@ mod cuda_engine {
             yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
         ) -> SingleServeOutcome {
             if job.is_cancelled() {
-                let mut summary = GenerateSummary::default();
-                summary.prompt_tokens = job.input.prompt_tokens.len();
-                summary.finish_reason = "stop";
-                summary.queue_wait_us = job.queue_wait_us();
+                let summary = GenerateSummary {
+                    prompt_tokens: job.input.prompt_tokens.len(),
+                    finish_reason: "stop",
+                    queue_wait_us: job.queue_wait_us(),
+                    ..GenerateSummary::default()
+                };
                 (job.on_done)(Ok(summary));
                 return SingleServeOutcome::Finished;
             }
@@ -31546,7 +31491,8 @@ mod cuda_engine {
             if let Some(st) = self.slot_drafts[res.slot].as_mut() {
                 st.push_text(&self.engine.tokenizer.decode(&generated));
             }
-            self.decoders[res.slot] = Some(decoder);
+            self.decoders[res.slot] = decoder
+                .or_else(|| Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer))));
             self.samplers[res.slot] = Some(TokenSampler::new(job.input.sampling.seed));
             info!(slot = res.slot, generated = generated.len(), "single-stream request yielded into a concurrent slot");
             let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, y.rope_pos, summary, self.think_ids()));
@@ -31605,23 +31551,9 @@ mod cuda_engine {
             }
             // The prompt state now lives in the slot; the driver scrubs the single-stream copy
             // (see `retire_single_stream_copy`).
-            let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
-                let close = self.engine.tokenizer.think_close_id();
-                let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
-                let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
-                match (open_pos, close_pos) {
-                    (Some(o), Some(c)) => o > c,
-                    (Some(_), None) => true,
-                    _ => false,
-                }
-            });
             self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                self.engine.new_grammar_state(
-                    schema,
-                    start_in_think,
-                    job.ext.tenant.as_deref(),
-                    job.zdr(),
-                )
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
             });
             self.install_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
@@ -31782,23 +31714,9 @@ mod cuda_engine {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
-            let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
-                let close = self.engine.tokenizer.think_close_id();
-                let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
-                let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
-                match (open_pos, close_pos) {
-                    (Some(o), Some(c)) => o > c,
-                    (Some(_), None) => true,
-                    _ => false,
-                }
-            });
             self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                self.engine.new_grammar_state(
-                    schema,
-                    start_in_think,
-                    job.ext.tenant.as_deref(),
-                    job.zdr(),
-                )
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
             });
             self.install_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
@@ -35555,6 +35473,7 @@ mod cuda_engine {
                 LmHeadMode::LastToken
             };
 
+            let stream = self.backend.raw_stream();
             let t_chunk = Instant::now();
             let ev_chunk_start = self.mem_ops.create_timing_event().ok();
             let ev_chunk_end = self.mem_ops.create_timing_event().ok();
@@ -35634,23 +35553,7 @@ mod cuda_engine {
             } else {
                 self.sync_and_read_logits(1)?;
                 if let Some(ref schema) = input.json_schema {
-                    let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
-                        let close = self.tokenizer.think_close_id();
-                        let open_pos = input.prompt_tokens.iter().rposition(|&t| t == open);
-                        let close_pos = close.and_then(|c| input.prompt_tokens.iter().rposition(|&t| t == c));
-                        match (open_pos, close_pos) {
-                            (Some(o), Some(c)) => o > c,
-                            (Some(_), None) => true,
-                            _ => false,
-                        }
-                    });
-                    let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
-                    let gram = self.new_grammar_state(
-                        schema,
-                        start_in_think,
-                        ext.tenant.as_deref(),
-                        zdr,
-                    );
+                    let gram = self.new_grammar_state(schema, ext, &input.prompt_tokens);
                     super::mask_host_logits(&gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
                 }
                 sampler.sample(&self.host_logits[..VOCAB_SIZE], &input.sampling, &[])
@@ -35983,13 +35886,9 @@ mod cuda_engine {
                     self.tokenizer.think_close_id(),
                 );
             }
-            let tenant = ext
-                .contract
-                .as_ref()
-                .and_then(|c| c.tenant_id.as_deref())
-                .or(ext.generic_tenant.as_deref())
-                .unwrap_or("")
-                .to_string();
+            let tenant = VisionCachePolicy::for_request(ext)
+                .tenant
+                .unwrap_or_default();
             let key = (tenant, Arc::as_ptr(schema) as usize);
             if self.schema_mask_caches.len() >= 64 && !self.schema_mask_caches.contains_key(&key) {
                 self.schema_mask_caches.clear();
@@ -36030,7 +35929,7 @@ mod cuda_engine {
             let dst = &mut pinned.as_mut_slice()[..byte_len];
             let mut off = 0usize;
             for m in row_masks {
-                let bytes: &[u8] = bytemuck::cast_slice(m.as_ref());
+                let bytes = u32_slice_as_bytes(m.as_ref());
                 dst[off..off + bytes.len()].copy_from_slice(bytes);
                 off += bytes.len();
             }
@@ -36422,56 +36321,6 @@ mod cuda_engine {
                 &views,
                 k,
             )
-        }
-
-        /// `true` when `rows` can run one concurrent speculative round: the speculative pool,
-        /// FP8 DFlash2, every V25 / DFlash2 kernel, the NVFP4 `lm_head` and a non-empty shortlist
-        /// are present, and every row is admitted (allowing partial rings when V31 is loaded).
-        fn can_run_concurrent_spec_rows(
-            &self,
-            pool: &ConcurrentGpuPool,
-            rows: &[DecodeRow<'_>],
-            k: usize,
-        ) -> bool {
-            let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
-                && self.kernels.dflash2_kernels().is_some()
-                && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
-                && self.kernels.v25_loaded().iter().all(|&ok| ok)
-                && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
-            let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
-            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
-            let views: Vec<ConcurrentSpecRowView<'_>> = rows
-                .iter()
-                .map(|r| ConcurrentSpecRowView {
-                    slot: r.slot,
-                    kv_len: r.kv_len,
-                    reserved_kv_rows: r.page_table.len()
-                        * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS,
-                    coverage: spec
-                        .and_then(|sp| sp.dflash2_coverage.get(r.slot).copied())
-                        .unwrap_or_default(),
-                    sampling: r.sampling,
-                })
-                .collect();
-            if allow_partial {
-                let part = partition_concurrent_spec_slots(
-                    spec.map(|sp| sp.spec_slots),
-                    self.config.max_seq_len,
-                    self.scratch.max_b,
-                    &views,
-                    k,
-                    true,
-                );
-                part.plain_vetoes.is_empty() && part.spec_indices.len() == rows.len()
-            } else {
-                can_run_concurrent_spec(
-                    spec.map(|sp| sp.spec_slots),
-                    self.config.max_seq_len,
-                    self.scratch.max_b,
-                    &views,
-                    k,
-                )
-            }
         }
 
         /// Stage 1 of a speculative round for `c` slots (`B = c * 8` rows, controls already on
@@ -42302,6 +42151,7 @@ mod cuda_engine {
                                 fa,
                                 &self.scratch,
                                 pos_ptrs,
+                                0,
                                 1,
                                 start_pos,
                             )?;
@@ -42683,7 +42533,7 @@ mod cuda_engine {
                         )?;
                     }
                 }
-                if let Some((ref g, next_hc_state)) = self
+                if let Some((g, next_hc_state)) = self
                     .prefill_graphs
                     .get(&pkey)
                     .and_then(|pg| pg.final_post.as_ref())
@@ -42693,7 +42543,7 @@ mod cuda_engine {
                 }
             } else if let Some(pkey) = piecewise_key
                 && self.prefill_graph_warmed.contains(&pkey)
-                && self.prefill_graph_failures.can_attempt(&pkey)
+                && !self.prefill_graph_failures.is_disabled(&pkey)
             {
                 // 2nd call for this bucket: capture piecewise prefill graphs cleanly.
                 let mut capture_ok = true;
@@ -42712,7 +42562,7 @@ mod cuda_engine {
                             &mut hc_state,
                         )
                     }
-                    Err(err) => Err(err),
+                    Err(err) => Err(anyhow!("begin graph capture: {err}")),
                 };
                 match (l0_res, self.backend.end_graph_capture()) {
                     (Ok(()), Ok(g)) => {
@@ -42799,7 +42649,7 @@ mod cuda_engine {
                                     }
                                     r
                                 }
-                                Err(err) => Err(err),
+                                Err(err) => Err(anyhow!("begin graph capture: {err}")),
                             };
                             match (seg_res, self.backend.end_graph_capture()) {
                                 (Ok(()), Ok(g)) => {
@@ -42941,7 +42791,7 @@ mod cuda_engine {
                     if capture_ok {
                         let tail_res = match self.backend.begin_graph_capture() {
                             Ok(()) => run_tail(self, &mut hc_state),
-                            Err(err) => Err(err),
+                            Err(err) => Err(anyhow!("begin graph capture: {err}")),
                         };
                         match (tail_res, self.backend.end_graph_capture()) {
                             (Ok(()), Ok(g)) => {
@@ -45292,6 +45142,7 @@ mod cuda_engine {
             .as_ref()
             .map(|schema| self.new_grammar_state(schema, ext, &input.prompt_tokens));
             let single_has_grammar = single_grammar.is_some();
+            let _ = single_has_grammar;
 
             // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
             // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
@@ -49063,9 +48914,18 @@ mod cuda_engine {
                     stream,
                 )?;
                 self.backend.synchronize()?;
-                let ids_i32: &[i32] = bytemuck::cast_slice(&raw_ids);
-                let probs_f32: &[f32] = bytemuck::cast_slice(&raw_probs);
-                let lens_i32: &[i32] = bytemuck::cast_slice(&raw_lens);
+                let ids_i32: Vec<i32> = raw_ids
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let probs_f32: Vec<f32> = raw_probs
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let lens_i32: Vec<i32> = raw_lens
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
                 let mut out = Vec::with_capacity(hybrid.drafts.len());
                 for r in 0..n {
                     let len = (lens_i32[r].max(0) as usize).min(LMHEAD_TOPK_MAX_K);
@@ -53518,13 +53378,11 @@ mod tests {
 
     #[test]
     fn wave3b_concurrent_graph_buckets_cover_c1_to_c64_and_recapture_on_slot_change() {
-        assert_eq!(concurrent_graph_bucket(0, true, true), None);
+        assert_eq!(concurrent_decode_graph_bucket(0, 8, 64), None);
         for c in 1..=64 {
-            assert_eq!(concurrent_graph_bucket(c, true, true), Some(c));
+            assert!(concurrent_decode_graph_bucket(c, 8, 64).is_some_and(|b| b >= c && b <= 64));
         }
-        assert_eq!(concurrent_graph_bucket(65, true, true), None);
-        assert_eq!(concurrent_graph_bucket(8, false, true), None);
-        assert_eq!(concurrent_graph_bucket(8, true, false), None);
+        assert_eq!(concurrent_decode_graph_bucket(65, 8, 64), None);
         // Per-row PLE conv pointers are kernel arguments, so a remapped batch needs a new graph.
         assert!(concurrent_graph_reusable(&[1, 2], &[1, 2], false));
         assert!(!concurrent_graph_reusable(&[1, 2], &[2, 1], false));
@@ -57465,11 +57323,16 @@ mod tests {
             ..SamplingParams::default()
         };
         let (max_seq, max_rows) = (4096, 2048);
+        let all_admitted =
+            |spec: Option<usize>, max_seq: usize, max_rows: usize, rows: &[ConcurrentSpecRowView<'_>], k: usize| {
+                let p = partition_concurrent_spec_slots(spec, max_seq, max_rows, rows, k, false);
+                !rows.is_empty() && p.plain_vetoes.is_empty() && p.spec_indices.len() == rows.len()
+            };
         let ok = |spec: Option<usize>, rows: &[ConcurrentSpecRowView<'_>]| {
-            can_run_concurrent_spec(spec, max_seq, max_rows, rows, CONCURRENT_SPEC_K)
+            all_admitted(spec, max_seq, max_rows, rows, CONCURRENT_SPEC_K)
         };
 
-        // `C = 2..=32` greedy and `T = 0.2` rows with fresh rings are admitted.
+        // `C = 1..=32` greedy and `T = 0.2` rows with fresh rings are admitted.
         let two = [wave1b2b_row(0, 100, &greedy), wave1b2b_row(1, 300, &t02)];
         assert!(ok(Some(32), &two));
         let full: Vec<_> = (0..32).map(|s| wave1b2b_row(s, 50 + s, &t02)).collect();
@@ -57477,16 +57340,16 @@ mod tests {
 
         // Disabled (no pool, `QWEN4_CONCURRENT_SPEC=0`, or no DFlash2): never.
         assert!(!ok(None, &two));
-        // `C = 1` stays on the non-speculative step; `C > spec_slots` too.
-        assert!(!ok(Some(32), &two[..1]));
+        // `C = 1` is admitted under per-slot speculation; `C = 0` and `C > spec_slots` are rejected.
+        assert!(ok(Some(32), &two[..1]));
         assert!(!ok(Some(32), &[]));
         let three: Vec<_> = (0..3).map(|s| wave1b2b_row(s, 64, &greedy)).collect();
         assert!(!ok(Some(2), &three));
         // A slot outside the speculative pool has no ring / alt bank.
         assert!(!ok(Some(4), &[wave1b2b_row(0, 64, &greedy), wave1b2b_row(4, 64, &greedy)]));
         // `B = C * 8` must fit the scratch rows.
-        assert!(!can_run_concurrent_spec(Some(32), max_seq, 15, &two, CONCURRENT_SPEC_K));
-        assert!(can_run_concurrent_spec(Some(32), max_seq, 16, &two, CONCURRENT_SPEC_K));
+        assert!(!all_admitted(Some(32), max_seq, 15, &two, CONCURRENT_SPEC_K));
+        assert!(all_admitted(Some(32), max_seq, 16, &two, CONCURRENT_SPEC_K));
 
         // Ring coverage: stale end, or a partial window past 2,048 positions.
         let mut stale = wave1b2b_row(1, 300, &greedy);
@@ -58709,13 +58572,17 @@ mod tests {
         // Admission with K = 12 needs 12 reserved KV rows and `pos + 12 < max_seq_len`.
         let mut row = wave1b2b_row(0, 100, &greedy);
         let two = [row, wave1b2b_row(1, 100, &greedy)];
-        assert!(can_run_concurrent_spec(Some(32), 4096, 1024, &two, CONCURRENT_SPEC_K));
-        assert!(!can_run_concurrent_spec(Some(32), 4096, 1024, &two, CONCURRENT_SPEC_MAX_K));
+        let all_ok = |max_seq, max_rows, rows: &[ConcurrentSpecRowView<'_>], k| {
+            let p = partition_concurrent_spec_slots(Some(32), max_seq, max_rows, rows, k, false);
+            p.plain_vetoes.is_empty() && p.spec_indices.len() == rows.len()
+        };
+        assert!(all_ok(4096, 1024, &two, CONCURRENT_SPEC_K));
+        assert!(!all_ok(4096, 1024, &two, CONCURRENT_SPEC_MAX_K));
         row.reserved_kv_rows = 99 + CONCURRENT_SPEC_MAX_K;
         let wide = [row, ConcurrentSpecRowView { reserved_kv_rows: 99 + CONCURRENT_SPEC_MAX_K, ..two[1] }];
-        assert!(can_run_concurrent_spec(Some(32), 4096, 1024, &wide, CONCURRENT_SPEC_MAX_K));
-        assert!(!can_run_concurrent_spec(Some(32), 111, 1024, &wide, CONCURRENT_SPEC_MAX_K));
-        assert!(!can_run_concurrent_spec(Some(32), 4096, 23, &wide, CONCURRENT_SPEC_MAX_K));
+        assert!(all_ok(4096, 1024, &wide, CONCURRENT_SPEC_MAX_K));
+        assert!(!all_ok(111, 1024, &wide, CONCURRENT_SPEC_MAX_K));
+        assert!(!all_ok(4096, 23, &wide, CONCURRENT_SPEC_MAX_K));
 
         // Verify rows of K = 12: `[anchor, 11 drafts]` per slot.
         let drafts: Vec<i32> = (1..=22).collect();
@@ -62168,7 +62035,6 @@ mod tests {
         };
         for p in &penalized {
             let views = vec![view(0, &greedy), view(1, p), view(2, &greedy)];
-            assert!(!can_run_concurrent_spec(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K), "{p:?}");
             for partial in [false, true] {
                 let part = partition_concurrent_spec_slots(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K, partial);
                 assert_eq!(part.spec_indices, vec![0, 2], "{p:?}");
@@ -62791,13 +62657,31 @@ mod tests {
         waited.insert(1u64, 0.0);
         waited.insert(2u64, 100.0);
         // At now=500ms, huge job #1 waited only 500ms < 1500ms, so short job #2 goes first.
-        let picked = take_next_concurrent_job_fair(&mut q, 256, &waited, 500.0, |_| true).expect("job");
+        let picked = take_next_concurrent_job_srpt_lpm(
+            &mut q,
+            256,
+            &waited,
+            500.0,
+            LpmCoalesceState::default(),
+            |_| 0,
+            |_| true,
+        )
+        .expect("job");
         assert_eq!(picked.job_id, 2);
 
         // At now=2000ms, huge job #1 waited 2000ms >= 1500ms, so aging promotes it ahead of short job #3.
         q.push_back(mk_job(3, 48));
         waited.insert(3u64, 1900.0);
-        let picked_aged = take_next_concurrent_job_fair(&mut q, 256, &waited, 2000.0, |_| true).expect("job");
+        let picked_aged = take_next_concurrent_job_srpt_lpm(
+            &mut q,
+            256,
+            &waited,
+            2000.0,
+            LpmCoalesceState::default(),
+            |_| 0,
+            |_| true,
+        )
+        .expect("job");
         assert_eq!(picked_aged.job_id, 1);
     }
 

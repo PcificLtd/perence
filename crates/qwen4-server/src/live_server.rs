@@ -59,10 +59,6 @@ mod protocol {
 
     /// Builds HTTP/1.1 streaming SSE response headers with `X-Accel-Buffering: no` so reverse
     /// proxies (nginx / Cloud Load Balancer) flush the first token immediately.
-    pub fn format_sse_response_headers() -> String {
-        format_sse_response_headers_keep_alive(false)
-    }
-
     pub fn format_sse_response_headers_keep_alive(keep_alive: bool) -> String {
         let conn = if keep_alive {
             "Connection: keep-alive\r\nKeep-Alive: timeout=60\r\n"
@@ -2168,11 +2164,6 @@ mod protocol {
     }
 
     impl OpenAiChatRequest {
-        pub fn sampling_params(&self) -> SamplingParams {
-            self.sampling_params_checked()
-                .unwrap_or_else(|_| SamplingParams::default())
-        }
-
         pub fn sampling_params_checked(&self) -> std::result::Result<SamplingParams, String> {
             let mut p = SamplingParams::default();
             if let Some(t) = self.temperature {
@@ -2679,7 +2670,6 @@ mod protocol {
 
 #[cfg(feature = "cuda")]
 mod server_impl {
-    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2716,10 +2706,12 @@ mod server_impl {
         VisionClaim, check_prewarm_privacy_with_ext, claim_vision_embeddings, delete_run_caches_now,
         encode_bake_state_prompt_tokens,
         encode_http_chunk, error_body, export_turn_telemetry, format_debug_profile_response,
-        format_accepted_response, format_json_response_head, format_no_content_response,
+        format_accepted_response, format_json_response_head, format_json_response_head_keep_alive,
+        format_no_content_response,
         format_perence_cache_headers,
         format_perence_telemetry_headers_with_decode_stats, format_ping_response,
-        format_sse_response_headers, format_vision_cache_miss_response, is_debug_profile_route,
+        format_sse_response_headers_keep_alive, format_vision_cache_miss_response,
+        is_debug_profile_route,
         log_turn_telemetry, parse_allow_live_l1_bake, parse_cache_run_path, parse_cli,
         parse_request_envelope_with_ext, parse_thinking_budget_header_with_ext, prepare_prewarm_bake_tokens,
         prepare_images, prewarm_response_json, record_fresh_vision_grids,
@@ -4976,18 +4968,6 @@ mod server_impl {
         stream.flush().await
     }
 
-    async fn write_sse_chunked(
-        stream: &mut TcpStream,
-        chunk: &StreamChunkPayload,
-    ) -> std::io::Result<()> {
-        let json = serde_json::to_string(chunk).expect("serialize sse chunk");
-        let mut frame = Vec::with_capacity(json.len() + 8);
-        frame.extend_from_slice(b"data: ");
-        frame.extend_from_slice(json.as_bytes());
-        frame.extend_from_slice(b"\n\n");
-        write_http_chunk(stream, &frame).await
-    }
-
     /// Ends an SSE response with an error event, then the `[DONE]` marker and the final chunk.
     async fn write_sse_error(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
         let err_sse = format!(
@@ -5335,7 +5315,7 @@ mod server_impl {
             let (telemetry_tx, _telemetry) = mpsc::channel(1);
             let tokenizer = Qwen4Tokenizer::from_in_memory(
                 (0u8..=255).map(|n| (vec![n], i32::from(n))).collect(),
-                HashMap::from([
+                std::collections::HashMap::from([
                     (crate::qwen4_tokenizer::VISION_START_ID, "<|vision_start|>".to_string()),
                     (crate::qwen4_tokenizer::VISION_END_ID, "<|vision_end|>".to_string()),
                     (IMAGE_PAD_ID, "<|image_pad|>".to_string()),
@@ -5548,7 +5528,7 @@ mod server_impl {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let readiness = Arc::new(ServerReadiness::new());
-            readiness.set_ready(state);
+            readiness.set_ready(state).await;
             let server_task = tokio::spawn(async move {
                 let (sock, _) = listener.accept().await.unwrap();
                 let _ = handle_connection(sock, readiness).await;
@@ -5592,7 +5572,7 @@ mod server_impl {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let readiness = Arc::new(ServerReadiness::new());
-            readiness.set_ready(state);
+            readiness.set_ready(state).await;
             let server_task = tokio::spawn(async move {
                 let (sock, _) = listener.accept().await.unwrap();
                 let _ = handle_connection(sock, readiness).await;
@@ -6165,7 +6145,7 @@ mod tests {
         assert_eq!(req.effective_enable_thinking(), Some(false));
         assert_eq!(req.effective_reasoning_effort().as_deref(), Some("off"));
         assert!(!req.effective_preserve_thinking());
-        let sp = req.sampling_params();
+        let sp = req.sampling_params_checked().unwrap();
         assert!((sp.temperature - 0.6).abs() < 1e-6);
         assert!((sp.top_p - 0.9).abs() < 1e-6);
         assert_eq!(sp.top_k, 40);
@@ -6457,7 +6437,7 @@ mod tests {
 
     #[test]
     fn sse_response_headers_disable_proxy_buffering_and_chunk_encoder_coalesces_single_frame() {
-        let head = super::protocol::format_sse_response_headers();
+        let head = super::protocol::format_sse_response_headers_keep_alive(false);
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head.contains("Content-Type: text/event-stream; charset=utf-8\r\n"));
         assert!(head.contains("Transfer-Encoding: chunked\r\n"));
@@ -8389,11 +8369,11 @@ mod tests {
     fn track_s_responses_are_no_store_and_cors_allows_privacy_headers() {
         use super::protocol::{
             CORS_HEADERS, format_accepted_response, format_json_response_head,
-            format_no_content_response, format_sse_response_headers,
+            format_no_content_response, format_sse_response_headers_keep_alive,
             format_vision_cache_miss_response,
         };
 
-        let sse = format_sse_response_headers();
+        let sse = format_sse_response_headers_keep_alive(false);
         assert!(sse.contains("Cache-Control: no-store\r\n"));
         assert!(!sse.contains("no-cache"));
         assert!(format_vision_cache_miss_response(&[]).contains("Cache-Control: no-store\r\n"));

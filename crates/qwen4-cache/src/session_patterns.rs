@@ -273,7 +273,9 @@ impl SessionPatternStore {
 
     /// Registers an active turn against `key`, incrementing its live reference count.
     /// ZDR entries are tagged `zdr_ephemeral = true` and wiped immediately when `end_turn`
-    /// drops `active_refs` to `0`.
+    /// drops `active_refs` to `0`. A turn never extends the ring's deadline, only shortens it:
+    /// the ring holds every turn's tokens, so it must expire by the earliest deadline among
+    /// them, and a short-lived turn never inherits an earlier turn's longer one.
     pub fn begin_turn(
         &mut self,
         key: SessionPatternKey,
@@ -286,7 +288,7 @@ impl SessionPatternStore {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.active_refs += 1;
             entry.last_used = now;
-            entry.expires_at = entry.expires_at.max(now + ttl);
+            entry.expires_at = entry.expires_at.min(now + ttl);
             if zdr_ephemeral {
                 entry.zdr_ephemeral = true;
             }
@@ -339,6 +341,17 @@ impl SessionPatternStore {
         if should_remove {
             self.remove(key);
         }
+    }
+
+    /// Closes the ring of a run whose final turn was declared, without registering a turn: a
+    /// final turn may not write, so it never binds to the ring itself. The ring is wiped now
+    /// when no turn holds it (`true`), else once the last holder ends. Creates nothing.
+    pub fn close_final_turn(&mut self, key: SessionPatternKey) -> bool {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.final_turn_pending = true;
+        entry.active_refs == 0 && self.remove(key)
     }
 
     /// Immediately zeroes and deletes a session's pattern ring (e.g. `DELETE /v1/cache/run/{id}`).
@@ -560,5 +573,45 @@ mod tests {
         // Recent repeating sequence must still be proposed accurately.
         let prop = store.propose(key, &[100_000, 100_001, 100_002, 100_003], 3, now);
         assert_eq!(prop.tokens, vec![100_004, 100_005, 100_006]);
+    }
+
+    #[test]
+    fn a3_short_lifetime_turn_does_not_inherit_a_longer_deadline() {
+        let start = Instant::now();
+        let mut store = SessionPatternStore::default();
+        let key = store.derive_key(Some("fixture"), "test");
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, start);
+        store.end_turn(key, false);
+        store.begin_turn(key, Some(Duration::from_secs(1)), false, start);
+        store.end_turn(key, false);
+        assert_eq!(store.evict_expired(start + Duration::from_secs(1)), 1);
+    }
+
+    #[test]
+    fn a3_final_turn_closes_a_ring_without_a_new_write_binding() {
+        let now = Instant::now();
+        let mut store = SessionPatternStore::default();
+        let key = store.derive_key(Some("fixture"), "run");
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
+        store.ingest(key, &[1, 2, 3, 4], now);
+        store.end_turn(key, false);
+
+        // An overlapping turn still holds the ring, so the close waits for it.
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
+        assert!(!store.close_final_turn(key));
+        assert_eq!(store.session_count(), 1);
+        store.end_turn(key, false);
+        assert_eq!(
+            store.session_count(),
+            0,
+            "the last reference applies the pending close"
+        );
+
+        // With no live turn the ring goes at once; an absent ring creates nothing.
+        store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
+        store.end_turn(key, false);
+        assert!(store.close_final_turn(key));
+        assert!(!store.close_final_turn(key));
+        assert_eq!(store.session_count(), 0);
     }
 }

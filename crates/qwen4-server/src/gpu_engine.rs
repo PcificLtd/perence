@@ -6554,6 +6554,8 @@ pub struct EngineSessionCaches {
     run_scoped: RunScopedCacheHandles,
     session_patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
     draft_ring_purges: std::sync::Arc<Dflash2RingPurgeQueue>,
+    /// Run deletions and tombstones, shared with the blind cache and the HTTP layer.
+    run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
     weights_fingerprint: u64,
 }
 
@@ -6581,6 +6583,11 @@ impl EngineSessionCaches {
                 qwen4_cache::SessionPatternStore::default(),
             )),
             draft_ring_purges: std::sync::Arc::default(),
+            // Every cache write lives at most `MAX_EPHEMERAL_CACHE_TTL_SECS`, so a tombstone that
+            // long outlives anything a deleted run could have left behind.
+            run_fence: std::sync::Arc::new(qwen4_cache::RunDeletionFence::new(
+                std::time::Duration::from_secs(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS),
+            )),
             weights_fingerprint,
         })
     }
@@ -6588,6 +6595,11 @@ impl EngineSessionCaches {
     /// Shared queue of deleted runs whose DFlash2 ring snapshots the GPU worker must purge.
     pub fn draft_ring_purges(&self) -> std::sync::Arc<Dflash2RingPurgeQueue> {
         std::sync::Arc::clone(&self.draft_ring_purges)
+    }
+
+    /// The run deletion fence every run-keyed store of this engine commits through.
+    pub fn run_fence(&self) -> std::sync::Arc<qwen4_cache::RunDeletionFence> {
+        std::sync::Arc::clone(&self.run_fence)
     }
 
     /// Shared handle to the RAM-only session pattern store (dedicated lock so decode hot paths
@@ -6679,7 +6691,8 @@ impl EngineSessionCaches {
 
     /// Stores the state after `depth` prompt tokens. `None` when the request carries no
     /// `run_id` / `tenant_id` to key it; ZDR returns `SkippedZeroDataRetention` with zero bytes
-    /// written. `mrope_positions` is empty for text-only `(i, i, i)` positions.
+    /// written, and a run deleted after the contract's admission `SkippedDeletedRun`.
+    /// `mrope_positions` is empty for text-only `(i, i, i)` positions.
     pub fn save_checkpoint(
         &mut self,
         contract: &crate::tool_routing::RequestContract,
@@ -6716,6 +6729,7 @@ impl EngineSessionCaches {
                     prefix: &prefix,
                     depth,
                     payload,
+                    deletion_fence: Some((&*self.run_fence, contract.run_generation)),
                 },
                 std::time::SystemTime::now(),
             )
@@ -6749,6 +6763,32 @@ impl EngineSessionCaches {
         };
         self.checkpoints
             .lookup_best_for_request(tenant_id, run_id, &prefix, std::time::SystemTime::now())
+    }
+
+    /// Depth [`Self::restore_checkpoint`] would restore, decided from the index alone: no
+    /// checkpoint file is opened. `None` under ZDR, without ids, or without a match.
+    pub fn checkpoint_depth(
+        &self,
+        contract: &crate::tool_routing::RequestContract,
+        tokens: &[i32],
+        image_hashes: &[(usize, [u8; 32])],
+        mrope_positions: &[[i32; 3]],
+    ) -> Option<usize> {
+        if contract.zdr {
+            return None;
+        }
+        let (tenant_id, run_id) = Self::checkpoint_ids(contract)?;
+        let prefix = qwen4_cache::ttl_session_cache::PrefixKeyInput {
+            tenant_salt: tenant_id.as_bytes(),
+            weights_fingerprint: self.weights_fingerprint,
+            token_ids: tokens,
+            image_hashes,
+            mrope_positions,
+        };
+        self.checkpoints
+            .deepest_depth_for_request(tenant_id, run_id, &prefix, std::time::SystemTime::now())
+            .ok()
+            .flatten()
     }
 
     /// Removes every plaintext checkpoint and RAM-only session pattern ring of
@@ -6895,6 +6935,8 @@ impl BlindCacheStats {
 #[derive(Debug)]
 pub struct EngineBlindCache {
     cache: qwen4_cache::ConcurrentEphemeralRunCache,
+    /// The engine's run deletion fence (see [`EngineSessionCaches::run_fence`]).
+    run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
     weights_fingerprint: u64,
     hits: std::sync::atomic::AtomicU64,
     seals: std::sync::atomic::AtomicU64,
@@ -6926,7 +6968,12 @@ impl Drop for WipeOnDrop {
 
 impl EngineBlindCache {
     /// RAM-only cache of `max_bytes`; erase secrets get best-effort `mlock` + `MADV_DONTDUMP`.
-    pub fn new(max_bytes: usize, weights_fingerprint: u64) -> Self {
+    /// Seals commit through `run_fence`, the fence the engine's other run-keyed stores share.
+    pub fn new(
+        max_bytes: usize,
+        weights_fingerprint: u64,
+        run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
+    ) -> Self {
         Self {
             cache: qwen4_cache::ConcurrentEphemeralRunCache::new(
                 qwen4_cache::EphemeralRunCacheConfig {
@@ -6934,6 +6981,7 @@ impl EngineBlindCache {
                     memory_protection: qwen4_cache::MemoryProtectionMode::BestEffort,
                 },
             ),
+            run_fence,
             weights_fingerprint,
             hits: std::sync::atomic::AtomicU64::new(0),
             seals: std::sync::atomic::AtomicU64::new(0),
@@ -6942,9 +6990,16 @@ impl EngineBlindCache {
     }
 
     /// Budget from `QWEN4_BLIND_CACHE_MIB` (see [`blind_cache_bytes_from_env`]).
-    pub fn from_env(weights_fingerprint: u64) -> Self {
+    pub fn from_env(
+        weights_fingerprint: u64,
+        run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
+    ) -> Self {
         let raw = std::env::var("QWEN4_BLIND_CACHE_MIB").ok();
-        Self::new(blind_cache_bytes_from_env(raw.as_deref()), weights_fingerprint)
+        Self::new(
+            blind_cache_bytes_from_env(raw.as_deref()),
+            weights_fingerprint,
+            run_fence,
+        )
     }
 
     pub fn stats(&self) -> BlindCacheStats {
@@ -6998,7 +7053,8 @@ impl EngineBlindCache {
     }
 
     /// Seals the session `payload` captured after all of `prefix.tokens`. ZDR or a zero TTL
-    /// seals nothing. The plaintext staging copy is wiped before returning.
+    /// seals nothing, and a run deleted after the contract's admission is refused as closed.
+    /// The plaintext staging copy is wiped before returning.
     pub fn seal_checkpoint(
         &self,
         client_key: &crate::tool_routing::BlindCacheKey,
@@ -7029,6 +7085,7 @@ impl EngineBlindCache {
                 ttl_secs: contract.cache_ttl_secs,
                 turn,
                 now_unix,
+                deletion_fence: Some((&*self.run_fence, contract.run_generation)),
             },
             &staging.0,
         )?;
@@ -7092,7 +7149,9 @@ impl EngineBlindCache {
         deleted
     }
 
-    /// Closes a blind run once its final turn has finished. `true` when a run was closed.
+    /// Closes a blind run once its declared final turn ends, only when `client_key` proves
+    /// ownership of the run: a key that failed to open it is no evidence. `true` when a run was
+    /// closed.
     pub fn close_run_after_final_turn(
         &self,
         contract: Option<&crate::tool_routing::RequestContract>,
@@ -7100,10 +7159,18 @@ impl EngineBlindCache {
         final_turn: bool,
     ) -> bool {
         let ids = contract.and_then(EngineSessionCaches::checkpoint_ids);
-        match (final_turn, client_key, ids) {
-            (true, Some(_), Some((tenant_id, run_id))) => self.delete_run(tenant_id, run_id),
-            _ => false,
+        let (true, Some(key), Some((tenant_id, run_id))) = (final_turn, client_key, ids) else {
+            return false;
+        };
+        let closed = self
+            .cache
+            .close_run(key.as_bytes(), tenant_id, run_id)
+            .is_ok();
+        if closed {
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        closed
     }
 
     /// Erases runs past their deadline; returns how many.
@@ -7118,9 +7185,63 @@ pub enum CheckpointEviction {
     /// Evicted inline; the count removed.
     Evicted(usize),
     /// The store was busy (a save or lookup held it), so a background thread evicts the run
-    /// once it is free. Server-side run tombstones already block every read meanwhile.
+    /// once it is free. The run's tombstone already blocks every read meanwhile, and its
+    /// deletion generation every write.
     Deferred(std::thread::JoinHandle<()>),
+    /// A spill file could not be unlinked. It stays recorded and is retried by the next
+    /// deletion of the run or expiry sweep.
     Failed(String),
+}
+
+/// Exit guard of a request that declared `x-perence-final-turn: true`. Armed once the request
+/// is accepted, it closes the run when the request ends on any path (completion, client
+/// disconnect, worker error, failed write): the blind run only for the request's verified
+/// client key, and the run's session pattern ring, which a final turn never binds to because it
+/// may not write.
+pub struct FinalTurnFinalizer {
+    blind: SharedBlindCache,
+    patterns: std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
+    contract: crate::tool_routing::RequestContract,
+    client_key: Option<crate::tool_routing::BlindCacheKey>,
+}
+
+impl FinalTurnFinalizer {
+    /// `None` unless `final_turn` is declared and the contract names its run.
+    pub fn arm(
+        blind: &SharedBlindCache,
+        patterns: &std::sync::Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
+        contract: Option<&crate::tool_routing::RequestContract>,
+        client_key: Option<&crate::tool_routing::BlindCacheKey>,
+        final_turn: bool,
+    ) -> Option<Self> {
+        let contract = contract.filter(|c| final_turn && c.run_id.is_some())?;
+        Some(Self {
+            blind: std::sync::Arc::clone(blind),
+            patterns: std::sync::Arc::clone(patterns),
+            contract: contract.clone(),
+            client_key: client_key.cloned(),
+        })
+    }
+}
+
+impl Drop for FinalTurnFinalizer {
+    fn drop(&mut self) {
+        if self.blind.close_run_after_final_turn(
+            Some(&self.contract),
+            self.client_key.as_ref(),
+            true,
+        ) {
+            tracing::info!("closed blind cache run after its final turn");
+        }
+        if let Some(run_id) = self.contract.run_id.as_deref() {
+            let mut patterns = self
+                .patterns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = patterns.derive_key(self.contract.tenant_id.as_deref(), run_id);
+            patterns.close_final_turn(key);
+        }
+    }
 }
 
 /// Result of [`delete_run_caches`].
@@ -7131,18 +7252,23 @@ pub struct RunCacheDeletion {
     pub checkpoints: CheckpointEviction,
 }
 
-/// `DELETE /v1/cache/run/{id}`: shreds the blind run first (zeroizing 32-byte secrets under a
-/// lock nothing holds for long), drops the run's claims on host image embeddings, queues its
-/// device image claims and automatic prefix pins for the GPU worker (which drains the queue
-/// before its next lookup), then evicts plaintext checkpoints inline when the store is free or
-/// on a background thread when it is not, so the caller never waits behind a save.
+/// `DELETE /v1/cache/run/{id}`: advances the run's deletion generation first (so no save, seal
+/// or index entry admitted before now can commit afterwards, even for a run that holds nothing
+/// yet, and later requests of the run are tombstoned), shreds the blind run (zeroizing 32-byte
+/// secrets under a lock nothing holds for long), drops the run's claims on host image embeddings,
+/// queues its device image claims and automatic prefix pins for the GPU worker, then evicts
+/// plaintext checkpoints inline when the store is free or on a background thread when it is not,
+/// so the caller never waits behind a save.
 pub fn delete_run_caches(
+    fence: &qwen4_cache::RunDeletionFence,
     blind: &EngineBlindCache,
     sessions: &std::sync::Arc<std::sync::Mutex<EngineSessionCaches>>,
     run_scoped: &RunScopedCacheHandles,
     tenant_id: &str,
     run_id: &str,
+    now: std::time::Instant,
 ) -> RunCacheDeletion {
+    fence.delete(tenant_id, run_id, now);
     let blind_erased = blind.delete_run(tenant_id, run_id);
     lock_run_scoped(&run_scoped.run_deletions).record(tenant_id, run_id);
     lock_run_scoped(&run_scoped.vision).evict_run(tenant_id, run_id);
@@ -32006,8 +32132,11 @@ mod cuda_engine {
                     std::env::var("QWEN4_V13_FUSED_STOCH_VERIFY").ok().as_deref(),
                 ),
                 draft_ring_purges: session_caches.draft_ring_purges(),
+                blind_cache: Arc::new(EngineBlindCache::from_env(
+                    weights_fingerprint,
+                    session_caches.run_fence(),
+                )),
                 session_caches: Arc::new(Mutex::new(session_caches)),
-                blind_cache: Arc::new(EngineBlindCache::from_env(weights_fingerprint)),
                 session_saver: BackgroundSessionSaver::default(),
                 capture_pinned_pool: Vec::new(),
                 trace_ring: crate::telemetry::TraceRingBuffer::new(),
@@ -32513,33 +32642,9 @@ mod cuda_engine {
             self.nvml.latest()
         }
 
-        /// Drops expired L2 checkpoints (RAM + SSD files), blind runs, L3 vision embeddings,
-        /// device image claims and automatic prefix pins (also those of deleted runs).
-        pub fn evict_expired_session_caches(&mut self) -> Result<usize> {
-            self.release_stale_device_images();
-            match self.concurrent.as_mut() {
-                Some(cb) => {
-                    let deleted =
-                        super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
-                    cb.scheduler.release_stale_auto_prefixes(&deleted, Instant::now());
-                }
-                // Without a slot pool nothing is ever pinned, so pin deletions are moot.
-                None if self.concurrent_telemetry_snapshot.is_none() => {
-                    super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
-                }
-                // A running batch's driver releases them before each admission and tick.
-                None => {}
-            }
-            let blind = self.blind_cache.evict_expired(unix_now_secs());
-            let rings = self.dflash2_apply_ring_purges()?;
-            lock_session_caches(&self.session_caches)
-                .evict_expired()
-                .map(|n| n + blind + rings)
-                .map_err(|err| anyhow!("evict session caches: {err}"))
-        }
-
         /// The plaintext L2 / L3 caches and the blind L2 cache, for the HTTP task's
-        /// `DELETE /v1/cache/run/{id}` and `/debug/profile` (neither waits on the GPU queue).
+        /// `DELETE /v1/cache/run/{id}`, periodic expiry and `/debug/profile` (none waits on the
+        /// GPU queue).
         pub fn session_cache_handles(&self) -> (Arc<Mutex<EngineSessionCaches>>, SharedBlindCache) {
             (Arc::clone(&self.session_caches), Arc::clone(&self.blind_cache))
         }
@@ -36998,19 +37103,21 @@ mod cuda_engine {
 
         /// Depth of the deepest L2 checkpoint for this prompt (`None` when there is none), after
         /// joining an in-flight save for the same run ID, as [`Self::lookup_session_state`] does.
-        /// Read-only: it never writes the session store. Blind runs report `None`: learning the
-        /// depth would mean decrypting the whole checkpoint, and an unknown depth only costs L1
-        /// sharing, never correctness.
+        /// Answered from the checkpoint index alone, so it reads no checkpoint file; the restore
+        /// that follows reads the winner once. Blind runs report `None`: learning the depth would
+        /// mean decrypting the whole checkpoint, and an unknown depth only costs L1 sharing, never
+        /// correctness.
         fn session_checkpoint_depth(&mut self, sp: &SessionPrefix<'_>, tokens: &[i32]) -> Option<usize> {
             if sp.blind_key.is_some() {
                 return None;
             }
             self.finish_pending_session_save_for(sp.contract.run_id.as_deref());
-            lock_session_caches(&self.session_caches)
-                .restore_checkpoint(sp.contract, tokens, &sp.image_hashes, &sp.mrope)
-                .ok()
-                .flatten()
-                .map(|hit| hit.depth)
+            lock_session_caches(&self.session_caches).checkpoint_depth(
+                sp.contract,
+                tokens,
+                &sp.image_hashes,
+                &sp.mrope,
+            )
         }
 
         /// Uploads an L2 checkpoint into the live pools. It is not a tool snapshot, so the VRAM
@@ -47761,6 +47868,7 @@ mod tests {
             zdr,
             cache_ttl_secs: ttl,
             schema_hints: None,
+            run_generation: Default::default(),
         }
     }
 
@@ -48743,6 +48851,7 @@ mod tests {
             zdr: true,
             cache_ttl_secs: 0,
             schema_hints: None,
+            run_generation: Default::default(),
         });
         let prompt: Vec<i32> = (0..prompt_len as i32).map(|i| 100 + i).collect();
         let positions: Vec<i32> = (0..prompt_len as i32).collect();
@@ -50445,10 +50554,12 @@ mod tests {
         }
 
         // DELETE /v1/cache/run/r1 for tenant t queues the run for the GPU worker's purge.
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let sessions = Arc::new(Mutex::new(wave2a_caches(None)));
+        let fence = sessions.lock().unwrap().run_fence();
+        let handles = sessions.lock().unwrap().run_scoped_handles();
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::clone(&fence));
         let queue = sessions.lock().unwrap().draft_ring_purges();
-        let _ = delete_run_caches(&blind, &sessions, "t", "r1");
+        let _ = delete_run_caches(&fence, &blind, &sessions, &handles, "t", "r1", now);
         let runs = queue.drain();
         assert_eq!(runs, vec![("t".to_string(), "r1".to_string())]);
         for (tenant_id, run_id) in &runs {
@@ -56637,7 +56748,7 @@ mod tests {
     #[test]
     fn track_g_blind_l2_seal_open_round_trip_and_fail_closed() {
         use qwen4_cache::{BlindCacheError, SealOutcome};
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300);
         let (key_a, key_b) = (track_g_key(0x11), track_g_key(0x22));
         let tokens: Vec<i32> = (0..24).map(|t| t * 3 + 1).collect();
@@ -56668,12 +56779,13 @@ mod tests {
                 .unwrap_err(),
             BlindCacheError::WrongKey
         );
+        // Another tenant's run of the same name is a separate run, which it does not have.
         let other_tenant = wave2a_contract(Some("tenant-b"), Some("run-1"), false, 300);
         assert_eq!(
             blind
                 .open_checkpoint(&key_a, &other_tenant, Some(2), track_g_prefix(&next_turn, &[]), TRACK_G_T0 + 1)
                 .unwrap_err(),
-            BlindCacheError::UnauthorizedTenant
+            BlindCacheError::NotFound
         );
         let mut edited = next_turn.clone();
         edited[0] += 1;
@@ -56718,7 +56830,7 @@ mod tests {
 
     #[test]
     fn track_g_blind_l2_checkpoint_is_bound_to_image_hashes() {
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let contract = wave2a_contract(Some("t"), Some("r"), false, 300);
         let key = track_g_key(0x33);
         let tokens: Vec<i32> = (0..16).collect();
@@ -56744,8 +56856,9 @@ mod tests {
 
     #[test]
     fn track_g_delete_run_caches_shreds_blind_run_and_evicts_plaintext_checkpoints() {
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
         let sessions = Arc::new(Mutex::new(wave2a_caches(None)));
+        let fence = sessions.lock().unwrap().run_fence();
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::clone(&fence));
         let key = track_g_key(0x44);
         let tokens: Vec<i32> = (0..12).collect();
         let payload = encode_session_payload(&track_g_state(&tokens));
@@ -56762,7 +56875,15 @@ mod tests {
         }
 
         let handles = sessions.lock().unwrap().run_scoped_handles();
-        let deletion = delete_run_caches(&blind, &sessions, &handles, "t", "r1");
+        let deletion = delete_run_caches(
+            &fence,
+            &blind,
+            &sessions,
+            &handles,
+            "t",
+            "r1",
+            std::time::Instant::now(),
+        );
         assert!(deletion.blind_erased);
         assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
         assert_eq!(sessions.lock().unwrap().checkpoint_count(), 1);
@@ -56770,7 +56891,15 @@ mod tests {
 
         // A busy plaintext store never delays the blind shred; its eviction runs once free.
         let held = sessions.lock().unwrap();
-        let deletion = delete_run_caches(&blind, &sessions, &handles, "t", "r2");
+        let deletion = delete_run_caches(
+            &fence,
+            &blind,
+            &sessions,
+            &handles,
+            "t",
+            "r2",
+            std::time::Instant::now(),
+        );
         assert!(deletion.blind_erased);
         assert_eq!(blind.stats().active_runs, 0);
         let CheckpointEviction::Deferred(cleanup) = deletion.checkpoints else {
@@ -56783,7 +56912,7 @@ mod tests {
 
     #[test]
     fn track_g_final_turn_reads_blind_checkpoint_seals_nothing_and_closes_run() {
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let key = track_g_key(0x55);
         let tokens: Vec<i32> = (0..20).collect();
         let state = track_g_state(&tokens);
@@ -56853,7 +56982,7 @@ mod tests {
 
     #[test]
     fn track_g_blind_background_save_seals_ciphertext_and_skips_the_plaintext_store() {
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let key = track_g_key(0x66);
         let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600);
         let tokens: Vec<i32> = (0..40).collect();
@@ -56930,7 +57059,7 @@ mod tests {
     #[test]
     fn t3a_blind_save_returns_a_fully_zeroized_capture_buffer_to_the_pool() {
         let caches = Mutex::new(wave2a_caches(None));
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let key = track_g_key(0x66);
         let tokens: Vec<i32> = (0..40).collect();
 
@@ -56952,7 +57081,7 @@ mod tests {
     #[test]
     fn t3a_failed_blind_save_still_zeroizes_the_capture_buffer() {
         let caches = Mutex::new(wave2a_caches(None));
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let key = track_g_key(0x66);
         // No tenant: sealing fails after the state was built from the plaintext capture.
         let mut job = t3a_blind_job(&(0..24).collect::<Vec<i32>>(), 512, true);
@@ -56992,7 +57121,7 @@ mod tests {
         assert!(saver
             .spawn(move || {
                 let caches = Mutex::new(wave2a_caches(None));
-                let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+                let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
                 let key = track_g_key(0x66);
                 run_session_save_and_recycle(&caches, Some((&blind, &key, Some(1))), job)
             })
@@ -57059,7 +57188,7 @@ mod tests {
 
     #[test]
     fn t3a_opened_blind_checkpoint_zeroizes_on_drop_and_plaintext_ones_do_not() {
-        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
         let key = track_g_key(0x66);
         let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600);
         let tokens: Vec<i32> = (0..24).collect();
@@ -57075,12 +57204,237 @@ mod tests {
         assert!(!decode_session_payload(&payload).expect("decode").zeroizes_on_drop());
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Area 3: deletion fence, verified final-turn close, metadata-only checkpoint depth
+    // ---------------------------------------------------------------------------------------
+
+    fn a3_live_ticket(
+        fence: &qwen4_cache::RunDeletionFence,
+        tenant: &str,
+        run: &str,
+    ) -> qwen4_cache::RunGeneration {
+        match fence.admit(tenant, run, std::time::Instant::now()) {
+            qwen4_cache::RunAdmission::Live(generation) => generation,
+            qwen4_cache::RunAdmission::Deleted => panic!("run {tenant}/{run} is tombstoned"),
+        }
+    }
+
+    #[test]
+    fn a3_queued_save_admitted_before_delete_cannot_resurrect_the_run() {
+        let dir = wave2a_unique_dir("a3-fence");
+        let caches = EngineSessionCaches::new(
+            qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
+                ram_budget_bytes: 0,
+                ssd_dir: Some(dir.clone()),
+                max_ttl: std::time::Duration::from_secs(3600),
+            },
+            1 << 20,
+            0xfeed,
+        )
+        .expect("caches");
+        let fence = caches.run_fence();
+        let sessions = Arc::new(Mutex::new(caches));
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::clone(&fence));
+        let tokens: Vec<i32> = (0..40).collect();
+
+        // Admitted (and its save queued) while the run still held nothing.
+        let admitted = a3_live_ticket(&fence, "t", "r");
+        let contract = crate::tool_routing::RequestContract {
+            run_generation: admitted,
+            ..wave2a_contract(Some("t"), Some("r"), false, 300)
+        };
+        let job = SessionSaveJob {
+            raw: wave4b_raw_state(&tokens),
+            contract,
+            image_hashes: Vec::new(),
+            mrope: Vec::new(),
+        };
+        let handles = sessions.lock().unwrap().run_scoped_handles();
+        let deletion = delete_run_caches(
+            &fence,
+            &blind,
+            &sessions,
+            &handles,
+            "t",
+            "r",
+            std::time::Instant::now(),
+        );
+        assert!(matches!(
+            deletion.checkpoints,
+            CheckpointEviction::Evicted(0)
+        ));
+
+        // The saver commits after the deletion was acknowledged: nothing may be recreated.
+        let outcome = run_session_save_job(&sessions, &job).expect("save job");
+        assert_eq!(
+            outcome,
+            Some(qwen4_cache::ttl_session_cache::PutOutcome::SkippedDeletedRun)
+        );
+        assert_eq!(sessions.lock().unwrap().checkpoint_count(), 0);
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+
+        // Another run of the same tenant is unaffected by the fence.
+        let other = SessionSaveJob {
+            contract: crate::tool_routing::RequestContract {
+                run_generation: admitted,
+                ..wave2a_contract(Some("t"), Some("r2"), false, 300)
+            },
+            ..job
+        };
+        assert!(matches!(
+            run_session_save_job(&sessions, &other).expect("save job"),
+            Some(qwen4_cache::ttl_session_cache::PutOutcome::Stored(_))
+        ));
+        drop(sessions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a3_blind_first_seal_admitted_before_delete_is_discarded() {
+        let caches = wave2a_caches(None);
+        let fence = caches.run_fence();
+        let sessions = Arc::new(Mutex::new(caches));
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::clone(&fence));
+        let key = track_g_key(0x77);
+        let tokens: Vec<i32> = (0..40).collect();
+        let admitted = a3_live_ticket(&fence, "tenant-a", "run-1");
+        let job = SessionSaveJob {
+            raw: wave4b_raw_state(&tokens),
+            contract: crate::tool_routing::RequestContract {
+                run_generation: admitted,
+                ..wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300)
+            },
+            image_hashes: Vec::new(),
+            mrope: Vec::new(),
+        };
+        let handles = sessions.lock().unwrap().run_scoped_handles();
+        let deletion = delete_run_caches(
+            &fence,
+            &blind,
+            &sessions,
+            &handles,
+            "tenant-a",
+            "run-1",
+            std::time::Instant::now(),
+        );
+        assert!(!deletion.blind_erased, "no run existed yet");
+        let err = run_blind_session_save_job(&blind, &key, Some(1), &job).unwrap_err();
+        assert!(err.to_string().contains("deleted"), "{err}");
+        assert_eq!(blind.stats().active_runs, 0);
+    }
+
+    #[test]
+    fn a3_final_turn_close_requires_the_runs_own_key() {
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed, Arc::default());
+        let (owner, stranger) = (track_g_key(0x11), track_g_key(0x22));
+        let tokens: Vec<i32> = (0..20).collect();
+        let payload = encode_session_payload(&track_g_state(&tokens));
+        let turn1 = wave2a_contract(Some("t"), Some("r"), false, 300);
+        blind
+            .seal_checkpoint(
+                &owner,
+                &turn1,
+                Some(1),
+                track_g_prefix(&tokens, &[]),
+                &payload,
+                unix_now_secs(),
+            )
+            .expect("seal");
+        let final_contract = wave2a_contract(Some("t"), Some("r"), false, 0);
+        // A key that failed to open the run is no proof of owning it.
+        assert!(!blind.close_run_after_final_turn(Some(&final_contract), Some(&stranger), true));
+        assert_eq!(blind.stats().active_runs, 1);
+        assert!(blind.close_run_after_final_turn(Some(&final_contract), Some(&owner), true));
+        assert_eq!(blind.stats().active_runs, 0);
+    }
+
+    #[test]
+    fn a3_final_turn_finalizer_closes_on_every_exit_and_shuts_a_ttl_zero_pattern_ring() {
+        let caches = wave2a_caches(None);
+        let patterns = caches.session_patterns();
+        let blind = Arc::new(EngineBlindCache::new(1 << 20, 0xfeed, caches.run_fence()));
+        let key = track_g_key(0x31);
+        let tokens: Vec<i32> = (0..20).collect();
+        let payload = encode_session_payload(&track_g_state(&tokens));
+        blind
+            .seal_checkpoint(
+                &key,
+                &wave2a_contract(Some("t"), Some("r"), false, 300),
+                Some(1),
+                track_g_prefix(&tokens, &[]),
+                &payload,
+                unix_now_secs(),
+            )
+            .expect("seal");
+        {
+            let mut store = patterns.lock().unwrap();
+            let k = store.derive_key(Some("t"), "r");
+            store.begin_turn(
+                k,
+                Some(std::time::Duration::from_secs(300)),
+                false,
+                std::time::Instant::now(),
+            );
+            store.ingest(k, &[1, 2, 3, 4, 5], std::time::Instant::now());
+            store.end_turn(k, false);
+            assert_eq!(store.session_count(), 1);
+        }
+
+        // What admission hands the engine for `x-perence-final-turn: true`: TTL 0, no writes.
+        let final_contract = wave2a_contract(Some("t"), Some("r"), false, 0);
+        assert!(
+            FinalTurnFinalizer::arm(&blind, &patterns, Some(&final_contract), Some(&key), false)
+                .is_none()
+        );
+        let guard =
+            FinalTurnFinalizer::arm(&blind, &patterns, Some(&final_contract), Some(&key), true)
+                .expect("declared final turn arms the guard");
+        assert_eq!(
+            blind.stats().active_runs,
+            1,
+            "nothing closes before the request exits"
+        );
+        // Dropping the guard stands in for completion, a client disconnect or a worker error.
+        drop(guard);
+        assert_eq!(blind.stats().active_runs, 0);
+        assert_eq!(patterns.lock().unwrap().session_count(), 0);
+    }
+
+    #[test]
+    fn a3_checkpoint_depth_is_answered_from_metadata_without_reading_disk() {
+        let dir = wave2a_unique_dir("a3-depth");
+        let mut caches = EngineSessionCaches::new(
+            qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
+                ram_budget_bytes: 0,
+                ssd_dir: Some(dir.clone()),
+                max_ttl: std::time::Duration::from_secs(3600),
+            },
+            1 << 20,
+            0xfeed,
+        )
+        .expect("caches");
+        let contract = wave2a_contract(Some("t"), Some("r"), false, 300);
+        let tokens: Vec<i32> = (0..64).collect();
+        caches
+            .save_checkpoint(&contract, &tokens, &[], &[], 48, &[5u8; 64])
+            .expect("save");
+        for entry in std::fs::read_dir(&dir).expect("spill dir") {
+            std::fs::remove_file(entry.expect("entry").path()).expect("remove");
+        }
+        assert_eq!(
+            caches.checkpoint_depth(&contract, &tokens, &[], &[]),
+            Some(48)
+        );
+        drop(caches);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn track_g_blind_cache_budget_reads_qwen4_blind_cache_mib() {
         assert_eq!(blind_cache_bytes_from_env(None), DEFAULT_BLIND_CACHE_BYTES);
         assert_eq!(blind_cache_bytes_from_env(Some("64")), 64 << 20);
         assert_eq!(blind_cache_bytes_from_env(Some("junk")), DEFAULT_BLIND_CACHE_BYTES);
-        let stats = EngineBlindCache::new(1 << 20, 0).stats();
+        let stats = EngineBlindCache::new(1 << 20, 0, Arc::default()).stats();
         let json = stats.to_json();
         for field in [
             "blind_cache_active_runs",
@@ -57380,6 +57734,7 @@ mod tests {
             zdr,
             cache_ttl_secs,
             schema_hints: None,
+            run_generation: Default::default(),
         }
     }
 
@@ -58299,8 +58654,9 @@ mod tests {
         };
         let caches = EngineSessionCaches::new(cfg, 1024 * 1024, 0x1234).expect("caches");
         let pat_arc = caches.session_patterns();
+        let fence = caches.run_fence();
         let sessions = std::sync::Arc::new(std::sync::Mutex::new(caches));
-        let blind = EngineBlindCache::new(1024 * 1024, 0x1234);
+        let blind = EngineBlindCache::new(1024 * 1024, 0x1234, std::sync::Arc::clone(&fence));
 
         let now = std::time::Instant::now();
         let k1 = {
@@ -58313,7 +58669,7 @@ mod tests {
             k
         };
         let handles = sessions.lock().unwrap().run_scoped_handles();
-        let _ = delete_run_caches(&blind, &sessions, &handles, "acme", "run-del");
+        let _ = delete_run_caches(&fence, &blind, &sessions, &handles, "acme", "run-del", now);
         assert_eq!(
             pat_arc.lock().unwrap().session_count(),
             0,
@@ -59959,10 +60315,12 @@ mod tests {
         for run in ["run-1", "run-2"] {
             caches.lock().unwrap().put_vision(&policy(run), &sha, wave3b_emb()).expect("put");
         }
-        let blind = EngineBlindCache::new(1 << 20, 7);
-        delete_run_caches(&blind, &caches, &handles, "acme", "run-1");
+        let fence = caches.lock().unwrap().run_fence();
+        let blind = EngineBlindCache::new(1 << 20, 7, Arc::clone(&fence));
+        let now = std::time::Instant::now();
+        delete_run_caches(&fence, &blind, &caches, &handles, "acme", "run-1", now);
         assert!(caches.lock().unwrap().lookup_vision_hash(Some("acme"), &sha), "run-2's claim survives");
-        delete_run_caches(&blind, &caches, &handles, "acme", "run-2");
+        delete_run_caches(&fence, &blind, &caches, &handles, "acme", "run-2", now);
         assert!(!caches.lock().unwrap().lookup_vision_hash(Some("acme"), &sha));
         let mut pending = handles.run_deletions.lock().unwrap();
         let expected = vec![("acme".to_string(), "run-1".to_string()), ("acme".to_string(), "run-2".to_string())];

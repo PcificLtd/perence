@@ -11,9 +11,12 @@
 //! makes any retained ciphertext permanently undecryptable even to a holder of the client key,
 //! so deletion is a cryptographic erasure of 32 bytes per object rather than a memory scrub.
 //!
-//! Nothing here touches disk. Runs live at most [`MAX_RUN_TTL_SECS`] from creation, and a
-//! deleted run leaves a content-free tombstone until its original deadline so a late retry
-//! cannot recreate it.
+//! Nothing here touches disk. Runs live at most [`MAX_RUN_TTL_SECS`] from creation, each object
+//! at most its own sealing request's lifetime within that, and a deleted run leaves a
+//! content-free tombstone until its original deadline so a late retry cannot recreate it.
+//!
+//! Runs are keyed by `(tenant_id, run_id)`, so independent tenants can use the same local run
+//! name side by side; the tenant and client-key checks still apply within each run.
 //!
 //! Time is passed in as unix seconds so tests can move it.
 
@@ -29,6 +32,8 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::run_fence::{RunDeletionFence, RunGeneration};
 
 /// Version bound into every chunk's AAD.
 pub const FORMAT_VERSION: u16 = 1;
@@ -77,6 +82,8 @@ pub enum BlindCacheError {
     RunClosed,
     #[error("run has expired")]
     RunExpired,
+    #[error("sealed object has expired")]
+    ObjectExpired,
     #[error("sealed object failed authentication")]
     IntegrityFailure,
     #[error("request manifest, tool, release, or object kind does not match the sealed run")]
@@ -135,11 +142,14 @@ pub struct SealRequest<'a> {
     pub binding: RunBinding<'a>,
     pub kind: ObjectKind,
     pub object_id: &'a str,
-    /// Requested lifetime of the run if this seal creates it; clamped to [`MAX_RUN_TTL_SECS`],
-    /// and `0` stores nothing.
+    /// Requested lifetime of the object, clamped to [`MAX_RUN_TTL_SECS`] and to the run's
+    /// deadline (which a seal that creates the run sets from it); `0` stores nothing.
     pub ttl_secs: u64,
     pub turn: Option<u64>,
     pub now_unix: u64,
+    /// The deletion fence and the ticket the sealing request was admitted with: a seal whose
+    /// run was deleted after that admission is refused, even when no run existed to tombstone.
+    pub deletion_fence: Option<(&'a RunDeletionFence, RunGeneration)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -211,9 +221,16 @@ struct StoredObject {
 /// AES-256-GCM key of one object generation, wiped on drop.
 type ObjectKey = Zeroizing<[u8; 32]>;
 
+/// A run's identity in the cache: `(tenant_id, run_id)`.
+type RunKey = (String, String);
+
+fn run_key(tenant_id: &str, run_id: &str) -> RunKey {
+    (tenant_id.to_owned(), run_id.to_owned())
+}
+
 /// Everything a seal reserved under the lock, carried across the unlocked encryption phase.
 struct SealPlan {
-    run_id: String,
+    run_key: RunKey,
     /// `created_seq` of the run at reservation time, so a run deleted and recreated while this
     /// seal was encrypting is not mistaken for the original.
     run_seq: u64,
@@ -247,9 +264,9 @@ struct RunState {
 #[derive(Debug)]
 pub struct EphemeralRunCache {
     config: EphemeralRunCacheConfig,
-    runs: HashMap<String, RunState>,
-    /// `run_id -> original deadline`. Holds no tenant, key, or content.
-    tombstones: HashMap<String, u64>,
+    runs: HashMap<RunKey, RunState>,
+    /// `(tenant_id, run_id) -> original deadline`. Holds no key or content.
+    tombstones: HashMap<RunKey, u64>,
     bytes_used: usize,
     seq: u64,
 }
@@ -290,7 +307,7 @@ impl EphemeralRunCache {
         };
         let chunks = encrypt_chunks(&key, &plan.header, plaintext, PARALLEL_CRYPTO_THREADS)?;
         drop(key);
-        self.finish_seal(plan, chunks)
+        self.finish_seal(plan, chunks, req.deletion_fence)
     }
 
     /// Validates and authorizes the seal, creates the run if needed, reserves a generation, and
@@ -308,21 +325,25 @@ impl EphemeralRunCache {
         }
         let b = req.binding;
         let now = req.now_unix;
-        if let Some(&deadline) = self.tombstones.get(b.run_id) {
+        if !fence_admits(req.deletion_fence, b.tenant_id, b.run_id) {
+            return Err(BlindCacheError::RunClosed);
+        }
+        let key = run_key(b.tenant_id, b.run_id);
+        if let Some(&deadline) = self.tombstones.get(&key) {
             if now < deadline {
                 return Err(BlindCacheError::RunClosed);
             }
-            self.tombstones.remove(b.run_id);
+            self.tombstones.remove(&key);
         }
         if self
             .runs
-            .get(b.run_id)
+            .get(&key)
             .is_some_and(|r| now >= r.expires_at_unix)
         {
-            self.remove_run(b.run_id);
+            self.remove_run(&key);
         }
 
-        let new_run = match self.runs.get(b.run_id) {
+        let new_run = match self.runs.get(&key) {
             Some(run) => {
                 run.authorize(client_key, &b, req.turn)?;
                 None
@@ -347,12 +368,9 @@ impl EphemeralRunCache {
         let created_run = new_run.is_some();
         if let Some(run) = new_run {
             self.seq += 1;
-            self.runs.insert(b.run_id.to_owned(), run);
+            self.runs.insert(key.clone(), run);
         }
-        let run = self
-            .runs
-            .get_mut(b.run_id)
-            .ok_or(BlindCacheError::NotFound)?;
+        let run = self.runs.get_mut(&key).ok_or(BlindCacheError::NotFound)?;
         let generation = run.next_generation;
         run.next_generation += 1;
         let header = ObjectHeader {
@@ -365,13 +383,14 @@ impl EphemeralRunCache {
             kind: req.kind,
             object_id: req.object_id.to_owned(),
             generation,
-            expires_at_unix: run.expires_at_unix,
+            // A later, shorter-lived turn never inherits the run's longer deadline.
+            expires_at_unix: run.expires_at_unix.min(now.saturating_add(ttl_secs)),
             total_len: total_len as u64,
             chunk_count: chunk_count_u32,
         };
-        let key = object_key(client_key, &salt, erase_secret.expose(), &header);
+        let object_key = object_key(client_key, &salt, erase_secret.expose(), &header);
         let plan = SealPlan {
-            run_id: b.run_id.to_owned(),
+            run_key: key,
             run_seq: run.created_seq,
             created_run,
             object_id: req.object_id.to_owned(),
@@ -381,23 +400,30 @@ impl EphemeralRunCache {
             erase_secret,
             needed,
         };
-        Ok(Some((plan, key)))
+        Ok(Some((plan, object_key)))
     }
 
-    /// Stores the encrypted chunks unless the run was deleted, replaced, or advanced past this
-    /// seal's turn meanwhile; a discarded plan's erase secret is zeroized on drop.
+    /// Stores the encrypted chunks unless the run was deleted (here or through the fence),
+    /// replaced, or advanced past this seal's turn meanwhile; a discarded plan's erase secret
+    /// is zeroized on drop.
     fn finish_seal(
         &mut self,
         plan: SealPlan,
         chunks: Vec<SealedChunk>,
+        deletion_fence: Option<(&RunDeletionFence, RunGeneration)>,
     ) -> Result<SealOutcome, BlindCacheError> {
         // `begin_seal` cleared any expired tombstone, so one present now means `delete_run`.
-        if self.tombstones.contains_key(&plan.run_id) {
+        if self.tombstones.contains_key(&plan.run_key) {
+            return Err(BlindCacheError::RunClosed);
+        }
+        let (tenant_id, run_id) = &plan.run_key;
+        if !fence_admits(deletion_fence, tenant_id, run_id) {
+            self.drop_empty_created_run(&plan);
             return Err(BlindCacheError::RunClosed);
         }
         let run = self
             .runs
-            .get_mut(&plan.run_id)
+            .get_mut(&plan.run_key)
             .filter(|r| r.created_seq == plan.run_seq)
             .ok_or(BlindCacheError::NotFound)?;
         if let (Some(requested), Some(latest)) = (plan.turn, run.latest_turn)
@@ -412,18 +438,11 @@ impl EphemeralRunCache {
             let Some(oldest) = self
                 .runs
                 .iter()
-                .filter(|(id, _)| **id != plan.run_id)
+                .filter(|(id, _)| **id != plan.run_key)
                 .min_by_key(|(_, r)| r.created_seq)
                 .map(|(id, _)| id.clone())
             else {
-                if plan.created_run
-                    && self
-                        .runs
-                        .get(&plan.run_id)
-                        .is_some_and(|r| r.objects.is_empty())
-                {
-                    self.remove_run(&plan.run_id);
-                }
+                self.drop_empty_created_run(&plan);
                 return Err(BlindCacheError::OverBudget {
                     needed: self.bytes_used + needed,
                     max_bytes: self.config.max_bytes,
@@ -434,11 +453,11 @@ impl EphemeralRunCache {
 
         let run = self
             .runs
-            .get_mut(&plan.run_id)
+            .get_mut(&plan.run_key)
             .ok_or(BlindCacheError::NotFound)?;
         let generation = plan.header.generation;
         let chunk_count = plan.header.chunk_count;
-        let expires_at_unix = run.expires_at_unix;
+        let expires_at_unix = plan.header.expires_at_unix;
         run.objects.insert(
             plan.object_id,
             StoredObject {
@@ -460,6 +479,18 @@ impl EphemeralRunCache {
             chunk_count,
             expires_at_unix,
         })
+    }
+
+    /// Undoes the run a refused seal created, unless another seal has stored into it since.
+    fn drop_empty_created_run(&mut self, plan: &SealPlan) {
+        if plan.created_run
+            && self
+                .runs
+                .get(&plan.run_key)
+                .is_some_and(|r| r.objects.is_empty())
+        {
+            self.remove_run(&plan.run_key);
+        }
     }
 
     /// Authenticates the run and the client key, then decrypts the object into a buffer that
@@ -484,19 +515,20 @@ impl EphemeralRunCache {
     ) -> Result<(Arc<SealedObject>, ObjectKey), BlindCacheError> {
         validate_binding(&req.binding, req.object_id)?;
         let b = req.binding;
+        let key = run_key(b.tenant_id, b.run_id);
         if self
             .tombstones
-            .get(b.run_id)
+            .get(&key)
             .is_some_and(|&deadline| req.now_unix < deadline)
         {
             return Err(BlindCacheError::RunClosed);
         }
-        let run = self.runs.get(b.run_id).ok_or(BlindCacheError::NotFound)?;
+        let run = self.runs.get(&key).ok_or(BlindCacheError::NotFound)?;
         if run.tenant_id != b.tenant_id {
             return Err(BlindCacheError::UnauthorizedTenant);
         }
         if req.now_unix >= run.expires_at_unix {
-            self.remove_run(b.run_id);
+            self.remove_run(&key);
             return Err(BlindCacheError::RunExpired);
         }
         run.authorize(client_key, &b, req.turn)?;
@@ -507,44 +539,68 @@ impl EphemeralRunCache {
         if stored.sealed.header.kind != req.kind {
             return Err(BlindCacheError::ManifestMismatch);
         }
-        let key = object_key(
-            client_key,
-            &stored.sealed.salt,
-            stored.erase_secret.expose(),
-            &stored.sealed.header,
-        );
-        Ok((Arc::clone(&stored.sealed), key))
+        if req.now_unix < stored.sealed.header.expires_at_unix {
+            let object_key = object_key(
+                client_key,
+                &stored.sealed.salt,
+                stored.erase_secret.expose(),
+                &stored.sealed.header,
+            );
+            return Ok((Arc::clone(&stored.sealed), object_key));
+        }
+        let freed = self
+            .runs
+            .get_mut(&key)
+            .and_then(|run| run.remove_object(req.object_id))
+            .unwrap_or(0);
+        self.bytes_used -= freed;
+        Err(BlindCacheError::ObjectExpired)
     }
 
     fn finish_open(&mut self, req: OpenRequest<'_>) {
-        if let (Some(turn), Some(run)) = (req.turn, self.runs.get_mut(req.binding.run_id)) {
+        let key = run_key(req.binding.tenant_id, req.binding.run_id);
+        if let (Some(turn), Some(run)) = (req.turn, self.runs.get_mut(&key)) {
             run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
         }
     }
 
     /// Closes the run: zeroizes every erase secret (making retained ciphertext undecryptable),
     /// drops the ciphertexts, and leaves a content-free tombstone until the run's original
-    /// deadline. Returns `false` if the run does not exist or belongs to another tenant.
+    /// deadline. Returns `false` if the tenant has no such run.
     pub fn delete_run(&mut self, tenant_id: &str, run_id: &str) -> bool {
-        let Some(deadline) = self
-            .runs
-            .get(run_id)
-            .filter(|r| r.tenant_id == tenant_id)
-            .map(|r| r.expires_at_unix)
-        else {
+        let key = run_key(tenant_id, run_id);
+        let Some(deadline) = self.runs.get(&key).map(|r| r.expires_at_unix) else {
             return false;
         };
-        self.remove_run(run_id);
-        self.tombstones.insert(run_id.to_owned(), deadline);
+        self.remove_run(&key);
+        self.tombstones.insert(key, deadline);
         true
     }
 
-    /// Erases and frees every run past its deadline and drops expired tombstones. Returns the
-    /// number of runs evicted.
+    /// Closes the run after its declared final turn, as [`Self::delete_run`] does, but only for
+    /// a caller that proves it holds the run's client key: a request whose key failed to open
+    /// the run is no evidence that it owns it.
+    pub fn close_run(
+        &mut self,
+        client_key: &[u8; 32],
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<(), BlindCacheError> {
+        let run = self
+            .runs
+            .get(&run_key(tenant_id, run_id))
+            .ok_or(BlindCacheError::NotFound)?;
+        run.confirm_owner(client_key, tenant_id, run_id)?;
+        self.delete_run(tenant_id, run_id);
+        Ok(())
+    }
+
+    /// Erases and frees every run past its deadline and every object past its own deadline,
+    /// and drops expired tombstones. Returns the number of runs evicted.
     pub fn evict_expired(&mut self, now_unix: u64) -> usize {
         self.tombstones
             .retain(|_, &mut deadline| now_unix < deadline);
-        let expired: Vec<String> = self
+        let expired: Vec<RunKey> = self
             .runs
             .iter()
             .filter(|(_, r)| now_unix >= r.expires_at_unix)
@@ -553,11 +609,22 @@ impl EphemeralRunCache {
         for id in &expired {
             self.remove_run(id);
         }
+        for run in self.runs.values_mut() {
+            let stale: Vec<String> = run
+                .objects
+                .iter()
+                .filter(|(_, o)| now_unix >= o.sealed.header.expires_at_unix)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for object_id in stale {
+                self.bytes_used -= run.remove_object(&object_id).unwrap_or(0);
+            }
+        }
         expired.len()
     }
 
-    fn remove_run(&mut self, run_id: &str) {
-        if let Some(mut run) = self.runs.remove(run_id) {
+    fn remove_run(&mut self, key: &RunKey) {
+        if let Some(mut run) = self.runs.remove(key) {
             run.erase_all();
             self.bytes_used -= run.bytes;
         }
@@ -598,13 +665,7 @@ impl RunState {
         b: &RunBinding<'_>,
         turn: Option<u64>,
     ) -> Result<(), BlindCacheError> {
-        if self.tenant_id != b.tenant_id {
-            return Err(BlindCacheError::UnauthorizedTenant);
-        }
-        let candidate = confirm_tag(client_key, &self.confirm_salt, b.tenant_id, b.run_id);
-        if !bool::from(candidate.ct_eq(&self.confirm_tag)) {
-            return Err(BlindCacheError::WrongKey);
-        }
+        self.confirm_owner(client_key, b.tenant_id, b.run_id)?;
         if self.manifest_sha256 != b.manifest_sha256
             || self.tool != b.tool
             || self.release != b.release
@@ -615,6 +676,23 @@ impl RunState {
             && requested < latest
         {
             return Err(BlindCacheError::TurnRegression { requested, latest });
+        }
+        Ok(())
+    }
+
+    /// Tenant, then constant-time confirmation of the client key.
+    fn confirm_owner(
+        &self,
+        client_key: &[u8; 32],
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<(), BlindCacheError> {
+        if self.tenant_id != tenant_id {
+            return Err(BlindCacheError::UnauthorizedTenant);
+        }
+        let candidate = confirm_tag(client_key, &self.confirm_salt, tenant_id, run_id);
+        if !bool::from(candidate.ct_eq(&self.confirm_tag)) {
+            return Err(BlindCacheError::WrongKey);
         }
         Ok(())
     }
@@ -689,6 +767,15 @@ impl ObjectHeader {
         out.extend_from_slice(&chunk_len.to_be_bytes());
         out
     }
+}
+
+/// `true` without a fence; otherwise whether no deletion of the run followed the admission.
+fn fence_admits(
+    deletion_fence: Option<(&RunDeletionFence, RunGeneration)>,
+    tenant_id: &str,
+    run_id: &str,
+) -> bool {
+    deletion_fence.is_none_or(|(fence, generation)| fence.admits(tenant_id, run_id, generation))
 }
 
 fn validate_binding(b: &RunBinding<'_>, object_id: &str) -> Result<(), BlindCacheError> {
@@ -1014,10 +1101,10 @@ impl ConcurrentEphemeralRunCache {
             return Ok(SealOutcome::SkippedZeroTtl);
         };
         #[cfg(test)]
-        self.run_seal_phase2_hook(&plan.run_id);
+        self.run_seal_phase2_hook(&plan.run_key.1);
         let chunks = encrypt_chunks(&key, &plan.header, plaintext, PARALLEL_CRYPTO_THREADS)?;
         drop(key);
-        self.lock().finish_seal(plan, chunks)
+        self.lock().finish_seal(plan, chunks, req.deletion_fence)
     }
 
     /// Same contract as [`EphemeralRunCache::open_object`], with decryption done unlocked.
@@ -1036,6 +1123,16 @@ impl ConcurrentEphemeralRunCache {
     /// See [`EphemeralRunCache::delete_run`]. A seal of this run still encrypting is discarded.
     pub fn delete_run(&self, tenant_id: &str, run_id: &str) -> bool {
         self.lock().delete_run(tenant_id, run_id)
+    }
+
+    /// See [`EphemeralRunCache::close_run`].
+    pub fn close_run(
+        &self,
+        client_key: &[u8; 32],
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<(), BlindCacheError> {
+        self.lock().close_run(client_key, tenant_id, run_id)
     }
 
     /// See [`EphemeralRunCache::evict_expired`].
@@ -1191,6 +1288,7 @@ mod tests {
             ttl_secs: MAX_RUN_TTL_SECS,
             turn: None,
             now_unix,
+            deletion_fence: None,
         }
     }
 
@@ -1233,12 +1331,12 @@ mod tests {
 
     fn stored<'a>(
         c: &'a mut EphemeralRunCache,
-        run: &str,
+        (tenant, run): (&str, &str),
         object_id: &str,
     ) -> &'a mut SealedObject {
         let sealed = &mut c
             .runs
-            .get_mut(run)
+            .get_mut(&run_key(tenant, run))
             .unwrap()
             .objects
             .get_mut(object_id)
@@ -1258,7 +1356,7 @@ mod tests {
             let out = open(&mut c, &KEY_A, ("acme", "run-1"), id, T0 + 1).unwrap();
             assert_eq!(&out[..], &data[..], "object {id}");
         }
-        let sealed = stored(&mut c, "run-1", "big");
+        let sealed = stored(&mut c, ("acme", "run-1"), "big");
         assert_eq!(sealed.chunks.len(), 3);
         assert_eq!(sealed.header.chunk_count, 3);
         assert_eq!(sealed.chunks[0].ciphertext.len(), CHUNK_BYTES);
@@ -1269,16 +1367,16 @@ mod tests {
         // Ciphertext is not the plaintext.
         assert_ne!(&sealed.chunks[0].ciphertext[..], &pattern(CHUNK_BYTES)[..]);
         // An empty object still carries one authenticated chunk.
-        assert_eq!(stored(&mut c, "run-1", "empty").chunks.len(), 1);
+        assert_eq!(stored(&mut c, ("acme", "run-1"), "empty").chunks.len(), 1);
     }
 
     #[test]
     fn resealing_an_object_bumps_generation_and_uses_fresh_salt() {
         let mut c = cache();
         let first = seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"turn-1", T0).unwrap();
-        let salt1 = stored(&mut c, "r", "ckpt").salt;
+        let salt1 = stored(&mut c, ("acme", "r"), "ckpt").salt;
         let second = seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"turn-2", T0 + 1).unwrap();
-        let salt2 = stored(&mut c, "r", "ckpt").salt;
+        let salt2 = stored(&mut c, ("acme", "r"), "ckpt").salt;
         let generation = |o: SealOutcome| match o {
             SealOutcome::Sealed { generation, .. } => generation,
             SealOutcome::SkippedZeroTtl => panic!("not sealed"),
@@ -1307,7 +1405,7 @@ mod tests {
             BlindCacheError::WrongKey
         );
         // The confirmation tag is not the key itself.
-        assert_ne!(c.runs["r"].confirm_tag, KEY_A);
+        assert_ne!(c.runs[&run_key("acme", "r")].confirm_tag, KEY_A);
     }
 
     // ---------------- 3. Cross-tenant ----------------
@@ -1315,28 +1413,167 @@ mod tests {
     #[test]
     fn other_tenant_with_same_run_id_and_key_is_refused() {
         let mut c = cache();
+        // (a) Independent tenants use the same local run name side by side, even with one key.
         seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"acme data", T0).unwrap();
+        seal(
+            &mut c,
+            &KEY_A,
+            ("globex", "r"),
+            "ckpt",
+            b"globex data",
+            T0 + 1,
+        )
+        .unwrap();
+        seal(
+            &mut c,
+            &KEY_B,
+            ("initech", "r"),
+            "ckpt",
+            b"initech data",
+            T0 + 1,
+        )
+        .unwrap();
+        assert_eq!(c.run_count(), 3);
+        for (tenant, key, data) in [
+            ("acme", &KEY_A, &b"acme data"[..]),
+            ("globex", &KEY_A, &b"globex data"[..]),
+            ("initech", &KEY_B, &b"initech data"[..]),
+        ] {
+            assert_eq!(
+                &open(&mut c, key, (tenant, "r"), "ckpt", T0 + 2).unwrap()[..],
+                data
+            );
+        }
+
+        // (b) Tenant B never reaches tenant A's object, even with the same run id and key.
+        seal(
+            &mut c,
+            &KEY_A,
+            ("acme", "r"),
+            "acme-only",
+            b"secret",
+            T0 + 2,
+        )
+        .unwrap();
         assert_eq!(
-            open(&mut c, &KEY_A, ("globex", "r"), "ckpt", T0 + 1).unwrap_err(),
-            BlindCacheError::UnauthorizedTenant
+            open(&mut c, &KEY_A, ("globex", "r"), "acme-only", T0 + 3).unwrap_err(),
+            BlindCacheError::NotFound
+        );
+        let mut forged = stored(&mut c, ("acme", "r"), "acme-only").clone();
+        forged.header.tenant_id = "globex".into();
+        let secret = *c.runs[&run_key("acme", "r")].objects["acme-only"]
+            .erase_secret
+            .expose();
+        assert_eq!(
+            open_sealed(&forged, &KEY_A, &secret).unwrap_err(),
+            BlindCacheError::IntegrityFailure
+        );
+        // Each binding's key is verified independently of the other tenant's run.
+        assert_eq!(
+            open(&mut c, &KEY_B, ("globex", "r"), "ckpt", T0 + 3).unwrap_err(),
+            BlindCacheError::WrongKey
         );
         assert_eq!(
-            seal(
-                &mut c,
-                &KEY_A,
-                ("globex", "r"),
-                "ckpt",
-                b"overwrite",
-                T0 + 1
-            )
-            .unwrap_err(),
-            BlindCacheError::UnauthorizedTenant
+            open(&mut c, &KEY_A, ("initech", "r"), "ckpt", T0 + 3).unwrap_err(),
+            BlindCacheError::WrongKey
         );
-        assert!(!c.delete_run("globex", "r"));
+
+        // Deleting one tenant's run leaves the others untouched.
+        assert!(c.delete_run("globex", "r"));
         assert_eq!(
-            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 2).unwrap()[..],
+            open(&mut c, &KEY_A, ("globex", "r"), "ckpt", T0 + 4).unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+        assert_eq!(
+            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 4).unwrap()[..],
             b"acme data"
         );
+        assert_eq!(
+            &open(&mut c, &KEY_B, ("initech", "r"), "ckpt", T0 + 4).unwrap()[..],
+            b"initech data"
+        );
+    }
+
+    #[test]
+    fn closing_a_final_turn_requires_the_runs_client_key() {
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"state", T0).unwrap();
+        assert_eq!(
+            c.close_run(&KEY_B, "acme", "r").unwrap_err(),
+            BlindCacheError::WrongKey
+        );
+        assert_eq!(
+            c.close_run(&KEY_A, "globex", "r").unwrap_err(),
+            BlindCacheError::NotFound
+        );
+        assert_eq!(
+            &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 1).unwrap()[..],
+            b"state"
+        );
+        c.close_run(&KEY_A, "acme", "r").unwrap();
+        assert_eq!(c.run_count(), 0);
+        assert_eq!(
+            seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"late", T0 + 2).unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+    }
+
+    #[test]
+    fn a_first_seal_admitted_before_its_run_was_deleted_is_refused() {
+        use crate::run_fence::{RunAdmission, RunDeletionFence};
+        let fence = RunDeletionFence::default();
+        let now = std::time::Instant::now();
+        let RunAdmission::Live(admitted) = fence.admit("acme", "r", now) else {
+            panic!("fresh run is live");
+        };
+        let mut c = cache();
+        // The run holds nothing yet; deleting it still advances its generation.
+        fence.delete("acme", "r", now);
+        assert!(!c.delete_run("acme", "r"));
+        let req = SealRequest {
+            deletion_fence: Some((&fence, admitted)),
+            ..seal_req(binding("acme", "r"), "ckpt", T0)
+        };
+        assert_eq!(
+            c.seal_object(&KEY_A, req, b"resurrected").unwrap_err(),
+            BlindCacheError::RunClosed
+        );
+        assert_eq!(c.run_count(), 0);
+        // Another tenant's run of the same name is not fenced.
+        let other = SealRequest {
+            deletion_fence: Some((&fence, admitted)),
+            ..seal_req(binding("globex", "r"), "ckpt", T0)
+        };
+        assert!(c.seal_object(&KEY_A, other, b"ok").is_ok());
+    }
+
+    #[test]
+    fn an_object_expires_on_its_own_deadline_inside_a_live_run() {
+        let mut c = cache();
+        seal(&mut c, &KEY_A, ("acme", "r"), "long", b"l", T0).unwrap();
+        let short = |id, ttl_secs, now_unix| SealRequest {
+            ttl_secs,
+            ..seal_req(binding("acme", "r"), id, now_unix)
+        };
+        c.seal_object(&KEY_A, short("short", 5, T0 + 1), b"s")
+            .unwrap();
+        assert!(open(&mut c, &KEY_A, ("acme", "r"), "short", T0 + 5).is_ok());
+        // The sweep erases the expired object while its run lives on.
+        assert_eq!(c.evict_expired(T0 + 6), 0);
+        assert_eq!(c.bytes_used(), 1 + TAG_BYTES);
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "r"), "short", T0 + 6).unwrap_err(),
+            BlindCacheError::NotFound
+        );
+        // An open past the object's deadline refuses it even before a sweep.
+        c.seal_object(&KEY_A, short("short", 2, T0 + 6), b"t")
+            .unwrap();
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "r"), "short", T0 + 8).unwrap_err(),
+            BlindCacheError::ObjectExpired
+        );
+        assert_eq!(c.bytes_used(), 1 + TAG_BYTES);
+        assert!(open(&mut c, &KEY_A, ("acme", "r"), "long", T0 + 8).is_ok());
     }
 
     #[test]
@@ -1345,8 +1582,8 @@ mod tests {
         let mut c = cache();
         seal(&mut c, &KEY_A, ("acme", "r1"), "ckpt", b"acme data", T0).unwrap();
         seal(&mut c, &KEY_A, ("globex", "r2"), "ckpt", b"globex dat", T0).unwrap();
-        let acme_chunks = stored(&mut c, "r1", "ckpt").chunks.clone();
-        stored(&mut c, "r2", "ckpt").chunks = acme_chunks;
+        let acme_chunks = stored(&mut c, ("acme", "r1"), "ckpt").chunks.clone();
+        stored(&mut c, ("globex", "r2"), "ckpt").chunks = acme_chunks;
         assert_eq!(
             open(&mut c, &KEY_A, ("globex", "r2"), "ckpt", T0 + 1).unwrap_err(),
             BlindCacheError::IntegrityFailure
@@ -1383,7 +1620,7 @@ mod tests {
         for (name, tamper) in cases {
             let mut c = cache();
             seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", &data, T0).unwrap();
-            tamper(stored(&mut c, "r", "ckpt"));
+            tamper(stored(&mut c, ("acme", "r"), "ckpt"));
             assert_eq!(
                 open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 1).unwrap_err(),
                 BlindCacheError::IntegrityFailure,
@@ -1484,7 +1721,7 @@ mod tests {
             c.seal_object(&KEY_A, zdr, b"z").unwrap(),
             SealOutcome::SkippedZeroTtl
         );
-        assert!(!c.runs.contains_key("zdr"));
+        assert!(!c.runs.contains_key(&run_key("acme", "zdr")));
     }
 
     #[test]
@@ -1504,6 +1741,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a3_resealed_object_observes_its_own_shorter_lifetime() {
+        let mut c = cache();
+        let req = seal_req(binding("fixture", "r"), "obj", T0);
+        c.seal_object(&KEY_A, req, &[]).unwrap();
+        let req = SealRequest {
+            ttl_secs: 1,
+            now_unix: T0 + 1,
+            ..req
+        };
+        let outcome = c.seal_object(&KEY_A, req, &[]).unwrap();
+        let SealOutcome::Sealed {
+            expires_at_unix, ..
+        } = outcome
+        else {
+            panic!("not sealed: {outcome:?}")
+        };
+        assert_eq!(expires_at_unix, T0 + 2);
+    }
+
     // ---------------- 7. Cryptographic erasure ----------------
 
     #[test]
@@ -1515,7 +1772,7 @@ mod tests {
             &open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 1).unwrap()[..],
             &data[..]
         );
-        let retained = stored(&mut c, "r", "ckpt").clone();
+        let retained = stored(&mut c, ("acme", "r"), "ckpt").clone();
         let retained_salt = retained.salt;
 
         assert!(c.delete_run("acme", "r"));
@@ -1626,7 +1883,7 @@ mod tests {
                 max_bytes: 2 * per_object
             }
         );
-        assert!(!c.runs.contains_key("r4"));
+        assert!(!c.runs.contains_key(&run_key("acme", "r4")));
     }
 
     // ---------------- Memory protection ----------------
@@ -1783,6 +2040,64 @@ mod tests {
     }
 
     #[test]
+    fn two_tenants_seal_and_open_the_same_run_name_simultaneously() {
+        let c = Arc::new(concurrent());
+        let (entered, release) = pause_seal_of(&c, "shared-name");
+        let data_a = pattern(2 * 1024 * 1024 + 3);
+        let sealer = {
+            let c = Arc::clone(&c);
+            let data_a = data_a.clone();
+            std::thread::spawn(move || {
+                c.seal_object(
+                    &KEY_A,
+                    seal_req(binding("acme", "shared-name"), "ckpt", T0),
+                    &data_a,
+                )
+            })
+        };
+        entered.wait();
+        // While acme's seal is mid-encryption, globex creates and reads its own run of the
+        // same name; the pause hook only gates the first seal to arrive.
+        *c.seal_phase2_hook.lock().unwrap() = None;
+        c.seal_object(
+            &KEY_B,
+            seal_req(binding("globex", "shared-name"), "ckpt", T0),
+            b"globex",
+        )
+        .unwrap();
+        assert_eq!(
+            &c.open_object(
+                &KEY_B,
+                open_req(binding("globex", "shared-name"), "ckpt", T0 + 1)
+            )
+            .unwrap()[..],
+            b"globex"
+        );
+        release.wait();
+        assert!(matches!(
+            sealer.join().unwrap().unwrap(),
+            SealOutcome::Sealed { .. }
+        ));
+        assert_eq!(c.run_count(), 2);
+        assert_eq!(
+            &c.open_object(
+                &KEY_A,
+                open_req(binding("acme", "shared-name"), "ckpt", T0 + 2)
+            )
+            .unwrap()[..],
+            &data_a[..]
+        );
+        assert_eq!(
+            c.open_object(
+                &KEY_A,
+                open_req(binding("globex", "shared-name"), "ckpt", T0 + 2)
+            )
+            .unwrap_err(),
+            BlindCacheError::WrongKey
+        );
+    }
+
+    #[test]
     fn parallel_chunk_encryption_matches_sequential_roundtrip_on_4mib_payload() {
         let data = pattern(4 * 1024 * 1024);
         let header = ObjectHeader {
@@ -1825,7 +2140,8 @@ mod tests {
             &data[..]
         );
 
-        stored(&mut c.inner.lock().unwrap(), "r", "ckpt").chunks[11].ciphertext[4096] ^= 0x01;
+        stored(&mut c.inner.lock().unwrap(), ("acme", "r"), "ckpt").chunks[11].ciphertext[4096] ^=
+            0x01;
         assert_eq!(
             c.open_object(&KEY_A, open_req(binding("acme", "r"), "ckpt", T0 + 2))
                 .unwrap_err(),

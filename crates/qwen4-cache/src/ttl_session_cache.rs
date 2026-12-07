@@ -10,15 +10,21 @@
 //!
 //! Time is passed in as [`SystemTime`] rather than read from a clock, because SSD files must carry
 //! a wall-clock expiry that survives a process restart, and because tests need to move time.
+//!
+//! SSD files hold plaintext prompt state, so they are created owner-only (`0600`, in a `0700`
+//! directory when the store creates it), removed when the store is dropped, and a file whose
+//! unlink fails stays recorded until a later eviction or expiry sweep removes it.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroize;
+
+use crate::run_fence::{RunDeletionFence, RunGeneration};
 
 /// TTL applied when the client opts into caching without naming a duration (Anthropic's 5 min).
 pub const DEFAULT_EPHEMERAL_TTL: Duration = Duration::from_secs(300);
@@ -222,6 +228,8 @@ pub enum PutOutcome {
     Stored(Tier),
     /// Larger than the RAM budget with no SSD tier configured.
     Dropped,
+    /// The run was deleted after the saving request was admitted; nothing was written.
+    SkippedDeletedRun,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -362,6 +370,9 @@ pub struct CheckpointPut<'a> {
     pub prefix: &'a PrefixKeyInput<'a>,
     pub depth: usize,
     pub payload: &'a [u8],
+    /// The deletion fence and the ticket the saving request was admitted with: a put whose run
+    /// was deleted after that admission stores nothing.
+    pub deletion_fence: Option<(&'a RunDeletionFence, RunGeneration)>,
 }
 
 #[derive(Debug, Clone)]
@@ -389,10 +400,21 @@ struct CheckpointEntry {
     residence: Residence,
 }
 
+/// An SSD file whose entry was removed but whose unlink failed. It stays out of every lookup
+/// and keeps its bytes accounted until a retry removes the file.
+#[derive(Debug)]
+struct PendingUnlink {
+    tenant_id: String,
+    run_id: String,
+    path: PathBuf,
+    len: usize,
+}
+
 #[derive(Debug)]
 pub struct ConversationCheckpointStore {
     config: CheckpointStoreConfig,
     entries: HashMap<Key256, CheckpointEntry>,
+    pending_unlinks: HashMap<Key256, PendingUnlink>,
     ram_bytes: usize,
     ssd_bytes: usize,
     tick: u64,
@@ -400,10 +422,11 @@ pub struct ConversationCheckpointStore {
 
 impl ConversationCheckpointStore {
     /// Opens the store. The index lives only in memory, so any checkpoint files left by an
-    /// earlier process are unreachable and are deleted rather than left past their TTL.
+    /// earlier process (one that crashed before its drop cleanup) are unreachable and are
+    /// deleted rather than left past their TTL.
     pub fn new(config: CheckpointStoreConfig) -> Result<Self, SessionCacheError> {
         if let Some(dir) = &config.ssd_dir {
-            fs::create_dir_all(dir)?;
+            create_private_dir(dir)?;
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -416,6 +439,7 @@ impl ConversationCheckpointStore {
         Ok(Self {
             config,
             entries: HashMap::new(),
+            pending_unlinks: HashMap::new(),
             ram_bytes: 0,
             ssd_bytes: 0,
             tick: 0,
@@ -464,6 +488,12 @@ impl ConversationCheckpointStore {
                 put.prefix.token_ids.len()
             ))
         })?;
+        if put
+            .deletion_fence
+            .is_some_and(|(fence, generation)| !fence.admits(put.tenant_id, put.run_id, generation))
+        {
+            return Ok(PutOutcome::SkippedDeletedRun);
+        }
         let id = entry_id(put.tenant_id, put.run_id, &prefix_key);
         self.remove_entry(&id)?;
 
@@ -512,64 +542,86 @@ impl ConversationCheckpointStore {
         prefix: &PrefixKeyInput<'_>,
         now: SystemTime,
     ) -> Result<Option<CheckpointHit>, SessionCacheError> {
-        let mut candidates: Vec<(usize, Key256)> = self
+        match self.deepest_match(tenant_id, &[run_id], prefix, now)? {
+            Some(id) => self.read_hit(&id, now).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The live entry with the deepest matching prefix key among `runs` of `tenant_id`,
+    /// decided from the in-memory index alone: no checkpoint file is opened. On equal depth the
+    /// earlier run in `runs` wins.
+    fn deepest_match(
+        &self,
+        tenant_id: &str,
+        runs: &[&str],
+        prefix: &PrefixKeyInput<'_>,
+        now: SystemTime,
+    ) -> Result<Option<Key256>, SessionCacheError> {
+        let mut candidates: Vec<(usize, usize, Key256)> = self
             .entries
             .iter()
             .filter(|(_, e)| {
                 e.tenant_id == tenant_id
-                    && e.run_id == run_id
                     && e.depth <= prefix.token_ids.len()
                     && !is_expired(e.expires_at, now)
             })
-            .map(|(id, e)| (e.depth, *id))
+            .filter_map(|(id, e)| {
+                let rank = runs.iter().position(|r| *r == e.run_id)?;
+                Some((e.depth, rank, *id))
+            })
             .collect();
         if candidates.is_empty() {
             return Ok(None);
         }
-        candidates.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
-        let depths: Vec<usize> = candidates.iter().map(|&(d, _)| d).collect();
+        candidates.sort_unstable_by_key(|&(depth, rank, _)| (std::cmp::Reverse(depth), rank));
+        let depths: Vec<usize> = candidates.iter().map(|&(depth, _, _)| depth).collect();
         let keys = prefix.keys_at(&depths)?;
-
-        for ((_, id), key) in candidates.into_iter().zip(keys) {
-            let Some(entry) = self.entries.get(&id) else {
-                continue;
-            };
-            if Some(entry.prefix_key) != key {
-                continue;
-            }
-            let (payload, tier) = match &entry.residence {
-                Residence::Ram(bytes) => (Arc::clone(bytes), Tier::HostRam),
-                Residence::Ssd { path, len } => {
-                    (Arc::from(read_checkpoint_file(path, *len, now)?), Tier::Ssd)
-                }
-            };
-            let hit = CheckpointHit {
-                depth: entry.depth,
-                prefix_key: entry.prefix_key,
-                tier,
-                payload,
-            };
-            let tick = self.next_tick();
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.last_access = tick;
-            }
-            return Ok(Some(hit));
-        }
-        Ok(None)
+        Ok(candidates
+            .into_iter()
+            .zip(keys)
+            .find(|((_, _, id), key)| Some(self.entries[id].prefix_key) == *key)
+            .map(|((_, _, id), _)| id))
     }
 
-    /// Removes every expired checkpoint from RAM and deletes its SSD file. Returns the count.
+    /// Materializes the chosen entry's payload: a refcount bump for RAM, one file read for SSD.
+    fn read_hit(
+        &mut self,
+        id: &Key256,
+        now: SystemTime,
+    ) -> Result<CheckpointHit, SessionCacheError> {
+        let tick = self.next_tick();
+        let entry = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| SessionCacheError::InvalidInput("checkpoint entry vanished".into()))?;
+        let (payload, tier) = match &entry.residence {
+            Residence::Ram(bytes) => (Arc::clone(bytes), Tier::HostRam),
+            Residence::Ssd { path, len } => {
+                (Arc::from(read_checkpoint_file(path, *len, now)?), Tier::Ssd)
+            }
+        };
+        entry.last_access = tick;
+        Ok(CheckpointHit {
+            depth: entry.depth,
+            prefix_key: entry.prefix_key,
+            tier,
+            payload,
+        })
+    }
+
+    /// Removes every expired checkpoint from RAM and deletes its SSD file, and retries every
+    /// earlier failed unlink. Returns how many checkpoints are gone. Every entry is attempted
+    /// even when one unlink fails; the first failure is returned after the sweep.
     pub fn evict_expired(&mut self, now: SystemTime) -> Result<usize, SessionCacheError> {
-        let expired: Vec<Key256> = self
+        let mut ids: Vec<Key256> = self
             .entries
             .iter()
             .filter(|(_, e)| is_expired(e.expires_at, now))
             .map(|(id, _)| *id)
             .collect();
-        for id in &expired {
-            self.remove_entry(id)?;
-        }
-        Ok(expired.len())
+        ids.extend(self.pending_unlinks.keys().copied());
+        self.remove_all(&ids)
     }
 
     /// Removes every checkpoint of `(tenant_id, run_id)` from RAM and deletes its SSD file.
@@ -577,7 +629,7 @@ impl ConversationCheckpointStore {
     /// [`CheckpointHit`] sharing them, because zeroing would corrupt that caller's restore.
     /// Returns the number removed.
     pub fn evict_run(&mut self, tenant_id: &str, run_id: &str) -> Result<usize, SessionCacheError> {
-        let ids: Vec<Key256> = self
+        let mut ids: Vec<Key256> = self
             .entries
             .iter()
             .filter(|(_, e)| e.tenant_id == tenant_id && e.run_id == run_id)
@@ -592,14 +644,35 @@ impl ConversationCheckpointStore {
             {
                 unshared.zeroize();
             }
-            self.remove_entry(id)?;
         }
-        Ok(ids.len())
+        ids.extend(
+            self.pending_unlinks
+                .iter()
+                .filter(|(_, p)| p.tenant_id == tenant_id && p.run_id == run_id)
+                .map(|(id, _)| *id),
+        );
+        self.remove_all(&ids)
+    }
+
+    /// Depth of the checkpoint [`Self::lookup_best_for_request`] would return, from the index
+    /// alone: it never opens a checkpoint file.
+    pub fn deepest_depth_for_request(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        prefix: &PrefixKeyInput<'_>,
+        now: SystemTime,
+    ) -> Result<Option<usize>, SessionCacheError> {
+        Ok(self
+            .deepest_match(tenant_id, &request_runs(run_id), prefix, now)?
+            .map(|id| self.entries[&id].depth))
     }
 
     /// Returns the deeper of the run's own checkpoint and the tenant's static prefix checkpoint
-    /// (stored under [`TENANT_STATIC_PREFIX_RUN_ID`]). Both lookups are scoped to `tenant_id`,
-    /// so one tenant never reaches another's prefix. On a tie the run's own checkpoint wins.
+    /// (stored under [`TENANT_STATIC_PREFIX_RUN_ID`]). Both are scoped to `tenant_id`, so one
+    /// tenant never reaches another's prefix. On a tie the run's own checkpoint wins. The winner
+    /// is chosen from the index before any file is opened, so only its payload is read and an
+    /// unreadable losing candidate never hides it.
     pub fn lookup_best_for_request(
         &mut self,
         tenant_id: &str,
@@ -607,16 +680,10 @@ impl ConversationCheckpointStore {
         prefix: &PrefixKeyInput<'_>,
         now: SystemTime,
     ) -> Result<Option<CheckpointHit>, SessionCacheError> {
-        let own = self.lookup_deepest(tenant_id, run_id, prefix, now)?;
-        if run_id == TENANT_STATIC_PREFIX_RUN_ID {
-            return Ok(own);
+        match self.deepest_match(tenant_id, &request_runs(run_id), prefix, now)? {
+            Some(id) => self.read_hit(&id, now).map(Some),
+            None => Ok(None),
         }
-        let shared = self.lookup_deepest(tenant_id, TENANT_STATIC_PREFIX_RUN_ID, prefix, now)?;
-        Ok(match (own, shared) {
-            (Some(own), Some(shared)) if shared.depth > own.depth => Some(shared),
-            (Some(own), _) => Some(own),
-            (None, shared) => shared,
-        })
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -624,23 +691,53 @@ impl ConversationCheckpointStore {
         self.tick
     }
 
+    /// Removes every id in `ids` (live entries and pending unlinks), attempting all of them;
+    /// returns how many are gone, or the first unlink failure.
+    fn remove_all(&mut self, ids: &[Key256]) -> Result<usize, SessionCacheError> {
+        let mut first_err = None;
+        for id in ids {
+            if let Err(err) = self.remove_entry(id) {
+                first_err.get_or_insert(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(ids.len()),
+        }
+    }
+
+    /// Drops the entry from every lookup at once. Its SSD file is unlinked before its bytes are
+    /// released; if the unlink fails the file stays recorded as a pending unlink, retried by
+    /// the next removal of this id, eviction of its run, or expiry sweep.
     fn remove_entry(&mut self, id: &Key256) -> Result<(), SessionCacheError> {
         if let Some(entry) = self.entries.remove(id) {
             match entry.residence {
                 Residence::Ram(bytes) => self.ram_bytes -= bytes.len(),
                 Residence::Ssd { path, len } => {
-                    self.ssd_bytes -= len;
-                    // A file someone else already deleted is the end state we want.
-                    match fs::remove_file(path) {
-                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                            return Err(err.into());
-                        }
-                        _ => {}
-                    }
+                    self.pending_unlinks.insert(
+                        *id,
+                        PendingUnlink {
+                            tenant_id: entry.tenant_id,
+                            run_id: entry.run_id,
+                            path,
+                            len,
+                        },
+                    );
                 }
             }
         }
-        Ok(())
+        let Some(pending) = self.pending_unlinks.get(id) else {
+            return Ok(());
+        };
+        match fs::remove_file(&pending.path) {
+            // A file someone else already deleted is the end state we want.
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+            _ => {
+                self.ssd_bytes -= pending.len;
+                self.pending_unlinks.remove(id);
+                Ok(())
+            }
+        }
     }
 
     /// Moves least-recently-used RAM checkpoints to SSD (or drops them) until RAM fits.
@@ -675,6 +772,54 @@ impl ConversationCheckpointStore {
     }
 }
 
+/// Process-owned spill files go with the store on an orderly shutdown; [`ConversationCheckpointStore::new`]
+/// removes those a crash left behind.
+impl Drop for ConversationCheckpointStore {
+    fn drop(&mut self) {
+        let ids: Vec<Key256> = self
+            .entries
+            .keys()
+            .chain(self.pending_unlinks.keys())
+            .copied()
+            .collect();
+        // A file that cannot be removed now is removed by the next store opened on this directory.
+        let _ = self.remove_all(&ids);
+    }
+}
+
+/// The runs a request may restore from, in tie-break order: its own, then its tenant's static
+/// prefix.
+fn request_runs(run_id: &str) -> Vec<&str> {
+    if run_id == TENANT_STATIC_PREFIX_RUN_ID {
+        vec![run_id]
+    } else {
+        vec![run_id, TENANT_STATIC_PREFIX_RUN_ID]
+    }
+}
+
+/// Creates the spill directory (and missing parents) owner-only on Unix; an existing directory
+/// keeps its permissions.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Opens `path` for writing, truncated, readable and writable by the owner only on Unix: new
+/// files are created `0600`, and a leftover file is narrowed to `0600` before any byte is written.
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
+}
+
 fn entry_id(tenant_id: &str, run_id: &str, prefix_key: &Key256) -> Key256 {
     let mut h = Sha256::new();
     h.update(b"perence.q4.ckpt.entry.v1\0");
@@ -697,7 +842,7 @@ fn write_checkpoint_file(
     let path = dir.join(format!("{}{CHECKPOINT_FILE_EXT}", id.to_hex()));
     let tmp = dir.join(format!("{}{CHECKPOINT_TMP_EXT}", id.to_hex()));
     {
-        let mut f = File::create(&tmp)?;
+        let mut f = create_private_file(&tmp)?;
         f.write_all(&CHECKPOINT_FILE_MAGIC)?;
         f.write_all(&unix_millis(expires_at).to_le_bytes())?;
         f.write_all(&(payload.len() as u64).to_le_bytes())?;
@@ -1040,6 +1185,7 @@ mod tests {
                 prefix,
                 depth,
                 payload,
+                deletion_fence: None,
             },
             now,
         )
@@ -1714,5 +1860,190 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    // ---------------- Disk hygiene: retryable unlink, owner-only spill, shutdown ----------------
+
+    #[test]
+    fn a3_failed_removal_preserves_a_retryable_index_entry() {
+        let dir = TempDir::new("a3_retry");
+        let mut cache = store(0, Some(&dir));
+        let prefix = text(b"fixture", &[11]);
+        put(
+            &mut cache,
+            ttl(30),
+            ("fixture", "r"),
+            &prefix,
+            1,
+            &[0],
+            t(0),
+        );
+        let file = dir.0.join(&dir.files()[0]);
+        let backup = file.with_extension("backup");
+        fs::rename(&file, &backup).unwrap();
+        fs::create_dir(&file).unwrap(); // Deterministic unlink fault, including as root.
+        assert!(cache.evict_run("fixture", "r").is_err());
+        fs::remove_dir(&file).unwrap();
+        fs::rename(backup, &file).unwrap();
+        assert_eq!(cache.evict_run("fixture", "r").unwrap(), 1);
+        assert!(!file.exists());
+    }
+
+    /// Runs in a child process whose file-creation mask is `022`, the common service default,
+    /// so the check is independent of the developer's shell and leaves other tests' mask alone.
+    #[cfg(unix)]
+    #[test]
+    fn a3_new_spill_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "QWEN4_A3_SPILL_MODE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = TempDir::new("a3_mode");
+            let file = write_checkpoint_file(&dir.0, &Key256([0; 32]), t(1), &[0]).unwrap();
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("umask 022 && exec \"$0\" --exact ttl_session_cache::tests::a3_new_spill_is_owner_only --test-threads=1")
+            .arg(exe)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&child.stdout);
+        // The child must have run the check itself, not matched zero tests.
+        assert!(
+            child.status.success() && report.contains("1 passed"),
+            "spill file is readable by group or others under umask 022:\n{report}"
+        );
+    }
+
+    #[test]
+    fn a3_deeper_resident_hit_does_not_read_an_unused_disk_candidate() {
+        let dir = TempDir::new("a3_choose_first");
+        let mut cache = store(1, Some(&dir));
+        let prefix = text(b"fixture", &[4, 5, 6]);
+        put(
+            &mut cache,
+            ttl(60),
+            ("fixture", TENANT_STATIC_PREFIX_RUN_ID),
+            &prefix,
+            1,
+            &[8, 8],
+            t(0),
+        );
+        put(
+            &mut cache,
+            ttl(60),
+            ("fixture", "r"),
+            &prefix,
+            2,
+            &[9],
+            t(0),
+        );
+        fs::remove_file(dir.0.join(&dir.files()[0])).unwrap();
+        let hit = cache
+            .lookup_best_for_request("fixture", "r", &prefix, t(1))
+            .expect("deeper RAM hit must not depend on the shorter file")
+            .unwrap();
+        assert_eq!(hit.depth, 2);
+    }
+
+    #[test]
+    fn a3_graceful_shutdown_removes_ephemeral_disk_files() {
+        let dir = TempDir::new("a3_shutdown");
+        {
+            let mut cache = store(0, Some(&dir));
+            let prefix = text(b"fixture", &[11]);
+            put(&mut cache, ttl(1), ("fixture", "r"), &prefix, 1, &[0], t(0));
+        }
+        assert!(dir.files().is_empty());
+    }
+
+    #[test]
+    fn a3_checkpoint_depth_query_reads_no_disk_file() {
+        let dir = TempDir::new("a3_depth_meta");
+        let mut cache = store(0, Some(&dir));
+        let tokens = [4, 5, 6, 7];
+        let prefix = text(b"fixture", &tokens);
+        put(
+            &mut cache,
+            ttl(60),
+            ("fixture", TENANT_STATIC_PREFIX_RUN_ID),
+            &prefix,
+            2,
+            &[1],
+            t(0),
+        );
+        put(
+            &mut cache,
+            ttl(60),
+            ("fixture", "r"),
+            &prefix,
+            3,
+            &[2],
+            t(0),
+        );
+        // With every file gone, only metadata can answer.
+        for name in dir.files() {
+            fs::remove_file(dir.0.join(name)).unwrap();
+        }
+        assert_eq!(
+            cache
+                .deepest_depth_for_request("fixture", "r", &prefix, t(1))
+                .unwrap(),
+            Some(3)
+        );
+        let mut edited = tokens;
+        edited[2] = -1;
+        assert_eq!(
+            cache
+                .deepest_depth_for_request("fixture", "r", &text(b"fixture", &edited), t(1))
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            cache
+                .deepest_depth_for_request("fixture", "r", &prefix, t(60))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a3_failed_unlink_is_retried_by_the_expiry_sweep_and_hidden_from_lookups() {
+        let dir = TempDir::new("a3_retry_sweep");
+        let mut cache = store(0, Some(&dir));
+        let prefix = text(b"fixture", &[11]);
+        put(
+            &mut cache,
+            ttl(30),
+            ("fixture", "r"),
+            &prefix,
+            1,
+            &[0],
+            t(0),
+        );
+        let file = dir.0.join(&dir.files()[0]);
+        let backup = file.with_extension("backup");
+        fs::rename(&file, &backup).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(cache.evict_run("fixture", "r").is_err());
+        assert!(
+            cache
+                .lookup_deepest("fixture", "r", &prefix, t(1))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            cache.ssd_bytes(),
+            1,
+            "bytes stay accounted until the file is gone"
+        );
+        fs::remove_dir(&file).unwrap();
+        fs::rename(backup, &file).unwrap();
+        assert_eq!(cache.evict_expired(t(1)).unwrap(), 1);
+        assert!(!file.exists());
+        assert_eq!(cache.ssd_bytes(), 0);
     }
 }

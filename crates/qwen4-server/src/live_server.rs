@@ -38,8 +38,9 @@ mod protocol {
     use crate::telemetry::{HttpPhase, TurnTraceSummary};
     use crate::tool_routing::{
         BlindCacheKey, JsonSchemaLookahead, RequestPriority, RequestContract,
-        RequestEnvelope, ToolId, RequestToolHint, MAX_EPHEMERAL_CACHE_TTL_SECS,
+        RequestEnvelope, ToolId, RequestToolHint,
     };
+    use qwen4_cache::RunAdmission;
 
     pub const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\n\
                                     Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
@@ -855,6 +856,9 @@ mod protocol {
         /// `x-perence-run-id` preserved for generic non-contract requests, so what they cache is
         /// claimed by their run and `DELETE /v1/cache/run/{id}` releases it.
         pub generic_run: Option<String>,
+        /// The privacy policy's cache lifetime, so a request without a contract keeps the TTL
+        /// it asked for instead of the global maximum.
+        privacy_ttl_secs: u64,
     }
 
     impl EngineAdmission {
@@ -874,15 +878,25 @@ mod protocol {
                 envelope,
                 headers,
                 &crate::extension::DefaultRequestExtension,
-                run_deleted,
+                |tenant, run_id| {
+                    if run_deleted(tenant, run_id) {
+                        RunAdmission::Deleted
+                    } else {
+                        RunAdmission::Live(qwen4_cache::RunGeneration::default())
+                    }
+                },
             )
         }
 
+        /// `admit_run(tenant, run_id)` asks the [`qwen4_cache::RunDeletionFence`] about the run:
+        /// a run deleted through `DELETE /v1/cache/run/{run_id}` is served as ZDR so nothing
+        /// cached for it is read again, and a live run's ticket rides on the contract so nothing
+        /// this request caches is committed after a later deletion.
         pub fn new_with_ext<'a, I>(
             envelope: RequestEnvelope,
             headers: I,
             ext: &dyn crate::extension::RequestExtension,
-            run_deleted: impl FnOnce(&str, &str) -> bool,
+            admit_run: impl FnOnce(&str, &str) -> RunAdmission,
         ) -> Self
         where
             I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -913,7 +927,11 @@ mod protocol {
                 .as_ref()
                 .and_then(|c| c.run_id.as_deref())
                 .or(hdr_run.as_deref());
-            let deleted = matches!((eff_tenant, eff_run), (Some(t), Some(r)) if run_deleted(t, r));
+            let run_admission = match (eff_tenant, eff_run) {
+                (Some(t), Some(r)) => admit_run(t, r),
+                _ => RunAdmission::Live(qwen4_cache::RunGeneration::default()),
+            };
+            let deleted = run_admission == RunAdmission::Deleted;
             let cache_read = privacy.allows_cache_read() && !deleted;
             let cache_write = cache_read && privacy.allows_cache_write();
             let cache_turn = privacy.cache_turn.map(u64::from);
@@ -944,6 +962,7 @@ mod protocol {
                             zdr: false,
                             cache_ttl_secs: privacy.cache_ttl_secs,
                             schema_hints: None,
+                            run_generation: qwen4_cache::RunGeneration::default(),
                         })
                     }
                     None => None,
@@ -960,11 +979,18 @@ mod protocol {
                     zdr: false,
                     cache_ttl_secs: 0,
                     schema_hints: None,
+                    run_generation: qwen4_cache::RunGeneration::default(),
                 });
                 c.zdr = !cache_read;
                 c.cache_ttl_secs = 0;
                 Some(c)
             };
+            let contract = contract.map(|mut c| {
+                if let RunAdmission::Live(generation) = run_admission {
+                    c.run_generation = generation;
+                }
+                c
+            });
             Self {
                 contract,
                 cache_read,
@@ -976,6 +1002,7 @@ mod protocol {
                 final_turn,
                 generic_tenant,
                 generic_run,
+                privacy_ttl_secs: privacy.cache_ttl_secs,
             }
         }
 
@@ -993,12 +1020,13 @@ mod protocol {
                 .or(self.generic_run.as_deref())
         }
 
-        /// How long anything this request caches lives (`None` when it may not cache).
+        /// How long anything this request caches lives (`None` when it may not cache): the
+        /// contract's TTL, or the privacy policy's for a request without one.
         pub fn cache_ttl(&self) -> Option<std::time::Duration> {
             let secs = self
                 .contract
                 .as_ref()
-                .map_or(MAX_EPHEMERAL_CACHE_TTL_SECS, |c| c.cache_ttl_secs);
+                .map_or(self.privacy_ttl_secs, |c| c.cache_ttl_secs);
             (self.cache_write && secs > 0).then(|| std::time::Duration::from_secs(secs))
         }
     }
@@ -1456,43 +1484,14 @@ mod protocol {
             .collect()
     }
 
-    /// Runs deleted with `DELETE /v1/cache/run/{run_id}`. Every cache write lives at most
-    /// [`MAX_EPHEMERAL_CACHE_TTL_SECS`], so a tombstone that long guarantees no later request
-    /// reads anything the run cached, even before the engine itself can evict it.
-    #[derive(Default)]
-    pub struct RunTombstones {
-        runs: std::collections::HashMap<(String, String), std::time::Instant>,
-    }
-
-    impl RunTombstones {
-        const LIFETIME: std::time::Duration =
-            std::time::Duration::from_secs(MAX_EPHEMERAL_CACHE_TTL_SECS);
-
-        pub fn insert(&mut self, tenant: &str, run_id: &str, now: std::time::Instant) {
-            self.runs
-                .insert((tenant.to_string(), run_id.to_string()), now + Self::LIFETIME);
-        }
-
-        pub fn contains(&self, tenant: &str, run_id: &str, now: std::time::Instant) -> bool {
-            self.runs
-                .get(&(tenant.to_string(), run_id.to_string()))
-                .is_some_and(|&expires_at| expires_at > now)
-        }
-
-        pub fn prune_expired(&mut self, now: std::time::Instant) -> usize {
-            let before = self.runs.len();
-            self.runs.retain(|_, &mut expires_at| expires_at > now);
-            before - self.runs.len()
-        }
-    }
-
-    /// The cache side of `DELETE /v1/cache/run/{run_id}`: tombstones the run (every later request
-    /// of it is ZDR), drops its vision-index entries and host image claims, queues its device
-    /// image claims and automatic prefix pins for the GPU worker, shreds its blind erase secrets
-    /// and evicts its plaintext L2 checkpoints (on a background thread when the store is busy).
-    /// Returns the deletion and how many vision-index entries went.
+    /// The cache side of `DELETE /v1/cache/run/{run_id}`: advances the run's deletion fence (every
+    /// later request of it is ZDR, and nothing admitted earlier commits again), drops its
+    /// vision-index entries and host image claims, queues its device image claims and automatic
+    /// prefix pins for the GPU worker, shreds its blind erase secrets and evicts its plaintext L2
+    /// checkpoints (on a background thread when the store is busy). Returns the deletion and how
+    /// many vision-index entries went.
     pub fn delete_run_caches_now(
-        tombstones: &std::sync::RwLock<RunTombstones>,
+        fence: &qwen4_cache::RunDeletionFence,
         vision_index: &std::sync::RwLock<VisionHashIndex>,
         blind: &crate::gpu_engine::EngineBlindCache,
         (sessions, run_scoped): (
@@ -1503,17 +1502,50 @@ mod protocol {
         run_id: &str,
         now: std::time::Instant,
     ) -> (crate::gpu_engine::RunCacheDeletion, usize) {
-        tombstones
-            .write()
-            .expect("run tombstone lock")
-            .insert(tenant, run_id, now);
-        let deletion =
-            crate::gpu_engine::delete_run_caches(blind, sessions, run_scoped, tenant, run_id);
+        let deletion = crate::gpu_engine::delete_run_caches(
+            fence, blind, sessions, run_scoped, tenant, run_id, now,
+        );
         let dropped = vision_index
             .write()
             .expect("vision index lock")
             .remove_run(tenant, run_id);
         (deletion, dropped)
+    }
+
+    /// Records images a turn or prewarm just cached, with this request's TTL, so an entry never
+    /// outlives the engine's own copy (L3 lookups do not extend an entry's lifetime). Nothing is
+    /// recorded for a run deleted after the request was admitted; the check runs under the
+    /// index lock, so a deletion either sees the entries to drop or this sees the deletion.
+    /// Returns how many entries were recorded.
+    pub fn record_fresh_vision_grids(
+        vision_index: &std::sync::RwLock<VisionHashIndex>,
+        fence: &qwen4_cache::RunDeletionFence,
+        admission: &EngineAdmission,
+        fresh: &[([u8; 32], VisionGrid)],
+        now: std::time::Instant,
+    ) -> usize {
+        let Some(ttl) = admission.cache_ttl().filter(|_| !fresh.is_empty()) else {
+            return 0;
+        };
+        let mut index = vision_index.write().expect("vision index lock");
+        if let (Some(tenant), Some(run_id), Some(contract)) = (
+            admission.tenant_id(),
+            admission.run_id(),
+            admission.contract.as_ref(),
+        ) && !fence.admits(tenant, run_id, contract.run_generation)
+        {
+            return 0;
+        }
+        for (sha, grid) in fresh {
+            index.insert(
+                admission.tenant_id(),
+                *sha,
+                *grid,
+                admission.run_id(),
+                now + ttl,
+            );
+        }
+        fresh.len()
     }
 
     /// `None` unless `raw_path` is `/v1/cache/run/{run_id}`; otherwise the percent-decoded run
@@ -1604,7 +1636,7 @@ mod protocol {
 
         /// Pops the first waiting control item matching `is_control` (interactive lane first),
         /// leaving queued `Generate` items untouched so inline-safe control work (`/v1/prewarm`,
-        /// cache eviction, trace dumps) runs between decode ticks without draining active slots.
+        /// trace dumps) runs between decode ticks without draining active slots.
         pub fn pop_control_only(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
@@ -1615,8 +1647,8 @@ mod protocol {
 
         /// The next non-control item to admit into a running batch, or `None` only while a
         /// drain-required control item (`is_drain_control`, such as `DebugProfile`) waits.
-        /// Inline-safe control jobs (`Prewarm`, `RecentTraces`, `EvictExpiredCaches`) run between
-        /// decode ticks via [`Self::pop_control_only`] and never halt `Generate` admissions.
+        /// Inline-safe control jobs (`Prewarm`, `RecentTraces`, `EcuTelemetry`) run between decode
+        /// ticks via [`Self::pop_control_only`] and never halt `Generate` admissions.
         pub fn pop_batch_admission(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
@@ -1676,6 +1708,19 @@ mod protocol {
              Content-Length: {content_length}\r\n\
              Cache-Control: no-store\r\n\
              {extra_headers}\
+             {CORS_HEADERS}\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    /// `202 Accepted` answering `DELETE /v1/cache/run/{run_id}` when the run is already
+    /// fenced off and unreadable but its plaintext checkpoints are still being evicted in the
+    /// background behind a running save.
+    pub fn format_accepted_response() -> String {
+        format!(
+            "HTTP/1.1 202 Accepted\r\n\
+             Content-Length: 0\r\n\
+             Cache-Control: no-store\r\n\
              {CORS_HEADERS}\
              Connection: close\r\n\r\n"
         )
@@ -1780,9 +1825,22 @@ mod protocol {
     }
 
     impl PrewarmRequest {
-        /// Privacy policy and contract from the body fields, with real `x-perence-*` HTTP headers
-        /// taking priority.
+        #[cfg(test)]
         pub fn envelope<'a, I>(&self, headers: I) -> RequestEnvelope
+        where
+            I: IntoIterator<Item = (&'a str, &'a str)>,
+        {
+            self.envelope_with_ext(headers, &crate::extension::DefaultRequestExtension)
+        }
+
+        /// Privacy policy and contract from the body fields, with real HTTP headers taking
+        /// priority, parsed with `ext` exactly as chat and `DELETE` parse them, so deployment
+        /// header aliases mean the same thing on every route.
+        pub fn envelope_with_ext<'a, I>(
+            &self,
+            headers: I,
+            ext: &dyn crate::extension::RequestExtension,
+        ) -> RequestEnvelope
         where
             I: IntoIterator<Item = (&'a str, &'a str)>,
         {
@@ -1803,7 +1861,7 @@ mod protocol {
             for (name, val) in headers {
                 merged.push((name, val));
             }
-            RequestEnvelope::parse(merged, None)
+            RequestEnvelope::parse_with_ext(merged, None, ext)
         }
     }
 
@@ -2552,9 +2610,9 @@ mod server_impl {
 
     use anyhow::{Context, Result, anyhow};
     use crate::gpu_engine::{
-        CheckpointEviction, ConcurrentJob, EngineSessionCaches, GenerateInput, GenerateRequestExt,
-        GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats, RunScopedCacheHandles,
-        SharedBlindCache,
+        CheckpointEviction, ConcurrentJob, EngineSessionCaches, FinalTurnFinalizer, GenerateInput,
+        GenerateRequestExt, GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats,
+        RunScopedCacheHandles, SharedBlindCache, unix_now_secs,
     };
     use crate::qwen4_chat::{
         ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget, ToolDefinition,
@@ -2574,24 +2632,27 @@ mod server_impl {
     use super::protocol::{
         AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
         CompletionResponsePayload, EngineAdmission, HttpPrepTiming, OpenAiChatRequest,
-        PrewarmRequest, PriorityLanes, RunTombstones, StreamChoicePayload, StreamChunkPayload,
+        PrewarmRequest, PriorityLanes, StreamChoicePayload, StreamChunkPayload,
         StreamDeltaPayload, StreamToolCallDelta, TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
         ToolCallFunctionPayload, ToolCallPayload, TurnTelemetryRecord, VisionGrid, VisionHashIndex,
         VisionClaim, check_prewarm_privacy_with_ext, claim_vision_embeddings, delete_run_caches_now,
         encode_bake_state_prompt_tokens,
         encode_http_chunk, error_body, export_turn_telemetry, format_debug_profile_response,
-        format_json_response_head, format_no_content_response, format_perence_cache_headers,
+        format_accepted_response, format_json_response_head, format_no_content_response,
+        format_perence_cache_headers,
         format_perence_telemetry_headers_with_decode_stats, format_ping_response,
         format_sse_response_headers, format_vision_cache_miss_response, is_debug_profile_route,
         log_turn_telemetry, parse_allow_live_l1_bake, parse_cache_run_path, parse_cli,
         parse_request_envelope_with_ext, parse_thinking_budget_header_with_ext, prepare_prewarm_bake_tokens,
-        prepare_images, prewarm_response_json, resolve_thinking_budget, usage,
+        prepare_images, prewarm_response_json, record_fresh_vision_grids,
+        resolve_thinking_budget, usage,
         usage_from_summary,
     };
 
     const MAX_HEADER_BYTES: usize = 64 * 1024;
     const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 screenshots
-    /// How often an idle GPU worker drops expired L2 checkpoints and L3 vision embeddings.
+    /// How often expired L2 checkpoints, blind runs, L3 vision embeddings, session pattern
+    /// rings, vision-index entries and run tombstones are swept.
     const CACHE_EVICTION_INTERVAL: Duration = Duration::from_secs(60);
 
     /// What the GPU worker sends the HTTP task. Only raw token IDs cross the channel; all
@@ -2649,7 +2710,6 @@ mod server_impl {
         EcuTelemetry {
             reply_tx: oneshot::Sender<serde_json::Value>,
         },
-        EvictExpiredCaches,
     }
 
     struct WorkerReady {
@@ -2664,6 +2724,8 @@ mod server_impl {
         max_concurrent_slots: usize,
         session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
         run_scoped: RunScopedCacheHandles,
+        session_patterns: Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
+        run_fence: Arc<qwen4_cache::RunDeletionFence>,
         blind_cache: SharedBlindCache,
     }
 
@@ -2683,12 +2745,16 @@ mod server_impl {
         next_req_id: AtomicU64,
         /// Answers vision-cache probes on the HTTP task, never through the GPU job queue.
         vision_index: std::sync::RwLock<VisionHashIndex>,
-        run_tombstones: std::sync::RwLock<RunTombstones>,
-        /// The engine's plaintext L2 / L3 caches and blind L2 cache, reached directly so run
-        /// deletion and cache stats never queue behind a GPU batch.
+        /// Run deletions: tombstones checked at admission, and generations every run-keyed
+        /// commit (checkpoint save, blind seal, vision-index entry) is checked against.
+        run_fence: Arc<qwen4_cache::RunDeletionFence>,
+        /// The engine's plaintext L2 / L3 caches, session pattern store and blind L2 cache,
+        /// reached directly so run deletion, expiry and cache stats never queue behind a GPU
+        /// batch.
         session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
         /// The host image store (claimed by image probes) and the GPU-side run deletion queue.
         run_scoped: RunScopedCacheHandles,
+        session_patterns: Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
         blind_cache: SharedBlindCache,
         /// `QWEN4_ALLOW_LIVE_L1_BAKE`, read once at startup.
         allow_live_l1_bake: Option<bool>,
@@ -2900,16 +2966,17 @@ mod server_impl {
                                 telemetry_tx: telemetry_tx.clone(),
                                 next_req_id: AtomicU64::new(1),
                                 vision_index: std::sync::RwLock::default(),
-                                run_tombstones: std::sync::RwLock::default(),
+                                run_fence: ready.run_fence,
                                 session_caches: ready.session_caches,
                                 run_scoped: ready.run_scoped,
+                                session_patterns: ready.session_patterns,
                                 blind_cache: ready.blind_cache,
                                 allow_live_l1_bake: parse_allow_live_l1_bake(
                                     std::env::var("QWEN4_ALLOW_LIVE_L1_BAKE").ok().as_deref(),
                                 ),
                                 extension: Arc::clone(&extension),
                             });
-                            spawn_idle_cache_eviction(Arc::clone(&app));
+                            spawn_cache_expiry(Arc::clone(&app));
                             info!(
                                 bind = %local_addr,
                                 model = %app.served_model_name,
@@ -2958,27 +3025,59 @@ mod server_impl {
         Ok(())
     }
 
-    /// Every [`CACHE_EVICTION_INTERVAL`], prunes the HTTP-side vision index and run tombstones
-    /// and queues a cache-eviction job only when the GPU job queue is empty, so eviction runs in
-    /// idle gaps and never sits ahead of a request.
-    fn spawn_idle_cache_eviction(state: Arc<AppState>) {
+    /// Every [`CACHE_EVICTION_INTERVAL`], runs [`sweep_expired_caches`] on a blocking thread.
+    /// The sweep reaches the caches directly, never through the GPU job queue, so expiry keeps
+    /// its deadline under continuous load.
+    fn spawn_cache_expiry(state: Arc<AppState>) {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(CACHE_EVICTION_INTERVAL);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let job_tx = &state.job_tx;
-                if job_tx.is_closed() {
+                if state.job_tx.is_closed() {
                     break;
                 }
-                let now = Instant::now();
-                state.vision_index.write().expect("vision index lock").prune_expired(now);
-                state.run_tombstones.write().expect("run tombstone lock").prune_expired(now);
-                if job_tx.capacity() == job_tx.max_capacity() {
-                    let _ = job_tx.try_send(GpuJob::EvictExpiredCaches);
+                let sweep_state = Arc::clone(&state);
+                if tokio::task::spawn_blocking(move || sweep_expired_caches(&sweep_state))
+                    .await
+                    .is_err()
+                {
+                    warn!("cache expiry sweep panicked");
                 }
             }
         });
+    }
+
+    /// Drops everything past its deadline: plaintext L2 checkpoints (RAM, SSD files, and
+    /// retries of earlier failed unlinks), L3 vision embeddings, session pattern rings, blind
+    /// runs and objects, vision-index entries and expired run tombstones. Takes only the cache
+    /// locks (the session store's may wait behind a running save), never the GPU worker.
+    /// Returns how many cache entries were dropped.
+    fn sweep_expired_caches(state: &AppState) -> usize {
+        let now = Instant::now();
+        state
+            .vision_index
+            .write()
+            .expect("vision index lock")
+            .prune_expired(now);
+        state.run_fence.prune_expired(now);
+        let blind = state.blind_cache.evict_expired(unix_now_secs());
+        let sessions = state
+            .session_caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict_expired()
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "session cache expiry left a file to retry");
+                0
+            });
+        if blind + sessions > 0 {
+            info!(
+                evicted = blind + sessions,
+                "evicted expired session/vision cache entries"
+            );
+        }
+        blind + sessions
     }
 
     async fn wait_for_shutdown_signal() {
@@ -3086,10 +3185,16 @@ mod server_impl {
         let concurrent_enabled = max_concurrent_slots > 1;
 
         let (session_caches, blind_cache) = engine.session_cache_handles();
-        let run_scoped = session_caches
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .run_scoped_handles();
+        let (run_scoped, run_fence, session_patterns) = {
+            let caches = session_caches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                caches.run_scoped_handles(),
+                caches.run_fence(),
+                caches.session_patterns(),
+            )
+        };
         let ready = WorkerReady {
             tokenizer: Arc::clone(engine.tokenizer()),
             vision_enabled: engine.vision_enabled(),
@@ -3105,6 +3210,8 @@ mod server_impl {
             max_concurrent_slots,
             session_caches,
             run_scoped,
+            session_patterns,
+            run_fence,
             blind_cache,
         };
         if ready_tx.send(Ok(ready)).is_err() {
@@ -3128,8 +3235,8 @@ mod server_impl {
         let mut warmup_done = false;
         // Every ready job is drained from the channel into two lanes, so an interactive request
         // that arrives behind queued background work still starts first. Inline-safe control jobs
-        // (`Prewarm`, `RecentTraces`, `EvictExpiredCaches`) execute between concurrent decode
-        // ticks without draining active slots; only `DebugProfile` pauses admissions until idle.
+        // (`Prewarm`, `RecentTraces`, `EcuTelemetry`) execute between concurrent decode ticks
+        // without draining active slots; only `DebugProfile` pauses admissions until idle.
         let worker_queue = std::cell::RefCell::new((job_rx, PriorityLanes::<GpuJob>::default()));
         let mut next_job_id: u64 = 1;
         loop {
@@ -3229,8 +3336,8 @@ mod server_impl {
         }
     }
 
-    /// Short control jobs a person waits on go in the interactive lane; cache eviction and
-    /// background prewarms do not.
+    /// Short control jobs a person waits on go in the interactive lane; background prewarms do
+    /// not.
     fn gpu_job_is_interactive(job: &GpuJob) -> bool {
         match job {
             GpuJob::Generate(job) => job.interactive,
@@ -3240,7 +3347,6 @@ mod server_impl {
             GpuJob::DebugProfile { .. }
             | GpuJob::RecentTraces { .. }
             | GpuJob::EcuTelemetry { .. } => true,
-            GpuJob::EvictExpiredCaches => false,
         }
     }
 
@@ -3260,7 +3366,6 @@ mod server_impl {
             GpuJob::Prewarm { .. }
             | GpuJob::RecentTraces { .. }
             | GpuJob::EcuTelemetry { .. }
-            | GpuJob::EvictExpiredCaches
         )
     }
 
@@ -3356,11 +3461,6 @@ mod server_impl {
             GpuJob::EcuTelemetry { reply_tx } => {
                 let _ = reply_tx.send(engine.ecu_telemetry_json());
             }
-            GpuJob::EvictExpiredCaches => match engine.evict_expired_session_caches() {
-                Ok(0) => {}
-                Ok(n) => info!(evicted = n, "evicted expired session/vision cache entries"),
-                Err(err) => warn!(error = %err, "session cache eviction failed"),
-            },
         }
     }
 
@@ -3629,10 +3729,13 @@ mod server_impl {
     }
 
     /// `DELETE /v1/cache/run/{run_id}` (percent-encoded) for the `x-perence-tenant-id` tenant:
-    /// the run's blind erase secrets are zeroized and its vision-index entries go at once, its
-    /// plaintext L2 checkpoints are evicted (in the background if the store is busy), and a
-    /// tombstone makes every later request of the run ZDR until anything it cached has expired,
-    /// so `204` means nothing the run cached will be read again.
+    /// the run's deletion generation advances first, so no save, seal or vision-index entry
+    /// admitted before it can commit afterwards; its blind erase secrets are zeroized and its
+    /// vision-index entries go at once; its plaintext L2 checkpoints are evicted; and the
+    /// tombstone makes every later request of the run ZDR until anything it cached has expired.
+    /// `204` means every checkpoint file is gone, `202` means eviction continues in the
+    /// background behind a running save, and `500` means a file could not be removed (it stays
+    /// unreadable and queued, and a retried DELETE or the expiry sweep removes it).
     async fn handle_delete_run(
         stream: &mut TcpStream,
         state: &AppState,
@@ -3661,7 +3764,7 @@ mod server_impl {
             .await;
         };
         let (deletion, dropped) = delete_run_caches_now(
-            &state.run_tombstones,
+            &state.run_fence,
             &state.vision_index,
             &state.blind_cache,
             (&state.session_caches, &state.run_scoped),
@@ -3677,16 +3780,31 @@ mod server_impl {
                 "deleted run cache"
             ),
             // The detached thread evicts once the saver releases the store.
-            CheckpointEviction::Deferred(_) => info!(
-                vision_index_entries = dropped,
-                blind_erased = deletion.blind_erased,
-                "deleted run cache; L2 checkpoint eviction deferred"
-            ),
-            CheckpointEviction::Failed(err) => warn!(
-                error = %err,
-                blind_erased = deletion.blind_erased,
-                "deleted run cache; L2 checkpoint eviction failed"
-            ),
+            CheckpointEviction::Deferred(_) => {
+                info!(
+                    vision_index_entries = dropped,
+                    blind_erased = deletion.blind_erased,
+                    "deleted run cache; L2 checkpoint eviction deferred"
+                );
+                stream
+                    .write_all(format_accepted_response().as_bytes())
+                    .await?;
+                return stream.flush().await;
+            }
+            CheckpointEviction::Failed(err) => {
+                warn!(
+                    error = %err,
+                    blind_erased = deletion.blind_erased,
+                    "deleted run cache; L2 checkpoint eviction failed"
+                );
+                return write_error_json(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    "a cached checkpoint file could not be removed; retry the deletion",
+                )
+                .await;
+            }
         }
         stream
             .write_all(format_no_content_response().as_bytes())
@@ -3757,29 +3875,13 @@ mod server_impl {
         admission: &EngineAdmission,
         fresh: &[([u8; 32], VisionGrid)],
     ) {
-        let Some(ttl) = admission.cache_ttl() else {
-            return;
-        };
-        if fresh.is_empty() {
-            return;
-        }
-        let expires_at = Instant::now() + ttl;
-        let mut index = state.vision_index.write().expect("vision index lock");
-        for (sha, grid) in fresh {
-            index.insert(admission.tenant_id(), *sha, *grid, admission.run_id(), expires_at);
-        }
-    }
-
-    /// Closes the blind run once its final turn has finished, shredding its erase secrets.
-    fn close_final_blind_run(state: &AppState, admission: &EngineAdmission) {
-        let closed = state.blind_cache.close_run_after_final_turn(
-            admission.contract.as_ref(),
-            admission.cache_key.as_ref(),
-            admission.final_turn,
+        record_fresh_vision_grids(
+            &state.vision_index,
+            &state.run_fence,
+            admission,
+            fresh,
+            Instant::now(),
         );
-        if closed {
-            info!("closed blind cache run after its final turn");
-        }
     }
 
     /// What the HTTP task waits for between writes.
@@ -3811,7 +3913,8 @@ mod server_impl {
         }
     }
 
-    /// [`EngineAdmission`] for a request, checking deleted runs against the tombstones.
+    /// [`EngineAdmission`] for a request, checking deleted runs against the run fence and
+    /// stamping live runs with the generation their cache commits are checked against.
     fn admit_request(
         state: &AppState,
         envelope: crate::tool_routing::RequestEnvelope,
@@ -3821,13 +3924,7 @@ mod server_impl {
             envelope,
             req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             &*state.extension,
-            |tenant, run_id| {
-                state
-                    .run_tombstones
-                    .read()
-                    .expect("run tombstone lock")
-                    .contains(tenant, run_id, Instant::now())
-            },
+            |tenant, run_id| state.run_fence.admit(tenant, run_id, Instant::now()),
         )
     }
 
@@ -4127,6 +4224,15 @@ mod server_impl {
             .await?;
             return Ok(());
         }
+        // A declared final turn closes its blind run and session pattern ring however this
+        // handler exits: normal finish, worker error, worker gone or client disconnect.
+        let _final_turn = FinalTurnFinalizer::arm(
+            &state.blind_cache,
+            &state.session_patterns,
+            admission.contract.as_ref(),
+            admission.cache_key.as_ref(),
+            admission.final_turn,
+        );
 
         if stream_mode {
             let headers = format_sse_response_headers();
@@ -4234,7 +4340,6 @@ mod server_impl {
                 if let Some((finish_reason, summary, queue_wait_us)) = finished {
                     export_telemetry(finish_reason, &summary, queue_wait_us);
                     record_vision_index(state, &admission, &fresh_grids);
-                    close_final_blind_run(state, &admission);
                     let finish_chunk = StreamChunkPayload {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -4302,7 +4407,6 @@ mod server_impl {
                         let (tail, fr) = consumer.finish(s.finish_reason);
                         export_telemetry(fr, &s, queue_wait_us);
                         record_vision_index(state, &admission, &fresh_grids);
-                        close_final_blind_run(state, &admission);
                         finish_reason = fr;
                         summary = s;
                         prep_timing.queue_wait_us = queue_wait_us;
@@ -4403,7 +4507,10 @@ mod server_impl {
             .await?;
             return Ok(());
         }
-        let envelope = req.envelope(req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        let envelope = req.envelope_with_ext(
+            req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            &*state.extension,
+        );
         if let Err(rejection) = check_prewarm_privacy_with_ext(
             &req,
             &envelope,
@@ -4859,18 +4966,33 @@ mod server_impl {
             seed: impl FnOnce(&AppState),
             worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
         ) -> String {
-            let (job_tx, mut jobs) = mpsc::channel(1);
-            let (telemetry_tx, _telemetry) = mpsc::channel(1);
-            let cache = EngineSessionCaches::new(
+            let (job_tx, jobs) = mpsc::channel(1);
+            let state = review_state(job_tx, review_caches(None), None);
+            seed(&state);
+            exchange_over_http(state, jobs, chat_request(headers, &body), worker).await
+        }
+
+        fn review_caches(ssd_dir: Option<std::path::PathBuf>) -> EngineSessionCaches {
+            EngineSessionCaches::new(
                 qwen4_cache::ttl_session_cache::CheckpointStoreConfig {
-                    ram_budget_bytes: 1024,
-                    ssd_dir: None,
+                    ram_budget_bytes: if ssd_dir.is_some() { 0 } else { 1024 },
+                    ssd_dir,
                     max_ttl: Duration::from_secs(60),
                 },
                 1024,
                 1,
             )
-            .unwrap();
+            .unwrap()
+        }
+
+        /// An [`AppState`] around `caches`, sharing their deletion fence and pattern store with
+        /// `blind` (a fresh blind cache when `None`).
+        fn review_state(
+            job_tx: mpsc::Sender<GpuJob>,
+            caches: EngineSessionCaches,
+            blind: Option<SharedBlindCache>,
+        ) -> Arc<AppState> {
+            let (telemetry_tx, _telemetry) = mpsc::channel(1);
             let tokenizer = Qwen4Tokenizer::from_in_memory(
                 (0u8..=255).map(|n| (vec![n], i32::from(n))).collect(),
                 HashMap::from([
@@ -4880,8 +5002,17 @@ mod server_impl {
                 ]),
             )
             .unwrap();
-            let run_scoped = cache.run_scoped_handles();
-            let state = Arc::new(AppState {
+            let run_scoped = caches.run_scoped_handles();
+            let run_fence = caches.run_fence();
+            let session_patterns = caches.session_patterns();
+            let blind_cache = blind.unwrap_or_else(|| {
+                Arc::new(crate::gpu_engine::EngineBlindCache::new(
+                    1024,
+                    1,
+                    Arc::clone(&run_fence),
+                ))
+            });
+            Arc::new(AppState {
                 served_model_name: "review".into(),
                 tokenizer: Arc::new(tokenizer),
                 vision_enabled: true,
@@ -4896,14 +5027,42 @@ mod server_impl {
                 telemetry_tx,
                 next_req_id: AtomicU64::new(1),
                 vision_index: Default::default(),
-                run_tombstones: Default::default(),
-                session_caches: Arc::new(std::sync::Mutex::new(cache)),
+                run_fence,
+                session_caches: Arc::new(std::sync::Mutex::new(caches)),
                 run_scoped,
-                blind_cache: Arc::new(crate::gpu_engine::EngineBlindCache::new(1024, 1)),
+                session_patterns,
+                blind_cache,
                 allow_live_l1_bake: None,
                 extension: Arc::new(crate::extension::DefaultRequestExtension),
-            });
-            seed(&state);
+            })
+        }
+
+        fn chat_request(headers: &str, body: &serde_json::Value) -> String {
+            let body = body.to_string();
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        }
+
+        /// Serves `request` through the production handler. `worker` stands in for the GPU
+        /// worker and gets the first generation job. The client reads the whole response.
+        async fn exchange_over_http(
+            state: Arc<AppState>,
+            jobs: mpsc::Receiver<GpuJob>,
+            request: String,
+            worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
+        ) -> String {
+            exchange(state, jobs, request, worker, true).await
+        }
+
+        async fn exchange(
+            state: Arc<AppState>,
+            mut jobs: mpsc::Receiver<GpuJob>,
+            request: String,
+            worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
+            read_response: bool,
+        ) -> String {
             let readiness = Arc::new(ServerReadiness::new());
             readiness.set_ready(state).await;
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4919,14 +5078,11 @@ mod server_impl {
             };
             let client = async {
                 let mut s = TcpStream::connect(addr).await.unwrap();
-                let body = body.to_string();
-                let request = format!(
-                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
                 s.write_all(request.as_bytes()).await.unwrap();
                 let mut response = String::new();
-                s.read_to_string(&mut response).await.unwrap();
+                if read_response {
+                    s.read_to_string(&mut response).await.unwrap();
+                }
                 response
             };
             let ((), response) = tokio::join!(server, client);
@@ -5203,6 +5359,234 @@ mod server_impl {
             // A request that names no priority keeps the engine's interactive default.
             assert_eq!(slot_priority_over_http("").await, Interactive);
             assert_eq!(slot_priority_over_http("X-Perence-Zdr: true\r\n").await, Interactive);
+        }
+
+        // ---------------- Area 3: deletion status, final-turn exits, periodic expiry ----------------
+
+        const OWNER_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const STRANGER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+        fn a3_spill_dir(tag: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "perence-a3-http-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn delete_request(run_id: &str) -> String {
+            format!(
+                "DELETE /v1/cache/run/{run_id} HTTP/1.1\r\nHost: localhost\r\nX-Perence-Tenant-Id: acme\r\nContent-Length: 0\r\n\r\n"
+            )
+        }
+
+        fn blind_contract(ttl: u64) -> RequestContract {
+            RequestContract {
+                tool: crate::tool_routing::ToolId::new("generic"),
+                release: "1".into(),
+                run_id: Some("run-9".into()),
+                tenant_id: Some("acme".into()),
+                priority: crate::tool_routing::RequestPriority::Interactive,
+                zdr: false,
+                cache_ttl_secs: ttl,
+                schema_hints: None,
+                run_generation: Default::default(),
+            }
+        }
+
+        /// A state whose blind cache holds one sealed run `acme/run-9` under [`OWNER_KEY`].
+        fn state_with_sealed_blind_run(
+            job_tx: mpsc::Sender<GpuJob>,
+        ) -> (Arc<AppState>, SharedBlindCache) {
+            let caches = review_caches(None);
+            let blind = Arc::new(crate::gpu_engine::EngineBlindCache::new(
+                1 << 20,
+                1,
+                caches.run_fence(),
+            ));
+            let key = crate::tool_routing::BlindCacheKey::parse(OWNER_KEY).unwrap();
+            let tokens: Vec<i32> = (0..8).collect();
+            blind
+                .seal_checkpoint(
+                    &key,
+                    &blind_contract(300),
+                    None,
+                    crate::gpu_engine::BlindPrefix {
+                        tokens: &tokens,
+                        image_hashes: &[],
+                        mrope_positions: &[],
+                    },
+                    b"sealed",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .unwrap();
+            assert_eq!(blind.stats().active_runs, 1);
+            (
+                review_state(job_tx, caches, Some(Arc::clone(&blind))),
+                blind,
+            )
+        }
+
+        fn final_turn_headers(key: &str) -> String {
+            format!(
+                "X-Perence-Tenant-Id: acme\r\nX-Perence-Run-Id: run-9\r\nX-Perence-Cache-Key: {key}\r\nX-Perence-Final-Turn: true\r\n"
+            )
+        }
+
+        #[tokio::test]
+        async fn a3_delete_run_answers_500_until_its_spill_file_is_really_gone() {
+            let dir = a3_spill_dir("delete");
+            let mut caches = review_caches(Some(dir.clone()));
+            let tokens: Vec<i32> = (0..8).collect();
+            caches
+                .save_checkpoint(
+                    &blind_contract(60),
+                    &tokens,
+                    &[],
+                    &[],
+                    tokens.len(),
+                    b"plaintext",
+                )
+                .unwrap();
+            let file = std::fs::read_dir(&dir)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let backup = file.with_extension("backup");
+            std::fs::rename(&file, &backup).unwrap();
+            std::fs::create_dir(&file).unwrap(); // The unlink now fails, even as root.
+
+            // DELETE never reaches the GPU worker.
+            let (job_tx, _jobs) = mpsc::channel(1);
+            let state = review_state(job_tx, caches, None);
+            let idle = || mpsc::channel(1).1;
+            let response =
+                exchange_over_http(Arc::clone(&state), idle(), delete_request("run-9"), |_| {})
+                    .await;
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::rename(&backup, &file).unwrap();
+            let response = exchange_over_http(state, idle(), delete_request("run-9"), |_| {}).await;
+            assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+            assert!(!file.exists(), "the retry removed the plaintext checkpoint");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test]
+        async fn a3_final_turn_worker_error_still_closes_the_blind_run() {
+            let (job_tx, jobs) = mpsc::channel(1);
+            let (state, blind) = state_with_sealed_blind_run(job_tx);
+            let request = chat_request(&final_turn_headers(OWNER_KEY), &hello(false));
+            let response = exchange_over_http(state, jobs, request, |job| {
+                job.event_tx
+                    .send(StreamEvent::Error("device fault".into()))
+                    .ok()
+                    .unwrap();
+            })
+            .await;
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert_eq!(
+                blind.stats().active_runs,
+                0,
+                "the declared final turn closed its run"
+            );
+        }
+
+        #[tokio::test]
+        async fn a3_final_turn_client_disconnect_still_closes_the_blind_run() {
+            let (job_tx, jobs) = mpsc::channel(1);
+            let (state, blind) = state_with_sealed_blind_run(job_tx);
+            let request = chat_request(&final_turn_headers(OWNER_KEY), &hello(false));
+            // The worker keeps the job alive; only the client goes away.
+            let (hold_tx, held) = std::sync::mpsc::channel();
+            exchange(
+                state,
+                jobs,
+                request,
+                move |job| hold_tx.send(job).unwrap(),
+                false,
+            )
+            .await;
+            assert_eq!(
+                blind.stats().active_runs,
+                0,
+                "the declared final turn closed its run"
+            );
+            drop(held);
+        }
+
+        #[tokio::test]
+        async fn a3_final_turn_with_another_key_leaves_the_run_open() {
+            let (job_tx, jobs) = mpsc::channel(1);
+            let (state, blind) = state_with_sealed_blind_run(job_tx);
+            let request = chat_request(&final_turn_headers(STRANGER_KEY), &hello(false));
+            let response = exchange_over_http(state, jobs, request, emit("ok", "stop")).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(
+                blind.stats().active_runs,
+                1,
+                "a key that cannot open the run cannot close it"
+            );
+        }
+
+        #[test]
+        fn a3_periodic_expiry_runs_while_the_gpu_queue_is_full() {
+            let (job_tx, _jobs) = mpsc::channel(1);
+            let (reply_tx, _reply) = oneshot::channel();
+            job_tx
+                .try_send(GpuJob::RecentTraces { reply_tx })
+                .ok()
+                .unwrap();
+            assert_eq!(job_tx.capacity(), 0, "the GPU queue is saturated");
+            let caches = review_caches(None);
+            let blind = Arc::new(crate::gpu_engine::EngineBlindCache::new(
+                1 << 20,
+                1,
+                caches.run_fence(),
+            ));
+            let key = crate::tool_routing::BlindCacheKey::parse(OWNER_KEY).unwrap();
+            let tokens: Vec<i32> = (0..8).collect();
+            let long_ago = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                - 3600;
+            blind
+                .seal_checkpoint(
+                    &key,
+                    &blind_contract(60),
+                    None,
+                    crate::gpu_engine::BlindPrefix {
+                        tokens: &tokens,
+                        image_hashes: &[],
+                        mrope_positions: &[],
+                    },
+                    b"stale",
+                    long_ago,
+                )
+                .unwrap();
+            let patterns = caches.session_patterns();
+            {
+                let mut store = patterns.lock().unwrap();
+                let k = store.derive_key(Some("acme"), "run-9");
+                store.begin_turn(k, Some(Duration::ZERO), false, Instant::now());
+                store.end_turn(k, false);
+            }
+            let state = review_state(job_tx, caches, Some(Arc::clone(&blind)));
+            assert_eq!(sweep_expired_caches(&state), 2);
+            assert_eq!(blind.stats().active_runs, 0);
+            assert_eq!(patterns.lock().unwrap().session_count(), 0);
         }
     }
 }
@@ -7149,6 +7533,35 @@ mod tests {
     }
 
     #[test]
+    fn a3_generic_positive_lifetime_survives_admission() {
+        let admission = admit(&[("x-perence-cache-ttl-sec", "7")], b"{}", false);
+        assert_eq!(
+            admission.cache_ttl(),
+            Some(std::time::Duration::from_secs(7))
+        );
+    }
+
+    #[test]
+    fn a3_prewarm_ttl_alias_agrees_with_chat() {
+        struct Alias;
+        impl crate::extension::RequestExtension for Alias {
+            fn header_prefix_aliases(&self) -> &[&str] {
+                &["x-fixture-"]
+            }
+        }
+        let headers = [("x-fixture-cache-ttl-sec", "7")];
+        let req: super::protocol::PrewarmRequest = serde_json::from_str("{}").unwrap();
+        let chat = super::protocol::parse_request_envelope_with_ext(headers, b"{}", &Alias);
+        assert_eq!(chat.privacy.cache_ttl_secs, 7);
+        assert_eq!(
+            req.envelope_with_ext(headers, &Alias)
+                .privacy
+                .cache_ttl_secs,
+            chat.privacy.cache_ttl_secs
+        );
+    }
+
+    #[test]
     fn track_s_zdr_without_a_tool_still_reaches_the_engine_as_zdr() {
         use crate::tool_routing::RequestPriority;
 
@@ -7299,7 +7712,7 @@ mod tests {
                 env,
                 headers.iter().copied(),
                 &ChatInteractiveExt,
-                |_, _| false,
+                |_, _| qwen4_cache::RunAdmission::Live(qwen4_cache::RunGeneration::default()),
             )
         };
         assert!(admit_ext(&[("x-perence-tool", "chat-assistant")]).interactive);
@@ -7377,17 +7790,82 @@ mod tests {
     #[test]
     fn track_s_run_tombstones_expire_after_the_ephemeral_maximum() {
         use crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS;
+        use qwen4_cache::RunAdmission;
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let mut t = super::protocol::RunTombstones::default();
-        t.insert("acme", "run-1", now);
-        assert!(t.contains("acme", "run-1", now));
-        assert!(!t.contains("globex", "run-1", now));
-        assert!(!t.contains("acme", "run-2", now));
+        let t =
+            qwen4_cache::RunDeletionFence::new(Duration::from_secs(MAX_EPHEMERAL_CACHE_TTL_SECS));
+        t.delete("acme", "run-1", now);
+        assert_eq!(t.admit("acme", "run-1", now), RunAdmission::Deleted);
+        assert!(matches!(
+            t.admit("globex", "run-1", now),
+            RunAdmission::Live(_)
+        ));
+        assert!(matches!(
+            t.admit("acme", "run-2", now),
+            RunAdmission::Live(_)
+        ));
         let later = now + Duration::from_secs(MAX_EPHEMERAL_CACHE_TTL_SECS);
-        assert!(!t.contains("acme", "run-1", later));
+        assert!(matches!(
+            t.admit("acme", "run-1", later),
+            RunAdmission::Live(_)
+        ));
         assert_eq!(t.prune_expired(later), 1);
+    }
+
+    #[test]
+    fn a3_vision_index_publication_after_delete_is_discarded() {
+        use super::protocol::{VisionHashIndex, record_fresh_vision_grids};
+        use std::sync::RwLock;
+        use std::time::{Duration, Instant};
+
+        let fence = qwen4_cache::RunDeletionFence::default();
+        let headers = [
+            ("x-perence-tool", "planner"),
+            ("x-perence-release", "2026.05.1"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "run-9"),
+        ];
+        let now = Instant::now();
+        let envelope = super::protocol::parse_request_envelope(headers, b"{}");
+        let admission = super::protocol::EngineAdmission::new_with_ext(
+            envelope,
+            headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(admission.cache_write);
+        let index = RwLock::new(VisionHashIndex::default());
+        // The run is deleted while the admitted turn is still generating.
+        fence.delete("acme", "run-9", now);
+        let fresh = [([7u8; 32], (1, 2, 2))];
+        assert_eq!(
+            record_fresh_vision_grids(&index, &fence, &admission, &fresh, now),
+            0
+        );
+        assert_eq!(
+            index.read().unwrap().lookup(Some("acme"), &[7; 32], now),
+            None
+        );
+
+        // A turn admitted after the tombstone expired publishes normally.
+        let later = now + Duration::from_secs(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS);
+        let envelope = super::protocol::parse_request_envelope(headers, b"{}");
+        let fresh_turn = super::protocol::EngineAdmission::new_with_ext(
+            envelope,
+            headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, later),
+        );
+        assert_eq!(
+            record_fresh_vision_grids(&index, &fence, &fresh_turn, &fresh, later),
+            1
+        );
+        assert_eq!(
+            index.read().unwrap().lookup(Some("acme"), &[7; 32], later),
+            Some((1, 2, 2))
+        );
     }
 
     #[test]
@@ -7411,8 +7889,9 @@ mod tests {
     #[test]
     fn track_s_responses_are_no_store_and_cors_allows_privacy_headers() {
         use super::protocol::{
-            CORS_HEADERS, format_json_response_head, format_no_content_response,
-            format_sse_response_headers, format_vision_cache_miss_response,
+            CORS_HEADERS, format_accepted_response, format_json_response_head,
+            format_no_content_response, format_sse_response_headers,
+            format_vision_cache_miss_response,
         };
 
         let sse = format_sse_response_headers();
@@ -7429,6 +7908,11 @@ mod tests {
         assert!(gone.starts_with("HTTP/1.1 204 No Content\r\n"));
         assert!(gone.contains("Cache-Control: no-store\r\n"));
         assert!(gone.contains("Content-Length: 0\r\n"));
+        let deferred = format_accepted_response();
+        assert!(deferred.starts_with("HTTP/1.1 202 Accepted\r\n"));
+        assert!(deferred.contains("Cache-Control: no-store\r\n"));
+        assert!(deferred.contains("Content-Length: 0\r\n"));
+        assert!(deferred.contains(CORS_HEADERS));
         for h in [
             "x-perence-cache-write",
             "x-perence-final-turn",
@@ -7685,9 +8169,7 @@ mod tests {
 
     #[test]
     fn track_g_delete_run_shreds_blind_run_evicts_checkpoints_and_answers_204_no_store() {
-        use super::protocol::{
-            RunTombstones, VisionHashIndex, delete_run_caches_now, format_no_content_response,
-        };
+        use super::protocol::{VisionHashIndex, delete_run_caches_now, format_no_content_response};
         use crate::gpu_engine::{
             BlindPrefix, CheckpointEviction, EngineBlindCache, EngineSessionCaches,
         };
@@ -7709,7 +8191,8 @@ mod tests {
             )
             .expect("caches"),
         ));
-        let blind = EngineBlindCache::new(1 << 20, 7);
+        let fence = sessions.lock().unwrap().run_fence();
+        let blind = EngineBlindCache::new(1 << 20, 7, Arc::clone(&fence));
         let tokens: Vec<i32> = (0..8).collect();
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         sessions
@@ -7725,7 +8208,6 @@ mod tests {
         blind
             .seal_checkpoint(&key, &contract, None, prefix, b"sealed", now_unix)
             .expect("seal");
-        let tombstones = RwLock::new(RunTombstones::default());
         let vision = RwLock::new(VisionHashIndex::default());
         let handles = sessions.lock().unwrap().run_scoped_handles();
         let now = Instant::now();
@@ -7738,14 +8220,17 @@ mod tests {
         );
 
         let (deletion, vision_dropped) =
-            delete_run_caches_now(&tombstones, &vision, &blind, (&sessions, &handles), "acme", "run-9", now);
+            delete_run_caches_now(&fence, &vision, &blind, (&sessions, &handles), "acme", "run-9", now);
         assert!(deletion.blind_erased);
         assert!(matches!(deletion.checkpoints, CheckpointEviction::Evicted(1)));
         assert_eq!(vision_dropped, 1);
         let stats = blind.stats();
         assert_eq!((stats.active_runs, stats.bytes, stats.deletes), (0, 0, 1));
         assert_eq!(sessions.lock().unwrap().checkpoint_count(), 0);
-        assert!(tombstones.read().unwrap().contains("acme", "run-9", now));
+        assert_eq!(
+            fence.admit("acme", "run-9", now),
+            qwen4_cache::RunAdmission::Deleted
+        );
         assert!(
             blind
                 .open_checkpoint(&key, &contract, None, prefix, now_unix)

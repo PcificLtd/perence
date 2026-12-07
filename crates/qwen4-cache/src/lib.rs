@@ -5,6 +5,7 @@ pub mod ephemeral_blind_cache;
 pub mod kv_pool;
 pub mod paged_slot_pool;
 pub mod radix;
+pub mod run_fence;
 pub mod session_patterns;
 pub mod ssd_vault;
 pub mod ssm_pool;
@@ -18,6 +19,7 @@ pub use ephemeral_blind_cache::{
     MemoryProtectionMode, MemoryProtectionStatus, ObjectKind, OpenRequest, RunBinding, SealOutcome,
     SealRequest, protect_secret_region,
 };
+pub use run_fence::{RunAdmission, RunDeletionFence, RunGeneration};
 pub use ssd_vault::SsdPrefixVault;
 pub use state_snapshot::{
     DEFAULT_MAX_HOST_BYTES, FrozenToolState, FrozenToolStateInput, HEADER_BOUNDARY_BYTES,

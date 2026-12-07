@@ -3186,6 +3186,11 @@ pub struct RequestContract {
     /// How long this request's prefix may stay cached; always `0` under ZDR.
     pub cache_ttl_secs: u64,
     pub schema_hints: Option<SchemaHints>,
+    /// Deletion-fence ticket the server took when it admitted the request. Every commit of
+    /// run-keyed state the request leaves behind (a queued checkpoint save, a blind seal, a
+    /// vision-index entry) presents it, so a run deleted meanwhile is never recreated.
+    #[serde(skip)]
+    pub run_generation: qwen4_cache::RunGeneration,
 }
 
 impl RequestContract {
@@ -3228,6 +3233,7 @@ impl RequestContract {
             zdr,
             cache_ttl_secs,
             schema_hints: fields.root.and_then(|r| extract_schema_hints(r, ext)),
+            run_generation: qwen4_cache::RunGeneration::default(),
         })
     }
 

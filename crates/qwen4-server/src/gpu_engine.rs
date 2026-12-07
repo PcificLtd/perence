@@ -1363,8 +1363,9 @@ pub fn plan_concurrent_slot_capacity_with_limits(
 // Wave 1B-2a: concurrent speculative pool (multi-slot DFlash2 draft + batched verify).
 // ============================================================================================
 
-/// Most slots that run speculative decode together (`B_max = 32 x 12 = 384` verify rows).
-pub const MAX_CONCURRENT_SPEC_SLOTS: usize = 32;
+/// Most slots that run speculative decode together (matches `MAX_CONCURRENT_SLOTS = 64` so
+/// high-VRAM GPUs like GB10 128 GiB and RTX PRO 6000 96 GiB never lock out `C = 33..=64`).
+pub const MAX_CONCURRENT_SPEC_SLOTS: usize = qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
 /// KV pages the card must still hold after the speculative pool is reserved.
 pub const CONCURRENT_SPEC_MIN_KV_PAGES: usize = 4096;
 /// Extra free VRAM kept on top of [`CONCURRENT_SPEC_MIN_KV_PAGES`] before the pool is reserved.
@@ -1454,7 +1455,11 @@ impl ConcurrentSpecLayout {
     /// partials straight from the tensor cores).
     pub fn with_lmhead(spec_slots: usize, vocab_size: usize, fused_lmhead: bool) -> Self {
         let s = spec_slots.min(MAX_CONCURRENT_SPEC_SLOTS);
-        let b = (s * CONCURRENT_SPEC_MAX_K).min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
+        // Keep verify rows capped at 384 while ensuring DFlash2 draft (`s * 8` rows) fits for all
+        // `s <= 64` (`s = 32` stays at 384 bytes-for-bytes; `s = 64` uses 512 draft rows).
+        let b = (s * CONCURRENT_SPEC_MAX_K)
+            .min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
+            .max(s * CONCURRENT_SPEC_K);
         let gdn = CONCURRENT_GDN_LAYERS;
         let control = s * 4 * 4 // slot ids, base pos, ctx_from, anchors
             + b * 4 // tokens
@@ -1891,31 +1896,41 @@ pub fn plan_concurrent_pool_with_spec(
     target_kv_pages: usize,
     spec: Option<SpecLmHead>,
 ) -> Option<(SlotCapacityPlan, Option<ConcurrentSpecPlan>)> {
-    let spec_slots = max_slots
+    let max_spec = max_slots
         .clamp(2, qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
         .min(MAX_CONCURRENT_SPEC_SLOTS);
-    if let Some(SpecLmHead { vocab_size, fused: fused_lmhead }) = spec
-        && concurrent_spec_pool_fits(free_vram_bytes, kv_dtype, spec_slots, vocab_size, fused_lmhead)
-    {
-        let reserved = concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead);
-        let effective_kv_cap = target_kv_pages.max(DYNAMIC_SPEC_KV_PAGE_CAP);
-        if let Some(plan) = plan_concurrent_slot_capacity_with_limits(
-            free_vram_bytes - reserved,
-            kv_dtype,
-            ssm_slot_bytes,
-            max_slots,
-            effective_kv_cap,
-        )
-        .filter(|p| p.kv_pages >= CONCURRENT_SPEC_MIN_KV_PAGES)
-        {
-            let spec_slots = spec_slots.min(plan.slots);
-            return Some((
-                plan,
-                Some(ConcurrentSpecPlan {
-                    spec_slots,
-                    spec_bytes: concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead),
-                }),
-            ));
+    if let Some(SpecLmHead { vocab_size, fused: fused_lmhead }) = spec {
+        let mut candidates = Vec::with_capacity(3);
+        candidates.push(max_spec);
+        if max_spec > 32 {
+            candidates.push(32);
+        }
+        if max_spec > 16 {
+            candidates.push(16);
+        }
+        for spec_slots in candidates {
+            if concurrent_spec_pool_fits(free_vram_bytes, kv_dtype, spec_slots, vocab_size, fused_lmhead) {
+                let reserved = concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead);
+                let effective_kv_cap = target_kv_pages.max(DYNAMIC_SPEC_KV_PAGE_CAP);
+                if let Some(plan) = plan_concurrent_slot_capacity_with_limits(
+                    free_vram_bytes - reserved,
+                    kv_dtype,
+                    ssm_slot_bytes,
+                    max_slots,
+                    effective_kv_cap,
+                )
+                .filter(|p| p.kv_pages >= CONCURRENT_SPEC_MIN_KV_PAGES)
+                {
+                    let spec_slots = spec_slots.min(plan.slots);
+                    return Some((
+                        plan,
+                        Some(ConcurrentSpecPlan {
+                            spec_slots,
+                            spec_bytes: concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead),
+                        }),
+                    ));
+                }
+            }
         }
     }
     plan_concurrent_slot_capacity_with_limits(
@@ -2578,12 +2593,62 @@ pub(crate) fn partition_concurrent_spec_slots(
             Err(veto) => part.plain_vetoes.push((i, veto)),
         }
     }
-    // Concurrent verify requires at least 2 slots (a lone slot uses single-stream promotion or plain).
-    if part.spec_indices.len() == 1 {
-        let lone = part.spec_indices.pop().expect("len == 1");
-        part.plain_vetoes.push((lone, SpecRowVeto::BatchBounds));
-    }
     part
+}
+
+/// Memory-bounds-only check for running `rows` in ONE unified speculative forward pass of width
+/// `k` (`1..=spec_slots`, `c * k <= max_rows`, every slot inside `spec_slots` with KV pages and
+/// context room for `k` rows). Per-slot sampling penalties, low acceptance, or partial/missing
+/// DFlash2 rings do NOT fail this check: those slots ride in the same forward pass with
+/// `slot_draft_lens[c] = 0` (`k_i = 1`), preventing single-slot batch poisoning.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn can_run_concurrent_spec_memory_bounds(
+    spec_slots: Option<usize>,
+    max_seq_len: usize,
+    max_rows: usize,
+    rows: &[ConcurrentSpecRowView<'_>],
+    k: usize,
+) -> bool {
+    let Some(spec_slots) = spec_slots else {
+        return false;
+    };
+    let c = rows.len();
+    k >= 2
+        && (1..=spec_slots).contains(&c)
+        && c * k <= max_rows
+        && rows.iter().all(|r| {
+            let Some(pos) = r.kv_len.checked_sub(1) else {
+                return false;
+            };
+            r.slot < spec_slots && pos + k < max_seq_len && r.reserved_kv_rows >= pos + k
+        })
+}
+
+/// Per-slot confidence/EMA draft budget (`0..=max_drafts`): scales DFlash2 probabilistic drafts
+/// smoothly to the slot's observed acceptance EMA once warmed up (`rounds >= 3`), while always
+/// giving deterministic Stage A grammar/suffix bursts (`burst_len`) full room up to `max_drafts`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn allocate_per_slot_draft_cap(
+    ema_emit: f32,
+    rounds: u32,
+    burst_len: usize,
+    max_drafts: usize,
+) -> usize {
+    if max_drafts == 0 {
+        return 0;
+    }
+    let prob_cap = if rounds < 3 {
+        max_drafts
+    } else if ema_emit < 1.5 {
+        1
+    } else if ema_emit < 2.2 {
+        2
+    } else if ema_emit < 3.2 {
+        3
+    } else {
+        (ema_emit.ceil().max(1.0) as usize) + 1
+    };
+    prob_cap.max(burst_len).min(max_drafts)
 }
 
 /// Adaptive verify width selector (discrete default: `K = 8` for `C >= 8`, `K = 16` for `C < 8`).
@@ -2729,10 +2794,11 @@ pub(crate) fn can_run_concurrent_spec(
 /// `K = 12`.
 pub fn widest_concurrent_spec_k(c: usize, max_rows: usize) -> usize {
     let rows = max_rows.min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
-    [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
+    let c = c.max(1);
+    [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, CONCURRENT_SPEC_K, 6, 4, 2]
         .into_iter()
         .find(|&k| c * k <= rows)
-        .unwrap_or(CONCURRENT_SPEC_K)
+        .unwrap_or(1)
 }
 
 /// Verify rows per slot of one hybrid round, from each slot's real draft count `lens` (after
@@ -2742,10 +2808,10 @@ pub fn widest_concurrent_spec_k(c: usize, max_rows: usize) -> usize {
 /// KV pages and context room for (see [`can_run_concurrent_spec`]). Slots with fewer drafts than
 /// `K - 1` stop at their own count through `slot_draft_lens`.
 pub fn select_hybrid_spec_k(lens: &[usize], max_rows: usize, c: usize, k_fit: usize) -> usize {
-    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(CONCURRENT_SPEC_K));
+    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(2));
     let c = c.min(lens.len());
     if c == 0 {
-        return CONCURRENT_SPEC_K;
+        return widest.min(CONCURRENT_SPEC_K);
     }
     let mut sorted = lens[..c].to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
@@ -5593,10 +5659,12 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
 ) -> Option<ConcurrentJob> {
     use qwen4_cache::paged_slot_pool::SlotPoolError;
     if job.is_cancelled() {
-        let mut summary = GenerateSummary::default();
-        summary.prompt_tokens = job.input.prompt_tokens.len();
-        summary.finish_reason = "stop";
-        summary.queue_wait_us = job.queue_wait_us();
+        let summary = GenerateSummary {
+            prompt_tokens: job.input.prompt_tokens.len(),
+            finish_reason: "stop",
+            queue_wait_us: job.queue_wait_us(),
+            ..GenerateSummary::default()
+        };
         (job.on_done)(Ok(summary));
         return None;
     }
@@ -5895,54 +5963,79 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
                 sampling: &ls.job.input.sampling,
             })
             .collect();
-        let part = backend.partition_spec_rows(&kv_rows, CONCURRENT_SPEC_K);
-        // Never pay for TWO 40-layer forward passes in one tick solely because some slots are
-        // in `LowAcceptance` cooldown: if at least half of the otherwise-eligible slots are in
-        // `LowAcceptance`, run ONE single plain pass over all of them; otherwise keep them
-        // inside the single speculative pass (marginal cost near zero vs a second 40-layer pass).
+        let probe_k = widest_concurrent_spec_k(kv_ready_slots.len(), ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
+            .clamp(2, CONCURRENT_SPEC_K);
+        let part = backend.partition_spec_rows(&kv_rows, probe_k);
+        // Separate true memory-bounds vetoes (which cannot write K verify rows into KV/alt-SSM)
+        // from per-slot draft vetoes (LowAcceptance, Sampling, RingCoverage). Soft-vetoed slots
+        // ride inside the SAME unified 40-layer speculative pass with `slot_draft_lens[c] = 0`
+        // (`k_i = 1`) instead of poisoning the rest of the batch onto plain decode or paying for
+        // two 40-layer forward passes.
         let mut low_acc_slots = Vec::new();
+        let mut per_slot_anchor_slots = Vec::new();
         let mut hard_plain_slots = Vec::new();
         for (idx, veto) in part.plain_vetoes {
-            if veto == SpecRowVeto::LowAcceptance {
-                low_acc_slots.push(kv_ready_slots[idx]);
-            } else {
-                hard_plain_slots.push(kv_ready_slots[idx]);
+            match veto {
+                SpecRowVeto::LowAcceptance => low_acc_slots.push(kv_ready_slots[idx]),
+                SpecRowVeto::Sampling | SpecRowVeto::RingCoverage => {
+                    per_slot_anchor_slots.push(kv_ready_slots[idx]);
+                }
+                SpecRowVeto::NoPool
+                | SpecRowVeto::BatchBounds
+                | SpecRowVeto::RowCap
+                | SpecRowVeto::SeqLimit
+                | SpecRowVeto::KvPages => {
+                    hard_plain_slots.push(kv_ready_slots[idx]);
+                }
             }
         }
         if has_kv_veto || !hard_plain_slots.is_empty() {
-            // Never split a tick into TWO 40-layer forward passes when any slot has a hard plain
-            // veto (e.g., RingCoverage, Sampling, BatchBounds) or a KV-page reserve_ahead veto:
-            // route every ready slot into one unified plain pass without flipping
-            // `sched.last_tick_was_spec`, and mark spec-eligible slots as forced-plain so their
-            // per-slot trackers preserve Schmitt stay-band hysteresis and do not count unprobed
-            // plain ticks while `low_acc_slots` continue counting down cooldown normally.
+            // True memory-bounds veto: fold every ready slot into one unified plain pass without
+            // flipping `sched.last_tick_was_spec`, and mark spec-eligible slots as forced-plain
+            // so their per-slot trackers preserve Schmitt stay-band hysteresis.
             for idx in part.spec_indices {
                 let slot = kv_ready_slots[idx];
                 forced_plain_slots.push(slot);
                 plain_slots.push(slot);
             }
             plain_slots.extend(low_acc_slots);
+            plain_slots.extend(per_slot_anchor_slots);
             plain_slots.extend(hard_plain_slots);
             plain_slots.sort_unstable();
-        } else {
-            let spec_mode = choose_tick_spec_mode(
-                part.spec_indices.len(),
-                low_acc_slots.len(),
-                sched.last_tick_was_spec,
-            );
-            if part.spec_indices.len() + low_acc_slots.len() > 0 {
-                sched.last_tick_was_spec = spec_mode;
+        } else if part.spec_indices.is_empty() {
+            // No slot wants to draft (all penalized, missing-ring, or low-acceptance): run one
+            // unified plain pass.
+            if !low_acc_slots.is_empty() {
+                sched.last_tick_was_spec = false;
             }
+            plain_slots.extend(low_acc_slots);
+            plain_slots.extend(per_slot_anchor_slots);
+            plain_slots.sort_unstable();
+        } else {
+            let spec_mode = if low_acc_slots.is_empty() {
+                true
+            } else {
+                choose_tick_spec_mode(
+                    part.spec_indices.len(),
+                    low_acc_slots.len(),
+                    sched.last_tick_was_spec,
+                )
+            };
+            sched.last_tick_was_spec = spec_mode;
             if !spec_mode {
                 for idx in part.spec_indices {
                     plain_slots.push(kv_ready_slots[idx]);
                 }
                 plain_slots.extend(low_acc_slots);
+                plain_slots.extend(per_slot_anchor_slots);
+                plain_slots.sort_unstable();
             } else {
                 for idx in part.spec_indices {
                     spec_slots.push(kv_ready_slots[idx]);
                 }
                 spec_slots.extend(low_acc_slots);
+                spec_slots.extend(per_slot_anchor_slots);
+                spec_slots.sort_unstable();
             }
         }
     } else if !has_kv_veto {
@@ -6242,10 +6335,12 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
                 retire_single_stream_copy(backend, zdr);
                 release_concurrent_slot(backend, sched, bg.slot, zdr);
-                let mut summary = GenerateSummary::default();
-                summary.prompt_tokens = bg.job.input.prompt_tokens.len();
-                summary.finish_reason = "stop";
-                summary.queue_wait_us = bg.job.queue_wait_us();
+                let summary = GenerateSummary {
+                    prompt_tokens: bg.job.input.prompt_tokens.len(),
+                    finish_reason: "stop",
+                    queue_wait_us: bg.job.queue_wait_us(),
+                    ..GenerateSummary::default()
+                };
                 (bg.job.on_done)(Ok(summary));
                 interactive_blocked = false;
             } else {
@@ -6329,10 +6424,12 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             while i < pending.len() {
                 if pending[i].is_cancelled() {
                     if let Some(job) = pending.remove(i) {
-                        let mut summary = GenerateSummary::default();
-                        summary.prompt_tokens = job.input.prompt_tokens.len();
-                        summary.finish_reason = "stop";
-                        summary.queue_wait_us = job.queue_wait_us();
+                        let summary = GenerateSummary {
+                            prompt_tokens: job.input.prompt_tokens.len(),
+                            finish_reason: "stop",
+                            queue_wait_us: job.queue_wait_us(),
+                            ..GenerateSummary::default()
+                        };
                         (job.on_done)(Ok(summary));
                     }
                 } else {
@@ -15228,7 +15325,8 @@ mod cuda_engine {
         V31_MOE_DOWN_W4A16, V31_MOE_GATE_UP_M64, V31_MOE_GATE_UP_W4A16, V31_MOE_PLAN_M64,
         V31_NVFP4_GEMV_B16,
         ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, StaticPrefixStateCache,
-        auto_system_prefix_tokens, can_run_concurrent_spec, concurrent_spec_ingest_rows,
+        allocate_per_slot_draft_cap, auto_system_prefix_tokens, can_run_concurrent_spec,
+        can_run_concurrent_spec_memory_bounds, concurrent_spec_ingest_rows,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
         sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
@@ -30884,10 +30982,11 @@ mod cuda_engine {
                 }
             });
             self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                crate::json_grammar::JsonGrammarState::new(
-                    (**schema).clone(),
+                self.engine.new_grammar_state(
+                    schema,
                     start_in_think,
-                    self.engine.tokenizer.think_close_id(),
+                    job.ext.tenant.as_deref(),
+                    job.zdr(),
                 )
             });
             self.install_slot_draft_state(slot, job);
@@ -31003,10 +31102,11 @@ mod cuda_engine {
                 }
             });
             self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                crate::json_grammar::JsonGrammarState::new(
-                    (**schema).clone(),
+                self.engine.new_grammar_state(
+                    schema,
                     start_in_think,
-                    self.engine.tokenizer.think_close_id(),
+                    job.ext.tenant.as_deref(),
+                    job.zdr(),
                 )
             });
             self.install_slot_draft_state(slot, job);
@@ -31194,12 +31294,13 @@ mod cuda_engine {
                 .pool
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
-            if self.engine.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_K) {
+            if self.engine.can_run_concurrent_spec_memory_bounds_rows(pool, rows, 2) {
                 let res = self.engine.decode_concurrent_spec_step(
                     pool,
                     rows,
                     &mut self.slot_drafts,
                     &self.slot_grammars,
+                    &mut self.samplers,
                 );
                 if let Ok(ref emitted) = res {
                     let tot: usize = emitted.iter().map(Vec::len).sum();
@@ -35183,15 +35284,61 @@ mod cuda_engine {
                         part.plain_vetoes.push((idx, SpecRowVeto::LowAcceptance));
                     }
                 }
-                if kept.len() == 1 {
-                    let lone = kept.pop().expect("len == 1");
-                    part.plain_vetoes.push((lone, SpecRowVeto::BatchBounds));
-                }
                 part.spec_indices = kept;
             }
             self.ecu_telemetry
                 .record_plan_ns(t_plan.elapsed().as_nanos() as u64);
             part
+        }
+
+        /// Memory-bounds admission check for per-slot speculative decode: returns `true` when the
+        /// speculative pool, DFlash2, V25 kernels, and NVFP4 `lm_head` are ready, V31 partial-ring
+        /// attention is loaded whenever any slot lacks a full ring, and every row fits `k` rows of
+        /// KV/context/pool memory (per-slot sampling penalties, low acceptance, or empty rings ride
+        /// inside the same pass at `slot_draft_lens[c] = 0`).
+        fn can_run_concurrent_spec_memory_bounds_rows(
+            &self,
+            pool: &ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+            k: usize,
+        ) -> bool {
+            let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+                && self.kernels.dflash2_kernels().is_some()
+                && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
+                && self.kernels.v25_loaded().iter().all(|&ok| ok)
+                && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+            let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+            let views: Vec<ConcurrentSpecRowView<'_>> = rows
+                .iter()
+                .map(|r| ConcurrentSpecRowView {
+                    slot: r.slot,
+                    kv_len: r.kv_len,
+                    reserved_kv_rows: r.page_table.len()
+                        * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS,
+                    coverage: spec
+                        .and_then(|sp| sp.dflash2_coverage.get(r.slot).copied())
+                        .unwrap_or_default(),
+                    sampling: r.sampling,
+                })
+                .collect();
+            if !allow_partial
+                && views.iter().any(|r| {
+                    r.kv_len
+                        .checked_sub(1)
+                        .is_none_or(|pos| !r.coverage.is_valid(DFLASH2_SLIDING_WINDOW, pos))
+                })
+            {
+                return false;
+            }
+            let max_rows = spec.map_or(self.scratch.max_b, |sp| self.scratch.max_b.min(sp.b_max));
+            can_run_concurrent_spec_memory_bounds(
+                spec.map(|sp| sp.spec_slots),
+                self.config.max_seq_len,
+                max_rows,
+                &views,
+                k,
+            )
         }
 
         /// `true` when `rows` can run one concurrent speculative round: the speculative pool,
@@ -36134,9 +36281,10 @@ mod cuda_engine {
             rows: &[DecodeRow<'_>],
             slot_drafts: &mut [Option<SlotDraftState>],
             slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+            samplers: &mut [Option<TokenSampler>],
         ) -> Result<Vec<Vec<i32>>> {
             // DFlash2 drafts 7 tokens per slot (block rows at stride 8); the verify runs `k`
-            // rows per slot, 8, 12 or 16 (see `select_hybrid_spec_k`).
+            // rows per slot (`2..=16`), with per-slot draft counts `0..=k-1` via `slot_draft_lens`.
             const K: usize = CONCURRENT_SPEC_K;
             const D: usize = K - 1;
             let c = rows.len();
@@ -36150,16 +36298,60 @@ mod cuda_engine {
             self.release_single_stream_l2_persist();
             let t_round_total = Instant::now();
             let t_draft = Instant::now();
-            // Widest K every slot has KV pages and context room for.
-            let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
+            // Widest K every slot has KV pages, context room, and verify scratch for.
+            let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, K, 6, 4, 2]
                 .into_iter()
-                .find(|&k| self.can_run_concurrent_spec_rows(pool, rows, k))
-                .unwrap_or(K);
+                .find(|&k| self.can_run_concurrent_spec_memory_bounds_rows(pool, rows, k))
+                .unwrap_or(2);
             let max_rows = match pool.spec.as_ref() {
                 Some(spec) => self.scratch.max_b.min(spec.b_max),
                 None => bail!("concurrent speculative step without a speculative pool"),
             };
-            let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit) - 1;
+            let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit).saturating_sub(1);
+            // Per-slot speculation mode: penalized slots (`!can_use_gpu_stochastic_sampling`),
+            // uninitialized-ring slots, and cooldown slots ride inside this SAME 40-layer pass
+            // at `slot_draft_lens[ci] = 0` (`k_i = 1`), with penalized slots resampled on host
+            // from `scratch.x_in[ci * k]` so they never poison healthy slots in the batch.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum PerSlotMode {
+                SpecDraft,
+                HostPenaltyAnchor,
+                MissingRingAnchor,
+                LowAccAnchor,
+            }
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+            let row_modes: Vec<PerSlotMode> = rows
+                .iter()
+                .map(|r| {
+                    if !can_use_gpu_stochastic_sampling(r.sampling, true) {
+                        return PerSlotMode::HostPenaltyAnchor;
+                    }
+                    let pos = r.kv_len.saturating_sub(1);
+                    let ring_ok = pool
+                        .spec
+                        .as_ref()
+                        .and_then(|sp| sp.dflash2_coverage.get(r.slot))
+                        .is_some_and(|cov| {
+                            if allow_partial {
+                                cov.is_partial_valid(pos)
+                            } else {
+                                cov.is_valid(DFLASH2_SLIDING_WINDOW, pos)
+                            }
+                        });
+                    if !ring_ok {
+                        return PerSlotMode::MissingRingAnchor;
+                    }
+                    let in_cooldown = pool
+                        .spec
+                        .as_ref()
+                        .and_then(|sp| sp.slot_spec_trackers.get(r.slot))
+                        .is_some_and(|tr| tr.cooldown > 0);
+                    if in_cooldown {
+                        return PerSlotMode::LowAccAnchor;
+                    }
+                    PerSlotMode::SpecDraft
+                })
+                .collect();
             // Stage A: every slot's deterministic burst (hard grammar forced span, then legacy
             // lookahead literal, then suffix tokens).
             let now_pat = Instant::now();
@@ -36269,7 +36461,13 @@ mod cuda_engine {
             // verify at `s + 1`, and the slot's counter advances by 2 every round.
             let mut sample_f32 = vec![0f32; 2 * spec_slots * 3];
             let mut rng_u32 = vec![0u32; 2 * spec_slots * 4];
+            let safe_greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
             for (row, r) in rows.iter().enumerate() {
+                let effective_sampling = if row_modes[row] == PerSlotMode::HostPenaltyAnchor {
+                    &safe_greedy
+                } else {
+                    r.sampling
+                };
                 let (seed, step) = spec.rng[r.slot].get_or_insert_with(|| {
                     let seed = if r.sampling.seed != 0 {
                         r.sampling.seed
@@ -36279,7 +36477,7 @@ mod cuda_engine {
                     (seed, 0)
                 });
                 for (half, philox) in [*step, step.wrapping_add(1)].into_iter().enumerate() {
-                    let (f, u) = pack_gpu_sample_ctrl(r.sampling, *seed, philox);
+                    let (f, u) = pack_gpu_sample_ctrl(effective_sampling, *seed, philox);
                     let fo = (half * spec_slots + row) * 3;
                     let uo = (half * spec_slots + row) * 4;
                     sample_f32[fo..fo + 3].copy_from_slice(&f);
@@ -36297,11 +36495,19 @@ mod cuda_engine {
             let ctx_from: Vec<i32> = slots
                 .iter()
                 .zip(&base_pos)
-                .map(|(&s, &p)| {
-                    spec.dflash2_coverage
-                        .get(s)
-                        .map_or(0, |cov| cov.ctx_from(DFLASH2_SLIDING_WINDOW, p.max(0) as usize))
-                        as i32
+                .enumerate()
+                .map(|(ci, (&s, &p))| {
+                    if row_modes[ci] == PerSlotMode::MissingRingAnchor {
+                        // Clamp context start to `base_pos` so V31 partial-ring attention never
+                        // reads uninitialized ring positions while this slot rides at k_i = 1.
+                        p.max(0)
+                    } else {
+                        spec.dflash2_coverage
+                            .get(s)
+                            .map_or(p.max(0), |cov| {
+                                cov.ctx_from(DFLASH2_SLIDING_WINDOW, p.max(0) as usize) as i32
+                            })
+                    }
                 })
                 .collect();
             let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -36357,13 +36563,50 @@ mod cuda_engine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             });
             let session_patterns_ref2 = session_patterns_guard2.as_deref();
+            let slot_tracker_stats: Vec<(f32, u32)> = rows
+                .iter()
+                .map(|r| {
+                    spec.slot_spec_trackers
+                        .get(r.slot)
+                        .map_or((4.0, 0), |tr| (tr.ema_emit, tr.rounds))
+                })
+                .collect();
             let plans: Vec<HybridSlotDraft> = rows
                 .iter()
                 .enumerate()
                 .map(|(ci, r)| {
+                    match row_modes[ci] {
+                        PerSlotMode::HostPenaltyAnchor | PerSlotMode::MissingRingAnchor => {
+                            return HybridSlotDraft::default();
+                        }
+                        PerSlotMode::LowAccAnchor => {
+                            // Low-acceptance slot rides at k_i = 1 unless it has a deterministic
+                            // Stage A grammar/suffix burst (near-100% acceptance).
+                            if bursts[ci].tokens.is_empty() {
+                                return HybridSlotDraft::default();
+                            }
+                            let mut b = bursts[ci].clone();
+                            b.tokens.truncate(cap);
+                            let n = b.tokens.len();
+                            return HybridSlotDraft {
+                                drafts: b.tokens,
+                                dirac_from: 0,
+                                grammar: b.grammar.min(n),
+                                suffix: n.saturating_sub(b.grammar.min(n)),
+                            };
+                        }
+                        PerSlotMode::SpecDraft => {}
+                    }
+                    let (ema_emit, rounds) = slot_tracker_stats[ci];
+                    let slot_cap = allocate_per_slot_draft_cap(
+                        ema_emit,
+                        rounds,
+                        bursts[ci].tokens.len(),
+                        cap,
+                    );
                     let dflash2 = dflash2_drafts.as_ref().map(|d| &d[ci * D..(ci + 1) * D]);
                     let st = slot_drafts.get(r.slot).and_then(Option::as_ref);
-                    hybrid_slot_drafts(dflash2, &bursts[ci], cap, |base| match st {
+                    hybrid_slot_drafts(dflash2, &bursts[ci], slot_cap, |base| match st {
                         Some(st) => {
                             let text = format!("{}{}", st.committed_text, tok.decode(base));
                             let literal = st
@@ -36372,15 +36615,15 @@ mod cuda_engine {
                                 .unwrap_or_default();
                             let mut ext = base.to_vec();
                             let (grammar, _) =
-                                chain_grammar_and_suffix(&mut ext, &literal, st.matcher(), r.token, cap, false);
-                            if ext.len() < cap {
+                                chain_grammar_and_suffix(&mut ext, &literal, st.matcher(), r.token, slot_cap, false);
+                            if ext.len() < slot_cap {
                                 super::extend_drafts_with_v10_patterns(
                                     &mut ext,
                                     r.history,
                                     r.token,
                                     st,
                                     session_patterns_ref2,
-                                    (cap, grammar > 0),
+                                    (slot_cap, grammar > 0),
                                     now_pat,
                                 );
                             }
@@ -36764,6 +37007,64 @@ mod cuda_engine {
                 counts.push(n);
                 accepted.push((0..n).map(|j| word(rb, ci * k + j)).collect::<Vec<i32>>());
             }
+            // Exact host resampling for penalized / logit_bias / min_p+top_p slots riding at
+            // `slot_draft_lens[ci] = 0` (`k_i = 1`). Row `ci * k` already committed the exact
+            // anchor KV/SSM state (which depends only on the input token, not the sampled output),
+            // and `scratch.x_in[ci * k]` still holds its exact post-40-layer hidden state.
+            let x_f32_anchor = self.scratch.x_in.device_ptr();
+            for (ci, &mode) in row_modes.iter().enumerate() {
+                if mode != PerSlotMode::HostPenaltyAnchor {
+                    continue;
+                }
+                let x_row = ci * k;
+                {
+                    let ctx = self.dense_ctx();
+                    launch_dense(
+                        &ctx,
+                        &self.lm_head,
+                        x_f32_anchor + (x_row * HIDDEN_SIZE * 4) as u64,
+                        self.scratch.logits.device_ptr(),
+                        1,
+                    )?;
+                }
+                self.sync_and_read_logits(1)?;
+                let slot = slots[ci];
+                let sampler = samplers
+                    .get_mut(slot)
+                    .and_then(Option::as_mut);
+                let mut fallback_sampler = TokenSampler::new(rows[ci].sampling.seed);
+                let sampler_ref = sampler.unwrap_or(&mut fallback_sampler);
+                let grammar = slot_grammars.get(slot).and_then(Option::as_ref);
+                let exact_tok = match grammar {
+                    Some(g) if !g.is_in_thinking() => {
+                        let mask = g.build_token_mask(&self.grammar_vocab);
+                        sample_full_logits_row(
+                            sampler_ref,
+                            &mut self.host_logits[..VOCAB_SIZE],
+                            rows[ci].sampling,
+                            rows[ci].generated,
+                            Some(&mask),
+                        )
+                    }
+                    Some(g) => sample_thinking_non_eos_logits(
+                        sampler_ref,
+                        &mut self.host_logits[..VOCAB_SIZE],
+                        rows[ci].sampling,
+                        rows[ci].generated,
+                        &self.grammar_vocab.eos_ids,
+                        g.think_close_id(),
+                    ),
+                    None => sample_full_logits_row(
+                        sampler_ref,
+                        &mut self.host_logits[..VOCAB_SIZE],
+                        rows[ci].sampling,
+                        rows[ci].generated,
+                        None,
+                    ),
+                };
+                accepted[ci] = vec![exact_tok];
+                counts[ci] = 1;
+            }
             if !has_active_grammar {
                 // Unmasked verify guard: if a thinking-grammar slot's final (unconsumed) bonus or
                 // rejected-draft correction token happens to be EOS, resample that single row from
@@ -36836,13 +37137,18 @@ mod cuda_engine {
             let unified = self.hardware_profile.unified_memory;
             let fixed_threshold = self.sched_mode == crate::adaptive_ecu::SchedMode::Wave9;
             let live_breakeven = self.ecu_timers.online_breakeven_emit(c, k, &self.ecu_model);
-            for ((&slot, &pos), &n) in slots.iter().zip(&base_pos).zip(&counts) {
+            for (ci, ((&slot, &pos), &n)) in slots.iter().zip(&base_pos).zip(&counts).enumerate() {
                 spec.dflash2_coverage[slot].advance(pos as usize, n);
                 if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
-                    if fixed_threshold {
-                        tr.record_spec_round_for_hw(n, c, unified);
-                    } else {
-                        tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                    if slot_lens[ci] > 0 {
+                        if fixed_threshold {
+                            tr.record_spec_round_for_hw(n, c, unified);
+                        } else {
+                            tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                        }
+                    } else if row_modes[ci] == PerSlotMode::LowAccAnchor {
+                        // Low-acceptance slot rode at k_i = 1: count down cooldown so it re-probes.
+                        tr.record_plain_tick();
                     }
                 }
             }
@@ -54925,8 +55231,9 @@ mod tests {
         assert!(full > 32 * 40 * mib, "32 rings + 32 alt SSM banks");
         // `K = 12` verify rows (Wave 3C) grow the conv / replay history past 2 GiB.
         assert!(full < 2 * gib + gib / 4, "32-slot spec pool stays under 2.25 GiB, got {full}");
-        // Capped at 32 speculative slots.
-        assert_eq!(concurrent_spec_pool_bytes(64, vocab), full);
+        // Capped at MAX_CONCURRENT_SPEC_SLOTS (64) speculative slots.
+        let full64 = concurrent_spec_pool_bytes(64, vocab);
+        assert_eq!(concurrent_spec_pool_bytes(128, vocab), full64);
         assert_eq!(concurrent_spec_pool_bytes(0, vocab), 0);
 
         let fp8 = KvCacheDType::FP8E4M3;
@@ -62372,14 +62679,14 @@ mod tests {
                         spec_indices: vec![0, 1, 2, 3],
                         plain_vetoes: Vec::new(),
                     },
-                    // Tick B: 2 eligible, 1 LowAcceptance, 1 hard plain veto (RingCoverage).
+                    // Tick B: 2 eligible, 1 LowAcceptance, 1 true memory-bounds hard veto (SeqLimit).
                     // Must run ONE unified plain pass over all 4 slots (split_ticks == 0)
                     // without flipping last_tick_was_spec to false.
                     2 => ConcurrentSpecPartition {
                         spec_indices: vec![0, 1],
                         plain_vetoes: vec![
                             (2, SpecRowVeto::LowAcceptance),
-                            (3, SpecRowVeto::RingCoverage),
+                            (3, SpecRowVeto::SeqLimit),
                         ],
                     },
                     // Tick C: hard veto clears; 2/4 eligible (50%, inside 40%-60% stay band).
@@ -62768,7 +63075,7 @@ mod tests {
                 }
                 for (i, r) in rows.iter().enumerate() {
                     if i == 3 && hard_veto_now {
-                        part.plain_vetoes.push((i, SpecRowVeto::RingCoverage));
+                        part.plain_vetoes.push((i, SpecRowVeto::SeqLimit));
                         continue;
                     }
                     let allow = ecu_slot_allow_spec(
@@ -63172,5 +63479,186 @@ mod tests {
             ..SamplingParams::default()
         };
         assert!(!can_use_gpu_greedy_argmax(&bias, true));
+    }
+
+    #[test]
+    fn tdd_per_slot_speculation_no_batch_bounds_veto_and_c64_unlock() {
+        let gib = 1usize << 30;
+        let vocab = qwen4_core::VOCAB_SIZE;
+        // 1. High-VRAM 128 GiB GB10 unlocks all 64 speculative slots (eliminates C>32 lockout).
+        assert_eq!(MAX_CONCURRENT_SPEC_SLOTS, 64);
+        let defaults = vram_capacity_defaults(128 * gib);
+        let (plan, spec) = plan_concurrent_pool_with_spec(
+            90 * gib,
+            KvCacheDType::FP8E4M3,
+            CONCURRENT_SLOT_STATE_BYTES,
+            defaults.max_concurrent_slots,
+            defaults.target_concurrent_kv_pages,
+            Some(SpecLmHead { vocab_size: vocab, fused: true }),
+        )
+        .expect("128 GiB UMA fits 64-slot pool");
+        let spec = spec.expect("64 spec slots fit on 128 GiB UMA");
+        assert_eq!(plan.slots, 64);
+        assert_eq!(spec.spec_slots, 64);
+
+        // 2. A lone eligible slot next to a penalized slot must NOT get BatchBounds vetoed.
+        let greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+        let penalized = SamplingParams { repetition_penalty: 1.1, ..greedy.clone() };
+        let views = vec![
+            ConcurrentSpecRowView {
+                slot: 0,
+                kv_len: 100,
+                reserved_kv_rows: 128,
+                coverage: Dflash2Coverage { from: 0, end: 99 },
+                sampling: &greedy,
+            },
+            ConcurrentSpecRowView {
+                slot: 1,
+                kv_len: 100,
+                reserved_kv_rows: 128,
+                coverage: Dflash2Coverage { from: 0, end: 99 },
+                sampling: &penalized,
+            },
+        ];
+        let part = partition_concurrent_spec_slots(Some(64), 65536, 384, &views, 4, true);
+        assert_eq!(part.spec_indices, vec![0], "lone eligible slot must not be BatchBounds vetoed");
+        assert_eq!(part.plain_vetoes, vec![(1, SpecRowVeto::Sampling)]);
+
+        // 3. C=48 and C=64 must admit ALL slots with 0 BatchBounds / RowCap vetoes.
+        for c in [48usize, 64usize] {
+            let k = widest_concurrent_spec_k(c, 384).min(CONCURRENT_SPEC_K);
+            assert!(c * k <= 384 && k >= 4, "c={c} k={k}");
+            let views_c: Vec<_> = (0..c)
+                .map(|slot| ConcurrentSpecRowView {
+                    slot,
+                    kv_len: 100,
+                    reserved_kv_rows: 128,
+                    coverage: Dflash2Coverage { from: 0, end: 99 },
+                    sampling: &greedy,
+                })
+                .collect();
+            let part_c = partition_concurrent_spec_slots(Some(64), 65536, 384, &views_c, k, true);
+            assert_eq!(part_c.spec_indices.len(), c, "all {c} slots must enter spec");
+            assert!(part_c.plain_vetoes.is_empty(), "zero vetoes at c={c}: {:?}", part_c.plain_vetoes);
+        }
+
+        // 4. Confidence/EMA per-slot draft allocation scales smoothly and preserves deterministic bursts.
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 1, 0, 7), 7, "warmup gets full draft cap");
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 0, 7), 1, "low EMA trims probabilistic drafts to 1");
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 6, 7), 6, "deterministic burst overrides low EMA cap");
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 7), 2);
+        assert_eq!(allocate_per_slot_draft_cap(3.0, 5, 0, 7), 3);
+        assert_eq!(allocate_per_slot_draft_cap(4.5, 5, 0, 7), 6);
+
+        // 5. Memory-bounds admission admits penalized + missing-ring rows (riding at k_i = 1)
+        //    at C = 1..=64 while still rejecting true KV/seq/slot-bounds violations.
+        assert!(can_run_concurrent_spec_memory_bounds(Some(64), 65536, 384, &views, 4));
+        assert!(can_run_concurrent_spec_memory_bounds(Some(64), 65536, 384, &views[..1], 4));
+        assert!(!can_run_concurrent_spec_memory_bounds(Some(1), 65536, 384, &views, 4));
+    }
+
+    #[test]
+    fn tdd_per_slot_sampling_and_ring_vetoes_do_not_poison_batch_spec() {
+        struct MixedPerSlotBackend {
+            step: usize,
+            split_ticks: usize,
+            passes: Vec<(&'static str, Vec<usize>)>,
+        }
+        impl ConcurrentSlotBackend for MixedPerSlotBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn spec_lookahead(&self) -> usize {
+                4
+            }
+            fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], _k: usize) -> ConcurrentSpecPartition {
+                if rows.len() < 4 {
+                    return ConcurrentSpecPartition {
+                        spec_indices: (0..rows.len()).collect(),
+                        plain_vetoes: Vec::new(),
+                    };
+                }
+                self.step += 1;
+                match self.step {
+                    // 3 healthy slots + 1 penalized (Sampling) slot -> must stay in ONE unified spec pass!
+                    1 => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1, 2],
+                        plain_vetoes: vec![(3, SpecRowVeto::Sampling)],
+                    },
+                    // 2 healthy slots + 1 RingCoverage + 1 Sampling -> still ONE unified spec pass!
+                    2 => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1],
+                        plain_vetoes: vec![
+                            (2, SpecRowVeto::RingCoverage),
+                            (3, SpecRowVeto::Sampling),
+                        ],
+                    },
+                    // 1 healthy slot + 3 penalized slots -> lone eligible slot STILL speculates in ONE unified pass!
+                    _ => ConcurrentSpecPartition {
+                        spec_indices: vec![0],
+                        plain_vetoes: vec![
+                            (1, SpecRowVeto::Sampling),
+                            (2, SpecRowVeto::Sampling),
+                            (3, SpecRowVeto::Sampling),
+                        ],
+                    },
+                }
+            }
+            fn record_split_spec_tick(&mut self) {
+                self.split_ticks += 1;
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.passes.push(("plain", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![11; rows.len()])
+            }
+            fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+                self.passes.push(("spec", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![vec![12, 13]; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+
+        let log = Wave2cLogRef::default();
+        let mut backend = MixedPerSlotBackend { step: 0, split_ticks: 0, passes: Vec::new() };
+        let mut sched = wave2c_scheduler(4, 1024);
+        let jobs = (1..=4).map(|id| wave2c_job(id, 16, 10, None, None, &log)).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+
+        assert_eq!(backend.split_ticks, 0, "must stay in one unified pass (no split ticks)");
+        let full_passes: Vec<_> = backend
+            .passes
+            .iter()
+            .filter(|(_, slots)| slots.len() == 4)
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert!(full_passes.len() >= 3, "got {:?}", full_passes);
+        assert_eq!(
+            &full_passes[..3],
+            &["spec", "spec", "spec"],
+            "Sampling and RingCoverage vetoes on a subset of slots must NOT fold the batch to plain decode"
+        );
     }
 }

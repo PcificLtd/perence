@@ -365,6 +365,7 @@ pub struct ElasticVmmChunkPlan {
     pub total_chunks: usize,
     pub mapped_chunks: usize,
     pub min_resident_chunks: usize,
+    pub pinned_tail_chunks: usize,
 }
 
 impl ElasticVmmChunkPlan {
@@ -377,15 +378,38 @@ impl ElasticVmmChunkPlan {
             total_chunks,
             mapped_chunks: 0,
             min_resident_chunks,
+            pinned_tail_chunks: 0,
         }
     }
 
+    /// Reserves `elastic_bytes` rounded up to `granularity` for on-demand elastic KV pages PLUS
+    /// one permanently mapped tail chunk at `[total_chunks * gran .. (total_chunks + 1) * gran)`
+    /// for padded CUDA graph dummy KV pages (`dummy_kv_page_id`), keeping the tail disjoint from
+    /// elastic growth and idle reclamation.
+    pub fn new_with_pinned_tail(
+        elastic_bytes: usize,
+        granularity: usize,
+        min_resident_bytes: usize,
+    ) -> Self {
+        let mut plan = Self::new(elastic_bytes, granularity, min_resident_bytes);
+        plan.pinned_tail_chunks = 1;
+        plan
+    }
+
+    pub fn pinned_tail_byte_offset(&self) -> Option<usize> {
+        (self.pinned_tail_chunks > 0).then(|| self.total_chunks.saturating_mul(self.granularity))
+    }
+
     pub fn reserved_bytes(&self) -> usize {
-        self.total_chunks.saturating_mul(self.granularity)
+        self.total_chunks
+            .saturating_add(self.pinned_tail_chunks)
+            .saturating_mul(self.granularity)
     }
 
     pub fn mapped_bytes(&self) -> usize {
-        self.mapped_chunks.saturating_mul(self.granularity)
+        self.mapped_chunks
+            .saturating_add(self.pinned_tail_chunks)
+            .saturating_mul(self.granularity)
     }
 
     /// Returns the half-open chunk range `start..end` that must be newly mapped so `[0..needed_bytes)`
@@ -1471,6 +1495,7 @@ mod cuda_impl {
         va_base: CuDevicePtr,
         plan: ElasticVmmChunkPlan,
         handles: Vec<CuMemGenericAllocationHandle>,
+        pinned_tail_handle: Option<CuMemGenericAllocationHandle>,
     }
 
     // SAFETY: `ElasticVmmKvPool` uniquely owns its fixed VA reservation and chunk handles.
@@ -1610,6 +1635,17 @@ mod cuda_impl {
                         let chunk_va = self.va_base + (idx * gran) as u64;
                         if let Some(unmap_fn) = self.driver.cu_mem_unmap {
                             let _ = unmap_fn(chunk_va, gran);
+                        }
+                        if let Some(release_fn) = self.driver.cu_mem_release {
+                            let _ = release_fn(handle);
+                        }
+                    }
+                    if let (Some(tail_off), Some(handle)) =
+                        (self.plan.pinned_tail_byte_offset(), self.pinned_tail_handle.take())
+                    {
+                        let tail_va = self.va_base + tail_off as u64;
+                        if let Some(unmap_fn) = self.driver.cu_mem_unmap {
+                            let _ = unmap_fn(tail_va, gran);
                         }
                         if let Some(release_fn) = self.driver.cu_mem_release {
                             let _ = release_fn(handle);
@@ -3129,6 +3165,38 @@ mod cuda_impl {
             min_resident_bytes: usize,
             initial_mapped_bytes: usize,
         ) -> Result<ElasticVmmKvPool> {
+            self.alloc_elastic_vmm_kv_pool_inner(
+                total_bytes,
+                min_resident_bytes,
+                initial_mapped_bytes,
+                false,
+            )
+        }
+
+        /// Allocates an [`ElasticVmmKvPool`] with an extra permanently mapped 2 MiB tail chunk
+        /// at `plan.pinned_tail_byte_offset()` so padded CUDA graph dummy KV pages are always
+        /// writable without pinning the entire elastic KV range.
+        pub fn alloc_elastic_vmm_kv_pool_with_pinned_tail(
+            &self,
+            elastic_bytes: usize,
+            min_resident_bytes: usize,
+            initial_mapped_bytes: usize,
+        ) -> Result<ElasticVmmKvPool> {
+            self.alloc_elastic_vmm_kv_pool_inner(
+                elastic_bytes,
+                min_resident_bytes,
+                initial_mapped_bytes,
+                true,
+            )
+        }
+
+        fn alloc_elastic_vmm_kv_pool_inner(
+            &self,
+            elastic_bytes: usize,
+            min_resident_bytes: usize,
+            initial_mapped_bytes: usize,
+            pin_tail: bool,
+        ) -> Result<ElasticVmmKvPool> {
             self.make_current()?;
             let (Some(gran_fn), Some(reserve_fn)) = (
                 self.driver.cu_mem_get_allocation_granularity,
@@ -3157,7 +3225,11 @@ mod cuda_impl {
             check_cu("cuMemGetAllocationGranularity", unsafe {
                 gran_fn(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
             })?;
-            let plan = ElasticVmmChunkPlan::new(total_bytes, gran, min_resident_bytes);
+            let plan = if pin_tail {
+                ElasticVmmChunkPlan::new_with_pinned_tail(elastic_bytes, gran, min_resident_bytes)
+            } else {
+                ElasticVmmChunkPlan::new(elastic_bytes, gran, min_resident_bytes)
+            };
             let reserved = plan.reserved_bytes();
             let mut va_base: CuDevicePtr = 0;
             check_cu("cuMemAddressReserve", unsafe {
@@ -3170,7 +3242,52 @@ mod cuda_impl {
                 va_base,
                 plan,
                 handles: Vec::new(),
+                pinned_tail_handle: None,
             };
+            if let Some(tail_off) = pool.plan.pinned_tail_byte_offset() {
+                let (Some(create_fn), Some(map_fn), Some(access_fn), Some(release_fn)) = (
+                    self.driver.cu_mem_create,
+                    self.driver.cu_mem_map,
+                    self.driver.cu_mem_set_access,
+                    self.driver.cu_mem_release,
+                ) else {
+                    return Err(KernelError::CudaUnavailable(
+                        "CUDA VMM symbols unavailable for ElasticVmmKvPool pinned tail".into(),
+                    ));
+                };
+                let mut handle: CuMemGenericAllocationHandle = 0;
+                check_cu("cuMemCreate", unsafe {
+                    create_fn(&mut handle, pool.plan.granularity, &prop, 0)
+                })?;
+                let tail_va = pool.va_base + tail_off as u64;
+                if let Err(err) = check_cu("cuMemMap", unsafe {
+                    map_fn(tail_va, pool.plan.granularity, 0, handle, 0)
+                }) {
+                    unsafe {
+                        let _ = release_fn(handle);
+                    }
+                    return Err(err);
+                }
+                let access = CuMemAccessDesc {
+                    location: CuMemLocation {
+                        location_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                        id: self.device,
+                    },
+                    flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                };
+                if let Err(err) = check_cu("cuMemSetAccess", unsafe {
+                    access_fn(tail_va, pool.plan.granularity, &access, 1)
+                }) {
+                    unsafe {
+                        if let Some(unmap_fn) = self.driver.cu_mem_unmap {
+                            let _ = unmap_fn(tail_va, pool.plan.granularity);
+                        }
+                        let _ = release_fn(handle);
+                    }
+                    return Err(err);
+                }
+                pool.pinned_tail_handle = Some(handle);
+            }
             pool.ensure_mapped(initial_mapped_bytes)?;
             Ok(pool)
         }
@@ -4250,6 +4367,26 @@ mod tests {
         assert_eq!(plan.chunks_to_reclaim_above(0), Some(2..3));
         plan.mapped_chunks = 2;
         assert_eq!(plan.chunks_to_reclaim_above(0), None);
+    }
+
+    #[test]
+    fn elastic_vmm_chunk_plan_supports_disjoint_pinned_tail_chunk_for_dummy_kv_page() {
+        let mib = 1024 * 1024;
+        // 384 MiB elastic KV pool + 1 permanently pinned 2 MiB tail chunk for dummy_kv_page_id.
+        let mut plan = ElasticVmmChunkPlan::new_with_pinned_tail(384 * mib, 2 * mib, 8 * mib);
+        assert_eq!(plan.total_chunks, 192);
+        assert_eq!(plan.pinned_tail_chunks, 1);
+        assert_eq!(plan.reserved_bytes(), 386 * mib);
+        assert_eq!(plan.pinned_tail_byte_offset(), Some(384 * mib));
+        // Growing elastic pages to full 384 MiB maps chunks 0..192 and NEVER touches chunk 192.
+        assert_eq!(plan.chunks_to_map_for(384 * mib), Some(0..192));
+        plan.mapped_chunks = 192;
+        assert_eq!(plan.chunks_to_map_for(386 * mib), None);
+        // Reclaiming idle memory shrinks elastic chunks down to floor 4..192 and preserves tail.
+        assert_eq!(plan.chunks_to_reclaim_above(0), Some(4..192));
+        plan.mapped_chunks = 4;
+        assert_eq!(plan.pinned_tail_chunks, 1);
+        assert_eq!(plan.mapped_bytes(), 10 * mib);
     }
 
     #[test]

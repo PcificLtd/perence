@@ -643,6 +643,46 @@ pub fn should_use_gpu_ats_engram(
         && host_ram_bytes.is_some_and(|b| b >= ENGRAM_RETAIN_MIN_UMA_RAM_BYTES)
 }
 
+/// Opt-in gate for GPU-direct ATS Engram gather (`QWEN4_GPU_ATS_ENGRAM=1`).
+/// Defaults off because random 4 KiB file-backed `mmap` GPU ATS walks across 20.48 GiB stall
+/// GB10 for 4.33-46.47 ms per launch (`12.7%` of total GPU time) vs `<0.08 ms` for CPU
+/// `HotEngramFp8Cache` gather + `dequant_fp8_engram_to_f32`.
+pub fn gpu_ats_engram_enabled_from_env(env: Option<&str>) -> bool {
+    parse_default_off_env(env)
+}
+
+/// Whether a concurrent speculative slot should ride in `LowAccAnchor` cooldown (`slot_draft_lens = 0`).
+/// `AlwaysSpec` never overrides speculation with per-slot cooldown.
+#[inline]
+pub fn concurrent_spec_slot_in_cooldown(
+    sched_mode: crate::adaptive_ecu::SchedMode,
+    cooldown: u32,
+) -> bool {
+    sched_mode != crate::adaptive_ecu::SchedMode::AlwaysSpec && cooldown > 0
+}
+
+/// Uses V34 FP8 Tensor Core DFlash2 GEMM/SwiGLU only at high batch (`b >= 128`); at smaller
+/// batches (`b < 128`), V25 native BF16-act streaming FP8 GEMM is `3.03x` faster (`35.5 ms` vs
+/// `107.5 ms` on GB10) and avoids lossy dynamic FP8 activation quantization.
+#[inline]
+pub fn should_use_v34_dflash2_fp8_gemm(b: usize, has_kernel: bool) -> bool {
+    has_kernel && b >= 128
+}
+
+/// Uses V34 pack-4 paged verify attention only when `k_rows >= 8` (`quads >= 2`); at `K = 4`,
+/// V25 pack-2 launches `2x` more CTAs on GB10's 48 SMs and is `1.62x` faster (`0.249` vs `0.403 ms`).
+#[inline]
+pub fn should_use_v34_paged_verify_pack4(k_rows: i32, has_kernel: bool) -> bool {
+    has_kernel && k_rows >= 8
+}
+
+/// Column tiles (`gridDim.y`) for `gdn_replay_all30_multi_slot_v25_sm120`.
+/// Keeps 16 tiles (`2 KiB` SMEM, 8 CTAs/SM -> `642 us` on GB10 vs `965 us` at `gridDim.y = 8`).
+#[inline]
+pub const fn concurrent_gdn_replay_col_tiles() -> u32 {
+    16
+}
+
 #[cfg(target_os = "linux")]
 fn detect_host_ram_bytes() -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -21122,7 +21162,7 @@ mod cuda_engine {
     ) -> Result<()> {
         let (mut pw, mut ps, mut px, mut py) = (fp8.w(m), fp8.s(m), x, y);
         let (mut n_a, mut k_a, mut b_a, mut add) = (m.n as i32, m.k as i32, b as i32, 0i32);
-        if k.v34[V34_DFLASH2_GEMM_FP8_M16N8K32].is_some() {
+        if super::should_use_v34_dflash2_fp8_gemm(b, k.v34[V34_DFLASH2_GEMM_FP8_M16N8K32].is_some()) {
             return launch_v34(
                 k,
                 V34_DFLASH2_GEMM_FP8_M16N8K32,
@@ -23601,7 +23641,10 @@ mod cuda_engine {
                 )?;
                 return Ok(());
             }
-        } else if v.k >= 4 && ctx.k.v34[V34_PAGED_VERIFY_PACK4].is_some() {
+        } else if super::should_use_v34_paged_verify_pack4(
+            v.k,
+            ctx.k.v34[V34_PAGED_VERIFY_PACK4].is_some(),
+        ) {
             let quads = (v.k as u32).div_ceil(4);
             launch_v34(
                 ctx.k,
@@ -32713,12 +32756,13 @@ mod cuda_engine {
 
     /// Sub-allocated view inside a single 2 MiB `HostNumaVmmBuffer` metadata slab on GB10, or an
     /// owned `DeviceBuffer` fallback on discrete GPUs. Packs all per-step Stage-A control tables
-    /// into ONE 2 MiB TLB entry and eliminates 10 pageable `memcpy_htod_async` launches per round.
+    /// into ONE 2 MiB TLB entry; updates are always stream-ordered via the 16-frame
+    /// `ctrl_mapped` ring (`push_mapped_ctrl_slice`) so async prior-round `launch_spec_ingest`
+    /// never races with host writes to `d_row_pos` / `d_row_slots`.
     struct UmaMetaSlot {
         _fallback: Option<DeviceBuffer>,
         ptr: u64,
         bytes: usize,
-        slab_offset: Option<usize>,
     }
 
     impl UmaMetaSlot {
@@ -32728,21 +32772,6 @@ mod cuda_engine {
 
         fn bytes(&self) -> usize {
             self.bytes
-        }
-
-        fn write(
-            &self,
-            slab: Option<&mut HostNumaVmmBuffer>,
-            src: &[u8],
-            mem_ops: &CudaMemOps,
-            stream: *mut c_void,
-        ) -> Result<()> {
-            if let (Some(off), Some(vmm)) = (self.slab_offset, slab) {
-                vmm.as_mut_slice()[off..off + src.len()].copy_from_slice(src);
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                return Ok(());
-            }
-            mem_ops.memcpy_htod_async(self.ptr, src, stream)
         }
     }
 
@@ -32909,7 +32938,7 @@ mod cuda_engine {
         lmhead_stage1_vals: DeviceBuffer,
         lmhead_stage1_ids: DeviceBuffer,
         /// Single 2 MiB `HOST_NUMA` VMM slab backing all 10 Stage-A metadata tables on GB10.
-        uma_ctrl_slab: Option<HostNumaVmmBuffer>,
+        _uma_ctrl_slab: Option<HostNumaVmmBuffer>,
         d_slot_ids: UmaMetaSlot,         // [spec_slots] i32 pool slot (= ring slot) per row
         d_base_pos: UmaMetaSlot,         // [spec_slots] i32 fed token position per row
         d_ctx_from: UmaMetaSlot,         // [spec_slots] i32 min valid ring pos per row (V31 partial)
@@ -33004,7 +33033,6 @@ mod cuda_engine {
                             _fallback: None,
                             ptr: slab.device_ptr() + aligned as u64,
                             bytes,
-                            slab_offset: Some(aligned),
                         });
                     }
                 }
@@ -33014,7 +33042,6 @@ mod cuda_engine {
                     _fallback: Some(dev),
                     ptr,
                     bytes,
-                    slab_offset: None,
                 })
             };
             let d_slot_ids = alloc_meta(s * 4, "slot ids")?;
@@ -33067,7 +33094,7 @@ mod cuda_engine {
                 },
                 lmhead_stage1_vals: raw(lay.lmhead_stage1, "lm_head stage-1 vals")?,
                 lmhead_stage1_ids: raw(lay.lmhead_stage1, "lm_head stage-1 ids")?,
-                uma_ctrl_slab,
+                _uma_ctrl_slab: uma_ctrl_slab,
                 d_slot_ids,
                 d_base_pos,
                 d_ctx_from,
@@ -33222,11 +33249,16 @@ mod cuda_engine {
     impl ConcurrentGpuPool {
         fn alloc(backend: &CudaBackend, plan: &SlotCapacityPlan, max_seq_len: usize) -> Result<Self> {
             use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, MAX_CONCURRENT_SLOTS};
-            // Reserve 1 extra physical KV page (`dummy_kv_page_id = plan.kv_pages`) so padded
-            // cliff-aware CUDA graph bucket rows never touch any scheduler-owned KV page.
-            let dummy_kv_page_id = plan.kv_pages as u32;
-            let rows = (plan.kv_pages + 1) * KV_PAGE_TOKENS;
+            // Place `dummy_kv_page_id` at the start of a disjoint 2 MiB VMM tail chunk above all
+            // scheduler-owned pages (`0..plan.kv_pages`) so padded cliff-aware CUDA graph bucket
+            // rows never touch live KV pages AND never fault on unmapped ElasticVmmKvPool tails.
             let kv_row_bytes = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
+            let kv_page_bytes = KV_PAGE_TOKENS * kv_row_bytes;
+            let pages_per_vmm_chunk = (2 * 1024 * 1024) / kv_page_bytes;
+            let dummy_kv_page_usize = plan.kv_pages.div_ceil(pages_per_vmm_chunk) * pages_per_vmm_chunk;
+            let dummy_kv_page_id = dummy_kv_page_usize as u32;
+            let elastic_kv_layer_bytes = dummy_kv_page_usize * kv_page_bytes;
+            let rows = (dummy_kv_page_usize + 1) * KV_PAGE_TOKENS;
             let scale_row_bytes = qwen4_core::NUM_KV_HEADS * 4;
             let total_kv_layer_bytes = rows * kv_row_bytes;
             let props = backend.device_properties();
@@ -33235,13 +33267,13 @@ mod cuda_engine {
                 && super::parse_default_on_env(
                     std::env::var("QWEN4_ELASTIC_VMM_KV").ok().as_deref(),
                 );
-            // Keep a modest resident floor (8 MiB/layer = 160 MiB across 10 K+V layers) and grow
-            // in 2 MiB VMM chunks on demand while keeping fixed virtual pointers for CUDA graphs.
-            let min_resident_bytes = (8 * 1024 * 1024).min(total_kv_layer_bytes);
+            // Keep a modest resident floor (8 MiB/layer = 160 MiB across 10 K+V layers) plus the
+            // 2 MiB pinned tail chunk for `dummy_kv_page_id`, growing elastically in 2 MiB chunks.
+            let min_resident_bytes = (8 * 1024 * 1024).min(elastic_kv_layer_bytes);
             let alloc_kv_buf = || -> Result<ElasticKvBacking> {
                 if elastic_vmm {
-                    if let Ok(pool) = backend.alloc_elastic_vmm_kv_pool(
-                        total_kv_layer_bytes,
+                    if let Ok(pool) = backend.alloc_elastic_vmm_kv_pool_with_pinned_tail(
+                        elastic_kv_layer_bytes,
                         min_resident_bytes,
                         min_resident_bytes,
                     ) {
@@ -35987,7 +36019,9 @@ mod cuda_engine {
             } else {
                 super::detect_host_ram_bytes()
             };
-            let engram_ats_gpu = if props.uses_host_page_tables
+            let engram_ats_gpu = if super::gpu_ats_engram_enabled_from_env(
+                std::env::var("QWEN4_GPU_ATS_ENGRAM").ok().as_deref(),
+            ) && props.uses_host_page_tables
                 && resolved.engram_cache_policy == EngramCachePolicy::RetainInHostRam
                 && effective_host_ram_bytes
                     .is_some_and(|b| b >= super::ENGRAM_RETAIN_MIN_UMA_RAM_BYTES)
@@ -39646,7 +39680,10 @@ mod cuda_engine {
                     )?;
                 } else if let Some(fp8) = d.fp8.as_ref() {
                     let fl = &fp8.layout.layers[l];
-                    if k.v34[V34_DFLASH2_GATE_UP_SWIGLU_FP8].is_some() {
+                    if super::should_use_v34_dflash2_fp8_gemm(
+                        b,
+                        k.v34[V34_DFLASH2_GATE_UP_SWIGLU_FP8].is_some(),
+                    ) {
                         let mut pw = fp8.w(fl.gate_up);
                         let mut ps = fp8.s(fl.gate_up);
                         let mut px = b_conv;
@@ -40168,7 +40205,14 @@ mod cuda_engine {
             launch_v25(
                 k,
                 V25_GDN_REPLAY,
-                ((32, 8, (CONCURRENT_GDN_LAYERS * c) as u32), (128, 1, 1)),
+                (
+                    (
+                        32,
+                        super::concurrent_gdn_replay_col_tiles(),
+                        (CONCURRENT_GDN_LAYERS * c) as u32,
+                    ),
+                    (128, 1, 1),
+                ),
                 stream,
                 self.use_pdl,
                 &mut kernel_args![p_live, p_alt, p_rkv, p_rgb, p_num, stride, log, layers, c_a, k_a],
@@ -40464,7 +40508,9 @@ mod cuda_engine {
                         .spec
                         .as_ref()
                         .and_then(|sp| sp.slot_spec_trackers.get(r.slot))
-                        .is_some_and(|tr| tr.cooldown > 0);
+                        .is_some_and(|tr| {
+                            super::concurrent_spec_slot_in_cooldown(self.sched_mode, tr.cooldown)
+                        });
                     if in_cooldown {
                         return PerSlotMode::LowAccAnchor;
                     }
@@ -40646,14 +40692,8 @@ mod cuda_engine {
                 (&spec.d_ssm_live_ptrs, live_bytes.as_slice()),
                 (&spec.d_ssm_alt_ptrs, alt_bytes.as_slice()),
             ];
-            if spec.uma_ctrl_slab.is_some() {
-                for (slot_buf, bytes) in meta_slices {
-                    slot_buf.write(spec.uma_ctrl_slab.as_mut(), bytes, &self.mem_ops, stream)?;
-                }
-            } else {
-                for (slot_buf, bytes) in meta_slices {
-                    self.push_mapped_ctrl_slice(slot_buf.device_ptr(), bytes, stream)?;
-                }
+            for (slot_buf, bytes) in meta_slices {
+                self.push_mapped_ctrl_slice(slot_buf.device_ptr(), bytes, stream)?;
             }
             // The round's single shortlist upload: last round's accepted tokens plus these
             // anchors, in one rebuild, packed into the same mapped batch.
@@ -41295,7 +41335,9 @@ mod cuda_engine {
             for (ci, ((&slot, &pos), &n)) in slots.iter().zip(&base_pos).zip(&counts).enumerate() {
                 spec.dflash2_coverage[slot].advance(pos as usize, n);
                 if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
-                    if slot_lens[ci] > 0 {
+                    if self.sched_mode == crate::adaptive_ecu::SchedMode::AlwaysSpec {
+                        // Never enter cooldown under explicit AlwaysSpec mode.
+                    } else if slot_lens[ci] > 0 {
                         if fixed_threshold {
                             tr.record_spec_round_for_hw(n, c, unified);
                         } else {
@@ -70866,5 +70908,59 @@ mod tests {
             &[99],
         );
         assert_eq!(valid, 3, "must prune schema-illegal draft after </think> transition");
+    }
+
+    #[test]
+    fn tdd_stage1_always_spec_ignores_cooldown_and_gates_regressive_gb10_paths() {
+        use crate::adaptive_ecu::SchedMode;
+
+        // 1. AlwaysSpec must never route slots into LowAccAnchor cooldown.
+        assert!(!concurrent_spec_slot_in_cooldown(SchedMode::AlwaysSpec, 32));
+        assert!(!concurrent_spec_slot_in_cooldown(SchedMode::AlwaysSpec, 1));
+        assert!(!concurrent_spec_slot_in_cooldown(SchedMode::EcuAdaptive, 0));
+        assert!(concurrent_spec_slot_in_cooldown(SchedMode::EcuAdaptive, 1));
+        assert!(concurrent_spec_slot_in_cooldown(SchedMode::Wave9, 16));
+
+        // 2. GPU-direct ATS Engram is opt-in (default OFF) because random 4 KiB file-mmap ATS walks
+        //    stall GB10 for 4.33-46.47 ms per launch (12.7% GPU time vs <0.08 ms CPU gather).
+        assert!(!gpu_ats_engram_enabled_from_env(None));
+        assert!(!gpu_ats_engram_enabled_from_env(Some("0")));
+        assert!(gpu_ats_engram_enabled_from_env(Some("1")));
+        assert!(gpu_ats_engram_enabled_from_env(Some("true")));
+
+        // 3. V34 FP8 DFlash2 GEMMs are 3.03x slower than V25 BF16-act streaming GEMMs at B < 128;
+        //    gate them to high-batch compute-bound regimes (`b >= 128`).
+        assert!(!should_use_v34_dflash2_fp8_gemm(32, true));
+        assert!(!should_use_v34_dflash2_fp8_gemm(64, true));
+        assert!(should_use_v34_dflash2_fp8_gemm(128, true));
+        assert!(!should_use_v34_dflash2_fp8_gemm(128, false));
+
+        // 4. V34 pack-4 paged verify halves CTA parallelism at K=4 (8 CTAs on 48 SMs -> 1.62x
+        //    slower than V25); require K >= 8 where quads >= 2 keeps SMs busy.
+        assert!(!should_use_v34_paged_verify_pack4(4, true));
+        assert!(!should_use_v34_paged_verify_pack4(6, true));
+        assert!(should_use_v34_paged_verify_pack4(8, true));
+        assert!(!should_use_v34_paged_verify_pack4(8, false));
+
+        // 5. Concurrent GDN rollback uses 16-tile gridDim.y (642 us vs 965 us 8-tile regression).
+        assert_eq!(concurrent_gdn_replay_col_tiles(), 16);
+
+        // 6. Stage-A concurrent spec metadata (`d_row_pos`, `d_row_slots`, etc.) must be uploaded
+        //    stream-ordered via `push_mapped_ctrl_slice`, never via unsynchronized host `copy_from_slice`
+        //    into `uma_ctrl_slab` while prior-round async `launch_spec_ingest` is still reading them!
+        let src = include_str!("gpu_engine.rs");
+        let start = src
+            .find("fn decode_concurrent_spec_step(")
+            .expect("decode_concurrent_spec_step");
+        let end = start + src[start..].find("fn decode_concurrent_step(").expect("end");
+        let body = &src[start..end];
+        assert!(
+            !body.contains("slot_buf.write(spec.uma_ctrl_slab"),
+            "Stage-A spec metadata must not be written unsynchronized into uma_ctrl_slab while async launch_spec_ingest reads d_row_pos/d_row_slots"
+        );
+        assert!(
+            body.contains("self.push_mapped_ctrl_slice(slot_buf.device_ptr(), bytes, stream)?"),
+            "Stage-A spec metadata must be uploaded stream-ordered via push_mapped_ctrl_slice"
+        );
     }
 }

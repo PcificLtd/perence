@@ -534,9 +534,7 @@ pub struct LiveEngineConfig {
 impl Default for LiveEngineConfig {
     fn default() -> Self {
         Self {
-            checkpoint_dir: PathBuf::from(
-                "/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4",
-            ),
+            checkpoint_dir: PathBuf::from("./models/Qwen4-35B-A3B-NVFP4"),
             cache_image: None,
             cubin_path: PathBuf::from("target/qwen4_sm121.cubin"),
             precision: "nvfp4-dense".to_string(),
@@ -59082,7 +59080,7 @@ mod tests {
             2 * gib
         );
         // Unified-memory Spark recovers MemAvailable minus 8 GiB OS reserve when page cache
-        // depresses cuMemGetInfo below 3 GiB (the live spark-0799 49,152 -> 2,225 collapse).
+        // depresses cuMemGetInfo below 3 GiB (the live GB10 49,152 -> 2,225 collapse).
         assert_eq!(
             uma_effective_free_vram_bytes(true, 2 * gib, Some(80 * gib), None),
             72 * gib

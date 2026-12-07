@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 80" width="360" height="80" role="img" aria-label="Perence">
+  <g transform="translate(8, 8)">
+    <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.5" fill="#18181B" stroke="#2E2E34" stroke-width="1.5"/>
+    <rect x="14" y="12" width="9" height="40" rx="4.5" fill="#FAFAFA"/>
+    <path d="M27 12 H36 A15 15 0 0 1 36 42 H27 V34 H36 A7 7 0 0 0 36 20 H27 Z" fill="#FAFAFA"/>
+    <rect x="27" y="23" width="14" height="8" rx="4" fill="#F59E0B"/>
+  </g>
+  <text x="90" y="54" fill="#FAFAFA" font-family="system-ui, -apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-1.2">Perence</text>
+</svg>

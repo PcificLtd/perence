@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 80" width="360" height="80" role="img" aria-label="Perence">
+  <g transform="translate(8, 8)">
+    <rect width="64" height="64" rx="14" fill="#0F172A"/>
+    <path d="M16 12 H27 V52 H16 Z" fill="#F8FAFC"/>
+    <polygon points="27,12 43,12 50,19 50,30 43,37 27,37 27,28 40,28 41,27 41,22 40,21 27,21" fill="#F8FAFC"/>
+    <polygon points="27,28 43,28 36,39 27,39" fill="#10B981"/>
+    <polygon points="43,12 50,19 43,19" fill="#34D399"/>
+  </g>
+  <text x="90" y="54" fill="#0F172A" font-family="system-ui, -apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-1.2">Perence</text>
+</svg>

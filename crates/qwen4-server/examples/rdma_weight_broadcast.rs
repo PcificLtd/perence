@@ -179,7 +179,7 @@ mod app {
              Options:\n\
                --role <receiver|sender>      Required role\n\
                --bind <host:port>            Receiver TCP bind address (default 0.0.0.0:19100)\n\
-               --peer <host:port>            Sender TCP peer address (default 10.10.2.1:19100)\n\
+               --peer <host:port>            Sender TCP peer address (default 198.51.100.1:19100)\n\
                --ib-dev <dev>                Single RDMA device (default roceP2p1s0f1)\n\
                --ib-devs <d1,d2,...>         Comma-separated RDMA devices for dual-NIC striping\n\
                --gid-index <u8>              RoCE v2 GID index (default 3)\n\
@@ -196,7 +196,7 @@ mod app {
         let args: Vec<String> = std::env::args().collect();
         let mut role: Option<Role> = None;
         let mut bind = "0.0.0.0:19100".to_string();
-        let mut peer = "10.10.2.1:19100".to_string();
+        let mut peer = "198.51.100.1:19100".to_string();
         let mut ib_devs: Vec<String> = Vec::new();
         let mut gid_index: u8 = 3;
         let mut bytes: Option<usize> = None;

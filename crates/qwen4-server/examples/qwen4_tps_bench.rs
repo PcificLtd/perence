@@ -1,6 +1,6 @@
 //! Full 40-layer GPU-resident Qwen4-35B-A3B-NVFP4 real-weight TPS benchmark on NVIDIA GB10 (sm_121).
 //!
-//! Loads ALL 40 REAL LAYERS from `/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4`
+//! Loads ALL 40 REAL LAYERS from `./models/Qwen4-35B-A3B-NVFP4` (override via `--model-dir`)
 //! directly into GB10 GPU memory, pins activations in GB10's 18 MiB persisting L2 cache, captures the
 //! entire 40-layer forward pass into a CUDA Graph, and benchmarks real Tokens/Sec (TPS) across:
 //! - `--precision stock`       : Exact BF16 dense + NVFP4 MoE experts straight from disk
@@ -2955,7 +2955,7 @@ mod gpu_bench {
     pub fn run() {
         let args: Vec<String> = std::env::args().collect();
         let mut model_dir = PathBuf::from(
-            "/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4",
+            "./models/Qwen4-35B-A3B-NVFP4",
         );
         let mut cubin_path = PathBuf::from("target/qwen4_sm121.cubin");
         let mut prec = DensePrecision::StockBf16;

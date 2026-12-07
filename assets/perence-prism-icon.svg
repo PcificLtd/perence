@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Perence Prism Icon">
+  <rect width="64" height="64" rx="14" fill="#0B1117"/>
+  <!-- Left vertical stem of the P -->
+  <path d="M16 12 H27 V52 H16 Z" fill="#F8FAFC"/>
+  <!-- Geometric chamfered upper bow -->
+  <polygon points="27,12 43,12 50,19 50,30 43,37 27,37 27,28 40,28 41,27 41,22 40,21 27,21" fill="#F8FAFC"/>
+  <!-- Forward speculative emerald prism facet -->
+  <polygon points="27,28 43,28 36,39 27,39" fill="#10B981"/>
+  <!-- Top-right chamfer highlight -->
+  <polygon points="43,12 50,19 43,19" fill="#34D399"/>
+</svg>

@@ -2382,8 +2382,8 @@ mod tests {
     /// on `node-1` (run with `cargo test -p qwen4-weights --release -- --ignored --nocapture`).
     #[test]
     #[ignore = "requires live 44 GB Qwen4-35B-A3B-NVFP4 checkpoint on node-1"]
-    fn spark_0799_live_20gb_ssd_engram_benchmark() {
-        let default_dir = "/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4";
+    fn gb10_live_20gb_ssd_engram_benchmark() {
+        let default_dir = "./models/Qwen4-35B-A3B-NVFP4";
         let model_dir =
             PathBuf::from(std::env::var("QWEN4_CHECKPOINT_DIR").unwrap_or_else(|_| default_dir.into()));
 

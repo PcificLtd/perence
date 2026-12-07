@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 use std::sync::Arc;
 
 use qwen4_server::{

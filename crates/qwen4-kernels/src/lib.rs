@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 //! Native Rust + CUDA kernels for Qwen4-35B-A3B on GB10 (`sm_121`) and exact CPU reference kernels.
 
 pub mod backend;

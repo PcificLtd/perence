@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 //! 1P1D disaggregated KV + SSM RDMA transport over ConnectX-7 RoCE v2 (libibverbs) with 3-queue lifecycle.
 
 pub mod protocol;

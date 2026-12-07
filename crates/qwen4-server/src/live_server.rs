@@ -216,9 +216,7 @@ mod protocol {
             Self {
                 bind_addr: "0.0.0.0:8000".to_string(),
                 served_model_name: "Qwen4-35B-A3B-NVFP4".to_string(),
-                checkpoint_dir: PathBuf::from(
-                    "/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4",
-                ),
+                checkpoint_dir: PathBuf::from("./models/Qwen4-35B-A3B-NVFP4"),
                 cache_image: None,
                 cubin_path: default_cubin_path(),
                 precision: "nvfp4-dense".to_string(),

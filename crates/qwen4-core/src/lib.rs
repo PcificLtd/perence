@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

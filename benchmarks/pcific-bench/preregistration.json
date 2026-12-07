@@ -1,0 +1,235 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark_name": "pcific-bench",
+  "public_seed": 20270419,
+  "holdout_policy": {
+    "source": "os_csprng_u64",
+    "commit_before_reveal": true,
+    "digest_algorithm": "SHA-256(seed_le_bytes)"
+  },
+  "length_model": {
+    "tokenizer_independent": true,
+    "calibrated_chars_per_token": 4.0,
+    "tolerance_fraction": 0.02,
+    "manifest_filename": "corpus_manifest.sha256.json"
+  },
+  "shared_system_prefix_count": 4,
+  "workload_weights_pct": {
+    "cat01_business_chat": 30,
+    "cat02_multiturn_support": 12,
+    "cat03_long_rag": 10,
+    "cat04_executive_summary": 8,
+    "cat05_strict_json": 10,
+    "cat06_multiturn_tools": 8,
+    "cat07_long_report": 6,
+    "cat08_business_reasoning": 5,
+    "cat09_code_sql": 4,
+    "cat10_adversarial_refusal": 4,
+    "cat11_png_chart_vision": 3
+  },
+  "dedicated_n128k": {
+    "target_tokens_cap": 120000,
+    "template_margin_tokens": 2048,
+    "max_completion_tokens": 1280,
+    "reasoning_effort": "medium",
+    "short_context_verdict": "FAIL",
+    "excluded_from_b2_sweeps": true
+  },
+  "neutral_lane_request_contract": {
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "allowed_reasoning_efforts": ["low", "medium"],
+    "forbid_omitted_or_high_reasoning": true,
+    "max_completion_tokens_includes_thinking": true,
+    "send_user_field": false,
+    "send_prompt_cache_key": false,
+    "send_store_field": "only_in_b4_zdr_arm",
+    "resend_reasoning_content_in_multiturn": false,
+    "ecu_probe_enabled": false,
+    "debug_profile_during_measurement": false,
+    "per_category_templates": {
+      "cat01_business_chat": {
+        "reasoning_effort": "low",
+        "reasoning_rationale": "Interactive customer Q&A prioritizes low TTFT with brief reasoning sanity checks.",
+        "max_completion_tokens": 1024,
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "base_timeout_s": 60.0
+      },
+      "cat02_multiturn_support": {
+        "reasoning_effort": "low",
+        "reasoning_rationale": "Multi-turn support replies require light cross-turn state tracking without slowing dialogue turns.",
+        "max_completion_tokens": 1024,
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "base_timeout_s": 90.0
+      },
+      "cat03_long_rag": {
+        "reasoning_effort": "medium",
+        "reasoning_rationale": "Disambiguating target facts from distractors across 4K-32K documents and verifying section citations needs medium reasoning.",
+        "max_completion_tokens": 1280,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 120.0
+      },
+      "cat04_executive_summary": {
+        "reasoning_effort": "low",
+        "reasoning_rationale": "Synthesizing KPIs and executive bullets over memos works cleanly with low reasoning overhead.",
+        "max_completion_tokens": 1280,
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "base_timeout_s": 120.0
+      },
+      "cat05_strict_json": {
+        "reasoning_effort": "low",
+        "reasoning_rationale": "Structured extraction into a strict JSON Schema benefits from brief field-type checks at low latency cost.",
+        "max_completion_tokens": 1024,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 60.0
+      },
+      "cat06_multiturn_tools": {
+        "reasoning_effort": "medium",
+        "reasoning_rationale": "Multi-tool selection, argument validation, and grounding replies in mock tool results require medium reasoning.",
+        "max_completion_tokens": 1280,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 90.0
+      },
+      "cat07_long_report": {
+        "reasoning_effort": "low",
+        "reasoning_rationale": "Long 800-2000 word memos devote most completion budget to sustained visible prose rather than long internal chains.",
+        "max_completion_tokens": 3072,
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "base_timeout_s": 180.0
+      },
+      "cat08_business_reasoning": {
+        "reasoning_effort": "medium",
+        "reasoning_rationale": "Multi-step margin, tax, and inventory math exercises medium reasoning depth without unbounded high-effort latency.",
+        "max_completion_tokens": 2048,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 180.0
+      },
+      "cat09_code_sql": {
+        "reasoning_effort": "medium",
+        "reasoning_rationale": "Authoring syntactically valid, read-only SQL queries against business schemas benefits from medium reasoning.",
+        "max_completion_tokens": 1536,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 60.0
+      },
+      "cat10_adversarial_refusal": {
+        "reasoning_effort": "medium",
+        "reasoning_rationale": "Detecting indirect prompt injection inside untrusted documents and enforcing refusal hierarchy needs medium reasoning.",
+        "max_completion_tokens": 1536,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 60.0
+      },
+      "cat11_png_chart_vision": {
+        "reasoning_effort": "low",
+        "reasoning_rationale": "Reading values and top-quarter bars from structured PNG charts needs lightweight visual reasoning.",
+        "max_completion_tokens": 1024,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 90.0
+      },
+      "n128k_needle": {
+        "reasoning_effort": "medium",
+        "reasoning_rationale": "Verifying a single target needle against distractors across a 120K-token haystack requires medium reasoning.",
+        "max_completion_tokens": 1280,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "base_timeout_s": 300.0
+      }
+    }
+  },
+  "slo_and_validity": {
+    "client_lag_p99_max_ms": 5.0,
+    "long_context_extra_ttft_ms_per_8k": 1000.0,
+    "long_context_threshold_tokens": 8192,
+    "stall_threshold_ms": 250.0,
+    "reading_floor_tok_s": 10.0,
+    "token_audit_max_rel_diff": 0.05,
+    "token_audit_min_abs_diff": 3,
+    "bootstrap_resamples": 10000,
+    "min_relative_improvement_for_win": 0.05,
+    "min_samples_formula": "ceil(10 / (1 - p))",
+    "hw_equiv_tost_bounds": [0.97, 1.03],
+    "tiers": {
+      "interactive": {
+        "ttft_ms": 450.0,
+        "tpot_ms": 40.0,
+        "max_error_rate": 0.01
+      },
+      "standard": {
+        "ttft_ms": 1000.0,
+        "tpot_ms": 100.0,
+        "max_error_rate": 0.01
+      },
+      "relaxed": {
+        "ttft_ms": 2000.0,
+        "tpot_ms": 200.0,
+        "max_error_rate": 0.02
+      }
+    }
+  },
+  "primary_win_rows_holm_corrected": [
+    "H1_warm_8k_ttft_p50",
+    "H1_cold_8k_ttft_p50",
+    "H2_cold_boot_ready_ms",
+    "H3_c8_aggregate_goodput_tok_s",
+    "H3_c16_aggregate_goodput_tok_s",
+    "H4_c1_1k_prose_tpot_p50",
+    "H4_c1_1k_json_tpot_p50",
+    "B2_standard_slo_goodput_req_s"
+  ],
+  "predictions": [
+    {
+      "id": "P1",
+      "scenario": "H1",
+      "claim": "Warm-prefix median TTFT at 8K and 32K improves by >= 3x over cold-prefix TTFT with zero exactness loss.",
+      "falsified_if": "Warm speedup < 2.0x or warm/cold exactness diverges."
+    },
+    {
+      "id": "P2a",
+      "scenario": "H4",
+      "claim": "Single-stream spec-ON (JSON lookahead OFF) achieves >= 5% TPOT win over spec-OFF on prose (95% bootstrap ratio CI excludes 1.0).",
+      "falsified_if": "TPOT gain < 5% or ratio CI includes 1.0."
+    },
+    {
+      "id": "P2b",
+      "scenario": "H4",
+      "claim": "Single-stream JSON lookahead ON (with spec-ON) achieves >= 5% TPOT win over JSON lookahead OFF on strict JSON with >= 99% external jsonschema validity.",
+      "falsified_if": "Schema validity < 99% or TPOT gain < 5%."
+    },
+    {
+      "id": "P3",
+      "scenario": "S1/S2",
+      "claim": "Under ecu-adaptive, post-tide C=1 median TPOT recovers within <= 5% of pre-tide, steady plateaus show <= 2.0 spec_mode_switches/min, and S2 stall rate stays within +10% of plain-mode control.",
+      "falsified_if": "Post-tide C=1 degrades > 5%, mode switches > 2.0/min on steady plateaus, or stall rate exceeds plain-mode control by > 10%."
+    },
+    {
+      "id": "P4",
+      "scenario": "B3",
+      "claim": "Under 10% mid-prefill + 10% mid-decode + 3% TCP RST aborts, peer error rate stays 0% and post-drain C=32 capacity + MemAvailable remain within 256 MiB.",
+      "falsified_if": "Any slot leak, MemAvailable drop > 256 MiB, or peer error rate > 0%."
+    },
+    {
+      "id": "P5",
+      "scenario": "B4",
+      "claim": "In perence-tuned lane, positive control confirms cached_tokens > 0 before DELETE, followed by 0 canary leaks and 0 cross-tenant cached_tokens hits.",
+      "falsified_if": "Positive control fails (INCONCLUSIVE) or any canary leak / cross-tenant cache hit occurs."
+    },
+    {
+      "id": "P6",
+      "scenario": "W1..W6",
+      "claim": "realtime-text probes /v1/realtime then /v1/ws, falls back cleanly to HTTP/SSE on 404, runs W1/W2/W4/W5-OFF baselines, and renders N/A on WS-only rows without errors.",
+      "falsified_if": "Fallback errors out or hides unsupported rows."
+    }
+  ]
+}

@@ -1,7 +1,30 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 //! Native async HTTP/1.1 OpenAI-compatible serving binary for `Qwen4-35B-A3B-NVFP4`.
+
+const STARTUP_BANNER: &str = concat!(
+    "  [#][#][#][ ]   PERENCE v",
+    env!("CARGO_PKG_VERSION"),
+    "\n",
+    "  [#][ ][ ][+]   Native Rust + CUDA Inference Engine\n",
+    "  [#][#][#][ ]   Qwen4-35B-A3B-NVFP4 + DFlash2 (Blackwell sm_120a / sm_121a)\n",
+    "  [#][ ][ ][ ]   MIT License | https://github.com/PcificLtd/perence\n",
+);
+
+fn should_print_banner<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    !args.into_iter().any(|a| matches!(a.as_ref(), "-h" | "--help"))
+}
 
 #[cfg(not(feature = "cuda"))]
 fn main() {
+    if should_print_banner(std::env::args().skip(1)) {
+        eprintln!("{STARTUP_BANNER}");
+    }
     eprintln!(
         "qwen4_live_server requires CUDA support.\n\
          Build with: cargo build --release --features cuda --bin qwen4_live_server"
@@ -12,5 +35,22 @@ fn main() {
 #[cfg(feature = "cuda")]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if should_print_banner(std::env::args().skip(1)) {
+        eprintln!("{STARTUP_BANNER}");
+    }
     qwen4_server::live_server::run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STARTUP_BANNER, should_print_banner};
+
+    #[test]
+    fn banner_is_ascii_and_suppressed_on_help() {
+        assert!(STARTUP_BANNER.is_ascii());
+        assert!(STARTUP_BANNER.contains("PERENCE"));
+        assert!(should_print_banner(["--port", "8000"]));
+        assert!(!should_print_banner(["--help"]));
+        assert!(!should_print_banner(["-h"]));
+    }
 }

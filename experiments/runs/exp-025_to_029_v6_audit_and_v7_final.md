@@ -1,6 +1,6 @@
 # exp-025..029 Sanitized Verification Logs (V6 Stage 4 Audit + V7 Compact-K & Final Verification)
 
-## exp-025: Stage 4 Independent Live Verification of V6 (`spark-1990`, commit `fd61e3e`)
+## exp-025: Stage 4 Independent Live Verification of V6 (`gb10-node-b`, commit `fd61e3e`)
 - Verifier: Independent live critic (GPT 6.2 Astra, high reasoning) against byte-identical CUDA release build (`sha256: 4c8df697...454795e`).
 - Live throughput (`EcuAdaptive`, reasoning prose):
   - C=1 (128 tok): 104.7 tok/s (repeats: 123.0, 118.2, 114.1 tok/s)
@@ -12,7 +12,7 @@
 - Visible-answer control (`reasoning_effort="none"`): C=1 80.15 tok/s; C=32 (128 tok) 364.64 tok/s; C=32 (256 tok) 442.06 tok/s.
 - Mixed interference (`7x short + 1x 3,499-tok prompt`): short mean gap rose +19.00% and +19.38% (24.42 -> 29.06 ms, 24.39 -> 29.12 ms; <= 20% target); short p99 28 -> 104 ms; long TTFT ~5.04 s.
 - Long-context V25 GQA-8 TC attention A/B (`8,193` prompt tokens, `768` output tokens, genuine 4-stream simultaneous overlap):
-  - Simultaneous 4-stream interval: 132.3 -> 199.0 events/s (+50.4%; spark-0799 reversed order: 134.4 -> 196.7 / 200.6 events/s).
+  - Simultaneous 4-stream interval: 132.3 -> 199.0 events/s (+50.4%; gb10-node-a reversed order: 134.4 -> 196.7 / 200.6 events/s).
   - End-to-end elapsed (including prefill): 85.6 -> 107.2 tok/s (+25.2%).
   - Methodology note: corrects earlier `exp-019` 200-token burst where 4 requests did not overlap simultaneously.
 - Real 4-tool workload (generic profile, seed 20261206, 240s timeout):
@@ -21,7 +21,7 @@
 - Health: 46-73 C, 0 thermal slowdown, min MemAvailable 76.86 GiB, 0 OOM kills.
 - Surfaced 3 P1s and 2 P2s (all resolved in V7 commit `0ebdcf3`).
 
-## exp-026: V7 Compact-K Sweep (`spark-0799`, `plain` vs `spec K = 2, 3, 4, 6, 8`)
+## exp-026: V7 Compact-K Sweep (`gb10-node-a`, `plain` vs `spec K = 2, 3, 4, 6, 8`)
 - Flags: `--kv-dtype fp8 --swizzle-nvfp4-scales --nvfp4-lm-head --enable-ssd-engram --enable-mtp --mtp-steps 2`; `QWEN4_SCHED_MODE=plain` or `always-spec` with `QWEN4_CONCURRENT_SPEC_MAX_K=2,3,4,6,8`.
 - Workload: `256`-tok visible prose (`reasoning_effort="none"`, `T=0.2`) and `384`-tok strict JSON (`T=0.2`) across `C = 1, 4, 8, 16, 32`.
 - Prose (`agg tok/s | req_p50 | dec_p50`):
@@ -37,7 +37,7 @@
   - C=32: plain `396.3 | 14.3`; k2 `384.6 | 14.0`; k3 `388.6 | 14.0`; k4 `368.6 | 13.0` (+23.6% vs k8); k6 `330.1 | 12.1`; k8 `298.1 | 10.9`
 - Verdict: Compact `K = 4` beats `K = 8` at every `C = 4, 8, 16, 32` by +8%..+25% while keeping `C * K >= 16` (avoiding the `B < 16` W4A16 cliff). Promoted as default for `unified_memory && c >= 4` in V7 (`0ebdcf3`); discrete GPUs untouched.
 
-## exp-027: True Steady-State `ncu` Hardware Bandwidth Capture (`spark-1990`, commit `fd61e3e`)
+## exp-027: True Steady-State `ncu` Hardware Bandwidth Capture (`gb10-node-b`, commit `fd61e3e`)
 - Metrics: `gpu__time_duration.sum`, `lts__t_sectors_lookup_miss.sum` (32 B/sector = external LPDDR5X traffic), `lts__d_sectors_fill_sysmem.sum`, `lts__t_sectors.sum` (total L2), `gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed`.
 - Corrects earlier capture where `C=16/32` sampled 8-row kernels and counted L2 hits.
 - Results (`237 GB/s` measured streaming ceiling):
@@ -46,7 +46,7 @@
   - C=16 (`v26` W4A4, grid `(8,288,1)` / `(32,288,1)`): `gate_up` 184.3 GB/s L2-miss (77.8%, sysmem 183.4, L2 tot 270.3); `down` 203.4 GB/s L2-miss (85.8%, sysmem 194.9, L2 tot 288.5).
   - C=32 (`v26` W4A4, grid `(8,264,1)` / `(32,264,1)`): `gate_up` 150.7 GB/s L2-miss (63.6%, sysmem 150.2, L2 tot 208.2); `down` 160.2 GB/s L2-miss (67.6%, sysmem 155.7, L2 tot 208.3).
 
-## exp-028: V7 Out-of-the-Box Default Live Verification (`spark-0799`, commit `0ebdcf3`, Opus 5.5 SHIP)
+## exp-028: V7 Out-of-the-Box Default Live Verification (`gb10-node-a`, commit `0ebdcf3`, Opus 5.5 SHIP)
 - Zero scheduler env overrides (`sched_mode="ecu-adaptive"`, default compact `K=4` on GB10 UMA). Ready time: `3,646 ms`.
 - Reasoning prose (`256` tok, `T=0.2`):
   - C=1:  131.2 agg / 131.2 req_p50 / 135.5 common ev/s / TTFT p99 61 ms
@@ -62,13 +62,13 @@
   - C=32: 469.2 agg / 16.1 req_p50 / 545.0 common ev/s / plain 64, spec 112, switches 4, k=4
 - Live `/debug/ecu` L2 re-pin proof post-concurrent: `l2_persist_releases: 2`, `l2_persist_restores: 2`, `l2_persist_active: true`, `pressure_state: "green"`, `pressure_transitions: 0`, `avail_mib: 81298`, post-concurrent `C=1`: 102.6 and 101.4 tok/s.
 
-## exp-029: V7 Full 4-Tool Real-Traffic Benchmark (`spark-0799` & `spark-1990`, commit `0ebdcf3`)
+## exp-029: V7 Full 4-Tool Real-Traffic Benchmark (`gb10-node-a` & `gb10-node-b`, commit `0ebdcf3`)
 - Byte-identical CUDA release binaries on both Sparks (`sha256: f3d44c1f...e79b34e`).
-- `spark-0799` generic profile (`seed 20261206`, `240s` timeout):
+- `gb10-node-a` generic profile (`seed 20261206`, `240s` timeout):
   - C=1: 4/4 passed, 1.71 jobs/min (1.68x Wave 9), 75.8 out tok/s, TTFT 2.37/4.58 s, ITL 14/23 ms, 100% schema/cite/advers, ECU l2_restores=1, pressure_transitions=0.
   - C=4: 5/8 passed, 1.11 jobs/min (2.27x Wave 9), 45.1 out tok/s, 0 timeouts, ITL 19/28 ms, 100% schema/cite/advers.
   - C=8: 5/8 passed, 1.61 jobs/min (1.75x Wave 9), 78.7 out tok/s, 0 timeouts, ITL 23/73 ms, 100% schema/cite/advers.
   - C=8 Perence profile (no session-cache-dir, `QWEN4_ALLOW_LIVE_L1_BAKE=1`): 7/8 passed, 3.43 jobs/min (2.13x V7 generic, 3.73x Wave 9), 106.3 out tok/s, 0 timeouts, ITL 23/47 ms, dec p50 42.9 tok/s.
-- `spark-1990` generic profile (`seed 20261206`, `240s` timeout):
+- `gb10-node-b` generic profile (`seed 20261206`, `240s` timeout):
   - C=16: 15/16 passed (ALL-TIME RECORD!), 3.36 jobs/min (2.95x Wave 9), 153.1 out tok/s (5.82x Wave 9), 0 timeouts, ITL 24/104 ms, 100% schema/cite/advers, ECU active_v25_splits=8, pressure_transitions=0.
   - C=32: 10/32 passed, 1.55 jobs/min (7.38x Wave 9), 37.2 out tok/s (37.2x Wave 9), ITL 27/176 ms, 100% schema/advers, ECU pressure_transitions=0, l2_restores=2.

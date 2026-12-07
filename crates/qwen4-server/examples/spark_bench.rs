@@ -477,7 +477,7 @@ async fn run_rdma_client(peer_addr: &str) {
     let ready = lines.next_line().await.unwrap().expect("ready");
     assert_eq!(ready.trim(), "READY");
     println!(
-        "RoCE v2 Queue Pair connected (10.10.2.2 -> {}, NIC={}, QPN {} <-> {})",
+        "RoCE v2 Queue Pair connected (198.51.100.2 -> {}, NIC={}, QPN {} <-> {})",
         peer_addr,
         transport.device_name().unwrap_or_default(),
         local_ep.qp_num,
@@ -549,13 +549,12 @@ async fn run_rdma_client(peer_addr: &str) {
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut mode = "local".to_string();
-    let mut model_dir =
-        PathBuf::from("/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4");
-    let mut vault_dir = PathBuf::from("/home/maximillan/.cache/qwen4-bench-vault");
+    let mut model_dir = PathBuf::from("./models/Qwen4-35B-A3B-NVFP4");
+    let mut vault_dir = PathBuf::from("./.cache/qwen4-bench-vault");
     #[cfg(feature = "rdma")]
-    let mut bind_addr = "10.10.2.1:19896".to_string();
+    let mut bind_addr = "198.51.100.1:19896".to_string();
     #[cfg(feature = "rdma")]
-    let mut peer_addr = "10.10.2.1:19896".to_string();
+    let mut peer_addr = "198.51.100.1:19896".to_string();
 
     let mut i = 1;
     while i < args.len() {

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 //! Async overlap scheduler and OpenAI-compatible 1P1D server (`--role prefill|decode|router|hybrid`).
 
 pub mod adaptive_ecu;

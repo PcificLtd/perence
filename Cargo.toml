@@ -9,10 +9,13 @@ members = [
     "crates/qwen4-model",
     "crates/qwen4-server",
 ]
+exclude = ["benchmarks/pcific-bench"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/PcificLtd/perence"
 
 [workspace.dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }

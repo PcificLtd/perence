@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 80" width="360" height="80" role="img" aria-label="Perence">
+  <g transform="translate(8, 8)">
+    <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.5" fill="#111827" stroke="#263244" stroke-width="1.5"/>
+    <g fill="#1E293B">
+      <rect x="45" y="9" width="10" height="10" rx="2.5"/>
+      <rect x="21" y="21" width="10" height="10" rx="2.5"/>
+      <rect x="33" y="21" width="10" height="10" rx="2.5"/>
+      <rect x="45" y="33" width="10" height="10" rx="2.5"/>
+      <rect x="21" y="45" width="10" height="10" rx="2.5"/>
+      <rect x="33" y="45" width="10" height="10" rx="2.5"/>
+      <rect x="45" y="45" width="10" height="10" rx="2.5"/>
+    </g>
+    <g fill="#F8FAFC">
+      <rect x="9" y="9" width="10" height="10" rx="2.5"/>
+      <rect x="21" y="9" width="10" height="10" rx="2.5"/>
+      <rect x="33" y="9" width="10" height="10" rx="2.5"/>
+      <rect x="9" y="21" width="10" height="10" rx="2.5"/>
+      <rect x="9" y="33" width="10" height="10" rx="2.5"/>
+      <rect x="21" y="33" width="10" height="10" rx="2.5"/>
+      <rect x="33" y="33" width="10" height="10" rx="2.5"/>
+      <rect x="9" y="45" width="10" height="10" rx="2.5"/>
+    </g>
+    <rect x="45" y="21" width="10" height="10" rx="2.5" fill="#38BDF8"/>
+  </g>
+  <text x="90" y="54" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="44" font-weight="700" letter-spacing="-1.2">Perence</text>
+</svg>

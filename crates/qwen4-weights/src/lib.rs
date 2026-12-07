@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 //! Selective safetensors loader, horizontal weight fusion, NVFP4 packing, and SSD-backed Engram mmap.
 
 pub mod engram;

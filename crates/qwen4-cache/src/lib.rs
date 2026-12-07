@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 PCIFIC Ltd
+
 //! Hybrid BF16/FP8 paged KV cache, BF16 SSM state slot pool, DFlash2 sliding window, and Hybrid Radix tree.
 
 pub mod draft_cache;

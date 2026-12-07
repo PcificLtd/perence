@@ -3005,8 +3005,9 @@ mod server_impl {
         engine.spawn_background_engram_warmup();
 
         // Pin ONLY the GPU worker thread to a high-frequency P-core AFTER parallel weight loading
-        // and background warmup threads are spawned so child threads never inherit single-core
-        // affinity.
+        // and background warmup threads are spawned so they never inherit single-core affinity.
+        // Pinning records the service's CPU set first; checkpoint save threads and AES-GCM chunk
+        // workers started from here on restore it.
         if let Some(p_cpu) = crate::adaptive_ecu::pin_current_thread_to_p_core() {
             info!(cpu = p_cpu, "pinned GPU worker thread to high-frequency P-core");
         }

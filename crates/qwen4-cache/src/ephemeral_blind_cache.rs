@@ -788,6 +788,18 @@ fn crypto_workers(chunk_count: usize, max_threads: usize) -> usize {
     }
 }
 
+/// Starts one chunk encryption or decryption worker on the service's CPUs, so an object opened
+/// on the pinned GPU worker still spreads across cores instead of sharing the worker's one.
+fn spawn_crypto_worker<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    scope.spawn(|| {
+        crate::thread_affinity::restore_service_cpus();
+        work()
+    })
+}
+
 /// Encrypts every chunk of `plaintext`. Each chunk has its own nonce and AAD, so splitting the
 /// chunks across threads produces exactly the ciphertext and tags a single thread would. All
 /// threads share one borrowed cipher, so no copy of the key schedule is made per thread.
@@ -825,7 +837,7 @@ fn encrypt_chunks(
             .step_by(per_worker)
             .map(|first| {
                 let seal_one = &seal_one;
-                scope.spawn(move || {
+                spawn_crypto_worker(scope, move || {
                     (first..(first + per_worker).min(chunk_count))
                         .map(seal_one)
                         .collect::<Result<Vec<_>, _>>()
@@ -905,7 +917,7 @@ fn decrypt_chunks(
                 .enumerate()
                 .map(|(group, group_dsts)| {
                     let open_one = &open_one;
-                    scope.spawn(move || {
+                    spawn_crypto_worker(scope, move || {
                         group_dsts
                             .iter_mut()
                             .enumerate()
@@ -1120,6 +1132,27 @@ mod tests {
     /// On 64-bit Arm, the AES-256 cipher and the POLYVAL authenticator inside AES-GCM must be the
     /// run-time-detected ARMv8 instruction backends, not the software fallbacks that run about
     /// nine times slower on every checkpoint seal and open.
+    /// A checkpoint opened on the pinned GPU worker must decrypt across the service's CPUs, not
+    /// on the one core its workers would otherwise inherit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crypto_workers_started_by_a_pinned_thread_use_the_service_cpus() {
+        use crate::thread_affinity::{CpuSet, pin_current_thread_to_cpu};
+        std::thread::spawn(|| {
+            let service = CpuSet::of_current_thread().expect("Linux reports thread affinity");
+            assert!(service.cpus().nth(1).is_some(), "needs a service allowed at least two CPUs");
+            let cpu = service.cpus().next().unwrap();
+            assert!(pin_current_thread_to_cpu(cpu));
+            assert_eq!(CpuSet::of_current_thread(), CpuSet::single(cpu));
+            let seen = std::thread::scope(|scope| {
+                spawn_crypto_worker(scope, CpuSet::of_current_thread).join().unwrap()
+            });
+            assert_eq!(seen, Some(service));
+        })
+        .join()
+        .unwrap();
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn area4_arm_release_uses_the_accelerated_cipher_build() {

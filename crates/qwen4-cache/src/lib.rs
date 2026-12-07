@@ -10,6 +10,7 @@ pub mod ssd_vault;
 pub mod ssm_pool;
 pub mod state_snapshot;
 pub mod suffix_drafter;
+pub mod thread_affinity;
 pub mod ttl_session_cache;
 
 pub use ephemeral_blind_cache::{

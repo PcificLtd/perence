@@ -843,7 +843,9 @@ pub fn detect_performance_cpu_ids(max_khz_per_cpu: &[(usize, u64)]) -> Vec<usize
 
 /// Reads Linux `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq` and pins the calling
 /// thread to the first detected max-frequency performance core on hybrid CPUs (e.g. GB10 X925
-/// P-core). Returns `Some(cpu_id)` when pinned, or `None` on homogeneous/non-Linux hosts.
+/// P-core), recording the service's CPU set for helper threads (see
+/// [`qwen4_cache::thread_affinity`]). Returns `Some(cpu_id)` when pinned, or `None` on
+/// homogeneous/non-Linux hosts.
 pub fn pin_current_thread_to_p_core() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
@@ -858,18 +860,7 @@ pub fn pin_current_thread_to_p_core() -> Option<usize> {
         }
         let p_cores = detect_performance_cpu_ids(&freqs);
         let &target_cpu = p_cores.first()?;
-        if target_cpu >= 1024 {
-            return None;
-        }
-        let mut mask = [0u64; 16];
-        mask[target_cpu / 64] |= 1u64 << (target_cpu % 64);
-        unsafe extern "C" {
-            fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
-        }
-        // SAFETY: `mask` is a valid 1024-bit Linux `cpu_set_t` array (`128` bytes), `pid = 0`
-        // refers to the calling thread.
-        let rc = unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) };
-        if rc == 0 { Some(target_cpu) } else { None }
+        qwen4_cache::thread_affinity::pin_current_thread_to_cpu(target_cpu).then_some(target_cpu)
     }
     #[cfg(not(target_os = "linux"))]
     {

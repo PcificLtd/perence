@@ -6966,6 +6966,18 @@ pub(crate) fn push_pinned_buf_capped<T>(pool: &mut Vec<T>, buf: T, cap: usize) {
     }
 }
 
+/// Starts a session save thread on the service's CPUs: the GPU worker that starts it is pinned
+/// to one core, which the thread and its encryption workers would otherwise inherit.
+#[cfg(any(feature = "cuda", test))]
+fn spawn_saver_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::spawn(|| {
+        qwen4_cache::thread_affinity::restore_service_cpus();
+        work()
+    })
+}
+
 /// Bounded pool of background L2 session save threads tagged by `run_id` so concurrent requests
 /// with unrelated `run_id`s never stall waiting for an earlier request's CPU checkpoint write.
 #[cfg(any(feature = "cuda", test))]
@@ -7014,7 +7026,7 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
                 reclaimed.push(val);
             }
         }
-        self.pending.push((run_id, std::thread::spawn(work)));
+        self.pending.push((run_id, spawn_saver_thread(work)));
         reclaimed
     }
 
@@ -7058,7 +7070,7 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
         F: FnOnce() -> T + Send + 'static,
     {
         let previous = self.join();
-        self.pending.push((None, std::thread::spawn(work)));
+        self.pending.push((None, spawn_saver_thread(work)));
         previous
     }
 
@@ -51218,6 +51230,34 @@ mod tests {
         quantize_dflash2_fp8_parallel(&src, &specs, &mut par_q, &mut par_s);
         assert_eq!(par_q, serial_q);
         assert_eq!(par_s, serial_s);
+    }
+
+    /// A checkpoint save started by the pinned GPU worker must run on the service's CPUs, not on
+    /// the single core it would otherwise inherit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn area2_background_saver_inherits_service_mask() {
+        fn mask() -> String {
+            let s = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim().into()
+        }
+        std::thread::spawn(|| {
+            let expected = mask();
+            assert!(
+                expected.contains('-') || expected.contains(','),
+                "needs a service allowed at least two CPUs, got {expected}"
+            );
+            let cpu = qwen4_cache::thread_affinity::CpuSet::of_current_thread()
+                .and_then(|set| set.cpus().next())
+                .expect("Linux reports thread affinity");
+            assert!(qwen4_cache::thread_affinity::pin_current_thread_to_cpu(cpu));
+            assert_eq!(mask(), cpu.to_string());
+            let mut saver = BackgroundSessionSaver::default();
+            saver.spawn_tagged(Some("area2".into()), mask);
+            assert_eq!(saver.join_all(), vec![expected]);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

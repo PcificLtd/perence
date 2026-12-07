@@ -1613,8 +1613,8 @@ pub fn resolve_max_new_admits_per_tick(decoding: usize, unified_memory: bool) ->
 /// - Idle (`decoding == 0`): full `base_chunk` every tick.
 /// - Discrete GPUs (`!unified_memory`): full `resolve_active_prefill_chunk` every tick (`1024`).
 /// - Unified-memory GB10 with multiple long prompts queued (`pending_long_count >= 1`, e.g.
-///   concurrent multi-tool workflows): `1024`-token chunks `1:1` to halve weight-streaming
-///   overhead and slash TTFT while still yielding every `~280 ms`.
+///   concurrent multi-tool workflows or burst waves): full `base_chunk` (`2048`-token) chunks `1:1`
+///   to halve weight-streaming overhead and slash TTFT while still interleaving decode between chunks.
 /// - Unified-memory GB10 with a lone long prompt arriving into `decoding >= 2` active short streams:
 ///   starts at `128`-token chunks every `20` decode ticks (`<= +20%` ITL impact on short streams),
 ///   then ages to `(256, 4)` after `5,000 ms` and `(512, 1)` after `10,000 ms` so no long prompt
@@ -1637,7 +1637,7 @@ pub fn resolve_chunked_prefill_cadence(
         return (ov.clamp(64, base_chunk.max(256)), 1);
     }
     if pending_long_count >= 1 {
-        (1024usize.min(base_chunk.max(256)), 1)
+        (base_chunk.max(256), 1)
     } else if decoding >= 2 {
         if waited_ms >= 10_000.0 {
             (512usize.min(base_chunk.max(256)), 1)
@@ -4538,6 +4538,56 @@ pub fn sample_from_topk_candidates_masked(
     sample_from_topk_candidates(sampler, cands, params, generated)
 }
 
+/// Samples from top-k candidates after dropping any token ID listed in `forbidden`. Returns `None`
+/// in the degenerate case where every candidate is forbidden so the caller can fall back to full
+/// vocabulary logits.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn sample_from_topk_candidates_forbid_ids(
+    sampler: &mut crate::qwen4_sampler::TokenSampler,
+    cands: &[(i32, f32)],
+    params: &SamplingParams,
+    generated: &[i32],
+    forbidden: &[usize],
+) -> Option<i32> {
+    let filtered: Vec<(i32, f32)> = cands
+        .iter()
+        .copied()
+        .filter(|&(id, _)| id < 0 || !forbidden.contains(&(id as usize)))
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    Some(sample_from_topk_candidates(sampler, &filtered, params, generated))
+}
+
+/// Samples one row from full `[VOCAB_SIZE]` logits while forbidding every EOS token ID in
+/// `eos_ids` (used for thinking-phase structured JSON rows when GPU bitmasks are skipped). If
+/// every non-EOS logit is non-finite and the sampler still produces an EOS ID, falls back to
+/// `think_close_id` so a thinking structured request can never terminate before its JSON answer.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn sample_thinking_non_eos_logits(
+    sampler: &mut crate::qwen4_sampler::TokenSampler,
+    logits: &mut [f32],
+    params: &SamplingParams,
+    generated: &[i32],
+    eos_ids: &[usize],
+    think_close_id: Option<i32>,
+) -> i32 {
+    for &id in eos_ids {
+        if let Some(l) = logits.get_mut(id) {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+    let tok = sampler.sample(logits, params, generated);
+    if tok >= 0
+        && eos_ids.contains(&(tok as usize))
+        && let Some(close) = think_close_id
+    {
+        return close;
+    }
+    tok
+}
+
 pub fn sample_from_topk_candidates(
     sampler: &mut crate::qwen4_sampler::TokenSampler,
     cands: &[(i32, f32)],
@@ -4985,17 +5035,75 @@ pub(crate) trait ConcurrentSlotBackend {
     }
 }
 
-/// Whether a decode or verify round must build per-row grammar masks. Any row with a JSON
-/// grammar needs them, even one still thinking: a thinking row may not end the response, and a
-/// drafted `</think>` inside a verified block turns the rows after it into JSON rows.
+/// Whether a plain concurrent decode step must build per-row GPU grammar bitmasks. Only rows
+/// whose grammar has already left `<think>` require GPU bitmasks; thinking-only grammar rows
+/// forbid only the two EOS IDs on the host and stay on the fast unmasked `lm_head` path.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn rows_need_grammar_masks(
     slots: impl IntoIterator<Item = usize>,
     slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
 ) -> bool {
+    slots.into_iter().any(|slot| {
+        slot_grammars
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|g| !g.is_in_thinking())
+    })
+}
+
+/// Whether a speculative verify round must build per-row GPU grammar bitmasks: true when any slot
+/// has a grammar that has already left `<think>`, OR is still inside `<think>` and at least one
+/// of its `k - 1` drafted tokens is `</think>` (crossing into JSON inside the block) or an EOS ID.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn spec_rows_need_grammar_masks(
+    slots: &[usize],
+    drafts: &[i32],
+    k: usize,
+    slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+    eos_ids: &[usize],
+) -> bool {
+    let d_stride = k.saturating_sub(1);
+    slots.iter().enumerate().any(|(ci, &slot)| {
+        let Some(g) = slot_grammars.get(slot).and_then(Option::as_ref) else {
+            return false;
+        };
+        if !g.is_in_thinking() {
+            return true;
+        }
+        let close = g.think_close_id();
+        let row_drafts = drafts.get(ci * d_stride..(ci + 1) * d_stride).unwrap_or(&[]);
+        row_drafts
+            .iter()
+            .any(|&dtok| close == Some(dtok) || (dtok >= 0 && eos_ids.contains(&(dtok as usize))))
+    })
+}
+
+/// Returns `(row_index, verify_row_in_x_in)` for every thinking-grammar slot whose unmasked
+/// speculative verify emitted an EOS token as its final (not-yet-consumed) token. Because
+/// `spec_rows_need_grammar_masks` guarantees no draft of a thinking slot is EOS or `</think>`,
+/// only the final bonus/correction token can be EOS and it has not entered KV/SSM/PLE state yet.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn spec_thinking_eos_rows(
+    slots: &[usize],
+    accepted: &[Vec<i32>],
+    k: usize,
+    slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+    eos_ids: &[usize],
+) -> Vec<(usize, usize)> {
     slots
-        .into_iter()
-        .any(|slot| slot_grammars.get(slot).is_some_and(Option::is_some))
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, &slot)| {
+            let g = slot_grammars.get(slot).and_then(Option::as_ref)?;
+            if !g.is_in_thinking() {
+                return None;
+            }
+            let block = accepted.get(ci)?;
+            let &last = block.last()?;
+            let is_eos = last >= 0 && eos_ids.contains(&(last as usize));
+            is_eos.then_some((ci, ci * k + (block.len() - 1)))
+        })
+        .collect()
 }
 
 /// Applies a JSON grammar to host logits: while it is still thinking only the end-of-response
@@ -5526,6 +5634,7 @@ struct PendingBgPrefill {
     parked_in_slot: bool,
     is_interactive: bool,
     started_ms: f64,
+    burst_mode: bool,
 }
 
 /// Reserves a slot for `job` and starts its chunked background prefill (running chunk 0).
@@ -5537,7 +5646,7 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
     sched: &mut ConcurrentScheduler,
     live: &mut std::collections::BTreeMap<usize, LiveConcurrentSlot>,
     mut job: ConcurrentJob,
-    chunk_limit: usize,
+    (chunk_limit, burst_mode): (usize, bool),
 ) -> Result<Option<Box<PendingBgPrefill>>, Box<ConcurrentJob>> {
     use qwen4_cache::paged_slot_pool::SlotPoolError;
     let now = release_stale_auto_prefixes(backend, sched);
@@ -5593,6 +5702,7 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
                 parked_in_slot: false,
                 is_interactive,
                 started_ms,
+                burst_mode,
             })))
         }
         Ok(BgPrefillStep::Finished(out)) => {
@@ -5672,30 +5782,36 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
                 hard_plain_slots.push(kv_ready_slots[idx]);
             }
         }
-        let spec_mode = choose_tick_spec_mode(
-            part.spec_indices.len(),
-            low_acc_slots.len(),
-            sched.last_tick_was_spec,
-        );
-        if part.spec_indices.len() + low_acc_slots.len() > 0 {
-            sched.last_tick_was_spec = spec_mode;
-        }
-        if !spec_mode {
+        if !hard_plain_slots.is_empty() {
+            // Never split a tick into TWO 40-layer forward passes when any slot has a hard plain
+            // veto (e.g., RingCoverage, Sampling, BatchBounds): route every ready slot into one
+            // unified plain pass without flipping `sched.last_tick_was_spec`, so eligible slots
+            // stay inside their hysteresis band and resume speculating once the hard veto clears.
             for idx in part.spec_indices {
                 plain_slots.push(kv_ready_slots[idx]);
             }
             plain_slots.extend(low_acc_slots);
             plain_slots.extend(hard_plain_slots);
         } else {
-            for idx in part.spec_indices {
-                spec_slots.push(kv_ready_slots[idx]);
+            let spec_mode = choose_tick_spec_mode(
+                part.spec_indices.len(),
+                low_acc_slots.len(),
+                sched.last_tick_was_spec,
+            );
+            if part.spec_indices.len() + low_acc_slots.len() > 0 {
+                sched.last_tick_was_spec = spec_mode;
             }
-            if !spec_slots.is_empty() && hard_plain_slots.is_empty() {
-                spec_slots.extend(low_acc_slots);
-            } else {
+            if !spec_mode {
+                for idx in part.spec_indices {
+                    plain_slots.push(kv_ready_slots[idx]);
+                }
                 plain_slots.extend(low_acc_slots);
+            } else {
+                for idx in part.spec_indices {
+                    spec_slots.push(kv_ready_slots[idx]);
+                }
+                spec_slots.extend(low_acc_slots);
             }
-            plain_slots.extend(hard_plain_slots);
         }
     } else {
         spec_slots = kv_ready_slots;
@@ -5892,6 +6008,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
     let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
     let mut bg_decode_cooldown: usize = 0;
+    let mut prefill_burst_active = false;
     let mut interactive_blocked = false;
     loop {
         if bg_prefill.as_ref().is_none_or(|b| b.parked_in_slot) {
@@ -5907,6 +6024,18 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         {
             pending.push_back(job);
             interactive_blocked = false;
+        }
+        let pending_long_now = pending_long_prompt_count(&pending);
+        if pending_long_now >= 2 || (bg_prefill.is_some() && pending_long_now >= 1) {
+            prefill_burst_active = true;
+        } else if bg_prefill.is_none() && pending_long_now == 0 {
+            prefill_burst_active = false;
+        }
+        if prefill_burst_active
+            && let Some(ref mut bg) = bg_prefill
+        {
+            bg.burst_mode = true;
+            bg_decode_cooldown = 0;
         }
         let now = backend.now_ms();
         for job in &pending {
@@ -5965,9 +6094,11 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             && let Some(mut bg) = bg_prefill.take()
         {
             let decoding = live.len();
+            let effective_pending_long =
+                pending_long_prompt_count(&pending).max(usize::from(bg.burst_mode));
             let (chunk_limit, decode_stride) = backend.chunked_prefill_cadence(
                 decoding,
-                pending_long_prompt_count(&pending),
+                effective_pending_long,
                 sched.prefill_chunk(),
                 (now - bg.started_ms).max(0.0),
             );
@@ -6057,9 +6188,10 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     break;
                 }
                 let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
+                let short_limit = if prefill_burst_active { sched.prefill_chunk() } else { bg_chunk };
                 // A short job that parked the in-flight prefill is admitted ahead of an older
                 // long one that has to wait for that prefill anyway.
-                let Some(job) = take_next_concurrent_job_fair(&mut pending, bg_chunk, &waiting_since, now, |j| {
+                let Some(job) = take_next_concurrent_job_fair(&mut pending, short_limit, &waiting_since, now, |j| {
                     !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk)
                 }) else {
                     break;
@@ -6090,14 +6222,23 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 {
                     // The first chunk follows the same cadence as every later one: its width,
                     // and the decode ticks the live streams get before the second chunk.
+                    let pending_after_pop = pending_long_prompt_count(&pending);
+                    let burst_mode = prefill_burst_active || pending_after_pop >= 1;
+                    let effective_pending_long = pending_after_pop.max(usize::from(burst_mode));
                     let (first_chunk, decode_stride) = backend.chunked_prefill_cadence(
                         decoding,
-                        pending_long_prompt_count(&pending),
+                        effective_pending_long,
                         sched.prefill_chunk(),
                         0.0,
                     );
                     let t0 = backend.now_ms();
-                    let started = start_chunked_bg_prefill(backend, sched, &mut live, job, first_chunk);
+                    let started = start_chunked_bg_prefill(
+                        backend,
+                        sched,
+                        &mut live,
+                        job,
+                        (first_chunk, burst_mode),
+                    );
                     let ms = backend.now_ms() - t0;
                     sched.record_decode_stall(ms);
                     match started {
@@ -10105,11 +10246,11 @@ pub(crate) enum SpecGraphAction {
 }
 
 /// Bounded per-pool cache of captured speculative round graphs: a shape's first round runs
-/// eagerly (warming its `cuBLASLt` plans), its next round without a grammar mask captures, later
-/// ones replay. A grammar round cannot record stage 2 (its mask changes every round), so it
-/// replays a captured shape around an eager stage 2 and runs an uncaptured one eagerly, leaving
-/// the capture to the next unmasked round. A failed recording keeps the shape eager. Past [`CONCURRENT_SPEC_GRAPH_CACHE_MAX`] shapes the least
-/// recently used entry is dropped (which destroys its graphs).
+/// eagerly (warming its `cuBLASLt` plans), its next round captures (all 4 stages on an unmasked
+/// round, or stages 0, 1, and 3 on a masked round while stage 2 stays `None` until the first
+/// unmasked round completes it), and later rounds replay. Only a genuine CUDA capture error marks
+/// the shape failed. Past [`CONCURRENT_SPEC_GRAPH_CACHE_MAX`] shapes the least recently used entry
+/// is dropped (which destroys its graphs).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) struct SpecGraphCache<G> {
     graphs: Vec<(ConcurrentSpecGraphKey, G, u64)>,
@@ -10138,7 +10279,6 @@ impl<G> SpecGraphCache<G> {
         enabled: bool,
         cuda_graphs: bool,
         profiling_layers: bool,
-        masked_round: bool,
     ) -> SpecGraphAction {
         let warm_seen = !self.warm.insert(key);
         if !should_use_concurrent_spec_graph(enabled, cuda_graphs, profiling_layers, warm_seen)
@@ -10152,7 +10292,6 @@ impl<G> SpecGraphCache<G> {
                 entry.2 = self.tick;
                 SpecGraphAction::Replay
             }
-            None if masked_round => SpecGraphAction::Eager,
             None => SpecGraphAction::Capture,
         }
     }
@@ -10175,6 +10314,10 @@ impl<G> SpecGraphCache<G> {
         self.graphs.iter().find(|e| e.0 == key).map(|e| &e.1)
     }
 
+    pub(crate) fn get_mut(&mut self, key: ConcurrentSpecGraphKey) -> Option<&mut G> {
+        self.graphs.iter_mut().find(|e| e.0 == key).map(|e| &mut e.1)
+    }
+
     pub(crate) fn mark_failed(&mut self, key: ConcurrentSpecGraphKey) {
         self.failed.insert(key);
         self.graphs.retain(|e| e.0 != key);
@@ -10184,6 +10327,63 @@ impl<G> SpecGraphCache<G> {
     pub(crate) fn len(&self) -> usize {
         self.graphs.len()
     }
+}
+
+/// Execution mode for one graph stage (`0..4`) of a concurrent speculative verify round.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecStageExec {
+    /// Masked stage 2: run `launch_spec_lmhead_verify_masked` eagerly without failing capture.
+    MaskedEager,
+    /// Replay the cached CUDA graph for this stage.
+    Replay,
+    /// Capture this stage (either initial capture or completing missing stage 2 on a replay round).
+    Capture,
+    /// Run this stage eagerly.
+    Eager,
+}
+
+/// Chooses how verify graph stage `stage` executes on this round.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn plan_spec_stage_exec(
+    action: SpecGraphAction,
+    stage: usize,
+    has_cached_stage: bool,
+    masked_round: bool,
+    capture_ok: bool,
+) -> SpecStageExec {
+    if stage == 2 && masked_round {
+        return SpecStageExec::MaskedEager;
+    }
+    match action {
+        SpecGraphAction::Replay => {
+            if has_cached_stage {
+                SpecStageExec::Replay
+            } else if stage == 2 && capture_ok {
+                SpecStageExec::Capture
+            } else {
+                SpecStageExec::Eager
+            }
+        }
+        SpecGraphAction::Capture => {
+            if capture_ok {
+                SpecStageExec::Capture
+            } else {
+                SpecStageExec::Eager
+            }
+        }
+        SpecGraphAction::Eager => SpecStageExec::Eager,
+    }
+}
+
+/// Whether a capture round produced every graph stage required for `masked_round`:
+/// stages 0, 1, and 3 are always required; stage 2 is required only on unmasked rounds.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn spec_round_capture_complete(
+    present: [bool; CONCURRENT_SPEC_GRAPH_STAGES],
+    masked_round: bool,
+) -> bool {
+    present[0] && present[1] && present[3] && (masked_round || present[2])
 }
 
 /// One step of a concurrent speculative round after its tokens are staged.
@@ -14486,7 +14686,9 @@ mod cuda_engine {
         resolve_prefill_chunk, l2_persist_transition, MAX_CONCURRENT_SPEC_SLOTS,
         prefill_slot_forces_dflash2, resolve_use_sm120,
         VerifyLayerStage, VERIFY_LAYER_PROFILE_EVENTS, sum_verify_layer_stages,
-        verify_layer_profile_line, SpecGraphAction, SpecGraphCache, SpecVerifyStage,
+        verify_layer_profile_line, SpecGraphAction, SpecGraphCache, SpecStageExec, SpecVerifyStage,
+        plan_spec_stage_exec, spec_round_capture_complete,
+        sample_from_topk_candidates_forbid_ids, sample_thinking_non_eos_logits,
         concurrent_spec_graph_key, concurrent_spec_verify_plan, CONCURRENT_SPEC_GRAPH_STAGES,
         V29_KERNEL_ABI, V29Switches, v29_profile_fields, V30_KERNEL_ABI, v30_profile_fields, cublaslt_prewarm_buckets,
         V30Switches, V30_GDN_RECUR_2WARP, V30_GDN_RECUR_2WARP_DIMS, V30_MOE_GATE_UP_W4A4_M16, V30_MOE_DOWN_W4A4_M16,
@@ -29639,10 +29841,11 @@ mod cuda_engine {
         draft_graphs: SpecGraphCache<CapturedGraph>,
     }
 
-    /// The [`CONCURRENT_SPEC_GRAPH_STAGES`] captured verify graphs of one round shape, plus the
-    /// host HC ping-pong state Layer 0 leaves (the later stages' kernel arguments depend on it).
+    /// The [`CONCURRENT_SPEC_GRAPH_STAGES`] captured verify graphs of one round shape (stage 2 may
+    /// remain `None` when first captured on a masked round, then filled on the first unmasked
+    /// round), plus the host HC ping-pong state Layer 0 leaves (later stages depend on it).
     struct SpecRoundGraphs {
-        stages: Vec<CapturedGraph>,
+        stages: [Option<CapturedGraph>; CONCURRENT_SPEC_GRAPH_STAGES],
         hc_after_l0: HcPingPongState,
     }
 
@@ -34281,7 +34484,7 @@ mod cuda_engine {
         fn launch_spec_draft_graphed(&mut self, spec: &mut ConcurrentSpecPool, c: usize) -> Result<()> {
             let key = concurrent_spec_graph_key(c, CONCURRENT_SPEC_K, false, false, 1);
             let enabled = self.concurrent_spec_graphs_env && self.wave3c.v29.dflash2_dynlen;
-            match spec.draft_graphs.action(key, enabled, self.use_cuda_graphs, false, false) {
+            match spec.draft_graphs.action(key, enabled, self.use_cuda_graphs, false) {
                 SpecGraphAction::Replay => match spec.draft_graphs.get(key) {
                     Some(graph) => {
                         graph.launch_on(&self.backend)?;
@@ -35459,7 +35662,13 @@ mod cuda_engine {
             // kernel is loaded and the partials fit the drafter's split-KV buffers.
             let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0) + k;
             let want_splits = choose_paged_verify_splits(max_kv_len, self.wave3c.paged_verify_splits_env.as_deref());
-            let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
+            let has_active_grammar = super::spec_rows_need_grammar_masks(
+                &slots,
+                &drafts,
+                k,
+                slot_grammars,
+                &self.grammar_vocab.eos_ids,
+            );
             let (action, graph_key) = {
                 let Some(spec) = pool.spec.as_mut() else {
                     bail!("concurrent speculative step without a speculative pool");
@@ -35483,13 +35692,15 @@ mod cuda_engine {
                     self.concurrent_spec_graphs_env,
                     self.use_cuda_graphs,
                     self.verify_layer_prof.is_some(),
-                    has_active_grammar,
                 );
                 (action, graph_key)
             };
             let side_stream = self.spec_engram_overlap.as_ref().map(|(s, _)| s.raw());
-            let mut captured: Vec<CapturedGraph> = Vec::with_capacity(CONCURRENT_SPEC_GRAPH_STAGES);
-            let mut capture_ok = action == SpecGraphAction::Capture;
+            let mut captured: [Option<CapturedGraph>; CONCURRENT_SPEC_GRAPH_STAGES] =
+                std::array::from_fn(|_| None);
+            let mut completed_stage2: Option<CapturedGraph> = None;
+            let mut stage2_capture_failed = false;
+            let mut capture_ok = action != SpecGraphAction::Eager;
             let mut verify_grammar_mask: Option<(u64, usize)> = None;
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
@@ -35563,50 +35774,79 @@ mod cuda_engine {
                         let Some(spec) = pool.spec.as_ref() else {
                             bail!("concurrent speculative step without a speculative pool");
                         };
-                        // Stage 2 with an active grammar runs eagerly with the fresh device bitmask
-                        // while Stages 0, 1, and 3 replay their captured CUDA graphs. A masked
-                        // round never captures (`SpecGraphCache::action`).
-                        if g == 2 && verify_grammar_mask.is_some() {
-                            self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
-                            continue;
-                        }
                         let replay = match action {
                             SpecGraphAction::Replay => spec.spec_graphs.get(graph_key),
                             _ => None,
                         };
-                        if let Some(graphs) = replay {
-                            graphs.stages[g].launch_on(&self.backend)?;
-                            if g == 0 {
-                                hc_state = graphs.hc_after_l0;
+                        let has_cached_stage = replay.is_some_and(|gr| gr.stages[g].is_some());
+                        match plan_spec_stage_exec(
+                            action,
+                            g,
+                            has_cached_stage,
+                            verify_grammar_mask.is_some(),
+                            capture_ok,
+                        ) {
+                            SpecStageExec::MaskedEager => {
+                                // Stage 2 with an active grammar runs eagerly with the fresh
+                                // device bitmask while stages 0, 1, and 3 capture or replay.
+                                self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
+                                continue;
                             }
-                        } else if capture_ok {
-                            let launched = match self.backend.begin_graph_capture() {
-                                Ok(()) => self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state),
-                                Err(err) => Err(anyhow!("begin graph capture: {err}")),
-                            };
-                            let graph = self.backend.end_graph_capture();
-                            match (launched, graph) {
-                                (Ok(next), Ok(graph)) => {
-                                    graph.launch_on(&self.backend)?;
-                                    captured.push(graph);
-                                    hc_state = next;
-                                }
-                                (launched, graph) => {
-                                    warn!(
-                                        c,
-                                        k,
-                                        stage = g,
-                                        capture = ?launched.err(),
-                                        instantiate = ?graph.err(),
-                                        "concurrent speculative graph capture failed; shape stays eager"
-                                    );
-                                    capture_ok = false;
-                                    hc_state =
-                                        self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state)?;
+                            SpecStageExec::Replay => {
+                                let Some(graphs) = replay else {
+                                    bail!("replay stage without cached graphs");
+                                };
+                                let Some(graph) = graphs.stages[g].as_ref() else {
+                                    bail!("replay stage {g} missing cached graph");
+                                };
+                                graph.launch_on(&self.backend)?;
+                                if g == 0 {
+                                    hc_state = graphs.hc_after_l0;
                                 }
                             }
-                        } else {
-                            hc_state = self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state)?;
+                            SpecStageExec::Capture => {
+                                let launched = match self.backend.begin_graph_capture() {
+                                    Ok(()) => self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state),
+                                    Err(err) => Err(anyhow!("begin graph capture: {err}")),
+                                };
+                                let graph = self.backend.end_graph_capture();
+                                match (launched, graph) {
+                                    (Ok(next), Ok(graph)) => {
+                                        graph.launch_on(&self.backend)?;
+                                        if action == SpecGraphAction::Replay && g == 2 {
+                                            completed_stage2 = Some(graph);
+                                        } else {
+                                            captured[g] = Some(graph);
+                                        }
+                                        hc_state = next;
+                                    }
+                                    (launched, graph) => {
+                                        warn!(
+                                            c,
+                                            k,
+                                            stage = g,
+                                            capture = ?launched.err(),
+                                            instantiate = ?graph.err(),
+                                            "concurrent speculative graph capture failed; shape stays eager"
+                                        );
+                                        capture_ok = false;
+                                        if action == SpecGraphAction::Replay && g == 2 {
+                                            stage2_capture_failed = true;
+                                        }
+                                        hc_state = self.launch_spec_graph_stage(
+                                            pool,
+                                            spec,
+                                            g,
+                                            (c, k),
+                                            ple_active,
+                                            hc_state,
+                                        )?;
+                                    }
+                                }
+                            }
+                            SpecStageExec::Eager => {
+                                hc_state = self.launch_spec_graph_stage(pool, spec, g, (c, k), ple_active, hc_state)?;
+                            }
                         }
                         if g == 0 {
                             hc_after_l0 = hc_state;
@@ -35624,13 +35864,26 @@ mod cuda_engine {
                 }
             }
             match action {
-                SpecGraphAction::Replay => self.wave3c.concurrent_spec_graph_hits += 1,
+                SpecGraphAction::Replay => {
+                    if let Some(spec) = pool.spec.as_mut() {
+                        if let Some(g2) = completed_stage2 {
+                            if let Some(entry) = spec.spec_graphs.get_mut(graph_key) {
+                                entry.stages[2] = Some(g2);
+                            }
+                        } else if stage2_capture_failed {
+                            spec.spec_graphs.mark_failed(graph_key);
+                        }
+                    }
+                    self.wave3c.concurrent_spec_graph_hits += 1;
+                }
                 SpecGraphAction::Capture => {
                     if let Some(spec) = pool.spec.as_mut() {
-                        if capture_ok && captured.len() == CONCURRENT_SPEC_GRAPH_STAGES {
+                        let present = std::array::from_fn(|i| captured[i].is_some());
+                        if capture_ok && spec_round_capture_complete(present, has_active_grammar) {
                             self.wave3c.concurrent_spec_graph_captures += 1;
-                            let evicted =
-                                spec.spec_graphs.insert(graph_key, SpecRoundGraphs { stages: captured, hc_after_l0 });
+                            let evicted = spec
+                                .spec_graphs
+                                .insert(graph_key, SpecRoundGraphs { stages: captured, hc_after_l0 });
                             self.wave3c.concurrent_spec_graph_evictions += u64::from(evicted);
                         } else {
                             spec.spec_graphs.mark_failed(graph_key);
@@ -35676,6 +35929,57 @@ mod cuda_engine {
                 let n = n as usize;
                 counts.push(n);
                 accepted.push((0..n).map(|j| word(rb, ci * k + j)).collect::<Vec<i32>>());
+            }
+            if !has_active_grammar {
+                // Unmasked verify guard: if a thinking-grammar slot's final (unconsumed) bonus or
+                // correction token happens to be EOS, resample that single row from `scratch.x_in`
+                // with EOS forbidden so KV/SSM/grammar state never desyncs and EOS never terminates
+                // before `</think>` + JSON.
+                let eos_rows = super::spec_thinking_eos_rows(
+                    &slots,
+                    &accepted,
+                    k,
+                    slot_grammars,
+                    &self.grammar_vocab.eos_ids,
+                );
+                if !eos_rows.is_empty() {
+                    let x_f32 = self.scratch.x_in.device_ptr();
+                    for (ci, x_row) in eos_rows {
+                        {
+                            let ctx = self.dense_ctx();
+                            launch_dense(
+                                &ctx,
+                                &self.lm_head,
+                                x_f32 + (x_row * HIDDEN_SIZE * 4) as u64,
+                                self.scratch.logits.device_ptr(),
+                                1,
+                            )?;
+                        }
+                        self.sync_and_read_logits(1)?;
+                        let slot = slots[ci];
+                        let (seed, step) = pool
+                            .spec
+                            .as_ref()
+                            .and_then(|sp| sp.rng[slot])
+                            .unwrap_or((rows[ci].sampling.seed, 0));
+                        let mut sampler = TokenSampler::new(seed ^ u64::from(step));
+                        let close_id = slot_grammars
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .and_then(|g| g.think_close_id());
+                        let replacement = sample_thinking_non_eos_logits(
+                            &mut sampler,
+                            &mut self.host_logits[..VOCAB_SIZE],
+                            rows[ci].sampling,
+                            rows[ci].generated,
+                            &self.grammar_vocab.eos_ids,
+                            close_id,
+                        );
+                        if let Some(last_tok) = accepted[ci].last_mut() {
+                            *last_tok = replacement;
+                        }
+                    }
+                }
             }
             if k > K {
                 self.wave3c.suffix_k12_rounds += 1;
@@ -35960,6 +36264,7 @@ mod cuda_engine {
                 && ((c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
                     || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some()));
             let mut full_rows = concurrent_full_logits_rows(rows);
+            let mut extra_full_rows: Vec<usize> = Vec::new();
             let mut next = vec![0i32; c];
             if full_rows.len() < c
                 && use_batched_lmhead
@@ -36003,14 +36308,37 @@ mod cuda_engine {
                     let cands = concurrent_topk_readback_row(rb, i);
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                    let mask_ref = row_masks.as_ref().map(|m| &*m[i]);
-                    next[i] = sample_from_topk_candidates_masked(
-                        sampler,
-                        &cands,
-                        row.sampling,
-                        row.generated,
-                        mask_ref,
-                    );
+                    if let Some(ref masks) = row_masks {
+                        next[i] = sample_from_topk_candidates_masked(
+                            sampler,
+                            &cands,
+                            row.sampling,
+                            row.generated,
+                            Some(&*masks[i]),
+                        );
+                    } else if slot_grammars
+                        .get(row.slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(crate::json_grammar::JsonGrammarState::is_in_thinking)
+                    {
+                        match sample_from_topk_candidates_forbid_ids(
+                            sampler,
+                            &cands,
+                            row.sampling,
+                            row.generated,
+                            &self.grammar_vocab.eos_ids,
+                        ) {
+                            Some(tok) => next[i] = tok,
+                            None => extra_full_rows.push(i),
+                        }
+                    } else {
+                        next[i] = sample_from_topk_candidates(
+                            sampler,
+                            &cands,
+                            row.sampling,
+                            row.generated,
+                        );
+                    }
                 }
             } else if row_masks.is_some() || full_rows.len() == c {
                 // Every row samples from full logits: an active JSON grammar without the V31
@@ -36020,12 +36348,17 @@ mod cuda_engine {
             } else {
                 self.sample_concurrent_rows_fused_top32(
                     pool,
-                    rows,
+                    (rows, slot_grammars),
                     samplers,
                     final_x_fp16,
-                    &full_rows,
+                    (&full_rows, &mut extra_full_rows),
                     &mut next,
                 )?;
+            }
+            if !extra_full_rows.is_empty() {
+                full_rows.extend(extra_full_rows);
+                full_rows.sort_unstable();
+                full_rows.dedup();
             }
 
             // 6c. Full-vocabulary logits for the remaining rows, sampled exactly like
@@ -36034,6 +36367,7 @@ mod cuda_engine {
                 self.sample_concurrent_rows_full_logits(
                     rows,
                     samplers,
+                    slot_grammars,
                     &full_rows,
                     row_masks.as_deref(),
                     &mut next,
@@ -36049,10 +36383,10 @@ mod cuda_engine {
         fn sample_concurrent_rows_fused_top32(
             &mut self,
             pool: &mut ConcurrentGpuPool,
-            rows: &[DecodeRow<'_>],
+            (rows, slot_grammars): (&[DecodeRow<'_>], &[Option<crate::json_grammar::JsonGrammarState>]),
             samplers: &mut [Option<TokenSampler>],
             final_x_fp16: Option<u64>,
-            skip_rows: &[usize],
+            (skip_rows, fallback_full_rows): (&[usize], &mut Vec<usize>),
             next: &mut [i32],
         ) -> Result<()> {
             let c = rows.len();
@@ -36110,12 +36444,29 @@ mod cuda_engine {
                         let cands = concurrent_topk_readback_row(rb, i);
                         let sampler = samplers[row.slot]
                             .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                        next[r0 + i] = sample_from_topk_candidates(
-                            sampler,
-                            &cands,
-                            row.sampling,
-                            row.generated,
-                        );
+                        if slot_grammars
+                            .get(row.slot)
+                            .and_then(Option::as_ref)
+                            .is_some_and(crate::json_grammar::JsonGrammarState::is_in_thinking)
+                        {
+                            match sample_from_topk_candidates_forbid_ids(
+                                sampler,
+                                &cands,
+                                row.sampling,
+                                row.generated,
+                                &self.grammar_vocab.eos_ids,
+                            ) {
+                                Some(tok) => next[r0 + i] = tok,
+                                None => fallback_full_rows.push(r0 + i),
+                            }
+                        } else {
+                            next[r0 + i] = sample_from_topk_candidates(
+                                sampler,
+                                &cands,
+                                row.sampling,
+                                row.generated,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -36149,12 +36500,29 @@ mod cuda_engine {
                     let cands = merge_lmhead_topk_partials(&v, &d, LMHEAD_TOPK_MAX_K);
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                    next[r0 + i] = sample_from_topk_candidates(
-                        sampler,
-                        &cands,
-                        row.sampling,
-                        row.generated,
-                    );
+                    if slot_grammars
+                        .get(row.slot)
+                        .and_then(Option::as_ref)
+                        .is_some_and(crate::json_grammar::JsonGrammarState::is_in_thinking)
+                    {
+                        match sample_from_topk_candidates_forbid_ids(
+                            sampler,
+                            &cands,
+                            row.sampling,
+                            row.generated,
+                            &self.grammar_vocab.eos_ids,
+                        ) {
+                            Some(tok) => next[r0 + i] = tok,
+                            None => fallback_full_rows.push(r0 + i),
+                        }
+                    } else {
+                        next[r0 + i] = sample_from_topk_candidates(
+                            sampler,
+                            &cands,
+                            row.sampling,
+                            row.generated,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -36168,6 +36536,7 @@ mod cuda_engine {
             &mut self,
             rows: &[DecodeRow<'_>],
             samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
             full_rows: &[usize],
             masks: Option<&[Arc<[u32]>]>,
             next: &mut [i32],
@@ -36190,13 +36559,37 @@ mod cuda_engine {
                     let i = r - r0;
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
-                    next[r] = sample_full_logits_row(
-                        sampler,
-                        &mut self.host_logits[i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE],
-                        row.sampling,
-                        row.generated,
-                        masks.map(|m| &*m[r]),
-                    );
+                    let row_logits = &mut self.host_logits[i * VOCAB_SIZE..(i + 1) * VOCAB_SIZE];
+                    if let Some(m) = masks {
+                        next[r] = sample_full_logits_row(
+                            sampler,
+                            row_logits,
+                            row.sampling,
+                            row.generated,
+                            Some(&*m[r]),
+                        );
+                    } else if let Some(g) = slot_grammars
+                        .get(row.slot)
+                        .and_then(Option::as_ref)
+                        .filter(|g| g.is_in_thinking())
+                    {
+                        next[r] = sample_thinking_non_eos_logits(
+                            sampler,
+                            row_logits,
+                            row.sampling,
+                            row.generated,
+                            &self.grammar_vocab.eos_ids,
+                            g.think_close_id(),
+                        );
+                    } else {
+                        next[r] = sample_full_logits_row(
+                            sampler,
+                            row_logits,
+                            row.sampling,
+                            row.generated,
+                            None,
+                        );
+                    }
                 }
             }
             Ok(())
@@ -55230,16 +55623,16 @@ mod tests {
     fn agent4a3_spec_graph_cache_warms_then_captures_then_replays_and_stays_bounded() {
         let mut cache: SpecGraphCache<u32> = SpecGraphCache::default();
         let key = concurrent_spec_graph_key(8, 8, true, false, 1);
-        let on = |cache: &mut SpecGraphCache<u32>, key| cache.action(key, true, true, false, false);
+        let on = |cache: &mut SpecGraphCache<u32>, key| cache.action(key, true, true, false);
         assert_eq!(on(&mut cache, key), SpecGraphAction::Eager, "1st round warms plans eagerly");
         assert_eq!(on(&mut cache, key), SpecGraphAction::Capture, "2nd round captures");
         cache.insert(key, 7);
         assert_eq!(on(&mut cache, key), SpecGraphAction::Replay);
         assert_eq!(cache.get(key), Some(&7));
         // Profiling and disabled rounds bypass a captured graph.
-        assert_eq!(cache.action(key, true, true, true, false), SpecGraphAction::Eager);
-        assert_eq!(cache.action(key, false, true, false, false), SpecGraphAction::Eager);
-        assert_eq!(cache.action(key, true, false, false, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, true, true, true), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, false, true, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, true, false, false), SpecGraphAction::Eager);
         // A failed capture keeps that key eager for good.
         let bad = concurrent_spec_graph_key(16, 12, true, false, 1);
         assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
@@ -55413,44 +55806,65 @@ mod tests {
 
     #[test]
     fn area2_masked_capture_remains_retryable() {
-        let mut cache = SpecGraphCache::<()>::default();
+        let mut cache = SpecGraphCache::<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>::default();
         let key = concurrent_spec_graph_key(16, 4, true, true, 1);
-        let pick = |cache: &mut SpecGraphCache<()>, masked| cache.action(key, true, true, false, masked);
-        assert_eq!(pick(&mut cache, false), SpecGraphAction::Eager, "first sighting warms plans");
-        // A grammar round cannot record stage 2 (its mask changes every round), so it runs the
-        // uncaptured shape eagerly and leaves the capture to the next unmasked round.
-        assert_eq!(pick(&mut cache, true), SpecGraphAction::Eager);
-        assert_eq!(pick(&mut cache, true), SpecGraphAction::Eager);
-        assert_eq!(pick(&mut cache, false), SpecGraphAction::Capture);
-        cache.insert(key, ());
-        // Once captured, a grammar round still replays stages 0, 1 and 3.
-        assert_eq!(pick(&mut cache, true), SpecGraphAction::Replay);
-        assert_eq!(pick(&mut cache, false), SpecGraphAction::Replay);
+        let pick = |cache: &mut SpecGraphCache<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>| {
+            cache.action(key, true, true, false)
+        };
+        assert_eq!(pick(&mut cache), SpecGraphAction::Eager, "first sighting warms plans");
+        // On a warm masked round, stages 0, 1, and 3 capture immediately while stage 2 runs masked
+        // eagerly and stays None.
+        assert_eq!(pick(&mut cache), SpecGraphAction::Capture);
+        assert!(spec_round_capture_complete([true, true, false, true], true));
+        cache.insert(key, [Some(0), Some(1), None, Some(3)]);
+        // Every subsequent masked round replays stages 0, 1, and 3.
+        assert_eq!(pick(&mut cache), SpecGraphAction::Replay);
+        assert_eq!(
+            plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, true, true),
+            SpecStageExec::MaskedEager
+        );
+        // First unmasked round replays 0/1/3 and captures stage 2 to complete the entry.
+        assert_eq!(pick(&mut cache), SpecGraphAction::Replay);
+        assert_eq!(
+            plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, false, true),
+            SpecStageExec::Capture
+        );
+        cache.get_mut(key).expect("cached")[2] = Some(2);
+        assert_eq!(
+            plan_spec_stage_exec(SpecGraphAction::Replay, 2, true, false, true),
+            SpecStageExec::Replay
+        );
         // A real recording error still keeps the shape eager.
         cache.mark_failed(key);
-        assert_eq!(pick(&mut cache, false), SpecGraphAction::Eager);
+        assert_eq!(pick(&mut cache), SpecGraphAction::Eager);
     }
 
     #[test]
-    fn area4_masked_round_does_not_consume_a_cold_graph_capture() {
-        let mut cache = SpecGraphCache::<()>::default();
+    fn area4_masked_round_captures_mask_independent_stages_and_never_fails_shape() {
+        let mut cache = SpecGraphCache::<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>::default();
         let key = concurrent_spec_graph_key(4, 4, true, true, 1);
-        assert_eq!(cache.action(key, true, true, false, false), SpecGraphAction::Eager);
-        assert_ne!(cache.action(key, true, true, false, true), SpecGraphAction::Capture);
-        assert_eq!(cache.action(key, true, true, false, false), SpecGraphAction::Capture);
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Eager);
+        // Warm masked round captures stages 0, 1, and 3 immediately.
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Capture);
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true)),
+            [SpecStageExec::Capture, SpecStageExec::Capture, SpecStageExec::MaskedEager, SpecStageExec::Capture]
+        );
+        assert!(spec_round_capture_complete([true, true, false, true], true));
+        cache.insert(key, [Some(0), Some(1), None, Some(3)]);
+        // Next masked round replays stages 0, 1, and 3 instead of staying eager.
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
     }
 
     #[test]
-    fn masked_spec_round_never_records_a_partial_capture() {
-        // A capturing round has no grammar mask, so stage 2 is always recorded with the others
-        // and only a real recording error can leave the capture incomplete.
+    fn masked_spec_round_never_fails_capture_on_masked_stage2() {
         let src = include_str!("gpu_engine.rs");
         let start = src.find("fn decode_concurrent_spec_step(").expect("spec step");
         let body = &src[start..start + src[start..].find("fn decode_concurrent_step(").expect("end")];
         let decide = body.find("spec.spec_graphs.action(").expect("graph decision");
         let gate = body.find("let has_active_grammar").expect("grammar gate");
-        assert!(gate < decide, "the grammar gate must feed the graph decision");
-        let bypass = &body[body.find("if g == 2 && verify_grammar_mask.is_some()").expect("masked stage 2")..];
+        assert!(gate < decide, "the grammar gate must be computed before the verify stage loop");
+        let bypass = &body[body.find("SpecStageExec::MaskedEager => {").expect("masked stage 2")..];
         let bypass = &bypass[..bypass.find("continue;").expect("bypass end")];
         assert!(!bypass.contains("capture_ok = false"), "a masked stage 2 must not fail a capture");
     }
@@ -59149,8 +59563,8 @@ mod tests {
         // Aging prevents starvation: steps up at 5 s -> (256, 4) and at 10 s -> (512, 1).
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 5500.0, None), (256, 4));
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 10_500.0, None), (512, 1));
-        // Multi-long-prompt batch (like 4-tool agentic concurrency) -> 1024-tok chunk 1:1 for fast TTFT!
-        assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (1024, 1));
+        // Multi-long-prompt batch (like 4-tool agentic concurrency) -> full base_chunk 1:1 for fast TTFT!
+        assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (2048, 1));
         // Discrete GPU unchanged.
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 1024, false, 0.0, None), (1024, 1));
     }
@@ -60476,5 +60890,406 @@ mod tests {
             "put_vision must reject a run deleted after admission"
         );
         assert_eq!(caches.vision_bytes(), 0);
+    }
+
+    #[test]
+    fn f6_plain_thinking_grammars_skip_gpu_masks() {
+        use crate::json_grammar::{JsonGrammarState, SchemaNode};
+        let schema = SchemaNode::from_json_schema(&serde_json::json!({"type": "object"}));
+        let mut g_thinking = JsonGrammarState::new(schema.clone(), true, Some(151668));
+        assert!(g_thinking.is_in_thinking());
+        let slots = [Some(g_thinking.clone()), None];
+        assert!(
+            !rows_need_grammar_masks([0, 1], &slots),
+            "thinking-only grammars must not force masked_v31 GPU bitmasks in plain decode"
+        );
+        assert!(g_thinking.advance_bytes(151668, b"</think>", false));
+        assert!(!g_thinking.is_in_thinking());
+        let slots_after = [Some(g_thinking), None];
+        assert!(
+            rows_need_grammar_masks([0, 1], &slots_after),
+            "leaving </think> must enable GPU grammar bitmasks"
+        );
+
+        // Host-side EOS filtering on the unmasked top-32 path drops EOS and selects the next token.
+        let mut sampler = crate::qwen4_sampler::TokenSampler::new(42);
+        let greedy = SamplingParams { temperature: 0.0, top_k: 32, ..Default::default() };
+        let eos_ids = [151643usize, 151645usize];
+        let cands = [(151645i32, 10.0f32), (151643, 9.0), (42, 5.0), (99, 1.0)];
+        assert_eq!(
+            sample_from_topk_candidates_forbid_ids(&mut sampler, &cands, &greedy, &[], &eos_ids),
+            Some(42)
+        );
+        // Degenerate case: all candidates are EOS -> returns None to trigger full-logits fallback.
+        let all_eos = [(151645i32, 10.0f32), (151643, 9.0)];
+        assert_eq!(
+            sample_from_topk_candidates_forbid_ids(&mut sampler, &all_eos, &greedy, &[], &eos_ids),
+            None
+        );
+
+        // Full-logits thinking EOS masking forbids EOS and falls back to </think> if all non-EOS are -inf.
+        let mut logits = vec![-10.0f32; 8];
+        logits[0] = 50.0; // EOS
+        logits[1] = 40.0; // EOS
+        logits[3] = 5.0; // valid thinking token
+        assert_eq!(
+            sample_thinking_non_eos_logits(&mut sampler, &mut logits, &greedy, &[], &[0, 1], Some(2)),
+            3
+        );
+        let mut deg_logits = vec![f32::NEG_INFINITY; 8];
+        deg_logits[0] = 10.0;
+        assert_eq!(
+            sample_thinking_non_eos_logits(&mut sampler, &mut deg_logits, &greedy, &[], &[0, 1], Some(2)),
+            2,
+            "degenerate all-EOS logits must fall back to think_close_id instead of EOS"
+        );
+    }
+
+    #[test]
+    fn f6_spec_verify_skips_gpu_masks_until_close_or_eos_and_recovers_bonus_eos() {
+        use crate::json_grammar::{JsonGrammarState, SchemaNode};
+        let schema = SchemaNode::from_json_schema(&serde_json::json!({"type": "object"}));
+        let think_close = 151668i32;
+        let eos_ids = [151643usize, 151645usize];
+        let g_thinking = JsonGrammarState::new(schema.clone(), true, Some(think_close));
+        let mut g_json = JsonGrammarState::new(schema, true, Some(think_close));
+        assert!(g_json.advance_bytes(think_close, b"</think>", false));
+
+        // Slot 0 thinking, slot 1 no grammar, k = 4 (3 drafts per slot).
+        let slots_think = [Some(g_thinking.clone()), None];
+        let clean_drafts = [10, 11, 12, 20, 21, 22];
+        assert!(
+            !spec_rows_need_grammar_masks(&[0, 1], &clean_drafts, 4, &slots_think, &eos_ids),
+            "all-thinking drafts without </think> or EOS must stay on fast unmasked verify"
+        );
+        // Draft crossing </think> in slot 0 triggers GPU masks.
+        let close_drafts = [10, think_close, 12, 20, 21, 22];
+        assert!(spec_rows_need_grammar_masks(&[0, 1], &close_drafts, 4, &slots_think, &eos_ids));
+        // Draft containing EOS in slot 0 triggers GPU masks.
+        let eos_drafts = [10, 11, 151645, 20, 21, 22];
+        assert!(spec_rows_need_grammar_masks(&[0, 1], &eos_drafts, 4, &slots_think, &eos_ids));
+        // Draft containing </think> or EOS in non-grammar slot 1 does NOT trigger GPU masks.
+        let non_gram_drafts = [10, 11, 12, think_close, 151645, 22];
+        assert!(!spec_rows_need_grammar_masks(&[0, 1], &non_gram_drafts, 4, &slots_think, &eos_ids));
+        // Slot already outside <think> always triggers GPU masks.
+        let slots_json = [Some(g_thinking), Some(g_json)];
+        assert!(spec_rows_need_grammar_masks(&[0, 1], &clean_drafts, 4, &slots_json, &eos_ids));
+
+        // Unmasked verify EOS recovery: detects when a thinking-grammar slot's final unconsumed
+        // bonus/correction token is EOS and maps it to its exact row in scratch.x_in.
+        let accepted = vec![vec![10, 11, 151645], vec![20, 151645]];
+        assert_eq!(
+            spec_thinking_eos_rows(&[0, 1], &accepted, 4, &slots_think, &eos_ids),
+            vec![(0, 2)],
+            "only thinking-grammar slot 0 emitting EOS at block index 2 needs resampling"
+        );
+        // No recovery needed when slot 0 emits </think> (valid transition) or ordinary token.
+        let accepted_ok = vec![vec![10, think_close], vec![20, 151645]];
+        assert!(spec_thinking_eos_rows(&[0, 1], &accepted_ok, 4, &slots_think, &eos_ids).is_empty());
+    }
+
+    #[test]
+    fn f9_masked_spec_shape_captures_immediately_after_warmup() {
+        let mut cache = SpecGraphCache::<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>::default();
+        let key = concurrent_spec_graph_key(16, 4, true, true, 1);
+        // 1st round (masked) warms cuBLASLt plans eagerly.
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Eager);
+        // 2nd round (masked) captures stages 0, 1, 3 immediately while stage 2 runs MaskedEager.
+        assert_eq!(
+            cache.action(key, true, true, false),
+            SpecGraphAction::Capture,
+            "a warm masked shape must capture stages 0/1/3 immediately instead of staying eager forever"
+        );
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true)),
+            [SpecStageExec::Capture, SpecStageExec::Capture, SpecStageExec::MaskedEager, SpecStageExec::Capture]
+        );
+        assert!(spec_round_capture_complete([true, true, false, true], true));
+        assert!(!spec_round_capture_complete([true, true, false, true], false));
+        cache.insert(key, [Some(0), Some(1), None, Some(3)]);
+
+        // 3rd round (still masked): replays stages 0, 1, 3 and runs only stage 2 MaskedEager.
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
+        let cached = *cache.get(key).expect("cached");
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Replay, g, cached[g].is_some(), true, true)),
+            [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::MaskedEager, SpecStageExec::Replay]
+        );
+
+        // 4th round (first unmasked round): replays 0/1/3 and captures stage 2 to complete the entry.
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Replay, g, cached[g].is_some(), false, true)),
+            [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Capture, SpecStageExec::Replay]
+        );
+        cache.get_mut(key).expect("cached")[2] = Some(2);
+
+        // 5th round (unmasked): replays all 4 stages.
+        let full = cache.get(key).expect("cached");
+        assert_eq!(
+            [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Replay, g, full[g].is_some(), false, true)),
+            [SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Replay, SpecStageExec::Replay]
+        );
+
+        // Genuine capture error marks the shape failed and keeps it eager.
+        cache.mark_failed(key);
+        assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Eager);
+    }
+
+    #[test]
+    fn f7_burst_cadence_uses_full_base_chunk_and_stride_one() {
+        // Under burst load (pending_long_count >= 1), use full base_chunk (2048) with stride 1
+        // to halve UMA weight-streaming passes while still interleaving decode between chunks.
+        assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (2048, 1));
+        assert_eq!(resolve_chunked_prefill_cadence(15, 1, 2048, true, 0.0, None), (2048, 1));
+        // Lone arrival protective cadences remain untouched.
+        assert_eq!(resolve_chunked_prefill_cadence(1, 0, 2048, true, 0.0, None), (256, 4));
+        assert_eq!(resolve_chunked_prefill_cadence(2, 0, 2048, true, 0.0, None), (128, 20));
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 5500.0, None), (256, 4));
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 10_500.0, None), (512, 1));
+    }
+
+    #[test]
+    fn f7_c16_mixed_burst_finishes_all_prefills_promptly_including_last_long_prompt() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend { ms_per_tick: 40.0, ..Default::default() };
+        let mut sched = ConcurrentScheduler::new(
+            &SlotCapacityPlan { slots: 16, kv_pages: 16384, kv_bytes: 0, ssm_slot_bytes: 0, ssm_bytes: 0 },
+            KvCacheDType::FP8E4M3,
+            2048,
+        )
+        .expect("scheduler");
+        // Worst-case arrival order: longest prompts (20K) ahead of 10K, 4K, and 1K prompts.
+        let mut lens = Vec::new();
+        lens.extend(std::iter::repeat_n(20_480usize, 4));
+        lens.extend(std::iter::repeat_n(10_240usize, 4));
+        lens.extend(std::iter::repeat_n(4_096usize, 4));
+        lens.extend(std::iter::repeat_n(1_024usize, 4));
+        let jobs: Vec<_> = lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| wave2c_job((i + 1) as u64, len, 120, None, None, &log))
+            .collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+
+        assert_eq!(log.lock().unwrap().done.len(), 16, "all 16 jobs must complete");
+        // Every chunked prefill step in the burst must use full 2048-token chunks (except 1024-token prompts).
+        for &(job_id, kind, n) in &backend.work {
+            if kind == "chunk" {
+                let prompt_len = lens[(job_id - 1) as usize];
+                let expected = prompt_len.min(2048);
+                assert_eq!(
+                    n, expected,
+                    "job {job_id} (len {prompt_len}) regressed to {n}-token chunk instead of {expected}"
+                );
+            }
+        }
+        // The last 20K prompt (job 4) must keep stride = 1 (at most 1 decode tick between chunks),
+        // never regressing to (128, 20) once pending becomes empty!
+        let last_long_chunks: Vec<usize> = backend
+            .work
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.0 == 4 && w.1 == "chunk")
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(last_long_chunks.len(), 10, "20480-token prompt needs exactly 10 x 2048 chunks");
+        for pair in last_long_chunks.windows(2) {
+            let ticks_between = backend.work[pair[0] + 1..pair[1]]
+                .iter()
+                .filter(|w| w.1 == "decode")
+                .count();
+            assert!(
+                ticks_between <= 1,
+                "last long prompt stalled for {ticks_between} decode ticks between chunks"
+            );
+        }
+        // Total prefill chunks across the entire 143K-token burst must stay compact (<= 72).
+        let total_prefill_ops = backend
+            .work
+            .iter()
+            .filter(|w| w.1 == "chunk" || w.1 == "whole")
+            .count();
+        assert!(total_prefill_ops <= 72, "expected <= 72 prefill ops, got {total_prefill_ops}");
+        // Short 1K prompts (jobs 13..=16) must start streaming early (before all 20K prompts finish).
+        let last_short_prefill = backend
+            .work
+            .iter()
+            .rposition(|w| (13..=16).contains(&w.0))
+            .expect("short prompts prefilled");
+        let ticks_before_all_shorts_live = backend.work[..last_short_prefill]
+            .iter()
+            .filter(|w| w.1 == "decode")
+            .count();
+        assert!(
+            ticks_before_all_shorts_live <= 10,
+            "short prompts waited {ticks_before_all_shorts_live} ticks behind long prompts"
+        );
+    }
+
+    #[test]
+    fn f7_lone_long_arrival_after_burst_clears_still_obeys_protective_cadence() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend { ms_per_tick: 40.0, ..Default::default() };
+        let ticks = backend.ticks.clone();
+        let mut sched = ConcurrentScheduler::new(
+            &SlotCapacityPlan { slots: 8, kv_pages: 8192, kv_bytes: 0, ssm_slot_bytes: 0, ssm_bytes: 0 },
+            KvCacheDType::FP8E4M3,
+            2048,
+        )
+        .expect("scheduler");
+        // Initial burst: 2 short decoders + 2 long prompts (4096 each).
+        let jobs = vec![
+            wave2c_job(1, 16, 80, None, None, &log),
+            wave2c_job(2, 16, 80, None, None, &log),
+            wave2c_job(3, 4096, 80, None, None, &log),
+            wave2c_job(4, 4096, 80, None, None, &log),
+        ];
+        // After the 2-prompt burst finishes (~4-5 ticks), a lone 4096-token prompt arrives at tick 12.
+        let mut lone_late = Some(wave2c_job(5, 4096, 2, None, None, &log));
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || {
+            if ticks.get() >= 12 {
+                lone_late.take()
+            } else {
+                None
+            }
+        });
+        assert_eq!(log.lock().unwrap().done.len(), 5);
+        // Burst prompts 3 & 4 used full 2048-token chunks.
+        for id in [3u64, 4] {
+            let chunks: Vec<usize> = backend
+                .work
+                .iter()
+                .filter(|w| w.0 == id && w.1 == "chunk")
+                .map(|w| w.2)
+                .collect();
+            assert_eq!(chunks, vec![2048, 2048], "burst job {id} should finish at 2048-token chunks");
+        }
+        // Lone arrival job 5 after burst cleared must obey (128, 20) protective cadence.
+        let lone_chunks: Vec<_> = backend
+            .work
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.0 == 5 && w.1 == "chunk")
+            .collect();
+        let (first, second) = (lone_chunks[0].0, lone_chunks[1].0);
+        let ticks_between = backend.work[first + 1..second]
+            .iter()
+            .filter(|w| w.1 == "decode")
+            .count();
+        assert_eq!((lone_chunks[0].1.2, ticks_between), (128, 20));
+    }
+
+    #[test]
+    fn f14_hard_plain_veto_runs_single_unified_plain_pass_and_preserves_stay_band() {
+        struct HardVetoBackend {
+            step: usize,
+            split_ticks: usize,
+            passes: Vec<(&'static str, Vec<usize>)>,
+        }
+        impl ConcurrentSlotBackend for HardVetoBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn spec_lookahead(&self) -> usize {
+                4
+            }
+            fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], _k: usize) -> ConcurrentSpecPartition {
+                if rows.len() < 4 {
+                    return ConcurrentSpecPartition {
+                        spec_indices: (0..rows.len()).collect(),
+                        plain_vetoes: Vec::new(),
+                    };
+                }
+                self.step += 1;
+                match self.step {
+                    // Tick A (all 4 live): 4/4 eligible -> enters spec_mode (last_tick_was_spec = true).
+                    1 => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1, 2, 3],
+                        plain_vetoes: Vec::new(),
+                    },
+                    // Tick B: 2 eligible, 1 LowAcceptance, 1 hard plain veto (RingCoverage).
+                    // Must run ONE unified plain pass over all 4 slots (split_ticks == 0)
+                    // without flipping last_tick_was_spec to false.
+                    2 => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1],
+                        plain_vetoes: vec![
+                            (2, SpecRowVeto::LowAcceptance),
+                            (3, SpecRowVeto::RingCoverage),
+                        ],
+                    },
+                    // Tick C: hard veto clears; 2/4 eligible (50%, inside 40%-60% stay band).
+                    // Resumes unified spec pass only because last_tick_was_spec stayed true!
+                    _ => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1],
+                        plain_vetoes: vec![
+                            (2, SpecRowVeto::LowAcceptance),
+                            (3, SpecRowVeto::LowAcceptance),
+                        ],
+                    },
+                }
+            }
+            fn record_split_spec_tick(&mut self) {
+                self.split_ticks += 1;
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.passes.push(("plain", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![11; rows.len()])
+            }
+            fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+                self.passes.push(("spec", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![vec![12, 13]; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+
+        let log = Wave2cLogRef::default();
+        let mut backend = HardVetoBackend { step: 0, split_ticks: 0, passes: Vec::new() };
+        let mut sched = wave2c_scheduler(4, 1024);
+        let jobs = (1..=4).map(|id| wave2c_job(id, 16, 12, None, None, &log)).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+
+        assert_eq!(backend.split_ticks, 0, "hard plain veto must never split a tick into two forward passes");
+        let full_passes: Vec<_> = backend
+            .passes
+            .iter()
+            .filter(|(_, slots)| slots.len() == 4)
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert!(
+            full_passes.len() >= 3,
+            "expected at least 3 full 4-slot passes, got {:?} (all passes: {:?})",
+            full_passes,
+            backend.passes
+        );
+        assert_eq!(
+            &full_passes[..3],
+            &["spec", "plain", "spec"],
+            "tick A spec -> tick B unified plain (no split) -> tick C resumes spec inside 50% stay band"
+        );
+        assert_eq!(log.lock().unwrap().done.len(), 4);
     }
 }

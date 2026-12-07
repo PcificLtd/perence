@@ -850,6 +850,10 @@ impl JsonGrammarState {
         self.in_thinking
     }
 
+    pub fn think_close_id(&self) -> Option<i32> {
+        self.think_close_id
+    }
+
     /// Returns `true` when at least one branch has cleanly completed the root JSON value.
     pub fn is_complete(&self) -> bool {
         if self.in_thinking {
@@ -2353,11 +2357,15 @@ mod tests {
         let g = JsonGrammarState::new(s, true, Some(1));
         let vocab = GrammarVocab::build(vec!["EOS".into(),"</think>".into(),"oops".into(),"{}".into()],vec![0]);
         let slots = [Some(g)];
-        let active = crate::gpu_engine::rows_need_grammar_masks([0], &slots);
+        let drafts_crossing = [2i32, 1, 2];
+        let active = crate::gpu_engine::spec_rows_need_grammar_masks(&[0], &drafts_crossing, 4, &slots, &vocab.eos_ids);
         let mut after = slots[0].clone().unwrap();
         assert!(after.advance_bytes(1, b"</think>", false));
         let mask = if active { after.build_token_mask(&vocab) } else { vocab.all_tokens_mask.clone() };
         assert!(!mask_is_allowed(&mask, 2));
+        // When no draft crosses </think> or EOS, verify runs unmasked.
+        let drafts_inside = [2i32, 2, 2];
+        assert!(!crate::gpu_engine::spec_rows_need_grammar_masks(&[0], &drafts_inside, 4, &slots, &vocab.eos_ids));
     }
 
     #[test]

@@ -396,8 +396,6 @@ pub struct GrammarVocab {
     /// Fast first-byte bucket index (`first_byte -> token IDs`) for O(matching) restricted-string
     /// / enum / key masking without scanning all 248K vocabulary tokens.
     by_first_byte: Vec<Vec<usize>>,
-    /// Masks already built over this vocabulary, keyed by the exact grammar state.
-    mask_cache: MaskCache,
 }
 
 impl GrammarVocab {
@@ -543,14 +541,7 @@ impl GrammarVocab {
             structural_candidates,
             string_boundary_candidates,
             by_first_byte,
-            mask_cache: MaskCache::default(),
         }
-    }
-
-    /// Number of grammar-state masks currently cached for this vocabulary.
-    #[cfg(test)]
-    fn cached_mask_count(&self) -> usize {
-        self.mask_cache.lock().len
     }
 
     /// Returns raw byte slice for `token_id`, empty if out of range.
@@ -816,13 +807,25 @@ fn band_meets(significant: &[u8], side: &NumBounds) -> bool {
 /// request cannot finish before its answer; from the very next token onward, the automaton
 /// strictly enforces the compiled JSON Schema until completion, then permits at most 2 trailing
 /// whitespace bytes and EOS.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct JsonGrammarState {
     in_thinking: bool,
     think_close_id: Option<i32>,
     trailing_ws_bytes: usize,
     /// Active parser branches (normally 1; >1 only when exploring a `Union` / `anyOf` prefix).
     branches: Vec<Vec<Frame>>,
+    /// Request-scoped mask cache shared across clones/rollbacks of this request and dropped when
+    /// the request exits, so generated text and schema literals never persist across requests.
+    mask_cache: Arc<MaskCache>,
+}
+
+impl PartialEq for JsonGrammarState {
+    fn eq(&self, other: &Self) -> bool {
+        self.in_thinking == other.in_thinking
+            && self.think_close_id == other.think_close_id
+            && self.trailing_ws_bytes == other.trailing_ws_bytes
+            && self.branches == other.branches
+    }
 }
 
 impl JsonGrammarState {
@@ -833,7 +836,14 @@ impl JsonGrammarState {
             think_close_id,
             trailing_ws_bytes: 0,
             branches: vec![vec![Frame::Value(schema)]],
+            mask_cache: Arc::default(),
         }
+    }
+
+    /// Number of grammar-state masks currently cached for this request.
+    #[cfg(test)]
+    fn cached_mask_count(&self) -> usize {
+        self.mask_cache.lock().len
     }
 
     pub fn is_in_thinking(&self) -> bool {
@@ -1027,15 +1037,14 @@ impl JsonGrammarState {
         !bytes.is_empty() && self.step_bytes(bytes).is_some()
     }
 
-    /// Packed 32-bit allowed-token bitmask over `vocab`. A state seen before (another row with
-    /// the same schema position, a rolled-back draft, the next step of an unchanged prefix) is
-    /// served from `vocab`'s cache without re-checking any candidate token.
+    /// Packed 32-bit allowed-token bitmask over `vocab`. A state seen before within this request
+    /// (a rolled-back draft, a repeated array element, or the next step of an unchanged prefix) is
+    /// served from the request's own cache without re-checking any candidate token.
     pub fn build_token_mask(&self, vocab: &GrammarVocab) -> Arc<[u32]> {
         if self.in_thinking {
             return Arc::clone(&vocab.non_eos_mask);
         }
-        vocab
-            .mask_cache
+        self.mask_cache
             .get_or_compute(self.trailing_ws_bytes, &self.branches, || self.compute_token_mask(vocab))
     }
 
@@ -2455,10 +2464,10 @@ mod tests {
                             "{schema}"
                         );
                     }
+                    assert!(state.cached_mask_count() <= MAX_CACHED_MASKS);
                 }
             }
         }
-        assert!(vocab.cached_mask_count() <= MAX_CACHED_MASKS);
     }
 
     #[test]
@@ -2615,25 +2624,24 @@ mod tests {
     fn mask_cache_evicts_the_least_recently_used_state_beyond_its_bound() {
         let vocab = parity_vocab();
         let schema = SchemaNode::from_json_schema(&json!({"type": "integer", "minimum": 0}));
+        let root = JsonGrammarState::new(schema, false, None);
         let states: Vec<JsonGrammarState> = (0..MAX_CACHED_MASKS + 64)
             .map(|n| {
-                let mut g = JsonGrammarState::new(schema.clone(), false, None);
+                let mut g = root.clone();
                 assert!(g.advance_bytes(0, (n + 1).to_string().as_bytes(), false));
                 g
             })
             .collect();
         for g in &states {
             let _ = g.build_token_mask(&vocab);
-            assert!(vocab.cached_mask_count() <= MAX_CACHED_MASKS);
+            assert!(root.cached_mask_count() <= MAX_CACHED_MASKS);
         }
-        assert_eq!(vocab.cached_mask_count(), MAX_CACHED_MASKS);
+        assert_eq!(root.cached_mask_count(), MAX_CACHED_MASKS);
         CANDIDATE_CHECKS.with(|n| n.set(0));
         let _ = states.last().unwrap().build_token_mask(&vocab);
         assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0, "the newest state must still be cached");
         let _ = states[0].build_token_mask(&vocab);
         assert!(CANDIDATE_CHECKS.with(|n| n.get()) > 0, "the oldest state must have been evicted");
-        // A cloned vocabulary starts with its own empty cache.
-        assert_eq!(vocab.clone().cached_mask_count(), 0);
     }
 
     #[test]
@@ -2852,5 +2860,39 @@ mod tests {
         let b = cache.get_or_compile(&s1);
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn p1_mask_cache_is_scoped_to_one_request_and_drops_with_it() {
+        let vocab = parity_vocab();
+        let schema = SchemaNode::from_json_schema(&json!({
+            "type": "object",
+            "properties": { "secret_tag": { "enum": ["tenant-a-only"] } },
+            "required": ["secret_tag"],
+            "additionalProperties": false
+        }));
+        let mut req1 = JsonGrammarState::new(schema.clone(), false, None);
+        assert!(req1.advance_bytes(0, br#"{"secret_tag":"#, false));
+        let m1 = req1.build_token_mask(&vocab);
+
+        // Speculative verify clones of the SAME request share its mask cache.
+        let req1_clone = req1.clone();
+        CANDIDATE_CHECKS.with(|n| n.set(0));
+        let m1_clone = req1_clone.build_token_mask(&vocab);
+        assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0, "clones of one request share its cache");
+        assert!(Arc::ptr_eq(&m1, &m1_clone));
+        drop(req1);
+        drop(req1_clone);
+
+        // A second independent request on the same shared vocab must NOT see req1's cache.
+        let mut req2 = JsonGrammarState::new(schema, false, None);
+        assert!(req2.advance_bytes(0, br#"{"secret_tag":"#, false));
+        CANDIDATE_CHECKS.with(|n| n.set(0));
+        let m2 = req2.build_token_mask(&vocab);
+        assert!(
+            CANDIDATE_CHECKS.with(|n| n.get()) > 0,
+            "a separate request must not share cached grammar states across requests/tenants"
+        );
+        assert_eq!(m1.as_ref(), m2.as_ref());
     }
 }

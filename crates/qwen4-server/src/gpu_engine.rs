@@ -3506,6 +3506,8 @@ pub struct AutoPrefixHint {
     pub prefix: std::sync::Arc<[i32]>,
     /// How long this request may keep the pin alive.
     pub ttl: std::time::Duration,
+    /// Deletion generation stamped at admission, so a run deleted mid-prefill never pins.
+    pub run_generation: qwen4_cache::RunGeneration,
 }
 
 impl AutoPrefixHint {
@@ -3676,12 +3678,18 @@ pub fn auto_system_prefix_hint(
         return None;
     }
     let tokens = auto_system_prefix_tokens(prompt, system_role)?;
-    let (tenant, run_id, ttl_secs) = match ext.contract.as_ref() {
-        Some(c) => (c.tenant_id.clone(), c.run_id.clone(), c.cache_ttl_secs),
+    let (tenant, run_id, ttl_secs, run_generation) = match ext.contract.as_ref() {
+        Some(c) => (
+            c.tenant_id.clone(),
+            c.run_id.clone(),
+            c.cache_ttl_secs,
+            c.run_generation,
+        ),
         None => (
             ext.generic_prefix_cache_tenant.clone(),
             ext.generic_run_id.clone(),
             ext.generic_prefix_cache_ttl_secs.unwrap_or(0),
+            ext.run_generation,
         ),
     };
     let prefix = &prompt[..tokens];
@@ -3692,6 +3700,7 @@ pub fn auto_system_prefix_hint(
         run_id,
         prefix: prefix.into(),
         ttl: std::time::Duration::from_secs(ttl_secs),
+        run_generation,
     })
 }
 
@@ -4904,6 +4913,11 @@ pub(crate) trait ConcurrentSlotBackend {
     fn take_deleted_prefix_runs(&mut self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// `false` when `hint`'s run was deleted after this request was admitted, so a mid-prefill
+    /// `DELETE /v1/cache/run/{id}` cannot be resurrected by pinning its system prefix.
+    fn auto_prefix_admitted(&self, _hint: &AutoPrefixHint) -> bool {
+        true
+    }
     /// Milliseconds on a monotonic clock, for prefill stall accounting and job wait times.
     fn now_ms(&mut self) -> f64 {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -5460,8 +5474,10 @@ fn finalize_admitted_slot<B: ConcurrentSlotBackend>(
     {
         tracing::warn!(slot, error = %err, "failed to pin the L1 prefix pages");
     }
-    // The first request with this system prompt pins it while the pool has room to spare.
+    // The first request with this system prompt pins it while the pool has room to spare,
+    // unless its run was deleted after admission.
     if let Some(h) = auto_hint
+        && backend.auto_prefix_admitted(&h)
         && sched.free_kv_pages() >= AUTO_PREFIX_PIN_MIN_FREE_PAGES
         && let Err(err) = sched.pin_auto_prefix(slot, &h, std::time::Instant::now())
     {
@@ -6233,6 +6249,9 @@ pub struct GenerateRequestExt {
     /// `x-perence-run-id` of a request without a contract: the run whose claims its cached
     /// prefixes and image embeddings carry, so `DELETE /v1/cache/run/{id}` releases them.
     pub generic_run_id: Option<String>,
+    /// Deletion generation stamped at admission for contract-less generic runs (contracted runs
+    /// also carry it on `RequestContract::run_generation`).
+    pub run_generation: qwen4_cache::RunGeneration,
     /// Host embeddings the HTTP task claimed for images it sends as zero-pixel placeholders
     /// (index `i` matches `GenerateInput::images[i]`), so an eviction between admission and
     /// execution cannot leave a placeholder without its embedding.
@@ -6449,6 +6468,9 @@ pub struct VisionCachePolicy {
     /// Lifetime of what the request may store; `None` when it may store nothing (ZDR, read-only,
     /// zero TTL, blind-key encrypted runs, final turns, or no cache policy at all).
     pub write_ttl_secs: Option<u64>,
+    /// Deletion generation stamped at admission, checked under lock before any host or device
+    /// image write so a mid-request `DELETE /v1/cache/run/{id}` cannot be resurrected.
+    pub run_generation: qwen4_cache::RunGeneration,
 }
 
 impl VisionCachePolicy {
@@ -6462,6 +6484,7 @@ impl VisionCachePolicy {
                 run_id: c.run_id.clone(),
                 write_ttl_secs: (may_write && !c.zdr && c.cache_ttl_secs > 0)
                     .then_some(c.cache_ttl_secs),
+                run_generation: c.run_generation,
             },
             None => Self {
                 tenant: ext.generic_prefix_cache_tenant.clone(),
@@ -6469,6 +6492,7 @@ impl VisionCachePolicy {
                 write_ttl_secs: ext
                     .generic_prefix_cache_ttl_secs
                     .filter(|&t| may_write && ext.generic_prefix_cache_write && t > 0),
+                run_generation: ext.run_generation,
             },
         }
     }
@@ -6481,12 +6505,22 @@ impl VisionCachePolicy {
                 tenant: c.tenant_id.clone(),
                 run_id: c.run_id.clone(),
                 write_ttl_secs: (!c.zdr && c.cache_ttl_secs > 0).then_some(c.cache_ttl_secs),
+                run_generation: c.run_generation,
             },
             None => Self {
                 tenant: None,
                 run_id: None,
                 write_ttl_secs: Some(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS),
+                run_generation: qwen4_cache::RunGeneration::default(),
             },
+        }
+    }
+
+    /// `false` when this policy names a `(tenant, run_id)` that was deleted after admission.
+    pub fn admitted_by(&self, fence: &qwen4_cache::RunDeletionFence) -> bool {
+        match (self.tenant.as_deref(), self.run_id.as_deref()) {
+            (Some(t), Some(r)) => fence.admits(t, r, self.run_generation),
+            _ => true,
         }
     }
 }
@@ -6670,11 +6704,15 @@ impl EngineSessionCaches {
         qwen4_cache::ttl_session_cache::PutOutcome,
         qwen4_cache::ttl_session_cache::SessionCacheError,
     > {
-        use qwen4_cache::ttl_session_cache::CacheRetentionPolicy;
+        use qwen4_cache::ttl_session_cache::{CacheRetentionPolicy, PutOutcome};
         let retention = policy.write_ttl_secs.map_or(CacheRetentionPolicy::ZeroDataRetention, |t| {
             CacheRetentionPolicy::from_client(false, Some(std::time::Duration::from_secs(t)))
         });
-        lock_run_scoped(&self.run_scoped.vision).put(
+        let mut vision = lock_run_scoped(&self.run_scoped.vision);
+        if !policy.admitted_by(&self.run_fence) {
+            return Ok(PutOutcome::SkippedDeletedRun);
+        }
+        vision.put(
             vision_cache_key(policy.tenant.as_deref(), sha256),
             policy.run_id.as_deref(),
             retention,
@@ -9474,6 +9512,16 @@ impl VisionCachePolicy {
             expires_at: now + std::time::Duration::from_secs(ttl),
         })
     }
+
+    /// Same as [`Self::device_claim`], returning `None` if this policy's run was deleted after
+    /// admission so any device entry written during the turn is dropped when the turn ends.
+    pub(crate) fn fenced_device_claim(
+        &self,
+        fence: &qwen4_cache::RunDeletionFence,
+        now: std::time::Instant,
+    ) -> Option<VisionRunClaim> {
+        self.admitted_by(fence).then(|| self.device_claim(now)).flatten()
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -10739,6 +10787,7 @@ pub struct Dflash2RingWrite {
 /// draft ring may not outlive the request), ZDR, a zero TTL, or no run. A blind or ZDR request
 /// rebuilds its ring from the live request instead.
 pub fn dflash2_session_ring_write(
+    fence: &qwen4_cache::RunDeletionFence,
     contract: &crate::tool_routing::RequestContract,
     blind: bool,
     tokens: &[i32],
@@ -10747,6 +10796,11 @@ pub fn dflash2_session_ring_write(
     now: std::time::Instant,
 ) -> Option<Dflash2RingWrite> {
     if blind || contract.zdr || contract.cache_ttl_secs == 0 {
+        return None;
+    }
+    if let (Some(tenant), Some(run_id)) = (contract.tenant_id.as_deref(), contract.run_id.as_deref())
+        && !fence.admits(tenant, run_id, contract.run_generation)
+    {
         return None;
     }
     Some(Dflash2RingWrite {
@@ -29175,6 +29229,8 @@ mod cuda_engine {
         session_caches: Arc<Mutex<EngineSessionCaches>>,
         /// Deleted runs whose DFlash2 ring snapshots this worker must purge.
         draft_ring_purges: Arc<Dflash2RingPurgeQueue>,
+        /// Run deletion fence shared with the HTTP task and caches.
+        run_fence: Arc<qwen4_cache::RunDeletionFence>,
         /// Blind encrypted L2 checkpoints of `x-perence-cache-key` requests, shared with the
         /// HTTP task for run deletion and stats.
         blind_cache: SharedBlindCache,
@@ -30450,6 +30506,13 @@ mod cuda_engine {
 
         fn take_deleted_prefix_runs(&mut self) -> Vec<(String, String)> {
             super::lock_run_scoped(&self.engine.run_scoped.run_deletions).take_prefix_pins()
+        }
+
+        fn auto_prefix_admitted(&self, hint: &AutoPrefixHint) -> bool {
+            match (hint.tenant.as_deref(), hint.run_id.as_deref()) {
+                (Some(t), Some(r)) => self.engine.run_fence.admits(t, r, hint.run_generation),
+                _ => true,
+            }
         }
 
         fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], k: usize) -> ConcurrentSpecPartition {
@@ -32132,6 +32195,7 @@ mod cuda_engine {
                     std::env::var("QWEN4_V13_FUSED_STOCH_VERIFY").ok().as_deref(),
                 ),
                 draft_ring_purges: session_caches.draft_ring_purges(),
+                run_fence: session_caches.run_fence(),
                 blind_cache: Arc::new(EngineBlindCache::from_env(
                     weights_fingerprint,
                     session_caches.run_fence(),
@@ -32640,6 +32704,31 @@ mod cuda_engine {
         /// Latest NVML hardware sample (`None` without `libnvidia-ml.so.1`).
         pub fn latest_hw_sample(&self) -> Option<crate::telemetry::HwSample> {
             self.nvml.latest()
+        }
+
+        /// Purges GPU-side caches (device vision claims, automatic prefix pins, and DFlash2 ring
+        /// snapshots) for runs deleted through `DELETE /v1/cache/run/{id}` and expired entries,
+        /// even while the server is otherwise idle. Also drains queues when no consumer exists
+        /// (concurrency off or DFlash2 disabled) so queues never grow unbounded.
+        pub fn purge_stale_device_caches(&mut self) -> Result<usize> {
+            self.release_stale_device_images();
+            let prefixes = match self.concurrent.as_mut() {
+                Some(cb) => {
+                    let deleted =
+                        super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
+                    cb.scheduler.release_stale_auto_prefixes(&deleted, Instant::now())
+                }
+                // Without a slot pool nothing is ever pinned, so drain to keep the queue bounded.
+                None if self.concurrent_telemetry_snapshot.is_none() => {
+                    let _ =
+                        super::lock_run_scoped(&self.run_scoped.run_deletions).take_prefix_pins();
+                    0
+                }
+                // A running batch's driver drains prefix pin deletions before each admission/tick.
+                None => 0,
+            };
+            let rings = self.dflash2_apply_ring_purges()?;
+            Ok(prefixes + rings)
         }
 
         /// The plaintext L2 / L3 caches and the blind L2 cache, for the HTTP task's
@@ -37148,6 +37237,7 @@ mod cuda_engine {
                 }
             };
             if let Some(write) = dflash2_session_ring_write(
+                &self.run_fence,
                 sp.contract,
                 sp.blind_key.is_some(),
                 tokens,
@@ -41185,7 +41275,7 @@ mod cuda_engine {
             let turn_start = Instant::now();
             let hw_from_ms = self.nvml.now_ms();
             let vision_policy = VisionCachePolicy::for_request(ext);
-            let vision_claim = vision_policy.device_claim(turn_start);
+            let vision_claim = vision_policy.fenced_device_claim(&self.run_fence, turn_start);
             self.release_stale_device_images();
             let vision_keys = request_vision_keys(input, ext, &vision_policy);
             let l3_hits = match self.inject_l3_vision_embeddings(
@@ -41248,8 +41338,9 @@ mod cuda_engine {
             // Everything below runs after the last token reached the client.
             let stored = self.store_new_vision_embeddings(input, ext, &vision_policy, &vision_keys);
             // Image state a request may not cache (ZDR, read-only, blind, final turn) leaves
-            // the device with its turn.
+            // the device with its turn; also drop claims if DELETE arrived mid-turn.
             self.vision_cache.drop_unclaimed();
+            self.release_stale_device_images();
             let mut summary = result?;
             stored?;
             summary.reasoning_tokens = count_reasoning_tokens(
@@ -41402,7 +41493,8 @@ mod cuda_engine {
                     .collect();
 
                 let now = Instant::now();
-                let vision_claim = VisionCachePolicy::for_request(ext).device_claim(now);
+                let vision_claim =
+                    VisionCachePolicy::for_request(ext).fenced_device_claim(&self.run_fence, now);
                 let mut hit_devs: Vec<(Arc<DeviceBuffer>, usize)> = Vec::new();
                 let plan = plan_vision_batch(&img_keys, |(h, grid_thw)| {
                     let Some(hit) = self.vision_cache.get(&h, grid_thw, now) else {
@@ -50586,14 +50678,26 @@ mod tests {
         let plain = wave2a_contract(Some("t"), Some("r"), false, 300);
         let zdr = wave2a_contract(Some("t"), Some("r"), true, 300);
         let no_ttl = wave2a_contract(Some("t"), Some("r"), false, 0);
-        assert!(dflash2_session_ring_write(&plain, true, &tokens, &[], &[], now).is_none(), "blind");
-        assert!(dflash2_session_ring_write(&zdr, false, &tokens, &[], &[], now).is_none(), "ZDR");
-        assert!(dflash2_session_ring_write(&no_ttl, false, &tokens, &[], &[], now).is_none(), "TTL 0");
-        let write = dflash2_session_ring_write(&plain, false, &tokens, &[], &[], now).expect("plain run");
+        let fence = qwen4_cache::RunDeletionFence::default();
+        assert!(dflash2_session_ring_write(&fence, &plain, true, &tokens, &[], &[], now).is_none(), "blind");
+        assert!(dflash2_session_ring_write(&fence, &zdr, false, &tokens, &[], &[], now).is_none(), "ZDR");
+        assert!(dflash2_session_ring_write(&fence, &no_ttl, false, &tokens, &[], &[], now).is_none(), "TTL 0");
+        let write = dflash2_session_ring_write(&fence, &plain, false, &tokens, &[], &[], now).expect("plain run");
         assert!(write.allow_host_spill);
         assert_eq!(write.expires_at, Some(now + std::time::Duration::from_secs(300)));
         assert_eq!(write.id.scope.owner_tenant(), Some("t"));
         assert_eq!(write.id.scope.owner_run(), Some("r"));
+        // A run deleted after admission must never snapshot a new session ring.
+        let generation = match fence.admit("t", "r", now) {
+            qwen4_cache::RunAdmission::Live(g) => g,
+            qwen4_cache::RunAdmission::Deleted => panic!("live"),
+        };
+        let fenced_plain = crate::tool_routing::RequestContract { run_generation: generation, ..plain };
+        fence.delete("t", "r", now);
+        assert!(
+            dflash2_session_ring_write(&fence, &fenced_plain, false, &tokens, &[], &[], now).is_none(),
+            "deleted run must not snapshot a session draft ring"
+        );
     }
 
     #[test]
@@ -60052,6 +60156,7 @@ mod tests {
             run_id: run.map(str::to_string),
             prefix: prefix.into(),
             ttl: std::time::Duration::from_secs(ttl_secs),
+            run_generation: qwen4_cache::RunGeneration::default(),
         }
     }
 
@@ -60217,6 +60322,7 @@ mod tests {
                 tenant: Some("acme".into()),
                 run_id: Some("run-1".into()),
                 write_ttl_secs: Some(40),
+                run_generation: qwen4_cache::RunGeneration::default(),
             }
         );
         // Read-only generic request: same scope, nothing written.
@@ -60263,6 +60369,7 @@ mod tests {
             tenant: Some("acme".into()),
             run_id: Some("run-1".into()),
             write_ttl_secs: Some(60),
+            run_generation: qwen4_cache::RunGeneration::default(),
         };
         let claim = writer.device_claim(now);
         assert_eq!(claim, Some(VisionRunClaim { run_id: Some("run-1".into()), expires_at: now + Duration::from_secs(60) }));
@@ -60311,6 +60418,7 @@ mod tests {
             tenant: Some("acme".into()),
             run_id: Some(run.into()),
             write_ttl_secs: Some(60),
+            run_generation: qwen4_cache::RunGeneration::default(),
         };
         for run in ["run-1", "run-2"] {
             caches.lock().unwrap().put_vision(&policy(run), &sha, wave3b_emb()).expect("put");
@@ -60332,9 +60440,41 @@ mod tests {
     #[test]
     fn a3_write_disabled_requests_store_no_host_embedding() {
         let mut caches = wave2a_caches(None);
-        let policy = VisionCachePolicy { tenant: Some("acme".into()), run_id: None, write_ttl_secs: None };
+        let policy = VisionCachePolicy {
+            tenant: Some("acme".into()),
+            run_id: None,
+            write_ttl_secs: None,
+            run_generation: qwen4_cache::RunGeneration::default(),
+        };
         let out = caches.put_vision(&policy, &[3; 32], wave3b_emb()).expect("put");
         assert_eq!(out, qwen4_cache::ttl_session_cache::PutOutcome::SkippedZeroDataRetention);
+        assert_eq!(caches.vision_bytes(), 0);
+    }
+
+    #[test]
+    fn p1_put_vision_fences_deleted_runs_under_lock() {
+        let mut caches = wave2a_caches(None);
+        let fence = caches.run_fence();
+        let now = std::time::Instant::now();
+        let admitted = a3_live_ticket(&fence, "acme", "run-del");
+        // DELETE arrives after admission, before prewarm/post-turn `put_vision` runs.
+        fence.delete("acme", "run-del", now);
+        let policy = VisionCachePolicy {
+            tenant: Some("acme".into()),
+            run_id: Some("run-del".into()),
+            write_ttl_secs: Some(60),
+            run_generation: admitted,
+        };
+        assert!(
+            policy.fenced_device_claim(&fence, now).is_none(),
+            "device vision claim must also be fenced after DELETE"
+        );
+        let out = caches.put_vision(&policy, &[4; 32], wave3b_emb()).expect("put");
+        assert_eq!(
+            out,
+            qwen4_cache::ttl_session_cache::PutOutcome::SkippedDeletedRun,
+            "put_vision must reject a run deleted after admission"
+        );
         assert_eq!(caches.vision_bytes(), 0);
     }
 }

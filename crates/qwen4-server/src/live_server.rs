@@ -856,6 +856,9 @@ mod protocol {
         /// `x-perence-run-id` preserved for generic non-contract requests, so what they cache is
         /// claimed by their run and `DELETE /v1/cache/run/{id}` releases it.
         pub generic_run: Option<String>,
+        /// Deletion generation stamped at admission for every live run (both contracted and
+        /// contract-less generic runs), so mid-request deletes fence every store uniformly.
+        pub run_generation: qwen4_cache::RunGeneration,
         /// The privacy policy's cache lifetime, so a request without a contract keeps the TTL
         /// it asked for instead of the global maximum.
         privacy_ttl_secs: u64,
@@ -985,10 +988,12 @@ mod protocol {
                 c.cache_ttl_secs = 0;
                 Some(c)
             };
+            let run_generation = match run_admission {
+                RunAdmission::Live(generation) => generation,
+                RunAdmission::Deleted => qwen4_cache::RunGeneration::default(),
+            };
             let contract = contract.map(|mut c| {
-                if let RunAdmission::Live(generation) = run_admission {
-                    c.run_generation = generation;
-                }
+                c.run_generation = run_generation;
                 c
             });
             Self {
@@ -1002,6 +1007,7 @@ mod protocol {
                 final_turn,
                 generic_tenant,
                 generic_run,
+                run_generation,
                 privacy_ttl_secs: privacy.cache_ttl_secs,
             }
         }
@@ -1528,11 +1534,8 @@ mod protocol {
             return 0;
         };
         let mut index = vision_index.write().expect("vision index lock");
-        if let (Some(tenant), Some(run_id), Some(contract)) = (
-            admission.tenant_id(),
-            admission.run_id(),
-            admission.contract.as_ref(),
-        ) && !fence.admits(tenant, run_id, contract.run_generation)
+        if let (Some(tenant), Some(run_id)) = (admission.tenant_id(), admission.run_id())
+            && !fence.admits(tenant, run_id, admission.run_generation)
         {
             return 0;
         }
@@ -2710,6 +2713,9 @@ mod server_impl {
         EcuTelemetry {
             reply_tx: oneshot::Sender<serde_json::Value>,
         },
+        /// Inline purge of GPU-side caches (device vision claims, auto-prefix pins, DFlash2 ring
+        /// snapshots) so DELETE and TTL expiry clear VRAM even when the server is idle.
+        PurgeDeviceCaches,
     }
 
     struct WorkerReady {
@@ -3077,6 +3083,7 @@ mod server_impl {
                 "evicted expired session/vision cache entries"
             );
         }
+        let _ = state.job_tx.try_send(GpuJob::PurgeDeviceCaches);
         blind + sessions
     }
 
@@ -3346,7 +3353,8 @@ mod server_impl {
                 .is_some_and(RequestContract::interactive_priority),
             GpuJob::DebugProfile { .. }
             | GpuJob::RecentTraces { .. }
-            | GpuJob::EcuTelemetry { .. } => true,
+            | GpuJob::EcuTelemetry { .. }
+            | GpuJob::PurgeDeviceCaches => true,
         }
     }
 
@@ -3366,6 +3374,7 @@ mod server_impl {
             GpuJob::Prewarm { .. }
             | GpuJob::RecentTraces { .. }
             | GpuJob::EcuTelemetry { .. }
+            | GpuJob::PurgeDeviceCaches
         )
     }
 
@@ -3460,6 +3469,11 @@ mod server_impl {
             }
             GpuJob::EcuTelemetry { reply_tx } => {
                 let _ = reply_tx.send(engine.ecu_telemetry_json());
+            }
+            GpuJob::PurgeDeviceCaches => {
+                if let Err(err) = engine.purge_stale_device_caches() {
+                    warn!(error = %err, "failed to purge stale GPU-side caches");
+                }
             }
         }
     }
@@ -3772,6 +3786,8 @@ mod server_impl {
             &run_id,
             Instant::now(),
         );
+        // Wake an idle GPU worker to release device images, auto-prefix pins, and DFlash2 rings.
+        let _ = state.job_tx.try_send(GpuJob::PurgeDeviceCaches);
         match deletion.checkpoints {
             CheckpointEviction::Evicted(n) => info!(
                 vision_index_entries = dropped,
@@ -4192,6 +4208,7 @@ mod server_impl {
                     .is_none()
                     .then(|| admission.generic_run.clone())
                     .flatten(),
+                run_generation: admission.run_generation,
                 vision_claims,
             },
             enqueued_at: Instant::now(),
@@ -5331,6 +5348,7 @@ mod server_impl {
                         tenant: Some("acme".into()),
                         run_id: None,
                         write_ttl_secs: Some(60),
+                        run_generation: qwen4_cache::RunGeneration::default(),
                     };
                     state.session_caches.lock().unwrap().put_vision(&policy, &sha, embedding).unwrap();
                 },
@@ -5587,6 +5605,42 @@ mod server_impl {
             assert_eq!(sweep_expired_caches(&state), 2);
             assert_eq!(blind.stats().active_runs, 0);
             assert_eq!(patterns.lock().unwrap().session_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn p1_delete_and_expiry_enqueue_device_cache_purge_job() {
+            let (job_tx, mut jobs) = mpsc::channel(4);
+            let state = review_state(job_tx, review_caches(None), None);
+            // Periodic expiry enqueues PurgeDeviceCaches when the queue has space.
+            let _ = sweep_expired_caches(&state);
+            assert!(
+                matches!(jobs.try_recv(), Ok(GpuJob::PurgeDeviceCaches)),
+                "periodic expiry must wake an idle GPU worker to purge device caches"
+            );
+
+            // DELETE /v1/cache/run/{id} also enqueues PurgeDeviceCaches so idle VRAM is freed.
+            let readiness = Arc::new(ServerReadiness::new());
+            readiness.set_ready(Arc::clone(&state)).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req = "DELETE /v1/cache/run/run-idle HTTP/1.1\r\nHost: localhost\r\nX-Perence-Tenant-Id: acme\r\nContent-Length: 0\r\n\r\n";
+            let server = async {
+                let (s, _) = listener.accept().await.unwrap();
+                handle_connection(s, readiness).await.unwrap();
+            };
+            let client = async {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                s.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let ((), response) = tokio::join!(server, client);
+            assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+            assert!(
+                matches!(jobs.try_recv(), Ok(GpuJob::PurgeDeviceCaches)),
+                "DELETE /v1/cache/run must wake an idle GPU worker to purge device caches"
+            );
         }
     }
 }
@@ -8554,6 +8608,50 @@ mod tests {
         assert_eq!(
             super::protocol::claim_vision_embeddings(&mut index, &mut store, Some("globex"), &hash_only, true, now, wall),
             Err(vec![sha])
+        );
+    }
+
+    #[test]
+    fn p1_generic_run_without_contract_is_fenced_in_vision_index() {
+        use std::sync::RwLock;
+        use std::time::{Duration, Instant};
+
+        let fence = qwen4_cache::RunDeletionFence::new(Duration::from_secs(300));
+        let now = Instant::now();
+        let headers = [
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "generic-run-1"),
+            ("x-perence-cache-ttl", "60"),
+        ];
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        let env = super::protocol::parse_request_envelope_with_ext(
+            headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let admission = super::protocol::EngineAdmission::new_with_ext(
+            env,
+            headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(admission.contract.is_none(), "generic write without blind key has no contract");
+        assert_eq!(admission.tenant_id(), Some("acme"));
+        assert_eq!(admission.run_id(), Some("generic-run-1"));
+
+        // DELETE arrives after admission, before this request publishes its vision grid.
+        fence.delete("acme", "generic-run-1", now);
+        let index = RwLock::new(super::protocol::VisionHashIndex::default());
+        let recorded = super::protocol::record_fresh_vision_grids(
+            &index,
+            &fence,
+            &admission,
+            &[([7u8; 32], (1, 2, 2))],
+            now,
+        );
+        assert_eq!(
+            recorded, 0,
+            "a deleted generic run without a contract must still be fenced out of vision_index"
         );
     }
 }

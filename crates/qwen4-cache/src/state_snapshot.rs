@@ -644,6 +644,7 @@ impl FrozenToolState {
         let span = append_aligned_section(&mut self.payload, qsa_pooled_k);
         self.header.qsa_pooled_k_bytes = span;
         self.header.qsa_valid_len = qsa_valid_len;
+        self.header.payload_checksum_crc32c = Some(crc32c_parallel(&self.payload));
         self.header.payload_checksum_fnv1a64 = fnv1a64_bytes(&self.payload);
         let total_header = HEADER_PREFIX_BYTES + self.header.to_json().len();
         if total_header > HEADER_BOUNDARY_BYTES {

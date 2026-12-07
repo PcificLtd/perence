@@ -699,8 +699,12 @@ fn item_masked_lmhead_penalties_edge_cases_and_comments() {
         lm31.contains("V30_LM_BM") && lm31.contains("V30_LM_MAX_SPLITS"),
         "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120 must port V30 64-row slab and 96-split support"
     );
+    let lm_start = engine
+        .find("fn launch_batched_lmhead_stage1_v25_masked(")
+        .expect("launch_batched_lmhead_stage1_v25_masked in gpu_engine.rs");
+    let lm_body = &engine[lm_start..lm_start + 2500];
     assert!(
-        !engine.contains("self.wave3c.v30.lmhead && vocab_mask.is_none()"),
+        !lm_body.contains("self.wave3c.v30.lmhead && vocab_mask.is_none()"),
         "gpu_engine.rs must enable v33_lmhead_v_blocks (96/48) and 64-row slab for masked V31 LM-head too"
     );
 

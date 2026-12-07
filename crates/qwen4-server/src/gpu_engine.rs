@@ -655,7 +655,19 @@ fn detect_host_ram_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn detect_host_ram_bytes() -> Option<u64> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse::<u64>().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn detect_host_ram_bytes() -> Option<u64> {
     None
 }
@@ -1153,6 +1165,9 @@ pub struct GenerateSummary {
     pub vision_cache_hits: usize,
     /// Prompt tokens restored from an L2 conversation checkpoint.
     pub session_cache_reused_tokens: usize,
+    /// Total queue wait in microseconds from HTTP enqueue to actual GPU slot admission (including
+    /// time spent waiting in `pending`).
+    pub queue_wait_us: u64,
     pub turn_trace: Option<std::sync::Arc<crate::telemetry::TurnTrace>>,
     /// One record per speculative verify round (moved into [`crate::telemetry::TurnTrace`]).
     pub host_rounds: Vec<crate::telemetry::HostRoundRec>,
@@ -1312,6 +1327,10 @@ pub enum PrewarmTask {
     GreedyGraph(usize),
     /// Capture MTP sync/draft graphs for `sync_b`.
     MtpGraphs(usize),
+    /// Warm ViT cuBLASLt and CUDA vision kernels with a minimal 1-merged-token dummy grid.
+    VitPlans,
+    /// Pre-warm and pre-capture a cliff-aware concurrent plain decode graph bucket `B`.
+    ConcurrentBucket(usize),
 }
 
 /// Warmup order. The first [`CRITICAL_PREWARM_TASKS`] entries are what the first PERENCE request
@@ -1330,6 +1349,10 @@ pub fn prewarm_plan() -> Vec<PrewarmTask> {
     plan.extend(rest().map(PrewarmTask::StochasticGraph));
     plan.extend(rest().map(PrewarmTask::GreedyGraph));
     plan.extend((1..=MAX_DECODE_BATCH).map(PrewarmTask::MtpGraphs));
+    plan.push(PrewarmTask::VitPlans);
+    for b in [1usize, 4, 8, 16, 32] {
+        plan.push(PrewarmTask::ConcurrentBucket(b));
+    }
     plan
 }
 
@@ -1511,8 +1534,9 @@ pub fn plan_concurrent_slot_capacity_with_limits(
 // Wave 1B-2a: concurrent speculative pool (multi-slot DFlash2 draft + batched verify).
 // ============================================================================================
 
-/// Most slots that run speculative decode together (`B_max = 32 x 12 = 384` verify rows).
-pub const MAX_CONCURRENT_SPEC_SLOTS: usize = 32;
+/// Most slots that run speculative decode together (matches `MAX_CONCURRENT_SLOTS = 64` so
+/// high-VRAM GPUs like GB10 128 GiB and RTX PRO 6000 96 GiB never lock out `C = 33..=64`).
+pub const MAX_CONCURRENT_SPEC_SLOTS: usize = qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
 /// KV pages the card must still hold after the speculative pool is reserved.
 pub const CONCURRENT_SPEC_MIN_KV_PAGES: usize = 4096;
 /// Extra free VRAM kept on top of [`CONCURRENT_SPEC_MIN_KV_PAGES`] before the pool is reserved.
@@ -1602,7 +1626,11 @@ impl ConcurrentSpecLayout {
     /// partials straight from the tensor cores).
     pub fn with_lmhead(spec_slots: usize, vocab_size: usize, fused_lmhead: bool) -> Self {
         let s = spec_slots.min(MAX_CONCURRENT_SPEC_SLOTS);
-        let b = (s * CONCURRENT_SPEC_MAX_K).min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
+        // Keep verify rows capped at 384 while ensuring DFlash2 draft (`s * 8` rows) fits for all
+        // `s <= 64` (`s = 32` stays at 384 bytes-for-bytes; `s = 64` uses 512 draft rows).
+        let b = (s * CONCURRENT_SPEC_MAX_K)
+            .min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
+            .max(s * CONCURRENT_SPEC_K);
         let gdn = CONCURRENT_GDN_LAYERS;
         let control = s * 4 * 4 // slot ids, base pos, ctx_from, anchors
             + b * 4 // tokens
@@ -2353,31 +2381,41 @@ pub fn plan_concurrent_pool_with_spec(
     target_kv_pages: usize,
     spec: Option<SpecLmHead>,
 ) -> Option<(SlotCapacityPlan, Option<ConcurrentSpecPlan>)> {
-    let spec_slots = max_slots
+    let max_spec = max_slots
         .clamp(2, qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS)
         .min(MAX_CONCURRENT_SPEC_SLOTS);
-    if let Some(SpecLmHead { vocab_size, fused: fused_lmhead }) = spec
-        && concurrent_spec_pool_fits(free_vram_bytes, kv_dtype, spec_slots, vocab_size, fused_lmhead)
-    {
-        let reserved = concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead);
-        let effective_kv_cap = target_kv_pages.max(DYNAMIC_SPEC_KV_PAGE_CAP);
-        if let Some(plan) = plan_concurrent_slot_capacity_with_limits(
-            free_vram_bytes - reserved,
-            kv_dtype,
-            ssm_slot_bytes,
-            max_slots,
-            effective_kv_cap,
-        )
-        .filter(|p| p.kv_pages >= CONCURRENT_SPEC_MIN_KV_PAGES)
-        {
-            let spec_slots = spec_slots.min(plan.slots);
-            return Some((
-                plan,
-                Some(ConcurrentSpecPlan {
-                    spec_slots,
-                    spec_bytes: concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead),
-                }),
-            ));
+    if let Some(SpecLmHead { vocab_size, fused: fused_lmhead }) = spec {
+        let mut candidates = Vec::with_capacity(3);
+        candidates.push(max_spec);
+        if max_spec > 32 {
+            candidates.push(32);
+        }
+        if max_spec > 16 {
+            candidates.push(16);
+        }
+        for spec_slots in candidates {
+            if concurrent_spec_pool_fits(free_vram_bytes, kv_dtype, spec_slots, vocab_size, fused_lmhead) {
+                let reserved = concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead);
+                let effective_kv_cap = target_kv_pages.max(DYNAMIC_SPEC_KV_PAGE_CAP);
+                if let Some(plan) = plan_concurrent_slot_capacity_with_limits(
+                    free_vram_bytes - reserved,
+                    kv_dtype,
+                    ssm_slot_bytes,
+                    max_slots,
+                    effective_kv_cap,
+                )
+                .filter(|p| p.kv_pages >= CONCURRENT_SPEC_MIN_KV_PAGES)
+                {
+                    let spec_slots = spec_slots.min(plan.slots);
+                    return Some((
+                        plan,
+                        Some(ConcurrentSpecPlan {
+                            spec_slots,
+                            spec_bytes: concurrent_spec_pool_bytes_with(spec_slots, vocab_size, fused_lmhead),
+                        }),
+                    ));
+                }
+            }
         }
     }
     plan_concurrent_slot_capacity_with_limits(
@@ -2965,7 +3003,7 @@ pub fn concurrent_spec_profile_fields(
 /// `K - 1 = 7` DFlash2 drafts, so one round emits `1..=K` tokens per slot.
 pub const CONCURRENT_SPEC_K: usize = DFLASH2_BLOCK_SIZE;
 
-/// One active slot as [`can_run_concurrent_spec`] sees it.
+/// One active slot as [`partition_concurrent_spec_slots`] sees it.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConcurrentSpecRowView<'a> {
@@ -3040,12 +3078,90 @@ pub(crate) fn partition_concurrent_spec_slots(
             Err(veto) => part.plain_vetoes.push((i, veto)),
         }
     }
-    // Concurrent verify requires at least 2 slots (a lone slot uses single-stream promotion or plain).
-    if part.spec_indices.len() == 1 {
-        let lone = part.spec_indices.pop().expect("len == 1");
-        part.plain_vetoes.push((lone, SpecRowVeto::BatchBounds));
-    }
     part
+}
+
+/// Memory-bounds-only check for running `rows` in ONE unified speculative forward pass of width
+/// `k` (`1..=spec_slots`, `c * k <= max_rows`, every slot inside `spec_slots` with KV pages and
+/// context room for `k` rows). Per-slot sampling penalties, low acceptance, or partial/missing
+/// DFlash2 rings do NOT fail this check: those slots ride in the same forward pass with
+/// `slot_draft_lens[c] = 0` (`k_i = 1`), preventing single-slot batch poisoning.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn can_run_concurrent_spec_memory_bounds(
+    spec_slots: Option<usize>,
+    max_seq_len: usize,
+    max_rows: usize,
+    rows: &[ConcurrentSpecRowView<'_>],
+    k: usize,
+) -> bool {
+    let Some(spec_slots) = spec_slots else {
+        return false;
+    };
+    let c = rows.len();
+    k >= 2
+        && (1..=spec_slots).contains(&c)
+        && c * k <= max_rows
+        && rows.iter().all(|r| {
+            let Some(pos) = r.kv_len.checked_sub(1) else {
+                return false;
+            };
+            r.slot < spec_slots && pos + k < max_seq_len && r.reserved_kv_rows >= pos + k
+        })
+}
+
+/// Per-slot confidence/EMA draft budget (`0..=max_drafts`): scales DFlash2 probabilistic drafts
+/// smoothly to the slot's observed acceptance EMA once warmed up (`rounds >= 3`), while always
+/// giving deterministic Stage A grammar/suffix bursts (`burst_len`) full room up to `max_drafts`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn allocate_per_slot_draft_cap(
+    ema_emit: f32,
+    rounds: u32,
+    burst_len: usize,
+    max_drafts: usize,
+) -> usize {
+    if max_drafts == 0 {
+        return 0;
+    }
+    // Every slot in a batched verify pass already pays the full `K`-row forward pass;
+    // trimming healthy slots below DFlash2's 7 already-computed drafts only truncates accepted
+    // bursts and drives `ema_emit` into a false LowAcceptance spiral. Only throttle below 7
+    // when a slot is genuinely struggling (`ema_emit < 1.5`), and never below 3 drafts.
+    let base_dflash = DFLASH2_MAX_DRAFTS.min(max_drafts);
+    let prob_cap = if rounds < 3 {
+        max_drafts
+    } else if ema_emit < 1.5 {
+        3.min(max_drafts)
+    } else {
+        base_dflash
+    };
+    prob_cap.max(burst_len).min(max_drafts)
+}
+
+/// Effective DFlash2 draft count for single-stream verification: GPU verify runs fused Top-32 in a
+/// single `B=8` CUDA graph so all `base_draft_len` drafts are nearly free, whereas host-penalized
+/// `LogitsOnly` pays `[B, 248320]` full-vocab `lm_head` + DtoH readback + CPU penalty scan per
+/// row, so capping at 3 drafts (`B=4`) halves host/lm_head overhead while keeping >95% of
+/// penalty-surviving accepts.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn dflash2_effective_draft_len(base_draft_len: usize, use_gpu_verify: bool) -> usize {
+    if use_gpu_verify {
+        base_draft_len
+    } else {
+        base_draft_len.min(3)
+    }
+}
+
+/// Whether `try_plan_dflash2_round` needs to read back GPU `draft_topk_*` distributions onto the
+/// host for lossless rejection sampling: only when host-side verification runs AND sampling is
+/// stochastic (`temperature > 0.0`); greedy host verification (`temperature <= 0.0`) compares
+/// argmax directly and skips the extra DtoH + `synchronize()`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn dflash2_needs_host_draft_dists(
+    use_gpu_verify: bool,
+    temperature: f32,
+    dirac_from: usize,
+) -> bool {
+    !use_gpu_verify && temperature > 0.0 && dirac_from > 0
 }
 
 /// Adaptive verify width selector (discrete default: `K = 8` for `C >= 8`, `K = 16` for `C < 8`).
@@ -3062,8 +3178,9 @@ pub fn select_adaptive_spec_k(
 /// Hardware-aware adaptive verify width selector:
 /// - Explicit `QWEN4_CONCURRENT_SPEC_MAX_K` override (`2..=16`) always wins.
 /// - On unified-memory GB10 Spark (`unified_memory == true`), defaults to compact `K = 4` for
-///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 MoE — V30 M16 for `B >= 16` and V31/V34 M64 for `B >= 512` — stays active while
-///   eliminating `B = 128..256` verify bloat; `+15%..+25%` over `K = 8`) and `K = 8` for `C < 4`.
+///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 MoE (`V26`/`V30` for `B = 9..511`,
+///   `V31`/`V34 M64` for `B >= 512`) stays active while eliminating `B = 128..256` verify bloat;
+///   `+15%..+25%` over `K = 8`) and `K = 8` for `C < 4`.
 /// - On discrete GPUs (`unified_memory == false`), preserves `K = 8` for `C >= 8` and `K = 16`
 ///   for `C < 8`.
 pub fn select_adaptive_spec_k_for_hw(
@@ -3151,62 +3268,30 @@ pub fn select_adaptive_spec_k_v10(
     4usize.min(widest)
 }
 
-/// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
-/// one-token-per-slot decode. `spec_slots` is `None` without a speculative pool or DFlash2.
-/// Every slot must sit inside the pool, have a ring that ends at its fed token's position and
-/// holds the whole window (the single-stream `dflash2_ring_ready` rule), use GPU-exact sampling
-/// (no repetition / presence penalty, top-k within the Top-32), have KV pages for all `K` verify
-/// rows, and stay clear of the context end (`pos + K < max_seq_len`). `C * K` rows must fit the
-/// forward scratch (`max_rows`). `k` is the round's verify rows per slot (8, 12 or 16).
-#[cfg(any(feature = "cuda", test))]
-pub(crate) fn can_run_concurrent_spec(
-    spec_slots: Option<usize>,
-    max_seq_len: usize,
-    max_rows: usize,
-    rows: &[ConcurrentSpecRowView<'_>],
-    k: usize,
-) -> bool {
-    let Some(spec_slots) = spec_slots else {
-        return false;
-    };
-    let c = rows.len();
-    (2..=spec_slots).contains(&c)
-        && c * k <= max_rows
-        && rows.iter().all(|r| {
-            let Some(pos) = r.kv_len.checked_sub(1) else {
-                return false;
-            };
-            r.slot < spec_slots
-                && r.coverage.is_valid(DFLASH2_SLIDING_WINDOW, pos)
-                && can_use_gpu_stochastic_sampling(r.sampling, true)
-                && pos + k < max_seq_len
-                && r.reserved_kv_rows >= pos + k
-        })
-}
-
 /// Widest verify width (`16`, `12` or `8` rows per slot) a `c`-slot round may use: `c * K` must
 /// fit both the forward scratch (`max_rows`) and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`], past which
 /// the W4A16 MoE verify crosses a tile cliff. So `C = 1..=24` reach `K = 16` and `C = 25..=32`
 /// `K = 12`.
 pub fn widest_concurrent_spec_k(c: usize, max_rows: usize) -> usize {
     let rows = max_rows.min(ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS);
-    [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
+    let c = c.max(1);
+    [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, CONCURRENT_SPEC_K, 6, 4, 2]
         .into_iter()
         .find(|&k| c * k <= rows)
-        .unwrap_or(CONCURRENT_SPEC_K)
+        .unwrap_or(1)
 }
 
 /// Verify rows per slot of one hybrid round, from each slot's real draft count `lens` (after
 /// Stage A or the post-DFlash2 extension): the narrowest of `8 / 12 / 16` that covers the
 /// [`adaptive_spec_k_quorum`]-th longest slot, so a few long slots never widen every slot's
 /// verify. Capped by [`widest_concurrent_spec_k`] and by `k_fit`, the widest `K` every slot has
-/// KV pages and context room for (see [`can_run_concurrent_spec`]). Slots with fewer drafts than
+/// KV pages and context room for (see [`partition_concurrent_spec_slots`]). Slots with fewer drafts than
 /// `K - 1` stop at their own count through `slot_draft_lens`.
 pub fn select_hybrid_spec_k(lens: &[usize], max_rows: usize, c: usize, k_fit: usize) -> usize {
-    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(CONCURRENT_SPEC_K));
+    let widest = widest_concurrent_spec_k(c, max_rows).min(k_fit.max(2));
     let c = c.min(lens.len());
     if c == 0 {
-        return CONCURRENT_SPEC_K;
+        return widest.min(CONCURRENT_SPEC_K);
     }
     let mut sorted = lens[..c].to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
@@ -3936,6 +4021,8 @@ pub fn stall_budget_admits(
 struct PinnedPrefix {
     key: u64,
     last_used: u64,
+    hit_count: u64,
+    tokens: usize,
     /// Who an automatic system-prefix pin belongs to (`None` for an L1 `.q4state` prefix).
     auto: Option<AutoPinOwner>,
 }
@@ -4330,6 +4417,11 @@ impl ConcurrentScheduler {
         self.admit_aliasing(job_id, priority, prompt_len, max_tokens, prefix)
     }
 
+    /// `true` when `key` currently has pinned shared prefix pages in the pool.
+    pub fn has_shared_prefix(&self, key: u64) -> bool {
+        self.pinned_prefixes.iter().any(|p| p.key == key)
+    }
+
     /// [`Self::admit`] for a request whose leading system prompt is `prefix`: it aliases the
     /// automatic pin under `prefix.key` only when that pin belongs to the same tenant scope,
     /// holds exactly the same tokens and is still claimed at `now`; the admission then adds the
@@ -4450,6 +4542,8 @@ impl ConcurrentScheduler {
         self.pinned_prefixes.push(PinnedPrefix {
             key: prefix.key,
             last_used: self.lru_clock,
+            hit_count: 1,
+            tokens: prefix.tokens,
             auto,
         });
         Ok(true)
@@ -4546,18 +4640,39 @@ impl ConcurrentScheduler {
         self.lru_clock += 1;
         if let Some(pin) = self.pinned_prefixes.iter_mut().find(|p| p.key == key) {
             pin.last_used = self.lru_clock;
+            pin.hit_count = pin.hit_count.saturating_add(1);
         }
     }
 
-    /// Unpins the least recently pinned-or-hit prefix (its pages that no slot maps go back to the
-    /// free list); `false` when nothing is pinned. Callers loop only until they have the pages
-    /// they need, so one KV shortage no longer drops every warm prefix at once.
+    /// Unpins the lowest-value shared prefix scored by `adaptive_ecu::prefix_eviction_value`
+    /// (hit frequency x recompute cost per KV page, tie-broken by LRU); `false` when nothing is
+    /// pinned. Callers loop only until they have the pages they need, so one KV shortage no longer
+    /// drops every warm prefix at once.
     pub fn evict_lru_shared_prefix(&mut self) -> bool {
+        use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
         let Some(idx) = self
             .pinned_prefixes
             .iter()
             .enumerate()
-            .min_by_key(|(_, p)| p.last_used)
+            .min_by(|(_, a), (_, b)| {
+                let sa = crate::adaptive_ecu::prefix_eviction_value(
+                    a.hit_count,
+                    a.tokens,
+                    a.tokens.div_ceil(KV_PAGE_TOKENS),
+                    15.0,
+                    0.05,
+                    a.auto.is_none(),
+                );
+                let sb = crate::adaptive_ecu::prefix_eviction_value(
+                    b.hit_count,
+                    b.tokens,
+                    b.tokens.div_ceil(KV_PAGE_TOKENS),
+                    15.0,
+                    0.05,
+                    b.auto.is_none(),
+                );
+                sa.total_cmp(&sb).then_with(|| a.last_used.cmp(&b.last_used))
+            })
             .map(|(i, _)| i)
         else {
             return false;
@@ -5219,7 +5334,9 @@ pub fn concurrent_topk_reduce_sampling() -> SamplingParams {
         top_k: 0,
         min_p: 0.0,
         presence_penalty: 0.0,
+        frequency_penalty: 0.0,
         repetition_penalty: 1.0,
+        logit_bias: Vec::new(),
         seed: 0,
     }
 }
@@ -5255,13 +5372,35 @@ fn concurrent_turn_trace(
 pub type ConcurrentTokenFn = Box<dyn FnMut(i32, &str) -> bool + Send>;
 
 /// One request for [`LiveQwen4Engine::run_concurrent_batch`]. `on_token` receives each emitted
-/// token and its decoded text (return `false` to stop); `on_done` fires exactly once.
+/// token and its decoded text (empty when `needs_worker_detok` is `false`; return `false` to stop);
+/// `on_done` fires exactly once.
 pub struct ConcurrentJob {
     pub job_id: u64,
     pub input: GenerateInput,
     pub ext: GenerateRequestExt,
     pub on_token: ConcurrentTokenFn,
     pub on_done: Box<dyn FnOnce(anyhow::Result<GenerateSummary>) + Send>,
+    /// Client disconnect / cancellation flag checked while queued, between prefill chunks, and
+    /// during decode so disconnected clients never waste GPU prefill or decode work.
+    pub stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Timestamp when the HTTP handler enqueued this job so `queue_wait_us` includes time spent
+    /// waiting in `pending`.
+    pub enqueued_at: std::time::Instant,
+    /// When `false` (HTTP live server), the GPU worker skips UTF-8 detokenization unless a
+    /// thinking-budget sentence boundary check needs token text, avoiding double detokenization.
+    pub needs_worker_detok: bool,
+}
+
+impl ConcurrentJob {
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.stop_flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn queue_wait_us(&self) -> u64 {
+        self.enqueued_at.elapsed().as_micros() as u64
+    }
 }
 
 /// Result of prefilling one slot.
@@ -5456,6 +5595,31 @@ pub(crate) trait ConcurrentSlotBackend {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+    /// O(1) estimate of already-cached prefix tokens for suffix-aware SRPT admission ranking.
+    fn estimated_cached_prefix_tokens(
+        &mut self,
+        sched: &ConcurrentScheduler,
+        job: &ConcurrentJob,
+    ) -> usize {
+        if let Some(hint) = self.l1_prefix_hint(job)
+            && sched.has_shared_prefix(hint.key)
+        {
+            return hint.tokens.min(job.input.prompt_tokens.len());
+        }
+        0
+    }
+    /// Optional unified ragged mixed prefill + decode pass: advances `decode_rows` (`0..C`) AND
+    /// up to `prefill_chunk` tokens of `bg_job` (`C..C+P`) inside ONE 40-layer forward pass,
+    /// reading all 35B weights ONCE. Returns `None` when not supported (caller falls back to
+    /// interleaved standalone prefill chunk + decode).
+    fn step_mixed_prefill_decode(
+        &mut self,
+        _bg: MixedPrefillArgs,
+        _bg_job: &mut ConcurrentJob,
+        _decode_rows: &[DecodeRow<'_>],
+    ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+        None
+    }
     /// The L1 `.q4state` prefix `job`'s prefill will restore, when it is certain to (the KV pages
     /// of that prefix can then be shared across slots). Default: none.
     fn l1_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<L1PrefixHint> {
@@ -5516,8 +5680,11 @@ pub(crate) trait ConcurrentSlotBackend {
         self.decode_step(rows)
             .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
     }
-    /// Incremental UTF-8 text of `token` for `slot`.
+    /// Incremental UTF-8 text of `token` for `slot` (also advances per-slot grammar / draft state).
     fn token_text(&mut self, slot: usize, token: i32) -> String;
+    /// Advances per-slot committed-token state (JSON grammar, draft lookahead / session patterns)
+    /// without running worker UTF-8 detokenization when the caller does not need decoded text.
+    fn on_token_committed(&mut self, _slot: usize, _token: i32) {}
     fn release_slot(&mut self, slot: usize);
     /// Called right before `slot` is released, while `private_pages` (its KV pages that no
     /// pinned prefix or other slot shares) still belong to it. The GPU backend zeroes the slot's
@@ -5675,50 +5842,146 @@ fn concurrent_admission_order(pending: &std::collections::VecDeque<ConcurrentJob
         .collect()
 }
 
-/// Picks the next job from `pending` with Interactive priority and Shortest-Remaining-Prefill
-/// fairness: within each priority lane, prefers short prompts (`<= short_limit`) ahead of huge
-/// prompts so a 4K-16K prompt never starves short interactive bursts, unless the oldest huge prompt
-/// has waited `>= 1,500 ms` (anti-starvation aging). Only jobs `runnable` accepts are candidates,
-/// so an aged job that cannot start right now never holds back one that can; `None` when no
-/// job is runnable.
+/// Parameters describing the background prefill chunk piggybacked onto a live decode batch.
 #[cfg(any(feature = "cuda", test))]
-fn take_next_concurrent_job_fair(
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MixedPrefillArgs {
+    pub slot: usize,
+    pub cursor: usize,
+    pub chunk_limit: usize,
+}
+
+/// Maximum consecutive LPM (Longest-Prefix-Match) coalesced admissions before yielding to an
+/// unrelated prefix so cold prompts are never starved while hot prefixes are batched together.
+pub const MAX_LPM_COALESCE_STREAK: usize = 8;
+
+/// Token-budgeted piggyback prefill planner: given `decode_c` active decode rows, `remaining_prefill`
+/// tokens left in the in-flight chunked prefill, the cadence `chunk_limit`, and the unified
+/// forward-pass token budget `t_max`, returns how many prefill tokens `P` can ride inside the
+/// same 40-layer forward pass (`decode_c + P <= t_max`).
+pub fn plan_piggyback_prefill_tokens(
+    decode_c: usize,
+    remaining_prefill: usize,
+    chunk_limit: usize,
+    t_max: usize,
+) -> usize {
+    remaining_prefill
+        .min(chunk_limit)
+        .min(t_max.saturating_sub(decode_c))
+}
+
+/// Fixed prefill chunk sizes eligible for piecewise CUDA graph capture (linear GDN layers +
+/// full-attention pre/post GEMM+MoE captured across 11 pieces, with only the dynamic-`start_pos`
+/// full-attention cores executed eagerly).
+pub fn piecewise_prefill_graph_bucket(b: usize) -> Option<usize> {
+    match b {
+        128 | 256 | 512 | 1024 => Some(b),
+        _ => None,
+    }
+}
+
+/// Fast O(1) FNV-1a signature over the leading 128 tokens of a prompt for bounded LPM
+/// prefix-coalescing admission (`None` for prompts shorter than 128 tokens).
+pub fn prompt_lpm_prefix_signature(tokens: &[i32]) -> Option<u64> {
+    const PREFIX_WINDOW: usize = 128;
+    if tokens.len() < PREFIX_WINDOW {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &t in &tokens[..PREFIX_WINDOW] {
+        for b in t.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(h)
+}
+
+/// Bounded LPM prefix-coalescing state passed into [`take_next_concurrent_job_srpt_lpm`].
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, Default)]
+struct LpmCoalesceState {
+    last_prefix_sig: Option<u64>,
+    streak: usize,
+}
+
+/// Suffix-aware SRPT + bounded LPM prefix-coalescing admission picker:
+/// - Within each priority lane (`Interactive`, then `Background`), honors anti-starvation aging
+///   (`>= 1,500 ms` -> oldest runnable job in that lane wins immediately).
+/// - Ranks candidates by **uncached suffix tokens** (`prompt_len - cached_prefix_len`) instead of
+///   raw prompt length, so a 12K multi-turn prompt with 11.8K cached tokens (200 uncached) beats
+///   a 400-token cold prompt.
+/// - Coalesces jobs sharing `last_prefix_sig` (up to `MAX_LPM_COALESCE_STREAK` consecutive
+///   admissions) so a cold shared prefix is computed once and immediately reused while hot.
+#[cfg(any(feature = "cuda", test))]
+fn take_next_concurrent_job_srpt_lpm(
     pending: &mut std::collections::VecDeque<ConcurrentJob>,
     short_limit: usize,
     waiting_since: &std::collections::HashMap<u64, f64>,
     now_ms: f64,
+    lpm: LpmCoalesceState,
+    cached_prefix_len: impl Fn(&ConcurrentJob) -> usize,
     runnable: impl Fn(&ConcurrentJob) -> bool,
 ) -> Option<ConcurrentJob> {
     use qwen4_cache::paged_slot_pool::SlotPriority;
+    let can_coalesce = lpm.last_prefix_sig.is_some() && lpm.streak < MAX_LPM_COALESCE_STREAK;
+    let last_prefix_sig = lpm.last_prefix_sig;
     let pick_in_lane = |lane: SlotPriority| -> Option<usize> {
-        let mut first_in_lane: Option<usize> = None;
-        let mut first_short: Option<usize> = None;
+        let mut first_idx: Option<usize> = None;
+        let mut best_short: Option<(usize, usize)> = None; // (uncached, idx)
+        let mut best_short_lpm: Option<(usize, usize)> = None;
+        let mut best_long: Option<(usize, usize)> = None;
+        let mut best_long_lpm: Option<(usize, usize)> = None;
         for (i, j) in pending.iter().enumerate() {
             if concurrent_job_priority(j) != lane || !runnable(j) {
                 continue;
             }
-            if first_in_lane.is_none() {
-                first_in_lane = Some(i);
+            if first_idx.is_none() {
+                first_idx = Some(i);
             }
-            if first_short.is_none() && j.input.prompt_tokens.len() <= short_limit {
-                first_short = Some(i);
-                break;
+            let uncached = j
+                .input
+                .prompt_tokens
+                .len()
+                .saturating_sub(cached_prefix_len(j));
+            let matches_lpm = can_coalesce
+                && prompt_lpm_prefix_signature(&j.input.prompt_tokens) == last_prefix_sig;
+            if uncached <= short_limit {
+                // Within the short-suffix bucket (`<= short_limit`), preserve FIFO fairness (so
+                // short prompts never starve each other or reorder page allocations), while still
+                // allowing bounded LPM coalescing across short shared prefixes.
+                if best_short.is_none() {
+                    best_short = Some((uncached, i));
+                }
+                if matches_lpm && best_short_lpm.is_none() {
+                    best_short_lpm = Some((uncached, i));
+                }
+            } else {
+                if best_long.is_none_or(|(best_u, _)| uncached < best_u) {
+                    best_long = Some((uncached, i));
+                }
+                if matches_lpm && best_long_lpm.is_none_or(|(best_u, _)| uncached < best_u) {
+                    best_long_lpm = Some((uncached, i));
+                }
             }
         }
-        let first_idx = first_in_lane?;
-        if let Some(short_idx) = first_short
-            && short_idx != first_idx
-        {
-            let oldest_waited = waiting_since
-                .get(&pending[first_idx].job_id)
-                .map_or(0.0, |&t| now_ms - t);
-            if oldest_waited < 1_500.0 {
-                return Some(short_idx);
-            }
+        let first = first_idx?;
+        let oldest_waited = waiting_since
+            .get(&pending[first].job_id)
+            .map_or(0.0, |&t| now_ms - t);
+        if oldest_waited >= 1_500.0 {
+            return Some(first);
         }
-        Some(first_idx)
+        if let Some((_, idx)) = best_short_lpm.or(best_short) {
+            return Some(idx);
+        }
+        if let Some((_, idx)) = best_long_lpm {
+            return Some(idx);
+        }
+        best_long.map(|(_, idx)| idx).or(Some(first))
     };
-    let idx = pick_in_lane(SlotPriority::Interactive).or_else(|| pick_in_lane(SlotPriority::Background))?;
+    let idx = pick_in_lane(SlotPriority::Interactive)
+        .or_else(|| pick_in_lane(SlotPriority::Background))?;
     pending.remove(idx)
 }
 
@@ -5773,6 +6036,15 @@ pub(crate) struct LiveConcurrentSlot {
     generated: Vec<i32>,
     prefill: GenerateSummary,
     t_decode: std::time::Instant,
+    /// Prior decode wall time (ms) accumulated before a solo-yield handoff so `decode_tps` never
+    /// divides total completion tokens by post-yield elapsed time only.
+    prior_decode_ms: f64,
+    /// Per-slot decode rounds accumulated across continuous-batching ticks.
+    decode_rounds: usize,
+    /// Per-slot GPU verify/decode wall time (us) accumulated across continuous-batching ticks.
+    verify_us: u64,
+    /// Queue wait measured at actual GPU admission (including `pending` wait).
+    queue_wait_us: u64,
     /// ns since `t_decode` at which each completion token was emitted.
     emit_ns: Vec<u64>,
     /// The request's thinking budget, `None` without one.
@@ -5806,6 +6078,10 @@ impl LiveConcurrentSlot {
         if let Some(t) = think.as_mut() {
             t.sync(&generated);
         }
+        let prior_decode_ms = prefill.decode_ms;
+        let decode_rounds = prefill.decode_stats.decode_rounds;
+        let verify_us = prefill.decode_stats.verify_us;
+        let queue_wait_us = prefill.queue_wait_us;
         Self {
             next_token: generated.last().copied().unwrap_or(0),
             emit_ns: Vec::with_capacity(job.input.max_tokens.saturating_sub(generated.len()).min(8192)),
@@ -5815,6 +6091,10 @@ impl LiveConcurrentSlot {
             generated,
             prefill,
             t_decode: std::time::Instant::now(),
+            prior_decode_ms,
+            decode_rounds,
+            verify_us,
+            queue_wait_us,
             think,
             last_text_ends_sentence: false,
         }
@@ -5829,6 +6109,7 @@ impl LiveConcurrentSlot {
             job.ext.thinking_budget_soft,
             job.ext.thinking_budget_hard,
         );
+        let queue_wait_us = prefill.queue_wait_us;
         Self {
             history: job.input.prompt_tokens.clone(),
             emit_ns: Vec::with_capacity(job.input.max_tokens.min(8192)),
@@ -5838,6 +6119,10 @@ impl LiveConcurrentSlot {
             generated: Vec::new(),
             prefill,
             t_decode: std::time::Instant::now(),
+            prior_decode_ms: 0.0,
+            decode_rounds: 0,
+            verify_us: 0,
+            queue_wait_us,
             think,
             last_text_ends_sentence: false,
         }
@@ -5927,7 +6212,7 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     let zdr = ls.zdr();
     release_concurrent_slot(backend, sched, slot, zdr);
     let mut summary = ls.prefill;
-    let decode_ms = ls.t_decode.elapsed().as_secs_f64() * 1000.0;
+    let decode_ms = ls.prior_decode_ms + ls.t_decode.elapsed().as_secs_f64() * 1000.0;
     let decoded = ls.generated.len().saturating_sub(1);
     summary.completion_tokens = ls.generated.len();
     summary.finish_reason = finish_reason;
@@ -5937,6 +6222,10 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     } else {
         0.0
     };
+    summary.queue_wait_us = summary.queue_wait_us.max(ls.queue_wait_us);
+    summary.decode_stats.decode_rounds = ls.decode_rounds.max(summary.decode_stats.decode_rounds);
+    summary.decode_stats.total_emitted = ls.generated.len();
+    summary.decode_stats.verify_us = ls.verify_us.max(summary.decode_stats.verify_us);
     let (think_open, think_close) = backend.think_ids();
     summary.reasoning_tokens = count_reasoning_tokens(
         &ls.job.input.prompt_tokens,
@@ -5944,12 +6233,25 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
         think_open,
         think_close,
     );
-    let trace = std::sync::Arc::new(concurrent_turn_trace(
+    let mut trace_obj = concurrent_turn_trace(
         summary.turn_trace.as_deref(),
         summary.completion_tokens,
         summary.reasoning_tokens,
         ls.emit_ns,
-    ));
+    );
+    if trace_obj.gpu_rounds.is_empty() && ls.verify_us > 0 {
+        trace_obj.gpu_rounds.push(crate::telemetry::GpuRoundStamp {
+            tvb: 1,
+            tve: 1 + ls.verify_us.saturating_mul(1_000),
+            tdb: 0,
+            tde: 0,
+            p1: 0.0,
+            margin: 0.0,
+            ent: 0.0,
+            round: 0,
+        });
+    }
+    let trace = std::sync::Arc::new(trace_obj);
     backend.record_turn_trace(std::sync::Arc::clone(&trace), zdr);
     summary.turn_trace = Some(trace);
     (ls.job.on_done)(Ok(summary));
@@ -5969,14 +6271,29 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
     if tok == ENDOFTEXT_ID || tok == IM_END_ID {
         return Some("stop");
     }
-    let text = backend.token_text(slot, tok);
+    if ls.job.is_cancelled() {
+        return Some("stop");
+    }
+    let need_text = ls.job.needs_worker_detok
+        || ls
+            .think
+            .as_ref()
+            .is_some_and(ThinkingBudgetTracker::needs_sentence_check_next);
+    let text = if need_text {
+        backend.token_text(slot, tok)
+    } else {
+        backend.on_token_committed(slot, tok);
+        String::new()
+    };
     ls.emit_ns.push(ls.t_decode.elapsed().as_nanos() as u64);
     ls.generated.push(tok);
     ls.history.push(tok);
     ls.next_token = tok;
     if let Some(t) = ls.think.as_mut() {
         t.observe(tok);
-        ls.last_text_ends_sentence = text_ends_sentence(&text);
+        if need_text {
+            ls.last_text_ends_sentence = text_ends_sentence(&text);
+        }
     }
     if !(ls.job.on_token)(tok, &text) {
         return Some("stop");
@@ -5998,6 +6315,17 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     mut job: ConcurrentJob,
 ) -> Option<ConcurrentJob> {
     use qwen4_cache::paged_slot_pool::SlotPoolError;
+    if job.is_cancelled() {
+        let summary = GenerateSummary {
+            prompt_tokens: job.input.prompt_tokens.len(),
+            finish_reason: "stop",
+            queue_wait_us: job.queue_wait_us(),
+            ..GenerateSummary::default()
+        };
+        (job.on_done)(Ok(summary));
+        return None;
+    }
+    let admitted_queue_wait_us = job.queue_wait_us();
     if job.input.max_tokens == 0 {
         backend.serve_single(job);
         return None;
@@ -6036,7 +6364,7 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     let prefilled = backend.prefill_slot(slot, &page_table, admission.shared_rows, &mut job);
     // The prefill ran on the global single-stream buffers; the slot now holds the state.
     retire_single_stream_copy(backend, zdr);
-    let out = match prefilled {
+    let mut out = match prefilled {
         Ok(out) => out,
         Err(err) => {
             // The prompt may be partly copied into the slot: retire it like any other slot.
@@ -6045,6 +6373,7 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             return None;
         }
     };
+    out.summary.queue_wait_us = out.summary.queue_wait_us.max(admitted_queue_wait_us);
     finalize_admitted_slot(
         backend,
         sched,
@@ -6303,54 +6632,79 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
                 sampling: &ls.job.input.sampling,
             })
             .collect();
-        let part = backend.partition_spec_rows(&kv_rows, CONCURRENT_SPEC_K);
-        // Never pay for TWO 40-layer forward passes in one tick solely because some slots are
-        // in `LowAcceptance` cooldown: if at least half of the otherwise-eligible slots are in
-        // `LowAcceptance`, run ONE single plain pass over all of them; otherwise keep them
-        // inside the single speculative pass (marginal cost near zero vs a second 40-layer pass).
+        let probe_k = widest_concurrent_spec_k(kv_ready_slots.len(), ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS)
+            .clamp(2, CONCURRENT_SPEC_K);
+        let part = backend.partition_spec_rows(&kv_rows, probe_k);
+        // Separate true memory-bounds vetoes (which cannot write K verify rows into KV/alt-SSM)
+        // from per-slot draft vetoes (LowAcceptance, Sampling, RingCoverage). Soft-vetoed slots
+        // ride inside the SAME unified 40-layer speculative pass with `slot_draft_lens[c] = 0`
+        // (`k_i = 1`) instead of poisoning the rest of the batch onto plain decode or paying for
+        // two 40-layer forward passes.
         let mut low_acc_slots = Vec::new();
+        let mut per_slot_anchor_slots = Vec::new();
         let mut hard_plain_slots = Vec::new();
         for (idx, veto) in part.plain_vetoes {
-            if veto == SpecRowVeto::LowAcceptance {
-                low_acc_slots.push(kv_ready_slots[idx]);
-            } else {
-                hard_plain_slots.push(kv_ready_slots[idx]);
+            match veto {
+                SpecRowVeto::LowAcceptance => low_acc_slots.push(kv_ready_slots[idx]),
+                SpecRowVeto::Sampling | SpecRowVeto::RingCoverage => {
+                    per_slot_anchor_slots.push(kv_ready_slots[idx]);
+                }
+                SpecRowVeto::NoPool
+                | SpecRowVeto::BatchBounds
+                | SpecRowVeto::RowCap
+                | SpecRowVeto::SeqLimit
+                | SpecRowVeto::KvPages => {
+                    hard_plain_slots.push(kv_ready_slots[idx]);
+                }
             }
         }
         if has_kv_veto || !hard_plain_slots.is_empty() {
-            // Never split a tick into TWO 40-layer forward passes when any slot has a hard plain
-            // veto (e.g., RingCoverage, Sampling, BatchBounds) or a KV-page reserve_ahead veto:
-            // route every ready slot into one unified plain pass without flipping
-            // `sched.last_tick_was_spec`, and mark spec-eligible slots as forced-plain so their
-            // per-slot trackers preserve Schmitt stay-band hysteresis and do not count unprobed
-            // plain ticks while `low_acc_slots` continue counting down cooldown normally.
+            // True memory-bounds veto: fold every ready slot into one unified plain pass without
+            // flipping `sched.last_tick_was_spec`, and mark spec-eligible slots as forced-plain
+            // so their per-slot trackers preserve Schmitt stay-band hysteresis.
             for idx in part.spec_indices {
                 let slot = kv_ready_slots[idx];
                 forced_plain_slots.push(slot);
                 plain_slots.push(slot);
             }
             plain_slots.extend(low_acc_slots);
+            plain_slots.extend(per_slot_anchor_slots);
             plain_slots.extend(hard_plain_slots);
             plain_slots.sort_unstable();
-        } else {
-            let spec_mode = choose_tick_spec_mode(
-                part.spec_indices.len(),
-                low_acc_slots.len(),
-                sched.last_tick_was_spec,
-            );
-            if part.spec_indices.len() + low_acc_slots.len() > 0 {
-                sched.last_tick_was_spec = spec_mode;
+        } else if part.spec_indices.is_empty() {
+            // No slot wants to draft (all penalized, missing-ring, or low-acceptance): run one
+            // unified plain pass.
+            if !low_acc_slots.is_empty() {
+                sched.last_tick_was_spec = false;
             }
+            plain_slots.extend(low_acc_slots);
+            plain_slots.extend(per_slot_anchor_slots);
+            plain_slots.sort_unstable();
+        } else {
+            let spec_mode = if low_acc_slots.is_empty() {
+                true
+            } else {
+                choose_tick_spec_mode(
+                    part.spec_indices.len(),
+                    low_acc_slots.len(),
+                    sched.last_tick_was_spec,
+                )
+            };
+            sched.last_tick_was_spec = spec_mode;
             if !spec_mode {
                 for idx in part.spec_indices {
                     plain_slots.push(kv_ready_slots[idx]);
                 }
                 plain_slots.extend(low_acc_slots);
+                plain_slots.extend(per_slot_anchor_slots);
+                plain_slots.sort_unstable();
             } else {
                 for idx in part.spec_indices {
                     spec_slots.push(kv_ready_slots[idx]);
                 }
                 spec_slots.extend(low_acc_slots);
+                spec_slots.extend(per_slot_anchor_slots);
+                spec_slots.sort_unstable();
             }
         }
     } else if !has_kv_veto {
@@ -6400,6 +6754,7 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
             sampling: &ls.job.input.sampling,
         })
         .collect();
+    let t_step_ms = backend.now_ms();
     let result = if max_block > 1 {
         backend.decode_spec_step(&rows)
     } else {
@@ -6407,6 +6762,7 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
             .decode_step(&rows)
             .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
     };
+    let step_us = ((backend.now_ms() - t_step_ms).max(0.0) * 1000.0) as u64;
     let result = result.and_then(|blocks: Vec<Vec<i32>>| {
         if blocks.len() != slots.len() {
             anyhow::bail!(
@@ -6427,6 +6783,8 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
                 let Some(mut ls) = live.remove(&slot) else {
                     continue;
                 };
+                ls.decode_rounds += 1;
+                ls.verify_us = ls.verify_us.saturating_add(step_us);
                 let last = block.len() - 1;
                 let finished = block.into_iter().enumerate().find_map(|(i, tok)| {
                     let tok = if i == last { ls.enforce_thinking_budget(sched, tok) } else { tok };
@@ -6457,9 +6815,10 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
 ///   preemptible: when a job arrives mid-decode the solo job moves into a slot at the next
 ///   round boundary and both decode together from the next tick;
 /// - no slot pool (`scheduler == None`): jobs run one after another, `Interactive` first;
-/// - otherwise up to 16 slots decode together; each step first polls for one new job when a
-///   slot is free and admits + prefills at most one waiting job (`Interactive` first), then runs
-///   one batched decode step; finished or cancelled slots are released right away.
+/// - otherwise up to 64 slots decode together; each step polls for newly arrived jobs up to pool
+///   capacity, admits waiting jobs using suffix-aware SRPT + bounded LPM prefix coalescing, then
+///   runs one batched decode (or unified mixed prefill+decode) step; finished or cancelled slots
+///   are released right away.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn run_concurrent_batch_with<B, F>(
     backend: &mut B,
@@ -6548,6 +6907,10 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
 
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    let mut cached_prefix_hints: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    let mut last_admitted_prefix_sig: Option<u64> = None;
+    let mut lpm_coalesce_streak: usize = 0;
     let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
     let mut bg_decode_cooldown: usize = 0;
     let mut prefill_burst_active = false;
@@ -6628,6 +6991,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         // is waiting (if Interactive is blocked on KV pages held by this bg prefill, let bg finish
         // and release its pages instead of livelocking!).
         let mut ran_bg_chunk_this_tick = false;
+        let mut decoded_via_mixed_this_tick = false;
         let bg_ready_this_tick = if live.is_empty() || bg_decode_cooldown == 0 {
             true
         } else {
@@ -6638,6 +7002,23 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             && bg_ready_this_tick
             && let Some(mut bg) = bg_prefill.take()
         {
+            if bg.job.is_cancelled() {
+                bg_decode_cooldown = 0;
+                if pending_long_prompt_count(&pending) == 0 {
+                    prefill_burst_active = false;
+                }
+                let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                retire_single_stream_copy(backend, zdr);
+                release_concurrent_slot(backend, sched, bg.slot, zdr);
+                let summary = GenerateSummary {
+                    prompt_tokens: bg.job.input.prompt_tokens.len(),
+                    finish_reason: "stop",
+                    queue_wait_us: bg.job.queue_wait_us(),
+                    ..GenerateSummary::default()
+                };
+                (bg.job.on_done)(Ok(summary));
+                interactive_blocked = false;
+            } else {
             let decoding = live.len();
             let effective_pending_long =
                 pending_long_prompt_count(&pending).max(usize::from(bg.burst_mode));
@@ -6657,17 +7038,109 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             } else {
                 Ok(())
             };
-            let step_res = resume_res.and_then(|()| {
-                backend.step_bg_prefill_chunk(
-                    bg.slot,
-                    &bg.page_table,
-                    bg.shared_rows,
-                    &mut bg.job,
-                    bg.cursor,
-                    chunk_limit,
-                )
-            });
-            if decoding > 0 {
+            // Token-budgeted `T_max` piggyback prefill on decode: when active decode slots exist,
+            // try to fuse `[C decode rows + P chunked prefill rows]` into ONE unified 40-layer
+            // forward pass so all 35B weights are read once and decode ITL never skips a beat!
+            let remaining_prefill = bg.job.input.prompt_tokens.len().saturating_sub(bg.cursor);
+            let t_max = sched.prefill_chunk().min(512);
+            let piggyback_p = if decoding > 0 {
+                plan_piggyback_prefill_tokens(decoding, remaining_prefill, chunk_limit, t_max)
+            } else {
+                0
+            };
+            let mixed_attempt = if resume_res.is_ok() && piggyback_p > 0 {
+                let decode_slots: Vec<usize> = live.keys().copied().collect();
+                let decode_rows: Vec<DecodeRow<'_>> = decode_slots
+                    .iter()
+                    .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
+                    .map(|(slot, ls)| DecodeRow {
+                        slot,
+                        token: ls.next_token,
+                        rope_pos: ls.rope_pos,
+                        kv_len: ls.history.len(),
+                        page_table: sched
+                            .slot_state(slot)
+                            .map_or(&[][..], |s| s.page_table.as_slice()),
+                        history: &ls.history,
+                        generated: &ls.generated,
+                        sampling: &ls.job.input.sampling,
+                    })
+                    .collect();
+                let mixed_args = MixedPrefillArgs {
+                    slot: bg.slot,
+                    cursor: bg.cursor,
+                    chunk_limit: piggyback_p,
+                };
+                let mixed_res = backend.step_mixed_prefill_decode(mixed_args, &mut bg.job, &decode_rows);
+                drop(decode_rows);
+                mixed_res.map(|res| (decode_slots, res))
+            } else {
+                None
+            };
+            let step_res = match mixed_attempt {
+                Some((decode_slots, Ok((decode_toks, bg_step)))) => {
+                    if decode_toks.len() != decode_slots.len() {
+                        let err = anyhow::anyhow!(
+                            "mixed prefill/decode returned {} tokens for {} slots",
+                            decode_toks.len(),
+                            decode_slots.len()
+                        );
+                        for &slot in &decode_slots {
+                            if let Some(ls) = live.remove(&slot) {
+                                release_concurrent_slot(backend, sched, slot, ls.zdr());
+                                (ls.job.on_done)(Err(anyhow::anyhow!("{err}")));
+                            }
+                        }
+                        Err(err)
+                    } else {
+                        let step_ms = (backend.now_ms() - t0).max(0.0);
+                        let step_us = (step_ms * 1000.0) as u64;
+                        let before_live = live.len();
+                        backend.record_plain_decode_step(decode_slots.len());
+                        for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
+                            let Some(mut ls) = live.remove(&slot) else {
+                                continue;
+                            };
+                            ls.decode_rounds += 1;
+                            ls.verify_us = ls.verify_us.saturating_add(step_us);
+                            let tok = ls.enforce_thinking_budget(sched, tok);
+                            ls.rope_pos += 1;
+                            match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
+                                Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
+                                None => {
+                                    live.insert(slot, ls);
+                                }
+                            }
+                        }
+                        if live.len() < before_live {
+                            interactive_blocked = false;
+                        }
+                        sched.record_decode_tick(step_ms);
+                        decoded_via_mixed_this_tick = true;
+                        Ok(bg_step)
+                    }
+                }
+                Some((decode_slots, Err(err))) => {
+                    for &slot in &decode_slots {
+                        if let Some(ls) = live.remove(&slot) {
+                            release_concurrent_slot(backend, sched, slot, ls.zdr());
+                            (ls.job.on_done)(Err(anyhow::anyhow!("mixed prefill/decode step: {err:#}")));
+                        }
+                    }
+                    Err(err)
+                }
+                None => resume_res.and_then(|()| {
+                    backend.step_bg_prefill_chunk(
+                        bg.slot,
+                        &bg.page_table,
+                        bg.shared_rows,
+                        &mut bg.job,
+                        bg.cursor,
+                        chunk_limit,
+                    )
+                }),
+            };
+            if decoding > 0 && !decoded_via_mixed_this_tick {
                 let ms = backend.now_ms() - t0;
                 sched.record_decode_stall(ms);
             }
@@ -6676,7 +7149,11 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 Ok(BgPrefillStep::InProgress { next_cursor }) => {
                     bg.cursor = next_cursor;
                     sched.record_chunked_prefill_chunk(true);
-                    bg_decode_cooldown = decode_stride.saturating_sub(1);
+                    bg_decode_cooldown = if decoded_via_mixed_this_tick {
+                        0
+                    } else {
+                        decode_stride.saturating_sub(1)
+                    };
                     bg_prefill = Some(bg);
                 }
                 Ok(BgPrefillStep::Finished(out)) => {
@@ -6706,6 +7183,30 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
                     (bg.job.on_done)(Err(err));
                     interactive_blocked = false;
+                }
+            }
+            }
+        }
+
+        // Drop any disconnected jobs waiting in `pending` before attempting admission so they
+        // never consume KV pages or prefill compute.
+        if !pending.is_empty() {
+            let mut i = 0;
+            while i < pending.len() {
+                if pending[i].is_cancelled() {
+                    if let Some(job) = pending.remove(i) {
+                        waiting_since.remove(&job.job_id);
+                        cached_prefix_hints.remove(&job.job_id);
+                        let summary = GenerateSummary {
+                            prompt_tokens: job.input.prompt_tokens.len(),
+                            finish_reason: "stop",
+                            queue_wait_us: job.queue_wait_us(),
+                            ..GenerateSummary::default()
+                        };
+                        (job.on_done)(Ok(summary));
+                    }
+                } else {
+                    i += 1;
                 }
             }
         }
@@ -6740,13 +7241,31 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 }
                 let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
                 let short_limit = if prefill_burst_active { sched.prefill_chunk() } else { bg_chunk };
-                // A short job that parked the in-flight prefill is admitted ahead of an older
-                // long one that has to wait for that prefill anyway.
-                let Some(job) = take_next_concurrent_job_fair(&mut pending, short_limit, &waiting_since, now, |j| {
-                    !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk)
-                }) else {
+                // Suffix-aware SRPT + bounded LPM prefix-coalescing admission: ranks by uncached
+                // suffix length (not total prompt length) and groups cold shared-prefix siblings
+                // up to MAX_LPM_COALESCE_STREAK while respecting anti-starvation aging.
+                // Cache the prefix-length estimate once per queued job so pending jobs never
+                // re-probe disk checkpoints on every tick.
+                for j in &pending {
+                    cached_prefix_hints
+                        .entry(j.job_id)
+                        .or_insert_with(|| backend.estimated_cached_prefix_tokens(sched, j));
+                }
+                let Some(job) = take_next_concurrent_job_srpt_lpm(
+                    &mut pending,
+                    short_limit,
+                    &waiting_since,
+                    now,
+                    LpmCoalesceState {
+                        last_prefix_sig: last_admitted_prefix_sig,
+                        streak: lpm_coalesce_streak,
+                    },
+                    |j| cached_prefix_hints.get(&j.job_id).copied().unwrap_or(0),
+                    |j| !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk),
+                ) else {
                     break;
                 };
+                let picked_prefix_sig = prompt_lpm_prefix_signature(&job.input.prompt_tokens);
                 let priority = concurrent_job_priority(&job);
                 let chunk_interactive = backend.chunk_interactive_prompts();
                 if decoding > 0 {
@@ -6760,6 +7279,14 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                 }
                 let job_id = job.job_id;
+                let record_lpm_admit = |last_sig: &mut Option<u64>, streak: &mut usize| {
+                    if picked_prefix_sig.is_some() && picked_prefix_sig == *last_sig {
+                        *streak = streak.saturating_add(1);
+                    } else {
+                        *last_sig = picked_prefix_sig;
+                        *streak = usize::from(picked_prefix_sig.is_some());
+                    }
+                };
                 // Tail-latency protection: on unified-memory GPUs while decode slots are active,
                 // chunk long Interactive prompts too so one 4K-16K prompt never stalls short
                 // streams; discrete GPUs chunk Background prompts only.
@@ -6795,6 +7322,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     match started {
                         Ok(Some(pending_bg)) => {
                             waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             sched.record_interleaved_admissions(1);
                             bg_decode_cooldown = decode_stride.saturating_sub(1);
                             bg_prefill = Some(pending_bg);
@@ -6802,6 +7331,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         }
                         Ok(None) => {
                             waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             sched.record_interleaved_admissions(1);
                             continue;
                         }
@@ -6820,6 +7351,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 match rejected {
                     None => {
                         waiting_since.remove(&job_id);
+                        cached_prefix_hints.remove(&job_id);
+                        record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                         if decoding > 0 {
                             sched.record_interleaved_admissions(1);
                         }
@@ -6829,6 +7362,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                             // Larger than the whole page pool: the contiguous single-stream cache
                             // serves it.
                             waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             backend.serve_single(job);
                         } else {
                             if priority
@@ -6890,6 +7425,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                 }
             }
+        }
+        if decoded_via_mixed_this_tick {
+            continue;
         }
         let t0 = backend.now_ms();
         let before_live = live.len();
@@ -7022,10 +7560,35 @@ impl ThinkingBudgetTracker {
         self.think_close
     }
 
+    /// Remaining thinking tokens before the configured soft/hard budget triggers, or `None` when
+    /// not currently inside `<think>`. Used to cap speculative verify width so a solo block cannot
+    /// overshoot the thinking budget.
+    pub fn remaining_before_limit(&self) -> Option<usize> {
+        if !self.in_think {
+            return None;
+        }
+        let limit = match (self.soft, self.hard) {
+            (Some(s), Some(h)) => s.min(h),
+            (Some(s), None) => s,
+            (None, Some(h)) => h,
+            (None, None) => return None,
+        };
+        Some(limit.saturating_sub(self.reasoning_tokens))
+    }
+
     /// `true` once the soft budget is reached, when the caller must say whether the last token's
     /// text ends a sentence.
     pub fn needs_sentence_check(&self) -> bool {
         self.in_think && self.soft.is_some_and(|s| self.reasoning_tokens >= s)
+    }
+
+    /// `true` when the token currently being accepted will reach or exceed the soft budget, so
+    /// its text must be decoded before `observe` advances `reasoning_tokens`.
+    pub fn needs_sentence_check_next(&self) -> bool {
+        self.in_think
+            && self
+                .soft
+                .is_some_and(|s| self.reasoning_tokens.saturating_add(1) >= s)
     }
 
     /// `true` when the next emitted token must be `</think>`: inside the block and at the hard
@@ -8694,7 +9257,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
     }
 
     /// Joins all in-flight saves and returns every reclaimed output.
-    #[cfg(test)]
     pub fn join_all(&mut self) -> Vec<T> {
         let mut reclaimed = Vec::with_capacity(self.pending.len());
         for (_, handle) in self.pending.drain(..) {
@@ -9838,7 +10400,12 @@ fn can_use_gpu_greedy_argmax(sampling: &SamplingParams, has_argmax_kernels: bool
         && sampling.repetition_penalty > 0.0
         && (sampling.repetition_penalty - 1.0).abs() > 1e-6;
     let has_pres = sampling.presence_penalty.is_finite() && sampling.presence_penalty.abs() > 1e-6;
-    is_greedy && !has_rep && !has_pres
+    let has_freq = sampling.frequency_penalty.is_finite() && sampling.frequency_penalty.abs() > 1e-6;
+    let has_bias = sampling
+        .logit_bias
+        .iter()
+        .any(|&(_, b)| b.is_finite() && b.abs() > 1e-6);
+    is_greedy && !has_rep && !has_pres && !has_freq && !has_bias
 }
 
 /// Returns `true` when lossless GPU MTP greedy verification can run on-device (reducing PCIe D2H
@@ -9882,13 +10449,25 @@ fn can_use_gpu_stochastic_sampling(sampling: &SamplingParams, has_topk_kernels: 
         && sampling.repetition_penalty > 0.0
         && (sampling.repetition_penalty - 1.0).abs() > 1e-6;
     let has_pres = sampling.presence_penalty.is_finite() && sampling.presence_penalty.abs() > 1e-6;
-    if has_rep || has_pres {
+    let has_freq = sampling.frequency_penalty.is_finite() && sampling.frequency_penalty.abs() > 1e-6;
+    let has_bias = sampling
+        .logit_bias
+        .iter()
+        .any(|&(_, b)| b.is_finite() && b.abs() > 1e-6);
+    if has_rep || has_pres || has_freq || has_bias {
         return false;
     }
     if gpu_sampling_is_greedy(sampling) {
         return true;
     }
     if !sampling.temperature.is_finite() || sampling.temperature <= 1e-6 {
+        return false;
+    }
+    // GPU top-32 kernel does not renormalize between `min_p` and `top_p`; route combined
+    // `min_p + top_p` to the exact CPU sampler so GPU and CPU never diverge.
+    let has_min_p = sampling.min_p.is_finite() && sampling.min_p > 0.0;
+    let has_top_p = sampling.top_p.is_finite() && sampling.top_p > 0.0 && sampling.top_p < 1.0;
+    if has_min_p && has_top_p {
         return false;
     }
     (1..=32).contains(&sampling.top_k)
@@ -9946,7 +10525,7 @@ fn pack_gpu_sample_ctrl_bytes(
 
 /// Output stage compiled into a `B = 1..=8` single-graph decode/verify step.
 #[cfg(any(feature = "cuda", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DecodeOutputMode {
     /// Emit full `[B, VOCAB_SIZE]` FP32 logits for host-side sampling/verification.
     LogitsOnly,
@@ -10238,6 +10817,79 @@ enum MoeDecodePath {
     GroupedFp16x,
     /// `B > 8` (prefill) or fallback: BF16x2 grouped MoE.
     GroupedPrefill,
+}
+
+/// Per-key CUDA graph capture failure tracker with retry budget so a single shape-specific or
+/// transient capture failure falls back to eager for THAT `(bucket, mode)` key only rather than
+/// disabling CUDA graphs globally for the lifetime of the server.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone)]
+pub(crate) struct GraphCaptureFailureTracker<K: Eq + std::hash::Hash> {
+    failures: std::collections::HashMap<K, u8>,
+    max_retries: u8,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<K: Eq + std::hash::Hash> GraphCaptureFailureTracker<K> {
+    pub(crate) fn new(max_retries: u8) -> Self {
+        Self {
+            failures: std::collections::HashMap::new(),
+            max_retries: max_retries.max(1),
+        }
+    }
+
+    pub(crate) fn is_disabled(&self, key: &K) -> bool {
+        self.failures
+            .get(key)
+            .is_some_and(|&count| count >= self.max_retries)
+    }
+
+    pub(crate) fn record_failure(&mut self, key: K) -> u8 {
+        let entry = self.failures.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub(crate) fn record_success(&mut self, key: &K) {
+        self.failures.remove(key);
+    }
+}
+
+/// Decides whether concurrent plain decode may run the GPU batched Top-32 `lm_head` path.
+/// Fails closed when a grammar mask is active without `V31_LMHEAD_MASKED` so grammar-constrained
+/// rows NEVER fall through to an unmasked GPU `lm_head`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn should_use_batched_lmhead_concurrent(
+    has_topk_reduce: bool,
+    c: usize,
+    lm_head_128x4: bool,
+    has_gpu_mask: bool,
+    has_masked_lmhead_kernel: bool,
+) -> bool {
+    if !has_topk_reduce {
+        return false;
+    }
+    if has_gpu_mask {
+        has_masked_lmhead_kernel
+    } else {
+        c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4
+    }
+}
+
+/// Whether `launch_batched_lmhead_stage1_v25_masked` can enforce a vocabulary grammar bitmask on
+/// the path it will actually launch (either fused NVFP4 V31 masked Stage-1, or cuBLASLt/dense
+/// logits followed by `V31_APPLY_VOCAB_BITMASK`).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn batched_lmhead_can_mask(
+    use_fused_v27: bool,
+    has_v31_masked: bool,
+    has_v31_apply_mask: bool,
+) -> bool {
+    if use_fused_v27 {
+        has_v31_masked
+    } else {
+        has_v31_apply_mask
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -11446,14 +12098,24 @@ fn parse_mtp_verify_readback(raw: &[u8], k_drafts: usize) -> ([i32; MAX_DECODE_B
     (ids, n)
 }
 
-/// Graph bucket of a `C`-slot concurrent decode step: `Some(C)` for `C = 1..=16` when CUDA
-/// graphs are on and `QWEN4_CONCURRENT_GRAPHS` is not `0`, so even a lone slot stays graphed.
-#[cfg(any(feature = "cuda", test))]
-fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -> Option<usize> {
-    (use_cuda_graphs
-        && env_enabled
-        && (1..=qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS).contains(&c))
-    .then_some(c)
+/// Cliff-aware bucketed concurrent decode graph ladder (`[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]`):
+/// maps any active concurrency `c in 1..=max_slots` into at most 10 fixed CUDA graph shapes
+/// without ever padding `c <= b_cliff` across the MoE W4A16/W4A4 threshold `b_cliff`.
+pub fn concurrent_decode_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> Option<usize> {
+    if c == 0 || c > max_slots {
+        return None;
+    }
+    const BUCKETS: [usize; 10] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
+    for &b in &BUCKETS {
+        if b < c || b > max_slots {
+            continue;
+        }
+        if c <= b_cliff && b > b_cliff {
+            return Some(c);
+        }
+        return Some(b);
+    }
+    Some(c)
 }
 
 /// Graphs kept per speculative pool, one entry per `(c, k, ple_active, w4a4_moe, splits)` round
@@ -14693,9 +15355,10 @@ pub const W4A4_WIDE_GPU_MIN_B: usize = 512;
 
 /// W4A4 FP4 Tensor Core MoE threshold on unified-memory Blackwell SoCs (`GB10 sm_121a`, 48 SMs):
 /// W4A16 register dequantization is MIO-throttled at ~109 GB/s on 48 SMs, whereas native Blackwell
-/// FP4 Tensor Cores (`V30 M16 W4A4` for `B >= 16` and `V31/V34 M64 W4A4` for `B >= 512`) eliminate the dequant bottleneck for `B >= 16` (`C = 16/32`
-/// plain decode, concurrent verify rounds, and prefill).
-pub const W4A4_UMA_GB10_MIN_B: usize = 16;
+/// FP4 Tensor Cores (`V26`/`V30` for `B = 9..511`, `V31`/`V34 M64` for `B >= 512`) eliminate the
+/// `B = 9..=15` cliff right where [`select_moe_decode_path`] hands off from `DirectL2Batched`
+/// (`B <= 8`) to `GroupedPrefill` (`B >= 9`).
+pub const W4A4_UMA_GB10_MIN_B: usize = 9;
 
 /// `QWEN4_W4A4_PREFILL_MIN_B` when set, else [`W4A4_WIDE_GPU_MIN_B`] on `sm_120a` GPUs with at
 /// least [`W4A4_WIDE_GPU_MIN_SMS`] SMs and [`DEFAULT_W4A4_PREFILL_MIN_B`] elsewhere.
@@ -14708,8 +15371,8 @@ pub fn resolve_w4a4_prefill_min_b(env: Option<usize>, use_sm120: bool, sm_count:
 }
 
 /// Hardware-aware variant of [`resolve_w4a4_prefill_min_b`]: keeps discrete `sm_120a` identical
-/// (`512` on `>= 120` SMs), while enabling native W4A4 FP4 Tensor Core MoE at `B >= 16` on
-/// unified-memory Blackwell SoCs (`GB10 sm_121a`, `>= 48` SMs).
+/// (`512` on `>= 120` SMs), while enabling native W4A4 FP4 Tensor Core MoE at `B >= 9`
+/// ([`W4A4_UMA_GB10_MIN_B`]) on unified-memory Blackwell SoCs (`GB10 sm_121a`, `>= 48` SMs).
 pub fn resolve_w4a4_prefill_min_b_for_hw(
     env: Option<usize>,
     use_sm120: bool,
@@ -16315,7 +16978,6 @@ mod cuda_engine {
     };
     use super::cuda_memcpy2d_abi::CuMemcpy2D;
     use super::{
-        CONCURRENT_BATCHED_LMHEAD_MIN_C,
         CONCURRENT_SPEC_LMHEAD_BLOCKS,
         CONCURRENT_SPEC_LOGITS_ROWS, CONCURRENT_SPEC_PINNED_READBACK_BYTES,
         CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS,
@@ -16356,11 +17018,16 @@ mod cuda_engine {
         V31_DFLASH2_ATTN_PARTIAL, V31_KERNEL_ABI, V31_LMHEAD_MASKED, V31_MOE_DOWN_M64,
         V31_MOE_DOWN_W4A16, V31_MOE_GATE_UP_M64, V31_MOE_GATE_UP_W4A16, V31_MOE_PLAN_M64,
         V31_NVFP4_GEMV_B16,
-        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, StaticPrefixStateCache,
-        auto_system_prefix_tokens, can_run_concurrent_spec, concurrent_spec_ingest_rows,
+        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, GraphCaptureFailureTracker,
+        MixedPrefillArgs, StaticPrefixStateCache, allocate_per_slot_draft_cap,
+        auto_system_prefix_tokens, batched_lmhead_can_mask, can_run_concurrent_spec_memory_bounds,
+        can_use_gpu_stochastic_sampling, concurrent_decode_graph_bucket,
+        concurrent_spec_ingest_rows, dflash2_effective_draft_len, dflash2_needs_host_draft_dists,
+        f32_to_bf16_bits, piecewise_prefill_graph_bucket,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
-        sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
+        sample_from_topk_candidates_masked, should_use_batched_lmhead_concurrent,
+        CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
         V30_LMHEAD_TOPK_B16, CONCURRENT_TOPK_ROWS, concurrent_topk_readback_row, concurrent_topk_readback_spans,
         select_adaptive_spec_k_for_hw, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
@@ -16377,7 +17044,7 @@ mod cuda_engine {
         sample_full_logits_row, concurrent_topk_reduce_sampling, CONCURRENT_TOPK_READBACK_BYTES,
         BackgroundSessionSaver, CaptureSizes, CaptureSpans, RawCapturedSessionState,
         SESSION_PINNED_POOL_MAX_IDLE, SessionSaveJob, lock_session_caches,
-        combine_v14_drafts, concurrent_graph_bucket, concurrent_graph_reusable,
+        combine_v14_drafts, concurrent_graph_reusable,
         concurrent_pool_view, is_exact_l1_hit, parse_default_on_env, parse_mtp_verify_readback,
         plan_l1_bake, plan_vision_l3_write_through, select_v14_gdn_verify, select_v14_hc_pair,
         select_v14_moe_down_shared, v14_gdn_verify_norm_gate_launch,
@@ -16571,6 +17238,43 @@ mod cuda_engine {
                 bail!("cuMemGetInfo_v2 failed with CUDA status {rc}");
             }
             Ok((free, total))
+        }
+
+        fn create_timing_event(&self) -> Result<*mut c_void> {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `ev` is a valid stack pointer; flags = 0 enables GPU timing.
+            let rc = unsafe { (self.event_create)(&mut ev, 0) };
+            if rc != 0 {
+                bail!("cuEventCreate failed with CUDA status {rc}");
+            }
+            Ok(ev)
+        }
+
+        fn record_event(&self, ev: *mut c_void, stream: *mut c_void) -> Result<()> {
+            // SAFETY: `ev` and `stream` are valid CUDA handles.
+            let rc = unsafe { (self.event_record)(ev, stream) };
+            if rc != 0 {
+                bail!("cuEventRecord failed with CUDA status {rc}");
+            }
+            Ok(())
+        }
+
+        fn event_elapsed_us(&self, start: *mut c_void, end: *mut c_void) -> Option<u64> {
+            let mut ms = 0.0f32;
+            // SAFETY: Both events have completed on the stream before elapsed query.
+            let rc = unsafe { (self.event_elapsed)(&mut ms, start, end) };
+            if rc == 0 && ms.is_finite() && ms >= 0.0 {
+                Some((ms as f64 * 1000.0) as u64)
+            } else {
+                None
+            }
+        }
+
+        fn destroy_event(&self, ev: *mut c_void) {
+            if !ev.is_null() {
+                // SAFETY: `ev` was created by `create_timing_event`.
+                let _ = unsafe { (self.event_destroy)(ev) };
+            }
         }
 
         fn memset_zero_async(&self, dst: u64, bytes: usize, stream: *mut c_void) -> Result<()> {
@@ -17504,6 +18208,12 @@ mod cuda_engine {
     #[inline]
     fn i32_slice_as_bytes(s: &[i32]) -> &[u8] {
         // SAFETY: `i32` has no padding bytes.
+        unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
+    }
+
+    #[inline]
+    fn u32_slice_as_bytes(s: &[u32]) -> &[u8] {
+        // SAFETY: `u32` has no padding bytes.
         unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
     }
 
@@ -22452,6 +23162,28 @@ mod cuda_engine {
         GdnVerify(GdnVerifyLayer),
         /// Full-attention layer of a `C`-slot `K`-token speculative verify (V25).
         AttnVerify(AttnVerifyLayer),
+        /// Unified ragged mixed prefill + decode GDN layer: rows `0..decode_c` advance per-slot
+        /// decode SSM/conv states via pointer tables, while rows `decode_c..B` advance the
+        /// single-stream prefill SSM/conv state in the SAME 40-layer forward pass.
+        MixedGdn {
+            decode_c: i32,
+            ssm_ptr_table: u64,
+            conv_ptr_table: u64,
+            conv_tickets: u64,
+        },
+        /// Unified ragged mixed prefill + decode full-attention layer: rows `0..decode_c` run
+        /// paged FP8 decode attention, while rows `decode_c..B` run single-stream prefill
+        /// attention in the SAME 40-layer forward pass.
+        MixedAttn {
+            decode_c: i32,
+            k_pages: u64,
+            k_scales: u64,
+            v_pages: u64,
+            v_scales: u64,
+            page_tables: u64,
+            seq_lens: u64,
+            max_pages_per_seq: i32,
+        },
     }
 
     /// One GDN layer of the V25 multi-slot verify (see `gdn_verify_pingpong_multi_slot_v25_sm120`).
@@ -25272,9 +26004,19 @@ mod cuda_engine {
         b: i32,
     ) -> Result<()> {
         launch_ple_projections(ctx, ple, s, b)?;
-        let mut p_hc = s.hc_streams.device_ptr();
-        let mut p_k = s.qkv_buf.device_ptr();
-        let mut p_v = s.block_out.device_ptr();
+        dispatch_ple_engram_conv_offset(ctx, ple, s, 0, b)
+    }
+
+    fn dispatch_ple_engram_conv_offset(
+        ctx: &DenseCtx<'_>,
+        ple: &PleLayer1Gpu,
+        s: &ScratchGpu,
+        row_offset: usize,
+        b: i32,
+    ) -> Result<()> {
+        let mut p_hc = s.hc_streams.device_ptr() + (row_offset * HC_COUNT * HIDDEN_SIZE * 4) as u64;
+        let mut p_k = s.qkv_buf.device_ptr() + (row_offset * 8192 * 4) as u64;
+        let mut p_v = s.block_out.device_ptr() + (row_offset * HIDDEN_SIZE * 4) as u64;
         let mut p_nq = ple.norm_query.device_ptr();
         let mut p_nk = ple.norm_key.device_ptr();
         let mut p_nc = ple.norm_conv.device_ptr();
@@ -25294,7 +26036,7 @@ mod cuda_engine {
             ctx.k.ple_engram_layer1_prefill_2d_sm120.as_ref(),
             ctx.k.ple_engram_layer1_update_conv_sm120.as_ref(),
         ) {
-            let mut p_gi = s.ple_gate_inv.device_ptr();
+            let mut p_gi = s.ple_gate_inv.device_ptr() + (row_offset * 8 * 4) as u64;
             let mut unused_flags = 0i32;
             // SAFETY: Kernel arguments match `ple_engram_layer1_prep_gate_prefill_sm120` (9 args).
             unsafe {
@@ -25459,23 +26201,28 @@ mod cuda_engine {
         fa: &FullAttnGpu,
         s: &ScratchGpu,
         pos_ptrs: (u64, u64, u64),
+        row_offset: usize,
         b: i32,
         start_pos: i32,
     ) -> Result<()> {
         let k = ctx.k;
         let stream = ctx.stream;
         let mut b_arg = b;
-        let mut p_qg = s.qkv_buf.device_ptr();
-        let mut p_k = s.k_buf.device_ptr();
-        let mut p_v = s.v_buf.device_ptr();
+        let mut p_qg = s.qkv_buf.device_ptr() + (row_offset * 8192 * 4) as u64;
+        let mut p_k = s.k_buf.device_ptr() + (row_offset * 512 * 4) as u64;
+        let mut p_v = s.v_buf.device_ptr() + (row_offset * 512 * 4) as u64;
         let mut p_qn = fa.q_norm.device_ptr();
         let mut p_kn = fa.k_norm.device_ptr();
-        let (mut p_pt, mut p_ph, mut p_pw) = pos_ptrs;
-        let mut p_qrot = s.q_rot_buf.device_ptr();
-        let mut p_gate = s.gate_buf.device_ptr();
+        let (mut p_pt, mut p_ph, mut p_pw) = (
+            pos_ptrs.0 + (row_offset * 4) as u64,
+            pos_ptrs.1 + (row_offset * 4) as u64,
+            pos_ptrs.2 + (row_offset * 4) as u64,
+        );
+        let mut p_qrot = s.q_rot_buf.device_ptr() + (row_offset * 4096 * 4) as u64;
+        let mut p_gate = s.gate_buf.device_ptr() + (row_offset * 4096 * 4) as u64;
         let mut p_kc = fa.k_cache.device_ptr();
         let mut p_vc = fa.v_cache.device_ptr();
-        let mut p_out = s.attn_out.device_ptr();
+        let mut p_out = s.attn_out.device_ptr() + (row_offset * 4096 * 4) as u64;
         let mut sp = start_pos;
 
         if fa.kv_dtype == KvCacheDType::FP8E4M3
@@ -27576,6 +28323,195 @@ mod cuda_engine {
                     // V25 C-slot K-token verify: the gated output is already normalized.
                     v14_gdn_out_fp16 = Some(dispatch_gdn_verify_multi_slot(ctx, la, s, v, b)?);
                     true
+                } else if let Some(MultiSlotLayer::MixedGdn {
+                    decode_c,
+                    ssm_ptr_table,
+                    conv_ptr_table,
+                    conv_tickets,
+                }) = ctx.multi_slot
+                {
+                    // Unified ragged mixed prefill + decode GDN: rows `0..decode_c` run multi-slot
+                    // decode GDN, and rows `decode_c..b` run single-stream chunked prefill GDN
+                    // against `la.state` + `la.conv_state`, sharing all projections + MoE weights.
+                    let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
+                        bail!("mixed GDN requires gdn_decode_multi_slot_v13_sm120");
+                    };
+                    if !has_gdn_norm {
+                        bail!("mixed GDN requires a GDN RMSNorm gate kernel");
+                    }
+                    let mut p_cw = la.conv1d_w.device_ptr();
+                    let mut p_ssm_tbl = ssm_ptr_table;
+                    let mut p_conv_tbl = conv_ptr_table;
+                    let mut p_tickets = conv_tickets;
+                    let mut dc_arg = decode_c;
+                    // SAFETY: Kernel arguments match `gdn_decode_multi_slot_v13_sm120` (11 args).
+                    unsafe {
+                        let mut args_gdn: [*mut c_void; 11] = [
+                            (&mut p_qkv as *mut u64).cast(),
+                            (&mut p_cw as *mut u64).cast(),
+                            (&mut p_a as *mut u64).cast(),
+                            (&mut p_b as *mut u64).cast(),
+                            (&mut p_alog as *mut u64).cast(),
+                            (&mut p_dt as *mut u64).cast(),
+                            (&mut p_ssm_tbl as *mut u64).cast(),
+                            (&mut p_conv_tbl as *mut u64).cast(),
+                            (&mut p_tickets as *mut u64).cast(),
+                            (&mut p_out as *mut u64).cast(),
+                            (&mut dc_arg as *mut i32).cast(),
+                        ];
+                        launch_pdl_if_supported(
+                            ms_fn,
+                            (32, 8, decode_c as u32),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            ctx.use_pdl,
+                            &mut args_gdn,
+                        )?;
+                    }
+                    let p_rows = b - decode_c;
+                    if p_rows > 0 {
+                        let off = decode_c as usize;
+                        let mut p_qkv_p = p_qkv + (off * 8192 * 4) as u64;
+                        let mut p_a_p = p_a + (off * 32 * 4) as u64;
+                        let mut p_b_p = p_b + (off * 32 * 4) as u64;
+                        let mut p_z_p = p_z + (off * 4096 * 4) as u64;
+                        let mut p_out_p = p_out + (off * 4096 * 4) as u64;
+                        let mut p_cs = la.conv_state.device_ptr();
+                        let mut pb_arg = p_rows;
+                        if should_use_v9_gdn_conv_2d(
+                            ctx.use_sm120,
+                            p_rows,
+                            k.gdn_conv1d_silu_prefill_2d_sm120.is_some()
+                                && k.gdn_conv1d_update_state_sm120.is_some(),
+                        ) && let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
+                            k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
+                            k.gdn_conv1d_update_state_sm120.as_ref(),
+                        ) {
+                            let mut p_qkv_out = s.hc_up.device_ptr();
+                            // SAFETY: Disjoint `s.hc_up` holds convolved prefill rows `0..p_rows`.
+                            unsafe {
+                                let mut args_conv: [*mut c_void; 5] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_cw as *mut u64).cast(),
+                                    (&mut p_cs as *mut u64).cast(),
+                                    (&mut p_qkv_out as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    conv_2d_fn,
+                                    (32, p_rows as u32, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_conv,
+                                )?;
+                                let mut args_upd: [*mut c_void; 3] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_cs as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    conv_upd_fn,
+                                    (32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_upd,
+                                )?;
+                            }
+                            p_qkv_p = p_qkv_out;
+                        } else {
+                            // SAFETY: Kernel arguments match `gdn_conv1d_silu_8192`.
+                            unsafe {
+                                let mut args_conv: [*mut c_void; 4] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_cw as *mut u64).cast(),
+                                    (&mut p_cs as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                k.gdn_conv1d_silu_8192.launch(
+                                    (32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    &mut args_conv,
+                                )?;
+                            }
+                        }
+                        if should_use_v27_gdn_tc(p_rows, ctx.v27_gdn_tc && ctx.use_sm120, false) {
+                            let mut num_chunks = (p_rows as usize).div_ceil(V27_GDN_CHUNK) as i32;
+                            let mut p_wq = s.v27_ws_q.device_ptr();
+                            let mut p_wk = s.v27_ws_k.device_ptr();
+                            let mut p_wg = s.v27_ws_g.device_ptr();
+                            let mut p_ws = s.v27_ws_solve.device_ptr();
+                            let mut p_wm = s.v27_ws_mqk.device_ptr();
+                            launch_v27(
+                                k,
+                                V27_GDN_PREP,
+                                ((num_chunks as u32, 32, 1), (128, 1, 1)),
+                                stream,
+                                ctx.use_pdl,
+                                &mut kernel_args![
+                                    p_qkv_p, p_a_p, p_b_p, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws, p_wm,
+                                    pb_arg, num_chunks
+                                ],
+                            )?;
+                            let mut p_raw_nw = 0u64;
+                            if should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, p_rows) {
+                                let args = &mut kernel_args![
+                                    p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_p, p_z_p, p_raw_nw, p_ssm,
+                                    p_out_p, pb_arg, num_chunks
+                                ];
+                                if ctx.v30.gdn_2warp {
+                                    launch_v30(k, V30_GDN_RECUR_2WARP, V30_GDN_RECUR_2WARP_DIMS, stream, ctx.use_pdl, args)?;
+                                } else {
+                                    launch_v28(k, V28_GDN_RECUR, V28_GDN_RECUR_DIMS, stream, ctx.use_pdl, args)?;
+                                }
+                            } else {
+                                let dv_tiles = v27_gdn_recur_dv_tiles(ctx.sm_grid.sm_count as u32, p_rows).max(2);
+                                launch_v27(
+                                    k,
+                                    V27_GDN_RECUR,
+                                    ((32, dv_tiles, 1), (256, 1, 1)),
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut kernel_args![
+                                        p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_p, p_z_p, p_raw_nw, p_ssm,
+                                        p_out_p, pb_arg, num_chunks
+                                    ],
+                                )?;
+                            }
+                        } else if let Some(ref pref_fn) = k.fused_linear_attn_prefill_sm120_d128 {
+                            // SAFETY: Kernel arguments match `fused_linear_attn_prefill_sm120_d128` (8 args).
+                            unsafe {
+                                let mut args_gdn: [*mut c_void; 8] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_a_p as *mut u64).cast(),
+                                    (&mut p_b_p as *mut u64).cast(),
+                                    (&mut p_alog as *mut u64).cast(),
+                                    (&mut p_dt as *mut u64).cast(),
+                                    (&mut p_ssm as *mut u64).cast(),
+                                    (&mut p_out_p as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    pref_fn,
+                                    (32, 8, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_gdn,
+                                )?;
+                            }
+                        } else {
+                            bail!("mixed GDN prefill needs V27 or fused_linear_attn_prefill_sm120_d128");
+                        }
+                    }
+                    true
                 } else if let Some(MultiSlotLayer::Gdn {
                     ssm_ptr_table,
                     conv_ptr_table,
@@ -28025,6 +28961,43 @@ mod cuda_engine {
                 mark_verify_stage(ctx, VerifyLayerStage::AttnProj)?;
                 if let Some(MultiSlotLayer::AttnVerify(v)) = ctx.multi_slot {
                     dispatch_paged_attn_verify_multi_slot(ctx, fa, s, v, b)?;
+                } else if let Some(MultiSlotLayer::MixedAttn {
+                    decode_c,
+                    k_pages,
+                    k_scales,
+                    v_pages,
+                    v_scales,
+                    page_tables,
+                    seq_lens,
+                    max_pages_per_seq,
+                }) = ctx.multi_slot
+                {
+                    let decode_paged = MultiSlotLayer::Attn {
+                        k_pages,
+                        k_scales,
+                        v_pages,
+                        v_scales,
+                        page_tables,
+                        seq_lens,
+                        max_pages_per_seq,
+                    };
+                    dispatch_paged_attn_core_multi_slot(ctx, fa, s, decode_paged, decode_c)?;
+                    let p_rows = b - decode_c;
+                    if p_rows > 0 {
+                        dispatch_full_attn_core(
+                            ctx,
+                            fa,
+                            s,
+                            (
+                                s.pos_t.device_ptr(),
+                                s.pos_h.device_ptr(),
+                                s.pos_w.device_ptr(),
+                            ),
+                            decode_c as usize,
+                            p_rows,
+                            start_pos,
+                        )?;
+                    }
                 } else if let Some(paged) = ctx.multi_slot {
                     dispatch_paged_attn_core_multi_slot(ctx, fa, s, paged, b)?;
                 } else {
@@ -28040,6 +29013,7 @@ mod cuda_engine {
                             s.pos_h.device_ptr(),
                             s.pos_w.device_ptr(),
                         ),
+                        0,
                         b,
                         start_pos,
                     )?;
@@ -31222,6 +32196,23 @@ mod cuda_engine {
         checkpoint_split: Option<usize>,
         req_seed: u64,
         gpu_rng_step: u32,
+        mm_embeds_ptr: u64,
+        mm_slots_all: Vec<i32>,
+        _mm_pinned_guards: Vec<super::VisionDevBuf>,
+        vision_policy: VisionCachePolicy,
+        vision_keys: Vec<VramVisionKey>,
+        vision_cache_hits: usize,
+    }
+
+    /// Piecewise prefill CUDA graph for a fixed chunk bucket (`128 / 256 / 512 / 1024`):
+    /// captures Layer 0, each inter-attention segment (post-attn + 3 linear GDN layers +
+    /// next pre-attn), and the final post-attn segment while leaving only the dynamic-`start_pos`
+    /// full-attention cores and host Engram upload eager.
+    struct PiecewisePrefillGraph {
+        layer0: CapturedGraph,
+        hc_after_l0: HcPingPongState,
+        pieces: Vec<(CapturedGraph, HcPingPongState)>,
+        final_post: Option<(CapturedGraph, HcPingPongState)>,
     }
 
     /// Device-resident ATS descriptor tables for zero-copy GPU-direct Engram gather on GB10.
@@ -31290,6 +32281,22 @@ mod cuda_engine {
         /// Per-SSM-bank (`0` and `1`) segmented `B = 1` graphs so bank 1 never reads bank 0.
         decode_graphs: [Option<DecodeGraphSet>; 2],
         single_decode_graphs: SingleGraphDecodeSet,
+        single_graph_failures: GraphCaptureFailureTracker<(usize, usize, DecodeOutputMode)>,
+        segmented_graph_failures: u8,
+        /// Flight recorder capturing every >5 ms host/GPU stall tagged by root cause.
+        flight_recorder: crate::telemetry::FlightRecorder,
+        /// Tenant-scoped schema-level grammar bitmask caches (`(tenant, Arc<SchemaNode> ptr)`)
+        /// so concurrent non-ZDR requests sharing a compiled schema share 31 KiB bitmasks instead
+        /// of duplicating 485-970 MiB per-request caches.
+        schema_mask_caches: HashMap<(String, usize), crate::json_grammar::SharedMaskCache>,
+        /// Piecewise prefill CUDA graphs keyed by `(chunk_bucket, ple_active, fuse_into_final_hc)`.
+        prefill_graphs: HashMap<(usize, bool, bool), PiecewisePrefillGraph>,
+        prefill_graph_warmed: HashSet<(usize, bool, bool)>,
+        prefill_graph_failures: GraphCaptureFailureTracker<(usize, bool, bool)>,
+        /// Dedicated non-blocking DMA stream + event for off-TTFT L3 vision embedding copies.
+        vision_dma: Option<(CudaStream, CudaEvent)>,
+        /// Background worker handles for async L3 vision embedding D2H + BF16 pack + store.
+        vision_saver: BackgroundSessionSaver<()>,
         mtp_sync_graphs_full: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_shortlist: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_full_stoch: [Option<CapturedGraph>; MAX_DECODE_BATCH],
@@ -31817,16 +32824,27 @@ mod cuda_engine {
         decode_graphs: HashMap<(usize, usize), ConcurrentDecodeGraph>,
         /// LRU order for [`Self::decode_graphs`] so long-running servers stay memory-bounded.
         decode_graph_lru: std::collections::VecDeque<(usize, usize)>,
-        /// `(C, attn_splits)` buckets whose capture failed; they keep the eager path.
-        graph_failed: HashSet<(usize, usize)>,
+        /// `(C, attn_splits)` capture failure tracker (per-key retry budget; failed keys stay eager).
+        graph_failures: GraphCaptureFailureTracker<(usize, usize)>,
+        /// `(C, attn_splits)` buckets that have completed at least one eager warmup step before
+        /// first CUDA graph capture so lazy kernel/plan init cannot trip capture.
+        warmed_buckets: HashSet<(usize, usize)>,
         /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
         /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
         ple_conv_ptrs: DeviceBuffer,
         /// Pinned readback of the GPU-reduced `lm_head` ([`CONCURRENT_TOPK_READBACK_BYTES`]).
         topk_readback: PinnedHostBuffer,
-        /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
-        /// `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs (1,536 bytes total).
-        step_ctrl_pinned: PinnedHostBuffer,
+        /// Double-buffered pinned per-step control staging (`[0..256)` toks, `[256..512)` pos,
+        /// `[512..768)` lens, `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs) so step N+1
+        /// writes host controls without racing step N's in-flight H2D copies.
+        step_ctrl_pinned: [PinnedHostBuffer; 2],
+        step_ctrl_buf_idx: usize,
+        /// Safe 1.4 MiB scratch target for padded cliff-aware CUDA graph bucket rows (`c..bucket`)
+        /// so dummy rows never corrupt any live slot's SSM, conv, PLE, or KV page state.
+        dummy_ssm_layer: DeviceBuffer,
+        dummy_conv_layer: DeviceBuffer,
+        dummy_ple_conv: DeviceBuffer,
+        dummy_kv_page_id: u32,
         /// Concurrent speculative buffers, `None` unless DFlash2 FP8, all 18 V25 kernels and
         /// enough VRAM are present (see [`plan_concurrent_pool_with_spec`]).
         spec: Option<ConcurrentSpecPool>,
@@ -32198,7 +33216,10 @@ mod cuda_engine {
     impl ConcurrentGpuPool {
         fn alloc(backend: &CudaBackend, plan: &SlotCapacityPlan, max_seq_len: usize) -> Result<Self> {
             use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, MAX_CONCURRENT_SLOTS};
-            let rows = plan.kv_pages * KV_PAGE_TOKENS;
+            // Reserve 1 extra physical KV page (`dummy_kv_page_id = plan.kv_pages`) so padded
+            // cliff-aware CUDA graph bucket rows never touch any scheduler-owned KV page.
+            let dummy_kv_page_id = plan.kv_pages as u32;
+            let rows = (plan.kv_pages + 1) * KV_PAGE_TOKENS;
             let kv_row_bytes = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
             let scale_row_bytes = qwen4_core::NUM_KV_HEADS * 4;
             let total_kv_layer_bytes = rows * kv_row_bytes;
@@ -32249,6 +33270,7 @@ mod cuda_engine {
             }
             let max_pages_per_seq = max_seq_len.div_ceil(KV_PAGE_TOKENS);
             let table_bytes = CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8;
+            let ctrl_bytes = MAX_CONCURRENT_SLOTS * 4 * 4 + CONCURRENT_PLE_PTR_TABLE_BYTES;
             Ok(Self {
                 kv_layers,
                 slot_state: backend
@@ -32265,16 +33287,31 @@ mod cuda_engine {
                 row_tables: Vec::new(),
                 decode_graphs: HashMap::new(),
                 decode_graph_lru: std::collections::VecDeque::new(),
-                graph_failed: HashSet::new(),
+                graph_failures: GraphCaptureFailureTracker::new(2),
+                warmed_buckets: HashSet::new(),
                 ple_conv_ptrs: backend.alloc_device_bytes(CONCURRENT_PLE_PTR_TABLE_BYTES)?,
                 topk_readback: backend
                     .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES)
                     .context("alloc pinned concurrent top-k readback")?,
-                step_ctrl_pinned: backend
-                    .alloc_pinned_host_bytes(
-                        MAX_CONCURRENT_SLOTS * 4 * 4 + CONCURRENT_PLE_PTR_TABLE_BYTES,
-                    )
-                    .context("alloc pinned concurrent step ctrl")?,
+                step_ctrl_pinned: [
+                    backend
+                        .alloc_pinned_host_bytes(ctrl_bytes)
+                        .context("alloc pinned concurrent step ctrl 0")?,
+                    backend
+                        .alloc_pinned_host_bytes(ctrl_bytes)
+                        .context("alloc pinned concurrent step ctrl 1")?,
+                ],
+                step_ctrl_buf_idx: 0,
+                dummy_ssm_layer: backend
+                    .alloc_device_bytes(CONCURRENT_SSM_LAYER_BYTES)
+                    .context("alloc dummy SSM scratch")?,
+                dummy_conv_layer: backend
+                    .alloc_device_bytes(CONCURRENT_CONV_LAYER_BYTES)
+                    .context("alloc dummy conv scratch")?,
+                dummy_ple_conv: backend
+                    .alloc_device_bytes(CONCURRENT_PLE_CONV_BYTES)
+                    .context("alloc dummy PLE conv scratch")?,
+                dummy_kv_page_id,
                 spec: None,
             })
         }
@@ -32509,17 +33546,39 @@ mod cuda_engine {
         }
 
         fn serve_single(&mut self, job: ConcurrentJob) {
+            if job.is_cancelled() {
+                let mut summary = GenerateSummary::default();
+                summary.prompt_tokens = job.input.prompt_tokens.len();
+                summary.finish_reason = "stop";
+                summary.queue_wait_us = job.queue_wait_us();
+                (job.on_done)(Ok(summary));
+                return;
+            }
+            let queue_wait_us = job.queue_wait_us();
             let ConcurrentJob {
                 input,
                 ext,
                 mut on_token,
                 on_done,
+                stop_flag,
+                needs_worker_detok,
                 ..
             } = job;
-            let mut decoder = StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer));
+            let mut decoder = needs_worker_detok
+                .then(|| StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             let result = self.engine.generate_stream_ext(&input, &ext, |tok| {
-                let text = decoder.push_token(tok);
-                on_token(tok, &text)
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                if let Some(ref mut dec) = decoder {
+                    let text = dec.push_token(tok);
+                    on_token(tok, &text)
+                } else {
+                    on_token(tok, "")
+                }
+            }).map(|mut s| {
+                s.queue_wait_us = s.queue_wait_us.max(queue_wait_us);
+                s
             });
             on_done(result);
         }
@@ -32534,11 +33593,25 @@ mod cuda_engine {
             mut job: ConcurrentJob,
             yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
         ) -> SingleServeOutcome {
+            if job.is_cancelled() {
+                let summary = GenerateSummary {
+                    prompt_tokens: job.input.prompt_tokens.len(),
+                    finish_reason: "stop",
+                    queue_wait_us: job.queue_wait_us(),
+                    ..GenerateSummary::default()
+                };
+                (job.on_done)(Ok(summary));
+                return SingleServeOutcome::Finished;
+            }
             if self.pool.is_none() {
                 self.serve_single(job);
                 return SingleServeOutcome::Finished;
             }
-            let mut decoder = StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer));
+            let queue_wait_us = job.queue_wait_us();
+            let needs_detok = job.needs_worker_detok;
+            let stop_flag = Arc::clone(&job.stop_flag);
+            let mut decoder = needs_detok
+                .then(|| StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             let mut generated: Vec<i32> = Vec::with_capacity(job.input.max_tokens.min(8192));
             let mut reserved: Option<SingleYieldSlot> = None;
             let result = {
@@ -32557,12 +33630,22 @@ mod cuda_engine {
                     (true, false),
                     Some(&mut gate),
                     |tok| {
+                        if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            return false;
+                        }
                         generated.push(tok);
-                        let text = decoder.push_token(tok);
-                        on_token(tok, &text)
+                        if let Some(ref mut dec) = decoder {
+                            let text = dec.push_token(tok);
+                            on_token(tok, &text)
+                        } else {
+                            on_token(tok, "")
+                        }
                     },
                 )
-            };
+            }.map(|mut s| {
+                s.queue_wait_us = s.queue_wait_us.max(queue_wait_us);
+                s
+            });
             let yielded = self.engine.single_yield.take();
             let Some(res) = reserved else {
                 self.engine.scrub_single_stream_after_turn(&job.ext);
@@ -32599,23 +33682,10 @@ mod cuda_engine {
             }
             self.engine.vram_state_clean_key = None;
             self.engine.vram_kv_prefix_sig = None;
-                let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
-                    let close = self.engine.tokenizer.think_close_id();
-                    let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
-                    let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
-                    match (open_pos, close_pos) {
-                        (Some(o), Some(c)) => o > c,
-                        (Some(_), None) => true,
-                        _ => false,
-                    }
-                });
-                let mut g = job.input.json_schema.as_ref().map(|schema| {
-                    crate::json_grammar::JsonGrammarState::new(
-                        (**schema).clone(),
-                        start_in_think,
-                        self.engine.tokenizer.think_close_id(),
-                    )
-                });
+            let mut g = job.input.json_schema.as_ref().map(|schema| {
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
+            });
                 if let Some(ref mut gram) = g {
                     for &tok in &generated {
                         let is_eos = tok == ENDOFTEXT_ID || tok == IM_END_ID;
@@ -32630,7 +33700,8 @@ mod cuda_engine {
             if let Some(st) = self.slot_drafts[res.slot].as_mut() {
                 st.push_text(&self.engine.tokenizer.decode(&generated));
             }
-            self.decoders[res.slot] = Some(decoder);
+            self.decoders[res.slot] = decoder
+                .or_else(|| Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer))));
             self.samplers[res.slot] = Some(TokenSampler::new(job.input.sampling.seed));
             info!(slot = res.slot, generated = generated.len(), "single-stream request yielded into a concurrent slot");
             let ls = Box::new(LiveConcurrentSlot::resumed(job, generated, y.rope_pos, summary, self.think_ids()));
@@ -32691,22 +33762,9 @@ mod cuda_engine {
             }
             // The prompt state now lives in the slot; the driver scrubs the single-stream copy
             // (see `retire_single_stream_copy`).
-            let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
-                let close = self.engine.tokenizer.think_close_id();
-                let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
-                let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
-                match (open_pos, close_pos) {
-                    (Some(o), Some(c)) => o > c,
-                    (Some(_), None) => true,
-                    _ => false,
-                }
-            });
             self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                crate::json_grammar::JsonGrammarState::new(
-                    (**schema).clone(),
-                    start_in_think,
-                    self.engine.tokenizer.think_close_id(),
-                )
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
             });
             self.install_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
@@ -32720,18 +33778,75 @@ mod cuda_engine {
 
         fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
             self.pool.is_some()
-                && job.input.images.is_empty()
                 && job.input.max_tokens > 0
                 && !job.input.prompt_tokens.is_empty()
+                && (job.input.images.is_empty() || self.engine.vision.is_some())
+        }
+
+        fn estimated_cached_prefix_tokens(
+            &mut self,
+            sched: &ConcurrentScheduler,
+            job: &ConcurrentJob,
+        ) -> usize {
+            let mut best = 0usize;
+            if let Some(hint) = self.l1_prefix_hint(job)
+                && sched.has_shared_prefix(hint.key)
+            {
+                best = best.max(hint.tokens);
+            }
+            if let Some((tenant_id, _, _)) = super::resolve_static_prefix_policy(&job.ext) {
+                let role = self.engine.tokenizer.tokenize_segment("system", false);
+                if let Some(d) = auto_system_prefix_tokens(&job.input.prompt_tokens, &role)
+                    && self.engine.static_prefix_cache.contains(
+                        tenant_id,
+                        &job.input.prompt_tokens[..d],
+                        Instant::now(),
+                    )
+                {
+                    best = best.max(d);
+                }
+            }
+            best.min(job.input.prompt_tokens.len())
+        }
+
+        fn step_mixed_prefill_decode(
+            &mut self,
+            bg: MixedPrefillArgs,
+            bg_job: &mut ConcurrentJob,
+            decode_rows: &[DecodeRow<'_>],
+        ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+            let pool = self.pool.as_deref_mut()?;
+            self.engine.step_mixed_prefill_decode_cuda(
+                pool,
+                bg,
+                &bg_job.input,
+                decode_rows,
+                &mut self.samplers,
+                &self.slot_grammars,
+            )
         }
 
         fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {
-            super::resolve_active_prefill_chunk(
+            let base = super::resolve_active_prefill_chunk(
                 decoding,
                 base_chunk,
                 self.engine.hardware_profile.unified_memory,
                 self.engine.bg_prefill_chunk_env,
-            )
+            );
+            if self.engine.bg_prefill_chunk_env.is_none()
+                && self.engine.sched_mode == crate::adaptive_ecu::SchedMode::EcuAdaptive
+                && decoding > 0
+            {
+                let (ecu_chunk, _) = self.engine.ecu_model.plan_prefill_chunk(
+                    decoding,
+                    decoding * 1024,
+                    qwen4_core::NUM_FULL_ATTENTION_LAYERS * 2 * qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM,
+                    120.0,
+                    base,
+                );
+                return ecu_chunk.min(base).max(128);
+            }
+            base
         }
 
         fn max_new_admits_per_tick(&self, decoding: usize) -> usize {
@@ -32812,22 +33927,9 @@ mod cuda_engine {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
-            let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
-                let close = self.engine.tokenizer.think_close_id();
-                let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
-                let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
-                match (open_pos, close_pos) {
-                    (Some(o), Some(c)) => o > c,
-                    (Some(_), None) => true,
-                    _ => false,
-                }
-            });
             self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
-                crate::json_grammar::JsonGrammarState::new(
-                    (**schema).clone(),
-                    start_in_think,
-                    self.engine.tokenizer.think_close_id(),
-                )
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
             });
             self.install_slot_draft_state(slot, job);
             self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
@@ -33014,12 +34116,13 @@ mod cuda_engine {
                 .pool
                 .as_deref_mut()
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
-            if self.engine.can_run_concurrent_spec_rows(pool, rows, CONCURRENT_SPEC_K) {
+            if self.engine.can_run_concurrent_spec_memory_bounds_rows(pool, rows, 2) {
                 let res = self.engine.decode_concurrent_spec_step(
                     pool,
                     rows,
                     &mut self.slot_drafts,
                     &self.slot_grammars,
+                    &mut self.samplers,
                 );
                 if let Ok(ref emitted) = res {
                     let tot: usize = emitted.iter().map(Vec::len).sum();
@@ -33062,6 +34165,46 @@ mod cuda_engine {
                 }
             }
             text
+        }
+
+        fn on_token_committed(&mut self, slot: usize, token: i32) {
+            let need_draft_text = self.slot_drafts[slot]
+                .as_ref()
+                .is_some_and(|st| st.tool_grammar.is_some() || st.json_lookahead.is_some());
+            let decoded_text = if need_draft_text {
+                self.decoders[slot]
+                    .as_mut()
+                    .map(|d| d.push_token(token))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if let Some(st) = self.slot_drafts[slot].as_mut() {
+                if need_draft_text {
+                    st.push_text(&decoded_text);
+                }
+                if let Some((key, _)) = st.session_pattern_binding() {
+                    self.engine
+                        .session_patterns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ingest(key, &[token], Instant::now());
+                }
+            }
+            if let Some(gram) = self.slot_grammars[slot].as_mut() {
+                let is_eos = token == ENDOFTEXT_ID || token == IM_END_ID;
+                let raw = self.engine.grammar_vocab.raw_piece(token);
+                let bytes = if !raw.is_empty() {
+                    raw
+                } else if need_draft_text {
+                    decoded_text.as_bytes()
+                } else {
+                    b""
+                };
+                if !gram.advance_bytes(token, bytes, is_eos) {
+                    warn!(slot, token, "grammar rejected committed concurrent token");
+                }
+            }
         }
 
         fn release_slot(&mut self, slot: usize) {
@@ -33133,6 +34276,13 @@ mod cuda_engine {
             mut ls: LiveConcurrentSlot,
             poll_new_jobs: &mut dyn FnMut() -> Option<ConcurrentJob>,
         ) -> LoneSlotPromotion {
+            // Never bypass active JSON grammar constraints on solo promotion; keep grammar slots
+            // on the masked concurrent path (where grammar verification and masking are enforced).
+            if self.slot_grammars.get(slot).and_then(Option::as_ref).is_some()
+                || ls.job.input.json_schema.is_some()
+            {
+                return LoneSlotPromotion::Skipped(ls);
+            }
             let page_table = match sched.slot_state(slot) {
                 Some(st) => st.page_table.clone(),
                 None => return LoneSlotPromotion::Skipped(ls),
@@ -33153,26 +34303,36 @@ mod cuda_engine {
                         err: format!("{err:#}"),
                     };
                 }
+                // Preserve the slot's DFlash2 sliding-window KV ring into the single-stream
+                // engine instead of resetting coverage so solo speculative decode runs at full
+                // speed (~115+ tok/s) on tail stragglers.
+                if let (Some(spec), Some(d)) = (
+                    pool.spec.as_ref().filter(|s| slot < s.spec_slots),
+                    self.engine.dflash2.as_mut(),
+                ) && d.ring.bytes() == CONCURRENT_SPEC_RING_BYTES
+                {
+                    if let Err(err) = self.engine.mem_ops.memcpy_dtod_async(
+                        d.ring.device_ptr(),
+                        spec.ring_ptr(slot),
+                        CONCURRENT_SPEC_RING_BYTES,
+                        self.engine.backend.raw_stream(),
+                    ) {
+                        return LoneSlotPromotion::Failed {
+                            ls,
+                            err: format!("{err:#}"),
+                        };
+                    }
+                    d.coverage = spec.dflash2_coverage[slot];
+                } else if let Some(d) = self.engine.dflash2.as_mut() {
+                    d.coverage.reset();
+                }
             }
             self.engine.cur_pos = written_kv as i32;
             self.engine.invalidate_qsa();
             self.engine.next_rope_pos = ls.rope_pos;
             self.engine.active_ssm_bank = 0;
-            self.engine.restore_single_stream_l2_persist();
             self.engine.vram_state_clean_key = None;
             self.engine.vram_kv_prefix_sig = None;
-            if let Some(ref mut d) = self.engine.dflash2 {
-                d.coverage.reset();
-            }
-            // The slot advances on the single-stream path, so its pooled DFlash2 ring goes stale.
-            if let Some(spec) = self
-                .pool
-                .as_deref_mut()
-                .and_then(|p| p.spec.as_mut())
-                .filter(|s| slot < s.spec_slots)
-            {
-                spec.dflash2_coverage[slot].reset();
-            }
 
             let use_fused_topk = self.engine.can_use_fused_nvfp4_lmhead_topk();
             let decode_out_mode = select_decode_output_mode(
@@ -33181,6 +34341,21 @@ mod cuda_engine {
                 use_fused_topk,
             );
             let use_gpu_fast_sampling = decode_out_mode != DecodeOutputMode::LogitsOnly;
+            let use_solo_dflash2 = use_gpu_fast_sampling
+                && use_fused_topk
+                && self.engine.dflash2.is_some()
+                && self.engine.supports_zero_rollback_ckpts();
+            let use_shortlist = self.engine.dflash2_use_shortlist(
+                self.engine.lm_head_shortlist_ids.is_some()
+                    && self
+                        .engine
+                        .tokenizer
+                        .prompt_in_shortlist_ratio(
+                            &ls.job.input.prompt_tokens,
+                            &self.engine.shortlist_ids_host,
+                        )
+                        >= 0.85,
+            );
             let req_seed = if ls.job.input.sampling.seed != 0 {
                 ls.job.input.sampling.seed
             } else {
@@ -33196,33 +34371,236 @@ mod cuda_engine {
                         .unwrap_or_default();
                     let cur_kv = ls.history.len().saturating_sub(1);
                     let shared_rows = sched.slot_shared_rows(slot);
-                    if let Some(pool) = self.pool.as_deref_mut()
-                        && let Err(err) = self.engine.copy_prefill_state_to_slot(
+                    if let Some(pool) = self.pool.as_deref_mut() {
+                        if let Err(err) = self.engine.copy_prefill_state_to_slot(
                             pool,
                             slot,
                             &cur_pt,
                             cur_kv,
                             shared_rows,
-                        )
-                    {
-                        return LoneSlotPromotion::Failed {
-                            ls,
-                            err: format!("{err:#}"),
-                        };
-                    }
-                    // The copy wrote SSM bank 0, so bank 0 is the slot's live bank again.
-                    if let Some(spec) = self
-                        .pool
-                        .as_deref_mut()
-                        .and_then(|p| p.spec.as_mut())
-                        .filter(|s| slot < s.spec_slots)
-                    {
-                        spec.ssm_bank[slot] = 0;
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        if let Some(spec) = pool.spec.as_mut().filter(|s| slot < s.spec_slots) {
+                            spec.ssm_bank[slot] = 0;
+                            if let Some(d) = self.engine.dflash2.as_ref()
+                                && d.ring.bytes() == CONCURRENT_SPEC_RING_BYTES
+                            {
+                                if let Err(err) = self.engine.mem_ops.memcpy_dtod_async(
+                                    spec.ring_ptr(slot),
+                                    d.ring.device_ptr(),
+                                    CONCURRENT_SPEC_RING_BYTES,
+                                    self.engine.backend.raw_stream(),
+                                ) {
+                                    return LoneSlotPromotion::Failed {
+                                        ls,
+                                        err: format!("{err:#}"),
+                                    };
+                                }
+                                spec.dflash2_coverage[slot] = d.coverage;
+                            }
+                        }
                     }
                     return LoneSlotPromotion::Preempted {
                         ls,
                         arriving: Box::new(arriving),
                     };
+                }
+
+                // Solo DFlash2 speculative verify when the preserved ring is valid and we have
+                // headroom before both max_tokens and any active thinking-budget limit.
+                let rem_tokens = ls.job.input.max_tokens.saturating_sub(ls.generated.len());
+                let rem_seq = self
+                    .engine
+                    .config
+                    .max_seq_len
+                    .saturating_sub(self.engine.cur_pos as usize);
+                let think_cap = ls
+                    .think
+                    .as_ref()
+                    .and_then(ThinkingBudgetTracker::remaining_before_limit)
+                    .unwrap_or(MAX_VERIFY_DRAFTS);
+                let spec_budget = MAX_VERIFY_DRAFTS
+                    .min(rem_tokens.saturating_sub(1))
+                    .min(rem_seq.saturating_sub(1))
+                    .min(think_cap);
+                let dflash2_ready = use_solo_dflash2
+                    && spec_budget >= 1
+                    && self
+                        .engine
+                        .dflash2
+                        .as_ref()
+                        .is_some_and(|d| dflash2_ring_ready(d, self.engine.cur_pos));
+
+                if dflash2_ready {
+                    let draft_len = self.engine.dflash2.as_ref().map_or(0, |d| d.draft_len);
+                    if let Err(err) = self.engine.upload_gpu_sample_ctrl(
+                        1,
+                        &ls.job.input.sampling,
+                        req_seed,
+                        gpu_rng_step,
+                    ) {
+                        return LoneSlotPromotion::Failed {
+                            ls,
+                            err: format!("{err:#}"),
+                        };
+                    }
+                    gpu_rng_step = gpu_rng_step.wrapping_add(1);
+                    let drafts = match self.engine.dflash2_draft(
+                        ls.next_token,
+                        spec_budget,
+                        draft_len,
+                        use_shortlist,
+                    ) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                    };
+                    let k = drafts.len().min(spec_budget);
+                    if k > 0 {
+                        let verify_b = k + 1;
+                        let stream = self.engine.backend.raw_stream();
+                        if let Some(ref bank) = self.engine.ckpt_bank
+                            && let Err(err) = bank.save_ple_pre(
+                                &self.engine.mem_ops,
+                                stream,
+                                self.engine.ple_layer1.as_ref(),
+                            )
+                        {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        let mut verify_tokens = [0i32; MAX_DECODE_BATCH];
+                        let mut verify_pos = [0i32; MAX_DECODE_BATCH];
+                        verify_tokens[0] = ls.next_token;
+                        verify_pos[0] = ls.rope_pos;
+                        for j in 0..k {
+                            verify_tokens[j + 1] = drafts[j];
+                            verify_pos[j + 1] = ls.rope_pos + 1 + j as i32;
+                        }
+                        let hist_len = ls.history.len();
+                        let prefix_take = hist_len.saturating_sub(1).min(3);
+                        let mut engram_window = [0i32; MAX_DECODE_BATCH + 4];
+                        let src_start = hist_len.saturating_sub(1 + prefix_take);
+                        engram_window[..prefix_take]
+                            .copy_from_slice(&ls.history[src_start..src_start + prefix_take]);
+                        engram_window[prefix_take..prefix_take + verify_b]
+                            .copy_from_slice(&verify_tokens[..verify_b]);
+
+                        if let Err(err) = self.engine.upload_gpu_sample_ctrl(
+                            0,
+                            &ls.job.input.sampling,
+                            req_seed,
+                            gpu_rng_step,
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        gpu_rng_step = gpu_rng_step.wrapping_add(1);
+                        let old_pos = self.engine.cur_pos;
+                        if let Err(err) = self.engine.dispatch_decode_batch_graph(
+                            &verify_tokens[..verify_b],
+                            &verify_pos[..verify_b],
+                            old_pos,
+                            &engram_window[..prefix_take + verify_b],
+                            prefix_take,
+                            decode_out_mode,
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        let (accepted_ids, num_accepted) =
+                            match self.engine.sync_and_read_mtp_verify(k) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    return LoneSlotPromotion::Failed {
+                                        ls,
+                                        err: format!("{err:#}"),
+                                    };
+                                }
+                            };
+                        let all_accepted = num_accepted == k + 1;
+                        let drafts_matched = if all_accepted {
+                            k
+                        } else {
+                            num_accepted.saturating_sub(1)
+                        };
+                        let adv = drafts_matched + 1;
+                        let trans =
+                            decide_ssm_bank_transition(self.engine.active_ssm_bank, adv, verify_b);
+                        if !all_accepted {
+                            if let (Some(bank), Some(replay_fn)) = (
+                                self.engine.ckpt_bank.as_ref(),
+                                self.engine.kernels.gdn_replay_all30_sm120.as_ref(),
+                            ) && let Err(err) = bank.replay_and_restore_slot(
+                                &self.engine.mem_ops,
+                                stream,
+                                (drafts_matched, verify_b),
+                                (
+                                    self.engine.active_ssm_pool_ptr(),
+                                    self.engine.alt_ssm_pool_ptr(),
+                                    &self.engine.conv_state_pool,
+                                ),
+                                replay_fn,
+                                (
+                                    self.engine.ple_layer1.as_ref(),
+                                    self.engine
+                                        .kernels
+                                        .splice_ple_conv_state_after_reject_gpu
+                                        .as_ref(),
+                                    self.engine.use_pdl,
+                                ),
+                            ) {
+                                return LoneSlotPromotion::Failed {
+                                    ls,
+                                    err: format!("{err:#}"),
+                                };
+                            }
+                        }
+                        self.engine.active_ssm_bank = trans.next_bank;
+                        self.engine.cur_pos = old_pos + adv as i32;
+                        self.engine.next_rope_pos = ls.rope_pos + adv as i32;
+                        if let Err(err) = self.engine.dflash2_ingest_forward(
+                            old_pos as usize,
+                            adv,
+                            self.engine.cur_pos as usize,
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        for &d_tok in &accepted_ids[..drafts_matched] {
+                            ls.rope_pos += 1;
+                            if let Some(reason) =
+                                accept_concurrent_token(self, sched, slot, &mut ls, d_tok)
+                            {
+                                return LoneSlotPromotion::Finished { ls, reason };
+                            }
+                        }
+                        let raw_final = accepted_ids[drafts_matched];
+                        let final_tok = ls.enforce_thinking_budget(sched, raw_final);
+                        ls.rope_pos += 1;
+                        if let Some(reason) =
+                            accept_concurrent_token(self, sched, slot, &mut ls, final_tok)
+                        {
+                            return LoneSlotPromotion::Finished { ls, reason };
+                        }
+                        continue;
+                    }
                 }
 
                 let tok_arr = [ls.next_token];
@@ -33245,10 +34623,11 @@ mod cuda_engine {
                 if use_gpu_fast_sampling && use_fused_topk {
                     gpu_rng_step = gpu_rng_step.wrapping_add(1);
                 }
+                let old_pos = self.engine.cur_pos;
                 if let Err(err) = self.engine.dispatch_decode_batch_graph(
                     &tok_arr,
                     &pos_arr,
-                    self.engine.cur_pos,
+                    old_pos,
                     &ls.history,
                     prefix_len,
                     decode_out_mode,
@@ -33260,6 +34639,18 @@ mod cuda_engine {
                 }
                 self.engine.cur_pos += 1;
                 self.engine.next_rope_pos += 1;
+                if self.engine.dflash2.is_some()
+                    && let Err(err) = self.engine.dflash2_ingest_forward(
+                        old_pos as usize,
+                        1,
+                        self.engine.cur_pos as usize,
+                    )
+                {
+                    return LoneSlotPromotion::Failed {
+                        ls,
+                        err: format!("{err:#}"),
+                    };
+                }
                 let next_tok_res = if use_gpu_fast_sampling {
                     let out_ptr = self.engine.scratch.argmax_out_ids.device_ptr();
                     self.engine.sync_and_read_i32_ids(out_ptr, 1).map(|v| v[0])
@@ -33274,7 +34665,7 @@ mod cuda_engine {
                         )
                     })
                 };
-                let tok = match next_tok_res {
+                let raw_tok = match next_tok_res {
                     Ok(tok) => tok,
                     Err(err) => {
                         return LoneSlotPromotion::Failed {
@@ -33283,6 +34674,7 @@ mod cuda_engine {
                         };
                     }
                 };
+                let tok = ls.enforce_thinking_budget(sched, raw_tok);
                 ls.rope_pos += 1;
                 if let Some(reason) = accept_concurrent_token(self, sched, slot, &mut ls, tok) {
                     return LoneSlotPromotion::Finished { ls, reason };
@@ -33342,6 +34734,10 @@ mod cuda_engine {
                     );
                     None
                 }
+            };
+            let vision_dma = match (backend.create_stream(), backend.create_event()) {
+                (Ok(stream), Ok(event)) => Some((stream, event)),
+                _ => None,
             };
             let prefill_layer_prof =
                 parse_default_off_env(std::env::var("QWEN4_PROFILE_PREFILL_LAYERS").ok().as_deref())
@@ -34644,6 +36040,15 @@ mod cuda_engine {
                 use_pdl,
                 decode_graphs: [None, None],
                 single_decode_graphs: SingleGraphDecodeSet::default(),
+                single_graph_failures: GraphCaptureFailureTracker::new(2),
+                segmented_graph_failures: 0,
+                flight_recorder: crate::telemetry::FlightRecorder::default(),
+                schema_mask_caches: HashMap::new(),
+                prefill_graphs: HashMap::new(),
+                prefill_graph_warmed: HashSet::new(),
+                prefill_graph_failures: GraphCaptureFailureTracker::new(2),
+                vision_dma,
+                vision_saver: BackgroundSessionSaver::default(),
                 mtp_sync_graphs_full: std::array::from_fn(|_| None),
                 mtp_sync_graphs_shortlist: std::array::from_fn(|_| None),
                 mtp_sync_graphs_full_stoch: std::array::from_fn(|_| None),
@@ -35193,6 +36598,7 @@ mod cuda_engine {
                         }
                         push_unique_nvfp4!(&self.final_hc.down);
                         push_unique_nvfp4!(&self.final_hc.up);
+                        push_unique_nvfp4!(&self.lm_head);
                         if let Some(ref ple) = self.ple_layer1 {
                             push_unique_nvfp4!(&ple.key_proj);
                             push_unique_nvfp4!(&ple.value_proj);
@@ -35224,6 +36630,109 @@ mod cuda_engine {
                                 }
                             }
                         }
+                    }
+                }
+                PrewarmTask::VitPlans => {
+                    if let Some(ref vit) = self.vision {
+                        let dummy_img = crate::qwen4_vision::PreprocessedImage {
+                            content_hash: 0,
+                            grid_thw: (1, 2, 2),
+                            num_patches: 4,
+                            num_merged_tokens: 1,
+                            patches_f32: vec![0.0f32; 4 * 1536],
+                            rope_cos: vec![1.0f32; 4 * 36],
+                            rope_sin: vec![0.0f32; 4 * 36],
+                        };
+                        if let Ok((_dev, _)) =
+                            vit.encode_image_refs_to_device(&self.backend, &[&dummy_img])
+                        {
+                            let _ = self.backend.synchronize();
+                        }
+                    }
+                }
+                PrewarmTask::ConcurrentBucket(bucket) => {
+                    if self.use_cuda_graphs
+                        && self.concurrent_graphs_env
+                        && self.concurrent.as_ref().is_some_and(|c| bucket <= c.scheduler.capacity_slots())
+                        && let Some(mut conc) = self.concurrent.take()
+                    {
+                        let stream = self.backend.raw_stream();
+                        let pool = &mut conc.pool;
+                        let gkey = (bucket, 0usize);
+                        if !pool.decode_graphs.contains_key(&gkey)
+                            && !pool.graph_failures.is_disabled(&gkey)
+                        {
+                            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+                            let mut ssm_tbl = Vec::with_capacity(CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8);
+                            let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
+                            let d_ssm = pool.dummy_ssm_layer.device_ptr();
+                            let d_conv = pool.dummy_conv_layer.device_ptr();
+                            for _ in 0..CONCURRENT_GDN_LAYERS {
+                                for _ in 0..MAX_CONCURRENT_SLOTS {
+                                    ssm_tbl.extend_from_slice(&d_ssm.to_le_bytes());
+                                    conv_tbl.extend_from_slice(&d_conv.to_le_bytes());
+                                }
+                            }
+                            let _ = self.mem_ops.memcpy_htod_async(pool.ssm_ptr_tables.device_ptr(), &ssm_tbl, stream);
+                            let _ = self.mem_ops.memcpy_htod_async(pool.conv_ptr_tables.device_ptr(), &conv_tbl, stream);
+                            pool.row_slots.clear();
+                            let dummy_page_bytes = pool.dummy_kv_page_id.to_le_bytes();
+                            for row in 0..bucket {
+                                let _ = self.mem_ops.memcpy_htod_async(
+                                    pool.page_tables.device_ptr() + (row * pool.max_pages_per_seq * 4) as u64,
+                                    &dummy_page_bytes,
+                                    stream,
+                                );
+                            }
+                            pool.row_tables.clear();
+                            let zeros = vec![0i32; bucket];
+                            let ones = vec![1i32; bucket];
+                            let _ = self.mem_ops.memcpy_htod_async(self.scratch.token_ids.device_ptr(), i32_slice_as_bytes(&zeros), stream);
+                            for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
+                                let _ = self.mem_ops.memcpy_htod_async(dst.device_ptr(), i32_slice_as_bytes(&zeros), stream);
+                            }
+                            let _ = self.mem_ops.memcpy_htod_async(pool.seq_lens.device_ptr(), i32_slice_as_bytes(&ones), stream);
+                            let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                            let ple_states: Vec<u64> = if ple_active {
+                                vec![pool.dummy_ple_conv.device_ptr(); bucket]
+                            } else {
+                                Vec::new()
+                            };
+                            if ple_active {
+                                let dummy_hist = [0i32];
+                                let histories: Vec<&[i32]> = vec![&dummy_hist[..]; bucket];
+                                let _ = self.upload_engram_rows(&histories);
+                                if self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some() {
+                                    let ple_bytes: Vec<u8> = ple_states.iter().flat_map(|p| p.to_le_bytes()).collect();
+                                    let _ = self.mem_ops.memcpy_htod_async(pool.ple_conv_ptrs.device_ptr(), &ple_bytes, stream);
+                                }
+                            }
+                            if self.launch_concurrent_forward(pool, bucket, &ple_states, 0).is_ok() {
+                                pool.warmed_buckets.insert(gkey);
+                                if self.backend.begin_graph_capture().is_ok() {
+                                    let cap = self.launch_concurrent_forward(pool, bucket, &ple_states, 0);
+                                    let graph = self.backend.end_graph_capture();
+                                    if let (Ok(final_x_fp16), Ok(graph)) = (cap, graph) {
+                                        pool.graph_failures.record_success(&gkey);
+                                        if let Some(evicted) = lru_touch_decode_graph_key(
+                                            &mut pool.decode_graph_lru,
+                                            gkey,
+                                            MAX_CONCURRENT_DECODE_GRAPHS,
+                                        ) {
+                                            pool.decode_graphs.remove(&evicted);
+                                        }
+                                        pool.decode_graphs.insert(
+                                            gkey,
+                                            ConcurrentDecodeGraph { graph, ple_states, final_x_fp16 },
+                                        );
+                                    } else {
+                                        pool.graph_failures.record_failure(gkey);
+                                    }
+                                }
+                                let _ = self.backend.synchronize();
+                            }
+                        }
+                        self.concurrent = Some(conc);
                     }
                 }
             }
@@ -35514,6 +37023,7 @@ mod cuda_engine {
             };
             let now = Instant::now();
             let mut injected = 0usize;
+            let mut drained_saver = false;
             for (i, ((img, vref), key)) in input.images.iter().zip(refs).zip(vision_keys).enumerate() {
                 if let Some((hit, _)) = self.vision_cache.get(key, img.grid_thw, now) {
                     if let Some(c) = claim {
@@ -35521,6 +37031,11 @@ mod cuda_engine {
                     }
                     pinned[i] = Some(hit);
                     continue;
+                }
+                if !drained_saver {
+                    // Only join in-flight async vision L3 copies when an image actually misses VRAM.
+                    let _ = self.vision_saver.join_all();
+                    drained_saver = true;
                 }
                 let claimed = ext.vision_claims.get(i).cloned().flatten();
                 let Some(emb) = claimed
@@ -35562,7 +37077,9 @@ mod cuda_engine {
         }
 
         /// Writes every image embedding this request has in VRAM into the request's L3 scope
-        /// (locking `run_scoped.vision` directly, never `session_caches`).
+        /// asynchronously via a dedicated pinned-DMA `CudaStream` + `CudaEvent` + background
+        /// worker (`vision_saver`), locking `run_scoped.vision` directly (never `session_caches`)
+        /// and removing all `backend.synchronize()` stalls from the TTFT and GPU worker critical path.
         fn store_new_vision_embeddings(
             &mut self,
             input: &GenerateInput,
@@ -35570,6 +37087,7 @@ mod cuda_engine {
             policy: &VisionCachePolicy,
             vision_keys: &[VramVisionKey],
         ) -> Result<()> {
+            let _ = self.vision_saver.reclaim_finished();
             if !policy.allow_read || policy.write_ttl_secs.is_none() || !policy.admitted_by(&self.run_fence) {
                 return Ok(());
             }
@@ -35592,13 +37110,98 @@ mod cuda_engine {
             if writes.is_empty() {
                 return Ok(());
             }
-            // Item E: keep vision embeddings in VRAM (`self.vision_cache`) and offload L3 host
-            // write-through off the GPU worker thread (zero blocking `backend.synchronize()` on
-            // the serving critical path!).
+            let main_stream = self.backend.raw_stream();
+            if let Some((ref dma_stream, ref ready_ev)) = self.vision_dma {
+                // SAFETY: `main_stream` and `dma_stream` belong to this engine's CUDA context.
+                unsafe {
+                    ready_ev.record_on_raw(main_stream)?;
+                    ready_ev.wait_on_raw_stream(dma_stream.raw())?;
+                }
+                for i in writes {
+                    let Some(dev) = self.vision_cache.peek(&vision_keys[i], input.images[i].grid_thw, now)
+                    else {
+                        continue;
+                    };
+                    let bytes = dev.bytes();
+                    let mut pinned = self
+                        .backend
+                        .alloc_pinned_host_bytes(bytes)
+                        .context("alloc pinned L3 vision D2H staging")?;
+                    self.mem_ops.memcpy_dtoh_async(
+                        pinned.as_mut_slice(),
+                        dev.device_ptr(),
+                        dma_stream.raw(),
+                    )?;
+                    let done_ev = self.backend.create_event()?;
+                    done_ev.record_on(dma_stream)?;
+                    let run_scoped_vision = Arc::clone(&self.run_scoped.vision);
+                    let run_fence = Arc::clone(&self.run_fence);
+                    let policy_owned = policy.clone();
+                    let sha = shas[i];
+                    let grid_thw = input.images[i].grid_thw;
+                    let num_merged_tokens = input.images[i].num_merged_tokens;
+                    let run_id = policy.run_id.clone();
+                    let _ = self.vision_saver.spawn_tagged(run_id, move || {
+                        use qwen4_cache::ttl_session_cache::CacheRetentionPolicy;
+                        qwen4_core::thread_affinity::pin_current_thread_to_pool(
+                            &qwen4_core::thread_affinity::host_topology().e_core_pool,
+                        );
+                        if let Err(err) = done_ev.synchronize() {
+                            warn!(error = %err, "async vision L3 DMA event sync failed");
+                            drop(dev);
+                            return;
+                        }
+                        let raw = pinned.as_slice();
+                        let expected = num_merged_tokens * HIDDEN_SIZE;
+                        if num_merged_tokens == 0 || raw.len() != expected * 4 {
+                            drop(dev);
+                            return;
+                        }
+                        let (t, h, w) = grid_thw;
+                        let Ok(t) = u32::try_from(t) else { drop(dev); return; };
+                        let Ok(h) = u32::try_from(h) else { drop(dev); return; };
+                        let Ok(w) = u32::try_from(w) else { drop(dev); return; };
+                        let bf16_embeddings: Vec<u16> = raw
+                            .chunks_exact(4)
+                            .map(|c| {
+                                super::f32_to_bf16_bits(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            })
+                            .collect();
+                        let emb = qwen4_cache::ttl_session_cache::VisionEmbedding {
+                            grid_thw: [t, h, w],
+                            num_tokens: num_merged_tokens,
+                            bf16_embeddings,
+                        };
+                        let retention = policy_owned
+                            .write_ttl_secs
+                            .map_or(CacheRetentionPolicy::ZeroDataRetention, |secs| {
+                                CacheRetentionPolicy::from_client(
+                                    false,
+                                    Some(std::time::Duration::from_secs(secs)),
+                                )
+                            });
+                        let mut vision = super::lock_run_scoped(&run_scoped_vision);
+                        if policy_owned.admitted_by(&run_fence)
+                            && let Err(err) = vision.put(
+                                super::vision_cache_key(policy_owned.tenant.as_deref(), &sha),
+                                policy_owned.run_id.as_deref(),
+                                retention,
+                                emb,
+                                SystemTime::now(),
+                            )
+                        {
+                            warn!(error = %err, "async vision L3 store failed");
+                        }
+                        drop(dev);
+                    });
+                }
+                return Ok(());
+            }
+            // Fallback only if DMA stream creation failed at boot.
             let done_ev = self.backend.create_event()?;
-            // SAFETY: `self.backend.raw_stream()` is the active primary compute stream.
+            // SAFETY: `main_stream` is the active primary compute stream.
             unsafe {
-                done_ev.record_on_raw(self.backend.raw_stream())?;
+                done_ev.record_on_raw(main_stream)?;
             }
             let mut pending: Vec<(super::VisionDevBuf, [u8; 32], (usize, usize, usize), usize)> =
                 Vec::with_capacity(writes.len());
@@ -35676,6 +37279,170 @@ mod cuda_engine {
                 })
                 .ok();
             Ok(())
+        }
+
+        /// Encodes cache-miss images on the GPU ViT and assembles contiguous VRAM vision
+        /// embeddings + per-token `mm_slots_all` for either single-stream or chunked background
+        /// multimodal prefill. When `own_concat_buf == true`, multi-image concatenation allocates
+        /// a dedicated buffer held by `_mm_pinned_guards` so interactive preemptions can never
+        /// overwrite a parked background prefill's vision embeddings.
+        fn prepare_prompt_vision_embeddings(
+            &mut self,
+            input: &GenerateInput,
+            ext: &GenerateRequestExt,
+            vision_keys: &[VramVisionKey],
+            own_concat_buf: bool,
+        ) -> Result<(u64, Vec<i32>, Vec<super::VisionDevBuf>, u64)> {
+            if input.images.is_empty() {
+                return Ok((0, Vec::new(), Vec::new(), 0));
+            }
+            let stream = self.backend.raw_stream();
+            let t_vis = Instant::now();
+            if self.vision.is_none() {
+                bail!(
+                    "request contains {} image(s), but vision encoder is disabled",
+                    input.images.len()
+                );
+            }
+            let expected_mm: usize = input.images.iter().map(|im| im.num_merged_tokens).sum();
+            if vision_keys.len() != input.images.len() {
+                bail!(
+                    "{} VRAM vision keys for {} images",
+                    vision_keys.len(),
+                    input.images.len()
+                );
+            }
+            let img_keys: Vec<(VramVisionKey, (usize, usize, usize))> = input
+                .images
+                .iter()
+                .zip(vision_keys)
+                .map(|(img, key)| (key.clone(), img.grid_thw))
+                .collect();
+            let now = Instant::now();
+            let vision_claim =
+                VisionCachePolicy::for_request(ext).fenced_device_claim(&self.run_fence, now);
+            let mut hit_devs: Vec<(super::VisionDevBuf, usize)> = Vec::new();
+            let plan = plan_vision_batch(&img_keys, |(h, grid_thw)| {
+                let Some(hit) = self.vision_cache.get(&h, grid_thw, now) else {
+                    return false;
+                };
+                if let Some(claim) = &vision_claim {
+                    self.vision_cache.claim(&h, grid_thw, claim.clone());
+                }
+                hit_devs.push(hit);
+                true
+            });
+            let mut guards: Vec<super::VisionDevBuf> = Vec::new();
+            let mut miss_devs: Vec<(super::VisionDevBuf, usize)> =
+                Vec::with_capacity(plan.unique_miss_indices.len());
+            if !plan.unique_miss_indices.is_empty() {
+                let miss_refs: Vec<_> = plan
+                    .unique_miss_indices
+                    .iter()
+                    .map(|&idx| &input.images[idx])
+                    .collect();
+                let (batched_dev, encoded_merged) = self
+                    .vision
+                    .as_ref()
+                    .expect("vision checked above")
+                    .encode_image_refs_to_device(&self.backend, &miss_refs)
+                    .context("encode multimodal image batch on GPU with VisionEncoderGpu")?;
+                let expected_miss_merged: usize =
+                    miss_refs.iter().map(|im| im.num_merged_tokens).sum();
+                if encoded_merged < expected_miss_merged {
+                    bail!(
+                        "vision encoder batch returned {encoded_merged} merged tokens, expected {expected_miss_merged}"
+                    );
+                }
+                if plan.unique_miss_indices.len() == 1 {
+                    let img_idx = plan.unique_miss_indices[0];
+                    let bytes = input.images[img_idx].num_merged_tokens * HIDDEN_SIZE * 4;
+                    let dev_buf = super::VisionDevBuf::Owned(Arc::new(batched_dev));
+                    let (h, grid_thw) = img_keys[img_idx].clone();
+                    self.vision_cache
+                        .insert(h, grid_thw, dev_buf.clone(), bytes, vision_claim.clone());
+                    miss_devs.push((dev_buf, bytes));
+                } else {
+                    let mut byte_off = 0usize;
+                    for &img_idx in &plan.unique_miss_indices {
+                        let bytes = input.images[img_idx].num_merged_tokens * HIDDEN_SIZE * 4;
+                        let per_img_dev = self
+                            .alloc_vision_dev_buf(bytes)
+                            .context("alloc per-image VRAM vision cache buffer")?;
+                        self.mem_ops.memcpy_dtod_async(
+                            per_img_dev.device_ptr(),
+                            batched_dev.device_ptr() + byte_off as u64,
+                            bytes,
+                            stream,
+                        )?;
+                        byte_off += bytes;
+                        let (h, grid_thw) = img_keys[img_idx].clone();
+                        self.vision_cache
+                            .insert(h, grid_thw, per_img_dev.clone(), bytes, vision_claim.clone());
+                        miss_devs.push((per_img_dev, bytes));
+                    }
+                    guards.push(super::VisionDevBuf::Owned(Arc::new(batched_dev)));
+                }
+            }
+            let total_mm_bytes = expected_mm * HIDDEN_SIZE * 4;
+            let mm_embeds_ptr = if plan.slot_sources.len() == 1 {
+                let (dev_buf, bytes) = match plan.slot_sources[0] {
+                    VisionSlotSource::CacheHit(i) => &hit_devs[i],
+                    VisionSlotSource::EncodedMiss(i) => &miss_devs[i],
+                };
+                if *bytes != total_mm_bytes {
+                    bail!("vision encoder returned {} bytes, expected {total_mm_bytes}", *bytes);
+                }
+                let ptr = dev_buf.device_ptr();
+                guards.push(dev_buf.clone());
+                ptr
+            } else {
+                let dst_base = if own_concat_buf {
+                    let owned = self
+                        .alloc_vision_dev_buf(total_mm_bytes)
+                        .context("alloc chunked multimodal mm_embeds buffer")?;
+                    let ptr = owned.device_ptr();
+                    guards.push(owned);
+                    ptr
+                } else {
+                    self.scratch.ensure_mm_embeds_buf(&self.backend, total_mm_bytes)?
+                };
+                let mut dst_off = 0usize;
+                for src in &plan.slot_sources {
+                    let (dev_buf, bytes) = match *src {
+                        VisionSlotSource::CacheHit(i) => &hit_devs[i],
+                        VisionSlotSource::EncodedMiss(i) => &miss_devs[i],
+                    };
+                    self.mem_ops.memcpy_dtod_async(
+                        dst_base + dst_off as u64,
+                        dev_buf.device_ptr(),
+                        *bytes,
+                        stream,
+                    )?;
+                    dst_off += *bytes;
+                    guards.push(dev_buf.clone());
+                }
+                if dst_off != total_mm_bytes {
+                    bail!("vision encoder assembled {dst_off} bytes, expected {total_mm_bytes}");
+                }
+                dst_base
+            };
+            let mut mm_slots_all = Vec::with_capacity(input.prompt_tokens.len());
+            let mut cursor = 0i32;
+            for &tok in &input.prompt_tokens {
+                if tok == IMAGE_PAD_ID {
+                    mm_slots_all.push(cursor);
+                    cursor += 1;
+                } else {
+                    mm_slots_all.push(-1);
+                }
+            }
+            if cursor as usize != expected_mm {
+                bail!(
+                    "prompt has {cursor} <|image_pad|> tokens, but vision encoder produced {expected_mm} tokens"
+                );
+            }
+            Ok((mm_embeds_ptr, mm_slots_all, guards, t_vis.elapsed().as_micros() as u64))
         }
 
         /// End-of-turn readback, after the last token reached the client: on GB10 UMA, reads the
@@ -36350,11 +38117,38 @@ mod cuda_engine {
             let now_inst = Instant::now();
             let static_prefix_policy = super::resolve_static_prefix_policy(ext);
 
-            // First chunk initializes single-stream state (including L1 / L2 / static system prefix restore).
+            // First chunk initializes single-stream state (including ViT vision embeddings + L1 / L2 / static system prefix restore).
             if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
                 self.bg_prefill = None;
                 let t_start = now_inst;
                 let mut prefill_breakdown = PrefillBreakdown::default();
+                let vision_policy = VisionCachePolicy::for_request(ext);
+                let vision_claim = vision_policy.fenced_device_claim(&self.run_fence, t_start);
+                self.release_stale_device_images();
+                let vision_keys = request_vision_keys(input, ext, &vision_policy);
+                let mut mm_embeds_ptr = 0u64;
+                let mut mm_slots_all: Vec<i32> = Vec::new();
+                let mut mm_pinned_guards: Vec<super::VisionDevBuf> = Vec::new();
+                let mut vision_cache_hits = 0usize;
+                if !input.images.is_empty() {
+                    let _ = self.inject_l3_vision_embeddings(
+                        input,
+                        ext,
+                        (&vision_policy, &vision_keys, vision_claim.as_ref()),
+                    )?;
+                    vision_cache_hits = input
+                        .images
+                        .iter()
+                        .zip(&vision_keys)
+                        .filter(|(img, key)| self.vision_cache.contains(key, img.grid_thw, t_start))
+                        .count();
+                    let (ptr, slots_vec, guards, vis_us) =
+                        self.prepare_prompt_vision_embeddings(input, ext, &vision_keys, true)?;
+                    mm_embeds_ptr = ptr;
+                    mm_slots_all = slots_vec;
+                    mm_pinned_guards = guards;
+                    prefill_breakdown.vision_us = vis_us;
+                }
                 let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;
                 let ple_active = self.ple_layer1.is_some();
                 let compat_ctx = SnapshotCompatCtx {
@@ -36362,7 +38156,7 @@ mod cuda_engine {
                     kv_dtype: self.kv_cache_dtype,
                     mtp_active,
                     ple_active,
-                    mm_slots: &[],
+                    mm_slots: &mm_slots_all,
                     pos_t: &input.pos_t,
                     pos_h: &input.pos_h,
                     pos_w: &input.pos_w,
@@ -36524,6 +38318,12 @@ mod cuda_engine {
                     checkpoint_split,
                     req_seed,
                     gpu_rng_step: 0,
+                    mm_embeds_ptr,
+                    mm_slots_all,
+                    _mm_pinned_guards: mm_pinned_guards,
+                    vision_policy,
+                    vision_keys,
+                    vision_cache_hits,
                 });
             }
 
@@ -36569,22 +38369,32 @@ mod cuda_engine {
                 LmHeadMode::LastToken
             };
 
+            let stream = self.backend.raw_stream();
             let t_chunk = Instant::now();
+            let ev_chunk_start = self.mem_ops.create_timing_event().ok();
+            let ev_chunk_end = self.mem_ops.create_timing_event().ok();
+            if let Some(ev) = ev_chunk_start {
+                let _ = self.mem_ops.record_event(ev, stream);
+            }
             {
                 let _nvtx = crate::nvtx::range(c"prefill_chunk");
+                let chunk_mm_slots = (!cur.mm_slots_all.is_empty()).then(|| &cur.mm_slots_all[cur.start..end]);
                 self.dispatch_40_layers(&ForwardStep {
                     tokens: &input.prompt_tokens[cur.start..end],
                     pos_t: &input.pos_t[cur.start..end],
                     pos_h: &input.pos_h[cur.start..end],
                     pos_w: &input.pos_w[cur.start..end],
-                    mm_embeds_ptr: 0,
-                    mm_slots: None,
+                    mm_embeds_ptr: cur.mm_embeds_ptr,
+                    mm_slots: chunk_mm_slots,
                     engram_history: &input.prompt_tokens[..end],
                     engram_prefix_len: cur.start,
                     start_pos: cur.start as i32,
                     lm_head_mode: last_lm_mode,
                     record_ckpts: false,
                 })?;
+            }
+            if let Some(ev) = ev_chunk_end {
+                let _ = self.mem_ops.record_event(ev, stream);
             }
             if cur.need_dflash2_prefill {
                 self.dflash2_ingest_forward(cur.start, b, cur.prompt_len)?;
@@ -36609,17 +38419,23 @@ mod cuda_engine {
                 self.save_session_state(sp, &input.prompt_tokens[..end]);
                 self.next_rope_pos = full_rope_pos;
             }
-            cur.t_prefill_us += t_chunk.elapsed().as_micros() as u64;
+            let chunk_cpu_us = t_chunk.elapsed().as_micros() as u64;
+            cur.t_prefill_us += chunk_cpu_us;
             cur.start = end;
             self.cur_pos = end as i32;
             self.next_rope_pos = cur.next_rope_pos;
 
             if !is_last {
+                if let Some(ev) = ev_chunk_start {
+                    self.mem_ops.destroy_event(ev);
+                }
+                if let Some(ev) = ev_chunk_end {
+                    self.mem_ops.destroy_event(ev);
+                }
                 self.bg_prefill = Some(cur);
                 return Ok(None);
             }
 
-            cur.prefill_breakdown.prefill_us = cur.t_prefill_us;
             let t_tok0 = Instant::now();
             let mut sampler = TokenSampler::new(input.sampling.seed);
             let tok0 = if prefill_tok0_uses_gpu_topk {
@@ -36633,29 +38449,49 @@ mod cuda_engine {
             } else {
                 self.sync_and_read_logits(1)?;
                 if let Some(ref schema) = input.json_schema {
-                    let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
-                        let close = self.tokenizer.think_close_id();
-                        let open_pos = input.prompt_tokens.iter().rposition(|&t| t == open);
-                        let close_pos = close.and_then(|c| input.prompt_tokens.iter().rposition(|&t| t == c));
-                        match (open_pos, close_pos) {
-                            (Some(o), Some(c)) => o > c,
-                            (Some(_), None) => true,
-                            _ => false,
-                        }
-                    });
-                    let gram = crate::json_grammar::JsonGrammarState::new(
-                        (**schema).clone(),
-                        start_in_think,
-                        self.tokenizer.think_close_id(),
-                    );
+                    let gram = self.new_grammar_state(schema, ext, &input.prompt_tokens);
                     super::mask_host_logits(&gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
                 }
                 sampler.sample(&self.host_logits[..VOCAB_SIZE], &input.sampling, &[])
             };
-            cur.prefill_breakdown.tok0_us = t_tok0.elapsed().as_micros() as u64;
+            if !input.images.is_empty() {
+                if let Err(err) = self.store_new_vision_embeddings(
+                    input,
+                    ext,
+                    &cur.vision_policy,
+                    &cur.vision_keys,
+                ) {
+                    warn!(error = %err, "chunked multimodal async vision L3 write-through failed");
+                }
+                self.vision_cache.drop_unclaimed();
+                self.release_stale_device_images();
+            }
+            let drain_us = t_tok0.elapsed().as_micros() as u64;
+            let last_chunk_gpu_us = match (ev_chunk_start, ev_chunk_end) {
+                (Some(s), Some(e)) => self.mem_ops.event_elapsed_us(s, e),
+                _ => None,
+            };
+            if let Some(ev) = ev_chunk_start {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(ev) = ev_chunk_end {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(gpu_us) = last_chunk_gpu_us {
+                let extra_gpu_us = gpu_us.saturating_sub(chunk_cpu_us);
+                cur.prefill_breakdown.prefill_us = cur.t_prefill_us.saturating_add(extra_gpu_us);
+                cur.prefill_breakdown.tok0_us = drain_us.saturating_sub(extra_gpu_us);
+            } else {
+                cur.prefill_breakdown.prefill_us = cur.t_prefill_us;
+                cur.prefill_breakdown.tok0_us = drain_us;
+            }
             let ttft_ms = cur.t_start.elapsed().as_secs_f64() * 1000.0;
             let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
             let tok0_opt = (!is_eos).then_some(tok0);
+            let decode_stats = DecodeStats {
+                prefill_breakdown: cur.prefill_breakdown,
+                ..DecodeStats::default()
+            };
             let summary = GenerateSummary {
                 prompt_tokens: prompt_len,
                 completion_tokens: usize::from(tok0_opt.is_some()),
@@ -36663,7 +38499,9 @@ mod cuda_engine {
                 ttft_ms,
                 state_restore_ms: cur.state_restore_ms,
                 prefix_reused_tokens: cur.prefix_reused_tokens,
+                vision_cache_hits: cur.vision_cache_hits,
                 session_cache_reused_tokens: cur.session_cache_reused_tokens,
+                decode_stats,
                 ..GenerateSummary::default()
             };
             Ok(Some((tok0_opt, summary)))
@@ -36917,9 +38755,59 @@ mod cuda_engine {
             ))
         }
 
-        /// Builds and uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained
-        /// decoding using a reusable page-locked host staging buffer (eliminates per-step heap
-        /// allocation and CUDA pageable staging-buffer synchronization).
+        /// Creates a [`JsonGrammarState`] for `schema`, sharing a tenant-scoped `MaskCache` across
+        /// non-ZDR requests that compile to the same `Arc<SchemaNode>` and keeping a private
+        /// request-scoped cache for ZDR, anonymous-tenant, or unconstrained `json_object` requests.
+        fn new_grammar_state(
+            &mut self,
+            schema: &Arc<crate::json_grammar::SchemaNode>,
+            ext: &GenerateRequestExt,
+            prompt_tokens: &[i32],
+        ) -> crate::json_grammar::JsonGrammarState {
+            let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
+                let close = self.tokenizer.think_close_id();
+                let open_pos = prompt_tokens.iter().rposition(|&t| t == open);
+                let close_pos = close.and_then(|c| prompt_tokens.iter().rposition(|&t| t == c));
+                match (open_pos, close_pos) {
+                    (Some(o), Some(c)) => o > c,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            });
+            let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
+            let tenant = VisionCachePolicy::for_request(ext)
+                .tenant
+                .unwrap_or_default();
+            let unconstrained = matches!(
+                &**schema,
+                crate::json_grammar::SchemaNode::Any
+            ) || matches!(
+                &**schema,
+                crate::json_grammar::SchemaNode::Object(spec) if spec.properties.is_empty()
+            );
+            if zdr || tenant.is_empty() || unconstrained {
+                return crate::json_grammar::JsonGrammarState::new(
+                    (**schema).clone(),
+                    start_in_think,
+                    self.tokenizer.think_close_id(),
+                );
+            }
+            let key = (tenant, Arc::as_ptr(schema) as usize);
+            if self.schema_mask_caches.len() >= 16 && !self.schema_mask_caches.contains_key(&key) {
+                self.schema_mask_caches.clear();
+            }
+            let mc = Arc::clone(self.schema_mask_caches.entry(key).or_default());
+            crate::json_grammar::JsonGrammarState::new_with_shared_cache(
+                (**schema).clone(),
+                start_in_think,
+                self.tokenizer.think_close_id(),
+                mc,
+            )
+        }
+
+        /// Uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained decoding
+        /// using a reusable page-locked host staging buffer (eliminates per-step heap allocation
+        /// and CUDA pageable staging-buffer synchronization).
         fn upload_grammar_masks(
             &mut self,
             row_masks: &[Arc<[u32]>],
@@ -36947,14 +38835,38 @@ mod cuda_engine {
             let dst = &mut pinned.as_mut_slice()[..byte_len];
             let mut off = 0usize;
             for m in row_masks {
-                for &w in m.iter() {
-                    dst[off..off + 4].copy_from_slice(&w.to_le_bytes());
-                    off += 4;
-                }
+                let bytes = u32_slice_as_bytes(m.as_ref());
+                dst[off..off + bytes.len()].copy_from_slice(bytes);
+                off += bytes.len();
             }
             self.mem_ops
                 .memcpy_htod_async(mask_ptr, &pinned.as_slice()[..byte_len], stream)?;
             Ok((mask_ptr, mask_words))
+        }
+
+        /// Samples one guaranteed-legal token from row `row_idx` of `self.scratch.x_in`
+        /// (`[B, HIDDEN_SIZE]` FP32 final normalized hidden states) under `gram` when optimistic
+        /// GPU sampling proposed a schema-illegal token (<2% fallback path).
+        fn sample_masked_from_x_in_row(
+            &mut self,
+            row_idx: usize,
+            gram: &crate::json_grammar::JsonGrammarState,
+            sampler: &mut TokenSampler,
+            sampling: &SamplingParams,
+            generated_tokens: &[i32],
+        ) -> Result<i32> {
+            let ctx = self.dense_ctx();
+            let row_ptr = self.scratch.x_in.device_ptr() + (row_idx * HIDDEN_SIZE * 4) as u64;
+            launch_dense(
+                &ctx,
+                &self.lm_head,
+                row_ptr,
+                self.scratch.logits.device_ptr(),
+                1,
+            )?;
+            self.sync_and_read_logits(1)?;
+            super::mask_host_logits(gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
+            Ok(sampler.sample(&self.host_logits[..VOCAB_SIZE], sampling, generated_tokens))
         }
 
         /// Stage-1 Top-32 partials `[b, nvb, 32]` (raw logits + ids) into
@@ -36971,6 +38883,19 @@ mod cuda_engine {
             let Some(stage1) = self.kernels.v25_multi_slot[V25_LOGITS_TOPK32_STAGE1].as_ref() else {
                 return Ok(None);
             };
+            // Fail closed: never launch an unmasked GPU `lm_head` when a grammar mask was requested.
+            let use_fused_v27 = self.wave3c.v27_fused_lmhead
+                && self.wave3c.lm_head_ts.is_some()
+                && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+            if vocab_mask.is_some()
+                && !batched_lmhead_can_mask(
+                    use_fused_v27,
+                    self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
+                    self.kernels.v31[V31_APPLY_VOCAB_BITMASK].is_some(),
+                )
+            {
+                return Ok(None);
+            }
             if b == 0 || b > spec.b_max {
                 bail!("batched lm_head needs 1..={} rows, got {b}", spec.b_max);
             }
@@ -37246,12 +39171,18 @@ mod cuda_engine {
                     let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
                     for lin in 0..CONCURRENT_GDN_LAYERS {
                         for row in 0..MAX_CONCURRENT_SLOTS {
-                            let (ssm, conv) = slots.get(row).map_or((0, 0), |&(slot, _)| {
+                            let (ssm, conv) = slots.get(row).map_or(
                                 (
-                                    pool.slot_ssm_bank_ptrs(slot, lin).0,
-                                    pool.slot_conv_ptr(slot, lin),
-                                )
-                            });
+                                    pool.dummy_ssm_layer.device_ptr(),
+                                    pool.dummy_conv_layer.device_ptr(),
+                                ),
+                                |&(slot, _)| {
+                                    (
+                                        pool.slot_ssm_bank_ptrs(slot, lin).0,
+                                        pool.slot_conv_ptr(slot, lin),
+                                    )
+                                },
+                            );
                             ssm_tbl.extend_from_slice(&ssm.to_le_bytes());
                             conv_tbl.extend_from_slice(&conv.to_le_bytes());
                         }
@@ -37363,6 +39294,14 @@ mod cuda_engine {
                     self.wave3c.concurrent_spec_max_k,
                     unified,
                 );
+                let use_fused_v27 = self.wave3c.v27_fused_lmhead
+                    && self.wave3c.lm_head_ts.is_some()
+                    && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+                let spec_can_mask = batched_lmhead_can_mask(
+                    use_fused_v27,
+                    self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
+                    self.kernels.v31[V31_APPLY_VOCAB_BITMASK].is_some(),
+                );
                 let mut kept = Vec::with_capacity(part.spec_indices.len());
                 for idx in part.spec_indices {
                     let slot = rows[idx].slot;
@@ -37370,6 +39309,10 @@ mod cuda_engine {
                         .get(slot)
                         .and_then(|g| g.as_ref())
                         .is_some();
+                    if has_grammar && !spec_can_mask {
+                        part.plain_vetoes.push((idx, SpecRowVeto::SeqLimit));
+                        continue;
+                    }
                     let allow = match self.sched_mode {
                         SchedMode::AlwaysPlain => active_c <= 1,
                         SchedMode::AlwaysSpec => true,
@@ -37395,10 +39338,6 @@ mod cuda_engine {
                         part.plain_vetoes.push((idx, SpecRowVeto::LowAcceptance));
                     }
                 }
-                if kept.len() == 1 {
-                    let lone = kept.pop().expect("len == 1");
-                    part.plain_vetoes.push((lone, SpecRowVeto::BatchBounds));
-                }
                 part.spec_indices = kept;
             }
             self.ecu_telemetry
@@ -37406,10 +39345,12 @@ mod cuda_engine {
             part
         }
 
-        /// `true` when `rows` can run one concurrent speculative round: the speculative pool,
-        /// FP8 DFlash2, every V25 / DFlash2 kernel, the NVFP4 `lm_head` and a non-empty shortlist
-        /// are present, and every row is admitted (allowing partial rings when V31 is loaded).
-        fn can_run_concurrent_spec_rows(
+        /// Memory-bounds admission check for per-slot speculative decode: returns `true` when the
+        /// speculative pool, DFlash2, V25 kernels, and NVFP4 `lm_head` are ready, V31 partial-ring
+        /// attention is loaded whenever any slot lacks a full ring, and every row fits `k` rows of
+        /// KV/context/pool memory (per-slot sampling penalties, low acceptance, or empty rings ride
+        /// inside the same pass at `slot_draft_lens[c] = 0`).
+        fn can_run_concurrent_spec_memory_bounds_rows(
             &self,
             pool: &ConcurrentGpuPool,
             rows: &[DecodeRow<'_>],
@@ -37438,25 +39379,23 @@ mod cuda_engine {
                     sampling: r.sampling,
                 })
                 .collect();
-            if allow_partial {
-                let part = partition_concurrent_spec_slots(
-                    spec.map(|sp| sp.spec_slots),
-                    self.config.max_seq_len,
-                    self.scratch.max_b,
-                    &views,
-                    k,
-                    true,
-                );
-                part.plain_vetoes.is_empty() && part.spec_indices.len() == rows.len()
-            } else {
-                can_run_concurrent_spec(
-                    spec.map(|sp| sp.spec_slots),
-                    self.config.max_seq_len,
-                    self.scratch.max_b,
-                    &views,
-                    k,
-                )
+            if !allow_partial
+                && views.iter().any(|r| {
+                    r.kv_len
+                        .checked_sub(1)
+                        .is_none_or(|pos| !r.coverage.is_valid(DFLASH2_SLIDING_WINDOW, pos))
+                })
+            {
+                return false;
             }
+            let max_rows = spec.map_or(self.scratch.max_b, |sp| self.scratch.max_b.min(sp.b_max));
+            can_run_concurrent_spec_memory_bounds(
+                spec.map(|sp| sp.spec_slots),
+                self.config.max_seq_len,
+                max_rows,
+                &views,
+                k,
+            )
         }
 
         /// Stage 1 of a speculative round for `c` slots (`B = c * 8` rows, controls already on
@@ -38448,9 +40387,10 @@ mod cuda_engine {
             rows: &[DecodeRow<'_>],
             slot_drafts: &mut [Option<SlotDraftState>],
             slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+            samplers: &mut [Option<TokenSampler>],
         ) -> Result<Vec<Vec<i32>>> {
             // DFlash2 drafts 7 tokens per slot (block rows at stride 8); the verify runs `k`
-            // rows per slot, 8, 12 or 16 (see `select_hybrid_spec_k`).
+            // rows per slot (`2..=16`), with per-slot draft counts `0..=k-1` via `slot_draft_lens`.
             const K: usize = CONCURRENT_SPEC_K;
             const D: usize = K - 1;
             let c = rows.len();
@@ -38471,16 +40411,60 @@ mod cuda_engine {
             self.update_concurrent_l2_pin(pool, c, shared_first_page);
             let t_round_total = Instant::now();
             let t_draft = Instant::now();
-            // Widest K every slot has KV pages and context room for.
-            let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K]
+            // Widest K every slot has KV pages, context room, and verify scratch for.
+            let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, K, 6, 4, 2]
                 .into_iter()
-                .find(|&k| self.can_run_concurrent_spec_rows(pool, rows, k))
-                .unwrap_or(K);
+                .find(|&k| self.can_run_concurrent_spec_memory_bounds_rows(pool, rows, k))
+                .unwrap_or(2);
             let max_rows = match pool.spec.as_ref() {
                 Some(spec) => self.scratch.max_b.min(spec.b_max),
                 None => bail!("concurrent speculative step without a speculative pool"),
             };
-            let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit) - 1;
+            let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit).saturating_sub(1);
+            // Per-slot speculation mode: penalized slots (`!can_use_gpu_stochastic_sampling`),
+            // uninitialized-ring slots, and cooldown slots ride inside this SAME 40-layer pass
+            // at `slot_draft_lens[ci] = 0` (`k_i = 1`), with penalized slots resampled on host
+            // from `scratch.x_in[ci * k]` so they never poison healthy slots in the batch.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum PerSlotMode {
+                SpecDraft,
+                HostPenaltyAnchor,
+                MissingRingAnchor,
+                LowAccAnchor,
+            }
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+            let row_modes: Vec<PerSlotMode> = rows
+                .iter()
+                .map(|r| {
+                    if !can_use_gpu_stochastic_sampling(r.sampling, true) {
+                        return PerSlotMode::HostPenaltyAnchor;
+                    }
+                    let pos = r.kv_len.saturating_sub(1);
+                    let ring_ok = pool
+                        .spec
+                        .as_ref()
+                        .and_then(|sp| sp.dflash2_coverage.get(r.slot))
+                        .is_some_and(|cov| {
+                            if allow_partial {
+                                cov.is_partial_valid(pos)
+                            } else {
+                                cov.is_valid(DFLASH2_SLIDING_WINDOW, pos)
+                            }
+                        });
+                    if !ring_ok {
+                        return PerSlotMode::MissingRingAnchor;
+                    }
+                    let in_cooldown = pool
+                        .spec
+                        .as_ref()
+                        .and_then(|sp| sp.slot_spec_trackers.get(r.slot))
+                        .is_some_and(|tr| tr.cooldown > 0);
+                    if in_cooldown {
+                        return PerSlotMode::LowAccAnchor;
+                    }
+                    PerSlotMode::SpecDraft
+                })
+                .collect();
             // Stage A: every slot's deterministic burst (hard grammar forced span, then legacy
             // lookahead literal, then suffix tokens).
             let now_pat = Instant::now();
@@ -38587,7 +40571,13 @@ mod cuda_engine {
             // verify at `s + 1`, and the slot's counter advances by 2 every round.
             let mut sample_f32 = vec![0f32; 2 * spec_slots * 3];
             let mut rng_u32 = vec![0u32; 2 * spec_slots * 4];
+            let safe_greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
             for (row, r) in rows.iter().enumerate() {
+                let effective_sampling = if row_modes[row] == PerSlotMode::HostPenaltyAnchor {
+                    &safe_greedy
+                } else {
+                    r.sampling
+                };
                 let (seed, step) = spec.rng[r.slot].get_or_insert_with(|| {
                     let seed = if r.sampling.seed != 0 {
                         r.sampling.seed
@@ -38597,7 +40587,7 @@ mod cuda_engine {
                     (seed, 0)
                 });
                 for (half, philox) in [*step, step.wrapping_add(1)].into_iter().enumerate() {
-                    let (f, u) = pack_gpu_sample_ctrl(r.sampling, *seed, philox);
+                    let (f, u) = pack_gpu_sample_ctrl(effective_sampling, *seed, philox);
                     let fo = (half * spec_slots + row) * 3;
                     let uo = (half * spec_slots + row) * 4;
                     sample_f32[fo..fo + 3].copy_from_slice(&f);
@@ -38615,11 +40605,19 @@ mod cuda_engine {
             let ctx_from: Vec<i32> = slots
                 .iter()
                 .zip(&base_pos)
-                .map(|(&s, &p)| {
-                    spec.dflash2_coverage
-                        .get(s)
-                        .map_or(0, |cov| cov.ctx_from(DFLASH2_SLIDING_WINDOW, p.max(0) as usize))
-                        as i32
+                .enumerate()
+                .map(|(ci, (&s, &p))| {
+                    if row_modes[ci] == PerSlotMode::MissingRingAnchor {
+                        // Clamp context start to `base_pos` so V31 partial-ring attention never
+                        // reads uninitialized ring positions while this slot rides at k_i = 1.
+                        p.max(0)
+                    } else {
+                        spec.dflash2_coverage
+                            .get(s)
+                            .map_or(p.max(0), |cov| {
+                                cov.ctx_from(DFLASH2_SLIDING_WINDOW, p.max(0) as usize) as i32
+                            })
+                    }
                 })
                 .collect();
             let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -38702,13 +40700,50 @@ mod cuda_engine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             });
             let session_patterns_ref2 = session_patterns_guard2.as_deref();
+            let slot_tracker_stats: Vec<(f32, u32)> = rows
+                .iter()
+                .map(|r| {
+                    spec.slot_spec_trackers
+                        .get(r.slot)
+                        .map_or((4.0, 0), |tr| (tr.ema_emit, tr.rounds))
+                })
+                .collect();
             let plans: Vec<HybridSlotDraft> = rows
                 .iter()
                 .enumerate()
                 .map(|(ci, r)| {
+                    match row_modes[ci] {
+                        PerSlotMode::HostPenaltyAnchor | PerSlotMode::MissingRingAnchor => {
+                            return HybridSlotDraft::default();
+                        }
+                        PerSlotMode::LowAccAnchor => {
+                            // Low-acceptance slot rides at k_i = 1 unless it has a deterministic
+                            // Stage A grammar/suffix burst (near-100% acceptance).
+                            if bursts[ci].tokens.is_empty() {
+                                return HybridSlotDraft::default();
+                            }
+                            let mut b = bursts[ci].clone();
+                            b.tokens.truncate(cap);
+                            let n = b.tokens.len();
+                            return HybridSlotDraft {
+                                drafts: b.tokens,
+                                dirac_from: 0,
+                                grammar: b.grammar.min(n),
+                                suffix: n.saturating_sub(b.grammar.min(n)),
+                            };
+                        }
+                        PerSlotMode::SpecDraft => {}
+                    }
+                    let (ema_emit, rounds) = slot_tracker_stats[ci];
+                    let slot_cap = allocate_per_slot_draft_cap(
+                        ema_emit,
+                        rounds,
+                        bursts[ci].tokens.len(),
+                        cap,
+                    );
                     let dflash2 = dflash2_drafts.as_ref().map(|d| &d[ci * D..(ci + 1) * D]);
                     let st = slot_drafts.get(r.slot).and_then(Option::as_ref);
-                    hybrid_slot_drafts(dflash2, &bursts[ci], cap, |base| match st {
+                    hybrid_slot_drafts(dflash2, &bursts[ci], slot_cap, |base| match st {
                         Some(st) => {
                             let text = format!("{}{}", st.committed_text, tok.decode(base));
                             let literal = st
@@ -38717,15 +40752,15 @@ mod cuda_engine {
                                 .unwrap_or_default();
                             let mut ext = base.to_vec();
                             let (grammar, _) =
-                                chain_grammar_and_suffix(&mut ext, &literal, st.matcher(), r.token, cap, false);
-                            if ext.len() < cap {
+                                chain_grammar_and_suffix(&mut ext, &literal, st.matcher(), r.token, slot_cap, false);
+                            if ext.len() < slot_cap {
                                 super::extend_drafts_with_v10_patterns(
                                     &mut ext,
                                     r.history,
                                     r.token,
                                     st,
                                     session_patterns_ref2,
-                                    (cap, grammar > 0),
+                                    (slot_cap, grammar > 0),
                                     now_pat,
                                 );
                             }
@@ -38737,12 +40772,23 @@ mod cuda_engine {
                 .collect();
             drop(session_patterns_guard2);
             let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
+            let any_active_grammar_pre = rows.iter().any(|r| {
+                slot_grammars
+                    .get(r.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|g| !g.is_in_thinking())
+            });
+            let grammar_k_cap = if any_active_grammar_pre {
+                Some(self.wave3c.concurrent_spec_max_k.map_or(4, |v| v.min(4)))
+            } else {
+                self.wave3c.concurrent_spec_max_k
+            };
             let k = super::select_adaptive_spec_k_v10(
                 &burst_lens,
                 &lens,
                 &slot_emas,
                 (max_rows, c, k_fit),
-                self.wave3c.concurrent_spec_max_k,
+                grammar_k_cap,
                 self.hardware_profile.unified_memory,
             );
             let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
@@ -38836,6 +40882,27 @@ mod cuda_engine {
             let mut stage2_capture_failed = false;
             let mut capture_ok = action != SpecGraphAction::Eager;
             let mut verify_grammar_mask: Option<(u64, usize)> = None;
+            // Launch parallel CPU grammar bitmask computation on idle cores RIGHT NOW — before
+            // VerifyLayer0 + VerifyRest (~20-40 ms GPU work) — so 100% of mask construction is
+            // hidden behind the 40-layer GPU forward pass!
+            let mut grammar_mask_job: Option<std::thread::JoinHandle<Vec<Arc<[u32]>>>> =
+                has_active_grammar.then(|| {
+                    let vocab = Arc::clone(&self.grammar_vocab);
+                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                        .iter()
+                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                        .collect();
+                    let drafts_owned = drafts.clone();
+                    std::thread::spawn(move || {
+                        crate::json_grammar::build_verify_grammar_masks_parallel(
+                            &vocab,
+                            &row_grammars,
+                            &drafts_owned,
+                            k,
+                            &[ENDOFTEXT_ID, IM_END_ID],
+                        )
+                    })
+                });
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
             let mut engram_host_ms = 0.0;
@@ -38879,30 +40946,44 @@ mod cuda_engine {
                         let Some(g) = stage.graph_stage() else {
                             bail!("{stage:?} is not a graph stage");
                         };
-                        // Overlap CPU grammar bitmask computation behind GPU VerifyLayer0 + VerifyRest
-                        // (which take ~20-32 ms on the device) right before launching Stage 2 (LmHeadVerify).
+                        // Join the background parallel grammar bitmask job (overlapped behind
+                        // VerifyLayer0 + VerifyRest) and memcpy into pinned staging before Stage 2.
                         if g == 2 && has_active_grammar {
-                            let vocab = Arc::clone(&self.grammar_vocab);
-                            let mut row_masks: Vec<Arc<[u32]>> = vec![Arc::clone(&vocab.all_tokens_mask); c * k];
-                            let d_stride = k - 1;
-                            for (ci, r) in rows.iter().enumerate() {
-                                let base_g = slot_grammars.get(r.slot).and_then(Option::as_ref);
-                                if let Some(g_state) = base_g {
-                                    let mut sim = g_state.clone();
-                                    // Row 0 checks the token sampled AFTER anchor (current state).
-                                    row_masks[ci * k] = sim.build_token_mask(&vocab);
-                                    for j in 0..d_stride {
-                                        let dtok = drafts[ci * d_stride + j];
-                                        let is_eos = dtok == ENDOFTEXT_ID || dtok == IM_END_ID;
-                                        let raw = vocab.raw_piece(dtok);
-                                        if sim.advance_bytes(dtok, raw, is_eos) {
-                                            row_masks[ci * k + j + 1] = sim.build_token_mask(&vocab);
-                                        } else {
-                                            row_masks[ci * k + j + 1] = Arc::clone(&vocab.eos_only_mask);
-                                        }
-                                    }
-                                }
-                            }
+                            let t_gwait = Instant::now();
+                            let row_masks = if let Some(handle) = grammar_mask_job.take() {
+                                handle.join().unwrap_or_else(|_| {
+                                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                                        .iter()
+                                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                                        .collect();
+                                    crate::json_grammar::build_verify_grammar_masks_parallel(
+                                        &self.grammar_vocab,
+                                        &row_grammars,
+                                        &drafts,
+                                        k,
+                                        &[ENDOFTEXT_ID, IM_END_ID],
+                                    )
+                                })
+                            } else {
+                                let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                                    .iter()
+                                    .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                                    .collect();
+                                crate::json_grammar::build_verify_grammar_masks_parallel(
+                                    &self.grammar_vocab,
+                                    &row_grammars,
+                                    &drafts,
+                                    k,
+                                    &[ENDOFTEXT_ID, IM_END_ID],
+                                )
+                            };
+                            let gwait_ms = t_gwait.elapsed().as_secs_f64() * 1000.0;
+                            self.flight_recorder.record(
+                                crate::telemetry::GapCause::GrammarMask,
+                                gwait_ms,
+                                c,
+                                format!("spec_verify_join c={c} k={k}"),
+                            );
                             verify_grammar_mask = Some(self.upload_grammar_masks(&row_masks, stream)?);
                         }
                         let Some(spec) = pool.spec.as_ref() else {
@@ -39075,6 +41156,64 @@ mod cuda_engine {
                 counts.push(n);
                 accepted.push((0..n).map(|j| word(rb, ci * k + j)).collect::<Vec<i32>>());
             }
+            // Exact host resampling for penalized / logit_bias / min_p+top_p slots riding at
+            // `slot_draft_lens[ci] = 0` (`k_i = 1`). Row `ci * k` already committed the exact
+            // anchor KV/SSM state (which depends only on the input token, not the sampled output),
+            // and `scratch.x_in[ci * k]` still holds its exact post-40-layer hidden state.
+            let x_f32_anchor = self.scratch.x_in.device_ptr();
+            for (ci, &mode) in row_modes.iter().enumerate() {
+                if mode != PerSlotMode::HostPenaltyAnchor {
+                    continue;
+                }
+                let x_row = ci * k;
+                {
+                    let ctx = self.dense_ctx();
+                    launch_dense(
+                        &ctx,
+                        &self.lm_head,
+                        x_f32_anchor + (x_row * HIDDEN_SIZE * 4) as u64,
+                        self.scratch.logits.device_ptr(),
+                        1,
+                    )?;
+                }
+                self.sync_and_read_logits(1)?;
+                let slot = slots[ci];
+                let sampler = samplers
+                    .get_mut(slot)
+                    .and_then(Option::as_mut);
+                let mut fallback_sampler = TokenSampler::new(rows[ci].sampling.seed);
+                let sampler_ref = sampler.unwrap_or(&mut fallback_sampler);
+                let grammar = slot_grammars.get(slot).and_then(Option::as_ref);
+                let exact_tok = match grammar {
+                    Some(g) if !g.is_in_thinking() => {
+                        let mask = g.build_token_mask(&self.grammar_vocab);
+                        sample_full_logits_row(
+                            sampler_ref,
+                            &mut self.host_logits[..VOCAB_SIZE],
+                            rows[ci].sampling,
+                            rows[ci].generated,
+                            Some(&mask),
+                        )
+                    }
+                    Some(g) => sample_thinking_non_eos_logits(
+                        sampler_ref,
+                        &mut self.host_logits[..VOCAB_SIZE],
+                        rows[ci].sampling,
+                        rows[ci].generated,
+                        &self.grammar_vocab.eos_ids,
+                        g.think_close_id(),
+                    ),
+                    None => sample_full_logits_row(
+                        sampler_ref,
+                        &mut self.host_logits[..VOCAB_SIZE],
+                        rows[ci].sampling,
+                        rows[ci].generated,
+                        None,
+                    ),
+                };
+                accepted[ci] = vec![exact_tok];
+                counts[ci] = 1;
+            }
             if !has_active_grammar {
                 // Unmasked verify guard: if a thinking-grammar slot's final (unconsumed) bonus or
                 // rejected-draft correction token happens to be EOS, resample that single row from
@@ -39147,13 +41286,18 @@ mod cuda_engine {
             let unified = self.hardware_profile.unified_memory;
             let fixed_threshold = self.sched_mode == crate::adaptive_ecu::SchedMode::Wave9;
             let live_breakeven = self.ecu_timers.online_breakeven_emit(c, k, &self.ecu_model);
-            for ((&slot, &pos), &n) in slots.iter().zip(&base_pos).zip(&counts) {
+            for (ci, ((&slot, &pos), &n)) in slots.iter().zip(&base_pos).zip(&counts).enumerate() {
                 spec.dflash2_coverage[slot].advance(pos as usize, n);
                 if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
-                    if fixed_threshold {
-                        tr.record_spec_round_for_hw(n, c, unified);
-                    } else {
-                        tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                    if slot_lens[ci] > 0 {
+                        if fixed_threshold {
+                            tr.record_spec_round_for_hw(n, c, unified);
+                        } else {
+                            tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                        }
+                    } else if row_modes[ci] == PerSlotMode::LowAccAnchor {
+                        // Low-acceptance slot rode at k_i = 1: count down cooldown so it re-probes.
+                        tr.record_plain_tick();
                     }
                 }
             }
@@ -39175,8 +41319,10 @@ mod cuda_engine {
                     ingest_ms,
                 ],
             );
-            let round_ms = t_round_total.elapsed().as_secs_f32() * 1000.0;
-            self.ecu_timers.record_verify_round_k(c, k, round_ms);
+            if !row_modes.iter().any(|&m| m == PerSlotMode::HostPenaltyAnchor) {
+                let round_ms = t_round_total.elapsed().as_secs_f32() * 1000.0;
+                self.ecu_timers.record_verify_round_k(c, k, round_ms);
+            }
             self.ecu_telemetry.record_concurrent_step(true, 0, k);
             Ok(accepted)
         }
@@ -39214,11 +41360,39 @@ mod cuda_engine {
             const BASE_LENS_OFF: usize = MAX_CONCURRENT_SLOTS * 12;
             const PLE_OFF: usize = MAX_CONCURRENT_SLOTS * 16;
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+            // Cliff-aware bucketed graph shape (`[1,2,4,8,12,16,24,32,48,64]`): pad rows `c..graph_b`
+            // onto `dummy_ssm_layer` / `dummy_conv_layer` / `dummy_ple_conv` / `dummy_kv_page_id`
+            // so live slots are never touched while eliminating mid-request graph LRU thrash.
+            let b_cliff = (self.wave3c.w4a4_prefill_min_b.max(1) as usize).saturating_sub(1);
+            let graph_bucket = if self.use_cuda_graphs && self.concurrent_graphs_env {
+                concurrent_decode_graph_bucket(c, b_cliff, MAX_CONCURRENT_SLOTS)
+            } else {
+                None
+            };
+            let run_b = graph_bucket.unwrap_or(c);
             let ple_states: Vec<u64> = if ple_active {
-                rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect()
+                let mut v: Vec<u64> = rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect();
+                v.resize(run_b, pool.dummy_ple_conv.device_ptr());
+                v
             } else {
                 Vec::new()
             };
+            // Ensure padded rows `c..run_b` have valid dummy page_tables[row][0] = dummy_kv_page_id.
+            if run_b > c {
+                let dummy_page = [pool.dummy_kv_page_id];
+                let dummy_bytes = pool.dummy_kv_page_id.to_le_bytes();
+                pool.row_tables.resize(run_b, Vec::new());
+                for row in c..run_b {
+                    if pool.row_tables[row].as_slice() != dummy_page {
+                        self.mem_ops.memcpy_htod_async(
+                            pool.page_tables.device_ptr() + (row * pool.max_pages_per_seq * 4) as u64,
+                            &dummy_bytes,
+                            stream,
+                        )?;
+                        pool.row_tables[row] = dummy_page.to_vec();
+                    }
+                }
+            }
             let ple_ptrs_indirect = !ple_states.is_empty()
                 && self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some();
             let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0);
@@ -39234,14 +41408,14 @@ mod cuda_engine {
                 let ml_b = sp.dflash2_splitkv_m.bytes();
                 [8usize, 4, 2, 1]
                     .into_iter()
-                    .find(|&s| s == 1 || verify_split_partials_fit(c, out_b, ml_b, s))
+                    .find(|&s| s == 1 || verify_split_partials_fit(run_b, out_b, ml_b, s))
                     .unwrap_or(1)
             } else {
                 1
             };
             let plain_attn_splits = if can_v25_plain_attn {
                 choose_paged_decode_splits(
-                    c,
+                    run_b,
                     max_kv_len,
                     self.hardware_profile.sm_count,
                     max_splits_fit,
@@ -39250,8 +41424,12 @@ mod cuda_engine {
                 0
             };
             self.ecu_telemetry.record_concurrent_step(false, plain_attn_splits, 0);
+            // Alternate double-buffered pinned control staging (`step_ctrl_pinned[0/1]`) so host
+            // writes for step N+1 never race step N's in-flight H2D transfers.
+            let buf_idx = pool.step_ctrl_buf_idx;
+            pool.step_ctrl_buf_idx ^= 1;
             {
-                let ctrl = pool.step_ctrl_pinned.as_mut_slice();
+                let ctrl = pool.step_ctrl_pinned[buf_idx].as_mut_slice();
                 for (i, r) in rows.iter().enumerate() {
                     ctrl[TOKS_OFF + i * 4..TOKS_OFF + (i + 1) * 4]
                         .copy_from_slice(&r.token.to_le_bytes());
@@ -39262,6 +41440,12 @@ mod cuda_engine {
                     ctrl[BASE_LENS_OFF + i * 4..BASE_LENS_OFF + (i + 1) * 4]
                         .copy_from_slice(&(r.kv_len.saturating_sub(1) as i32).to_le_bytes());
                 }
+                for i in c..run_b {
+                    ctrl[TOKS_OFF + i * 4..TOKS_OFF + (i + 1) * 4].copy_from_slice(&0i32.to_le_bytes());
+                    ctrl[POS_OFF + i * 4..POS_OFF + (i + 1) * 4].copy_from_slice(&0i32.to_le_bytes());
+                    ctrl[LENS_OFF + i * 4..LENS_OFF + (i + 1) * 4].copy_from_slice(&1i32.to_le_bytes());
+                    ctrl[BASE_LENS_OFF + i * 4..BASE_LENS_OFF + (i + 1) * 4].copy_from_slice(&0i32.to_le_bytes());
+                }
                 if ple_ptrs_indirect {
                     for (i, &ptr) in ple_states.iter().enumerate() {
                         ctrl[PLE_OFF + i * 8..PLE_OFF + (i + 1) * 8]
@@ -39269,33 +41453,35 @@ mod cuda_engine {
                     }
                 }
             }
-            let ctrl = pool.step_ctrl_pinned.as_slice();
+            let ctrl = pool.step_ctrl_pinned[buf_idx].as_slice();
             self.mem_ops.memcpy_htod_async(
                 self.scratch.token_ids.device_ptr(),
-                &ctrl[TOKS_OFF..TOKS_OFF + c * 4],
+                &ctrl[TOKS_OFF..TOKS_OFF + run_b * 4],
                 stream,
             )?;
             for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
                 self.mem_ops.memcpy_htod_async(
                     dst.device_ptr(),
-                    &ctrl[POS_OFF..POS_OFF + c * 4],
+                    &ctrl[POS_OFF..POS_OFF + run_b * 4],
                     stream,
                 )?;
             }
             self.mem_ops.memcpy_htod_async(
                 pool.seq_lens.device_ptr(),
-                &ctrl[LENS_OFF..LENS_OFF + c * 4],
+                &ctrl[LENS_OFF..LENS_OFF + run_b * 4],
                 stream,
             )?;
             if plain_attn_splits >= 1 {
                 self.mem_ops.memcpy_htod_async(
                     pool.base_seq_lens.device_ptr(),
-                    &ctrl[BASE_LENS_OFF..BASE_LENS_OFF + c * 4],
+                    &ctrl[BASE_LENS_OFF..BASE_LENS_OFF + run_b * 4],
                     stream,
                 )?;
             }
             if ple_active {
-                let histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
+                let dummy_hist = [0i32];
+                let mut histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
+                histories.resize(run_b, &dummy_hist[..]);
                 if let Some(ref rt) = self.ssd_engram {
                     let (prefetch, _) = self.engram_lookup_io(histories.len());
                     prefetch_engram_rows(rt, prefetch, &histories);
@@ -39305,22 +41491,42 @@ mod cuda_engine {
                 self.upload_engram_rows(&histories)?;
             }
             if ple_ptrs_indirect {
-                let ctrl = pool.step_ctrl_pinned.as_slice();
+                let ctrl = pool.step_ctrl_pinned[buf_idx].as_slice();
                 self.mem_ops.memcpy_htod_async(
                     pool.ple_conv_ptrs.device_ptr(),
-                    &ctrl[PLE_OFF..PLE_OFF + c * 8],
+                    &ctrl[PLE_OFF..PLE_OFF + run_b * 8],
                     stream,
                 )?;
             }
 
-            // 4. + 5. Embedding, 40 layers at B = C, final HC mix: one graph launch per step once
-            // `(bucket, plain_attn_splits)` is captured, eager otherwise.
-            let final_x_fp16 = match concurrent_graph_bucket(
-                c,
-                self.use_cuda_graphs,
-                self.concurrent_graphs_env,
-            ) {
-                Some(bucket) if !pool.graph_failed.contains(&(bucket, plain_attn_splits)) => {
+            // Launch parallel CPU grammar mask building BEFORE the 40-layer forward pass so mask
+            // computation overlaps 100% behind GPU execution on plain concurrent decode too!
+            let has_active_grammar_pre =
+                super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
+            let prebuilt_masks_job: Option<std::thread::JoinHandle<Vec<Arc<[u32]>>>> =
+                has_active_grammar_pre.then(|| {
+                    let vocab = Arc::clone(&self.grammar_vocab);
+                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                        .iter()
+                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                        .collect();
+                    std::thread::spawn(move || {
+                        let empty_drafts: Vec<i32> = Vec::new();
+                        crate::json_grammar::build_verify_grammar_masks_parallel(
+                            &vocab,
+                            &row_grammars,
+                            &empty_drafts,
+                            1,
+                            &[ENDOFTEXT_ID, IM_END_ID],
+                        )
+                    })
+                });
+
+            // 4. + 5. Embedding, 40 layers at B = run_b, final HC mix: one graph launch per step
+            // once `(bucket, plain_attn_splits)` is captured, eager otherwise (with a 1-step eager
+            // warmup per bucket before capture and per-key retry budget on capture error).
+            let final_x_fp16 = match graph_bucket {
+                Some(bucket) if !pool.graph_failures.is_disabled(&(bucket, plain_attn_splits)) => {
                     let gkey = (bucket, plain_attn_splits);
                     let reusable = pool
                         .decode_graphs
@@ -39328,69 +41534,471 @@ mod cuda_engine {
                         .is_some_and(|g| {
                             concurrent_graph_reusable(&g.ple_states, &ple_states, ple_ptrs_indirect)
                         });
-                    if !reusable {
-                        pool.decode_graphs.remove(&gkey);
-                        // Evict oldest graph BEFORE capturing/uploading the replacement so a
-                        // memory-constrained card never transiently holds MAX + 1 graphs.
-                        if let Some(evicted) = lru_evict_before_insert(
-                            &mut pool.decode_graph_lru,
-                            gkey,
-                            MAX_CONCURRENT_DECODE_GRAPHS,
-                        ) {
-                            pool.decode_graphs.remove(&evicted);
-                        }
-                        self.backend.begin_graph_capture()?;
-                        let captured = self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits);
-                        let graph = self.backend.end_graph_capture();
-                        match (captured, graph) {
-                            (Ok(final_x_fp16), Ok(graph)) => {
-                                if let Some(evicted) = lru_touch_decode_graph_key(
-                                    &mut pool.decode_graph_lru,
-                                    gkey,
-                                    MAX_CONCURRENT_DECODE_GRAPHS,
-                                ) {
-                                    pool.decode_graphs.remove(&evicted);
+                    if !reusable && pool.warmed_buckets.insert(gkey) {
+                        // First step at this `(bucket, plain_attn_splits)` warms up lazy cubin /
+                        // cuBLASLt plans eagerly before capturing the CUDA Graph on the next step.
+                        self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
+                    } else {
+                        if !reusable {
+                            pool.decode_graphs.remove(&gkey);
+                            // Evict oldest graph BEFORE capturing/uploading the replacement so a
+                            // memory-constrained card never transiently holds MAX + 1 graphs.
+                            if let Some(evicted) = lru_evict_before_insert(
+                                &mut pool.decode_graph_lru,
+                                gkey,
+                                MAX_CONCURRENT_DECODE_GRAPHS,
+                            ) {
+                                pool.decode_graphs.remove(&evicted);
+                            }
+                            self.backend.begin_graph_capture()?;
+                            let captured = self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits);
+                            let graph = self.backend.end_graph_capture();
+                            match (captured, graph) {
+                                (Ok(final_x_fp16), Ok(graph)) => {
+                                    pool.graph_failures.record_success(&gkey);
+                                    if let Some(evicted) = lru_touch_decode_graph_key(
+                                        &mut pool.decode_graph_lru,
+                                        gkey,
+                                        MAX_CONCURRENT_DECODE_GRAPHS,
+                                    ) {
+                                        pool.decode_graphs.remove(&evicted);
+                                    }
+                                    pool.decode_graphs.insert(
+                                        gkey,
+                                        ConcurrentDecodeGraph {
+                                            graph,
+                                            ple_states: ple_states.clone(),
+                                            final_x_fp16,
+                                        },
+                                    );
                                 }
-                                pool.decode_graphs.insert(
-                                    gkey,
-                                    ConcurrentDecodeGraph {
-                                        graph,
-                                        ple_states: ple_states.clone(),
-                                        final_x_fp16,
-                                    },
-                                );
+                                (cap, graph) => {
+                                    let attempts = pool.graph_failures.record_failure(gkey);
+                                    warn!(
+                                        c,
+                                        bucket,
+                                        plain_attn_splits,
+                                        attempts,
+                                        capture = ?cap.err(),
+                                        instantiate = ?graph.err(),
+                                        "concurrent decode graph capture failed for bucket; falling back to eager for this key"
+                                    );
+                                }
                             }
-                            (cap, graph) => {
-                                warn!(
-                                    c,
-                                    plain_attn_splits,
-                                    capture = ?cap.err(),
-                                    instantiate = ?graph.err(),
-                                    "concurrent decode graph capture failed; bucket stays eager"
-                                );
-                                pool.graph_failed.insert(gkey);
-                            }
+                        } else {
+                            let _ = lru_touch_decode_graph_key(
+                                &mut pool.decode_graph_lru,
+                                gkey,
+                                MAX_CONCURRENT_DECODE_GRAPHS,
+                            );
                         }
-                    } else {
-                        let _ = lru_touch_decode_graph_key(
-                            &mut pool.decode_graph_lru,
-                            gkey,
-                            MAX_CONCURRENT_DECODE_GRAPHS,
-                        );
-                    }
-                    if let Some(g) = pool.decode_graphs.get(&gkey) {
-                        g.graph.launch_on(&self.backend)?;
-                        g.final_x_fp16
-                    } else {
-                        self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?
+                        if let Some(g) = pool.decode_graphs.get(&gkey) {
+                            g.graph.launch_on(&self.backend)?;
+                            g.final_x_fp16
+                        } else {
+                            self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
+                        }
                     }
                 }
-                _ => self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?,
+                _ => self.launch_concurrent_forward(pool, run_b, &ple_states, plain_attn_splits)?,
             };
             if !skip_ring_ingest {
                 self.ingest_concurrent_ring_rows(pool, rows)?;
             }
 
+            let prebuilt_masks = prebuilt_masks_job.and_then(|h| h.join().ok());
+            // 6. Sample ONLY the `C` live decode rows (`0..c`) via batched V31 masked / fused top-32 / full logits.
+            self.sample_concurrent_decode_rows(
+                pool,
+                rows,
+                samplers,
+                slot_grammars,
+                final_x_fp16,
+                prebuilt_masks,
+            )
+        }
+
+        /// Unified ragged mixed prefill + decode forward pass: runs `[C decode rows | P prefill rows]`
+        /// through ONE 40-layer pass, sharing all 35B dense/MoE weights while dispatching multi-slot
+        /// paged decode ops for rows `0..C` and single-stream prefill ops for rows `C..C+P`.
+        /// Returns `None` on chunk 0 (not yet initialized), the final chunk, or checkpoint split
+        /// boundaries so standalone `step_bg_prefill_chunk` handles state handoff cleanly.
+        fn step_mixed_prefill_decode_cuda(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            bg: MixedPrefillArgs,
+            input: &GenerateInput,
+            decode_rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+        ) -> Option<Result<(Vec<i32>, BgPrefillStep)>> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            let c = decode_rows.len();
+            if c == 0
+                || c > MAX_CONCURRENT_SLOTS
+                || self.kv_cache_dtype != KvCacheDType::FP8E4M3
+                || self.kernels.gdn_decode_multi_slot_v13_sm120.is_none()
+                || self.kernels.full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120.is_none()
+                || self.kernels.full_attn_paged_fp8_decode_multi_slot_v13_sm120.is_none()
+            {
+                return None;
+            }
+            let cur_ref = self.bg_prefill.as_ref()?;
+            if cur_ref.slot != bg.slot || cur_ref.start != bg.cursor || cur_ref.start == 0 {
+                return None;
+            }
+            let max_p = self.max_prefill_chunk.saturating_sub(c);
+            let p = bg.chunk_limit.min(max_p);
+            if p == 0 {
+                return None;
+            }
+            let end = (cur_ref.start + p)
+                .min(cur_ref.prompt_len)
+                .min(cur_ref.checkpoint_split.unwrap_or(usize::MAX))
+                .min(cur_ref.static_prefix_split.unwrap_or(usize::MAX));
+            // Keep the final chunk and split checkpoints on `step_bg_prefill_chunk` so tok0 /
+            // `copy_prefill_state_to_slot` / snapshot saving stay in one single path.
+            if end <= cur_ref.start
+                || end == cur_ref.prompt_len
+                || cur_ref.checkpoint_split == Some(end)
+                || cur_ref.static_prefix_split == Some(end)
+            {
+                return None;
+            }
+            let p_rows = end - cur_ref.start;
+            let total_b = c + p_rows;
+            if total_b > self.scratch.max_b {
+                return None;
+            }
+
+            let res: Result<(Vec<i32>, BgPrefillStep)> = (|| {
+                let mut cur = self
+                    .bg_prefill
+                    .take()
+                    .ok_or_else(|| anyhow!("missing background prefill cursor"))?;
+                let stream = self.backend.raw_stream();
+                let t_mixed = Instant::now();
+                self.release_single_stream_l2_persist();
+                self.stage_concurrent_slot_tables(pool, decode_rows)?;
+
+                // Stage combined tokens, 3D mRoPE positions, and paged decode seq_lens.
+                let mut toks = Vec::with_capacity(total_b);
+                let mut pt = Vec::with_capacity(total_b);
+                let mut ph = Vec::with_capacity(total_b);
+                let mut pw = Vec::with_capacity(total_b);
+                let mut seq_lens = Vec::with_capacity(c);
+                for r in decode_rows {
+                    toks.push(r.token);
+                    pt.push(r.rope_pos);
+                    ph.push(r.rope_pos);
+                    pw.push(r.rope_pos);
+                    seq_lens.push(r.kv_len as i32);
+                }
+                toks.extend_from_slice(&input.prompt_tokens[cur.start..end]);
+                pt.extend_from_slice(&input.pos_t[cur.start..end]);
+                ph.extend_from_slice(&input.pos_h[cur.start..end]);
+                pw.extend_from_slice(&input.pos_w[cur.start..end]);
+
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.token_ids.device_ptr(),
+                    i32_slice_as_bytes(&toks),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_t.device_ptr(),
+                    i32_slice_as_bytes(&pt),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_h.device_ptr(),
+                    i32_slice_as_bytes(&ph),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_w.device_ptr(),
+                    i32_slice_as_bytes(&pw),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    pool.seq_lens.device_ptr(),
+                    i32_slice_as_bytes(&seq_lens),
+                    stream,
+                )?;
+
+                let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                let ple_states: Vec<u64> = if ple_active {
+                    decode_rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect()
+                } else {
+                    Vec::new()
+                };
+                if ple_active {
+                    let mut histories: Vec<&[i32]> = Vec::with_capacity(total_b);
+                    for r in decode_rows {
+                        histories.push(r.history);
+                    }
+                    for t in 0..p_rows {
+                        histories.push(&input.prompt_tokens[..cur.start + t + 1]);
+                    }
+                    if let Some(ref rt) = self.ssd_engram {
+                        let (prefetch, _) = self.engram_lookup_io(histories.len());
+                        prefetch_engram_rows(rt, prefetch, &histories);
+                    }
+                    self.upload_engram_rows(&histories)?;
+                    if self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some() {
+                        let ple_bytes: Vec<u8> =
+                            ple_states.iter().flat_map(|p| p.to_le_bytes()).collect();
+                        self.mem_ops.memcpy_htod_async(
+                            pool.ple_conv_ptrs.device_ptr(),
+                            &ple_bytes,
+                            stream,
+                        )?;
+                    }
+                }
+
+                // 1. Unified embedding over all `B = C + P` rows (multimodal-safe!).
+                let mut p_emb = self.embed_tokens.device_ptr();
+                let mut p_tok = self.scratch.token_ids.device_ptr();
+                let mut p_hc = self.scratch.hc_streams.device_ptr();
+                let mut b_arg = total_b as i32;
+                if !cur.mm_slots_all.is_empty() && cur.mm_embeds_ptr != 0 {
+                    let mut mm_slots = Vec::with_capacity(total_b);
+                    mm_slots.resize(c, -1i32);
+                    mm_slots.extend_from_slice(&cur.mm_slots_all[cur.start..end]);
+                    self.mem_ops.memcpy_htod_async(
+                        self.scratch.mm_slot_for_tok.device_ptr(),
+                        i32_slice_as_bytes(&mm_slots),
+                        stream,
+                    )?;
+                    let mut p_mm = cur.mm_embeds_ptr;
+                    let mut p_slot = self.scratch.mm_slot_for_tok.device_ptr();
+                    // SAFETY: Kernel arguments match `embed_tokens_with_mm_to_hc4`.
+                    unsafe {
+                        let mut args: [*mut c_void; 6] = [
+                            (&mut p_emb as *mut u64).cast(),
+                            (&mut p_tok as *mut u64).cast(),
+                            (&mut p_mm as *mut u64).cast(),
+                            (&mut p_slot as *mut u64).cast(),
+                            (&mut p_hc as *mut u64).cast(),
+                            (&mut b_arg as *mut i32).cast(),
+                        ];
+                        self.kernels.embed_tokens_with_mm_to_hc4.launch(
+                            (total_b as u32, 8, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut args,
+                        )?;
+                    }
+                } else {
+                    // SAFETY: Kernel arguments match `embed_tokens_to_hc4`.
+                    unsafe {
+                        let mut args: [*mut c_void; 4] = [
+                            (&mut p_emb as *mut u64).cast(),
+                            (&mut p_tok as *mut u64).cast(),
+                            (&mut p_hc as *mut u64).cast(),
+                            (&mut b_arg as *mut i32).cast(),
+                        ];
+                        self.kernels.embed_tokens_to_hc4.launch(
+                            (total_b as u32, 8, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut args,
+                        )?;
+                    }
+                }
+
+                // 2. Unified 40-layer forward over `B = C + P` rows.
+                let mut hc_state = HcPingPongState::primary();
+                let mut full_idx = 0usize;
+                let mut lin_idx = 0usize;
+                let base_ctx = self.dense_ctx();
+                for l in 0..self.layers.len() {
+                    if l == 1
+                        && ple_active
+                        && let Some(ref ple) = self.ple_layer1
+                    {
+                        launch_ple_projections(&base_ctx, ple, &self.scratch, total_b as i32)?;
+                        if let Some(ref ms_ple) =
+                            self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120
+                        {
+                            let mut p_hc_p = self.scratch.hc_streams.device_ptr();
+                            let mut p_k_p = self.scratch.qkv_buf.device_ptr();
+                            let mut p_v_p = self.scratch.block_out.device_ptr();
+                            let mut p_nq = ple.norm_query.device_ptr();
+                            let mut p_nk = ple.norm_key.device_ptr();
+                            let mut p_nc = ple.norm_conv.device_ptr();
+                            let mut p_cw = ple.conv1d.device_ptr();
+                            let mut p_cs_tbl = pool.ple_conv_ptrs.device_ptr();
+                            let mut eps = 1e-6f32;
+                            let mut c_arg = c as i32;
+                            // SAFETY: Kernel arguments match `fused_ple_engram_layer1_multi_slot_v14_sm120`.
+                            unsafe {
+                                let mut args: [*mut c_void; 10] = [
+                                    (&mut p_hc_p as *mut u64).cast(),
+                                    (&mut p_k_p as *mut u64).cast(),
+                                    (&mut p_v_p as *mut u64).cast(),
+                                    (&mut p_nq as *mut u64).cast(),
+                                    (&mut p_nk as *mut u64).cast(),
+                                    (&mut p_nc as *mut u64).cast(),
+                                    (&mut p_cw as *mut u64).cast(),
+                                    (&mut p_cs_tbl as *mut u64).cast(),
+                                    (&mut eps as *mut f32).cast(),
+                                    (&mut c_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    ms_ple,
+                                    (4, c as u32, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    self.use_pdl,
+                                    &mut args,
+                                )?;
+                            }
+                        } else {
+                            for (i, &ple_ptr) in ple_states.iter().enumerate() {
+                                let mut p_hc_i = self.scratch.hc_streams.device_ptr()
+                                    + (i * HC_STREAM_BYTES) as u64;
+                                let mut p_k_i =
+                                    self.scratch.qkv_buf.device_ptr() + (i * 8192 * 4) as u64;
+                                let mut p_v_i =
+                                    self.scratch.block_out.device_ptr() + (i * HIDDEN_SIZE * 4) as u64;
+                                let mut p_nq = ple.norm_query.device_ptr();
+                                let mut p_nk = ple.norm_key.device_ptr();
+                                let mut p_nc = ple.norm_conv.device_ptr();
+                                let mut p_cw = ple.conv1d.device_ptr();
+                                let mut p_cs = ple_ptr;
+                                let mut eps = 1e-6f32;
+                                let mut one = 1i32;
+                                // SAFETY: Kernel arguments match `fused_ple_engram_layer1_exact_4x2048`.
+                                unsafe {
+                                    let mut args: [*mut c_void; 10] = [
+                                        (&mut p_hc_i as *mut u64).cast(),
+                                        (&mut p_k_i as *mut u64).cast(),
+                                        (&mut p_v_i as *mut u64).cast(),
+                                        (&mut p_nq as *mut u64).cast(),
+                                        (&mut p_nk as *mut u64).cast(),
+                                        (&mut p_nc as *mut u64).cast(),
+                                        (&mut p_cw as *mut u64).cast(),
+                                        (&mut p_cs as *mut u64).cast(),
+                                        (&mut eps as *mut f32).cast(),
+                                        (&mut one as *mut i32).cast(),
+                                    ];
+                                    self.kernels.fused_ple_engram_layer1_exact_4x2048.launch(
+                                        (4, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        stream,
+                                        &mut args,
+                                    )?;
+                                }
+                            }
+                        }
+                        dispatch_ple_engram_conv_offset(
+                            &base_ctx,
+                            ple,
+                            &self.scratch,
+                            c,
+                            p_rows as i32,
+                        )?;
+                    }
+                    let multi = match &self.layers[l].attn {
+                        AttnGpu::Linear(_) => {
+                            let off = (lin_idx * MAX_CONCURRENT_SLOTS * 8) as u64;
+                            lin_idx += 1;
+                            MultiSlotLayer::MixedGdn {
+                                decode_c: c as i32,
+                                ssm_ptr_table: pool.ssm_ptr_tables.device_ptr() + off,
+                                conv_ptr_table: pool.conv_ptr_tables.device_ptr() + off,
+                                conv_tickets: pool.conv_tickets.device_ptr(),
+                            }
+                        }
+                        AttnGpu::Full(_) => {
+                            let kv = &pool.kv_layers[full_idx];
+                            full_idx += 1;
+                            MultiSlotLayer::MixedAttn {
+                                decode_c: c as i32,
+                                k_pages: kv.k_pages.device_ptr(),
+                                k_scales: kv.k_scales.device_ptr(),
+                                v_pages: kv.v_pages.device_ptr(),
+                                v_scales: kv.v_scales.device_ptr(),
+                                page_tables: pool.page_tables.device_ptr(),
+                                seq_lens: pool.seq_lens.device_ptr(),
+                                max_pages_per_seq: pool.max_pages_per_seq as i32,
+                            }
+                        }
+                    };
+                    let next_hc = if l == 0 && ple_active {
+                        None
+                    } else if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else {
+                        None
+                    };
+                    let ctx = DenseCtx {
+                        multi_slot: Some(multi),
+                        ..base_ctx
+                    };
+                    dispatch_layer(
+                        &ctx,
+                        &self.layers[l],
+                        next_hc,
+                        &self.scratch,
+                        (total_b as i32, cur.start as i32),
+                        None,
+                        &mut hc_state,
+                    )?;
+                }
+
+                // 3. Final HC mix for ONLY the `C` decode rows (`0..C`), then DFlash2 tap ingest
+                //    for both decode rings (rows `0..C`, copied from `d.taps` into `spec.dflash2_verify_taps`)
+                //    and prefill ring (rows `C..C+P`, read directly from `d.taps`).
+                let final_x_fp16 =
+                    launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c as i32, &mut hc_state)?;
+                if let (Some(d), Some(spec)) = (self.dflash2.as_ref(), pool.spec.as_ref()) {
+                    let decode_tap_bytes = c * DFLASH2_NUM_LAYERS * HIDDEN_SIZE * 2;
+                    self.mem_ops.memcpy_dtod_async(
+                        spec.dflash2_verify_taps.device_ptr(),
+                        d.taps.device_ptr(),
+                        decode_tap_bytes,
+                        stream,
+                    )?;
+                }
+                self.ingest_concurrent_ring_rows(pool, decode_rows)?;
+                if cur.need_dflash2_prefill {
+                    self.dflash2_ingest_forward_at_tap_row(cur.start, p_rows, cur.prompt_len, c)?;
+                }
+                let decode_toks = self.sample_concurrent_decode_rows(
+                    pool,
+                    decode_rows,
+                    samplers,
+                    slot_grammars,
+                    final_x_fp16,
+                    None,
+                )?;
+
+                cur.t_prefill_us += t_mixed.elapsed().as_micros() as u64;
+                cur.start = end;
+                self.cur_pos = end as i32;
+                self.next_rope_pos = cur.next_rope_pos;
+                self.bg_prefill = Some(cur);
+                Ok((decode_toks, BgPrefillStep::InProgress { next_cursor: end }))
+            })();
+            Some(res)
+        }
+
+        fn sample_concurrent_decode_rows(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+            final_x_fp16: Option<u64>,
+            prebuilt_masks: Option<Vec<Arc<[u32]>>>,
+        ) -> Result<Vec<i32>> {
+            let c = rows.len();
+            let stream = self.backend.raw_stream();
             // 6. Fused NVFP4 lm_head top-32 per <= 16-row sweep (eager: the sweeps reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
             // (pinned `[n, 32]` readback instead of every raw partial), then sampled per slot on the host.
@@ -39399,15 +42007,19 @@ mod cuda_engine {
             // whenever any row has a JSON grammar (pre-top-32 GPU masking!); its `[C, nvb, 32]`
             // partials are merged on the GPU the same way.
             let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
-            let row_masks: Option<Vec<Arc<[u32]>>> = has_active_grammar.then(|| {
-                let vocab = &self.grammar_vocab;
-                rows.iter()
-                    .map(|r| match slot_grammars.get(r.slot).and_then(Option::as_ref) {
-                        Some(g) => g.build_token_mask(vocab),
-                        None => Arc::clone(&vocab.all_tokens_mask),
-                    })
-                    .collect()
-            });
+            let row_masks: Option<Vec<Arc<[u32]>>> = if prebuilt_masks.is_some() {
+                prebuilt_masks
+            } else {
+                has_active_grammar.then(|| {
+                    let vocab = &self.grammar_vocab;
+                    rows.iter()
+                        .map(|r| match slot_grammars.get(r.slot).and_then(Option::as_ref) {
+                            Some(g) => g.build_token_mask(vocab),
+                            None => Arc::clone(&vocab.all_tokens_mask),
+                        })
+                        .collect()
+                })
+            };
             let gpu_mask = if let Some(ref masks) = row_masks {
                 Some(self.upload_grammar_masks(masks, stream)?)
             } else {
@@ -39415,9 +42027,13 @@ mod cuda_engine {
             };
             let lm_head_128x4 =
                 matches!(self.lm_head, DenseWeight::Nvfp4 { scales_128x4: Some(_), .. });
-            let use_batched_lmhead = self.kernels.gpu_topk_softmax_filter_reduce.is_some()
-                && ((c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
-                    || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some()));
+            let use_batched_lmhead = should_use_batched_lmhead_concurrent(
+                self.kernels.gpu_topk_softmax_filter_reduce.is_some(),
+                c,
+                lm_head_128x4,
+                gpu_mask.is_some(),
+                self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
+            );
             let mut full_rows = concurrent_full_logits_rows(rows);
             let mut extra_full_rows: Vec<usize> = Vec::new();
             let mut next = vec![0i32; c];
@@ -43016,11 +45632,12 @@ mod cuda_engine {
             match mode {
                 DecodeGraphMode::SingleGraphFp8 { batch_size, .. } => {
                     let bank = self.active_ssm_bank & 1;
-                    if self
+                    let gkey = (bank, batch_size, out_mode);
+                    let mut captured_ready = self
                         .single_decode_graphs
                         .get(bank, batch_size, out_mode)
-                        .is_none()
-                    {
+                        .is_some();
+                    if !captured_ready && !self.single_graph_failures.is_disabled(&gkey) {
                         match self.capture_single_decode_graph(batch_size, out_mode, bank) {
                             Ok(graph) => {
                                 info!(
@@ -43029,57 +45646,65 @@ mod cuda_engine {
                                     out_mode = ?out_mode,
                                     "captured single unbroken 40-layer FP8 CUDA Graph"
                                 );
+                                self.single_graph_failures.record_success(&gkey);
                                 self.single_decode_graphs
                                     .set(bank, batch_size, out_mode, graph);
+                                captured_ready = true;
                             }
                             Err(err) => {
+                                let attempts = self.single_graph_failures.record_failure(gkey);
                                 warn!(
                                     error = %err,
                                     batch_size,
-                                    "Single CUDA Graph capture failed; disabling CUDA Graphs and falling back to eager decode"
+                                    bank,
+                                    out_mode = ?out_mode,
+                                    attempts,
+                                    "Single CUDA Graph capture failed for key; falling back to eager for this (bucket, mode) only"
                                 );
-                                self.use_cuda_graphs = false;
-                                let eager_lm = if out_mode == DecodeOutputMode::GpuStochasticTop32 {
-                                    LmHeadMode::Skip
-                                } else {
-                                    LmHeadMode::AllTokens
-                                };
-                                self.dispatch_40_layers(&ForwardStep {
-                                    tokens,
-                                    pos_t: rope_positions,
-                                    pos_h: rope_positions,
-                                    pos_w: rope_positions,
-                                    mm_embeds_ptr: 0,
-                                    mm_slots: None,
-                                    engram_history: engram_window,
-                                    engram_prefix_len,
-                                    start_pos,
-                                    lm_head_mode: eager_lm,
-                                    record_ckpts: b >= 2,
-                                })?;
-                                if out_mode == DecodeOutputMode::GpuStochasticTop32 {
-                                    let ctx = self.dense_ctx();
-                                    let mut hc_state = HcPingPongState::primary();
-                                    let final_x_fp16 = launch_hc_mix(
-                                        &ctx,
-                                        &self.final_hc,
-                                        &self.scratch,
-                                        b as i32,
-                                        &mut hc_state,
-                                    )?;
-                                    dispatch_fused_lmhead_topk(
-                                        &ctx,
-                                        &self.lm_head,
-                                        &self.scratch,
-                                        (self.scratch.x_in.device_ptr(), final_x_fp16),
-                                        b as i32,
-                                        LMHEAD_TOPK_MAX_K as i32,
-                                    )?;
-                                }
-                                self.dispatch_eager_decode_output_tail(b, out_mode)?;
-                                return Ok(0);
                             }
                         }
+                    }
+
+                    if !captured_ready {
+                        let eager_lm = if out_mode == DecodeOutputMode::GpuStochasticTop32 {
+                            LmHeadMode::Skip
+                        } else {
+                            LmHeadMode::AllTokens
+                        };
+                        self.dispatch_40_layers(&ForwardStep {
+                            tokens,
+                            pos_t: rope_positions,
+                            pos_h: rope_positions,
+                            pos_w: rope_positions,
+                            mm_embeds_ptr: 0,
+                            mm_slots: None,
+                            engram_history: engram_window,
+                            engram_prefix_len,
+                            start_pos,
+                            lm_head_mode: eager_lm,
+                            record_ckpts: b >= 2,
+                        })?;
+                        if out_mode == DecodeOutputMode::GpuStochasticTop32 {
+                            let ctx = self.dense_ctx();
+                            let mut hc_state = HcPingPongState::primary();
+                            let final_x_fp16 = launch_hc_mix(
+                                &ctx,
+                                &self.final_hc,
+                                &self.scratch,
+                                b as i32,
+                                &mut hc_state,
+                            )?;
+                            dispatch_fused_lmhead_topk(
+                                &ctx,
+                                &self.lm_head,
+                                &self.scratch,
+                                (self.scratch.x_in.device_ptr(), final_x_fp16),
+                                b as i32,
+                                LMHEAD_TOPK_MAX_K as i32,
+                            )?;
+                        }
+                        self.dispatch_eager_decode_output_tail(b, out_mode)?;
+                        return Ok(0);
                     }
 
                     let engram_us = self.upload_decode_graph_inputs(
@@ -43098,7 +45723,7 @@ mod cuda_engine {
                 }
                 DecodeGraphMode::SegmentedBf16B1 => {
                     let bank = self.active_ssm_bank & 1;
-                    if self.decode_graphs[bank].is_none() {
+                    if self.decode_graphs[bank].is_none() && self.segmented_graph_failures < 2 {
                         match self.capture_decode_graphs(bank) {
                             Ok(graphs) => {
                                 info!(
@@ -43106,34 +45731,39 @@ mod cuda_engine {
                                     segments = graphs.segments.len() + 1,
                                     "captured B=1 segmented CUDA Graphs for hot decode"
                                 );
+                                self.segmented_graph_failures = 0;
                                 self.decode_graphs[bank] = Some(graphs);
                             }
                             Err(err) => {
+                                self.segmented_graph_failures =
+                                    self.segmented_graph_failures.saturating_add(1);
                                 warn!(
                                     error = %err,
                                     bank,
-                                    "CUDA Graph capture failed; disabling CUDA Graphs and falling back to eager decode"
+                                    attempts = self.segmented_graph_failures,
+                                    "B=1 segmented CUDA Graph capture failed; falling back to eager for this mode only"
                                 );
-                                self.use_cuda_graphs = false;
-                                self.dispatch_40_layers(&ForwardStep {
-                                    tokens,
-                                    pos_t: rope_positions,
-                                    pos_h: rope_positions,
-                                    pos_w: rope_positions,
-                                    mm_embeds_ptr: 0,
-                                    mm_slots: None,
-                                    engram_history: engram_window,
-                                    engram_prefix_len,
-                                    start_pos,
-                                    lm_head_mode: LmHeadMode::AllTokens,
-                                    record_ckpts: false,
-                                })?;
-                                if out_mode == DecodeOutputMode::GpuGreedyTop1 {
-                                    self.dispatch_eager_decode_output_tail(1, out_mode)?;
-                                }
-                                return Ok(0);
                             }
                         }
+                    }
+                    if self.decode_graphs[bank].is_none() {
+                        self.dispatch_40_layers(&ForwardStep {
+                            tokens,
+                            pos_t: rope_positions,
+                            pos_h: rope_positions,
+                            pos_w: rope_positions,
+                            mm_embeds_ptr: 0,
+                            mm_slots: None,
+                            engram_history: engram_window,
+                            engram_prefix_len,
+                            start_pos,
+                            lm_head_mode: LmHeadMode::AllTokens,
+                            record_ckpts: false,
+                        })?;
+                        if out_mode == DecodeOutputMode::GpuGreedyTop1 {
+                            self.dispatch_eager_decode_output_tail(1, out_mode)?;
+                        }
+                        return Ok(0);
                     }
 
                     let engram_us = self.upload_decode_graph_inputs(
@@ -43159,6 +45789,7 @@ mod cuda_engine {
                                 fa,
                                 &self.scratch,
                                 pos_ptrs,
+                                0,
                                 1,
                                 start_pos,
                             )?;
@@ -43570,7 +46201,10 @@ mod cuda_engine {
             }
             let layer_prof = prefill_prof.as_ref().map(|p| &p.layers);
 
-            // 2. Layer 0 runs on GPU while CPU reads prefetched NVMe Engram rows for Layer 1!
+            // 2. + 3. Piecewise prefill CUDA graphs for fixed chunk buckets (`128 / 256 / 512 / 1024`):
+            // captures Layer 0 and every inter-attention segment (post-attn + 3 linear GDN layers +
+            // next pre-attn) while executing only the dynamic-`start_pos` full-attention cores and
+            // host Engram upload eagerly.
             let mut hc_state = HcPingPongState::primary();
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
             // Fuse Layer 39 exit into `final_hc` ONLY when `final_hc` runs with the same batch `b`
@@ -43581,73 +46215,422 @@ mod cuda_engine {
                     step.lm_head_mode,
                     LmHeadMode::LastToken | LmHeadMode::LastTokenGpuTopK { .. }
                 ) && b == 1);
-            let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
             let layer0_next_hc = if ple_active {
                 None
             } else {
                 Some(&self.layers[1].attn_hc)
             };
-            dispatch_layer(
-                &ctx,
-                &self.layers[0],
-                layer0_next_hc,
-                &self.scratch,
-                (b_i32, step.start_pos),
-                self.linear_ckpt_ctx(0, self.active_ssm_bank, record_ckpts),
-                &mut hc_state,
-            )?;
+            let piecewise_key = piecewise_prefill_graph_bucket(b)
+                .filter(|_| {
+                    self.use_cuda_graphs
+                        && step.mm_slots.is_none()
+                        && qsa_sparse.is_none()
+                        && !record_ckpts
+                        && prefill_prof.is_none()
+                })
+                .map(|bucket| (bucket, ple_active, fuse_into_final_hc));
 
-            // Overlap SSD Engram lookup + HtoD upload right before Layer 1.
-            if let Some(p) = &prefill_prof {
-                p.edges.record(PREFILL_EV_BEFORE_PLE, stream)?;
-            }
-            if self.ssd_engram.is_some() && self.ple_layer1.is_some() {
-                debug_assert!(!hc_state.next_norm_down_done);
-                self.upload_engram_rows(&engram_histories)?;
-                if let Some(ref ple) = self.ple_layer1 {
-                    let ctx = self.dense_ctx();
-                    dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
+            if let Some(pkey) = piecewise_key
+                && self.prefill_graphs.contains_key(&pkey)
+            {
+                // Replay captured piecewise prefill graph: 11 graph launches + 10 eager attn cores.
+                {
+                    let pg = self.prefill_graphs.get(&pkey).expect("checked");
+                    pg.layer0.launch_on(&self.backend)?;
+                    hc_state = pg.hc_after_l0;
                 }
-            }
-            if let Some(p) = &prefill_prof {
-                p.edges.record(PREFILL_EV_AFTER_PLE, stream)?;
-            }
-
-            // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
-            let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
-            let mut full_idx = 0usize;
-            for l in 1..self.layers.len() {
-                let next_hc = if l + 1 < self.layers.len() {
-                    Some(&self.layers[l + 1].attn_hc)
-                } else if fuse_into_final_hc {
-                    Some(&self.final_hc)
-                } else {
-                    None
-                };
-                let qsa_ctx;
-                let layer_ctx = match (&self.layers[l].attn, qsa_sparse, self.wave3c.qsa.as_ref()) {
-                    (AttnGpu::Full(_), Some(sparse), Some(qsa)) => {
-                        qsa_ctx = DenseCtx {
-                            qsa: Some(qsa.layer_ctx(full_idx, sparse)),
-                            layer_prof,
-                            ..self.dense_ctx()
-                        };
-                        &qsa_ctx
+                if ple_active {
+                    self.upload_engram_rows(&engram_histories)?;
+                    if let Some(ref ple) = self.ple_layer1 {
+                        let ctx = self.dense_ctx();
+                        dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
                     }
-                    _ => &ctx,
-                };
-                if matches!(self.layers[l].attn, AttnGpu::Full(_)) {
-                    full_idx += 1;
                 }
+                let mut piece_idx = 0usize;
+                for l in 1..self.layers.len() {
+                    if let AttnGpu::Full(ref fa) = self.layers[l].attn {
+                        {
+                            let pg = self.prefill_graphs.get(&pkey).expect("checked");
+                            let (ref g, next_hc_state) = pg.pieces[piece_idx];
+                            g.launch_on(&self.backend)?;
+                            hc_state = next_hc_state;
+                        }
+                        piece_idx += 1;
+                        let ctx = self.dense_ctx();
+                        dispatch_full_attn_core(
+                            &ctx,
+                            fa,
+                            &self.scratch,
+                            (
+                                self.scratch.pos_t.device_ptr(),
+                                self.scratch.pos_h.device_ptr(),
+                                self.scratch.pos_w.device_ptr(),
+                            ),
+                            0,
+                            b_i32,
+                            step.start_pos,
+                        )?;
+                    }
+                }
+                if let Some((g, next_hc_state)) = self
+                    .prefill_graphs
+                    .get(&pkey)
+                    .and_then(|pg| pg.final_post.as_ref())
+                {
+                    g.launch_on(&self.backend)?;
+                    hc_state = *next_hc_state;
+                }
+            } else if let Some(pkey) = piecewise_key
+                && self.prefill_graph_warmed.contains(&pkey)
+                && !self.prefill_graph_failures.is_disabled(&pkey)
+            {
+                debug_assert_eq!(self.active_ssm_bank, 0);
+                // 2nd call for this bucket: capture piecewise prefill graphs cleanly.
+                let mut capture_ok = true;
+                let mut cap_l0: Option<CapturedGraph> = None;
+                let l0_hc_in = hc_state;
+                let mut hc_after_l0 = hc_state;
+                let l0_res = match self.backend.begin_graph_capture() {
+                    Ok(()) => {
+                        let ctx = self.dense_ctx();
+                        dispatch_layer(
+                            &ctx,
+                            &self.layers[0],
+                            layer0_next_hc,
+                            &self.scratch,
+                            (b_i32, step.start_pos),
+                            None,
+                            &mut hc_state,
+                        )
+                    }
+                    Err(err) => Err(anyhow!("begin graph capture: {err}")),
+                };
+                match (l0_res, self.backend.end_graph_capture()) {
+                    (Ok(()), Ok(g)) => {
+                        g.launch_on(&self.backend)?;
+                        hc_after_l0 = hc_state;
+                        cap_l0 = Some(g);
+                    }
+                    (r, g) => {
+                        capture_ok = false;
+                        hc_state = l0_hc_in;
+                        warn!(
+                            b,
+                            capture = ?r.err(),
+                            instantiate = ?g.err(),
+                            "piecewise prefill Layer 0 graph capture failed; running eager"
+                        );
+                        let ctx = self.dense_ctx();
+                        dispatch_layer(
+                            &ctx,
+                            &self.layers[0],
+                            layer0_next_hc,
+                            &self.scratch,
+                            (b_i32, step.start_pos),
+                            None,
+                            &mut hc_state,
+                        )?;
+                    }
+                }
+                if ple_active {
+                    self.upload_engram_rows(&engram_histories)?;
+                    if let Some(ref ple) = self.ple_layer1 {
+                        let ctx = self.dense_ctx();
+                        dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
+                    }
+                }
+                let mut pieces: Vec<(CapturedGraph, HcPingPongState)> = Vec::new();
+                let mut final_post: Option<(CapturedGraph, HcPingPongState)> = None;
+                let mut prev_full: Option<usize> = None;
+                let mut seg_start = 1usize;
+                for l in 1..self.layers.len() {
+                    if let AttnGpu::Full(ref fa) = self.layers[l].attn {
+                        if capture_ok {
+                            let seg_hc_in = hc_state;
+                            let seg_res = match self.backend.begin_graph_capture() {
+                                Ok(()) => {
+                                    let ctx = self.dense_ctx();
+                                    let mut r = Ok(());
+                                    if let Some(pf) = prev_full {
+                                        let pf_next = Some(&self.layers[pf + 1].attn_hc);
+                                        r = dispatch_full_layer_post_attn(
+                                            &ctx,
+                                            &self.layers[pf],
+                                            pf_next,
+                                            &self.scratch,
+                                            None,
+                                            b_i32,
+                                            &mut hc_state,
+                                        );
+                                    }
+                                    if r.is_ok() {
+                                        for ml in seg_start..l {
+                                            let next_hc = Some(&self.layers[ml + 1].attn_hc);
+                                            r = dispatch_layer(
+                                                &ctx,
+                                                &self.layers[ml],
+                                                next_hc,
+                                                &self.scratch,
+                                                (b_i32, 0),
+                                                None,
+                                                &mut hc_state,
+                                            );
+                                            if r.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if r.is_ok() {
+                                        r = dispatch_full_layer_pre_attn(
+                                            &ctx,
+                                            &self.layers[l],
+                                            &self.scratch,
+                                            b_i32,
+                                            &mut hc_state,
+                                        );
+                                    }
+                                    r
+                                }
+                                Err(err) => Err(anyhow!("begin graph capture: {err}")),
+                            };
+                            match (seg_res, self.backend.end_graph_capture()) {
+                                (Ok(()), Ok(g)) => {
+                                    g.launch_on(&self.backend)?;
+                                    pieces.push((g, hc_state));
+                                }
+                                _ => {
+                                    capture_ok = false;
+                                    hc_state = seg_hc_in;
+                                    let ctx = self.dense_ctx();
+                                    if let Some(pf) = prev_full {
+                                        let pf_next = Some(&self.layers[pf + 1].attn_hc);
+                                        dispatch_full_layer_post_attn(
+                                            &ctx,
+                                            &self.layers[pf],
+                                            pf_next,
+                                            &self.scratch,
+                                            None,
+                                            b_i32,
+                                            &mut hc_state,
+                                        )?;
+                                    }
+                                    for ml in seg_start..l {
+                                        let next_hc = Some(&self.layers[ml + 1].attn_hc);
+                                        dispatch_layer(
+                                            &ctx,
+                                            &self.layers[ml],
+                                            next_hc,
+                                            &self.scratch,
+                                            (b_i32, step.start_pos),
+                                            None,
+                                            &mut hc_state,
+                                        )?;
+                                    }
+                                    dispatch_full_layer_pre_attn(
+                                        &ctx,
+                                        &self.layers[l],
+                                        &self.scratch,
+                                        b_i32,
+                                        &mut hc_state,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            let ctx = self.dense_ctx();
+                            if let Some(pf) = prev_full {
+                                let pf_next = Some(&self.layers[pf + 1].attn_hc);
+                                dispatch_full_layer_post_attn(
+                                    &ctx,
+                                    &self.layers[pf],
+                                    pf_next,
+                                    &self.scratch,
+                                    None,
+                                    b_i32,
+                                    &mut hc_state,
+                                )?;
+                            }
+                            for ml in seg_start..l {
+                                let next_hc = Some(&self.layers[ml + 1].attn_hc);
+                                dispatch_layer(
+                                    &ctx,
+                                    &self.layers[ml],
+                                    next_hc,
+                                    &self.scratch,
+                                    (b_i32, step.start_pos),
+                                    None,
+                                    &mut hc_state,
+                                )?;
+                            }
+                            dispatch_full_layer_pre_attn(
+                                &ctx,
+                                &self.layers[l],
+                                &self.scratch,
+                                b_i32,
+                                &mut hc_state,
+                            )?;
+                        }
+                        let ctx = self.dense_ctx();
+                        dispatch_full_attn_core(
+                            &ctx,
+                            fa,
+                            &self.scratch,
+                            (
+                                self.scratch.pos_t.device_ptr(),
+                                self.scratch.pos_h.device_ptr(),
+                                self.scratch.pos_w.device_ptr(),
+                            ),
+                            0,
+                            b_i32,
+                            step.start_pos,
+                        )?;
+                        prev_full = Some(l);
+                        seg_start = l + 1;
+                    }
+                }
+                // Trailing post-attn + any trailing linear layers after the final full-attention layer.
+                if prev_full.is_some() || seg_start < self.layers.len() {
+                    let tail_hc_in = hc_state;
+                    let run_tail = |engine: &Self, hc: &mut HcPingPongState| -> Result<()> {
+                        let ctx = engine.dense_ctx();
+                        if let Some(pf) = prev_full {
+                            let pf_next = if pf + 1 < engine.layers.len() {
+                                Some(&engine.layers[pf + 1].attn_hc)
+                            } else if fuse_into_final_hc {
+                                Some(&engine.final_hc)
+                            } else {
+                                None
+                            };
+                            dispatch_full_layer_post_attn(
+                                &ctx,
+                                &engine.layers[pf],
+                                pf_next,
+                                &engine.scratch,
+                                None,
+                                b_i32,
+                                hc,
+                            )?;
+                        }
+                        for ml in seg_start..engine.layers.len() {
+                            let next_hc = if ml + 1 < engine.layers.len() {
+                                Some(&engine.layers[ml + 1].attn_hc)
+                            } else if fuse_into_final_hc {
+                                Some(&engine.final_hc)
+                            } else {
+                                None
+                            };
+                            dispatch_layer(
+                                &ctx,
+                                &engine.layers[ml],
+                                next_hc,
+                                &engine.scratch,
+                                (b_i32, 0),
+                                None,
+                                hc,
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    if capture_ok {
+                        let tail_res = match self.backend.begin_graph_capture() {
+                            Ok(()) => run_tail(self, &mut hc_state),
+                            Err(err) => Err(anyhow!("begin graph capture: {err}")),
+                        };
+                        match (tail_res, self.backend.end_graph_capture()) {
+                            (Ok(()), Ok(g)) => {
+                                g.launch_on(&self.backend)?;
+                                final_post = Some((g, hc_state));
+                            }
+                            _ => {
+                                capture_ok = false;
+                                hc_state = tail_hc_in;
+                                run_tail(self, &mut hc_state)?;
+                            }
+                        }
+                    } else {
+                        run_tail(self, &mut hc_state)?;
+                    }
+                }
+                if capture_ok && let Some(layer0) = cap_l0 {
+                    self.prefill_graphs.insert(
+                        pkey,
+                        PiecewisePrefillGraph {
+                            layer0,
+                            hc_after_l0,
+                            pieces,
+                            final_post,
+                        },
+                    );
+                } else {
+                    self.prefill_graph_failures.record_failure(pkey);
+                }
+            } else {
+                // Eager path (also warms cuBLASLt plans on the 1st call for a piecewise bucket).
+                if let Some(pkey) = piecewise_key {
+                    self.prefill_graph_warmed.insert(pkey);
+                }
+                let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
                 dispatch_layer(
-                    layer_ctx,
-                    &self.layers[l],
-                    next_hc,
+                    &ctx,
+                    &self.layers[0],
+                    layer0_next_hc,
                     &self.scratch,
                     (b_i32, step.start_pos),
-                    self.linear_ckpt_ctx(l, self.active_ssm_bank, record_ckpts),
+                    self.linear_ckpt_ctx(0, self.active_ssm_bank, record_ckpts),
                     &mut hc_state,
                 )?;
+
+                // Overlap SSD Engram lookup + HtoD upload right before Layer 1.
+                if let Some(p) = &prefill_prof {
+                    p.edges.record(PREFILL_EV_BEFORE_PLE, stream)?;
+                }
+                if self.ssd_engram.is_some() && self.ple_layer1.is_some() {
+                    debug_assert!(!hc_state.next_norm_down_done);
+                    self.upload_engram_rows(&engram_histories)?;
+                    if let Some(ref ple) = self.ple_layer1 {
+                        let ctx = self.dense_ctx();
+                        dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
+                    }
+                }
+                if let Some(p) = &prefill_prof {
+                    p.edges.record(PREFILL_EV_AFTER_PLE, stream)?;
+                }
+
+                // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
+                let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
+                let mut full_idx = 0usize;
+                for l in 1..self.layers.len() {
+                    let next_hc = if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else if fuse_into_final_hc {
+                        Some(&self.final_hc)
+                    } else {
+                        None
+                    };
+                    let qsa_ctx;
+                    let layer_ctx = match (&self.layers[l].attn, qsa_sparse, self.wave3c.qsa.as_ref()) {
+                        (AttnGpu::Full(_), Some(sparse), Some(qsa)) => {
+                            qsa_ctx = DenseCtx {
+                                qsa: Some(qsa.layer_ctx(full_idx, sparse)),
+                                layer_prof,
+                                ..self.dense_ctx()
+                            };
+                            &qsa_ctx
+                        }
+                        _ => &ctx,
+                    };
+                    if matches!(self.layers[l].attn, AttnGpu::Full(_)) {
+                        full_idx += 1;
+                    }
+                    dispatch_layer(
+                        layer_ctx,
+                        &self.layers[l],
+                        next_hc,
+                        &self.scratch,
+                        (b_i32, step.start_pos),
+                        self.linear_ckpt_ctx(l, self.active_ssm_bank, record_ckpts),
+                        &mut hc_state,
+                    )?;
+                }
             }
             if let Some(p) = &prefill_prof {
                 p.edges.record(PREFILL_EV_AFTER_LAYERS, stream)?;
@@ -45396,7 +48379,33 @@ mod cuda_engine {
                 self.tokenizer.think_close_id(),
             );
             summary.vision_cache_hits = vision_cache_hits;
-            let (gpu_rounds, moe_hist) = self.read_turn_gpu_readback()?;
+            let (mut gpu_rounds, moe_hist) = self.read_turn_gpu_readback()?;
+            // Backfill GPU active time from exact CUDA-event / step measurements when kernels did
+            // not stamp the `%globaltimer` ring (B=1 plain, LogitsOnly, or DFlash2 draft intervals)
+            // so `gpu_active_ms` is never falsely 0.0 and DFlash2 GPU time is never misbilled to
+            // `host_gap_ms`.
+            let dflash2_ns = summary.decode_stats.dflash2_us.saturating_mul(1_000);
+            if gpu_rounds.is_empty() && summary.decode_stats.verify_us > 0 {
+                let ver_ns = summary.decode_stats.verify_us.saturating_mul(1_000);
+                gpu_rounds.push(crate::telemetry::GpuRoundStamp {
+                    tvb: 1,
+                    tve: 1 + ver_ns,
+                    tdb: if dflash2_ns > 0 { 1 } else { 0 },
+                    tde: if dflash2_ns > 0 { 1 + dflash2_ns } else { 0 },
+                    p1: 0.0,
+                    margin: 0.0,
+                    ent: 0.0,
+                    round: 0,
+                });
+            } else if dflash2_ns > 0 && gpu_rounds.iter().all(|r| r.tdb == 0 && r.tde == 0) {
+                let per_round = dflash2_ns / gpu_rounds.len().max(1) as u64;
+                if per_round > 0 {
+                    for r in &mut gpu_rounds {
+                        r.tdb = r.tvb.saturating_sub(per_round);
+                        r.tde = r.tvb;
+                    }
+                }
+            }
             let breakdown = summary.decode_stats.prefill_breakdown;
             let trace = Arc::new(crate::telemetry::TurnTrace {
                 request_id: ext.request_id.clone().unwrap_or_default(),
@@ -45906,31 +48915,18 @@ mod cuda_engine {
             // Compute next 1D text RoPE position strictly after all 3D mRoPE prompt positions.
             self.next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
 
-            let mut single_grammar = input.json_schema.as_ref().map(|schema| {
-                let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
-                    let close = self.tokenizer.think_close_id();
-                    let open_pos = input.prompt_tokens.iter().rposition(|&t| t == open);
-                    let close_pos = close.and_then(|c| input.prompt_tokens.iter().rposition(|&t| t == c));
-                    match (open_pos, close_pos) {
-                        (Some(o), Some(c)) => o > c,
-                        (Some(_), None) => true,
-                        _ => false,
-                    }
-                });
-                crate::json_grammar::JsonGrammarState::new(
-                    (**schema).clone(),
-                    start_in_think,
-                    self.tokenizer.think_close_id(),
-                )
-            });
-            let single_has_grammar = single_grammar.is_some();
+            let mut single_grammar = input
+                .json_schema
+                .as_ref()
+                .map(|schema| self.new_grammar_state(schema, ext, &input.prompt_tokens));
 
             // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
             // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
-            // Single-stream hard JSON Schema requests route through full-vocab host-masked sampling
-            // so `tok0` and every token are 100% schema-enforced before top-32 truncation.
-            let spec_active =
-                !single_has_grammar && single_stream_spec_active(mtp_active, self.dflash2.is_some());
+            // Single-stream JSON Schema uses optimistic lazy grammar verification + draft pruning
+            // so `C = 1` JSON runs full DFlash2 speculation and fast GPU sampling on the >98%
+            // happy path, falling back to `sample_masked_from_x_in_row` ONLY when an unconstrained
+            // token violates the schema (100% schema-valid with ~2x lower TTFT).
+            let spec_active = single_stream_spec_active(mtp_active, self.dflash2.is_some());
             let lookahead_planner = if spec_active && self.config.enable_json_lookahead {
                 input.json_lookahead.as_ref()
             } else {
@@ -45944,15 +48940,11 @@ mod cuda_engine {
             };
             let mut gpu_rng_step: u32 = 0;
             let use_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
-            let decode_out_mode = if single_has_grammar {
-                DecodeOutputMode::LogitsOnly
-            } else {
-                select_decode_output_mode(
-                    &input.sampling,
-                    self.kernels.supports_gpu_argmax(),
-                    use_fused_topk,
-                )
-            };
+            let decode_out_mode = select_decode_output_mode(
+                &input.sampling,
+                self.kernels.supports_gpu_argmax(),
+                use_fused_topk,
+            );
             let use_gpu_fast_sampling = decode_out_mode != DecodeOutputMode::LogitsOnly;
             let use_gpu_mtp_verify = match decode_out_mode {
                 DecodeOutputMode::GpuGreedyTop1 => {
@@ -46024,6 +49016,11 @@ mod cuda_engine {
                 _ => None,
             };
             let split_saved = checkpoint_split.is_some();
+            let ev_pf_start = self.mem_ops.create_timing_event().ok();
+            let ev_pf_end = self.mem_ops.create_timing_event().ok();
+            if let Some(ev) = ev_pf_start {
+                let _ = self.mem_ops.record_event(ev, stream);
+            }
             while start < prompt_len {
                 let end = (start + self.max_prefill_chunk)
                     .min(prompt_len)
@@ -46173,8 +49170,12 @@ mod cuda_engine {
                 start = end;
             }
             drop(engram_pause);
+            if let Some(ev) = ev_pf_end {
+                let _ = self.mem_ops.record_event(ev, stream);
+            }
 
-            prefill_breakdown.prefill_us = t_prefill.elapsed().as_micros() as u64;
+            let pf_cpu_us = t_prefill.elapsed().as_micros() as u64;
+            prefill_breakdown.prefill_us = pf_cpu_us;
             self.cur_pos = prompt_len as i32;
             let mut sampler = TokenSampler::new(input.sampling.seed);
             let mut generated_tokens: Vec<i32> = Vec::with_capacity(input.max_tokens.min(4096));
@@ -46200,14 +49201,49 @@ mod cuda_engine {
                     &generated_tokens,
                 )
             };
-            if let Some(ref mut gram) = single_grammar {
+            let tok0 = if let Some(ref mut gram) = single_grammar {
                 let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
                 let raw = self.grammar_vocab.raw_piece(tok0);
-                if !gram.advance_bytes(tok0, raw, is_eos) {
-                    warn!(token = tok0, "grammar rejected single-stream tok0");
+                if gram.advance_bytes(tok0, raw, is_eos) {
+                    tok0
+                } else {
+                    // Optimistic GPU tok0 violated the JSON schema (<2% fallback): sample a
+                    // guaranteed-legal tok0 directly from row 0 of `self.scratch.x_in`.
+                    let legal = self.sample_masked_from_x_in_row(
+                        0,
+                        gram,
+                        &mut sampler,
+                        &input.sampling,
+                        &generated_tokens,
+                    )?;
+                    let legal_eos = legal == ENDOFTEXT_ID || legal == IM_END_ID;
+                    let legal_raw = self.grammar_vocab.raw_piece(legal);
+                    if !gram.advance_bytes(legal, legal_raw, legal_eos) {
+                        warn!(token = legal, "masked fallback tok0 still rejected by grammar");
+                    }
+                    legal
                 }
+            } else {
+                tok0
+            };
+            let drain_us = t_tok0.elapsed().as_micros() as u64;
+            let gpu_pf_us = match (ev_pf_start, ev_pf_end) {
+                (Some(s), Some(e)) => self.mem_ops.event_elapsed_us(s, e),
+                _ => None,
+            };
+            if let Some(ev) = ev_pf_start {
+                self.mem_ops.destroy_event(ev);
             }
-            prefill_breakdown.tok0_us = t_tok0.elapsed().as_micros() as u64;
+            if let Some(ev) = ev_pf_end {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(gpu_us) = gpu_pf_us {
+                let extra_gpu_us = gpu_us.saturating_sub(pf_cpu_us);
+                prefill_breakdown.prefill_us = gpu_us.max(pf_cpu_us);
+                prefill_breakdown.tok0_us = drain_us.saturating_sub(extra_gpu_us);
+            } else {
+                prefill_breakdown.tok0_us = drain_us;
+            }
             let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
             if input.max_tokens == 0 {
@@ -46352,7 +49388,7 @@ mod cuda_engine {
                         self.cur_pos += 1;
                         self.next_rope_pos += 1;
 
-                        let next_tok = if use_gpu_fast_sampling {
+                        let raw_next_tok = if use_gpu_fast_sampling {
                             let out_ptr = self.scratch.argmax_out_ids.device_ptr();
                             self.sync_and_read_i32_ids(out_ptr, 1)?[0]
                         } else {
@@ -46365,6 +49401,25 @@ mod cuda_engine {
                                 &input.sampling,
                                 &generated_tokens,
                             )
+                        };
+                        let next_tok = if use_gpu_fast_sampling
+                            && let Some(ref mut gram) = single_grammar
+                        {
+                            let is_eos = raw_next_tok == ENDOFTEXT_ID || raw_next_tok == IM_END_ID;
+                            let raw = self.grammar_vocab.raw_piece(raw_next_tok);
+                            if gram.allows_bytes(raw_next_tok, raw, is_eos) {
+                                raw_next_tok
+                            } else {
+                                self.sample_masked_from_x_in_row(
+                                    0,
+                                    gram,
+                                    &mut sampler,
+                                    &input.sampling,
+                                    &generated_tokens,
+                                )?
+                            }
+                        } else {
+                            raw_next_tok
                         };
                         let step_us = t_step.elapsed().as_micros() as u64;
                         decode_stats.engram_us += engram_us;
@@ -46495,6 +49550,42 @@ mod cuda_engine {
                             .config
                             .max_seq_len
                             .saturating_sub(self.cur_pos as usize);
+                        // Prune speculative drafts against active single-stream JSON grammar (including
+                        // drafts that transition out of `</think>` into JSON) so verify rows are never
+                        // wasted on schema-illegal draft suffixes and every accepted draft is valid.
+                        if let Some(ref gram) = single_grammar {
+                            let valid_prefix = crate::json_grammar::prune_drafts_against_grammar(
+                                gram,
+                                &self.grammar_vocab,
+                                &draft_toks,
+                                &[ENDOFTEXT_ID, IM_END_ID],
+                            );
+                            if valid_prefix < draft_toks.len() {
+                                draft_toks.truncate(valid_prefix);
+                                draft_dists.truncate(valid_prefix);
+                            }
+                            if draft_toks.is_empty()
+                                && let Some(forced) = gram.deterministic_forced_text()
+                            {
+                                let ftoks = self.tokenizer.tokenize_segment(&forced, false);
+                                let take = crate::json_grammar::prune_drafts_against_grammar(
+                                    gram,
+                                    &self.grammar_vocab,
+                                    &ftoks,
+                                    &[ENDOFTEXT_ID, IM_END_ID],
+                                )
+                                .min(MAX_VERIFY_DRAFTS);
+                                if take > 0 {
+                                    draft_toks.extend_from_slice(&ftoks[..take]);
+                                    draft_dists = draft_toks
+                                        .iter()
+                                        .map(|&t| TokenDistribution {
+                                            entries: vec![(t, 1.0)],
+                                        })
+                                        .collect();
+                                }
+                            }
+                        }
                         let k = draft_toks
                             .len()
                             .min(MAX_VERIFY_DRAFTS)
@@ -46542,9 +49633,33 @@ mod cuda_engine {
                             decode_stats.verify_us += step_us.saturating_sub(engram_us);
                             decode_stats.record_verify_batch(1);
                             decode_stats.decode_rounds += 1;
+                            let next_tok = if let Some(ref mut gram) = single_grammar {
+                                let is_eos = next_tok == ENDOFTEXT_ID || next_tok == IM_END_ID;
+                                let raw = self.grammar_vocab.raw_piece(next_tok);
+                                if gram.allows_bytes(next_tok, raw, is_eos) {
+                                    next_tok
+                                } else {
+                                    self.sample_masked_from_x_in_row(
+                                        0,
+                                        gram,
+                                        &mut sampler,
+                                        &input.sampling,
+                                        &generated_tokens,
+                                    )?
+                                }
+                            } else {
+                                next_tok
+                            };
                             if next_tok == ENDOFTEXT_ID || next_tok == IM_END_ID {
                                 finish_reason = "stop";
                             } else {
+                                let next_tok = self.single_stream_think(&generated_tokens, next_tok);
+                                if let Some(ref mut gram) = single_grammar {
+                                    let raw = self.grammar_vocab.raw_piece(next_tok);
+                                    if !gram.advance_bytes(next_tok, raw, false) {
+                                        warn!(token = next_tok, "grammar rejected single-stream k==0 token");
+                                    }
+                                }
                                 decode_stats.total_emitted += 1;
                                 generated_tokens.push(next_tok);
                                 if !on_token(next_tok) {
@@ -46650,6 +49765,15 @@ mod cuda_engine {
                                 num_accepted.saturating_sub(1)
                             };
                             for &d_tok in &accepted_ids[..drafts_matched] {
+                                if let Some(ref mut gram) = single_grammar {
+                                    let is_eos = d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID;
+                                    let raw = self.grammar_vocab.raw_piece(d_tok);
+                                    if !gram.advance_bytes(d_tok, raw, is_eos) {
+                                        mtp_drafts += 1;
+                                        rejected_corr = Some(d_tok);
+                                        break;
+                                    }
+                                }
                                 mtp_drafts += 1;
                                 mtp_accepted += 1;
                                 accepted += 1;
@@ -46674,7 +49798,7 @@ mod cuda_engine {
                                     break;
                                 }
                             }
-                            if !stopped_early {
+                            if !stopped_early && rejected_corr.is_none() {
                                 if all_accepted {
                                     gpu_bonus = Some(accepted_ids[k]);
                                 } else {
@@ -46708,6 +49832,14 @@ mod cuda_engine {
                                 };
 
                                 if accept {
+                                    if let Some(ref mut gram) = single_grammar {
+                                        let is_eos = d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID;
+                                        let raw = self.grammar_vocab.raw_piece(d_tok);
+                                        if !gram.advance_bytes(d_tok, raw, is_eos) {
+                                            rejected_corr = Some(d_tok);
+                                            break;
+                                        }
+                                    }
                                     mtp_accepted += 1;
                                     accepted += 1;
                                     if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
@@ -46741,6 +49873,7 @@ mod cuda_engine {
                             }
                         }
 
+                        let round_had_dflash2 = self.dflash2_pacing.round_pending.is_some();
                         host_rounds.push(host_round_rec(
                             turn_start,
                             t_round_start,
@@ -46748,7 +49881,7 @@ mod cuda_engine {
                             verify_b,
                             k,
                             accepted,
-                            !round_had_mtp_drafts,
+                            !round_had_mtp_drafts && !round_had_dflash2,
                         ));
                         if let Some(dflash2_rows) = self.dflash2_pacing.round_pending.take() {
                             let pacing = &mut self.dflash2_pacing;
@@ -46767,7 +49900,24 @@ mod cuda_engine {
                         let old_pos = self.cur_pos;
                         let old_rope = self.next_rope_pos;
 
-                        if let Some(corr) = rejected_corr {
+                        if let Some(raw_corr) = rejected_corr {
+                            let corr = if let Some(ref mut gram) = single_grammar {
+                                let is_eos = raw_corr == ENDOFTEXT_ID || raw_corr == IM_END_ID;
+                                let raw = self.grammar_vocab.raw_piece(raw_corr);
+                                if gram.allows_bytes(raw_corr, raw, is_eos) {
+                                    raw_corr
+                                } else {
+                                    self.sample_masked_from_x_in_row(
+                                        accepted,
+                                        gram,
+                                        &mut sampler,
+                                        &input.sampling,
+                                        &generated_tokens,
+                                    )?
+                                }
+                            } else {
+                                raw_corr
+                            };
                             if corr == ENDOFTEXT_ID || corr == IM_END_ID {
                                 decode_stats.decode_rounds += 1;
                                 decode_stats.total_emitted += emitted_this_round;
@@ -46775,6 +49925,10 @@ mod cuda_engine {
                                 break;
                             }
                             let corr = self.single_stream_think(&generated_tokens, corr);
+                            if let Some(ref mut gram) = single_grammar {
+                                let raw = self.grammar_vocab.raw_piece(corr);
+                                let _ = gram.advance_bytes(corr, raw, false);
+                            }
                             emitted_this_round += 1;
                             generated_tokens.push(corr);
                             if let Some(ref mut dec) = lookahead_dec {
@@ -46933,12 +50087,29 @@ mod cuda_engine {
                                 );
                                 self.active_ssm_bank = trans.next_bank;
                             }
-                            let bonus = if let Some(b_tok) = gpu_bonus {
+                            let raw_bonus = if let Some(b_tok) = gpu_bonus {
                                 b_tok
                             } else {
                                 let bonus_row =
                                     &self.host_logits[k * VOCAB_SIZE..(k + 1) * VOCAB_SIZE];
                                 sampler.sample(bonus_row, &input.sampling, &generated_tokens)
+                            };
+                            let bonus = if let Some(ref mut gram) = single_grammar {
+                                let is_eos = raw_bonus == ENDOFTEXT_ID || raw_bonus == IM_END_ID;
+                                let raw = self.grammar_vocab.raw_piece(raw_bonus);
+                                if gram.allows_bytes(raw_bonus, raw, is_eos) {
+                                    raw_bonus
+                                } else {
+                                    self.sample_masked_from_x_in_row(
+                                        k,
+                                        gram,
+                                        &mut sampler,
+                                        &input.sampling,
+                                        &generated_tokens,
+                                    )?
+                                }
+                            } else {
+                                raw_bonus
                             };
                             full_history.extend_from_slice(verify_tokens);
                             suffix_matcher.push_slice(verify_tokens);
@@ -46957,6 +50128,10 @@ mod cuda_engine {
                                 break;
                             }
                             let bonus = self.single_stream_think(&generated_tokens, bonus);
+                            if let Some(ref mut gram) = single_grammar {
+                                let raw = self.grammar_vocab.raw_piece(bonus);
+                                let _ = gram.advance_bytes(bonus, raw, false);
+                            }
                             emitted_this_round += 1;
                             decode_stats.decode_rounds += 1;
                             decode_stats.total_emitted += emitted_this_round;
@@ -48966,20 +52141,31 @@ mod cuda_engine {
             count: usize,
             seq_end: usize,
         ) -> Result<()> {
+            self.dflash2_ingest_forward_at_tap_row(start_pos, count, seq_end, 0)
+        }
+
+        fn dflash2_ingest_forward_at_tap_row(
+            &mut self,
+            start_pos: usize,
+            count: usize,
+            seq_end: usize,
+            tap_base_row: usize,
+        ) -> Result<()> {
             let _nvtx = crate::nvtx::range(c"ring_ingest");
             let Some(range) = dflash2_ingest_range(start_pos, count, seq_end, DFLASH2_SLIDING_WINDOW)
             else {
                 return Ok(());
             };
+            let tap_row_offset = range.row_offset + tap_base_row;
             let ctx_start_ptr = match self.dflash2_engine_launch() {
                 Some((_, d)) => {
-                    check_dflash2_ingest_rows(d, range.row_offset, range.count)?;
+                    check_dflash2_ingest_rows(d, tap_row_offset, range.count)?;
                     d.ctrl_ptr(DFLASH2_CTRL_CTX_START_BYTE_OFF)
                 }
                 None => return Ok(()),
             };
             let ctx_start = [range.start_pos as i32];
-            if dflash2_ingest_is_decode_shape(range.row_offset, range.count) {
+            if tap_base_row == 0 && dflash2_ingest_is_decode_shape(range.row_offset, range.count) {
                 self.upload_dflash2_ctrl_pinned(PINNED_DFLASH2_CTX_START_OFF, ctx_start_ptr, &ctx_start)?;
             } else {
                 // Pageable source: the driver stages it before returning, so back-to-back
@@ -48990,12 +52176,14 @@ mod cuda_engine {
                     self.backend.raw_stream(),
                 )?;
             }
-            let use_graph = should_use_dflash2_ingest_graph(
-                self.use_cuda_graphs,
-                self.dflash2_ingest_graph,
-                range.row_offset,
-                range.count,
-            ) && self.ensure_dflash2_ingest_graph(range.count);
+            let use_graph = tap_base_row == 0
+                && should_use_dflash2_ingest_graph(
+                    self.use_cuda_graphs,
+                    self.dflash2_ingest_graph,
+                    range.row_offset,
+                    range.count,
+                )
+                && self.ensure_dflash2_ingest_graph(range.count);
             let graph = dflash2_ingest_graph_slot(use_graph, range.count).and_then(|slot| {
                 self.dflash2
                     .as_ref()
@@ -49005,7 +52193,7 @@ mod cuda_engine {
                 Some(graph) => graph.launch_on(&self.backend)?,
                 None => {
                     if let Some((dl, d)) = self.dflash2_engine_launch() {
-                        emit_dflash2_ingest_kernels(&dl, d, range.row_offset, range.count)?;
+                        emit_dflash2_ingest_kernels(&dl, d, tap_row_offset, range.count)?;
                     }
                 }
             }
@@ -49457,7 +52645,10 @@ mod cuda_engine {
                 .dflash2
                 .as_ref()
                 .is_some_and(|d| dflash2_ring_ready(d, self.cur_pos));
-            if !ready || !plan_ctx.use_gpu_mtp_verify {
+            // Allow DFlash2 block drafting on BOTH GPU-verify AND host-penalized LogitsOnly paths
+            // (eliminating the silent -35.8% MTP fallback when penalties/logit_bias are set on C=1).
+            let can_dflash2_draft = ready && (plan_ctx.use_gpu_mtp_verify || self.can_use_fused_nvfp4_lmhead_topk());
+            if !can_dflash2_draft {
                 return Ok(None);
             }
             let tok_ref = Arc::clone(&self.tokenizer);
@@ -49475,7 +52666,7 @@ mod cuda_engine {
                     .len();
             let round = select_dflash2_round_v17(
                 ready,
-                plan_ctx.use_gpu_mtp_verify,
+                can_dflash2_draft,
                 deterministic,
                 plan.grammar_count.min(deterministic),
             );
@@ -49498,7 +52689,7 @@ mod cuda_engine {
             *gpu_rng_step = gpu_rng_step.wrapping_add(1);
             let use_shortlist = self.dflash2_use_shortlist(plan_ctx.use_mtp_shortlist)
                 && self.dflash2_pacing.shortlist.use_shortlist();
-            let draft_len = select_adaptive_dflash2_draft_len(
+            let base_draft_len = select_adaptive_dflash2_draft_len(
                 &self.dflash2_pacing.adaptive,
                 self.adaptive_b,
                 self.dflash2.as_ref().map_or(0, |d| d.draft_len),
@@ -49506,6 +52697,7 @@ mod cuda_engine {
                 self.dflash2_pacing.think_open_at_start,
                 adaptive_think_shrink_ema(self.sm_grid.sm_count),
             );
+            let draft_len = dflash2_effective_draft_len(base_draft_len, plan_ctx.use_gpu_mtp_verify);
             let drafts = self.dflash2_draft(
                 plan_ctx.cur_tok,
                 plan_ctx.max_total_drafts,
@@ -49542,19 +52734,87 @@ mod cuda_engine {
             self.dflash2_pacing.round_pending = Some(hybrid.dirac_from);
             // A Dirac row whose token equals DFlash2's sample still needs its `p = 1.0` staged.
             let pm_mask = hybrid_point_mass_mask(&hybrid);
-            if pm_mask != 0 || hybrid.drafts != drafts {
+            if plan_ctx.use_gpu_mtp_verify && (pm_mask != 0 || hybrid.drafts != drafts) {
                 let is_stochastic = plan_ctx.out_mode == DecodeOutputMode::GpuStochasticTop32;
                 self.sync_draft_overrides_to_dev(&drafts, &hybrid.drafts, pm_mask, is_stochastic)?;
             }
-            // GPU verify reads `draft_topk_*` written by the selector (and the Dirac overrides
-            // above); these host-side point masses are never consulted on this path.
-            let dists = hybrid
-                .drafts
-                .iter()
-                .map(|&tok| TokenDistribution {
-                    entries: vec![(tok, 1.0)],
-                })
-                .collect();
+            // When host-side penalized verification runs (`!use_gpu_mtp_verify`) with stochastic
+            // sampling (`temperature > 0`), read back the tiny `dirac_from * 260`-byte GPU draft
+            // top-32 distributions so lossless host rejection sampling uses the exact `q_draft`.
+            // Greedy host verification compares argmax directly and skips the extra sync.
+            let dists: Vec<TokenDistribution> = if dflash2_needs_host_draft_dists(
+                plan_ctx.use_gpu_mtp_verify,
+                plan_ctx.sampling.temperature,
+                hybrid.dirac_from,
+            ) {
+                let n = hybrid.dirac_from.min(hybrid.drafts.len());
+                let ids_bytes = n * LMHEAD_TOPK_MAX_K * 4;
+                let probs_bytes = n * LMHEAD_TOPK_MAX_K * 4;
+                let lens_bytes = n * 4;
+                let mut raw_ids = vec![0u8; ids_bytes];
+                let mut raw_probs = vec![0u8; probs_bytes];
+                let mut raw_lens = vec![0u8; lens_bytes];
+                let stream = self.backend.raw_stream();
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut raw_ids,
+                    self.scratch.draft_topk_ids.device_ptr(),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut raw_probs,
+                    self.scratch.draft_topk_probs.device_ptr(),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut raw_lens,
+                    self.scratch.draft_topk_lens.device_ptr(),
+                    stream,
+                )?;
+                self.backend.synchronize()?;
+                let ids_i32: Vec<i32> = raw_ids
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let probs_f32: Vec<f32> = raw_probs
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let lens_i32: Vec<i32> = raw_lens
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let mut out = Vec::with_capacity(hybrid.drafts.len());
+                for r in 0..n {
+                    let len = (lens_i32[r].max(0) as usize).min(LMHEAD_TOPK_MAX_K);
+                    let base = r * LMHEAD_TOPK_MAX_K;
+                    let entries: Vec<(i32, f32)> = (0..len)
+                        .map(|j| (ids_i32[base + j], probs_f32[base + j]))
+                        .collect();
+                    if entries.is_empty() {
+                        out.push(TokenDistribution {
+                            entries: vec![(hybrid.drafts[r], 1.0)],
+                        });
+                    } else {
+                        out.push(TokenDistribution { entries });
+                    }
+                }
+                for &tok in &hybrid.drafts[n..] {
+                    out.push(TokenDistribution {
+                        entries: vec![(tok, 1.0)],
+                    });
+                }
+                out
+            } else {
+                // GPU verify reads `draft_topk_*` written by the selector (and the Dirac overrides
+                // above); these host-side point masses are never consulted on this path.
+                hybrid
+                    .drafts
+                    .iter()
+                    .map(|&tok| TokenDistribution {
+                        entries: vec![(tok, 1.0)],
+                    })
+                    .collect()
+            };
             Ok(Some((hybrid.drafts, dists, false)))
         }
 
@@ -51534,6 +54794,7 @@ mod tests {
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             seed: 42,
+            ..SamplingParams::default()
         };
         assert!(can_use_gpu_stochastic_sampling(&greedy, true));
         assert!(!can_use_gpu_stochastic_sampling(&greedy, false));
@@ -51543,10 +54804,11 @@ mod tests {
             temperature: 0.2,
             top_k: 0,
             top_p: 0.9,
-            min_p: 0.05,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             seed: 0x1122_3344_5566_7788,
+            ..SamplingParams::default()
         };
         assert!(can_use_gpu_stochastic_sampling(&t02_no_topk, true));
 
@@ -51591,7 +54853,11 @@ mod tests {
         assert_eq!(sf_g, [0.0, 1.0, 0.0]);
         assert_eq!(ru_g, [2, 1, 7, 1]);
 
-        let (sf_s, ru_s) = pack_gpu_sample_ctrl(&t02_no_topk, 0x1122_3344_5566_7788, 19);
+        let t02_pack = SamplingParams {
+            min_p: 0.05,
+            ..t02_no_topk.clone()
+        };
+        let (sf_s, ru_s) = pack_gpu_sample_ctrl(&t02_pack, 0x1122_3344_5566_7788, 19);
         assert!((sf_s[0] - 5.0).abs() < 1e-5);
         assert!((sf_s[1] - 0.9).abs() < 1e-6);
         assert!((sf_s[2] - 0.05).abs() < 1e-6);
@@ -52488,7 +55754,8 @@ mod tests {
                 "mtp {b}"
             );
         }
-        assert_eq!(plan.len(), 2 + 3 * MAX_DECODE_BATCH);
+        // 2 (StateBankUpload + CublasLtPlans) + 3 * MAX_DECODE_BATCH + 1 (VitPlans) + 5 (ConcurrentBucket).
+        assert_eq!(plan.len(), 2 + 3 * MAX_DECODE_BATCH + 6);
         // Greedy B=1/B=4 follow the critical prefix before the long tail.
         assert_eq!(&plan[4..6], &[GreedyGraph(1), GreedyGraph(4)]);
     }
@@ -53260,6 +56527,9 @@ mod tests {
                     .done
                     .push((id, res.map_err(|e| format!("{e:#}"))));
             }),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: true,
         }
     }
 
@@ -54108,13 +57378,11 @@ mod tests {
 
     #[test]
     fn wave3b_concurrent_graph_buckets_cover_c1_to_c64_and_recapture_on_slot_change() {
-        assert_eq!(concurrent_graph_bucket(0, true, true), None);
+        assert_eq!(concurrent_decode_graph_bucket(0, 8, 64), None);
         for c in 1..=64 {
-            assert_eq!(concurrent_graph_bucket(c, true, true), Some(c));
+            assert!(concurrent_decode_graph_bucket(c, 8, 64).is_some_and(|b| b >= c && b <= 64));
         }
-        assert_eq!(concurrent_graph_bucket(65, true, true), None);
-        assert_eq!(concurrent_graph_bucket(8, false, true), None);
-        assert_eq!(concurrent_graph_bucket(8, true, false), None);
+        assert_eq!(concurrent_decode_graph_bucket(65, 8, 64), None);
         // Per-row PLE conv pointers are kernel arguments, so a remapped batch needs a new graph.
         assert!(concurrent_graph_reusable(&[1, 2], &[1, 2], false));
         assert!(!concurrent_graph_reusable(&[1, 2], &[2, 1], false));
@@ -57715,8 +60983,9 @@ mod tests {
         assert!(full > 32 * 40 * mib, "32 rings + 32 alt SSM banks");
         // `K = 12` verify rows (Wave 3C) grow the conv / replay history past 2 GiB.
         assert!(full < 2 * gib + gib / 4, "32-slot spec pool stays under 2.25 GiB, got {full}");
-        // Capped at 32 speculative slots.
-        assert_eq!(concurrent_spec_pool_bytes(64, vocab), full);
+        // Capped at MAX_CONCURRENT_SPEC_SLOTS (64) speculative slots.
+        let full64 = concurrent_spec_pool_bytes(64, vocab);
+        assert_eq!(concurrent_spec_pool_bytes(128, vocab), full64);
         assert_eq!(concurrent_spec_pool_bytes(0, vocab), 0);
 
         let fp8 = KvCacheDType::FP8E4M3;
@@ -58053,11 +61322,16 @@ mod tests {
             ..SamplingParams::default()
         };
         let (max_seq, max_rows) = (4096, 2048);
+        let all_admitted =
+            |spec: Option<usize>, max_seq: usize, max_rows: usize, rows: &[ConcurrentSpecRowView<'_>], k: usize| {
+                let p = partition_concurrent_spec_slots(spec, max_seq, max_rows, rows, k, false);
+                !rows.is_empty() && p.plain_vetoes.is_empty() && p.spec_indices.len() == rows.len()
+            };
         let ok = |spec: Option<usize>, rows: &[ConcurrentSpecRowView<'_>]| {
-            can_run_concurrent_spec(spec, max_seq, max_rows, rows, CONCURRENT_SPEC_K)
+            all_admitted(spec, max_seq, max_rows, rows, CONCURRENT_SPEC_K)
         };
 
-        // `C = 2..=32` greedy and `T = 0.2` rows with fresh rings are admitted.
+        // `C = 1..=32` greedy and `T = 0.2` rows with fresh rings are admitted.
         let two = [wave1b2b_row(0, 100, &greedy), wave1b2b_row(1, 300, &t02)];
         assert!(ok(Some(32), &two));
         let full: Vec<_> = (0..32).map(|s| wave1b2b_row(s, 50 + s, &t02)).collect();
@@ -58065,16 +61339,16 @@ mod tests {
 
         // Disabled (no pool, `QWEN4_CONCURRENT_SPEC=0`, or no DFlash2): never.
         assert!(!ok(None, &two));
-        // `C = 1` stays on the non-speculative step; `C > spec_slots` too.
-        assert!(!ok(Some(32), &two[..1]));
+        // `C = 1` is admitted under per-slot speculation; `C = 0` and `C > spec_slots` are rejected.
+        assert!(ok(Some(32), &two[..1]));
         assert!(!ok(Some(32), &[]));
         let three: Vec<_> = (0..3).map(|s| wave1b2b_row(s, 64, &greedy)).collect();
         assert!(!ok(Some(2), &three));
         // A slot outside the speculative pool has no ring / alt bank.
         assert!(!ok(Some(4), &[wave1b2b_row(0, 64, &greedy), wave1b2b_row(4, 64, &greedy)]));
         // `B = C * 8` must fit the scratch rows.
-        assert!(!can_run_concurrent_spec(Some(32), max_seq, 15, &two, CONCURRENT_SPEC_K));
-        assert!(can_run_concurrent_spec(Some(32), max_seq, 16, &two, CONCURRENT_SPEC_K));
+        assert!(!all_admitted(Some(32), max_seq, 15, &two, CONCURRENT_SPEC_K));
+        assert!(all_admitted(Some(32), max_seq, 16, &two, CONCURRENT_SPEC_K));
 
         // Ring coverage: stale end, or a partial window past 2,048 positions.
         let mut stale = wave1b2b_row(1, 300, &greedy);
@@ -58090,11 +61364,11 @@ mod tests {
         // Exact penalty sampling stays on the host sampler.
         let rep = SamplingParams {
             repetition_penalty: 1.1,
-            ..t02
+            ..t02.clone()
         };
         let pres = SamplingParams {
             presence_penalty: 0.5,
-            ..t02
+            ..t02.clone()
         };
         assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &rep)]));
         assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &pres)]));
@@ -58102,7 +61376,7 @@ mod tests {
         let wide = SamplingParams {
             temperature: 1.0,
             top_k: 64,
-            ..t02
+            ..t02.clone()
         };
         assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &wide)]));
 
@@ -59305,13 +62579,17 @@ mod tests {
         // Admission with K = 12 needs 12 reserved KV rows and `pos + 12 < max_seq_len`.
         let mut row = wave1b2b_row(0, 100, &greedy);
         let two = [row, wave1b2b_row(1, 100, &greedy)];
-        assert!(can_run_concurrent_spec(Some(32), 4096, 1024, &two, CONCURRENT_SPEC_K));
-        assert!(!can_run_concurrent_spec(Some(32), 4096, 1024, &two, CONCURRENT_SPEC_MAX_K));
+        let all_ok = |max_seq, max_rows, rows: &[ConcurrentSpecRowView<'_>], k| {
+            let p = partition_concurrent_spec_slots(Some(32), max_seq, max_rows, rows, k, false);
+            p.plain_vetoes.is_empty() && p.spec_indices.len() == rows.len()
+        };
+        assert!(all_ok(4096, 1024, &two, CONCURRENT_SPEC_K));
+        assert!(!all_ok(4096, 1024, &two, CONCURRENT_SPEC_MAX_K));
         row.reserved_kv_rows = 99 + CONCURRENT_SPEC_MAX_K;
         let wide = [row, ConcurrentSpecRowView { reserved_kv_rows: 99 + CONCURRENT_SPEC_MAX_K, ..two[1] }];
-        assert!(can_run_concurrent_spec(Some(32), 4096, 1024, &wide, CONCURRENT_SPEC_MAX_K));
-        assert!(!can_run_concurrent_spec(Some(32), 111, 1024, &wide, CONCURRENT_SPEC_MAX_K));
-        assert!(!can_run_concurrent_spec(Some(32), 4096, 23, &wide, CONCURRENT_SPEC_MAX_K));
+        assert!(all_ok(4096, 1024, &wide, CONCURRENT_SPEC_MAX_K));
+        assert!(!all_ok(111, 1024, &wide, CONCURRENT_SPEC_MAX_K));
+        assert!(!all_ok(4096, 23, &wide, CONCURRENT_SPEC_MAX_K));
 
         // Verify rows of K = 12: `[anchor, 11 drafts]` per slot.
         let drafts: Vec<i32> = (1..=22).collect();
@@ -62776,7 +66054,6 @@ mod tests {
         };
         for p in &penalized {
             let views = vec![view(0, &greedy), view(1, p), view(2, &greedy)];
-            assert!(!can_run_concurrent_spec(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K), "{p:?}");
             for partial in [false, true] {
                 let part = partition_concurrent_spec_slots(Some(32), 65536, 384, &views, CONCURRENT_SPEC_K, partial);
                 assert_eq!(part.spec_indices, vec![0, 2], "{p:?}");
@@ -63267,6 +66544,9 @@ mod tests {
             ext: generic_ok.clone(),
             on_token: Box::new(|_, _| true),
             on_done: Box::new(|_| {}),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: false,
         };
         assert_eq!(
             concurrent_job_priority(&generic_job),
@@ -63387,19 +66667,40 @@ mod tests {
             ext: GenerateRequestExt::default(),
             on_token: Box::new(|_, _| true),
             on_done: Box::new(|_| {}),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: false,
         };
         let mut q = std::collections::VecDeque::from([mk_job(1, 3500), mk_job(2, 48)]);
         let mut waited = std::collections::HashMap::new();
         waited.insert(1u64, 0.0);
         waited.insert(2u64, 100.0);
         // At now=500ms, huge job #1 waited only 500ms < 1500ms, so short job #2 goes first.
-        let picked = take_next_concurrent_job_fair(&mut q, 256, &waited, 500.0, |_| true).expect("job");
+        let picked = take_next_concurrent_job_srpt_lpm(
+            &mut q,
+            256,
+            &waited,
+            500.0,
+            LpmCoalesceState::default(),
+            |_| 0,
+            |_| true,
+        )
+        .expect("job");
         assert_eq!(picked.job_id, 2);
 
         // At now=2000ms, huge job #1 waited 2000ms >= 1500ms, so aging promotes it ahead of short job #3.
         q.push_back(mk_job(3, 48));
         waited.insert(3u64, 1900.0);
-        let picked_aged = take_next_concurrent_job_fair(&mut q, 256, &waited, 2000.0, |_| true).expect("job");
+        let picked_aged = take_next_concurrent_job_srpt_lpm(
+            &mut q,
+            256,
+            &waited,
+            2000.0,
+            LpmCoalesceState::default(),
+            |_| 0,
+            |_| true,
+        )
+        .expect("job");
         assert_eq!(picked_aged.job_id, 1);
     }
 
@@ -63910,6 +67211,9 @@ mod tests {
                     assert!(res.is_ok(), "job {job_id} failed: {res:?}");
                     done.lock().unwrap().push(job_id);
                 }),
+                stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                enqueued_at: std::time::Instant::now(),
+                needs_worker_detok: false,
             }
         };
 
@@ -64123,6 +67427,9 @@ mod tests {
                     assert!(res.is_ok(), "job {job_id} failed: {res:?}");
                     done.lock().unwrap().push(job_id);
                 }),
+                stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                enqueued_at: std::time::Instant::now(),
+                needs_worker_detok: false,
             }
         };
 
@@ -65176,14 +68483,14 @@ mod tests {
                         spec_indices: vec![0, 1, 2, 3],
                         plain_vetoes: Vec::new(),
                     },
-                    // Tick B: 2 eligible, 1 LowAcceptance, 1 hard plain veto (RingCoverage).
+                    // Tick B: 2 eligible, 1 LowAcceptance, 1 true memory-bounds hard veto (SeqLimit).
                     // Must run ONE unified plain pass over all 4 slots (split_ticks == 0)
                     // without flipping last_tick_was_spec to false.
                     2 => ConcurrentSpecPartition {
                         spec_indices: vec![0, 1],
                         plain_vetoes: vec![
                             (2, SpecRowVeto::LowAcceptance),
-                            (3, SpecRowVeto::RingCoverage),
+                            (3, SpecRowVeto::SeqLimit),
                         ],
                     },
                     // Tick C: hard veto clears; 2/4 eligible (50%, inside 40%-60% stay band).
@@ -65572,7 +68879,7 @@ mod tests {
                 }
                 for (i, r) in rows.iter().enumerate() {
                     if i == 3 && hard_veto_now {
-                        part.plain_vetoes.push((i, SpecRowVeto::RingCoverage));
+                        part.plain_vetoes.push((i, SpecRowVeto::SeqLimit));
                         continue;
                     }
                     let allow = ecu_slot_allow_spec(
@@ -66676,5 +69983,882 @@ mod tests {
             )
             .expect("run-A slot 1 must also exist");
         assert_eq!(hit_a2.header().prompt_token_len, 24);
+    }
+
+    #[test]
+    fn tdd_w4a4_uma_gb10_covers_b9_to_b15_without_w4a16_cliff() {
+        let min_b = resolve_w4a4_prefill_min_b_for_hw(None, true, 48, true);
+        assert!(
+            min_b <= 9,
+            "GB10 UMA W4A4 MoE threshold must cover B=9..=15 (where select_moe_decode_path enters GroupedPrefill), got {min_b}"
+        );
+        for b in 9..=15 {
+            assert!(
+                should_use_w4a4_prefill_moe(b, min_b, true),
+                "B={b} on GB10 UMA must route to W4A4 MoE instead of falling back to W4A16 software dequant"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_batched_lmhead_never_runs_unmasked_when_grammar_active() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. Call site must use `should_use_batched_lmhead_concurrent` (which forbids GPU
+        //    batched lm_head whenever `gpu_mask.is_some()` and `V31_LMHEAD_MASKED` is absent).
+        let call_start = src
+            .find("let lm_head_128x4 =")
+            .expect("decode_concurrent_step lm_head_128x4");
+        let call_body = &src[call_start..call_start + 700];
+        assert!(
+            call_body.contains("should_use_batched_lmhead_concurrent("),
+            "decode_concurrent_step must delegate to should_use_batched_lmhead_concurrent to avoid boolean precedence drop of grammar masks"
+        );
+        // 2. `launch_batched_lmhead_stage1_v25_masked` must return Ok(None) (not fall through to
+        //    unmasked V30/V29/V27 or dense logits) when `vocab_mask.is_some()` and V31 masked is absent.
+        let fn_start = src
+            .find("fn launch_batched_lmhead_stage1_v25_masked(")
+            .expect("launch_batched_lmhead_stage1_v25_masked");
+        let fn_body = &src[fn_start..fn_start + 1500];
+        assert!(
+            fn_body.contains("vocab_mask.is_some()") && fn_body.contains("V31_LMHEAD_MASKED"),
+            "launch_batched_lmhead_stage1_v25_masked must fail closed to Ok(None) when vocab_mask is Some without V31_LMHEAD_MASKED"
+        );
+    }
+
+    #[test]
+    fn tdd_single_stream_k0_tail_enforces_thinking_budget() {
+        let src = include_str!("gpu_engine.rs");
+        let k0_start = src
+            .find("if k == 0 {\n                            full_history.push(cur_tok);")
+            .expect("single-stream k == 0 branch");
+        let k0_end = k0_start + src[k0_start..].find("let t_round_start = Instant::now();").expect("end of k == 0");
+        let k0_body = &src[k0_start..k0_end];
+        assert!(
+            k0_body.contains("self.single_stream_think("),
+            "single-stream k == 0 speculative tail must enforce thinking budget via self.single_stream_think"
+        );
+    }
+
+    #[test]
+    fn tdd_cuda_graph_capture_failure_is_per_key_not_global_kill_switch() {
+        let src = include_str!("gpu_engine.rs");
+        let fn_start = src
+            .find("fn dispatch_decode_batch_graph(")
+            .expect("dispatch_decode_batch_graph");
+        let fn_end = fn_start + src[fn_start..].find("fn dispatch_eager_decode_output_tail(").expect("end");
+        let fn_body = &src[fn_start..fn_end];
+        assert!(
+            !fn_body.contains("self.use_cuda_graphs = false"),
+            "single decode graph capture failure must never flip global self.use_cuda_graphs = false"
+        );
+        // `lm_head` must be included in CublasLtPlans prewarm.
+        let prewarm_start = src
+            .find("macro_rules! push_unique_nvfp4!")
+            .expect("cublaslt prewarm");
+        let prewarm_body = &src[prewarm_start..prewarm_start + 2200];
+        assert!(
+            prewarm_body.contains("push_unique_nvfp4!(&self.lm_head)"),
+            "CublasLtPlans prewarm must include self.lm_head"
+        );
+    }
+
+    #[test]
+    fn tdd_lone_slot_promotion_respects_grammar_thinking_budget_and_dflash2_ring() {
+        let src = include_str!("gpu_engine.rs");
+        let fn_start = src
+            .find("fn try_promote_lone_slot(")
+            .expect("try_promote_lone_slot");
+        let fn_end = fn_start + src[fn_start..].find("fn calibrate_globaltimer(").expect("end");
+        let fn_body = &src[fn_start..fn_end];
+        assert!(
+            fn_body.contains("slot_grammars") || fn_body.contains("json_schema"),
+            "try_promote_lone_slot must guard against bypassing active JSON grammar"
+        );
+        assert!(
+            fn_body.contains("enforce_thinking_budget"),
+            "try_promote_lone_slot must enforce thinking budget on every emitted token"
+        );
+        assert!(
+            fn_body.contains("d.coverage = spec.dflash2_coverage[slot]"),
+            "try_promote_lone_slot must preserve the slot's DFlash2 ring when spec coverage exists"
+        );
+        // Behavioral unit checks on the pure helpers:
+        // 1. Batched lm_head fails closed when grammar mask is active without V31 masked kernel.
+        assert!(should_use_batched_lmhead_concurrent(true, 16, true, false, false));
+        assert!(should_use_batched_lmhead_concurrent(true, 16, true, true, true));
+        assert!(
+            !should_use_batched_lmhead_concurrent(true, 16, true, true, false),
+            "must fail closed when grammar mask is active and V31_LMHEAD_MASKED is missing"
+        );
+        assert!(!should_use_batched_lmhead_concurrent(false, 16, true, true, true));
+
+        // 2. Per-key graph capture failure tracker only disables the failed key after retries.
+        let mut tracker: GraphCaptureFailureTracker<(usize, usize)> =
+            GraphCaptureFailureTracker::new(2);
+        assert!(!tracker.is_disabled(&(8, 1)));
+        assert_eq!(tracker.record_failure((8, 1)), 1);
+        assert!(!tracker.is_disabled(&(8, 1)), "first failure keeps key retryable");
+        assert_eq!(tracker.record_failure((8, 1)), 2);
+        assert!(tracker.is_disabled(&(8, 1)), "second failure pins failed key eager");
+        assert!(!tracker.is_disabled(&(16, 1)), "unrelated bucket must remain enabled");
+        tracker.record_success(&(8, 1));
+        assert!(!tracker.is_disabled(&(8, 1)));
+
+        // 3. ThinkingBudgetTracker::remaining_before_limit caps solo speculation cleanly.
+        let mut tb = ThinkingBudgetTracker::new(&[100], Some(100), Some(101), Some(4), Some(8))
+            .expect("tracker");
+        assert_eq!(tb.remaining_before_limit(), Some(4));
+        tb.observe(5);
+        tb.observe(6);
+        assert_eq!(tb.remaining_before_limit(), Some(2));
+        tb.observe(101);
+        assert_eq!(tb.remaining_before_limit(), None);
+    }
+
+    #[test]
+    fn tdd_concurrent_job_cancel_detok_and_telemetry_invariants() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. ConcurrentJob must carry stop_flag for mid-queue/mid-prefill disconnect cancellation.
+        let cj_start = src.find("pub struct ConcurrentJob {").expect("ConcurrentJob");
+        let cj_body = &src[cj_start..cj_start + 600];
+        assert!(
+            cj_body.contains("stop_flag"),
+            "ConcurrentJob must carry stop_flag: Arc<AtomicBool> for disconnect cancellation"
+        );
+        // 2. accept_concurrent_token must avoid detokenizing on GPU worker when no thinking budget needs it.
+        let act_start = src.find("pub(crate) fn accept_concurrent_token<").expect("accept_concurrent_token");
+        let act_body = &src[act_start..act_start + 900];
+        assert!(
+            !act_body.contains("let text = backend.token_text(slot, tok);\n    ls.emit_ns.push"),
+            "accept_concurrent_token must skip redundant GPU-worker detokenization when thinking budget does not need sentence check"
+        );
+        // 3. step_bg_prefill_chunk must preserve cur.prefill_breakdown in GenerateSummary.
+        let bg_start = src.find("fn step_bg_prefill_chunk(").expect("step_bg_prefill_chunk");
+        let bg_end = bg_start + src[bg_start..].find("fn copy_slot_state_to_single_stream(").expect("end");
+        let bg_body = &src[bg_start..bg_end];
+        assert!(
+            bg_body.contains("prefill_breakdown: cur.prefill_breakdown"),
+            "step_bg_prefill_chunk must preserve cur.prefill_breakdown instead of discarding it"
+        );
+        // 4. finish_concurrent_slot must populate per-slot decode_stats and preserve prior decode time on resumed slots.
+        let fin_start = src.find("fn finish_concurrent_slot<").expect("finish_concurrent_slot");
+        let fin_body = &src[fin_start..fin_start + 1500];
+        assert!(
+            fin_body.contains("summary.decode_stats"),
+            "finish_concurrent_slot must populate per-slot DecodeStats"
+        );
+        // 5. DFlash2 rounds must not falsely bill mtp_skip_rate = 1.0.
+        let skip_start = src.find("host_rounds.push(host_round_rec(").expect("host_round_rec");
+        let skip_body = &src[skip_start..skip_start + 450];
+        assert!(
+            !skip_body.contains("!round_had_mtp_drafts,\n"),
+            "DFlash2 rounds must not be marked as mtp_skipped in host_round_rec"
+        );
+    }
+
+    #[test]
+    fn tdd_grammar_off_critical_path_c1_json_spec_and_sampling_policy() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. upload_grammar_masks must memcpy u32 slice, not loop byte-by-byte with to_le_bytes().
+        let up_start = src.find("fn upload_grammar_masks(").expect("upload_grammar_masks");
+        let up_body = &src[up_start..up_start + 1200];
+        assert!(
+            !up_body.contains("to_le_bytes()"),
+            "upload_grammar_masks must memcpy the u32 slice directly instead of byte-by-byte to_le_bytes()"
+        );
+        // 2. V31_LMHEAD_MASKED must use v33_lmhead_v_blocks (nvb=96 on GB10) instead of clamping to 32.
+        let lm_start = src
+            .find("fn launch_batched_lmhead_stage1_v25_masked(")
+            .expect("launch_batched_lmhead_stage1_v25_masked");
+        let lm_body = &src[lm_start..lm_start + 1600];
+        assert!(
+            !lm_body.contains("self.wave3c.v30.lmhead && vocab_mask.is_none()"),
+            "V31_LMHEAD_MASKED must allow v33_lmhead_v_blocks (nvb=96 on GB10)"
+        );
+        // 3. Single-stream JSON Schema must NOT unconditionally disable speculation.
+        let spec_start = src
+            .find("let spec_active = single_stream_spec_active(")
+            .expect("single_stream_spec_active");
+        let spec_body = &src[spec_start.saturating_sub(200)..spec_start + 300];
+        assert!(
+            !spec_body.contains("!single_has_grammar && single_stream_spec_active"),
+            "single-stream JSON Schema must run optimistic lazy grammar verification with DFlash2 speculation"
+        );
+        // 4. GPU sampling gate must reject min_p + top_p mismatch, frequency_penalty, and logit_bias.
+        let minp_topp = SamplingParams {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.9,
+            min_p: 0.05,
+            ..SamplingParams::default()
+        };
+        assert!(
+            !can_use_gpu_stochastic_sampling(&minp_topp, true),
+            "GPU top-32 sampler must not run when both min_p and top_p are active (renorm mismatch)"
+        );
+        let freq = SamplingParams {
+            temperature: 0.2,
+            top_k: 20,
+            frequency_penalty: 0.3,
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_stochastic_sampling(&freq, true));
+        let bias = SamplingParams {
+            temperature: 0.0,
+            logit_bias: vec![(10, 2.0)],
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_greedy_argmax(&bias, true));
+    }
+
+    #[test]
+    fn tdd_per_slot_speculation_no_batch_bounds_veto_and_c64_unlock() {
+        let gib = 1usize << 30;
+        let vocab = qwen4_core::VOCAB_SIZE;
+        // 1. High-VRAM 128 GiB GB10 unlocks all 64 speculative slots (eliminates C>32 lockout).
+        assert_eq!(MAX_CONCURRENT_SPEC_SLOTS, 64);
+        let defaults = vram_capacity_defaults(128 * gib);
+        let (plan, spec) = plan_concurrent_pool_with_spec(
+            90 * gib,
+            KvCacheDType::FP8E4M3,
+            CONCURRENT_SLOT_STATE_BYTES,
+            defaults.max_concurrent_slots,
+            defaults.target_concurrent_kv_pages,
+            Some(SpecLmHead { vocab_size: vocab, fused: true }),
+        )
+        .expect("128 GiB UMA fits 64-slot pool");
+        let spec = spec.expect("64 spec slots fit on 128 GiB UMA");
+        assert_eq!(plan.slots, 64);
+        assert_eq!(spec.spec_slots, 64);
+
+        // 2. A lone eligible slot next to a penalized slot must NOT get BatchBounds vetoed.
+        let greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+        let penalized = SamplingParams { repetition_penalty: 1.1, ..greedy.clone() };
+        let views = vec![
+            ConcurrentSpecRowView {
+                slot: 0,
+                kv_len: 100,
+                reserved_kv_rows: 128,
+                coverage: Dflash2Coverage { from: 0, end: 99 },
+                sampling: &greedy,
+            },
+            ConcurrentSpecRowView {
+                slot: 1,
+                kv_len: 100,
+                reserved_kv_rows: 128,
+                coverage: Dflash2Coverage { from: 0, end: 99 },
+                sampling: &penalized,
+            },
+        ];
+        let part = partition_concurrent_spec_slots(Some(64), 65536, 384, &views, 4, true);
+        assert_eq!(part.spec_indices, vec![0], "lone eligible slot must not be BatchBounds vetoed");
+        assert_eq!(part.plain_vetoes, vec![(1, SpecRowVeto::Sampling)]);
+
+        // 3. C=48 and C=64 must admit ALL slots with 0 BatchBounds / RowCap vetoes.
+        for c in [48usize, 64usize] {
+            let k = widest_concurrent_spec_k(c, 384).min(CONCURRENT_SPEC_K);
+            assert!(c * k <= 384 && k >= 4, "c={c} k={k}");
+            let views_c: Vec<_> = (0..c)
+                .map(|slot| ConcurrentSpecRowView {
+                    slot,
+                    kv_len: 100,
+                    reserved_kv_rows: 128,
+                    coverage: Dflash2Coverage { from: 0, end: 99 },
+                    sampling: &greedy,
+                })
+                .collect();
+            let part_c = partition_concurrent_spec_slots(Some(64), 65536, 384, &views_c, k, true);
+            assert_eq!(part_c.spec_indices.len(), c, "all {c} slots must enter spec");
+            assert!(part_c.plain_vetoes.is_empty(), "zero vetoes at c={c}: {:?}", part_c.plain_vetoes);
+        }
+
+        // 4. Confidence/EMA per-slot draft allocation keeps healthy slots at full DFlash2 width,
+        //    gently throttles struggling slots to 3, and preserves deterministic bursts.
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 1, 0, 7), 7, "warmup gets full draft cap");
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 0, 7), 3, "low EMA trims probabilistic drafts to 3");
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 6, 7), 6, "deterministic burst overrides low EMA cap");
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(3.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(4.5, 5, 0, 7), 7);
+
+        // 5. Memory-bounds admission admits penalized + missing-ring rows (riding at k_i = 1)
+        //    at C = 1..=64 while still rejecting true KV/seq/slot-bounds violations.
+        assert!(can_run_concurrent_spec_memory_bounds(Some(64), 65536, 384, &views, 4));
+        assert!(can_run_concurrent_spec_memory_bounds(Some(64), 65536, 384, &views[..1], 4));
+        assert!(!can_run_concurrent_spec_memory_bounds(Some(1), 65536, 384, &views, 4));
+    }
+
+    #[test]
+    fn tdd_per_slot_sampling_and_ring_vetoes_do_not_poison_batch_spec() {
+        struct MixedPerSlotBackend {
+            step: usize,
+            split_ticks: usize,
+            passes: Vec<(&'static str, Vec<usize>)>,
+        }
+        impl ConcurrentSlotBackend for MixedPerSlotBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn spec_lookahead(&self) -> usize {
+                4
+            }
+            fn partition_spec_rows(&mut self, rows: &[DecodeRow<'_>], _k: usize) -> ConcurrentSpecPartition {
+                if rows.len() < 4 {
+                    return ConcurrentSpecPartition {
+                        spec_indices: (0..rows.len()).collect(),
+                        plain_vetoes: Vec::new(),
+                    };
+                }
+                self.step += 1;
+                match self.step {
+                    // 3 healthy slots + 1 penalized (Sampling) slot -> must stay in ONE unified spec pass!
+                    1 => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1, 2],
+                        plain_vetoes: vec![(3, SpecRowVeto::Sampling)],
+                    },
+                    // 2 healthy slots + 1 RingCoverage + 1 Sampling -> still ONE unified spec pass!
+                    2 => ConcurrentSpecPartition {
+                        spec_indices: vec![0, 1],
+                        plain_vetoes: vec![
+                            (2, SpecRowVeto::RingCoverage),
+                            (3, SpecRowVeto::Sampling),
+                        ],
+                    },
+                    // 1 healthy slot + 3 penalized slots -> lone eligible slot STILL speculates in ONE unified pass!
+                    _ => ConcurrentSpecPartition {
+                        spec_indices: vec![0],
+                        plain_vetoes: vec![
+                            (1, SpecRowVeto::Sampling),
+                            (2, SpecRowVeto::Sampling),
+                            (3, SpecRowVeto::Sampling),
+                        ],
+                    },
+                }
+            }
+            fn record_split_spec_tick(&mut self) {
+                self.split_ticks += 1;
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.passes.push(("plain", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![11; rows.len()])
+            }
+            fn decode_spec_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<Vec<i32>>> {
+                self.passes.push(("spec", rows.iter().map(|r| r.slot).collect()));
+                Ok(vec![vec![12, 13]; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+
+        let log = Wave2cLogRef::default();
+        let mut backend = MixedPerSlotBackend { step: 0, split_ticks: 0, passes: Vec::new() };
+        let mut sched = wave2c_scheduler(4, 1024);
+        let jobs = (1..=4).map(|id| wave2c_job(id, 16, 10, None, None, &log)).collect();
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+
+        assert_eq!(backend.split_ticks, 0, "must stay in one unified pass (no split ticks)");
+        let full_passes: Vec<_> = backend
+            .passes
+            .iter()
+            .filter(|(_, slots)| slots.len() == 4)
+            .map(|(kind, _)| *kind)
+            .collect();
+        assert!(full_passes.len() >= 3, "got {:?}", full_passes);
+        assert_eq!(
+            &full_passes[..3],
+            &["spec", "spec", "spec"],
+            "Sampling and RingCoverage vetoes on a subset of slots must NOT fold the batch to plain decode"
+        );
+    }
+
+    #[test]
+    fn tdd_multimodal_chunked_prefill_and_async_vision_l3() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. supports_chunked_bg_prefill must NOT block multimodal requests (`images.is_empty()`).
+        let sup_start = src
+            .find("fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {")
+            .expect("supports_chunked_bg_prefill");
+        let sup_body = &src[sup_start..sup_start + 300];
+        assert!(
+            sup_body.contains("self.engine.vision.is_some()")
+                && !sup_body.contains("&& job.input.images.is_empty()"),
+            "multimodal prompts must enter chunked background prefill whenever vision encoder is present"
+        );
+        // 2. BgPrefillCursor must hold vision embedding state across chunks.
+        let cur_start = src.find("struct BgPrefillCursor {").expect("BgPrefillCursor");
+        let cur_body = &src[cur_start..cur_start + 900];
+        assert!(
+            cur_body.contains("mm_embeds_ptr") && cur_body.contains("mm_slots_all"),
+            "BgPrefillCursor must keep VRAM vision embeddings and mm_slots across chunks"
+        );
+        // 3. store_new_vision_embeddings must NOT block the GPU worker thread with backend.synchronize().
+        let vis_start = src
+            .find("fn store_new_vision_embeddings(")
+            .expect("store_new_vision_embeddings");
+        let vis_body = &src[vis_start..vis_start + 1500];
+        assert!(
+            !vis_body.contains("self.backend.synchronize()?;"),
+            "store_new_vision_embeddings must copy asynchronously on a DMA stream off the TTFT/worker path"
+        );
+    }
+
+    #[test]
+    fn tdd_piggyback_mixed_prefill_decode_and_suffix_srpt_lpm() {
+        // 1. Token-budgeted T_max piggyback prefill planner.
+        assert_eq!(plan_piggyback_prefill_tokens(6, 4096, 512, 262), 256);
+        assert_eq!(plan_piggyback_prefill_tokens(32, 4096, 512, 256), 224);
+        assert_eq!(plan_piggyback_prefill_tokens(64, 100, 512, 256), 100);
+        assert_eq!(plan_piggyback_prefill_tokens(256, 4096, 512, 256), 0);
+
+        // 2. Piecewise prefill CUDA graph fixed chunk buckets.
+        assert_eq!(piecewise_prefill_graph_bucket(128), Some(128));
+        assert_eq!(piecewise_prefill_graph_bucket(256), Some(256));
+        assert_eq!(piecewise_prefill_graph_bucket(512), Some(512));
+        assert_eq!(piecewise_prefill_graph_bucket(1024), Some(1024));
+        assert_eq!(piecewise_prefill_graph_bucket(77), None);
+
+        // 3. Suffix-aware SRPT: 4096-token prompt with 3900 cached tokens (196 uncached) beats
+        //    a 400-token cold prompt (400 uncached) in the same lane.
+        let log = Wave2cLogRef::default();
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(wave2c_job(1, 400, 4, None, None, &log));
+        q.push_back(wave2c_job(2, 4096, 4, None, None, &log));
+        let waited: std::collections::HashMap<u64, f64> = [(1, 0.0), (2, 0.0)].into();
+        let cached_map: std::collections::HashMap<u64, usize> = [(1, 0), (2, 3900)].into();
+        let picked = take_next_concurrent_job_srpt_lpm(
+            &mut q,
+            256,
+            &waited,
+            100.0,
+            LpmCoalesceState::default(),
+            |j| cached_map.get(&j.job_id).copied().unwrap_or(0),
+            |_| true,
+        )
+        .expect("picked");
+        assert_eq!(
+            picked.job_id, 2,
+            "196-token uncached suffix must beat 400-token cold prompt under suffix-aware SRPT"
+        );
+
+        // 4. Bounded LPM prefix coalescing: after admitting prefix X, pick sibling with prefix X
+        //    ahead of unrelated cold prefix Y while streak < MAX_LPM_COALESCE_STREAK.
+        let mut j_x1 = wave2c_job(10, 1024, 4, None, None, &log);
+        let mut j_y = wave2c_job(11, 1024, 4, None, None, &log);
+        let mut j_x2 = wave2c_job(12, 1024, 4, None, None, &log);
+        for t in &mut j_x1.input.prompt_tokens[..256] {
+            *t = 42;
+        }
+        for t in &mut j_y.input.prompt_tokens[..256] {
+            *t = 99;
+        }
+        for t in &mut j_x2.input.prompt_tokens[..256] {
+            *t = 42;
+        }
+        let x_sig = prompt_lpm_prefix_signature(&j_x1.input.prompt_tokens);
+        let mut q2 = std::collections::VecDeque::from([j_y, j_x2]);
+        let w2: std::collections::HashMap<u64, f64> = [(11, 0.0), (12, 0.0)].into();
+        let coalesced = take_next_concurrent_job_srpt_lpm(
+            &mut q2,
+            256,
+            &w2,
+            100.0,
+            LpmCoalesceState { last_prefix_sig: x_sig, streak: 1 },
+            |_| 0,
+            |_| true,
+        )
+        .expect("coalesced");
+        assert_eq!(coalesced.job_id, 12, "LPM coalescing must group sibling sharing hot prefix X");
+        // Once streak reaches MAX_LPM_COALESCE_STREAK, unrelated prefix Y must NOT be starved.
+        let mut j_y2 = wave2c_job(13, 1024, 4, None, None, &log);
+        let mut j_x3 = wave2c_job(14, 1024, 4, None, None, &log);
+        for t in &mut j_y2.input.prompt_tokens[..256] {
+            *t = 99;
+        }
+        for t in &mut j_x3.input.prompt_tokens[..256] {
+            *t = 42;
+        }
+        let mut q3 = std::collections::VecDeque::from([j_y2, j_x3]);
+        let w3: std::collections::HashMap<u64, f64> = [(13, 0.0), (14, 0.0)].into();
+        let bounded = take_next_concurrent_job_srpt_lpm(
+            &mut q3,
+            256,
+            &w3,
+            100.0,
+            LpmCoalesceState {
+                last_prefix_sig: x_sig,
+                streak: MAX_LPM_COALESCE_STREAK,
+            },
+            |_| 0,
+            |_| true,
+        )
+        .expect("bounded");
+        assert_eq!(bounded.job_id, 13, "bounded LPM streak must prevent starving unrelated prefix Y");
+
+        // 5. End-to-end piggyback mixed prefill + decode inside `run_concurrent_batch_with`:
+        //    live decode slots and an in-flight long prompt advance together in ONE unified pass.
+        struct MixedPiggybackBackend {
+            mixed_steps: usize,
+            standalone_chunks: usize,
+            standalone_decodes: usize,
+        }
+        impl ConcurrentSlotBackend for MixedPiggybackBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                8192
+            }
+            fn supports_chunked_bg_prefill(&self, _: &ConcurrentJob) -> bool {
+                true
+            }
+            fn chunk_interactive_prompts(&self) -> bool {
+                true
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn step_bg_prefill_chunk(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+                cursor: usize,
+                chunk_limit: usize,
+            ) -> anyhow::Result<BgPrefillStep> {
+                self.standalone_chunks += 1;
+                let end = (cursor + chunk_limit).min(job.input.prompt_tokens.len());
+                if end < job.input.prompt_tokens.len() {
+                    Ok(BgPrefillStep::InProgress { next_cursor: end })
+                } else {
+                    Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
+                        tok0: Some(10),
+                        rope_pos: job.input.prompt_tokens.len() as i32,
+                        summary: GenerateSummary::default(),
+                    })))
+                }
+            }
+            fn step_mixed_prefill_decode(
+                &mut self,
+                bg: MixedPrefillArgs,
+                bg_job: &mut ConcurrentJob,
+                decode_rows: &[DecodeRow<'_>],
+            ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+                let _ = bg.slot;
+                let end = (bg.cursor + bg.chunk_limit).min(bg_job.input.prompt_tokens.len());
+                if end >= bg_job.input.prompt_tokens.len() {
+                    return None;
+                }
+                self.mixed_steps += 1;
+                Some(Ok((
+                    vec![11; decode_rows.len()],
+                    BgPrefillStep::InProgress { next_cursor: end },
+                )))
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.standalone_decodes += 1;
+                Ok(vec![11; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+        let log_mix = Wave2cLogRef::default();
+        let mut mix_backend = MixedPiggybackBackend {
+            mixed_steps: 0,
+            standalone_chunks: 0,
+            standalone_decodes: 0,
+        };
+        let mut sched = wave2c_scheduler(4, 2048);
+        let jobs = vec![
+            wave2c_job(101, 16, 20, None, None, &log_mix),
+            wave2c_job(102, 16, 20, None, None, &log_mix),
+            wave2c_job(103, 4096, 4, None, None, &log_mix),
+        ];
+        run_concurrent_batch_with(&mut mix_backend, Some(&mut sched), jobs, || None);
+        assert_eq!(log_mix.lock().unwrap().done.len(), 3);
+        assert!(
+            mix_backend.mixed_steps >= 5,
+            "expected piggyback mixed prefill+decode steps to fuse interior chunks onto live decode, got {}",
+            mix_backend.mixed_steps
+        );
+    }
+
+    #[test]
+    fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
+        // 1. Cliff-aware bucketed concurrent decode ladder [1,2,4,8,12,16,24,32,48,64] never crosses b_cliff.
+        assert_eq!(concurrent_decode_graph_bucket(1, 8, 64), Some(1));
+        assert_eq!(concurrent_decode_graph_bucket(3, 8, 64), Some(4));
+        assert_eq!(concurrent_decode_graph_bucket(7, 8, 64), Some(8));
+        assert_eq!(concurrent_decode_graph_bucket(8, 8, 64), Some(8));
+        assert_eq!(concurrent_decode_graph_bucket(9, 8, 64), Some(12));
+        assert_eq!(concurrent_decode_graph_bucket(15, 8, 64), Some(16));
+        assert_eq!(concurrent_decode_graph_bucket(20, 8, 64), Some(24));
+        assert_eq!(concurrent_decode_graph_bucket(30, 8, 64), Some(32));
+        assert_eq!(concurrent_decode_graph_bucket(40, 8, 64), Some(48));
+        assert_eq!(concurrent_decode_graph_bucket(55, 8, 64), Some(64));
+        assert_eq!(concurrent_decode_graph_bucket(65, 8, 64), None);
+        // Also adaptive_ecu::cliff_aware_graph_bucket handles C=33..=64 cleanly.
+        assert_eq!(crate::adaptive_ecu::cliff_aware_graph_bucket(40, 8, 64), Some(48));
+        assert_eq!(crate::adaptive_ecu::cliff_aware_graph_bucket(56, 8, 64), Some(64));
+
+        // 2. Startup prewarm plan includes ViT + top concurrent decode buckets.
+        let plan = prewarm_plan();
+        assert!(plan.contains(&PrewarmTask::VitPlans), "prewarm_plan must warm ViT plans");
+        for b in [1usize, 4, 8, 16, 32] {
+            assert!(
+                plan.contains(&PrewarmTask::ConcurrentBucket(b)),
+                "prewarm_plan must warm concurrent bucket {b}"
+            );
+        }
+
+        // 3. Double-buffered step_ctrl_pinned[2] + dummy slot scratch + plain-decode grammar overlap.
+        let src = include_str!("gpu_engine.rs");
+        let pool_start = src.find("struct ConcurrentGpuPool {").expect("ConcurrentGpuPool");
+        let pool_body = &src[pool_start..pool_start + 3200];
+        assert!(
+            pool_body.contains("step_ctrl_pinned: [PinnedHostBuffer; 2]"),
+            "ConcurrentGpuPool must double-buffer pinned step controls for 1-step host/GPU overlap"
+        );
+        assert!(
+            pool_body.contains("dummy_ssm_layer"),
+            "ConcurrentGpuPool must allocate dummy slot scratch for padded graph bucket rows"
+        );
+
+        // 4. macOS detects real host RAM bytes instead of returning None stub.
+        #[cfg(target_os = "macos")]
+        {
+            let ram = detect_host_ram_bytes().expect("macOS must detect host RAM via sysctl");
+            assert!(ram >= 1024 * 1024 * 1024, "unexpected macOS RAM bytes: {ram}");
+        }
+    }
+
+    #[test]
+    fn tdd_spark_post_proof_fixes_grammar_commit_draft_cap_and_logits_only_dflash2() {
+        // 1. accept_concurrent_token with needs_worker_detok = false MUST still call
+        //    on_token_committed(slot, tok) (advancing slot_grammars + slot_drafts) WITHOUT calling
+        //    token_text(slot, tok) (no double UTF-8 detokenization).
+        struct CommitTrackBackend {
+            text_calls: Vec<(usize, i32)>,
+            commit_calls: Vec<(usize, i32)>,
+        }
+        impl ConcurrentSlotBackend for CommitTrackBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {}
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                _: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    summary: GenerateSummary::default(),
+                    rope_pos: 4,
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                Ok(vec![11; rows.len()])
+            }
+            fn token_text(&mut self, slot: usize, token: i32) -> String {
+                self.text_calls.push((slot, token));
+                format!("t{token}")
+            }
+            fn on_token_committed(&mut self, slot: usize, token: i32) {
+                self.commit_calls.push((slot, token));
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(
+                &mut self,
+                _: std::sync::Arc<crate::telemetry::TurnTrace>,
+                _: bool,
+            ) {
+            }
+        }
+
+        let mut backend = CommitTrackBackend {
+            text_calls: Vec::new(),
+            commit_calls: Vec::new(),
+        };
+        let plan = SlotCapacityPlan {
+            slots: 4,
+            kv_pages: 64,
+            kv_bytes: 0,
+            ssm_slot_bytes: 0,
+            ssm_bytes: 0,
+        };
+        let mut sched = ConcurrentScheduler::new(&plan, KvCacheDType::FP8E4M3, 512).unwrap();
+        let job = ConcurrentJob {
+            job_id: 1,
+            input: GenerateInput {
+                prompt_tokens: vec![1, 2, 3, 4],
+                pos_t: vec![0, 1, 2, 3],
+                pos_h: vec![0, 1, 2, 3],
+                pos_w: vec![0, 1, 2, 3],
+                images: Vec::new(),
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                tool_hint: None,
+                json_lookahead: None,
+                json_schema: None,
+            },
+            ext: GenerateRequestExt::default(),
+            on_token: Box::new(|_, _| true),
+            on_done: Box::new(|_| {}),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: false,
+        };
+        let slot = sched
+            .admit(
+                1,
+                qwen4_cache::paged_slot_pool::SlotPriority::Interactive,
+                job.input.prompt_tokens.len(),
+                4,
+            )
+            .unwrap();
+        sched.complete_prefill(slot, 4).unwrap();
+        let mut ls = LiveConcurrentSlot::admitted(job, 4, GenerateSummary::default(), (None, None));
+        assert!(accept_concurrent_token(&mut backend, &mut sched, slot, &mut ls, 42).is_none());
+        assert!(
+            backend.text_calls.is_empty(),
+            "needs_worker_detok=false must not run worker UTF-8 detokenization"
+        );
+        assert_eq!(
+            backend.commit_calls,
+            vec![(slot, 42)],
+            "needs_worker_detok=false MUST still notify backend on_token_committed to advance JSON grammar & drafts"
+        );
+
+        // 2. allocate_per_slot_draft_cap never starves healthy slots below DFLASH2_MAX_DRAFTS (7)
+        //    and caps low-EMA slots at 3 (not 1) so they cannot spiral into permanent LowAcceptance.
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(3.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 0, 7), 3);
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 6, 7), 6);
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 15), 7);
+        assert_eq!(allocate_per_slot_draft_cap(5.0, 5, 0, 15), 7);
+        assert_eq!(allocate_per_slot_draft_cap(5.0, 5, 11, 15), 11);
+
+        // 3. C=1 LogitsOnly DFlash2 caps draft_len to 3 (B=4 instead of B=8) and skips host
+        //    draft_topk DtoH readback + extra synchronize when temperature <= 0.0 (greedy).
+        assert_eq!(dflash2_effective_draft_len(7, true), 7);
+        assert_eq!(dflash2_effective_draft_len(7, false), 3);
+        assert_eq!(dflash2_effective_draft_len(2, false), 2);
+        assert!(!dflash2_needs_host_draft_dists(false, 0.0, 3));
+        assert!(dflash2_needs_host_draft_dists(false, 0.7, 3));
+        assert!(!dflash2_needs_host_draft_dists(true, 0.7, 3));
+    }
+
+    #[test]
+    fn tdd_opus_review_p1_p2_behavioral_regression_suite() {
+        // P1-3: batched_lmhead_can_mask allows cuBLASLt + V31_APPLY_VOCAB_BITMASK when fused
+        // V27 is off, and fails closed only when the actually chosen path lacks a mask kernel.
+        assert!(batched_lmhead_can_mask(true, true, false));
+        assert!(!batched_lmhead_can_mask(true, false, true));
+        assert!(batched_lmhead_can_mask(false, false, true));
+        assert!(!batched_lmhead_can_mask(false, true, false));
+
+        // P2-6: ThinkingBudgetTracker::needs_sentence_check_next fires on the boundary token
+        // entering the soft budget (reasoning_tokens + 1 == soft), not one token late.
+        let mut tb = ThinkingBudgetTracker::new(&[100], Some(100), Some(101), Some(3), Some(8))
+            .expect("tracker");
+        assert!(!tb.needs_sentence_check_next());
+        tb.observe(10); // reasoning_tokens = 1
+        assert!(!tb.needs_sentence_check_next());
+        tb.observe(11); // reasoning_tokens = 2 -> next token hits soft=3!
+        assert!(!tb.needs_sentence_check());
+        assert!(tb.needs_sentence_check_next());
+
+        // Exact cliff-aware bucket invariant: never pad c <= b_cliff across b_cliff.
+        assert_eq!(concurrent_decode_graph_bucket(5, 4, 64), Some(8));
+        assert_eq!(concurrent_decode_graph_bucket(3, 3, 64), Some(3));
+        assert_eq!(concurrent_decode_graph_bucket(5, 6, 64), Some(5));
+
+        // Hygiene: greedy TokenSampler::sample must not consume RNG state.
+        let mut s1 = crate::qwen4_sampler::TokenSampler::new(12345);
+        let mut s2 = crate::qwen4_sampler::TokenSampler::new(12345);
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let logits = [0.1f32, 0.9, 0.2, 0.3];
+        assert_eq!(s1.sample(&logits, &greedy, &[]), 1);
+        assert_eq!(
+            s1.next_f32().to_bits(),
+            s2.next_f32().to_bits(),
+            "greedy sample must leave RNG state untouched"
+        );
+
+        // P2-1: prune_drafts_against_grammar prunes drafts that cross </think> into invalid JSON.
+        let schema = crate::json_grammar::SchemaNode::from_json_schema(&serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "integer" } },
+            "required": ["a"],
+            "additionalProperties": false
+        }));
+        let think_close_id = 4;
+        let vocab = crate::json_grammar::GrammarVocab::build_raw(
+            vec![
+                b"hmm".to_vec(),   // 0
+                b"{".to_vec(),     // 1
+                b"\"a\":".to_vec(),// 2
+                b"BAD".to_vec(),   // 3
+                b"</think>".to_vec(), // 4
+            ],
+            vec![99],
+        );
+        let gram = crate::json_grammar::JsonGrammarState::new(schema, true, Some(think_close_id));
+        // Drafts: ["hmm", "</think>", "{", "BAD"] -> first 3 are valid, 4th ("BAD") must be pruned!
+        let valid = crate::json_grammar::prune_drafts_against_grammar(
+            &gram,
+            &vocab,
+            &[0, 4, 1, 3],
+            &[99],
+        );
+        assert_eq!(valid, 3, "must prune schema-illegal draft after </think> transition");
     }
 }

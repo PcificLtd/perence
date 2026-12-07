@@ -53,10 +53,18 @@ mod protocol {
     /// Turn-completion records buffered for the background telemetry logger. When the logger
     /// falls 1024 turns behind, new records are dropped rather than stalling the GPU worker.
     pub const TELEMETRY_CHANNEL_CAPACITY: usize = 1024;
+    /// Ingress GPU worker queue capacity: large enough that burst arrivals (including >64
+    /// background jobs) never head-of-line block interactive HTTP requests before `PriorityLanes`.
+    pub const GPU_JOB_CHANNEL_CAPACITY: usize = 2048;
 
     /// Builds HTTP/1.1 streaming SSE response headers with `X-Accel-Buffering: no` so reverse
     /// proxies (nginx / Cloud Load Balancer) flush the first token immediately.
-    pub fn format_sse_response_headers() -> String {
+    pub fn format_sse_response_headers_keep_alive(keep_alive: bool) -> String {
+        let conn = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=60\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
         format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -64,7 +72,7 @@ mod protocol {
              X-Accel-Buffering: no\r\n\
              Transfer-Encoding: chunked\r\n\
              {CORS_HEADERS}\
-             Connection: close\r\n\r\n"
+             {conn}\r\n"
         )
     }
 
@@ -940,10 +948,15 @@ mod protocol {
             I: IntoIterator<Item = (&'a str, &'a str)>,
         {
             let RequestEnvelope { privacy, contract } = envelope;
-            let interactive = contract.as_ref().map_or(
-                privacy.priority == Some(RequestPriority::Interactive),
-                RequestContract::interactive_priority,
-            );
+            // Canonical priority resolved once at ingress so `PriorityLanes`, synthesized
+            // contracts, and `concurrent_job_priority` never disagree: an explicit contract or
+            // `x-perence-priority` header wins; absent both, default to `Interactive`.
+            let canonical_priority = contract
+                .as_ref()
+                .map(|c| c.priority)
+                .or(privacy.priority)
+                .unwrap_or(RequestPriority::Interactive);
+            let interactive = canonical_priority == RequestPriority::Interactive;
             let header_pairs: Vec<(&str, &str)> = headers.into_iter().collect();
             let hdr_tenant = header_pairs
                 .iter()
@@ -991,11 +1004,7 @@ mod protocol {
                             release: "1".to_string(),
                             run_id: hdr_run,
                             tenant_id: hdr_tenant,
-                            priority: if interactive {
-                                RequestPriority::Interactive
-                            } else {
-                                RequestPriority::Background
-                            },
+                            priority: canonical_priority,
                             zdr: false,
                             cache_ttl_secs: privacy.cache_ttl_secs,
                             schema_hints: None,
@@ -1010,9 +1019,8 @@ mod protocol {
                     release: "1".to_string(),
                     run_id: hdr_run,
                     tenant_id: hdr_tenant,
-                    // An explicit priority survives; without one the engine keeps treating the
-                    // request as interactive.
-                    priority: privacy.priority.unwrap_or(RequestPriority::Interactive),
+                    // Preserve the canonical priority resolved at ingress.
+                    priority: canonical_priority,
                     zdr: false,
                     cache_ttl_secs: 0,
                     schema_hints: None,
@@ -1035,7 +1043,7 @@ mod protocol {
                 cache_read,
                 cache_write,
                 interactive,
-                priority: privacy.priority,
+                priority: Some(canonical_priority),
                 cache_key,
                 cache_turn,
                 final_turn,
@@ -1855,6 +1863,21 @@ mod protocol {
         extra_headers: &str,
         content_length: usize,
     ) -> String {
+        format_json_response_head_keep_alive(status, reason, extra_headers, content_length, false)
+    }
+
+    pub fn format_json_response_head_keep_alive(
+        status: u16,
+        reason: &str,
+        extra_headers: &str,
+        content_length: usize,
+        keep_alive: bool,
+    ) -> String {
+        let conn = if keep_alive {
+            "Connection: keep-alive\r\nKeep-Alive: timeout=60\r\n"
+        } else {
+            "Connection: close\r\n"
+        };
         format!(
             "HTTP/1.1 {status} {reason}\r\n\
              Content-Type: application/json\r\n\
@@ -1862,7 +1885,7 @@ mod protocol {
              Cache-Control: no-store\r\n\
              {extra_headers}\
              {CORS_HEADERS}\
-             Connection: close\r\n\r\n"
+             {conn}\r\n"
         )
     }
 
@@ -2257,7 +2280,11 @@ mod protocol {
         #[serde(default)]
         pub presence_penalty: Option<f32>,
         #[serde(default)]
+        pub frequency_penalty: Option<f32>,
+        #[serde(default)]
         pub repetition_penalty: Option<f32>,
+        #[serde(default)]
+        pub logit_bias: Option<std::collections::HashMap<String, f32>>,
         #[serde(default)]
         pub max_tokens: Option<usize>,
         #[serde(default)]
@@ -2398,7 +2425,7 @@ mod protocol {
             Value::Object(root)
         }
 
-        pub fn sampling_params(&self) -> SamplingParams {
+        pub fn sampling_params_checked(&self) -> std::result::Result<SamplingParams, String> {
             let mut p = SamplingParams::default();
             if let Some(t) = self.temperature {
                 p.temperature = t;
@@ -2413,15 +2440,48 @@ mod protocol {
                 p.min_p = mp;
             }
             if let Some(pp) = self.presence_penalty {
+                if !pp.is_finite() {
+                    return Err("presence_penalty must be finite".to_string());
+                }
                 p.presence_penalty = pp;
             }
+            if let Some(fp) = self.frequency_penalty {
+                if !fp.is_finite() {
+                    return Err("frequency_penalty must be finite".to_string());
+                }
+                p.frequency_penalty = fp;
+            }
             if let Some(rp) = self.repetition_penalty {
+                if !rp.is_finite() || rp <= 0.0 {
+                    return Err("repetition_penalty must be finite and > 0".to_string());
+                }
                 p.repetition_penalty = rp;
+            }
+            if let Some(ref lb) = self.logit_bias {
+                let mut pairs: Vec<(i32, f32)> = Vec::with_capacity(lb.len());
+                for (k, &v) in lb {
+                    let tok_id: i32 = k
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid logit_bias token id `{k}`"))?;
+                    if tok_id < 0 || (tok_id as usize) >= qwen4_core::VOCAB_SIZE {
+                        return Err(format!(
+                            "logit_bias token id `{tok_id}` must be in 0..{}",
+                            qwen4_core::VOCAB_SIZE
+                        ));
+                    }
+                    if !v.is_finite() {
+                        return Err(format!("logit_bias for token `{tok_id}` must be finite"));
+                    }
+                    pairs.push((tok_id, v.clamp(-100.0, 100.0)));
+                }
+                pairs.sort_unstable_by_key(|&(id, _)| id);
+                p.logit_bias = pairs;
             }
             if let Some(s) = self.seed {
                 p.seed = s as u64;
             }
-            p
+            Ok(p)
         }
 
         pub fn effective_enable_thinking(&self) -> Option<bool> {
@@ -2628,12 +2688,20 @@ mod protocol {
     }
 
     #[derive(Debug, Serialize)]
+    pub struct StreamToolCallFunctionDelta {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+        pub arguments: String,
+    }
+
+    #[derive(Debug, Serialize)]
     pub struct StreamToolCallDelta {
         pub index: usize,
-        pub id: String,
-        #[serde(rename = "type")]
-        pub kind: &'static str,
-        pub function: ToolCallFunctionPayload,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub id: Option<String>,
+        #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+        pub kind: Option<&'static str>,
+        pub function: StreamToolCallFunctionDelta,
     }
 
     #[derive(Debug, Serialize)]
@@ -2866,7 +2934,6 @@ mod protocol {
 
 #[cfg(feature = "cuda")]
 mod server_impl {
-    use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2897,15 +2964,18 @@ mod server_impl {
         AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
         CompletionResponsePayload, EngineAdmission, HttpPrepTiming, OpenAiChatRequest,
         PrewarmRequest, PriorityLanes, StreamChoicePayload, StreamChunkPayload,
-        StreamDeltaPayload, StreamToolCallDelta, TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
+        StreamDeltaPayload, StreamToolCallDelta, GPU_JOB_CHANNEL_CAPACITY,
+        TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
         ToolCallFunctionPayload, ToolCallPayload, TurnTelemetryRecord, VisionGrid, VisionHashIndex,
         VisionClaim, check_prewarm_privacy_with_ext, claim_vision_embeddings, delete_run_caches_now,
         encode_bake_state_prompt_tokens,
         encode_http_chunk, error_body, export_turn_telemetry, format_debug_profile_response,
-        format_accepted_response, format_json_response_head, format_no_content_response,
+        format_accepted_response, format_json_response_head, format_json_response_head_keep_alive,
+        format_no_content_response,
         format_perence_cache_headers,
         format_perence_telemetry_headers_with_decode_stats, format_ping_response,
-        format_sse_response_headers, format_vision_cache_miss_response, is_debug_profile_route,
+        format_sse_response_headers_keep_alive, format_vision_cache_miss_response,
+        is_debug_profile_route,
         log_turn_telemetry, parse_allow_live_l1_bake, parse_cache_run_path, parse_cli,
         parse_request_envelope_with_ext, parse_thinking_budget_header_with_ext, prepare_prewarm_bake_tokens,
         prepare_images, prewarm_response_json, record_fresh_vision_grids,
@@ -3078,11 +3148,54 @@ mod server_impl {
         data: Vec<ModelEntry<'a>>,
     }
 
+    /// Deterministic insertion-ordered HTTP header list (lowercase keys) so repeated or aliased
+    /// header resolution never depends on `HashMap` hash-seed iteration order.
+    #[derive(Debug, Default, Clone)]
+    struct OrderedHeaders {
+        entries: Vec<(String, String)>,
+    }
+
+    impl OrderedHeaders {
+        fn insert(&mut self, key: String, val: String) {
+            self.entries.push((key, val));
+        }
+
+        fn get(&self, key: &str) -> Option<&String> {
+            self.entries
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+        }
+
+        fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &String)> {
+            self.entries.iter().map(|(k, v)| (k, v))
+        }
+    }
+
     struct HttpRequest {
         method: String,
         path: String,
-        headers: HashMap<String, String>,
+        http_version: String,
+        headers: OrderedHeaders,
         body: Vec<u8>,
+    }
+
+    impl HttpRequest {
+        fn wants_keep_alive(&self) -> bool {
+            let conn = self
+                .headers
+                .get("connection")
+                .map(|v| v.to_ascii_lowercase());
+            if self.http_version.eq_ignore_ascii_case("HTTP/1.1") {
+                !conn
+                    .as_deref()
+                    .is_some_and(|v| v.split(',').any(|t| t.trim() == "close"))
+            } else {
+                conn.as_deref()
+                    .is_some_and(|v| v.split(',').any(|t| t.trim() == "keep-alive"))
+            }
+        }
     }
 
     struct HttpParseError {
@@ -3181,7 +3294,7 @@ mod server_impl {
         );
 
         let readiness = Arc::new(ServerReadiness::new());
-        let (job_tx, job_rx) = mpsc::channel::<GpuJob>(64);
+        let (job_tx, job_rx) = mpsc::channel::<GpuJob>(GPU_JOB_CHANNEL_CAPACITY);
         let (ready_tx, mut ready_rx) = oneshot::channel::<Result<WorkerReady>>();
 
         // Turn-completion logging runs here; HTTP handlers only `try_send` finished turns.
@@ -3700,15 +3813,19 @@ mod server_impl {
     }
 
     fn into_concurrent_job(job_id: u64, job: GenerateJob) -> ConcurrentJob {
-        let queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
+        let fallback_queue_wait_us = job.enqueued_at.elapsed().as_micros() as u64;
         debug!(job_id, thinking_budget = ?job.resolved_thinking_budget, "admitting generation");
         let token_tx = job.event_tx.clone();
-        let stop_flag = job.stop_flag;
+        let stop_flag = Arc::clone(&job.stop_flag);
         let on_token = Box::new(move |tok_id: i32, _decoded: &str| -> bool {
             forward_token(&stop_flag, &token_tx, tok_id)
         });
         let event_tx = job.event_tx;
         let on_done = Box::new(move |res: Result<GenerateSummary>| {
+            let queue_wait_us = res
+                .as_ref()
+                .map(|s| s.queue_wait_us.max(fallback_queue_wait_us))
+                .unwrap_or(fallback_queue_wait_us);
             send_generate_result(&event_tx, res, queue_wait_us);
         });
         ConcurrentJob {
@@ -3717,6 +3834,9 @@ mod server_impl {
             ext: job.ext,
             on_token,
             on_done,
+            stop_flag: job.stop_flag,
+            enqueued_at: job.enqueued_at,
+            needs_worker_detok: false,
         }
     }
 
@@ -3771,17 +3891,38 @@ mod server_impl {
         mut stream: TcpStream,
         readiness: Arc<ServerReadiness>,
     ) -> std::io::Result<()> {
-        let recv_start = Instant::now();
-        let req = match read_http_request(&mut stream).await {
-            Ok(Some(r)) => r,
-            Ok(None) => return Ok(()),
-            Err(err) => {
-                write_error_json(&mut stream, err.status, err.reason, &err.message).await?;
-                return Ok(());
-            }
-        };
+        let _ = stream.set_nodelay(true);
+        let mut carry_buf: Vec<u8> = Vec::new();
+        let mut req_idx: usize = 0;
+        loop {
+            let recv_start = Instant::now();
+            let req_res = if req_idx == 0 {
+                read_http_request(&mut stream, &mut carry_buf).await
+            } else {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    read_http_request(&mut stream, &mut carry_buf),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => return Ok(()),
+                }
+            };
+            let req = match req_res {
+                Ok(Some(r)) => {
+                    req_idx = req_idx.saturating_add(1);
+                    r
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => {
+                    write_error_json(&mut stream, err.status, err.reason, &err.message).await?;
+                    return Ok(());
+                }
+            };
+            let mut keep_alive = req.wants_keep_alive();
 
-        if is_debug_profile_route(&req.method, &req.path) {
+            if is_debug_profile_route(&req.method, &req.path) {
             let Some(state) = readiness.get_ready().await else {
                 write_error_json(
                     &mut stream,
@@ -3920,8 +4061,15 @@ mod server_impl {
                     .await?;
                     return Ok(());
                 };
-                handle_chat_completions(&mut stream, &state, &req.headers, &req.body, recv_us)
-                    .await?;
+                handle_chat_completions(
+                    &mut stream,
+                    &state,
+                    &req.headers,
+                    &req.body,
+                    recv_us,
+                    &mut keep_alive,
+                )
+                .await?;
             }
             ("POST", "/v1/prewarm") => {
                 let Some(state) = readiness.get_ready().await else {
@@ -3934,6 +4082,7 @@ mod server_impl {
                     .await?;
                     return Ok(());
                 };
+                keep_alive = false;
                 handle_prewarm(&mut stream, &state, &req.headers, &req.body).await?;
             }
             ("GET", "/debug/ecu") => {
@@ -3998,10 +4147,16 @@ mod server_impl {
                 handle_delete_run(&mut stream, &state, &req.headers, &req.path).await?;
             }
             _ => {
+                keep_alive = false;
                 write_error_json(&mut stream, 404, "Not Found", "route not found").await?;
             }
         }
-        Ok(())
+        // Only `/v1/chat/completions` emits `Connection: keep-alive` today; all other endpoints
+        // send `Connection: close`, so close the socket unless keep-alive was explicitly preserved.
+        if !keep_alive || path != "/v1/chat/completions" {
+            return Ok(());
+        }
+        }
     }
 
     /// `DELETE /v1/cache/run/{run_id}` (percent-encoded) for the `x-perence-tenant-id` tenant:
@@ -4015,7 +4170,7 @@ mod server_impl {
     async fn handle_delete_run(
         stream: &mut TcpStream,
         state: &AppState,
-        req_headers: &HashMap<String, String>,
+        req_headers: &OrderedHeaders,
         raw_path: &str,
     ) -> std::io::Result<()> {
         let run_id = match parse_cache_run_path(raw_path) {
@@ -4198,7 +4353,7 @@ mod server_impl {
     fn admit_request(
         state: &AppState,
         envelope: crate::tool_routing::RequestEnvelope,
-        req_headers: &HashMap<String, String>,
+        req_headers: &OrderedHeaders,
     ) -> EngineAdmission {
         EngineAdmission::new_with_ext(
             envelope,
@@ -4211,13 +4366,15 @@ mod server_impl {
     async fn handle_chat_completions(
         stream: &mut TcpStream,
         state: &Arc<AppState>,
-        req_headers: &HashMap<String, String>,
+        req_headers: &OrderedHeaders,
         body: &[u8],
         recv_us: u64,
+        keep_alive: &mut bool,
     ) -> std::io::Result<()> {
         let req: OpenAiChatRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(err) => {
+                *keep_alive = false;
                 write_error_json(stream, 400, "Bad Request", &format!("invalid JSON: {err}"))
                     .await?;
                 return Ok(());
@@ -4225,6 +4382,7 @@ mod server_impl {
         };
 
         if req.messages.is_empty() {
+            *keep_alive = false;
             write_error_json(stream, 400, "Bad Request", "messages must not be empty").await?;
             return Ok(());
         }
@@ -4270,7 +4428,14 @@ mod server_impl {
             .model
             .clone()
             .unwrap_or_else(|| state.served_model_name.clone());
-        let sampling = req.sampling_params();
+        let sampling = match req.sampling_params_checked() {
+            Ok(s) => s,
+            Err(msg) => {
+                *keep_alive = false;
+                write_error_json(stream, 400, "Bad Request", &msg).await?;
+                return Ok(());
+            }
+        };
         let max_tokens = req.effective_max_tokens();
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
         let stop_sequences = req.stop.clone().map(|s| s.into_vec()).unwrap_or_default();
@@ -4522,59 +4687,128 @@ mod server_impl {
         );
 
         if stream_mode {
-            let headers = format_sse_response_headers();
-            stream.write_all(headers.as_bytes()).await?;
-            stream.flush().await?;
-
-            // Initial role chunk.
-            let role_chunk = StreamChunkPayload {
-                id: completion_id.clone(),
-                object: "chat.completion.chunk",
-                created,
-                model: model_name.clone(),
-                choices: vec![StreamChoicePayload {
-                    index: 0,
-                    delta: StreamDeltaPayload {
-                        role: Some("assistant"),
-                        ..Default::default()
-                    },
-                    finish_reason: None,
-                }],
-                usage: None,
-            };
-            write_sse_chunked(stream, &role_chunk).await?;
-
+            // Defer HTTP 200 OK + initial role chunk until the first Token or Done event arrives
+            // so immediate GPU errors return a real HTTP 500 JSON error instead of a broken 200 OK
+            // SSE stream, and coalesce headers + role + first token burst into one write syscall.
+            let mut headers_sent = false;
+            let mut streamed_tool_indices: std::collections::HashSet<usize> =
+                std::collections::HashSet::new();
             let mut next_tool_idx = 0usize;
             let mut watch_peer = true;
+            let append_sse_chunk = |out_buf: &mut Vec<u8>, chunk: &StreamChunkPayload| {
+                let json = serde_json::to_string(chunk).expect("serialize sse chunk");
+                let mut frame = Vec::with_capacity(json.len() + 8);
+                frame.extend_from_slice(b"data: ");
+                frame.extend_from_slice(json.as_bytes());
+                frame.extend_from_slice(b"\n\n");
+                out_buf.extend_from_slice(&encode_http_chunk(&frame));
+            };
+            let ensure_headers_and_role = |out_buf: &mut Vec<u8>, sent: &mut bool, ka: bool| {
+                if !*sent {
+                    *sent = true;
+                    out_buf.extend_from_slice(
+                        format_sse_response_headers_keep_alive(ka).as_bytes(),
+                    );
+                    let role_chunk = StreamChunkPayload {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model_name.clone(),
+                        choices: vec![StreamChoicePayload {
+                            index: 0,
+                            delta: StreamDeltaPayload {
+                                role: Some("assistant"),
+                                ..Default::default()
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    append_sse_chunk(out_buf, &role_chunk);
+                }
+            };
             loop {
                 let ev = match next_event(stream, &mut event_rx, &mut watch_peer).await {
                     Next::Event(ev) => ev,
                     Next::WorkerGone => break,
-                    Next::ClientGone => return Ok(()),
+                    Next::ClientGone => {
+                        *keep_alive = false;
+                        return Ok(());
+                    }
                 };
-                let (parsed, finished) = match ev {
-                    StreamEvent::Token(tok_id) => {
-                        let (parsed, hit_stop) = consumer.push_token(tok_id);
-                        if hit_stop {
-                            stop_flag.store(true, Ordering::Relaxed);
+                // Coalesce any additional tokens already buffered in `event_rx` (e.g., from a
+                // speculative verify block) into a single SSE write burst.
+                let mut batch = vec![ev];
+                if matches!(batch[0], StreamEvent::Token(_)) {
+                    while let Ok(more) = event_rx.try_recv() {
+                        let is_tok = matches!(more, StreamEvent::Token(_));
+                        batch.push(more);
+                        if !is_tok {
+                            break;
                         }
-                        (parsed, None)
                     }
-                    StreamEvent::Done {
-                        summary,
-                        queue_wait_us,
-                    } => {
-                        let (tail, finish_reason) = consumer.finish(summary.finish_reason);
-                        (tail, Some((finish_reason, summary, queue_wait_us)))
-                    }
-                    StreamEvent::Error(err_msg) => {
-                        return write_sse_error(stream, &err_msg).await;
-                    }
-                };
-                if let Some(err) = parsed.tool_call_errors.first() {
-                    return write_sse_error(stream, &invalid_tool_call_message(err)).await;
                 }
-                if !parsed.reasoning_content.is_empty() || !parsed.content.is_empty() {
+                let mut combined_reasoning = String::new();
+                let mut combined_content = String::new();
+                let mut combined_tool_deltas = Vec::new();
+                let mut combined_tool_calls = Vec::new();
+                let mut first_tool_err: Option<String> = None;
+                let mut finished = None;
+                for item in batch {
+                    match item {
+                        StreamEvent::Token(tok_id) => {
+                            let (parsed, hit_stop) = consumer.push_token(tok_id);
+                            if hit_stop {
+                                stop_flag.store(true, Ordering::Relaxed);
+                            }
+                            if first_tool_err.is_none() {
+                                first_tool_err = parsed.tool_call_errors.into_iter().next();
+                            }
+                            combined_reasoning.push_str(&parsed.reasoning_content);
+                            combined_content.push_str(&parsed.content);
+                            combined_tool_deltas.extend(parsed.tool_call_deltas);
+                            combined_tool_calls.extend(parsed.tool_calls);
+                        }
+                        StreamEvent::Done {
+                            summary,
+                            queue_wait_us,
+                        } => {
+                            let (tail, finish_reason) = consumer.finish(summary.finish_reason);
+                            if first_tool_err.is_none() {
+                                first_tool_err = tail.tool_call_errors.into_iter().next();
+                            }
+                            combined_reasoning.push_str(&tail.reasoning_content);
+                            combined_content.push_str(&tail.content);
+                            combined_tool_deltas.extend(tail.tool_call_deltas);
+                            combined_tool_calls.extend(tail.tool_calls);
+                            finished = Some((finish_reason, summary, queue_wait_us));
+                        }
+                        StreamEvent::Error(err_msg) => {
+                            *keep_alive = false;
+                            if !headers_sent {
+                                return write_error_json(
+                                    stream,
+                                    500,
+                                    "Internal Server Error",
+                                    &err_msg,
+                                )
+                                .await;
+                            }
+                            return write_sse_error(stream, &err_msg).await;
+                        }
+                    }
+                }
+                if let Some(err) = first_tool_err {
+                    *keep_alive = false;
+                    let msg = invalid_tool_call_message(&err);
+                    if !headers_sent {
+                        return write_error_json(stream, 500, "Internal Server Error", &msg).await;
+                    }
+                    return write_sse_error(stream, &msg).await;
+                }
+                let mut wire_buf = Vec::new();
+                ensure_headers_and_role(&mut wire_buf, &mut headers_sent, *keep_alive);
+                if !combined_reasoning.is_empty() || !combined_content.is_empty() {
                     let chunk = StreamChunkPayload {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -4584,18 +4818,56 @@ mod server_impl {
                             index: 0,
                             delta: StreamDeltaPayload {
                                 role: None,
-                                reasoning_content: (!parsed.reasoning_content.is_empty())
-                                    .then_some(parsed.reasoning_content),
-                                content: (!parsed.content.is_empty()).then_some(parsed.content),
+                                reasoning_content: (!combined_reasoning.is_empty())
+                                    .then_some(combined_reasoning),
+                                content: (!combined_content.is_empty()).then_some(combined_content),
                                 tool_calls: None,
                             },
                             finish_reason: None,
                         }],
                         usage: None,
                     };
-                    write_sse_chunked(stream, &chunk).await?;
+                    append_sse_chunk(&mut wire_buf, &chunk);
                 }
-                for tc in parsed.tool_calls {
+                for td in combined_tool_deltas {
+                    streamed_tool_indices.insert(td.index);
+                    next_tool_idx = next_tool_idx.max(td.index + 1);
+                    let tc_chunk = StreamChunkPayload {
+                        id: completion_id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: model_name.clone(),
+                        choices: vec![StreamChoicePayload {
+                            index: 0,
+                            delta: StreamDeltaPayload {
+                                role: None,
+                                reasoning_content: None,
+                                content: None,
+                                tool_calls: Some(vec![StreamToolCallDelta {
+                                    index: td.index,
+                                    id: td.id.clone(),
+                                    kind: td.id.as_ref().map(|_| "function"),
+                                    function: super::protocol::StreamToolCallFunctionDelta {
+                                        name: td.name,
+                                        arguments: td.arguments_delta,
+                                    },
+                                }]),
+                            },
+                            finish_reason: None,
+                        }],
+                        usage: None,
+                    };
+                    append_sse_chunk(&mut wire_buf, &tc_chunk);
+                }
+                for tc in combined_tool_calls {
+                    // Only emit the monolithic tool call if it wasn't already streamed incrementally.
+                    let idx_from_id = tc
+                        .id
+                        .strip_prefix("call_")
+                        .and_then(|s| s.parse::<usize>().ok());
+                    if idx_from_id.is_some_and(|i| streamed_tool_indices.contains(&i)) {
+                        continue;
+                    }
                     let tc_chunk = StreamChunkPayload {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -4609,10 +4881,10 @@ mod server_impl {
                                 content: None,
                                 tool_calls: Some(vec![StreamToolCallDelta {
                                     index: next_tool_idx,
-                                    id: tc.id,
-                                    kind: "function",
-                                    function: ToolCallFunctionPayload {
-                                        name: tc.name,
+                                    id: Some(tc.id),
+                                    kind: Some("function"),
+                                    function: super::protocol::StreamToolCallFunctionDelta {
+                                        name: Some(tc.name),
                                         arguments: tc.arguments_json,
                                     },
                                 }]),
@@ -4622,7 +4894,7 @@ mod server_impl {
                         usage: None,
                     };
                     next_tool_idx += 1;
-                    write_sse_chunked(stream, &tc_chunk).await?;
+                    append_sse_chunk(&mut wire_buf, &tc_chunk);
                 }
                 if let Some((finish_reason, summary, queue_wait_us)) = finished {
                     export_telemetry(finish_reason, &summary, queue_wait_us);
@@ -4639,7 +4911,7 @@ mod server_impl {
                         }],
                         usage: None,
                     };
-                    write_sse_chunked(stream, &finish_chunk).await?;
+                    append_sse_chunk(&mut wire_buf, &finish_chunk);
 
                     if include_usage {
                         prep_timing.queue_wait_us = queue_wait_us;
@@ -4651,17 +4923,27 @@ mod server_impl {
                             choices: Vec::new(),
                             usage: Some(usage_from_summary(&summary, prep_timing.to_http_phase())),
                         };
-                        write_sse_chunked(stream, &usage_chunk).await?;
+                        append_sse_chunk(&mut wire_buf, &usage_chunk);
                     }
-                    write_http_chunk(stream, b"data: [DONE]\n\n").await?;
-                    stream.write_all(b"0\r\n\r\n").await?;
+                    wire_buf.extend_from_slice(&encode_http_chunk(b"data: [DONE]\n\n"));
+                    wire_buf.extend_from_slice(b"0\r\n\r\n");
+                    stream.write_all(&wire_buf).await?;
                     stream.flush().await?;
                     return Ok(());
+                }
+                if !wire_buf.is_empty() {
+                    stream.write_all(&wire_buf).await?;
+                    stream.flush().await?;
                 }
             }
 
             // The worker dropped the job without a final event, so the answer is incomplete.
-            write_sse_error(stream, WORKER_GONE).await?;
+            *keep_alive = false;
+            if !headers_sent {
+                write_error_json(stream, 500, "Internal Server Error", WORKER_GONE).await?;
+            } else {
+                write_sse_error(stream, WORKER_GONE).await?;
+            }
         } else {
             let mut reasoning = String::new();
             let mut content = String::new();
@@ -4761,7 +5043,18 @@ mod server_impl {
                 summary.prefix_reused_tokens + summary.session_cache_reused_tokens,
                 summary.vision_cache_hits,
             ));
-            write_json_response_with_headers(stream, 200, "OK", &extra_headers, &payload).await?;
+            let header = format_json_response_head_keep_alive(
+                200,
+                "OK",
+                &extra_headers,
+                payload.len(),
+                *keep_alive,
+            );
+            let mut resp_buf = Vec::with_capacity(header.len() + payload.len());
+            resp_buf.extend_from_slice(header.as_bytes());
+            resp_buf.extend_from_slice(payload.as_bytes());
+            stream.write_all(&resp_buf).await?;
+            stream.flush().await?;
         }
 
         Ok(())
@@ -4772,7 +5065,7 @@ mod server_impl {
     async fn handle_prewarm(
         stream: &mut TcpStream,
         state: &Arc<AppState>,
-        req_headers: &HashMap<String, String>,
+        req_headers: &OrderedHeaders,
         body: &[u8],
     ) -> std::io::Result<()> {
         let started = Instant::now();
@@ -4982,18 +5275,6 @@ mod server_impl {
         stream.flush().await
     }
 
-    async fn write_sse_chunked(
-        stream: &mut TcpStream,
-        chunk: &StreamChunkPayload,
-    ) -> std::io::Result<()> {
-        let json = serde_json::to_string(chunk).expect("serialize sse chunk");
-        let mut frame = Vec::with_capacity(json.len() + 8);
-        frame.extend_from_slice(b"data: ");
-        frame.extend_from_slice(json.as_bytes());
-        frame.extend_from_slice(b"\n\n");
-        write_http_chunk(stream, &frame).await
-    }
-
     /// Ends an SSE response with an error event, then the `[DONE]` marker and the final chunk.
     async fn write_sse_error(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
         let err_sse = format!(
@@ -5045,8 +5326,9 @@ mod server_impl {
 
     async fn read_http_request(
         stream: &mut TcpStream,
+        carry: &mut Vec<u8>,
     ) -> std::result::Result<Option<HttpRequest>, HttpParseError> {
-        let mut buf = Vec::with_capacity(4096);
+        let mut buf = std::mem::take(carry);
         let mut tmp = vec![0u8; 128 * 1024];
 
         let header_end = loop {
@@ -5084,8 +5366,9 @@ mod server_impl {
             .next()
             .ok_or_else(|| HttpParseError::bad_request("missing HTTP path"))?
             .to_string();
+        let http_version = parts.next().unwrap_or("HTTP/1.1").to_string();
 
-        let mut headers: HashMap<String, String> = HashMap::new();
+        let mut headers = OrderedHeaders::default();
         for line in lines {
             if let Some((name, value)) = line.split_once(':') {
                 let key = name.trim().to_ascii_lowercase();
@@ -5121,10 +5404,15 @@ mod server_impl {
             v.split(',')
                 .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
         });
+        if is_chunked && headers.get("content-length").is_some() {
+            return Err(HttpParseError::bad_request(
+                "request must not include both Transfer-Encoding and Content-Length",
+            ));
+        }
 
         let body_start = header_end + 4;
         let body = if is_chunked {
-            read_chunked_body(stream, buf[body_start..].to_vec()).await?
+            read_chunked_body(stream, buf[body_start..].to_vec(), carry).await?
         } else {
             let content_length = match headers.get("content-length") {
                 Some(raw) => raw.parse::<usize>().map_err(|_| {
@@ -5153,13 +5441,17 @@ mod server_impl {
                 }
                 body.extend_from_slice(&tmp[..n]);
             }
-            body.truncate(content_length);
+            if body.len() > content_length {
+                carry.extend_from_slice(&body[content_length..]);
+                body.truncate(content_length);
+            }
             body
         };
 
         Ok(Some(HttpRequest {
             method,
             path,
+            http_version,
             headers,
             body,
         }))
@@ -5168,6 +5460,7 @@ mod server_impl {
     async fn read_chunked_body(
         stream: &mut TcpStream,
         mut raw: Vec<u8>,
+        carry: &mut Vec<u8>,
     ) -> std::result::Result<Vec<u8>, HttpParseError> {
         let mut decoded = Vec::new();
         let mut cursor = 0usize;
@@ -5202,6 +5495,36 @@ mod server_impl {
             cursor = line_end + 2;
 
             if chunk_size == 0 {
+                // Consume optional trailer header lines and the terminating empty `\r\n` so
+                // neither disconnect detection (`stream.peek`) nor HTTP/1.1 Keep-Alive sees
+                // stale bytes in the socket receive buffer.
+                loop {
+                    let trailer_end = loop {
+                        if let Some(rel) = find_crlf(&raw[cursor..]) {
+                            break cursor + rel;
+                        }
+                        if raw.len() - cursor > MAX_HEADER_BYTES {
+                            return Err(HttpParseError::bad_request("chunk trailer too long"));
+                        }
+                        let n = stream.read(&mut tmp).await.map_err(|e| {
+                            HttpParseError::bad_request(format!("read chunk trailer error: {e}"))
+                        })?;
+                        if n == 0 {
+                            return Err(HttpParseError::bad_request(
+                                "unexpected EOF in chunked trailer",
+                            ));
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                    };
+                    let empty_line = trailer_end == cursor;
+                    cursor = trailer_end + 2;
+                    if empty_line {
+                        break;
+                    }
+                }
+                if cursor < raw.len() {
+                    carry.extend_from_slice(&raw[cursor..]);
+                }
                 break;
             }
             if decoded.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
@@ -5304,7 +5627,7 @@ mod server_impl {
             let (telemetry_tx, _telemetry) = mpsc::channel(1);
             let tokenizer = Qwen4Tokenizer::from_in_memory(
                 (0u8..=255).map(|n| (vec![n], i32::from(n))).collect(),
-                HashMap::from([
+                std::collections::HashMap::from([
                     (crate::qwen4_tokenizer::VISION_START_ID, "<|vision_start|>".to_string()),
                     (crate::qwen4_tokenizer::VISION_END_ID, "<|vision_end|>".to_string()),
                     (IMAGE_PAD_ID, "<|image_pad|>".to_string()),
@@ -5352,8 +5675,13 @@ mod server_impl {
 
         fn chat_request(headers: &str, body: &serde_json::Value) -> String {
             let body = body.to_string();
+            let conn = if headers.to_ascii_lowercase().contains("connection:") {
+                ""
+            } else {
+                "Connection: close\r\n"
+            };
             format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{conn}{headers}Content-Length: {}\r\n\r\n{body}",
                 body.len()
             )
         }
@@ -5495,6 +5823,140 @@ mod server_impl {
         /// A worker that streams one token and then drops its job without a final event.
         fn vanish(job: Box<GenerateJob>) {
             job.event_tx.send(StreamEvent::Token(i32::from(b'x'))).ok().unwrap();
+        }
+
+        #[tokio::test]
+        async fn tdd_deferred_sse_returns_http_500_on_immediate_worker_error() {
+            let mut body = strict_review_request(true);
+            body["tools"] = serde_json::json!([]);
+            let response = chat_over_http(body, |job| {
+                let _ = job
+                    .event_tx
+                    .send(StreamEvent::Error("synthetic immediate failure".to_string()));
+            })
+            .await;
+            assert!(
+                response.starts_with("HTTP/1.1 500"),
+                "immediate stream error must return HTTP 500, not premature 200 OK: {response}"
+            );
+            assert!(response.contains("synthetic immediate failure"), "{response}");
+        }
+
+        #[tokio::test]
+        async fn tdd_chunked_post_consumes_final_crlf_and_preserves_disconnect_detection() {
+            let (job_tx, mut jobs) = mpsc::channel(2);
+            let state = review_state(job_tx, review_caches(None), None);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let readiness = Arc::new(ServerReadiness::new());
+            readiness.set_ready(state).await;
+            let server_task = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let _ = handle_connection(sock, readiness).await;
+            });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let payload = serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            })
+            .to_string();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                payload.len(),
+                payload
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+
+            let GpuJob::Generate(job) = jobs.recv().await.unwrap() else {
+                panic!("expected Generate job");
+            };
+            // Drop client socket while job is waiting; stop_flag MUST flip true!
+            drop(client);
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while !job.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                job.stop_flag.load(Ordering::Relaxed),
+                "chunked POST must consume trailing CRLF so disconnect detection trips stop_flag"
+            );
+            drop(job);
+            let _ = server_task.await;
+        }
+
+        #[tokio::test]
+        async fn tdd_http11_keep_alive_serves_two_requests_on_one_socket() {
+            let (job_tx, mut jobs) = mpsc::channel(4);
+            let state = review_state(job_tx, review_caches(None), None);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let readiness = Arc::new(ServerReadiness::new());
+            readiness.set_ready(state).await;
+            let server_task = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let _ = handle_connection(sock, readiness).await;
+            });
+            let worker_task = tokio::spawn(async move {
+                for reply in ["one", "two"] {
+                    let GpuJob::Generate(job) = jobs.recv().await.unwrap() else {
+                        panic!("expected Generate job");
+                    };
+                    for b in reply.bytes() {
+                        let _ = job.event_tx.send(StreamEvent::Token(i32::from(b)));
+                    }
+                    let _ = job.event_tx.send(StreamEvent::Done {
+                        summary: Box::new(GenerateSummary {
+                            finish_reason: "stop",
+                            completion_tokens: reply.len(),
+                            ..GenerateSummary::default()
+                        }),
+                        queue_wait_us: 0,
+                    });
+                }
+            });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "none",
+                "stream": false
+            })
+            .to_string();
+            let req1 = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let req2 = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            client.write_all(req1.as_bytes()).await.unwrap();
+            client.write_all(req2.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+
+            let mut all = String::new();
+            client.read_to_string(&mut all).await.unwrap();
+            assert!(all.contains("Connection: keep-alive"), "{all}");
+            assert!(all.contains("\"content\":\"one\""), "{all}");
+            assert!(all.contains("\"content\":\"two\""), "{all}");
+            let _ = worker_task.await;
+            let _ = server_task.await;
+        }
+
+        #[tokio::test]
+        async fn tdd_rejects_chunked_plus_content_length_smuggling_with_400() {
+            let (job_tx, jobs) = mpsc::channel(1);
+            let state = review_state(job_tx, review_caches(None), None);
+            let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n0\r\n\r\n".to_string();
+            let resp = exchange_over_http(state, jobs, req, |_| {}).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "Transfer-Encoding + Content-Length must be rejected with HTTP 400: {resp}"
+            );
         }
 
         fn hello(stream: bool) -> serde_json::Value {
@@ -6046,7 +6508,7 @@ mod tests {
         assert_eq!(req.effective_enable_thinking(), Some(false));
         assert_eq!(req.effective_reasoning_effort().as_deref(), Some("off"));
         assert!(!req.effective_preserve_thinking());
-        let sp = req.sampling_params();
+        let sp = req.sampling_params_checked().unwrap();
         assert!((sp.temperature - 0.6).abs() < 1e-6);
         assert!((sp.top_p - 0.9).abs() < 1e-6);
         assert_eq!(sp.top_k, 40);
@@ -6114,10 +6576,10 @@ mod tests {
                     content: Some("ok".to_string()),
                     tool_calls: Some(vec![StreamToolCallDelta {
                         index: 0,
-                        id: "call_0".to_string(),
-                        kind: "function",
-                        function: ToolCallFunctionPayload {
-                            name: "ping".to_string(),
+                        id: Some("call_0".to_string()),
+                        kind: Some("function"),
+                        function: super::protocol::StreamToolCallFunctionDelta {
+                            name: Some("ping".to_string()),
                             arguments: "{}".to_string(),
                         },
                     }]),
@@ -6338,7 +6800,7 @@ mod tests {
 
     #[test]
     fn sse_response_headers_disable_proxy_buffering_and_chunk_encoder_coalesces_single_frame() {
-        let head = super::protocol::format_sse_response_headers();
+        let head = super::protocol::format_sse_response_headers_keep_alive(false);
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head.contains("Content-Type: text/event-stream; charset=utf-8\r\n"));
         assert!(head.contains("Transfer-Encoding: chunked\r\n"));
@@ -8130,7 +8592,8 @@ mod tests {
                 .interactive
         );
         assert!(admit(&[("x-perence-priority", "interactive")], body, false).interactive);
-        assert!(!admit(&[], body, false).interactive);
+        assert!(admit(&[], body, false).interactive);
+        assert!(!admit(&[("x-perence-priority", "background")], body, false).interactive);
     }
 
     #[test]
@@ -8294,11 +8757,11 @@ mod tests {
     fn track_s_responses_are_no_store_and_cors_allows_privacy_headers() {
         use super::protocol::{
             CORS_HEADERS, format_accepted_response, format_json_response_head,
-            format_no_content_response, format_sse_response_headers,
+            format_no_content_response, format_sse_response_headers_keep_alive,
             format_vision_cache_miss_response,
         };
 
-        let sse = format_sse_response_headers();
+        let sse = format_sse_response_headers_keep_alive(false);
         assert!(sse.contains("Cache-Control: no-store\r\n"));
         assert!(!sse.contains("no-cache"));
         assert!(format_vision_cache_miss_response(&[]).contains("Cache-Control: no-store\r\n"));
@@ -9103,5 +9566,152 @@ mod tests {
         assert_eq!(idx.lookup(Some("acme"), &live_sha, now), Some((1, 4, 4)));
         assert_eq!(idx.lookup(Some("acme"), &live_sha2, now), Some((1, 4, 4)));
         assert_eq!(idx.lookup(Some("acme"), &expired_sha, now), None);
+    }
+
+    #[test]
+    fn tdd_priority_default_is_consistent_and_blind_cache_does_not_demote() {
+        use std::time::{Duration, Instant};
+
+        let fence = qwen4_cache::RunDeletionFence::new(Duration::from_secs(300));
+        let now = Instant::now();
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+
+        // 1. Generic request with NO priority header must default to Interactive in BOTH queue
+        //    admission (`admission.interactive`) and engine scheduling.
+        let generic_headers: [(&str, &str); 0] = [];
+        let env_generic = super::protocol::parse_request_envelope_with_ext(
+            generic_headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm_generic = super::protocol::EngineAdmission::new_with_ext(
+            env_generic,
+            generic_headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(
+            adm_generic.interactive,
+            "generic request without x-perence-priority must default to interactive"
+        );
+
+        // 2. Adding blind cache key + tenant + run (without explicit background priority) must NOT
+        //    silently demote the synthesized contract to Background.
+        let blind_headers = [
+            ("x-perence-cache-key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "run-1"),
+            ("x-perence-cache-ttl", "60"),
+        ];
+        let env_blind = super::protocol::parse_request_envelope_with_ext(
+            blind_headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm_blind = super::protocol::EngineAdmission::new_with_ext(
+            env_blind,
+            blind_headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(adm_blind.interactive, "blind-cached request without priority header must stay interactive");
+        assert_eq!(
+            adm_blind.contract.as_ref().map(|c| c.priority),
+            Some(crate::tool_routing::RequestPriority::Interactive),
+            "synthesized blind-cache contract must not silently demote to Background"
+        );
+
+        // 3. Explicit background priority is respected consistently everywhere.
+        let bg_headers = [
+            ("x-perence-priority", "background"),
+            ("x-perence-cache-key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "run-2"),
+        ];
+        let env_bg = super::protocol::parse_request_envelope_with_ext(
+            bg_headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm_bg = super::protocol::EngineAdmission::new_with_ext(
+            env_bg,
+            bg_headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(!adm_bg.interactive, "explicit background priority must route to background lane");
+        assert_eq!(
+            adm_bg.contract.as_ref().map(|c| c.priority),
+            Some(crate::tool_routing::RequestPriority::Background),
+        );
+    }
+
+    #[test]
+    fn tdd_http_streaming_lifecycle_invariants() {
+        let src = include_str!("live_server.rs");
+        // 1. Chunked POST must consume trailing CRLF / trailers after `chunk_size == 0` so
+        //    disconnect detection (`stream.peek`) and Keep-Alive never see leftover bytes.
+        let cb_start = src.find("async fn read_chunked_body(").expect("read_chunked_body");
+        let cb_end = cb_start + 2200.min(src.len() - cb_start);
+        let cb_body = &src[cb_start..cb_end];
+        assert!(
+            !cb_body.contains("if chunk_size == 0 {\n                break;\n            }"),
+            "read_chunked_body must consume trailing headers + final CRLF after chunk_size == 0"
+        );
+        // 2. HTTP request headers must be insertion-ordered, not randomized HashMap.
+        let hdr_start = src.find("async fn read_http_request(").expect("read_http_request");
+        let hdr_body = &src[hdr_start..hdr_start + 2000];
+        assert!(
+            !hdr_body.contains("let mut headers: HashMap<String, String>"),
+            "HTTP request headers must use deterministic ordered storage, not HashMap"
+        );
+        // 3. SSE streaming must defer HTTP 200 OK until first Token/Done (never write headers before next_event).
+        let sse_start = src.find("if stream_mode {").expect("stream_mode");
+        let sse_head = &src[sse_start..sse_start + 800];
+        assert!(
+            !sse_head.contains("let headers = format_sse_response_headers();\n            stream.write_all"),
+            "SSE streaming must defer HTTP 200 OK until first event so errors return HTTP 4xx/5xx"
+        );
+    }
+
+    #[test]
+    fn tdd_priority_channel_capacity_prevents_burst_head_of_line_blocking() {
+        let src = include_str!("live_server.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("mpsc::channel::<GpuJob>(64)"),
+            "GPU job ingress channel must not be capped at 64 (blocks interactive bursts before PriorityLanes)"
+        );
+        const {
+            assert!(
+                super::protocol::GPU_JOB_CHANNEL_CAPACITY >= 1024,
+                "GPU job ingress channel capacity must accommodate high-concurrency bursts"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_logit_bias_rejects_out_of_vocab_and_clamps_range() {
+        let out_of_range: super::protocol::OpenAiChatRequest = serde_json::from_value(
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_bias": { "999999": 5.0 }
+            }),
+        )
+        .unwrap();
+        assert!(
+            out_of_range.sampling_params_checked().is_err(),
+            "token id >= VOCAB_SIZE must be rejected with 400"
+        );
+
+        let extreme: super::protocol::OpenAiChatRequest = serde_json::from_value(
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_bias": { "42": 500.0, "43": -500.0 }
+            }),
+        )
+        .unwrap();
+        let sp = extreme.sampling_params_checked().unwrap();
+        assert_eq!(sp.logit_bias, vec![(42, 100.0), (43, -100.0)]);
     }
 }

@@ -436,7 +436,7 @@ pub fn cliff_aware_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> O
     if c == 0 || c > max_slots {
         return None;
     }
-    const CANDIDATES: [usize; 11] = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32];
+    const CANDIDATES: [usize; 13] = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64];
     for &b in &CANDIDATES {
         if b < c || b > max_slots {
             continue;

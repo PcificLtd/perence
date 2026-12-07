@@ -577,8 +577,6 @@ mod cuda_impl {
         }
     }
 
-    type CuMemGenericAllocationHandle = u64;
-
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct CuMemLocation {

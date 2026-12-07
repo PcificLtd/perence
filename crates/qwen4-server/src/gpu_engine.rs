@@ -11579,7 +11579,6 @@ impl<B: Clone> DeviceVisionCache<B> {
     }
 
     /// Whether a live entry for `key` and `grid_thw` is cached.
-    #[cfg(test)]
     pub(crate) fn contains(&self, key: &VramVisionKey, grid_thw: (usize, usize, usize), now: std::time::Instant) -> bool {
         self.position(key, grid_thw, now).is_some()
     }
@@ -28468,7 +28467,7 @@ mod cuda_engine {
                                 if ctx.v30.gdn_2warp {
                                     launch_v30(k, V30_GDN_RECUR_2WARP, V30_GDN_RECUR_2WARP_DIMS, stream, ctx.use_pdl, args)?;
                                 } else {
-                                    launch_v28(k, V28_GDN_RECUR, V28_GDN_RECUR_DIMS, stream, ctx.use_pdl, args)?;
+                                    launch_v28(k, V28_GDN_RECUR, v28_gdn_recur_dims(ctx.sm_grid.sm_count), stream, ctx.use_pdl, args)?;
                                 }
                             } else {
                                 let dv_tiles = v27_gdn_recur_dv_tiles(ctx.sm_grid.sm_count as u32, p_rows).max(2);
@@ -32769,6 +32768,13 @@ mod cuda_engine {
             match self {
                 Self::Device(b) => b.device_ptr(),
                 Self::ElasticVmm(p) => p.device_ptr(),
+            }
+        }
+
+        fn bytes(&self) -> usize {
+            match self {
+                Self::Device(b) => b.bytes(),
+                Self::ElasticVmm(p) => p.mapped_bytes(),
             }
         }
 
@@ -37164,7 +37170,7 @@ mod cuda_engine {
                         let bf16_embeddings: Vec<u16> = raw
                             .chunks_exact(4)
                             .map(|c| {
-                                super::f32_to_bf16_bits(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                f32_to_bf16_bits(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             })
                             .collect();
                         let emb = qwen4_cache::ttl_session_cache::VisionEmbedding {

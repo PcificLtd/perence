@@ -10916,6 +10916,26 @@ impl Dflash2Coverage {
     }
 }
 
+/// Whether a plain concurrent decode step at `pos` should ingest `slot`'s taps into its DFlash2
+/// ring so later speculative rounds can resume. When V31 partial-ring attention is loaded
+/// (`allow_partial_ring == true`), any in-range slot whose ring fell behind `pos` (after a
+/// cooldown skip-ingest or a prefix restore without a ring snapshot) is re-anchored at
+/// `[pos, pos + 1)` via [`Dflash2Coverage::advance`]; without partial-ring support, only a ring
+/// already contiguous at `pos` is ingested.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn should_ingest_concurrent_ring_row(
+    slot: usize,
+    spec_slots: usize,
+    coverage: Option<Dflash2Coverage>,
+    pos: usize,
+    allow_partial_ring: bool,
+) -> bool {
+    let Some(cov) = coverage else {
+        return false;
+    };
+    slot < spec_slots && (allow_partial_ring || cov.end == pos)
+}
+
 /// Exact prefix a ring snapshot was taken at: its length and a SHA-256 over every token, its
 /// M-RoPE position and the raw hash of any image starting there (the same digest the plaintext
 /// checkpoint store keys by). Two prompts that render the same placeholder tokens for different
@@ -33998,8 +34018,9 @@ mod cuda_engine {
         }
 
         /// Keeps each speculative slot's DFlash2 ring in step with a non-speculative concurrent
-        /// step: ingests row `c`'s taps at its fed position for every slot whose ring ends there,
-        /// so the next tick may run a speculative round. Launch-only.
+        /// step: ingests row `c`'s taps at its fed position for every eligible slot (and re-anchors
+        /// gapped/empty rings when V31 partial-ring attention is loaded), so the next tick may run
+        /// a speculative round. Launch-only.
         fn ingest_concurrent_ring_rows(
             &self,
             pool: &mut ConcurrentGpuPool,
@@ -34009,14 +34030,23 @@ mod cuda_engine {
             if self.concurrent_ring_taps(pool) == 0 || self.dflash2_engine_launch().is_none() {
                 return Ok(());
             }
+            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
             let Some(spec) = pool.spec.as_mut() else {
                 return Ok(());
             };
             let mut ingest = Vec::new();
             let mut runs: Vec<(usize, usize, usize)> = Vec::new();
             for (row, r) in rows.iter().enumerate() {
-                let pos = r.kv_len.saturating_sub(1);
-                if r.slot >= spec.spec_slots || spec.dflash2_coverage[r.slot].end != pos {
+                let Some(pos) = r.kv_len.checked_sub(1) else {
+                    continue;
+                };
+                if !super::should_ingest_concurrent_ring_row(
+                    r.slot,
+                    spec.spec_slots,
+                    spec.dflash2_coverage.get(r.slot).copied(),
+                    pos,
+                    allow_partial,
+                ) {
                     continue;
                 }
                 runs.push((row, ingest.len(), 1));
@@ -61882,6 +61912,54 @@ mod tests {
             full_passes[SLOT_SPEC_COOLDOWN_TICKS_UMA as usize + 2],
             "spec",
             "batch must immediately resume speculating once the hard veto clears"
+        );
+    }
+
+    #[test]
+    fn f14_partial_ring_reanchors_after_cooldown_skip_ingest_or_prefix_miss() {
+        // Case 1: slot's ring fell behind `pos` after cooldown skip-ingest (e.g. end=500, pos=548).
+        let mut stale = Dflash2Coverage { from: 0, end: 500 };
+        assert!(
+            should_ingest_concurrent_ring_row(0, 32, Some(stale), 548, true),
+            "V31 partial-ring mode must re-anchor a stale ring on the next ingested plain step"
+        );
+        assert!(
+            !should_ingest_concurrent_ring_row(0, 32, Some(stale), 548, false),
+            "legacy full-window mode must not ingest a gapped ring"
+        );
+        // After ingesting pos=548, coverage advances to [548, 549), which is immediately valid
+        // for partial-ring speculation on the next tick (cur_pos = 549, kv_len = 550).
+        stale.advance(548, 1);
+        assert_eq!(stale, Dflash2Coverage { from: 548, end: 549 });
+        assert!(stale.is_partial_valid(549));
+        assert_eq!(stale.ctx_from(DFLASH2_SLIDING_WINDOW, 549), 548);
+
+        // Case 2: prefix-restored slot with an empty ring (from=0, end=0) at pos=5120.
+        let mut empty = Dflash2Coverage::default();
+        assert!(
+            should_ingest_concurrent_ring_row(3, 32, Some(empty), 5120, true),
+            "V31 partial-ring mode must seed an empty prefix-restored ring on its first plain step"
+        );
+        empty.advance(5120, 1);
+        assert!(empty.is_partial_valid(5121));
+        assert_eq!(empty.ctx_from(DFLASH2_SLIDING_WINDOW, 5121), 5120);
+
+        // Case 3: out-of-range slot or missing coverage entry is never ingested.
+        assert!(!should_ingest_concurrent_ring_row(32, 32, Some(empty), 5121, true));
+        assert!(!should_ingest_concurrent_ring_row(0, 32, None, 5121, true));
+
+        // Verify `ingest_concurrent_ring_rows` actually uses `should_ingest_concurrent_ring_row`
+        // with `dflash2_attn_partial_v31.is_some()` instead of permanently skipping `end != pos`.
+        let src = include_str!("gpu_engine.rs");
+        let start = src.find("fn ingest_concurrent_ring_rows(").expect("ingest fn");
+        let body = &src[start..start + src[start..].find("fn decode_concurrent_step(").expect("end")];
+        assert!(
+            body.contains("should_ingest_concurrent_ring_row("),
+            "ingest_concurrent_ring_rows must delegate to should_ingest_concurrent_ring_row"
+        );
+        assert!(
+            body.contains("dflash2_attn_partial_v31.is_some()"),
+            "ingest_concurrent_ring_rows must pass allow_partial_ring from dflash2_attn_partial_v31"
         );
     }
 }

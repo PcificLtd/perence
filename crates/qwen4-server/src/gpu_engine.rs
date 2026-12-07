@@ -2597,8 +2597,9 @@ pub fn select_adaptive_spec_k(
 /// Hardware-aware adaptive verify width selector:
 /// - Explicit `QWEN4_CONCURRENT_SPEC_MAX_K` override (`2..=16`) always wins.
 /// - On unified-memory GB10 Spark (`unified_memory == true`), defaults to compact `K = 4` for
-///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 `V31 M64` MoE stays active while
-///   eliminating `B = 128..256` verify bloat; `+15%..+25%` over `K = 8`) and `K = 8` for `C < 4`.
+///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 `V26 M32` MoE stays active while
+///   eliminating `B = 128..256` verify bloat; `+15%..+25%` over `K = 8`; `V31 M64` engages at
+///   `B >= 512`) and `K = 8` for `C < 4`.
 /// - On discrete GPUs (`unified_memory == false`), preserves `K = 8` for `C >= 8` and `K = 16`
 ///   for `C < 8`.
 pub fn select_adaptive_spec_k_for_hw(
@@ -6523,6 +6524,22 @@ impl ThinkingBudgetTracker {
         self.think_close
     }
 
+    /// Remaining thinking tokens before the configured soft/hard budget triggers, or `None` when
+    /// not currently inside `<think>`. Used to cap speculative verify width so a solo block cannot
+    /// overshoot the thinking budget.
+    pub fn remaining_before_limit(&self) -> Option<usize> {
+        if !self.in_think {
+            return None;
+        }
+        let limit = match (self.soft, self.hard) {
+            (Some(s), Some(h)) => s.min(h),
+            (Some(s), None) => s,
+            (None, Some(h)) => h,
+            (None, None) => return None,
+        };
+        Some(limit.saturating_sub(self.reasoning_tokens))
+    }
+
     /// `true` once the soft budget is reached, when the caller must say whether the last token's
     /// text ends a sentence.
     pub fn needs_sentence_check(&self) -> bool {
@@ -8945,7 +8962,7 @@ fn pack_gpu_sample_ctrl_bytes(
 
 /// Output stage compiled into a `B = 1..=8` single-graph decode/verify step.
 #[cfg(any(feature = "cuda", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DecodeOutputMode {
     /// Emit full `[B, VOCAB_SIZE]` FP32 logits for host-side sampling/verification.
     LogitsOnly,
@@ -9237,6 +9254,63 @@ enum MoeDecodePath {
     GroupedFp16x,
     /// `B > 8` (prefill) or fallback: BF16x2 grouped MoE.
     GroupedPrefill,
+}
+
+/// Per-key CUDA graph capture failure tracker with retry budget so a single shape-specific or
+/// transient capture failure falls back to eager for THAT `(bucket, mode)` key only rather than
+/// disabling CUDA graphs globally for the lifetime of the server.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone)]
+pub(crate) struct GraphCaptureFailureTracker<K: Eq + std::hash::Hash> {
+    failures: std::collections::HashMap<K, u8>,
+    max_retries: u8,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<K: Eq + std::hash::Hash> GraphCaptureFailureTracker<K> {
+    pub(crate) fn new(max_retries: u8) -> Self {
+        Self {
+            failures: std::collections::HashMap::new(),
+            max_retries: max_retries.max(1),
+        }
+    }
+
+    pub(crate) fn is_disabled(&self, key: &K) -> bool {
+        self.failures
+            .get(key)
+            .is_some_and(|&count| count >= self.max_retries)
+    }
+
+    pub(crate) fn record_failure(&mut self, key: K) -> u8 {
+        let entry = self.failures.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    pub(crate) fn record_success(&mut self, key: &K) {
+        self.failures.remove(key);
+    }
+}
+
+/// Decides whether concurrent plain decode may run the GPU batched Top-32 `lm_head` path.
+/// Fails closed when a grammar mask is active without `V31_LMHEAD_MASKED` so grammar-constrained
+/// rows NEVER fall through to an unmasked GPU `lm_head`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn should_use_batched_lmhead_concurrent(
+    has_topk_reduce: bool,
+    c: usize,
+    lm_head_128x4: bool,
+    has_gpu_mask: bool,
+    has_masked_lmhead_kernel: bool,
+) -> bool {
+    if !has_topk_reduce {
+        return false;
+    }
+    if has_gpu_mask {
+        has_masked_lmhead_kernel
+    } else {
+        c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4
+    }
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -13362,9 +13436,10 @@ pub const W4A4_WIDE_GPU_MIN_B: usize = 512;
 
 /// W4A4 FP4 Tensor Core MoE threshold on unified-memory Blackwell SoCs (`GB10 sm_121a`, 48 SMs):
 /// W4A16 register dequantization is MIO-throttled at ~109 GB/s on 48 SMs, whereas native Blackwell
-/// FP4 Tensor Cores (`V31 M64 W4A4`) eliminate the dequant bottleneck for `B >= 16` (`C = 16/32`
-/// plain decode, concurrent verify rounds, and prefill).
-pub const W4A4_UMA_GB10_MIN_B: usize = 16;
+/// FP4 Tensor Cores (`V26 M32 W4A4` for `B = 9..511`, `V31 M64 W4A4` for `B >= 512`) eliminate the
+/// `B = 9..=15` cliff right where [`select_moe_decode_path`] hands off from `DirectL2Batched`
+/// (`B <= 8`) to `GroupedPrefill` (`B >= 9`).
+pub const W4A4_UMA_GB10_MIN_B: usize = 9;
 
 /// `QWEN4_W4A4_PREFILL_MIN_B` when set, else [`W4A4_WIDE_GPU_MIN_B`] on `sm_120a` GPUs with at
 /// least [`W4A4_WIDE_GPU_MIN_SMS`] SMs and [`DEFAULT_W4A4_PREFILL_MIN_B`] elsewhere.
@@ -29428,6 +29503,8 @@ mod cuda_engine {
         use_pdl: bool,
         decode_graphs: Option<DecodeGraphSet>,
         single_decode_graphs: SingleGraphDecodeSet,
+        single_graph_failures: GraphCaptureFailureTracker<(usize, usize, DecodeOutputMode)>,
+        segmented_graph_failures: u8,
         mtp_sync_graphs_full: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_shortlist: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_full_stoch: [Option<CapturedGraph>; MAX_DECODE_BATCH],
@@ -29819,8 +29896,11 @@ mod cuda_engine {
         decode_graphs: HashMap<(usize, usize), ConcurrentDecodeGraph>,
         /// LRU order for [`Self::decode_graphs`] so long-running servers stay memory-bounded.
         decode_graph_lru: std::collections::VecDeque<(usize, usize)>,
-        /// `(C, attn_splits)` buckets whose capture failed; they keep the eager path.
-        graph_failed: HashSet<(usize, usize)>,
+        /// `(C, attn_splits)` capture failure tracker (per-key retry budget; failed keys stay eager).
+        graph_failures: GraphCaptureFailureTracker<(usize, usize)>,
+        /// `(C, attn_splits)` buckets that have completed at least one eager warmup step before
+        /// first CUDA graph capture so lazy kernel/plan init cannot trip capture.
+        warmed_buckets: HashSet<(usize, usize)>,
         /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
         /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
         ple_conv_ptrs: DeviceBuffer,
@@ -30182,7 +30262,8 @@ mod cuda_engine {
                 row_tables: Vec::new(),
                 decode_graphs: HashMap::new(),
                 decode_graph_lru: std::collections::VecDeque::new(),
-                graph_failed: HashSet::new(),
+                graph_failures: GraphCaptureFailureTracker::new(2),
+                warmed_buckets: HashSet::new(),
                 ple_conv_ptrs: backend.alloc_device_bytes(CONCURRENT_PLE_PTR_TABLE_BYTES)?,
                 topk_readback: backend
                     .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES)
@@ -31004,6 +31085,13 @@ mod cuda_engine {
             mut ls: LiveConcurrentSlot,
             poll_new_jobs: &mut dyn FnMut() -> Option<ConcurrentJob>,
         ) -> LoneSlotPromotion {
+            // Never bypass active JSON grammar constraints on solo promotion; keep grammar slots
+            // on the masked concurrent path (where grammar verification and masking are enforced).
+            if self.slot_grammars.get(slot).and_then(Option::as_ref).is_some()
+                || ls.job.input.json_schema.is_some()
+            {
+                return LoneSlotPromotion::Skipped(ls);
+            }
             let page_table = match sched.slot_state(slot) {
                 Some(st) => st.page_table.clone(),
                 None => return LoneSlotPromotion::Skipped(ls),
@@ -31024,26 +31112,34 @@ mod cuda_engine {
                         err: format!("{err:#}"),
                     };
                 }
+                // Preserve the slot's DFlash2 sliding-window KV ring into the single-stream
+                // engine instead of resetting coverage so solo speculative decode runs at full
+                // speed (~115+ tok/s) on tail stragglers.
+                if let (Some(spec), Some(d)) = (
+                    pool.spec.as_ref().filter(|s| slot < s.spec_slots),
+                    self.engine.dflash2.as_mut(),
+                ) && d.ring.bytes() == CONCURRENT_SPEC_RING_BYTES
+                {
+                    if let Err(err) = self.engine.mem_ops.memcpy_dtod_async(
+                        d.ring.device_ptr(),
+                        spec.ring_ptr(slot),
+                        CONCURRENT_SPEC_RING_BYTES,
+                        self.engine.backend.raw_stream(),
+                    ) {
+                        return LoneSlotPromotion::Failed {
+                            ls,
+                            err: format!("{err:#}"),
+                        };
+                    }
+                    d.coverage = spec.dflash2_coverage[slot];
+                }
             }
             self.engine.cur_pos = written_kv as i32;
             self.engine.invalidate_qsa();
             self.engine.next_rope_pos = ls.rope_pos;
             self.engine.active_ssm_bank = 0;
-            self.engine.restore_single_stream_l2_persist();
             self.engine.vram_state_clean_key = None;
             self.engine.vram_kv_prefix_sig = None;
-            if let Some(ref mut d) = self.engine.dflash2 {
-                d.coverage.reset();
-            }
-            // The slot advances on the single-stream path, so its pooled DFlash2 ring goes stale.
-            if let Some(spec) = self
-                .pool
-                .as_deref_mut()
-                .and_then(|p| p.spec.as_mut())
-                .filter(|s| slot < s.spec_slots)
-            {
-                spec.dflash2_coverage[slot].reset();
-            }
 
             let use_fused_topk = self.engine.can_use_fused_nvfp4_lmhead_topk();
             let decode_out_mode = select_decode_output_mode(
@@ -31052,6 +31148,21 @@ mod cuda_engine {
                 use_fused_topk,
             );
             let use_gpu_fast_sampling = decode_out_mode != DecodeOutputMode::LogitsOnly;
+            let use_solo_dflash2 = use_gpu_fast_sampling
+                && use_fused_topk
+                && self.engine.dflash2.is_some()
+                && self.engine.supports_zero_rollback_ckpts();
+            let use_shortlist = self.engine.dflash2_use_shortlist(
+                self.engine.lm_head_shortlist_ids.is_some()
+                    && self
+                        .engine
+                        .tokenizer
+                        .prompt_in_shortlist_ratio(
+                            &ls.job.input.prompt_tokens,
+                            &self.engine.shortlist_ids_host,
+                        )
+                        >= 0.85,
+            );
             let req_seed = if ls.job.input.sampling.seed != 0 {
                 ls.job.input.sampling.seed
             } else {
@@ -31067,33 +31178,236 @@ mod cuda_engine {
                         .unwrap_or_default();
                     let cur_kv = ls.history.len().saturating_sub(1);
                     let shared_rows = sched.slot_shared_rows(slot);
-                    if let Some(pool) = self.pool.as_deref()
-                        && let Err(err) = self.engine.copy_prefill_state_to_slot(
+                    if let Some(pool) = self.pool.as_deref_mut() {
+                        if let Err(err) = self.engine.copy_prefill_state_to_slot(
                             pool,
                             slot,
                             &cur_pt,
                             cur_kv,
                             shared_rows,
-                        )
-                    {
-                        return LoneSlotPromotion::Failed {
-                            ls,
-                            err: format!("{err:#}"),
-                        };
-                    }
-                    // The copy wrote SSM bank 0, so bank 0 is the slot's live bank again.
-                    if let Some(spec) = self
-                        .pool
-                        .as_deref_mut()
-                        .and_then(|p| p.spec.as_mut())
-                        .filter(|s| slot < s.spec_slots)
-                    {
-                        spec.ssm_bank[slot] = 0;
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        if let Some(spec) = pool.spec.as_mut().filter(|s| slot < s.spec_slots) {
+                            spec.ssm_bank[slot] = 0;
+                            if let Some(d) = self.engine.dflash2.as_ref()
+                                && d.ring.bytes() == CONCURRENT_SPEC_RING_BYTES
+                            {
+                                if let Err(err) = self.engine.mem_ops.memcpy_dtod_async(
+                                    spec.ring_ptr(slot),
+                                    d.ring.device_ptr(),
+                                    CONCURRENT_SPEC_RING_BYTES,
+                                    self.engine.backend.raw_stream(),
+                                ) {
+                                    return LoneSlotPromotion::Failed {
+                                        ls,
+                                        err: format!("{err:#}"),
+                                    };
+                                }
+                                spec.dflash2_coverage[slot] = d.coverage;
+                            }
+                        }
                     }
                     return LoneSlotPromotion::Preempted {
                         ls,
                         arriving: Box::new(arriving),
                     };
+                }
+
+                // Solo DFlash2 speculative verify when the preserved ring is valid and we have
+                // headroom before both max_tokens and any active thinking-budget limit.
+                let rem_tokens = ls.job.input.max_tokens.saturating_sub(ls.generated.len());
+                let rem_seq = self
+                    .engine
+                    .config
+                    .max_seq_len
+                    .saturating_sub(self.engine.cur_pos as usize);
+                let think_cap = ls
+                    .think
+                    .as_ref()
+                    .and_then(ThinkingBudgetTracker::remaining_before_limit)
+                    .unwrap_or(MAX_VERIFY_DRAFTS);
+                let spec_budget = MAX_VERIFY_DRAFTS
+                    .min(rem_tokens.saturating_sub(1))
+                    .min(rem_seq.saturating_sub(1))
+                    .min(think_cap);
+                let dflash2_ready = use_solo_dflash2
+                    && spec_budget >= 1
+                    && self
+                        .engine
+                        .dflash2
+                        .as_ref()
+                        .is_some_and(|d| dflash2_ring_ready(d, self.engine.cur_pos));
+
+                if dflash2_ready {
+                    let draft_len = self.engine.dflash2.as_ref().map_or(0, |d| d.draft_len);
+                    if let Err(err) = self.engine.upload_gpu_sample_ctrl(
+                        1,
+                        &ls.job.input.sampling,
+                        req_seed,
+                        gpu_rng_step,
+                    ) {
+                        return LoneSlotPromotion::Failed {
+                            ls,
+                            err: format!("{err:#}"),
+                        };
+                    }
+                    gpu_rng_step = gpu_rng_step.wrapping_add(1);
+                    let drafts = match self.engine.dflash2_draft(
+                        ls.next_token,
+                        spec_budget,
+                        draft_len,
+                        use_shortlist,
+                    ) {
+                        Ok(d) => d,
+                        Err(err) => {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                    };
+                    let k = drafts.len().min(spec_budget);
+                    if k > 0 {
+                        let verify_b = k + 1;
+                        let stream = self.engine.backend.raw_stream();
+                        if let Some(ref bank) = self.engine.ckpt_bank
+                            && let Err(err) = bank.save_ple_pre(
+                                &self.engine.mem_ops,
+                                stream,
+                                self.engine.ple_layer1.as_ref(),
+                            )
+                        {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        let mut verify_tokens = [0i32; MAX_DECODE_BATCH];
+                        let mut verify_pos = [0i32; MAX_DECODE_BATCH];
+                        verify_tokens[0] = ls.next_token;
+                        verify_pos[0] = ls.rope_pos;
+                        for j in 0..k {
+                            verify_tokens[j + 1] = drafts[j];
+                            verify_pos[j + 1] = ls.rope_pos + 1 + j as i32;
+                        }
+                        let hist_len = ls.history.len();
+                        let prefix_take = hist_len.saturating_sub(1).min(3);
+                        let mut engram_window = [0i32; MAX_DECODE_BATCH + 4];
+                        let src_start = hist_len.saturating_sub(1 + prefix_take);
+                        engram_window[..prefix_take]
+                            .copy_from_slice(&ls.history[src_start..src_start + prefix_take]);
+                        engram_window[prefix_take..prefix_take + verify_b]
+                            .copy_from_slice(&verify_tokens[..verify_b]);
+
+                        if let Err(err) = self.engine.upload_gpu_sample_ctrl(
+                            0,
+                            &ls.job.input.sampling,
+                            req_seed,
+                            gpu_rng_step,
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        gpu_rng_step = gpu_rng_step.wrapping_add(1);
+                        let old_pos = self.engine.cur_pos;
+                        if let Err(err) = self.engine.dispatch_decode_batch_graph(
+                            &verify_tokens[..verify_b],
+                            &verify_pos[..verify_b],
+                            old_pos,
+                            &engram_window[..prefix_take + verify_b],
+                            prefix_take,
+                            decode_out_mode,
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        let (accepted_ids, num_accepted) =
+                            match self.engine.sync_and_read_mtp_verify(k) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    return LoneSlotPromotion::Failed {
+                                        ls,
+                                        err: format!("{err:#}"),
+                                    };
+                                }
+                            };
+                        let all_accepted = num_accepted == k + 1;
+                        let drafts_matched = if all_accepted {
+                            k
+                        } else {
+                            num_accepted.saturating_sub(1)
+                        };
+                        let adv = drafts_matched + 1;
+                        let trans =
+                            decide_ssm_bank_transition(self.engine.active_ssm_bank, adv, verify_b);
+                        if !all_accepted {
+                            if let (Some(bank), Some(replay_fn)) = (
+                                self.engine.ckpt_bank.as_ref(),
+                                self.engine.kernels.gdn_replay_all30_sm120.as_ref(),
+                            ) && let Err(err) = bank.replay_and_restore_slot(
+                                &self.engine.mem_ops,
+                                stream,
+                                (drafts_matched, verify_b),
+                                (
+                                    self.engine.active_ssm_pool_ptr(),
+                                    self.engine.alt_ssm_pool_ptr(),
+                                    &self.engine.conv_state_pool,
+                                ),
+                                replay_fn,
+                                (
+                                    self.engine.ple_layer1.as_ref(),
+                                    self.engine
+                                        .kernels
+                                        .splice_ple_conv_state_after_reject_gpu
+                                        .as_ref(),
+                                    self.engine.use_pdl,
+                                ),
+                            ) {
+                                return LoneSlotPromotion::Failed {
+                                    ls,
+                                    err: format!("{err:#}"),
+                                };
+                            }
+                        }
+                        self.engine.active_ssm_bank = trans.next_bank;
+                        self.engine.cur_pos = old_pos + adv as i32;
+                        self.engine.next_rope_pos = ls.rope_pos + adv as i32;
+                        if let Err(err) = self.engine.dflash2_ingest_forward(
+                            old_pos as usize,
+                            adv,
+                            self.engine.cur_pos as usize,
+                        ) {
+                            return LoneSlotPromotion::Failed {
+                                ls,
+                                err: format!("{err:#}"),
+                            };
+                        }
+                        for &d_tok in &accepted_ids[..drafts_matched] {
+                            ls.rope_pos += 1;
+                            if let Some(reason) =
+                                accept_concurrent_token(self, sched, slot, &mut ls, d_tok)
+                            {
+                                return LoneSlotPromotion::Finished { ls, reason };
+                            }
+                        }
+                        let raw_final = accepted_ids[drafts_matched];
+                        let final_tok = ls.enforce_thinking_budget(sched, raw_final);
+                        ls.rope_pos += 1;
+                        if let Some(reason) =
+                            accept_concurrent_token(self, sched, slot, &mut ls, final_tok)
+                        {
+                            return LoneSlotPromotion::Finished { ls, reason };
+                        }
+                        continue;
+                    }
                 }
 
                 let tok_arr = [ls.next_token];
@@ -31116,10 +31430,11 @@ mod cuda_engine {
                 if use_gpu_fast_sampling && use_fused_topk {
                     gpu_rng_step = gpu_rng_step.wrapping_add(1);
                 }
+                let old_pos = self.engine.cur_pos;
                 if let Err(err) = self.engine.dispatch_decode_batch_graph(
                     &tok_arr,
                     &pos_arr,
-                    self.engine.cur_pos,
+                    old_pos,
                     &ls.history,
                     prefix_len,
                     decode_out_mode,
@@ -31131,6 +31446,18 @@ mod cuda_engine {
                 }
                 self.engine.cur_pos += 1;
                 self.engine.next_rope_pos += 1;
+                if self.engine.dflash2.is_some()
+                    && let Err(err) = self.engine.dflash2_ingest_forward(
+                        old_pos as usize,
+                        1,
+                        self.engine.cur_pos as usize,
+                    )
+                {
+                    return LoneSlotPromotion::Failed {
+                        ls,
+                        err: format!("{err:#}"),
+                    };
+                }
                 let next_tok_res = if use_gpu_fast_sampling {
                     let out_ptr = self.engine.scratch.argmax_out_ids.device_ptr();
                     self.engine.sync_and_read_i32_ids(out_ptr, 1).map(|v| v[0])
@@ -31145,7 +31472,7 @@ mod cuda_engine {
                         )
                     })
                 };
-                let tok = match next_tok_res {
+                let raw_tok = match next_tok_res {
                     Ok(tok) => tok,
                     Err(err) => {
                         return LoneSlotPromotion::Failed {
@@ -31154,6 +31481,7 @@ mod cuda_engine {
                         };
                     }
                 };
+                let tok = ls.enforce_thinking_budget(sched, raw_tok);
                 ls.rope_pos += 1;
                 if let Some(reason) = accept_concurrent_token(self, sched, slot, &mut ls, tok) {
                     return LoneSlotPromotion::Finished { ls, reason };
@@ -32413,6 +32741,8 @@ mod cuda_engine {
                 use_pdl,
                 decode_graphs: None,
                 single_decode_graphs: SingleGraphDecodeSet::default(),
+                single_graph_failures: GraphCaptureFailureTracker::new(2),
+                segmented_graph_failures: 0,
                 mtp_sync_graphs_full: std::array::from_fn(|_| None),
                 mtp_sync_graphs_shortlist: std::array::from_fn(|_| None),
                 mtp_sync_graphs_full_stoch: std::array::from_fn(|_| None),
@@ -32935,6 +33265,7 @@ mod cuda_engine {
                         }
                         push_unique_nvfp4!(&self.final_hc.down);
                         push_unique_nvfp4!(&self.final_hc.up);
+                        push_unique_nvfp4!(&self.lm_head);
                         if let Some(ref ple) = self.ple_layer1 {
                             push_unique_nvfp4!(&ple.key_proj);
                             push_unique_nvfp4!(&ple.value_proj);
@@ -34236,6 +34567,15 @@ mod cuda_engine {
             let Some(stage1) = self.kernels.v25_multi_slot[V25_LOGITS_TOPK32_STAGE1].as_ref() else {
                 return Ok(None);
             };
+            // Fail closed: never launch an unmasked GPU `lm_head` when a grammar mask was requested.
+            if vocab_mask.is_some()
+                && (self.kernels.v31[V31_LMHEAD_MASKED].is_none()
+                    || !self.wave3c.v27_fused_lmhead
+                    || self.wave3c.lm_head_ts.is_none()
+                    || !matches!(self.lm_head, DenseWeight::Nvfp4 { .. }))
+            {
+                return Ok(None);
+            }
             if b == 0 || b > spec.b_max {
                 bail!("batched lm_head needs 1..={} rows, got {b}", spec.b_max);
             }
@@ -36280,13 +36620,14 @@ mod cuda_engine {
             }
 
             // 4. + 5. Embedding, 40 layers at B = C, final HC mix: one graph launch per step once
-            // `(bucket, plain_attn_splits)` is captured, eager otherwise.
+            // `(bucket, plain_attn_splits)` is captured, eager otherwise (with a 1-step eager
+            // warmup per bucket before capture and per-key retry budget on capture error).
             let final_x_fp16 = match concurrent_graph_bucket(
                 c,
                 self.use_cuda_graphs,
                 self.concurrent_graphs_env,
             ) {
-                Some(bucket) if !pool.graph_failed.contains(&(bucket, plain_attn_splits)) => {
+                Some(bucket) if !pool.graph_failures.is_disabled(&(bucket, plain_attn_splits)) => {
                     let gkey = (bucket, plain_attn_splits);
                     let reusable = pool
                         .decode_graphs
@@ -36294,61 +36635,69 @@ mod cuda_engine {
                         .is_some_and(|g| {
                             concurrent_graph_reusable(&g.ple_states, &ple_states, ple_ptrs_indirect)
                         });
-                    if !reusable {
-                        pool.decode_graphs.remove(&gkey);
-                        // Evict oldest graph BEFORE capturing/uploading the replacement so a
-                        // memory-constrained card never transiently holds MAX + 1 graphs.
-                        if let Some(evicted) = lru_evict_before_insert(
-                            &mut pool.decode_graph_lru,
-                            gkey,
-                            MAX_CONCURRENT_DECODE_GRAPHS,
-                        ) {
-                            pool.decode_graphs.remove(&evicted);
-                        }
-                        self.backend.begin_graph_capture()?;
-                        let captured = self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits);
-                        let graph = self.backend.end_graph_capture();
-                        match (captured, graph) {
-                            (Ok(final_x_fp16), Ok(graph)) => {
-                                if let Some(evicted) = lru_touch_decode_graph_key(
-                                    &mut pool.decode_graph_lru,
-                                    gkey,
-                                    MAX_CONCURRENT_DECODE_GRAPHS,
-                                ) {
-                                    pool.decode_graphs.remove(&evicted);
-                                }
-                                pool.decode_graphs.insert(
-                                    gkey,
-                                    ConcurrentDecodeGraph {
-                                        graph,
-                                        ple_states: ple_states.clone(),
-                                        final_x_fp16,
-                                    },
-                                );
-                            }
-                            (cap, graph) => {
-                                warn!(
-                                    c,
-                                    plain_attn_splits,
-                                    capture = ?cap.err(),
-                                    instantiate = ?graph.err(),
-                                    "concurrent decode graph capture failed; bucket stays eager"
-                                );
-                                pool.graph_failed.insert(gkey);
-                            }
-                        }
-                    } else {
-                        let _ = lru_touch_decode_graph_key(
-                            &mut pool.decode_graph_lru,
-                            gkey,
-                            MAX_CONCURRENT_DECODE_GRAPHS,
-                        );
-                    }
-                    if let Some(g) = pool.decode_graphs.get(&gkey) {
-                        g.graph.launch_on(&self.backend)?;
-                        g.final_x_fp16
-                    } else {
+                    if !reusable && pool.warmed_buckets.insert(gkey) {
+                        // First step at this `(bucket, plain_attn_splits)` warms up lazy cubin /
+                        // cuBLASLt plans eagerly before capturing the CUDA Graph on the next step.
                         self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?
+                    } else {
+                        if !reusable {
+                            pool.decode_graphs.remove(&gkey);
+                            // Evict oldest graph BEFORE capturing/uploading the replacement so a
+                            // memory-constrained card never transiently holds MAX + 1 graphs.
+                            if let Some(evicted) = lru_evict_before_insert(
+                                &mut pool.decode_graph_lru,
+                                gkey,
+                                MAX_CONCURRENT_DECODE_GRAPHS,
+                            ) {
+                                pool.decode_graphs.remove(&evicted);
+                            }
+                            self.backend.begin_graph_capture()?;
+                            let captured = self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits);
+                            let graph = self.backend.end_graph_capture();
+                            match (captured, graph) {
+                                (Ok(final_x_fp16), Ok(graph)) => {
+                                    pool.graph_failures.record_success(&gkey);
+                                    if let Some(evicted) = lru_touch_decode_graph_key(
+                                        &mut pool.decode_graph_lru,
+                                        gkey,
+                                        MAX_CONCURRENT_DECODE_GRAPHS,
+                                    ) {
+                                        pool.decode_graphs.remove(&evicted);
+                                    }
+                                    pool.decode_graphs.insert(
+                                        gkey,
+                                        ConcurrentDecodeGraph {
+                                            graph,
+                                            ple_states: ple_states.clone(),
+                                            final_x_fp16,
+                                        },
+                                    );
+                                }
+                                (cap, graph) => {
+                                    let attempts = pool.graph_failures.record_failure(gkey);
+                                    warn!(
+                                        c,
+                                        plain_attn_splits,
+                                        attempts,
+                                        capture = ?cap.err(),
+                                        instantiate = ?graph.err(),
+                                        "concurrent decode graph capture failed for bucket; falling back to eager for this key"
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = lru_touch_decode_graph_key(
+                                &mut pool.decode_graph_lru,
+                                gkey,
+                                MAX_CONCURRENT_DECODE_GRAPHS,
+                            );
+                        }
+                        if let Some(g) = pool.decode_graphs.get(&gkey) {
+                            g.graph.launch_on(&self.backend)?;
+                            g.final_x_fp16
+                        } else {
+                            self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?
+                        }
                     }
                 }
                 _ => self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?,
@@ -36381,9 +36730,13 @@ mod cuda_engine {
             };
             let lm_head_128x4 =
                 matches!(self.lm_head, DenseWeight::Nvfp4 { scales_128x4: Some(_), .. });
-            let use_batched_lmhead = self.kernels.gpu_topk_softmax_filter_reduce.is_some()
-                && ((c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
-                    || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some()));
+            let use_batched_lmhead = should_use_batched_lmhead_concurrent(
+                self.kernels.gpu_topk_softmax_filter_reduce.is_some(),
+                c,
+                lm_head_128x4,
+                gpu_mask.is_some(),
+                self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
+            );
             let mut full_rows = concurrent_full_logits_rows(rows);
             let mut extra_full_rows: Vec<usize> = Vec::new();
             let mut next = vec![0i32; c];
@@ -39585,11 +39938,12 @@ mod cuda_engine {
             match mode {
                 DecodeGraphMode::SingleGraphFp8 { batch_size, .. } => {
                     let bank = self.active_ssm_bank & 1;
-                    if self
+                    let gkey = (bank, batch_size, out_mode);
+                    let mut captured_ready = self
                         .single_decode_graphs
                         .get(bank, batch_size, out_mode)
-                        .is_none()
-                    {
+                        .is_some();
+                    if !captured_ready && !self.single_graph_failures.is_disabled(&gkey) {
                         match self.capture_single_decode_graph(batch_size, out_mode, bank) {
                             Ok(graph) => {
                                 info!(
@@ -39598,57 +39952,65 @@ mod cuda_engine {
                                     out_mode = ?out_mode,
                                     "captured single unbroken 40-layer FP8 CUDA Graph"
                                 );
+                                self.single_graph_failures.record_success(&gkey);
                                 self.single_decode_graphs
                                     .set(bank, batch_size, out_mode, graph);
+                                captured_ready = true;
                             }
                             Err(err) => {
+                                let attempts = self.single_graph_failures.record_failure(gkey);
                                 warn!(
                                     error = %err,
                                     batch_size,
-                                    "Single CUDA Graph capture failed; disabling CUDA Graphs and falling back to eager decode"
+                                    bank,
+                                    out_mode = ?out_mode,
+                                    attempts,
+                                    "Single CUDA Graph capture failed for key; falling back to eager for this (bucket, mode) only"
                                 );
-                                self.use_cuda_graphs = false;
-                                let eager_lm = if out_mode == DecodeOutputMode::GpuStochasticTop32 {
-                                    LmHeadMode::Skip
-                                } else {
-                                    LmHeadMode::AllTokens
-                                };
-                                self.dispatch_40_layers(&ForwardStep {
-                                    tokens,
-                                    pos_t: rope_positions,
-                                    pos_h: rope_positions,
-                                    pos_w: rope_positions,
-                                    mm_embeds_ptr: 0,
-                                    mm_slots: None,
-                                    engram_history: engram_window,
-                                    engram_prefix_len,
-                                    start_pos,
-                                    lm_head_mode: eager_lm,
-                                    record_ckpts: b >= 2,
-                                })?;
-                                if out_mode == DecodeOutputMode::GpuStochasticTop32 {
-                                    let ctx = self.dense_ctx();
-                                    let mut hc_state = HcPingPongState::primary();
-                                    let final_x_fp16 = launch_hc_mix(
-                                        &ctx,
-                                        &self.final_hc,
-                                        &self.scratch,
-                                        b as i32,
-                                        &mut hc_state,
-                                    )?;
-                                    dispatch_fused_lmhead_topk(
-                                        &ctx,
-                                        &self.lm_head,
-                                        &self.scratch,
-                                        (self.scratch.x_in.device_ptr(), final_x_fp16),
-                                        b as i32,
-                                        LMHEAD_TOPK_MAX_K as i32,
-                                    )?;
-                                }
-                                self.dispatch_eager_decode_output_tail(b, out_mode)?;
-                                return Ok(0);
                             }
                         }
+                    }
+
+                    if !captured_ready {
+                        let eager_lm = if out_mode == DecodeOutputMode::GpuStochasticTop32 {
+                            LmHeadMode::Skip
+                        } else {
+                            LmHeadMode::AllTokens
+                        };
+                        self.dispatch_40_layers(&ForwardStep {
+                            tokens,
+                            pos_t: rope_positions,
+                            pos_h: rope_positions,
+                            pos_w: rope_positions,
+                            mm_embeds_ptr: 0,
+                            mm_slots: None,
+                            engram_history: engram_window,
+                            engram_prefix_len,
+                            start_pos,
+                            lm_head_mode: eager_lm,
+                            record_ckpts: b >= 2,
+                        })?;
+                        if out_mode == DecodeOutputMode::GpuStochasticTop32 {
+                            let ctx = self.dense_ctx();
+                            let mut hc_state = HcPingPongState::primary();
+                            let final_x_fp16 = launch_hc_mix(
+                                &ctx,
+                                &self.final_hc,
+                                &self.scratch,
+                                b as i32,
+                                &mut hc_state,
+                            )?;
+                            dispatch_fused_lmhead_topk(
+                                &ctx,
+                                &self.lm_head,
+                                &self.scratch,
+                                (self.scratch.x_in.device_ptr(), final_x_fp16),
+                                b as i32,
+                                LMHEAD_TOPK_MAX_K as i32,
+                            )?;
+                        }
+                        self.dispatch_eager_decode_output_tail(b, out_mode)?;
+                        return Ok(0);
                     }
 
                     let engram_us = self.upload_decode_graph_inputs(
@@ -39666,40 +40028,45 @@ mod cuda_engine {
                     Ok(engram_us)
                 }
                 DecodeGraphMode::SegmentedBf16B1 => {
-                    if self.decode_graphs.is_none() {
+                    if self.decode_graphs.is_none() && self.segmented_graph_failures < 2 {
                         match self.capture_decode_graphs() {
                             Ok(graphs) => {
                                 info!(
                                     segments = graphs.segments.len() + 1,
                                     "captured B=1 segmented CUDA Graphs for hot decode"
                                 );
+                                self.segmented_graph_failures = 0;
                                 self.decode_graphs = Some(graphs);
                             }
                             Err(err) => {
+                                self.segmented_graph_failures =
+                                    self.segmented_graph_failures.saturating_add(1);
                                 warn!(
                                     error = %err,
-                                    "CUDA Graph capture failed; disabling CUDA Graphs and falling back to eager decode"
+                                    attempts = self.segmented_graph_failures,
+                                    "B=1 segmented CUDA Graph capture failed; falling back to eager for this mode only"
                                 );
-                                self.use_cuda_graphs = false;
-                                self.dispatch_40_layers(&ForwardStep {
-                                    tokens,
-                                    pos_t: rope_positions,
-                                    pos_h: rope_positions,
-                                    pos_w: rope_positions,
-                                    mm_embeds_ptr: 0,
-                                    mm_slots: None,
-                                    engram_history: engram_window,
-                                    engram_prefix_len,
-                                    start_pos,
-                                    lm_head_mode: LmHeadMode::AllTokens,
-                                    record_ckpts: false,
-                                })?;
-                                if out_mode == DecodeOutputMode::GpuGreedyTop1 {
-                                    self.dispatch_eager_decode_output_tail(1, out_mode)?;
-                                }
-                                return Ok(0);
                             }
                         }
+                    }
+                    if self.decode_graphs.is_none() {
+                        self.dispatch_40_layers(&ForwardStep {
+                            tokens,
+                            pos_t: rope_positions,
+                            pos_h: rope_positions,
+                            pos_w: rope_positions,
+                            mm_embeds_ptr: 0,
+                            mm_slots: None,
+                            engram_history: engram_window,
+                            engram_prefix_len,
+                            start_pos,
+                            lm_head_mode: LmHeadMode::AllTokens,
+                            record_ckpts: false,
+                        })?;
+                        if out_mode == DecodeOutputMode::GpuGreedyTop1 {
+                            self.dispatch_eager_decode_output_tail(1, out_mode)?;
+                        }
+                        return Ok(0);
                     }
 
                     let engram_us = self.upload_decode_graph_inputs(
@@ -42926,6 +43293,13 @@ mod cuda_engine {
                             if next_tok == ENDOFTEXT_ID || next_tok == IM_END_ID {
                                 finish_reason = "stop";
                             } else {
+                                let next_tok = self.single_stream_think(&generated_tokens, next_tok);
+                                if let Some(ref mut gram) = single_grammar {
+                                    let raw = self.grammar_vocab.raw_piece(next_tok);
+                                    if !gram.advance_bytes(next_tok, raw, false) {
+                                        warn!(token = next_tok, "grammar rejected single-stream k==0 token");
+                                    }
+                                }
                                 decode_stats.total_emitted += 1;
                                 generated_tokens.push(next_tok);
                                 if !on_token(next_tok) {
@@ -61961,5 +62335,135 @@ mod tests {
             body.contains("dflash2_attn_partial_v31.is_some()"),
             "ingest_concurrent_ring_rows must pass allow_partial_ring from dflash2_attn_partial_v31"
         );
+    }
+
+    #[test]
+    fn tdd_w4a4_uma_gb10_covers_b9_to_b15_without_w4a16_cliff() {
+        let min_b = resolve_w4a4_prefill_min_b_for_hw(None, true, 48, true);
+        assert!(
+            min_b <= 9,
+            "GB10 UMA W4A4 MoE threshold must cover B=9..=15 (where select_moe_decode_path enters GroupedPrefill), got {min_b}"
+        );
+        for b in 9..=15 {
+            assert!(
+                should_use_w4a4_prefill_moe(b, min_b, true),
+                "B={b} on GB10 UMA must route to W4A4 MoE instead of falling back to W4A16 software dequant"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_batched_lmhead_never_runs_unmasked_when_grammar_active() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. Call site must use `should_use_batched_lmhead_concurrent` (which forbids GPU
+        //    batched lm_head whenever `gpu_mask.is_some()` and `V31_LMHEAD_MASKED` is absent).
+        let call_start = src
+            .find("let lm_head_128x4 =")
+            .expect("decode_concurrent_step lm_head_128x4");
+        let call_body = &src[call_start..call_start + 700];
+        assert!(
+            call_body.contains("should_use_batched_lmhead_concurrent("),
+            "decode_concurrent_step must delegate to should_use_batched_lmhead_concurrent to avoid boolean precedence drop of grammar masks"
+        );
+        // 2. `launch_batched_lmhead_stage1_v25_masked` must return Ok(None) (not fall through to
+        //    unmasked V30/V29/V27 or dense logits) when `vocab_mask.is_some()` and V31 masked is absent.
+        let fn_start = src
+            .find("fn launch_batched_lmhead_stage1_v25_masked(")
+            .expect("launch_batched_lmhead_stage1_v25_masked");
+        let fn_body = &src[fn_start..fn_start + 1500];
+        assert!(
+            fn_body.contains("vocab_mask.is_some()") && fn_body.contains("V31_LMHEAD_MASKED"),
+            "launch_batched_lmhead_stage1_v25_masked must fail closed to Ok(None) when vocab_mask is Some without V31_LMHEAD_MASKED"
+        );
+    }
+
+    #[test]
+    fn tdd_single_stream_k0_tail_enforces_thinking_budget() {
+        let src = include_str!("gpu_engine.rs");
+        let k0_start = src
+            .find("if k == 0 {\n                            full_history.push(cur_tok);")
+            .expect("single-stream k == 0 branch");
+        let k0_end = k0_start + src[k0_start..].find("let t_round_start = Instant::now();").expect("end of k == 0");
+        let k0_body = &src[k0_start..k0_end];
+        assert!(
+            k0_body.contains("self.single_stream_think("),
+            "single-stream k == 0 speculative tail must enforce thinking budget via self.single_stream_think"
+        );
+    }
+
+    #[test]
+    fn tdd_cuda_graph_capture_failure_is_per_key_not_global_kill_switch() {
+        let src = include_str!("gpu_engine.rs");
+        let fn_start = src
+            .find("fn dispatch_decode_batch_graph(")
+            .expect("dispatch_decode_batch_graph");
+        let fn_end = fn_start + src[fn_start..].find("fn dispatch_eager_decode_output_tail(").expect("end");
+        let fn_body = &src[fn_start..fn_end];
+        assert!(
+            !fn_body.contains("self.use_cuda_graphs = false"),
+            "single decode graph capture failure must never flip global self.use_cuda_graphs = false"
+        );
+        // `lm_head` must be included in CublasLtPlans prewarm.
+        let prewarm_start = src
+            .find("macro_rules! push_unique_nvfp4!")
+            .expect("cublaslt prewarm");
+        let prewarm_body = &src[prewarm_start..prewarm_start + 2200];
+        assert!(
+            prewarm_body.contains("push_unique_nvfp4!(&self.lm_head)"),
+            "CublasLtPlans prewarm must include self.lm_head"
+        );
+    }
+
+    #[test]
+    fn tdd_lone_slot_promotion_respects_grammar_thinking_budget_and_dflash2_ring() {
+        let src = include_str!("gpu_engine.rs");
+        let fn_start = src
+            .find("fn try_promote_lone_slot(")
+            .expect("try_promote_lone_slot");
+        let fn_end = fn_start + src[fn_start..].find("fn calibrate_globaltimer(").expect("end");
+        let fn_body = &src[fn_start..fn_end];
+        assert!(
+            fn_body.contains("slot_grammars") || fn_body.contains("json_schema"),
+            "try_promote_lone_slot must guard against bypassing active JSON grammar"
+        );
+        assert!(
+            fn_body.contains("enforce_thinking_budget"),
+            "try_promote_lone_slot must enforce thinking budget on every emitted token"
+        );
+        assert!(
+            !fn_body.contains("d.coverage.reset()"),
+            "try_promote_lone_slot must preserve the slot's DFlash2 ring instead of resetting d.coverage"
+        );
+        // Behavioral unit checks on the pure helpers:
+        // 1. Batched lm_head fails closed when grammar mask is active without V31 masked kernel.
+        assert!(should_use_batched_lmhead_concurrent(true, 16, true, false, false));
+        assert!(should_use_batched_lmhead_concurrent(true, 16, true, true, true));
+        assert!(
+            !should_use_batched_lmhead_concurrent(true, 16, true, true, false),
+            "must fail closed when grammar mask is active and V31_LMHEAD_MASKED is missing"
+        );
+        assert!(!should_use_batched_lmhead_concurrent(false, 16, true, true, true));
+
+        // 2. Per-key graph capture failure tracker only disables the failed key after retries.
+        let mut tracker: GraphCaptureFailureTracker<(usize, usize)> =
+            GraphCaptureFailureTracker::new(2);
+        assert!(!tracker.is_disabled(&(8, 1)));
+        assert_eq!(tracker.record_failure((8, 1)), 1);
+        assert!(!tracker.is_disabled(&(8, 1)), "first failure keeps key retryable");
+        assert_eq!(tracker.record_failure((8, 1)), 2);
+        assert!(tracker.is_disabled(&(8, 1)), "second failure pins failed key eager");
+        assert!(!tracker.is_disabled(&(16, 1)), "unrelated bucket must remain enabled");
+        tracker.record_success(&(8, 1));
+        assert!(!tracker.is_disabled(&(8, 1)));
+
+        // 3. ThinkingBudgetTracker::remaining_before_limit caps solo speculation cleanly.
+        let mut tb = ThinkingBudgetTracker::new(&[100], Some(100), Some(101), Some(4), Some(8))
+            .expect("tracker");
+        assert_eq!(tb.remaining_before_limit(), Some(4));
+        tb.observe(5);
+        tb.observe(6);
+        assert_eq!(tb.remaining_before_limit(), Some(2));
+        tb.observe(101);
+        assert_eq!(tb.remaining_before_limit(), None);
     }
 }

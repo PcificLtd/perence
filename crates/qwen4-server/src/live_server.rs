@@ -905,10 +905,15 @@ mod protocol {
             I: IntoIterator<Item = (&'a str, &'a str)>,
         {
             let RequestEnvelope { privacy, contract } = envelope;
-            let interactive = contract.as_ref().map_or(
-                privacy.priority == Some(RequestPriority::Interactive),
-                RequestContract::interactive_priority,
-            );
+            // Canonical priority resolved once at ingress so `PriorityLanes`, synthesized
+            // contracts, and `concurrent_job_priority` never disagree: an explicit contract or
+            // `x-perence-priority` header wins; absent both, default to `Interactive`.
+            let canonical_priority = contract
+                .as_ref()
+                .map(|c| c.priority)
+                .or(privacy.priority)
+                .unwrap_or(RequestPriority::Interactive);
+            let interactive = canonical_priority == RequestPriority::Interactive;
             let header_pairs: Vec<(&str, &str)> = headers.into_iter().collect();
             let hdr_tenant = header_pairs
                 .iter()
@@ -957,11 +962,7 @@ mod protocol {
                             release: "1".to_string(),
                             run_id: hdr_run,
                             tenant_id: hdr_tenant,
-                            priority: if interactive {
-                                RequestPriority::Interactive
-                            } else {
-                                RequestPriority::Background
-                            },
+                            priority: canonical_priority,
                             zdr: false,
                             cache_ttl_secs: privacy.cache_ttl_secs,
                             schema_hints: None,
@@ -976,9 +977,8 @@ mod protocol {
                     release: "1".to_string(),
                     run_id: hdr_run,
                     tenant_id: hdr_tenant,
-                    // An explicit priority survives; without one the engine keeps treating the
-                    // request as interactive.
-                    priority: privacy.priority.unwrap_or(RequestPriority::Interactive),
+                    // Preserve the canonical priority resolved at ingress.
+                    priority: canonical_priority,
                     zdr: false,
                     cache_ttl_secs: 0,
                     schema_hints: None,
@@ -1001,7 +1001,7 @@ mod protocol {
                 cache_read,
                 cache_write,
                 interactive,
-                priority: privacy.priority,
+                priority: Some(canonical_priority),
                 cache_key,
                 cache_turn,
                 final_turn,
@@ -7780,7 +7780,8 @@ mod tests {
                 .interactive
         );
         assert!(admit(&[("x-perence-priority", "interactive")], body, false).interactive);
-        assert!(!admit(&[], body, false).interactive);
+        assert!(admit(&[], body, false).interactive);
+        assert!(!admit(&[("x-perence-priority", "background")], body, false).interactive);
     }
 
     #[test]
@@ -8652,6 +8653,84 @@ mod tests {
         assert_eq!(
             recorded, 0,
             "a deleted generic run without a contract must still be fenced out of vision_index"
+        );
+    }
+
+    #[test]
+    fn tdd_priority_default_is_consistent_and_blind_cache_does_not_demote() {
+        use std::time::{Duration, Instant};
+
+        let fence = qwen4_cache::RunDeletionFence::new(Duration::from_secs(300));
+        let now = Instant::now();
+        let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+
+        // 1. Generic request with NO priority header must default to Interactive in BOTH queue
+        //    admission (`admission.interactive`) and engine scheduling.
+        let generic_headers: [(&str, &str); 0] = [];
+        let env_generic = super::protocol::parse_request_envelope_with_ext(
+            generic_headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm_generic = super::protocol::EngineAdmission::new_with_ext(
+            env_generic,
+            generic_headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(
+            adm_generic.interactive,
+            "generic request without x-perence-priority must default to interactive"
+        );
+
+        // 2. Adding blind cache key + tenant + run (without explicit background priority) must NOT
+        //    silently demote the synthesized contract to Background.
+        let blind_headers = [
+            ("x-perence-cache-key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "run-1"),
+            ("x-perence-cache-ttl", "60"),
+        ];
+        let env_blind = super::protocol::parse_request_envelope_with_ext(
+            blind_headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm_blind = super::protocol::EngineAdmission::new_with_ext(
+            env_blind,
+            blind_headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(adm_blind.interactive, "blind-cached request without priority header must stay interactive");
+        assert_eq!(
+            adm_blind.contract.as_ref().map(|c| c.priority),
+            Some(crate::tool_routing::RequestPriority::Interactive),
+            "synthesized blind-cache contract must not silently demote to Background"
+        );
+
+        // 3. Explicit background priority is respected consistently everywhere.
+        let bg_headers = [
+            ("x-perence-priority", "background"),
+            ("x-perence-cache-key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("x-perence-tenant-id", "acme"),
+            ("x-perence-run-id", "run-2"),
+        ];
+        let env_bg = super::protocol::parse_request_envelope_with_ext(
+            bg_headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm_bg = super::protocol::EngineAdmission::new_with_ext(
+            env_bg,
+            bg_headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, now),
+        );
+        assert!(!adm_bg.interactive, "explicit background priority must route to background lane");
+        assert_eq!(
+            adm_bg.contract.as_ref().map(|c| c.priority),
+            Some(crate::tool_routing::RequestPriority::Background),
         );
     }
 }

@@ -284,6 +284,13 @@ pub struct VisionUrlPolicy {
     pub https_timeout: Duration,
     /// Maximum HTTPS image size in bytes; larger downloads are aborted.
     pub max_https_bytes: usize,
+    /// Allow reading local filesystem images (`file://` or bare path). Off by default so HTTP
+    /// callers cannot read arbitrary host files; opt in with `QWEN4_ALLOW_LOCAL_IMAGES=1` AND
+    /// at least one allowlisted directory in [`Self::allowed_local_dirs`].
+    pub allow_local_files: bool,
+    /// Canonical directory roots from which local images may be read when
+    /// [`Self::allow_local_files`] is enabled (`QWEN4_LOCAL_IMAGE_DIRS`, comma separated).
+    pub allowed_local_dirs: Vec<std::path::PathBuf>,
 }
 
 impl Default for VisionUrlPolicy {
@@ -293,37 +300,101 @@ impl Default for VisionUrlPolicy {
             allowed_host_suffixes: Vec::new(),
             https_timeout: Duration::from_secs(10),
             max_https_bytes: DEFAULT_MAX_HTTPS_IMAGE_BYTES,
+            allow_local_files: false,
+            allowed_local_dirs: Vec::new(),
         }
     }
 }
 
 impl VisionUrlPolicy {
-    /// Reads `QWEN4_ALLOW_HTTPS_IMAGES` and `QWEN4_HTTPS_IMAGE_HOSTS`.
+    /// Reads `QWEN4_ALLOW_HTTPS_IMAGES`, `QWEN4_HTTPS_IMAGE_HOSTS`,
+    /// `QWEN4_ALLOW_LOCAL_IMAGES`, and `QWEN4_LOCAL_IMAGE_DIRS`.
     pub fn from_env() -> Self {
         let allow = std::env::var("QWEN4_ALLOW_HTTPS_IMAGES").ok();
         let hosts = std::env::var("QWEN4_HTTPS_IMAGE_HOSTS").ok();
-        Self::from_env_values(allow.as_deref(), hosts.as_deref())
+        let allow_local = std::env::var("QWEN4_ALLOW_LOCAL_IMAGES").ok();
+        let local_dirs = std::env::var("QWEN4_LOCAL_IMAGE_DIRS").ok();
+        Self::from_env_values_with_local(
+            allow.as_deref(),
+            hosts.as_deref(),
+            allow_local.as_deref(),
+            local_dirs.as_deref(),
+        )
     }
 
-    /// Builds a policy from raw env values (`1`/`true`/`yes`/`on` enable HTTPS).
+    /// Builds a policy from raw HTTPS env values (`1`/`true`/`yes`/`on` enable HTTPS).
+    /// Local filesystem image reads stay disabled.
     pub fn from_env_values(allow_https: Option<&str>, hosts: Option<&str>) -> Self {
-        let allow_https = allow_https.is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        });
+        Self::from_env_values_with_local(allow_https, hosts, None, None)
+    }
+
+    /// Builds a policy from raw HTTPS and local-file env values.
+    pub fn from_env_values_with_local(
+        allow_https: Option<&str>,
+        hosts: Option<&str>,
+        allow_local: Option<&str>,
+        local_dirs: Option<&str>,
+    ) -> Self {
+        let parse_bool = |raw: Option<&str>| {
+            raw.is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        };
+        let allow_https = parse_bool(allow_https);
         let allowed_host_suffixes = hosts
             .unwrap_or_default()
             .split(',')
             .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
+        let allow_local_files = parse_bool(allow_local);
+        let allowed_local_dirs = local_dirs
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
         Self {
             allow_https,
             allowed_host_suffixes,
+            allow_local_files,
+            allowed_local_dirs,
             ..Self::default()
         }
+    }
+
+    /// Validates a local filesystem path against [`Self::allow_local_files`] and
+    /// [`Self::allowed_local_dirs`], canonicalizing both sides so `..` segments and symlinks
+    /// cannot escape the allowlisted directory roots.
+    pub fn resolve_allowed_local_path(&self, raw_path: &str) -> anyhow::Result<std::path::PathBuf> {
+        if !self.allow_local_files {
+            bail!(
+                "local file image reads are disabled by default; set QWEN4_ALLOW_LOCAL_IMAGES=1 and QWEN4_LOCAL_IMAGE_DIRS=<dirs> to allow local paths"
+            );
+        }
+        if self.allowed_local_dirs.is_empty() {
+            bail!(
+                "local file image reads require at least one allowlisted directory in QWEN4_LOCAL_IMAGE_DIRS"
+            );
+        }
+        let canon = std::fs::canonicalize(raw_path)
+            .with_context(|| format!("failed to resolve local image at `{raw_path}`"))?;
+        if !canon.is_file() {
+            bail!("local image path `{raw_path}` is not a regular file");
+        }
+        let allowed = self.allowed_local_dirs.iter().any(|dir| {
+            std::fs::canonicalize(dir).is_ok_and(|canon_dir| canon.starts_with(&canon_dir))
+        });
+        if !allowed {
+            bail!(
+                "local image path `{raw_path}` is outside the configured QWEN4_LOCAL_IMAGE_DIRS allowlist"
+            );
+        }
+        Ok(canon)
     }
 
     /// `true` when `url`'s host equals or is a subdomain of an allowlisted suffix (or the list
@@ -675,8 +746,9 @@ pub fn load_image_from_url_with_policy(
         if path_str.is_empty() {
             bail!("empty path in file:// image URL");
         }
-        return std::fs::read(path_str)
-            .with_context(|| format!("failed to read local image at `{path_str}`"));
+        let allowed = policy.resolve_allowed_local_path(path_str)?;
+        return std::fs::read(&allowed)
+            .with_context(|| format!("failed to read local image at `{}`", allowed.display()));
     }
 
     if let Some((scheme, _)) = trimmed.split_once("://")
@@ -686,18 +758,19 @@ pub fn load_image_from_url_with_policy(
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
         bail!(
-            "unsupported image URL scheme `{scheme}://`; provide a `data:image/...;base64,...` URI or a local `file://` path"
+            "unsupported image URL scheme `{scheme}://`; provide a `data:image/...;base64,...` URI"
         );
     }
 
     let path = Path::new(trimmed);
-    if path.is_file() {
-        return std::fs::read(path)
-            .with_context(|| format!("failed to read local image at `{}`", path.display()));
+    if path.is_file() || trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+        let allowed = policy.resolve_allowed_local_path(trimmed)?;
+        return std::fs::read(&allowed)
+            .with_context(|| format!("failed to read local image at `{}`", allowed.display()));
     }
 
     bail!(
-        "image path `{trimmed}` does not exist; provide a `data:image/...;base64,...` URI or an existing local file path"
+        "unsupported or non-existent image URL `{trimmed}`; provide a `data:image/...;base64,...` URI"
     )
 }
 
@@ -3395,20 +3468,47 @@ mod tests {
         let from_data = load_image_from_url(&data_uri).expect("data URI decode failed");
         assert_eq!(from_data, png);
 
-        // Local file and file:// URL.
-        let tmp_path = std::env::temp_dir().join(format!(
-            "qwen4_vision_test_{}.png",
+        // Local file and file:// URL require explicit opt-in and an allowlisted directory.
+        let allow_dir = std::env::temp_dir().join(format!(
+            "qwen4_vision_allow_dir_{}",
             std::process::id()
         ));
+        std::fs::create_dir_all(&allow_dir).expect("create allow dir");
+        let tmp_path = allow_dir.join("sample.png");
         std::fs::write(&tmp_path, &png).expect("write temp png failed");
 
-        let from_path = load_image_from_url(tmp_path.to_str().unwrap()).expect("local path failed");
+        let allow_policy = VisionUrlPolicy {
+            allow_local_files: true,
+            allowed_local_dirs: vec![allow_dir.clone()],
+            ..VisionUrlPolicy::default()
+        };
+        let from_path = load_image_from_url_with_policy(tmp_path.to_str().unwrap(), &allow_policy)
+            .expect("allowlisted local path failed");
         assert_eq!(from_path, png);
 
         let file_url = format!("file://{}", tmp_path.display());
-        let from_file_url = load_image_from_url(&file_url).expect("file:// URL failed");
+        let from_file_url = load_image_from_url_with_policy(&file_url, &allow_policy)
+            .expect("allowlisted file:// URL failed");
         assert_eq!(from_file_url, png);
+
+        // Opt-in with empty allowlist or path outside allowlist is still rejected.
+        let no_dirs_policy = VisionUrlPolicy {
+            allow_local_files: true,
+            allowed_local_dirs: Vec::new(),
+            ..VisionUrlPolicy::default()
+        };
+        assert!(load_image_from_url_with_policy(&file_url, &no_dirs_policy).is_err());
+
+        let outside_path = std::env::temp_dir().join(format!(
+            "qwen4_vision_outside_{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&outside_path, &png).expect("write outside png");
+        let traversal = format!("file://{}/../{}", allow_dir.display(), outside_path.file_name().unwrap().to_string_lossy());
+        assert!(load_image_from_url_with_policy(&traversal, &allow_policy).is_err());
+        let _ = std::fs::remove_file(&outside_path);
         let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_dir(&allow_dir);
 
         // Unsupported schemes rejected cleanly.
         let http_err = load_image_from_url("https://example.com/cat.png").unwrap_err();
@@ -3416,6 +3516,33 @@ mod tests {
 
         let bad_mime = load_image_from_url("data:text/plain;base64,SGVsbG8=").unwrap_err();
         assert!(bad_mime.to_string().contains("unsupported data URI media type"));
+    }
+
+    #[test]
+    fn tdd_file_url_and_local_path_rejected_by_default_policy() {
+        let mut img = RgbImage::new(32, 32);
+        img.put_pixel(0, 0, Rgb([10, 20, 30]));
+        let png = encode_test_png(&img);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "qwen4_vision_default_reject_{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &png).expect("write temp png failed");
+
+        let default_policy = VisionUrlPolicy::default();
+        let file_url = format!("file://{}", tmp_path.display());
+        let file_err = load_image_from_url_with_policy(&file_url, &default_policy);
+        let bare_err = load_image_from_url_with_policy(tmp_path.to_str().unwrap(), &default_policy);
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert!(
+            file_err.is_err(),
+            "file:// URL must be rejected under default VisionUrlPolicy"
+        );
+        assert!(
+            bare_err.is_err(),
+            "bare local path must be rejected under default VisionUrlPolicy"
+        );
     }
 
     #[test]

@@ -1117,13 +1117,21 @@ impl JsonGrammarState {
                     boundary = true;
                 }
                 Some(Frame::String { allowed: Some(allowed), buf, .. }) => {
+                    let on_char_boundary = std::str::from_utf8(buf).is_ok();
                     for cand in allowed.iter() {
                         match cand.as_bytes().strip_prefix(buf.as_slice()) {
                             Some([]) => first_bytes[b'"' as usize] = true,
-                            Some([next, ..]) if *next < 0x20 || *next == b'"' || *next == b'\\' => {
-                                first_bytes[b'\\' as usize] = true;
+                            Some([next, ..]) => {
+                                // Any remaining character in an allowed string may be encoded
+                                // via a JSON escape (`\uXXXX`, `\/`, `\"`, `\\`, `\n`, ...)
+                                // whenever `buf` is at a UTF-8 character boundary.
+                                if on_char_boundary {
+                                    first_bytes[b'\\' as usize] = true;
+                                }
+                                if *next >= 0x20 && *next != b'"' && *next != b'\\' {
+                                    first_bytes[*next as usize] = true;
+                                }
                             }
-                            Some([next, ..]) => first_bytes[*next as usize] = true,
                             None => {}
                         }
                     }
@@ -1519,7 +1527,19 @@ impl JsonGrammarState {
                     }
                     out.push(stack);
                 } else if b == b'\\' {
-                    next(buf, true, 0, 0, None);
+                    let escape_can_extend = match allowed.as_ref() {
+                        None => true,
+                        Some(allow) => {
+                            std::str::from_utf8(&buf).is_ok()
+                                && allow.iter().any(|cand| {
+                                    let cb = cand.as_bytes();
+                                    cb.len() > buf.len() && cb.starts_with(&buf)
+                                })
+                        }
+                    };
+                    if escape_can_extend {
+                        next(buf, true, 0, 0, None);
+                    }
                 } else if b >= 0x20 {
                     if tracked {
                         buf.push(b);
@@ -2902,5 +2922,84 @@ mod tests {
             "a separate request must not share cached grammar states across requests/tenants"
         );
         assert_eq!(m1.as_ref(), m2.as_ref());
+    }
+
+    #[test]
+    fn tdd_build_token_mask_matches_allows_bytes_for_enum_escapes() {
+        let mut pieces: Vec<Vec<u8>> = vec![
+            b"\"".to_vec(),
+            b"\\".to_vec(),
+            b"\\u".to_vec(),
+            b"\\u0061".to_vec(),
+            b"\\/".to_vec(),
+            b"\\\"".to_vec(),
+            b"\\\\".to_vec(),
+            b"a".to_vec(),
+            b"/".to_vec(),
+            b"b".to_vec(),
+            b"ab".to_vec(),
+            b"a/b".to_vec(),
+            b"\\u0061/b\"".to_vec(),
+            b"a\\/b\"".to_vec(),
+            b"}".to_vec(),
+            b"{".to_vec(),
+            b":".to_vec(),
+            b",".to_vec(),
+            b" ".to_vec(),
+            b"0".to_vec(),
+            b"1".to_vec(),
+            b"6".to_vec(),
+            b"f".to_vec(),
+            b"\"a/b\"".to_vec(),
+            b"\"\\u0061".to_vec(),
+            b"\"a\\/".to_vec(),
+        ];
+        // Add all single ASCII bytes 0x20..=0x7E
+        for b in 0x20u8..=0x7Eu8 {
+            pieces.push(vec![b]);
+        }
+        let eos_id = pieces.len() as i32;
+        pieces.push(b"<|im_end|>".to_vec());
+        let vocab = GrammarVocab::build_raw(pieces.clone(), vec![eos_id as usize]);
+
+        let schema = SchemaNode::from_json_schema(&json!({
+            "type": "object",
+            "properties": {
+                "kind": { "enum": ["a/b", "ab"] }
+            },
+            "required": ["kind"],
+            "additionalProperties": false
+        }));
+        let prefixes: &[&[u8]] = &[
+            br#"{"kind":""#,
+            br#"{"kind":"a"#,
+            br#"{"kind":"a/"#,
+            br#"{"kind":"a/b"#,
+            br#"{"kind":"ab"#,
+            br#"{"kind":"\"#,
+            br#"{"kind":"\u"#,
+            br#"{"kind":"\u006"#,
+        ];
+        for prefix in prefixes {
+            let mut st = JsonGrammarState::new(schema.clone(), false, None);
+            assert!(
+                st.advance_bytes(0, prefix, false),
+                "prefix {:?} should be accepted",
+                String::from_utf8_lossy(prefix)
+            );
+            let mask = st.build_token_mask(&vocab);
+            for (id, raw) in pieces.iter().enumerate() {
+                let is_eos = id as i32 == eos_id;
+                let expected = st.allows_bytes(id as i32, raw, is_eos);
+                let got = mask_is_allowed(&mask, id);
+                assert_eq!(
+                    got,
+                    expected,
+                    "mask vs allows_bytes mismatch at prefix {:?} for token {id} ({:?}): mask={got} allows_bytes={expected}",
+                    String::from_utf8_lossy(prefix),
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        }
     }
 }

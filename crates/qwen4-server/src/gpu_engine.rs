@@ -651,16 +651,6 @@ pub fn gpu_ats_engram_enabled_from_env(env: Option<&str>) -> bool {
     parse_default_off_env(env)
 }
 
-/// Whether a concurrent speculative slot should ride in `LowAccAnchor` cooldown (`slot_draft_lens = 0`).
-/// `AlwaysSpec` never overrides speculation with per-slot cooldown.
-#[inline]
-pub fn concurrent_spec_slot_in_cooldown(
-    sched_mode: crate::adaptive_ecu::SchedMode,
-    cooldown: u32,
-) -> bool {
-    sched_mode != crate::adaptive_ecu::SchedMode::AlwaysSpec && cooldown > 0
-}
-
 /// Uses V34 FP8 Tensor Core DFlash2 GEMM/SwiGLU only at high batch (`b >= 128`); at smaller
 /// batches (`b < 128`), V25 native BF16-act streaming FP8 GEMM is `3.03x` faster (`35.5 ms` vs
 /// `107.5 ms` on GB10) and avoids lossy dynamic FP8 activation quantization.
@@ -40471,16 +40461,18 @@ mod cuda_engine {
                 None => bail!("concurrent speculative step without a speculative pool"),
             };
             let cap = widest_concurrent_spec_k(c, max_rows).min(k_fit).saturating_sub(1);
-            // Per-slot speculation mode: penalized slots (`!can_use_gpu_stochastic_sampling`),
-            // uninitialized-ring slots, and cooldown slots ride inside this SAME 40-layer pass
-            // at `slot_draft_lens[ci] = 0` (`k_i = 1`), with penalized slots resampled on host
-            // from `scratch.x_in[ci * k]` so they never poison healthy slots in the batch.
+            // Per-slot speculation mode: penalized slots (`!can_use_gpu_stochastic_sampling`) and
+            // uninitialized-ring slots ride inside this SAME 40-layer pass at
+            // `slot_draft_lens[ci] = 0` (`k_i = 1`), with penalized slots resampled on host from
+            // `scratch.x_in[ci * k]` so they never poison healthy slots in the batch.
+            // Cooldown (`LowAcceptance`) slots already pay for all `K` rows once `spec_mode` is
+            // elected, so they continue drafting (`SpecDraft`) for free accepted tokens and early
+            // EMA recovery.
             #[derive(Clone, Copy, PartialEq, Eq)]
             enum PerSlotMode {
                 SpecDraft,
                 HostPenaltyAnchor,
                 MissingRingAnchor,
-                LowAccAnchor,
             }
             let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
             let row_modes: Vec<PerSlotMode> = rows
@@ -40503,16 +40495,6 @@ mod cuda_engine {
                         });
                     if !ring_ok {
                         return PerSlotMode::MissingRingAnchor;
-                    }
-                    let in_cooldown = pool
-                        .spec
-                        .as_ref()
-                        .and_then(|sp| sp.slot_spec_trackers.get(r.slot))
-                        .is_some_and(|tr| {
-                            super::concurrent_spec_slot_in_cooldown(self.sched_mode, tr.cooldown)
-                        });
-                    if in_cooldown {
-                        return PerSlotMode::LowAccAnchor;
                     }
                     PerSlotMode::SpecDraft
                 })
@@ -40761,22 +40743,6 @@ mod cuda_engine {
                     match row_modes[ci] {
                         PerSlotMode::HostPenaltyAnchor | PerSlotMode::MissingRingAnchor => {
                             return HybridSlotDraft::default();
-                        }
-                        PerSlotMode::LowAccAnchor => {
-                            // Low-acceptance slot rides at k_i = 1 unless it has a deterministic
-                            // Stage A grammar/suffix burst (near-100% acceptance).
-                            if bursts[ci].tokens.is_empty() {
-                                return HybridSlotDraft::default();
-                            }
-                            let mut b = bursts[ci].clone();
-                            b.tokens.truncate(cap);
-                            let n = b.tokens.len();
-                            return HybridSlotDraft {
-                                drafts: b.tokens,
-                                dirac_from: 0,
-                                grammar: b.grammar.min(n),
-                                suffix: n.saturating_sub(b.grammar.min(n)),
-                            };
                         }
                         PerSlotMode::SpecDraft => {}
                     }
@@ -41343,9 +41309,6 @@ mod cuda_engine {
                         } else {
                             tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
                         }
-                    } else if row_modes[ci] == PerSlotMode::LowAccAnchor {
-                        // Low-acceptance slot rode at k_i = 1: count down cooldown so it re-probes.
-                        tr.record_plain_tick();
                     }
                 }
             }
@@ -70912,16 +70875,7 @@ mod tests {
 
     #[test]
     fn tdd_stage1_always_spec_ignores_cooldown_and_gates_regressive_gb10_paths() {
-        use crate::adaptive_ecu::SchedMode;
-
-        // 1. AlwaysSpec must never route slots into LowAccAnchor cooldown.
-        assert!(!concurrent_spec_slot_in_cooldown(SchedMode::AlwaysSpec, 32));
-        assert!(!concurrent_spec_slot_in_cooldown(SchedMode::AlwaysSpec, 1));
-        assert!(!concurrent_spec_slot_in_cooldown(SchedMode::EcuAdaptive, 0));
-        assert!(concurrent_spec_slot_in_cooldown(SchedMode::EcuAdaptive, 1));
-        assert!(concurrent_spec_slot_in_cooldown(SchedMode::Wave9, 16));
-
-        // 2. GPU-direct ATS Engram is opt-in (default OFF) because random 4 KiB file-mmap ATS walks
+        // 1. GPU-direct ATS Engram is opt-in (default OFF) because random 4 KiB file-mmap ATS walks
         //    stall GB10 for 4.33-46.47 ms per launch (12.7% GPU time vs <0.08 ms CPU gather).
         assert!(!gpu_ats_engram_enabled_from_env(None));
         assert!(!gpu_ats_engram_enabled_from_env(Some("0")));
@@ -70961,6 +70915,30 @@ mod tests {
         assert!(
             body.contains("self.push_mapped_ctrl_slice(slot_buf.device_ptr(), bytes, stream)?"),
             "Stage-A spec metadata must be uploaded stream-ordered via push_mapped_ctrl_slice"
+        );
+    }
+
+    #[test]
+    fn tdd_stage2_cooldown_slots_draft_inside_paid_spec_pass() {
+        // When `choose_tick_spec_mode` already elected a unified `C * K` speculative pass,
+        // cooldown (`LowAcceptance`) slots already pay for all `K` rows through all 40 layers
+        // and batched DFlash2. Anchoring them at `slot_draft_lens = 0` (`LowAccAnchor`) wastes
+        // 0.7..1.0 free accepted tokens per slot per round (`-15.6%` tokens/round at C=32,
+        // `-9.7%` end-to-end tok/s). Only slots that genuinely cannot GPU-verify
+        // (`HostPenaltyAnchor` and `MissingRingAnchor`) may ride at `slot_draft_lens = 0`.
+        let src = include_str!("gpu_engine.rs");
+        let start = src
+            .find("fn decode_concurrent_spec_step(")
+            .expect("decode_concurrent_spec_step");
+        let end = start + src[start..].find("fn decode_concurrent_step(").expect("end");
+        let body = &src[start..end];
+        assert!(
+            !body.contains("LowAccAnchor"),
+            "decode_concurrent_spec_step must not zero drafts on cooldown slots via LowAccAnchor once spec_mode=true"
+        );
+        assert!(
+            body.contains("HostPenaltyAnchor") && body.contains("MissingRingAnchor"),
+            "HostPenaltyAnchor and MissingRingAnchor must remain intact for penalized and uninitialized-ring slots"
         );
     }
 }

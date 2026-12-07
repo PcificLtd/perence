@@ -673,6 +673,19 @@ pub const fn concurrent_gdn_replay_col_tiles() -> u32 {
     16
 }
 
+/// Whether cached L1/L2/static prefix snapshots must include MTP KV + `last_hc_streams`.
+/// When DFlash2 is loaded without `QWEN4_DFLASH2_SYNC_MTP=1`, prefill skips MTP KV fill so
+/// live snapshots intentionally omit MTP sections (`has_mtp_kv = false`); requiring `has_mtp_kv`
+/// in that mode rejects 100% of cached prefixes.
+#[inline]
+pub fn snapshot_requires_mtp_kv(
+    mtp_enabled: bool,
+    has_dflash2: bool,
+    dflash2_sync_mtp: bool,
+) -> bool {
+    should_run_mtp_prefill_chunk(mtp_enabled, has_dflash2, dflash2_sync_mtp)
+}
+
 #[cfg(target_os = "linux")]
 fn detect_host_ram_bytes() -> Option<u64> {
     let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -7073,7 +7086,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             // forward pass so all 35B weights are read once and decode ITL never skips a beat!
             let remaining_prefill = bg.job.input.prompt_tokens.len().saturating_sub(bg.cursor);
             let t_max = sched.prefill_chunk().min(512);
-            let piggyback_p = if decoding > 0 {
+            let piggyback_p = if decoding > 0 && !bg.burst_mode {
                 plan_piggyback_prefill_tokens(decoding, remaining_prefill, chunk_limit, t_max)
             } else {
                 0
@@ -33855,26 +33868,12 @@ mod cuda_engine {
         }
 
         fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {
-            let base = super::resolve_active_prefill_chunk(
+            super::resolve_active_prefill_chunk(
                 decoding,
                 base_chunk,
                 self.engine.hardware_profile.unified_memory,
                 self.engine.bg_prefill_chunk_env,
-            );
-            if self.engine.bg_prefill_chunk_env.is_none()
-                && self.engine.sched_mode == crate::adaptive_ecu::SchedMode::EcuAdaptive
-                && decoding > 0
-            {
-                let (ecu_chunk, _) = self.engine.ecu_model.plan_prefill_chunk(
-                    decoding,
-                    decoding * 1024,
-                    qwen4_core::NUM_FULL_ATTENTION_LAYERS * 2 * qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM,
-                    120.0,
-                    base,
-                );
-                return ecu_chunk.min(base).max(128);
-            }
-            base
+            )
         }
 
         fn max_new_admits_per_tick(&self, decoding: usize) -> usize {
@@ -34017,7 +34016,11 @@ mod cuda_engine {
             let compat_ctx = SnapshotCompatCtx {
                 prompt_len: input.prompt_tokens.len(),
                 kv_dtype: engine.kv_cache_dtype,
-                mtp_active: engine.mtp.is_some() && engine.config.mtp_steps > 0,
+                mtp_active: super::snapshot_requires_mtp_kv(
+                    engine.mtp.is_some() && engine.config.mtp_steps > 0,
+                    engine.dflash2.is_some(),
+                    engine.dflash2_sync_mtp,
+                ),
                 ple_active: engine.ple_layer1.is_some(),
                 mm_slots: &[],
                 pos_t: &input.pos_t,
@@ -36977,7 +36980,11 @@ mod cuda_engine {
                         .into_iter()
                         .find_map(|(k, state)| (k == key).then_some(state))
                 });
-                let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;
+                let mtp_active = super::snapshot_requires_mtp_kv(
+                    self.mtp.is_some() && self.config.mtp_steps > 0,
+                    self.dflash2.is_some(),
+                    self.dflash2_sync_mtp,
+                );
                 let ple_active = self.ple_layer1.is_some();
                 if let Some(state) = snapshot {
                     let hdr = state.header();
@@ -38179,7 +38186,9 @@ mod cuda_engine {
                     mm_pinned_guards = guards;
                     prefill_breakdown.vision_us = vis_us;
                 }
-                let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;
+                // Concurrent prefill/decode uses DFlash2 (never MTP), so snapshots without MTP KV
+                // are always valid here.
+                let mtp_active = false;
                 let ple_active = self.ple_layer1.is_some();
                 let compat_ctx = SnapshotCompatCtx {
                     prompt_len,
@@ -48709,6 +48718,11 @@ mod cuda_engine {
             }
 
             let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;
+            let mtp_compat = super::snapshot_requires_mtp_kv(
+                mtp_active,
+                self.dflash2.is_some(),
+                self.dflash2_sync_mtp,
+            );
             let ple_active = self.ple_layer1.is_some();
 
             // 1b. Tool-aware `.q4state` prefix restore (< 0.04 ms VRAM DtoD across tools!).
@@ -48717,7 +48731,7 @@ mod cuda_engine {
             let compat_ctx = SnapshotCompatCtx {
                 prompt_len,
                 kv_dtype: self.kv_cache_dtype,
-                mtp_active,
+                mtp_active: mtp_compat,
                 ple_active,
                 mm_slots: &mm_slots_all,
                 pos_t: &input.pos_t,
@@ -70939,6 +70953,59 @@ mod tests {
         assert!(
             body.contains("HostPenaltyAnchor") && body.contains("MissingRingAnchor"),
             "HostPenaltyAnchor and MissingRingAnchor must remain intact for penalized and uninitialized-ring slots"
+        );
+    }
+
+    #[test]
+    fn tdd_stage2_dflash2_snapshot_compat_and_prefill_chunk_guards() {
+        // 0. Pure truth table for snapshot_requires_mtp_kv.
+        assert!(!snapshot_requires_mtp_kv(false, false, false));
+        assert!(!snapshot_requires_mtp_kv(true, true, false));
+        assert!(snapshot_requires_mtp_kv(true, false, false));
+        assert!(snapshot_requires_mtp_kv(true, true, true));
+
+        // 1. When DFlash2 is loaded without `dflash2_sync_mtp`, MTP prefill is skipped so live
+        //    snapshots have `has_mtp_kv = false`. Snapshot compatibility must NOT reject them!
+        let src = include_str!("gpu_engine.rs");
+        let bg_start = src
+            .find("fn step_bg_prefill_chunk(")
+            .expect("step_bg_prefill_chunk");
+        let bg_end = bg_start + 3500;
+        let bg_body = &src[bg_start..bg_end];
+        assert!(
+            !bg_body.contains("let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;"),
+            "step_bg_prefill_chunk must not require has_mtp_kv when concurrent decode skips MTP prefill"
+        );
+
+        let l1_start = src
+            .find("fn l1_prefix_hint(&mut self, job: &ConcurrentJob)")
+            .expect("l1_prefix_hint");
+        let l1_body = &src[l1_start..l1_start + 700];
+        assert!(
+            !l1_body.contains("mtp_active: engine.mtp.is_some() && engine.config.mtp_steps > 0,"),
+            "l1_prefix_hint must check snapshot_requires_mtp_kv, not raw mtp_steps > 0"
+        );
+
+        // 2. active_prefill_chunk must NOT shrink below base (256 on GB10 UMA) via ecu_model,
+        //    otherwise 181-token short JSON prompts get shunted into serial 20-tick bg_prefill!
+        let ap_start = src
+            .find("fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {")
+            .expect("active_prefill_chunk");
+        let ap_body = &src[ap_start..ap_start + 900];
+        assert!(
+            !ap_body.contains("plan_prefill_chunk("),
+            "active_prefill_chunk must not shrink short-prompt threshold below base via plan_prefill_chunk"
+        );
+
+        // 3. Piggyback mixed prefill must only fuse lone-long chunks (`!bg.burst_mode`), never
+        //    clamping multi-long 2048-tok burst prefills down to 512-tok mixed passes (4x weight sweeps).
+        let mix_start = src
+            .find("let piggyback_p = if decoding > 0")
+            .expect("piggyback_p");
+        let mix_body = &src[mix_start..mix_start + 220];
+        assert!(
+            mix_body.contains("!bg.burst_mode"),
+            "piggyback mixed prefill must skip burst_mode so multi-long 2048-tok bursts run full chunks"
         );
     }
 }

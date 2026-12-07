@@ -980,7 +980,16 @@ mod protocol {
                 .or(hdr_run.as_deref());
             let run_admission = match (eff_tenant, eff_run) {
                 (Some(t), Some(r)) => admit_run(t, r),
-                _ => RunAdmission::Live(qwen4_cache::RunGeneration::default()),
+                _ => {
+                    // Stamp a live generation >= fence.floor so generic L2 checkpoints are never
+                    // permanently rejected (`SkippedDeletedRun`) after an unrelated run deletion
+                    // tombstone expires and advances `RunDeletionFence::floor`.
+                    let generation = match admit_run("__generic__", "__generic_turns__") {
+                        RunAdmission::Live(g) => g,
+                        RunAdmission::Deleted => qwen4_cache::RunGeneration::default(),
+                    };
+                    RunAdmission::Live(generation)
+                }
             };
             let deleted = run_admission == RunAdmission::Deleted;
             let cache_read = privacy.allows_cache_read() && !deleted;
@@ -9713,5 +9722,38 @@ mod tests {
         .unwrap();
         let sp = extreme.sampling_params_checked().unwrap();
         assert_eq!(sp.logit_bias, vec![(42, 100.0), (43, -100.0)]);
+    }
+
+    #[test]
+    fn tdd_stage2_generic_admission_stamps_live_fence_generation_after_unrelated_delete() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let fence = qwen4_cache::RunDeletionFence::new(Duration::from_secs(60));
+        // Delete an unrelated tenant/run, then expire and prune its tombstone so `fence.floor`
+        // advances from 0 to 1.
+        fence.delete("other-tenant", "other-run", now);
+        let later = now + Duration::from_secs(61);
+        assert_eq!(fence.prune_expired(later), 1);
+
+        // Admit a plain generic OpenAI request (no tenant/run headers).
+        let body = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
+        let headers: [(&str, &str); 0] = [];
+        let env = super::protocol::parse_request_envelope_with_ext(
+            headers,
+            body,
+            &crate::extension::DefaultRequestExtension,
+        );
+        let adm = super::protocol::EngineAdmission::new_with_ext(
+            env,
+            headers,
+            &crate::extension::DefaultRequestExtension,
+            |t, r| fence.admit(t, r, later),
+        );
+        assert!(
+            fence.admits("__generic__", "__generic_turns__", adm.run_generation),
+            "generic request must receive a live fence generation >= floor so L2 saves never hit SkippedDeletedRun (got {:?})",
+            adm.run_generation
+        );
     }
 }

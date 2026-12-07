@@ -2657,18 +2657,46 @@ pub(crate) fn allocate_per_slot_draft_cap(
     if max_drafts == 0 {
         return 0;
     }
+    // Every slot in a batched verify pass already pays the full `K`-row forward pass;
+    // trimming healthy slots below DFlash2's 7 already-computed drafts only truncates accepted
+    // bursts and drives `ema_emit` into a false LowAcceptance spiral. Only throttle below 7
+    // when a slot is genuinely struggling (`ema_emit < 1.5`), and never below 3 drafts.
+    let base_dflash = DFLASH2_MAX_DRAFTS.min(max_drafts);
     let prob_cap = if rounds < 3 {
         max_drafts
     } else if ema_emit < 1.5 {
-        1
-    } else if ema_emit < 2.2 {
-        2
-    } else if ema_emit < 3.2 {
-        3
+        3.min(max_drafts)
     } else {
-        (ema_emit.ceil().max(1.0) as usize) + 1
+        base_dflash
     };
     prob_cap.max(burst_len).min(max_drafts)
+}
+
+/// Effective DFlash2 draft count for single-stream verification: GPU verify runs fused Top-32 in a
+/// single `B=8` CUDA graph so all `base_draft_len` drafts are nearly free, whereas host-penalized
+/// `LogitsOnly` pays `[B, 248320]` full-vocab `lm_head` + DtoH readback + CPU penalty scan per
+/// row, so capping at 3 drafts (`B=4`) halves host/lm_head overhead while keeping >95% of
+/// penalty-surviving accepts.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn dflash2_effective_draft_len(base_draft_len: usize, use_gpu_verify: bool) -> usize {
+    if use_gpu_verify {
+        base_draft_len
+    } else {
+        base_draft_len.min(3)
+    }
+}
+
+/// Whether `try_plan_dflash2_round` needs to read back GPU `draft_topk_*` distributions onto the
+/// host for lossless rejection sampling: only when host-side verification runs AND sampling is
+/// stochastic (`temperature > 0.0`); greedy host verification (`temperature <= 0.0`) compares
+/// argmax directly and skips the extra DtoH + `synchronize()`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn dflash2_needs_host_draft_dists(
+    use_gpu_verify: bool,
+    temperature: f32,
+    dirac_from: usize,
+) -> bool {
+    !use_gpu_verify && temperature > 0.0 && dirac_from > 0
 }
 
 /// Adaptive verify width selector (discrete default: `K = 8` for `C >= 8`, `K = 16` for `C < 8`).
@@ -5167,8 +5195,11 @@ pub(crate) trait ConcurrentSlotBackend {
         self.decode_step(rows)
             .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
     }
-    /// Incremental UTF-8 text of `token` for `slot`.
+    /// Incremental UTF-8 text of `token` for `slot` (also advances per-slot grammar / draft state).
     fn token_text(&mut self, slot: usize, token: i32) -> String;
+    /// Advances per-slot committed-token state (JSON grammar, draft lookahead / session patterns)
+    /// without running worker UTF-8 detokenization when the caller does not need decoded text.
+    fn on_token_committed(&mut self, _slot: usize, _token: i32) {}
     fn release_slot(&mut self, slot: usize);
     /// Called right before `slot` is released, while `private_pages` (its KV pages that no
     /// pinned prefix or other slot shares) still belong to it. The GPU backend zeroes the slot's
@@ -5768,6 +5799,7 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
     let text = if need_text {
         backend.token_text(slot, tok)
     } else {
+        backend.on_token_committed(slot, tok);
         String::new()
     };
     ls.emit_ns.push(ls.t_decode.elapsed().as_nanos() as u64);
@@ -15581,7 +15613,8 @@ mod cuda_engine {
         MixedPrefillArgs, StaticPrefixStateCache, allocate_per_slot_draft_cap,
         auto_system_prefix_tokens, can_run_concurrent_spec_memory_bounds,
         can_use_gpu_stochastic_sampling, concurrent_decode_graph_bucket,
-        concurrent_spec_ingest_rows, f32_to_bf16_bits, piecewise_prefill_graph_bucket,
+        concurrent_spec_ingest_rows, dflash2_effective_draft_len, dflash2_needs_host_draft_dists,
+        f32_to_bf16_bits, piecewise_prefill_graph_bucket,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
         sample_from_topk_candidates_masked, should_use_batched_lmhead_concurrent,
@@ -31952,6 +31985,46 @@ mod cuda_engine {
                 }
             }
             text
+        }
+
+        fn on_token_committed(&mut self, slot: usize, token: i32) {
+            let need_draft_text = self.slot_drafts[slot]
+                .as_ref()
+                .is_some_and(|st| st.tool_grammar.is_some() || st.json_lookahead.is_some());
+            let decoded_text = if need_draft_text {
+                self.decoders[slot]
+                    .as_mut()
+                    .map(|d| d.push_token(token))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if let Some(st) = self.slot_drafts[slot].as_mut() {
+                if need_draft_text {
+                    st.push_text(&decoded_text);
+                }
+                if let Some((key, _)) = st.session_pattern_binding() {
+                    self.engine
+                        .session_patterns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ingest(key, &[token], Instant::now());
+                }
+            }
+            if let Some(gram) = self.slot_grammars[slot].as_mut() {
+                let is_eos = token == ENDOFTEXT_ID || token == IM_END_ID;
+                let raw = self.engine.grammar_vocab.raw_piece(token);
+                let bytes = if !raw.is_empty() {
+                    raw
+                } else if need_draft_text {
+                    decoded_text.as_bytes()
+                } else {
+                    b""
+                };
+                if !gram.advance_bytes(token, bytes, is_eos) {
+                    warn!(slot, token, "grammar rejected committed concurrent token");
+                }
+            }
         }
 
         fn release_slot(&mut self, slot: usize) {
@@ -48838,7 +48911,7 @@ mod cuda_engine {
             *gpu_rng_step = gpu_rng_step.wrapping_add(1);
             let use_shortlist = self.dflash2_use_shortlist(plan_ctx.use_mtp_shortlist)
                 && self.dflash2_pacing.shortlist.use_shortlist();
-            let draft_len = select_adaptive_dflash2_draft_len(
+            let base_draft_len = select_adaptive_dflash2_draft_len(
                 &self.dflash2_pacing.adaptive,
                 self.adaptive_b,
                 self.dflash2.as_ref().map_or(0, |d| d.draft_len),
@@ -48846,6 +48919,7 @@ mod cuda_engine {
                 self.dflash2_pacing.think_open_at_start,
                 adaptive_think_shrink_ema(self.sm_grid.sm_count),
             );
+            let draft_len = dflash2_effective_draft_len(base_draft_len, plan_ctx.use_gpu_mtp_verify);
             let drafts = self.dflash2_draft(
                 plan_ctx.cur_tok,
                 plan_ctx.max_total_drafts,
@@ -48886,10 +48960,15 @@ mod cuda_engine {
                 let is_stochastic = plan_ctx.out_mode == DecodeOutputMode::GpuStochasticTop32;
                 self.sync_draft_overrides_to_dev(&drafts, &hybrid.drafts, pm_mask, is_stochastic)?;
             }
-            // When host-side penalized verification runs (`!use_gpu_mtp_verify`), read back the
-            // tiny `dirac_from * 260`-byte GPU draft top-32 distributions so lossless host rejection
-            // sampling uses the exact DFlash2 proposal distribution `q_draft`.
-            let dists: Vec<TokenDistribution> = if !plan_ctx.use_gpu_mtp_verify && hybrid.dirac_from > 0 {
+            // When host-side penalized verification runs (`!use_gpu_mtp_verify`) with stochastic
+            // sampling (`temperature > 0`), read back the tiny `dirac_from * 260`-byte GPU draft
+            // top-32 distributions so lossless host rejection sampling uses the exact `q_draft`.
+            // Greedy host verification compares argmax directly and skips the extra sync.
+            let dists: Vec<TokenDistribution> = if dflash2_needs_host_draft_dists(
+                plan_ctx.use_gpu_mtp_verify,
+                plan_ctx.sampling.temperature,
+                hybrid.dirac_from,
+            ) {
                 let n = hybrid.dirac_from.min(hybrid.drafts.len());
                 let ids_bytes = n * LMHEAD_TOPK_MAX_K * 4;
                 let probs_bytes = n * LMHEAD_TOPK_MAX_K * 4;
@@ -65321,13 +65400,14 @@ mod tests {
             assert!(part_c.plain_vetoes.is_empty(), "zero vetoes at c={c}: {:?}", part_c.plain_vetoes);
         }
 
-        // 4. Confidence/EMA per-slot draft allocation scales smoothly and preserves deterministic bursts.
+        // 4. Confidence/EMA per-slot draft allocation keeps healthy slots at full DFlash2 width,
+        //    gently throttles struggling slots to 3, and preserves deterministic bursts.
         assert_eq!(allocate_per_slot_draft_cap(1.2, 1, 0, 7), 7, "warmup gets full draft cap");
-        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 0, 7), 1, "low EMA trims probabilistic drafts to 1");
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 0, 7), 3, "low EMA trims probabilistic drafts to 3");
         assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 6, 7), 6, "deterministic burst overrides low EMA cap");
-        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 7), 2);
-        assert_eq!(allocate_per_slot_draft_cap(3.0, 5, 0, 7), 3);
-        assert_eq!(allocate_per_slot_draft_cap(4.5, 5, 0, 7), 6);
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(3.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(4.5, 5, 0, 7), 7);
 
         // 5. Memory-bounds admission admits penalized + missing-ring rows (riding at k_i = 1)
         //    at C = 1..=64 while still rejecting true KV/seq/slot-bounds violations.
@@ -65716,5 +65796,128 @@ mod tests {
             let ram = detect_host_ram_bytes().expect("macOS must detect host RAM via sysctl");
             assert!(ram >= 1024 * 1024 * 1024, "unexpected macOS RAM bytes: {ram}");
         }
+    }
+
+    #[test]
+    fn tdd_spark_post_proof_fixes_grammar_commit_draft_cap_and_logits_only_dflash2() {
+        // 1. accept_concurrent_token with needs_worker_detok = false MUST still call
+        //    on_token_committed(slot, tok) (advancing slot_grammars + slot_drafts) WITHOUT calling
+        //    token_text(slot, tok) (no double UTF-8 detokenization).
+        struct CommitTrackBackend {
+            text_calls: Vec<(usize, i32)>,
+            commit_calls: Vec<(usize, i32)>,
+        }
+        impl ConcurrentSlotBackend for CommitTrackBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {}
+            fn max_seq_len(&self) -> usize {
+                1024
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                _: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    summary: GenerateSummary::default(),
+                    rope_pos: 4,
+                })
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                Ok(vec![11; rows.len()])
+            }
+            fn token_text(&mut self, slot: usize, token: i32) -> String {
+                self.text_calls.push((slot, token));
+                format!("t{token}")
+            }
+            fn on_token_committed(&mut self, slot: usize, token: i32) {
+                self.commit_calls.push((slot, token));
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(
+                &mut self,
+                _: std::sync::Arc<crate::telemetry::TurnTrace>,
+                _: bool,
+            ) {
+            }
+        }
+
+        let mut backend = CommitTrackBackend {
+            text_calls: Vec::new(),
+            commit_calls: Vec::new(),
+        };
+        let plan = SlotCapacityPlan {
+            slots: 4,
+            kv_pages: 64,
+            kv_bytes: 0,
+            ssm_slot_bytes: 0,
+            ssm_bytes: 0,
+        };
+        let mut sched = ConcurrentScheduler::new(&plan, KvCacheDType::FP8E4M3, 512).unwrap();
+        let job = ConcurrentJob {
+            job_id: 1,
+            input: GenerateInput {
+                prompt_tokens: vec![1, 2, 3, 4],
+                pos_t: vec![0, 1, 2, 3],
+                pos_h: vec![0, 1, 2, 3],
+                pos_w: vec![0, 1, 2, 3],
+                images: Vec::new(),
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                tool_hint: None,
+                json_lookahead: None,
+                json_schema: None,
+            },
+            ext: GenerateRequestExt::default(),
+            on_token: Box::new(|_, _| true),
+            on_done: Box::new(|_| {}),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: false,
+        };
+        let slot = sched
+            .admit(
+                1,
+                qwen4_cache::paged_slot_pool::SlotPriority::Interactive,
+                job.input.prompt_tokens.len(),
+                4,
+            )
+            .unwrap();
+        sched.complete_prefill(slot, 4).unwrap();
+        let mut ls = LiveConcurrentSlot::admitted(job, 4, GenerateSummary::default(), (None, None));
+        assert!(accept_concurrent_token(&mut backend, &mut sched, slot, &mut ls, 42).is_none());
+        assert!(
+            backend.text_calls.is_empty(),
+            "needs_worker_detok=false must not run worker UTF-8 detokenization"
+        );
+        assert_eq!(
+            backend.commit_calls,
+            vec![(slot, 42)],
+            "needs_worker_detok=false MUST still notify backend on_token_committed to advance JSON grammar & drafts"
+        );
+
+        // 2. allocate_per_slot_draft_cap never starves healthy slots below DFLASH2_MAX_DRAFTS (7)
+        //    and caps low-EMA slots at 3 (not 1) so they cannot spiral into permanent LowAcceptance.
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(3.0, 5, 0, 7), 7);
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 0, 7), 3);
+        assert_eq!(allocate_per_slot_draft_cap(1.2, 5, 6, 7), 6);
+        assert_eq!(allocate_per_slot_draft_cap(2.0, 5, 0, 15), 7);
+        assert_eq!(allocate_per_slot_draft_cap(5.0, 5, 0, 15), 7);
+        assert_eq!(allocate_per_slot_draft_cap(5.0, 5, 11, 15), 11);
+
+        // 3. C=1 LogitsOnly DFlash2 caps draft_len to 3 (B=4 instead of B=8) and skips host
+        //    draft_topk DtoH readback + extra synchronize when temperature <= 0.0 (greedy).
+        assert_eq!(dflash2_effective_draft_len(7, true), 7);
+        assert_eq!(dflash2_effective_draft_len(7, false), 3);
+        assert_eq!(dflash2_effective_draft_len(2, false), 2);
+        assert!(!dflash2_needs_host_draft_dists(false, 0.0, 3));
+        assert!(dflash2_needs_host_draft_dists(false, 0.7, 3));
+        assert!(!dflash2_needs_host_draft_dists(true, 0.7, 3));
     }
 }

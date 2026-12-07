@@ -622,7 +622,19 @@ fn detect_host_ram_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn detect_host_ram_bytes() -> Option<u64> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    std::str::from_utf8(&out.stdout).ok()?.trim().parse::<u64>().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn detect_host_ram_bytes() -> Option<u64> {
     None
 }
@@ -1164,6 +1176,10 @@ pub enum PrewarmTask {
     GreedyGraph(usize),
     /// Capture MTP sync/draft graphs for `sync_b`.
     MtpGraphs(usize),
+    /// Warm ViT cuBLASLt and CUDA vision kernels with a minimal 1-merged-token dummy grid.
+    VitPlans,
+    /// Pre-warm and pre-capture a cliff-aware concurrent plain decode graph bucket `B`.
+    ConcurrentBucket(usize),
 }
 
 /// Warmup order. The first [`CRITICAL_PREWARM_TASKS`] entries are what the first PERENCE request
@@ -1182,6 +1198,10 @@ pub fn prewarm_plan() -> Vec<PrewarmTask> {
     plan.extend(rest().map(PrewarmTask::StochasticGraph));
     plan.extend(rest().map(PrewarmTask::GreedyGraph));
     plan.extend((1..=MAX_DECODE_BATCH).map(PrewarmTask::MtpGraphs));
+    plan.push(PrewarmTask::VitPlans);
+    for b in [1usize, 4, 8, 16, 32] {
+        plan.push(PrewarmTask::ConcurrentBucket(b));
+    }
     plan
 }
 
@@ -3541,6 +3561,8 @@ pub fn stall_budget_admits(
 struct PinnedPrefix {
     key: u64,
     last_used: u64,
+    hit_count: u64,
+    tokens: usize,
     /// Who an automatic system-prefix pin belongs to (`None` for an L1 `.q4state` prefix).
     auto: Option<AutoPinOwner>,
 }
@@ -4041,6 +4063,8 @@ impl ConcurrentScheduler {
         self.pinned_prefixes.push(PinnedPrefix {
             key: prefix.key,
             last_used: self.lru_clock,
+            hit_count: 1,
+            tokens: prefix.tokens,
             auto,
         });
         Ok(true)
@@ -4134,18 +4158,39 @@ impl ConcurrentScheduler {
         self.lru_clock += 1;
         if let Some(pin) = self.pinned_prefixes.iter_mut().find(|p| p.key == key) {
             pin.last_used = self.lru_clock;
+            pin.hit_count = pin.hit_count.saturating_add(1);
         }
     }
 
-    /// Unpins the least recently pinned-or-hit prefix (its pages that no slot maps go back to the
-    /// free list); `false` when nothing is pinned. Callers loop only until they have the pages
-    /// they need, so one KV shortage no longer drops every warm prefix at once.
+    /// Unpins the lowest-value shared prefix scored by `adaptive_ecu::prefix_eviction_value`
+    /// (hit frequency x recompute cost per KV page, tie-broken by LRU); `false` when nothing is
+    /// pinned. Callers loop only until they have the pages they need, so one KV shortage no longer
+    /// drops every warm prefix at once.
     pub fn evict_lru_shared_prefix(&mut self) -> bool {
+        use qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS;
         let Some(idx) = self
             .pinned_prefixes
             .iter()
             .enumerate()
-            .min_by_key(|(_, p)| p.last_used)
+            .min_by(|(_, a), (_, b)| {
+                let sa = crate::adaptive_ecu::prefix_eviction_value(
+                    a.hit_count,
+                    a.tokens,
+                    a.tokens.div_ceil(KV_PAGE_TOKENS),
+                    15.0,
+                    0.05,
+                    a.auto.is_none(),
+                );
+                let sb = crate::adaptive_ecu::prefix_eviction_value(
+                    b.hit_count,
+                    b.tokens,
+                    b.tokens.div_ceil(KV_PAGE_TOKENS),
+                    15.0,
+                    0.05,
+                    b.auto.is_none(),
+                );
+                sa.total_cmp(&sb).then_with(|| a.last_used.cmp(&b.last_used))
+            })
             .map(|(i, _)| i)
         else {
             return false;
@@ -6297,9 +6342,10 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
 ///   preemptible: when a job arrives mid-decode the solo job moves into a slot at the next
 ///   round boundary and both decode together from the next tick;
 /// - no slot pool (`scheduler == None`): jobs run one after another, `Interactive` first;
-/// - otherwise up to 16 slots decode together; each step first polls for one new job when a
-///   slot is free and admits + prefills at most one waiting job (`Interactive` first), then runs
-///   one batched decode step; finished or cancelled slots are released right away.
+/// - otherwise up to 64 slots decode together; each step polls for newly arrived jobs up to pool
+///   capacity, admits waiting jobs using suffix-aware SRPT + bounded LPM prefix coalescing, then
+///   runs one batched decode (or unified mixed prefill+decode) step; finished or cancelled slots
+///   are released right away.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn run_concurrent_batch_with<B, F>(
     backend: &mut B,
@@ -10808,7 +10854,7 @@ fn parse_mtp_verify_readback(raw: &[u8], k_drafts: usize) -> ([i32; MAX_DECODE_B
     (ids, n)
 }
 
-/// Graph bucket of a `C`-slot concurrent decode step: `Some(C)` for `C = 1..=16` when CUDA
+/// Graph bucket of a `C`-slot concurrent decode step: `Some(C)` for `C = 1..=64` when CUDA
 /// graphs are on and `QWEN4_CONCURRENT_GRAPHS` is not `0`, so even a lone slot stays graphed.
 #[cfg(any(feature = "cuda", test))]
 fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -> Option<usize> {
@@ -10816,6 +10862,26 @@ fn concurrent_graph_bucket(c: usize, use_cuda_graphs: bool, env_enabled: bool) -
         && env_enabled
         && (1..=qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS).contains(&c))
     .then_some(c)
+}
+
+/// Cliff-aware bucketed concurrent decode graph ladder (`[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]`):
+/// maps any active concurrency `c in 1..=max_slots` into at most 10 fixed CUDA graph shapes
+/// without ever padding `c <= b_cliff` across the MoE W4A16/W4A4 threshold `b_cliff`.
+pub fn concurrent_decode_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> Option<usize> {
+    if c == 0 || c > max_slots {
+        return None;
+    }
+    const BUCKETS: [usize; 10] = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64];
+    for &b in &BUCKETS {
+        if b < c || b > max_slots {
+            continue;
+        }
+        if c <= b_cliff && b > b_cliff {
+            return Some(c);
+        }
+        return Some(b);
+    }
+    Some(c)
 }
 
 /// Graphs kept per speculative pool, one entry per `(c, k, ple_active, w4a4_moe, splits)` round
@@ -15578,8 +15644,8 @@ mod cuda_engine {
         V31_NVFP4_GEMV_B16,
         ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, MixedPrefillArgs, StaticPrefixStateCache,
         allocate_per_slot_draft_cap, auto_system_prefix_tokens, can_run_concurrent_spec,
-        can_run_concurrent_spec_memory_bounds, concurrent_spec_ingest_rows,
-        piecewise_prefill_graph_bucket, plan_piggyback_prefill_tokens,
+        can_run_concurrent_spec_memory_bounds, concurrent_decode_graph_bucket,
+        concurrent_spec_ingest_rows, piecewise_prefill_graph_bucket, plan_piggyback_prefill_tokens,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
         sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
@@ -30735,9 +30801,17 @@ mod cuda_engine {
         ple_conv_ptrs: DeviceBuffer,
         /// Pinned readback of the GPU-reduced `lm_head` ([`CONCURRENT_TOPK_READBACK_BYTES`]).
         topk_readback: PinnedHostBuffer,
-        /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
-        /// `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs (1,536 bytes total).
-        step_ctrl_pinned: PinnedHostBuffer,
+        /// Double-buffered pinned per-step control staging (`[0..256)` toks, `[256..512)` pos,
+        /// `[512..768)` lens, `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs) so step N+1
+        /// writes host controls without racing step N's in-flight H2D copies.
+        step_ctrl_pinned: [PinnedHostBuffer; 2],
+        step_ctrl_buf_idx: usize,
+        /// Safe 1.4 MiB scratch target for padded cliff-aware CUDA graph bucket rows (`c..bucket`)
+        /// so dummy rows never corrupt any live slot's SSM, conv, PLE, or KV page state.
+        dummy_ssm_layer: DeviceBuffer,
+        dummy_conv_layer: DeviceBuffer,
+        dummy_ple_conv: DeviceBuffer,
+        dummy_kv_page_id: u32,
         /// Concurrent speculative buffers, `None` unless DFlash2 FP8, all 18 V25 kernels and
         /// enough VRAM are present (see [`plan_concurrent_pool_with_spec`]).
         spec: Option<ConcurrentSpecPool>,
@@ -31059,7 +31133,10 @@ mod cuda_engine {
     impl ConcurrentGpuPool {
         fn alloc(backend: &CudaBackend, plan: &SlotCapacityPlan, max_seq_len: usize) -> Result<Self> {
             use qwen4_cache::paged_slot_pool::{KV_PAGE_TOKENS, MAX_CONCURRENT_SLOTS};
-            let rows = plan.kv_pages * KV_PAGE_TOKENS;
+            // Reserve 1 extra physical KV page (`dummy_kv_page_id = plan.kv_pages`) so padded
+            // cliff-aware CUDA graph bucket rows never touch any scheduler-owned KV page.
+            let dummy_kv_page_id = plan.kv_pages as u32;
+            let rows = (plan.kv_pages + 1) * KV_PAGE_TOKENS;
             let kv_row_bytes = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
             let scale_row_bytes = qwen4_core::NUM_KV_HEADS * 4;
             let kv_layers = (0..qwen4_core::NUM_FULL_ATTENTION_LAYERS)
@@ -31075,6 +31152,7 @@ mod cuda_engine {
                 .context("alloc paged KV pool")?;
             let max_pages_per_seq = max_seq_len.div_ceil(KV_PAGE_TOKENS);
             let table_bytes = CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8;
+            let ctrl_bytes = MAX_CONCURRENT_SLOTS * 4 * 4 + CONCURRENT_PLE_PTR_TABLE_BYTES;
             Ok(Self {
                 kv_layers,
                 slot_state: backend
@@ -31097,11 +31175,25 @@ mod cuda_engine {
                 topk_readback: backend
                     .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES)
                     .context("alloc pinned concurrent top-k readback")?,
-                step_ctrl_pinned: backend
-                    .alloc_pinned_host_bytes(
-                        MAX_CONCURRENT_SLOTS * 4 * 4 + CONCURRENT_PLE_PTR_TABLE_BYTES,
-                    )
-                    .context("alloc pinned concurrent step ctrl")?,
+                step_ctrl_pinned: [
+                    backend
+                        .alloc_pinned_host_bytes(ctrl_bytes)
+                        .context("alloc pinned concurrent step ctrl 0")?,
+                    backend
+                        .alloc_pinned_host_bytes(ctrl_bytes)
+                        .context("alloc pinned concurrent step ctrl 1")?,
+                ],
+                step_ctrl_buf_idx: 0,
+                dummy_ssm_layer: backend
+                    .alloc_device_bytes(CONCURRENT_SSM_LAYER_BYTES)
+                    .context("alloc dummy SSM scratch")?,
+                dummy_conv_layer: backend
+                    .alloc_device_bytes(CONCURRENT_CONV_LAYER_BYTES)
+                    .context("alloc dummy conv scratch")?,
+                dummy_ple_conv: backend
+                    .alloc_device_bytes(CONCURRENT_PLE_BYTES)
+                    .context("alloc dummy PLE conv scratch")?,
+                dummy_kv_page_id,
                 spec: None,
             })
         }
@@ -31592,12 +31684,26 @@ mod cuda_engine {
         }
 
         fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {
-            super::resolve_active_prefill_chunk(
+            let base = super::resolve_active_prefill_chunk(
                 decoding,
                 base_chunk,
                 self.engine.hardware_profile.unified_memory,
                 self.engine.bg_prefill_chunk_env,
-            )
+            );
+            if self.engine.bg_prefill_chunk_env.is_none()
+                && self.engine.sched_mode == crate::adaptive_ecu::SchedMode::EcuAdaptive
+                && decoding > 0
+            {
+                let (ecu_chunk, _) = self.engine.ecu_model.plan_prefill_chunk(
+                    decoding,
+                    decoding * 1024,
+                    qwen4_core::NUM_FULL_ATTENTION_LAYERS * 2 * qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM,
+                    120.0,
+                    base,
+                );
+                return ecu_chunk.min(base).max(128);
+            }
+            base
         }
 
         fn max_new_admits_per_tick(&self, decoding: usize) -> usize {
@@ -34216,6 +34322,103 @@ mod cuda_engine {
                         }
                     }
                 }
+                PrewarmTask::VitPlans => {
+                    if let Some(ref vit) = self.vision {
+                        let dummy_img = crate::qwen4_vision::PreprocessedImage {
+                            content_hash: 0,
+                            grid_thw: (1, 2, 2),
+                            num_patches: 4,
+                            num_merged_tokens: 1,
+                            patches_f32: vec![0.0f32; 4 * 1536],
+                            rope_cos: vec![1.0f32; 4 * 36],
+                            rope_sin: vec![0.0f32; 4 * 36],
+                        };
+                        if let Ok((_dev, _)) =
+                            vit.encode_image_refs_to_device(&self.backend, &[&dummy_img])
+                        {
+                            let _ = self.backend.synchronize();
+                        }
+                    }
+                }
+                PrewarmTask::ConcurrentBucket(bucket) => {
+                    if self.use_cuda_graphs
+                        && self.concurrent_graphs_env
+                        && self.concurrent.as_ref().is_some_and(|c| bucket <= c.scheduler.capacity_slots())
+                        && let Some(mut conc) = self.concurrent.take()
+                    {
+                        let stream = self.backend.raw_stream();
+                        let pool = &mut conc.pool;
+                        let gkey = (bucket, 0usize);
+                        if !pool.decode_graphs.contains_key(&gkey)
+                            && !pool.graph_failures.is_disabled(&gkey)
+                        {
+                            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+                            let mut ssm_tbl = Vec::with_capacity(CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8);
+                            let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
+                            let d_ssm = pool.dummy_ssm_layer.device_ptr();
+                            let d_conv = pool.dummy_conv_layer.device_ptr();
+                            for _ in 0..CONCURRENT_GDN_LAYERS {
+                                for _ in 0..MAX_CONCURRENT_SLOTS {
+                                    ssm_tbl.extend_from_slice(&d_ssm.to_le_bytes());
+                                    conv_tbl.extend_from_slice(&d_conv.to_le_bytes());
+                                }
+                            }
+                            let _ = self.mem_ops.memcpy_htod_async(pool.ssm_ptr_tables.device_ptr(), &ssm_tbl, stream);
+                            let _ = self.mem_ops.memcpy_htod_async(pool.conv_ptr_tables.device_ptr(), &conv_tbl, stream);
+                            pool.row_slots.clear();
+                            let dummy_page_bytes = pool.dummy_kv_page_id.to_le_bytes();
+                            for row in 0..bucket {
+                                let _ = self.mem_ops.memcpy_htod_async(
+                                    pool.page_tables.device_ptr() + (row * pool.max_pages_per_seq * 4) as u64,
+                                    &dummy_page_bytes,
+                                    stream,
+                                );
+                            }
+                            pool.row_tables.clear();
+                            let zeros = vec![0i32; bucket];
+                            let ones = vec![1i32; bucket];
+                            let _ = self.mem_ops.memcpy_htod_async(self.scratch.token_ids.device_ptr(), i32_slice_as_bytes(&zeros), stream);
+                            for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
+                                let _ = self.mem_ops.memcpy_htod_async(dst.device_ptr(), i32_slice_as_bytes(&zeros), stream);
+                            }
+                            let _ = self.mem_ops.memcpy_htod_async(pool.seq_lens.device_ptr(), i32_slice_as_bytes(&ones), stream);
+                            let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                            let ple_states: Vec<u64> = if ple_active {
+                                vec![pool.dummy_ple_conv.device_ptr(); bucket]
+                            } else {
+                                Vec::new()
+                            };
+                            if ple_active {
+                                let dummy_hist = [0i32];
+                                let histories: Vec<&[i32]> = vec![&dummy_hist[..]; bucket];
+                                let _ = self.upload_engram_rows(&histories);
+                                if self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some() {
+                                    let ple_bytes: Vec<u8> = ple_states.iter().flat_map(|p| p.to_le_bytes()).collect();
+                                    let _ = self.mem_ops.memcpy_htod_async(pool.ple_conv_ptrs.device_ptr(), &ple_bytes, stream);
+                                }
+                            }
+                            if self.launch_concurrent_forward(pool, bucket, &ple_states, 0).is_ok() {
+                                pool.warmed_buckets.insert(gkey);
+                                if self.backend.begin_graph_capture().is_ok() {
+                                    let cap = self.launch_concurrent_forward(pool, bucket, &ple_states, 0);
+                                    let graph = self.backend.end_graph_capture();
+                                    if let (Ok(final_x_fp16), Ok(graph)) = (cap, graph) {
+                                        pool.graph_failures.record_success(&gkey);
+                                        let _ = lru_touch_decode_graph_key(&mut pool.decode_graph_lru, gkey, MAX_CONCURRENT_DECODE_GRAPHS);
+                                        pool.decode_graphs.insert(
+                                            gkey,
+                                            ConcurrentDecodeGraph { graph, ple_states, final_x_fp16 },
+                                        );
+                                    } else {
+                                        pool.graph_failures.record_failure(gkey);
+                                    }
+                                }
+                                let _ = self.backend.synchronize();
+                            }
+                        }
+                        self.concurrent = Some(conc);
+                    }
+                }
             }
         }
 
@@ -36047,9 +36250,12 @@ mod cuda_engine {
                 let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
                 for lin in 0..CONCURRENT_GDN_LAYERS {
                     for row in 0..MAX_CONCURRENT_SLOTS {
-                        let (ssm, conv) = slots.get(row).map_or((0, 0), |&(slot, _)| {
-                            (pool.slot_ssm_bank_ptrs(slot, lin).0, pool.slot_conv_ptr(slot, lin))
-                        });
+                        let (ssm, conv) = slots.get(row).map_or(
+                            (pool.dummy_ssm_layer.device_ptr(), pool.dummy_conv_layer.device_ptr()),
+                            |&(slot, _)| {
+                                (pool.slot_ssm_bank_ptrs(slot, lin).0, pool.slot_conv_ptr(slot, lin))
+                            },
+                        );
                         ssm_tbl.extend_from_slice(&ssm.to_le_bytes());
                         conv_tbl.extend_from_slice(&conv.to_le_bytes());
                     }
@@ -38079,11 +38285,39 @@ mod cuda_engine {
             const BASE_LENS_OFF: usize = MAX_CONCURRENT_SLOTS * 12;
             const PLE_OFF: usize = MAX_CONCURRENT_SLOTS * 16;
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+            // Cliff-aware bucketed graph shape (`[1,2,4,8,12,16,24,32,48,64]`): pad rows `c..graph_b`
+            // onto `dummy_ssm_layer` / `dummy_conv_layer` / `dummy_ple_conv` / `dummy_kv_page_id`
+            // so live slots are never touched while eliminating mid-request graph LRU thrash.
+            let b_cliff = (self.wave3c.w4a4_prefill_min_b.max(1) as usize).saturating_sub(1);
+            let graph_bucket = if self.use_cuda_graphs && self.concurrent_graphs_env {
+                concurrent_decode_graph_bucket(c, b_cliff, MAX_CONCURRENT_SLOTS)
+            } else {
+                None
+            };
+            let run_b = graph_bucket.unwrap_or(c);
             let ple_states: Vec<u64> = if ple_active {
-                rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect()
+                let mut v: Vec<u64> = rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect();
+                v.resize(run_b, pool.dummy_ple_conv.device_ptr());
+                v
             } else {
                 Vec::new()
             };
+            // Ensure padded rows `c..run_b` have valid dummy page_tables[row][0] = dummy_kv_page_id.
+            if run_b > c {
+                let dummy_page = [pool.dummy_kv_page_id];
+                let dummy_bytes = pool.dummy_kv_page_id.to_le_bytes();
+                pool.row_tables.resize(run_b, Vec::new());
+                for row in c..run_b {
+                    if pool.row_tables[row].as_slice() != dummy_page {
+                        self.mem_ops.memcpy_htod_async(
+                            pool.page_tables.device_ptr() + (row * pool.max_pages_per_seq * 4) as u64,
+                            &dummy_bytes,
+                            stream,
+                        )?;
+                        pool.row_tables[row] = dummy_page.to_vec();
+                    }
+                }
+            }
             let ple_ptrs_indirect = !ple_states.is_empty()
                 && self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some();
             let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0);
@@ -38099,14 +38333,14 @@ mod cuda_engine {
                 let ml_b = sp.dflash2_splitkv_m.bytes();
                 [8usize, 4, 2, 1]
                     .into_iter()
-                    .find(|&s| s == 1 || verify_split_partials_fit(c, out_b, ml_b, s))
+                    .find(|&s| s == 1 || verify_split_partials_fit(run_b, out_b, ml_b, s))
                     .unwrap_or(1)
             } else {
                 1
             };
             let plain_attn_splits = if can_v25_plain_attn {
                 choose_paged_decode_splits(
-                    c,
+                    run_b,
                     max_kv_len,
                     self.hardware_profile.sm_count,
                     max_splits_fit,
@@ -38115,8 +38349,12 @@ mod cuda_engine {
                 0
             };
             self.ecu_telemetry.record_concurrent_step(false, plain_attn_splits, 0);
+            // Alternate double-buffered pinned control staging (`step_ctrl_pinned[0/1]`) so host
+            // writes for step N+1 never race step N's in-flight H2D transfers.
+            let buf_idx = pool.step_ctrl_buf_idx;
+            pool.step_ctrl_buf_idx ^= 1;
             {
-                let ctrl = pool.step_ctrl_pinned.as_mut_slice();
+                let ctrl = pool.step_ctrl_pinned[buf_idx].as_mut_slice();
                 for (i, r) in rows.iter().enumerate() {
                     ctrl[TOKS_OFF + i * 4..TOKS_OFF + (i + 1) * 4]
                         .copy_from_slice(&r.token.to_le_bytes());
@@ -38127,6 +38365,12 @@ mod cuda_engine {
                     ctrl[BASE_LENS_OFF + i * 4..BASE_LENS_OFF + (i + 1) * 4]
                         .copy_from_slice(&(r.kv_len.saturating_sub(1) as i32).to_le_bytes());
                 }
+                for i in c..run_b {
+                    ctrl[TOKS_OFF + i * 4..TOKS_OFF + (i + 1) * 4].copy_from_slice(&0i32.to_le_bytes());
+                    ctrl[POS_OFF + i * 4..POS_OFF + (i + 1) * 4].copy_from_slice(&0i32.to_le_bytes());
+                    ctrl[LENS_OFF + i * 4..LENS_OFF + (i + 1) * 4].copy_from_slice(&1i32.to_le_bytes());
+                    ctrl[BASE_LENS_OFF + i * 4..BASE_LENS_OFF + (i + 1) * 4].copy_from_slice(&0i32.to_le_bytes());
+                }
                 if ple_ptrs_indirect {
                     for (i, &ptr) in ple_states.iter().enumerate() {
                         ctrl[PLE_OFF + i * 8..PLE_OFF + (i + 1) * 8]
@@ -38134,33 +38378,35 @@ mod cuda_engine {
                     }
                 }
             }
-            let ctrl = pool.step_ctrl_pinned.as_slice();
+            let ctrl = pool.step_ctrl_pinned[buf_idx].as_slice();
             self.mem_ops.memcpy_htod_async(
                 self.scratch.token_ids.device_ptr(),
-                &ctrl[TOKS_OFF..TOKS_OFF + c * 4],
+                &ctrl[TOKS_OFF..TOKS_OFF + run_b * 4],
                 stream,
             )?;
             for dst in [&self.scratch.pos_t, &self.scratch.pos_h, &self.scratch.pos_w] {
                 self.mem_ops.memcpy_htod_async(
                     dst.device_ptr(),
-                    &ctrl[POS_OFF..POS_OFF + c * 4],
+                    &ctrl[POS_OFF..POS_OFF + run_b * 4],
                     stream,
                 )?;
             }
             self.mem_ops.memcpy_htod_async(
                 pool.seq_lens.device_ptr(),
-                &ctrl[LENS_OFF..LENS_OFF + c * 4],
+                &ctrl[LENS_OFF..LENS_OFF + run_b * 4],
                 stream,
             )?;
             if plain_attn_splits >= 1 {
                 self.mem_ops.memcpy_htod_async(
                     pool.base_seq_lens.device_ptr(),
-                    &ctrl[BASE_LENS_OFF..BASE_LENS_OFF + c * 4],
+                    &ctrl[BASE_LENS_OFF..BASE_LENS_OFF + run_b * 4],
                     stream,
                 )?;
             }
             if ple_active {
-                let histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
+                let dummy_hist = [0i32];
+                let mut histories: Vec<&[i32]> = rows.iter().map(|r| r.history).collect();
+                histories.resize(run_b, &dummy_hist[..]);
                 if let Some(ref rt) = self.ssd_engram {
                     let (prefetch, _) = self.engram_lookup_io(histories.len());
                     prefetch_engram_rows(rt, prefetch, &histories);
@@ -38170,22 +38416,41 @@ mod cuda_engine {
                 self.upload_engram_rows(&histories)?;
             }
             if ple_ptrs_indirect {
-                let ctrl = pool.step_ctrl_pinned.as_slice();
+                let ctrl = pool.step_ctrl_pinned[buf_idx].as_slice();
                 self.mem_ops.memcpy_htod_async(
                     pool.ple_conv_ptrs.device_ptr(),
-                    &ctrl[PLE_OFF..PLE_OFF + c * 8],
+                    &ctrl[PLE_OFF..PLE_OFF + run_b * 8],
                     stream,
                 )?;
             }
 
-            // 4. + 5. Embedding, 40 layers at B = C, final HC mix: one graph launch per step once
-            // `(bucket, plain_attn_splits)` is captured, eager otherwise (with a 1-step eager
+            // Launch parallel CPU grammar mask building BEFORE the 40-layer forward pass so mask
+            // computation overlaps 100% behind GPU execution on plain concurrent decode too!
+            let has_active_grammar_pre =
+                super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
+            let prebuilt_masks_job: Option<std::thread::JoinHandle<Vec<Arc<[u32]>>>> =
+                has_active_grammar_pre.then(|| {
+                    let vocab = Arc::clone(&self.grammar_vocab);
+                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                        .iter()
+                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                        .collect();
+                    std::thread::spawn(move || {
+                        let empty_drafts: Vec<i32> = Vec::new();
+                        crate::json_grammar::build_verify_grammar_masks_parallel(
+                            &vocab,
+                            &row_grammars,
+                            &empty_drafts,
+                            1,
+                            &[ENDOFTEXT_ID, IM_END_ID],
+                        )
+                    })
+                });
+
+            // 4. + 5. Embedding, 40 layers at B = run_b, final HC mix: one graph launch per step
+            // once `(bucket, plain_attn_splits)` is captured, eager otherwise (with a 1-step eager
             // warmup per bucket before capture and per-key retry budget on capture error).
-            let final_x_fp16 = match concurrent_graph_bucket(
-                c,
-                self.use_cuda_graphs,
-                self.concurrent_graphs_env,
-            ) {
+            let final_x_fp16 = match graph_bucket {
                 Some(bucket) if !pool.graph_failures.is_disabled(&(bucket, plain_attn_splits)) => {
                     let gkey = (bucket, plain_attn_splits);
                     let reusable = pool
@@ -38197,7 +38462,7 @@ mod cuda_engine {
                     if !reusable && pool.warmed_buckets.insert(gkey) {
                         // First step at this `(bucket, plain_attn_splits)` warms up lazy cubin /
                         // cuBLASLt plans eagerly before capturing the CUDA Graph on the next step.
-                        self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?
+                        self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
                     } else {
                         if !reusable {
                             pool.decode_graphs.remove(&gkey);
@@ -38211,7 +38476,7 @@ mod cuda_engine {
                                 pool.decode_graphs.remove(&evicted);
                             }
                             self.backend.begin_graph_capture()?;
-                            let captured = self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits);
+                            let captured = self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits);
                             let graph = self.backend.end_graph_capture();
                             match (captured, graph) {
                                 (Ok(final_x_fp16), Ok(graph)) => {
@@ -38236,6 +38501,7 @@ mod cuda_engine {
                                     let attempts = pool.graph_failures.record_failure(gkey);
                                     warn!(
                                         c,
+                                        bucket,
                                         plain_attn_splits,
                                         attempts,
                                         capture = ?cap.err(),
@@ -38255,18 +38521,26 @@ mod cuda_engine {
                             g.graph.launch_on(&self.backend)?;
                             g.final_x_fp16
                         } else {
-                            self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?
+                            self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
                         }
                     }
                 }
-                _ => self.launch_concurrent_forward(pool, c, &ple_states, plain_attn_splits)?,
+                _ => self.launch_concurrent_forward(pool, run_b, &ple_states, plain_attn_splits)?,
             };
             if !skip_ring_ingest {
                 self.ingest_concurrent_ring_rows(pool, rows)?;
             }
 
-            // 6. Sample all `C` decode rows via batched V31 masked / fused top-32 / full logits.
-            self.sample_concurrent_decode_rows(pool, rows, samplers, slot_grammars, final_x_fp16)
+            let prebuilt_masks = prebuilt_masks_job.and_then(|h| h.join().ok());
+            // 6. Sample ONLY the `C` live decode rows (`0..c`) via batched V31 masked / fused top-32 / full logits.
+            self.sample_concurrent_decode_rows(
+                pool,
+                rows,
+                samplers,
+                slot_grammars,
+                final_x_fp16,
+                prebuilt_masks,
+            )
         }
 
         /// Unified ragged mixed prefill + decode forward pass: runs `[C decode rows | P prefill rows]`
@@ -38616,6 +38890,7 @@ mod cuda_engine {
                     samplers,
                     slot_grammars,
                     final_x_fp16,
+                    None,
                 )?;
 
                 cur.t_prefill_us += t_mixed.elapsed().as_micros() as u64;
@@ -38635,6 +38910,7 @@ mod cuda_engine {
             samplers: &mut [Option<TokenSampler>],
             slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
             final_x_fp16: Option<u64>,
+            prebuilt_masks: Option<Vec<Arc<[u32]>>>,
         ) -> Result<Vec<i32>> {
             let c = rows.len();
             let stream = self.backend.raw_stream();
@@ -38646,15 +38922,19 @@ mod cuda_engine {
             // whenever any row has a JSON grammar (pre-top-32 GPU masking!); its `[C, nvb, 32]`
             // partials are merged on the GPU the same way.
             let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
-            let row_masks: Option<Vec<Arc<[u32]>>> = has_active_grammar.then(|| {
-                let vocab = &self.grammar_vocab;
-                rows.iter()
-                    .map(|r| match slot_grammars.get(r.slot).and_then(Option::as_ref) {
-                        Some(g) => g.build_token_mask(vocab),
-                        None => Arc::clone(&vocab.all_tokens_mask),
-                    })
-                    .collect()
-            });
+            let row_masks: Option<Vec<Arc<[u32]>>> = if prebuilt_masks.is_some() {
+                prebuilt_masks
+            } else {
+                has_active_grammar.then(|| {
+                    let vocab = &self.grammar_vocab;
+                    rows.iter()
+                        .map(|r| match slot_grammars.get(r.slot).and_then(Option::as_ref) {
+                            Some(g) => g.build_token_mask(vocab),
+                            None => Arc::clone(&vocab.all_tokens_mask),
+                        })
+                        .collect()
+                })
+            };
             let gpu_mask = if let Some(ref masks) = row_masks {
                 Some(self.upload_grammar_masks(masks, stream)?)
             } else {
@@ -49120,7 +49400,9 @@ mod tests {
         assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::gb10_spark(), 121 << 30), 2048);
         assert!(gb10.use_cuda_graphs);
         assert!(!gb10.pin_ssm_in_l2);
-        assert_eq!(gb10.engram_cache_policy, EngramCachePolicy::TrimHostRss);
+        let expected_gb10_engram =
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), detect_host_ram_bytes());
+        assert_eq!(gb10.engram_cache_policy, expected_gb10_engram);
 
         let mut custom = LiveEngineConfig {
             kv_cache_dtype: Some(KvCacheDType::BF16),
@@ -51615,7 +51897,8 @@ mod tests {
                 "mtp {b}"
             );
         }
-        assert_eq!(plan.len(), 2 + 3 * MAX_DECODE_BATCH);
+        // 2 (StateBankUpload + CublasLtPlans) + 3 * MAX_DECODE_BATCH + 1 (VitPlans) + 5 (ConcurrentBucket).
+        assert_eq!(plan.len(), 2 + 3 * MAX_DECODE_BATCH + 6);
         // Greedy B=1/B=4 follow the critical prefix before the long tail.
         assert_eq!(&plan[4..6], &[GreedyGraph(1), GreedyGraph(4)]);
     }
@@ -65500,5 +65783,54 @@ mod tests {
             "expected piggyback mixed prefill+decode steps to fuse interior chunks onto live decode, got {}",
             mix_backend.mixed_steps
         );
+    }
+
+    #[test]
+    fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
+        // 1. Cliff-aware bucketed concurrent decode ladder [1,2,4,8,12,16,24,32,48,64] never crosses b_cliff.
+        assert_eq!(concurrent_decode_graph_bucket(1, 8, 64), Some(1));
+        assert_eq!(concurrent_decode_graph_bucket(3, 8, 64), Some(4));
+        assert_eq!(concurrent_decode_graph_bucket(7, 8, 64), Some(8));
+        assert_eq!(concurrent_decode_graph_bucket(8, 8, 64), Some(8));
+        assert_eq!(concurrent_decode_graph_bucket(9, 8, 64), Some(12));
+        assert_eq!(concurrent_decode_graph_bucket(15, 8, 64), Some(16));
+        assert_eq!(concurrent_decode_graph_bucket(20, 8, 64), Some(24));
+        assert_eq!(concurrent_decode_graph_bucket(30, 8, 64), Some(32));
+        assert_eq!(concurrent_decode_graph_bucket(40, 8, 64), Some(48));
+        assert_eq!(concurrent_decode_graph_bucket(55, 8, 64), Some(64));
+        assert_eq!(concurrent_decode_graph_bucket(65, 8, 64), None);
+        // Also adaptive_ecu::cliff_aware_graph_bucket handles C=33..=64 cleanly.
+        assert_eq!(crate::adaptive_ecu::cliff_aware_graph_bucket(40, 8, 64), Some(48));
+        assert_eq!(crate::adaptive_ecu::cliff_aware_graph_bucket(56, 8, 64), Some(64));
+
+        // 2. Startup prewarm plan includes ViT + top concurrent decode buckets.
+        let plan = prewarm_plan();
+        assert!(plan.contains(&PrewarmTask::VitPlans), "prewarm_plan must warm ViT plans");
+        for b in [1usize, 4, 8, 16, 32] {
+            assert!(
+                plan.contains(&PrewarmTask::ConcurrentBucket(b)),
+                "prewarm_plan must warm concurrent bucket {b}"
+            );
+        }
+
+        // 3. Double-buffered step_ctrl_pinned[2] + dummy slot scratch + plain-decode grammar overlap.
+        let src = include_str!("gpu_engine.rs");
+        let pool_start = src.find("struct ConcurrentGpuPool {").expect("ConcurrentGpuPool");
+        let pool_body = &src[pool_start..pool_start + 3200];
+        assert!(
+            pool_body.contains("step_ctrl_pinned: [PinnedHostBuffer; 2]"),
+            "ConcurrentGpuPool must double-buffer pinned step controls for 1-step host/GPU overlap"
+        );
+        assert!(
+            pool_body.contains("dummy_ssm_layer"),
+            "ConcurrentGpuPool must allocate dummy slot scratch for padded graph bucket rows"
+        );
+
+        // 4. macOS detects real host RAM bytes instead of returning None stub.
+        #[cfg(target_os = "macos")]
+        {
+            let ram = detect_host_ram_bytes().expect("macOS must detect host RAM via sysctl");
+            assert!(ram >= 1024 * 1024 * 1024, "unexpected macOS RAM bytes: {ram}");
+        }
     }
 }

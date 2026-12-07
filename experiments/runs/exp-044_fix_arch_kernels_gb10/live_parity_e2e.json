@@ -1,0 +1,167 @@
+{
+  "mode": "fp8_kv_dflash2_mtp",
+  "base": {
+    "label": "base",
+    "boot_s": 3.64,
+    "c1_agg_tok_s": 134.31,
+    "c1_results": [
+      {
+        "content": "",
+        "reasoning": "The user wants a three-sentence explanation of GPU memory hierarchy. Let me be accurate and clear.\n\nGPU memory hierarchy: registers (per-thread, fastest) \u2192 shared memory/L1 cache (per-SM, shared among threads in a block) \u2192 L2 cache (shared across all SMs) \u2192 global memory",
+        "completion_tokens": 64,
+        "prompt_tokens": 35,
+        "elapsed_s": 0.6355,
+        "tok_s": 100.7
+      },
+      {
+        "content": "",
+        "reasoning": "The user wants a Python function to compute the 12th Fibonacci number iteratively. Simple task. I should write clean code, explain briefly, and note the indexing convention ambiguity (F(0)=0 vs F(1)=1). Let me provide a function with iterative computation.\n\nLet me compute Fibonacci numbers",
+        "completion_tokens": 64,
+        "prompt_tokens": 38,
+        "elapsed_s": 0.4805,
+        "tok_s": 133.21
+      },
+      {
+        "content": "",
+        "reasoning": "The user asks: list the first six prime numbers and their sum.\n\nFirst six primes: 2, 3, 5, 7, 11, 13. Sum = 2+3+5+7+11+13 = 41.\n\nLet me verify",
+        "completion_tokens": 64,
+        "prompt_tokens": 32,
+        "elapsed_s": 0.3135,
+        "tok_s": 204.18
+      }
+    ],
+    "long_prefill": {
+      "content": "According to the notes, a warp consists of 32 lanes.",
+      "reasoning": "The notes repeatedly state warps of 32 lanes.",
+      "completion_tokens": 27,
+      "prompt_tokens": 996,
+      "elapsed_s": 0.5281,
+      "tok_s": 51.13
+    },
+    "c4_wall_s": 1.4209,
+    "c4_agg_tok_s": 180.17,
+    "c4_results": [
+      {
+        "content": "TCP is a connection-oriented protocol that establishes a link before sending data, guaranteeing ordered, error-checked delivery through acknowledgments and retransmission of lost packets \u2014 at the cost of latency and overhead. UDP",
+        "reasoning": "The user wants a two-sentence summary of the difference between TCP and UDP. Keep it concise and accurate.",
+        "completion_tokens": 64,
+        "prompt_tokens": 35,
+        "elapsed_s": 1.4095,
+        "tok_s": 45.41
+      },
+      {
+        "content": "",
+        "reasoning": "The user asks about the time complexity of binary search and why. This is a straightforward technical question. I should explain O(log n) and give the reasoning: each comparison halves the search space, so the number of steps k satisfies n/2^k = 1, giving k = log\u2082 n. Also mention",
+        "completion_tokens": 64,
+        "prompt_tokens": 33,
+        "elapsed_s": 1.3742,
+        "tok_s": 46.57
+      },
+      {
+        "content": "",
+        "reasoning": "The user asks: \"Name four planets in the solar system in order from the Sun.\" Simple: Mercury, Venus, Earth, Mars \u2014 the four innermost planets. Or any four in order. I'll give the four closest to the Sun, in order.\n\nI could also mention the full order for context.",
+        "completion_tokens": 64,
+        "prompt_tokens": 35,
+        "elapsed_s": 1.4193,
+        "tok_s": 45.09
+      },
+      {
+        "content": "A hash table collision occurs when two different keys produce the same hash value, causing them to map to the same slot in the underlying array. Since only one value can occupy that slot, the table must use a resolution",
+        "reasoning": "The user wants a two-sentence explanation of a hash table collision. Keep it concise and accurate.",
+        "completion_tokens": 64,
+        "prompt_tokens": 34,
+        "elapsed_s": 1.4084,
+        "tok_s": 45.44
+      }
+    ]
+  },
+  "fix": {
+    "label": "fix",
+    "boot_s": 3.62,
+    "c1_agg_tok_s": 136.82,
+    "c1_results": [
+      {
+        "content": "",
+        "reasoning": "The user wants a three-sentence explanation of GPU memory hierarchy. Let me be accurate and clear.\n\nGPU memory hierarchy: registers (per-thread/per-warp), shared memory/L1 cache (per-SM, on-chip), L2 cache (shared across all SMs), and global memory (HBM/",
+        "completion_tokens": 64,
+        "prompt_tokens": 35,
+        "elapsed_s": 0.6439,
+        "tok_s": 99.4
+      },
+      {
+        "content": "",
+        "reasoning": "The user wants a Python function to compute the 12th Fibonacci number iteratively. Simple task. I should write clean code, explain indexing convention (F(0)=0 or F(1)=1), and show the result.\n\nLet me compute: Fibonacci sequence with F(0)=0, F(",
+        "completion_tokens": 64,
+        "prompt_tokens": 38,
+        "elapsed_s": 0.4517,
+        "tok_s": 141.69
+      },
+      {
+        "content": "",
+        "reasoning": "The first six prime numbers: 2, 3, 5, 7, 11, 13. Sum: 2+3=5, +5=10, +7=17, +11=28, +13=41.\n\nSum is",
+        "completion_tokens": 64,
+        "prompt_tokens": 32,
+        "elapsed_s": 0.3077,
+        "tok_s": 207.97
+      }
+    ],
+    "long_prefill": {
+      "content": "According to the notes, a warp consists of 32 lanes.",
+      "reasoning": "The notes repeatedly state warps of 32 lanes.",
+      "completion_tokens": 27,
+      "prompt_tokens": 996,
+      "elapsed_s": 0.5129,
+      "tok_s": 52.64
+    },
+    "c4_wall_s": 1.4459,
+    "c4_agg_tok_s": 177.06,
+    "c4_results": [
+      {
+        "content": "TCP is a connection-oriented protocol that establishes a link before sending data, guarantees ordered and error-checked delivery through acknowledgments and retransmission, and adjusts its sending rate to match network conditions. UDP is connectionless and fire",
+        "reasoning": "The user wants a two-sentence summary of the difference between TCP and UDP. Straightforward.",
+        "completion_tokens": 64,
+        "prompt_tokens": 35,
+        "elapsed_s": 1.4441,
+        "tok_s": 44.32
+      },
+      {
+        "content": "",
+        "reasoning": "The user asks about the time complexity of binary search and why. This is a straightforward technical question. I should explain O(log n) and why \u2014 the halving argument. Also worth covering: best case O(1), worst case O(log n), space complexity (iterative O(1), recursive O(log n",
+        "completion_tokens": 64,
+        "prompt_tokens": 33,
+        "elapsed_s": 1.3985,
+        "tok_s": 45.76
+      },
+      {
+        "content": "The four innermost planets, in order of distance from the Sun, are:",
+        "reasoning": "The user asks: \"Name four planets in the solar system in order from the Sun.\" Simple: Mercury, Venus, Earth, Mars \u2014 the four innermost planets. Or any four in order. I'll give the first four.",
+        "completion_tokens": 64,
+        "prompt_tokens": 35,
+        "elapsed_s": 1.3985,
+        "tok_s": 45.76
+      },
+      {
+        "content": "",
+        "reasoning": "The user wants a two-sentence explanation of a hash table collision. Keep it concise and accurate.\n\nA hash table maps keys to array indices via a hash function. A collision occurs when two distinct keys hash to the same index/slot. Resolution strategies: chaining, open addressing/probing.\n\nTwo sentences.",
+        "completion_tokens": 64,
+        "prompt_tokens": 34,
+        "elapsed_s": 1.4435,
+        "tok_s": 44.34
+      }
+    ]
+  },
+  "parity": {
+    "c1_exact": [
+      false,
+      false,
+      false
+    ],
+    "long_prefill_exact": true,
+    "c4_exact": [
+      false,
+      false,
+      false,
+      false
+    ]
+  }
+}

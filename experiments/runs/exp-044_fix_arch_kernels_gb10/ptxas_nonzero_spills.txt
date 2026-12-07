@@ -1,0 +1,6 @@
+Total compiled entry functions in qwen4_sm120.cubin: 313
+Non-zero spill functions: 2
+  ptxas info    : Function properties for gemv_nvfp4_lmhead_topk_fast_v19_sm120
+    8 bytes stack frame, 8 bytes spill stores, 20 bytes spill loads
+  ptxas info    : Function properties for moe_nvfp4_down_reduce_b1
+    8 bytes stack frame, 8 bytes spill stores, 8 bytes spill loads

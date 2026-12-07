@@ -583,8 +583,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         // V6 Blackwell ultra-decode mega-fusion kernels
         "fused_router_and_shared_gate_up_sm120",
         "fused_top8_and_shared_down_sm120",
-        "fused_hc_inject_and_norm_down_bf16_sm120",
-        "fused_hc_inject_and_norm_down_fp8_sm120",
     ];
     let sm120_set: HashSet<&str> = sm120_syms.iter().map(String::as_str).collect();
     for sym in required {
@@ -824,7 +822,7 @@ fn tdd_qwen4_sm120_cu_hardware_performance_and_correctness_invariants() {
     let drop_start = backend_src
         .find("impl Drop for CudaBackend")
         .expect("impl Drop for CudaBackend present");
-    let drop_body = &backend_src[drop_start..drop_start + 700];
+    let drop_body = &backend_src[drop_start..drop_start + 900];
     let cublas_pos = drop_body
         .find("self.cublas_lt.take()")
         .expect("CudaBackend::drop must explicitly drop self.cublas_lt before releasing context");
@@ -1437,8 +1435,8 @@ fn tdd_sm120_ultra_fused_decode_kernels_structural_invariants() {
     //    ZERO atomics, and blockIdx.y batch indexing for B = 1..=4.
     let hc_nd_body = body_of("void fused_hc_norm_down_nvfp4_b1(");
     assert!(
-        hc_nd_body.contains("s_normed_h[8192]"),
-        "fused_hc_norm_down_nvfp4_b1 must stage normalized activations in 16 KiB __half SMEM"
+        hc_nd_body.contains("s_normed_h[256][40]"),
+        "fused_hc_norm_down_nvfp4_b1 must stage normalized activations in bank-conflict-free __half SMEM"
     );
     assert!(
         hc_nd_body.contains("1.0f +"),
@@ -2450,12 +2448,10 @@ fn tdd_v6_sm120_kernel_structural_and_race_free_invariants() {
         rest[..end].to_string()
     };
 
-    // 1. All 4 V6 mega-fusion kernels use __launch_bounds__(256, 4), PDL, and blockIdx.y batching.
+    // 1. Live V6 mega-fusion kernels use __launch_bounds__(256, 4), PDL, and blockIdx.y batching.
     for sig in [
         "void fused_router_and_shared_gate_up_sm120(",
         "void fused_top8_and_shared_down_sm120(",
-        "void fused_hc_inject_and_norm_down_bf16_sm120(",
-        "void fused_hc_inject_and_norm_down_fp8_sm120(",
     ] {
         let pos = sm120_src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
         let header = &sm120_src[pos.saturating_sub(64)..pos + sig.len()];
@@ -2492,32 +2488,11 @@ fn tdd_v6_sm120_kernel_structural_and_race_free_invariants() {
         "fused_top8_and_shared_down_sm120 must fuse top8 (block 0) with 16-row/block F32-SMEM shared_down"
     );
 
-    // 4. Mega-Fusion 2: HC inject+norm+down MUST take separate read-only `hc_streams_in` and
-    //    write-only `hc_streams_out` AND separate `prev_hc_normed` / `next_hc_normed` so 256 blocks
-    //    never race on in-place writes, and MUST use 16 KiB __half SMEM + dot16_fp4_fp16x_h2_sm120!
-    for sig in [
-        "void fused_hc_inject_and_norm_down_bf16_sm120(",
-        "void fused_hc_inject_and_norm_down_fp8_sm120(",
-    ] {
-        let body = body_of(sig);
-        assert!(
-            body.contains("hc_streams_in")
-                && body.contains("hc_streams_out")
-                && body.contains("prev_hc_normed")
-                && body.contains("next_hc_normed"),
-            "{sig} must separate read-only in and write-only out pointers for zero-race 256-block execution"
-        );
-        assert!(
-            body.contains("s_normed_h[8192]") && body.contains("dot16_fp4_fp16x_h2_sm120"),
-            "{sig} must stage FP16 SMEM and use Blackwell dot16_fp4_fp16x_h2_sm120"
-        );
-    }
-
-    // 5. Existing `fused_hc_norm_down_nvfp4_b1` also uses 16 KiB __half SMEM + dot16_fp4_fp16x_h2_sm120.
+    // 5. Existing `fused_hc_norm_down_nvfp4_b1` also uses bank-conflict-free __half SMEM + dot16_fp4_fp16x_h2_sm120.
     let nd_body = body_of("void fused_hc_norm_down_nvfp4_b1(");
     assert!(
-        nd_body.contains("s_normed_h[8192]") && nd_body.contains("dot16_fp4_fp16x_h2_sm120"),
-        "fused_hc_norm_down_nvfp4_b1 must use 16 KiB __half SMEM + dot16_fp4_fp16x_h2_sm120"
+        nd_body.contains("s_normed_h[256][40]") && nd_body.contains("dot16_fp4_fp16x_h2_sm120"),
+        "fused_hc_norm_down_nvfp4_b1 must use bank-conflict-free __half SMEM + dot16_fp4_fp16x_h2_sm120"
     );
 }
 
@@ -3076,7 +3051,6 @@ fn tdd_v7_qwen4_sm120_exports_all_v7_symbols_and_invariants() {
     let required_v7 = [
         "fused_hc_inject_rmsnorm_fp16_bf16_sm120",
         "fused_hc_inject_rmsnorm_fp16_fp8_sm120",
-        "fused_linear_attn_verify_ckpt_sm120_d128",
         "gemv_nvfp4_fp16x_b5_sm120",
         "gemv_nvfp4_fp16x_b6_sm120",
         "gemv_nvfp4_fp16x_b8_exact_sm120",
@@ -3111,19 +3085,10 @@ fn tdd_v7_qwen4_sm120_exports_all_v7_symbols_and_invariants() {
         rest[..end].to_string()
     };
 
-    // 1. V7-P1 verify checkpoint uses streaming st.global.cs.v4.u32 and separate s_red_y[4][16].
+    // 1. Streaming st.global.cs.v4.u32 helper exists for zero-L2-pollution checkpoints.
     assert!(
         sm120_src.contains("st.global.cs.v4.u32"),
         "qwen4_sm120.cu must define streaming st.global.cs.v4.u32 helper for zero-L2-pollution checkpoints"
-    );
-    let ckpt_body = body_of("void fused_linear_attn_verify_ckpt_sm120_d128(");
-    assert!(
-        ckpt_body.contains("st_cs_u4_sm120")
-            && ckpt_body.contains("s_red_y[4][16]")
-            && ckpt_body.contains("ssm_ckpt_base != nullptr")
-            && ckpt_body.contains("pdl_wait_primary()")
-            && ckpt_body.contains("pdl_launch_dependents()"),
-        "fused_linear_attn_verify_ckpt_sm120_d128 must use st_cs_u4_sm120, s_red_y[4][16], and PDL"
     );
 
     // 2. V12-A L2-normal batched MoE (`ld_l2_normal_u4_sm120`) shares duplicate intra-layer experts
@@ -3731,14 +3696,18 @@ fn tdd_v8_qwen4_sm120_exports_all_v8_symbols_and_invariants() {
         "fused_linear_attn_verify_ckpt_w512_sm120_d128 must use DV_TILE=8, s_reg[8], and streaming checkpoints"
     );
 
-    for sig in [
-        "void gemv_nvfp4_fp16x_small_n_batched_sm120(",
-        "void fused_router_and_shared_gate_up_v7_sm120(",
-    ] {
-        let body = body_of(sig);
+    {
+        let body = body_of("void gemv_nvfp4_fp16x_small_n_batched_sm120(");
+        assert!(
+            body.contains("s_x[8][128]"),
+            "gemv_nvfp4_fp16x_small_n_batched_sm120 must stage X_fp16 into SMEM `s_x[8][128]` (< 34 KiB to fit 3 CTAs/SM)"
+        );
+    }
+    {
+        let body = body_of("void fused_router_and_shared_gate_up_v7_sm120(");
         assert!(
             body.contains("s_x[8][256]"),
-            "{sig} must stage X_fp16 into SMEM `s_x[8][256]` to eliminate uncoalesced L1/L2 replays"
+            "fused_router_and_shared_gate_up_v7_sm120 must stage X_fp16 into SMEM `s_x[8][256]` to eliminate uncoalesced L1/L2 replays"
         );
     }
 
@@ -4589,7 +4558,7 @@ fn tdd_v10_qwen4_sm120_exports_all_v10_kernels_and_invariants() {
     {
         let ins_body = body_of("void warp_topk_insert_sm120(");
         assert!(
-            ins_body.contains("fill_cnt") && (ins_body.contains("!(val > cur_min)") || ins_body.contains("val <= cur_min")),
+            ins_body.contains("fill_cnt") && ins_body.contains("!(val >= cur_min)"),
             "warp_topk_insert_sm120 must use zero-shuffle direct-fill counter `fill_cnt` and fast-path skip"
         );
         let merge_body = body_of("void block_merge_warps_topk_sm120(");
@@ -5506,15 +5475,15 @@ fn tdd_v12_qwen4_sm120_l2_normal_moe_and_3x_occupancy_lmhead_invariants() {
         assert!(
             u4_body.contains("__CUDA_ARCH__ >= 1000")
                 && u4_body.contains("createpolicy_l2_evict_normal_sm120()")
-                && u4_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32")
+                && u4_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32")
                 && u4_body.contains("__ldg("),
-            "ld_l2_normal_u4_sm120 must use L1::no_allocate.L2::cache_hint.L2::256B + createpolicy_l2_evict_normal_sm120 and __ldg fallback"
+            "ld_l2_normal_u4_sm120 must use L1::no_allocate.L2::cache_hint (no rejected .L2::256B) + createpolicy_l2_evict_normal_sm120 and __ldg fallback"
         );
 
         let v8_body = body_of("uint4x2_sm120 ld_l2_normal_u8_v8_sm120(");
         assert!(
             v8_body.contains("createpolicy_l2_evict_normal_sm120()")
-                && v8_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v8.b32")
+                && v8_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.v8.b32")
                 && v8_body.contains("ld_l2_normal_u4_sm120("),
             "ld_l2_normal_u8_v8_sm120 must use 256-bit v8 load on PTX 8.8+ and dual ld_l2_normal_u4_sm120 fallback"
         );
@@ -5523,18 +5492,18 @@ fn tdd_v12_qwen4_sm120_l2_normal_moe_and_3x_occupancy_lmhead_invariants() {
         assert!(
             u32_body.contains("__CUDA_ARCH__ >= 1000")
                 && u32_body.contains("createpolicy_l2_evict_normal_sm120()")
-                && u32_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u32")
+                && u32_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.u32")
                 && u32_body.contains("__ldg("),
-            "ld_l2_normal_u32_sm120 must use L1::no_allocate.L2::cache_hint.L2::256B.u32 and __ldg fallback"
+            "ld_l2_normal_u32_sm120 must use L1::no_allocate.L2::cache_hint.u32 and __ldg fallback"
         );
 
         let u16_body = body_of("uint16_t ld_l2_normal_u16_sm120(");
         assert!(
             u16_body.contains("__CUDA_ARCH__ >= 1000")
                 && u16_body.contains("createpolicy_l2_evict_normal_sm120()")
-                && u16_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.u16")
+                && u16_body.contains("ld.global.nc.L1::no_allocate.L2::cache_hint.u16")
                 && u16_body.contains("__ldg("),
-            "ld_l2_normal_u16_sm120 must use L1::no_allocate.L2::cache_hint.L2::256B.u16 and __ldg fallback"
+            "ld_l2_normal_u16_sm120 must use L1::no_allocate.L2::cache_hint.u16 and __ldg fallback"
         );
     }
 
@@ -6529,7 +6498,8 @@ fn tdd_v13_qwen4_sm120_kernels_exist_and_structural_invariants() {
         let trig = body.find("pdl_launch_dependents();").unwrap();
         assert!(wait < trig, "{sig}: pdl_wait_primary() must precede the early trigger");
         assert!(
-            body[..trig].contains("// V13: early PDL trigger"),
+            body[..trig].contains("// V13: early PDL trigger")
+                || body[..trig].contains("// Early PDL trigger"),
             "{sig}: early trigger must be annotated"
         );
         let tail = body[trig + "pdl_launch_dependents();".len()..].trim();
@@ -6550,7 +6520,7 @@ fn tdd_v13_qwen4_sm120_kernels_exist_and_structural_invariants() {
         let wait = body.find("pdl_wait_primary();").unwrap();
         assert!(body[..wait].contains("ld_cs_u4("), "hc_down v13 must load its weight row before pdl_wait_primary()");
         assert!(body.contains("for (int b = 0; b < B; ++b)"), "hc_down v13 must loop tokens inside the block");
-        assert!(body.contains("B > 64"), "hc_down v13 must guard B <= 64 (MAX_CONCURRENT_SLOTS)");
+        assert!(!body.contains("B > 64"), "hc_down v13 must support arbitrary B > 0 without silently dropping B > 64");
         assert!(!body.contains("blockIdx.y"), "hc_down v13 must not re-read weights per token via blockIdx.y");
     }
 
@@ -6956,10 +6926,10 @@ fn tdd_v14_qwen4_sm120_mega_fused_decode_kernels_structural_invariants() {
         src[line_start..at].to_string()
     };
 
-    // 1. 4-way GDN in_proj restored to (128, 6).
+    // 1. 4-way GDN in_proj uses (128, 4) for 0-byte stack spill (fixed STACK 16).
     assert!(
-        header("void fused_gdn_in_proj_4way_sm120(").contains("__launch_bounds__(128, 6)"),
-        "fused_gdn_in_proj_4way_sm120 must use __launch_bounds__(128, 6)"
+        header("void fused_gdn_in_proj_4way_sm120(").contains("__launch_bounds__(128, 4)"),
+        "fused_gdn_in_proj_4way_sm120 must use __launch_bounds__(128, 4)"
     );
 
     // 2. hc inject + norm + down: 128-thread weight-resident loop, out-of-place streams.
@@ -10533,7 +10503,8 @@ fn tdd_v21_qwen4_sm120_kernels_exported_with_frozen_abi() {
     for (name, bounds) in V21_KERNELS.iter().zip(["(128, 4)", "(128, 4)", "(256, 2)", "(128, 4)"]) {
         assert!(set.contains(name), "missing extern \"C\" __global__ {name}");
         assert!(
-            src.contains(&format!("extern \"C\" __global__ __launch_bounds__{bounds} void {name}(")),
+            src.contains(&format!("extern \"C\" __global__ __launch_bounds__{bounds} void {name}("))
+                || src.contains(&format!("extern \"C\" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__{bounds} void {name}(")),
             "{name}: extern \"C\" with __launch_bounds__{bounds}"
         );
     }
@@ -10593,31 +10564,20 @@ fn tdd_v21_qwen4_sm120_kernels_exported_with_frozen_abi() {
     let h = v13_body_of(&src, "void fused_hc_down_up_mix_tc_b8_v21_sm120(");
     for needle in [
         "if (_reserved_n != 256",
-        "const int row_tile = blockIdx.x & 15;",
-        "const int split = blockIdx.x >> 4;",
+        "cluster_id = static_cast<int>(blockIdx.x) >> 2;",
+        "cluster_rank = static_cast<int>(blockIdx.x) & 3;",
         "nvfp4_tc_accum_v17_sm120(",
-        "partials_f32[((size_t)split * 8 + col) * 256 + row]",
-        "atomicAdd(&done_u32[row_tile], 1u) == 7u",
-        "__ldcg(&partials_f32[((size_t)s * 8 + col) * 256 + row])",
+        "cluster_sync_sm120();",
+        "ld_dsmem_f32_sm120(",
         "__float2half_rn(silu_f(",
-        "done_u32[row_tile] = 0u;",
-        "atomicAdd(&done_u32[16], 1u);",
-        "while (atomicAdd(&done_u32[16], 0u) < 16u)",
-        "__nanosleep(",
-        "__ldcg(&x_low_fp16[i])",
-        "atomicAdd(&done_u32[17], 1u) == 127u",
-        "done_u32[16] = 0u;",
-        "done_u32[17] = 0u;",
-        "sigmoid_f(",
         "pdl_launch_dependents();",
     ] {
-        assert!(h.contains(needle), "v21 hc down + up mix must contain `{needle}`");
+        assert!(h.contains(needle), "v21 hc down cluster DSMEM must contain `{needle}`");
     }
-    // The [17] exit count (and the [16] reset) only after the s_low staging barrier.
-    let spin = h.find("while (atomicAdd(&done_u32[16], 0u) < 16u)").unwrap();
-    let stage = h.find("__ldcg(&x_low_fp16[i])").unwrap();
-    let exit = h.find("atomicAdd(&done_u32[17], 1u) == 127u").unwrap();
-    assert!(spin < stage && stage < exit, "spin -> stage s_low -> exit count");
+    assert!(
+        !h.contains("while (atomicAdd(&done_u32[16]"),
+        "v21 hc down must not contain the 128-CTA spinlock"
+    );
 
     let a = v13_body_of(&src, "void dflash2_attn_sliding_bf16_tc_b8_v21_sm120(");
     for needle in [

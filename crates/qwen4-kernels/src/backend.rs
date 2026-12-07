@@ -1489,6 +1489,8 @@ mod cuda_impl {
         context: CuContext,
         stream: CuStream,
         cublas_lt: OnceLock<Option<CublasLtApi>>,
+        ptx_rmsnorm_hc_mix: OnceLock<PtxModule>,
+        ptx_ple_gate_value: OnceLock<PtxModule>,
         props: DeviceProperties,
     }
 
@@ -1551,6 +1553,8 @@ mod cuda_impl {
                 }
             };
             let cublas_lt = OnceLock::new();
+            let ptx_rmsnorm_hc_mix = OnceLock::new();
+            let ptx_ple_gate_value = OnceLock::new();
 
             Ok(Self {
                 driver,
@@ -1558,6 +1562,8 @@ mod cuda_impl {
                 context,
                 stream,
                 cublas_lt,
+                ptx_rmsnorm_hc_mix,
+                ptx_ple_gate_value,
                 props,
             })
         }
@@ -2054,6 +2060,19 @@ mod cuda_impl {
                 .map(CublasLtApi::raw_handle)
         }
 
+        fn cached_ptx_module<'a>(
+            &self,
+            slot: &'a OnceLock<PtxModule>,
+            ptx_source: &str,
+        ) -> Result<&'a PtxModule> {
+            if let Some(m) = slot.get() {
+                return Ok(m);
+            }
+            let loaded = self.load_ptx_module(ptx_source)?;
+            let _ = slot.set(loaded);
+            Ok(slot.get().expect("ptx module slot initialized"))
+        }
+
         /// Expose the raw `CUstream` handle for direct PTX kernel launches.
         pub fn raw_stream(&self) -> *mut c_void {
             self.stream
@@ -2235,7 +2254,9 @@ mod cuda_impl {
     impl Drop for CudaBackend {
         fn drop(&mut self) {
             let _ = self.make_current();
-            // Destroy cuBLASLt handle while the primary CUDA context is still retained and active.
+            // Unload cached PTX modules and cuBLASLt handle while the primary CUDA context is active.
+            let _ = self.ptx_rmsnorm_hc_mix.take();
+            let _ = self.ptx_ple_gate_value.take();
             let _ = self.cublas_lt.take();
             if !self.stream.is_null() {
                 // SAFETY: `self.stream` was created by `cuStreamCreate`.
@@ -2313,7 +2334,10 @@ mod cuda_impl {
                 if params.num_tokens == 0 {
                     return Ok(());
                 }
-                let module = self.load_ptx_module(crate::ptx_kernels::PTX_FUSED_RMSNORM_HC_MIX)?;
+                let module = self.cached_ptx_module(
+                    &self.ptx_rmsnorm_hc_mix,
+                    crate::ptx_kernels::PTX_FUSED_RMSNORM_HC_MIX,
+                )?;
                 let func = module.get_function("fused_rmsnorm_hc_mix_h2048")?;
 
                 let mut d_streams = self.alloc_managed::<f32>(streams.len())?;
@@ -2351,7 +2375,13 @@ mod cuda_impl {
                 out.copy_from_slice(d_out.as_slice());
                 return Ok(());
             }
-            fused_rmsnorm_hc_mix(params, streams, hc_weights, norm_weight, out)
+            Err(KernelError::Unsupported(format!(
+                "CudaBackend::fused_rmsnorm_hc_mix requires hidden_size={} and hc_count={} (got {}, {}); use CpuBackend for reference shapes",
+                qwen4_core::HIDDEN_SIZE,
+                qwen4_core::HC_COUNT,
+                params.hidden_size,
+                params.hc_count
+            )))
         }
 
         fn fused_ple_gate_value(
@@ -2392,7 +2422,10 @@ mod cuda_impl {
                 if params.num_tokens == 0 {
                     return Ok(());
                 }
-                let module = self.load_ptx_module(crate::ptx_kernels::PTX_FUSED_PLE_GATE_VALUE)?;
+                let module = self.cached_ptx_module(
+                    &self.ptx_ple_gate_value,
+                    crate::ptx_kernels::PTX_FUSED_PLE_GATE_VALUE,
+                )?;
                 let func = module.get_function("fused_ple_gate_value_h2048")?;
 
                 let mut d_gate = self.alloc_managed::<f32>(gate.len())?;
@@ -2426,51 +2459,87 @@ mod cuda_impl {
                 out.copy_from_slice(d_out.as_slice());
                 return Ok(());
             }
-            fused_ple_gate_value(params, gate, value, out)
+            Err(KernelError::Unsupported(format!(
+                "CudaBackend::fused_ple_gate_value requires hidden_size={} (got {}); use CpuBackend for reference shapes",
+                qwen4_core::HIDDEN_SIZE,
+                params.hidden_size
+            )))
         }
 
         fn fused_partial_rope_kv_scatter(
             &self,
-            params: &PartialRopeKvParams,
-            io: &mut PartialRopeKvIo<'_>,
+            _params: &PartialRopeKvParams,
+            _io: &mut PartialRopeKvIo<'_>,
         ) -> Result<()> {
-            fused_partial_rope_kv_scatter(params, io)
+            Err(KernelError::Unsupported(
+                "CudaBackend::fused_partial_rope_kv_scatter is not implemented on the host-slice trait; dispatch precompiled qwen4_sm120.cubin kernels or use CpuBackend".into(),
+            ))
         }
 
         fn fused_swiglu_nvfp4_gemv(
             &self,
-            x: &[f32],
-            gate_proj: &Nvfp4WeightView<'_>,
-            up_proj: &Nvfp4WeightView<'_>,
-            out: &mut [f32],
+            _x: &[f32],
+            _gate_proj: &Nvfp4WeightView<'_>,
+            _up_proj: &Nvfp4WeightView<'_>,
+            _out: &mut [f32],
         ) -> Result<()> {
-            fused_swiglu_nvfp4_gemv(x, gate_proj, up_proj, out)
+            Err(KernelError::Unsupported(
+                "CudaBackend::fused_swiglu_nvfp4_gemv is not implemented on the host-slice trait; dispatch precompiled qwen4_sm120.cubin kernels or use CpuBackend".into(),
+            ))
         }
 
         fn fused_linear_attn_step(
             &self,
-            params: &LinearAttnParams,
-            io: &mut LinearAttnIo<'_>,
+            _params: &LinearAttnParams,
+            _io: &mut LinearAttnIo<'_>,
         ) -> Result<()> {
-            fused_linear_attn_step(params, io)
+            Err(KernelError::Unsupported(
+                "CudaBackend::fused_linear_attn_step is not implemented on the host-slice trait; dispatch precompiled qwen4_sm120.cubin kernels or use CpuBackend".into(),
+            ))
         }
 
         fn fused_linear_attn_step_bf16_state(
             &self,
-            params: &LinearAttnParams,
-            io: &mut LinearAttnBf16Io<'_>,
+            _params: &LinearAttnParams,
+            _io: &mut LinearAttnBf16Io<'_>,
         ) -> Result<()> {
-            fused_linear_attn_step_bf16_state(params, io)
+            Err(KernelError::Unsupported(
+                "CudaBackend::fused_linear_attn_step_bf16_state is not implemented on the host-slice trait; dispatch precompiled qwen4_sm120.cubin kernels or use CpuBackend".into(),
+            ))
         }
 
         fn qsa_sparse_attention(
             &self,
-            params: &QsaSparseAttnParams,
-            io: &mut QsaSparseAttnIo<'_>,
+            _params: &QsaSparseAttnParams,
+            _io: &mut QsaSparseAttnIo<'_>,
         ) -> Result<Vec<usize>> {
-            qsa_sparse_attention(params, io)
+            Err(KernelError::Unsupported(
+                "CudaBackend::qsa_sparse_attention is not implemented on the host-slice trait; dispatch precompiled qwen4_sm120.cubin kernels or use CpuBackend".into(),
+            ))
         }
     }
+}
+
+/// Canonical `nvcc` argument list for compiling `qwen4_sm120.cu` to a Blackwell `.cubin`.
+///
+/// Uses `-gencode arch=compute_121a,code=sm_121a` on GB10 (`sm_121a`) instead of `-arch=sm_121a`
+/// because CUDA 13.0 rejects `-arch=sm_121a` for `mma.sync.aligned.block_scale` PTX instructions.
+/// Passes `-DQWEN4_ENABLE_PDL` so `sm_120a` emits `GRIDDEPCONTROL` while `qwen4_sm120.cu`
+/// excludes `__CUDA_ARCH__ == 1210` in its PDL helper macros.
+pub fn nvcc_cubin_args(sm_major: u32, sm_minor: u32) -> Vec<String> {
+    let gencode = if sm_major == 12 && sm_minor >= 1 {
+        "arch=compute_121a,code=sm_121a"
+    } else {
+        "arch=compute_120a,code=sm_120a"
+    };
+    vec![
+        "-O3".to_string(),
+        "-gencode".to_string(),
+        gencode.to_string(),
+        "--use_fast_math".to_string(),
+        "-DQWEN4_ENABLE_PDL".to_string(),
+        "-cubin".to_string(),
+    ]
 }
 
 /// Persisting-L2 ceiling used when the driver does not report

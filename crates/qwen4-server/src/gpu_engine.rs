@@ -538,7 +538,7 @@ impl Default for LiveEngineConfig {
                 "/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4",
             ),
             cache_image: None,
-            cubin_path: PathBuf::from("target/qwen4_sm121.cubin"),
+            cubin_path: PathBuf::from("target/qwen4_sm120.cubin"),
             precision: "nvfp4-dense".to_string(),
             load_mode: "auto".to_string(),
             enable_mtp: false,
@@ -2597,7 +2597,7 @@ pub fn select_adaptive_spec_k(
 /// Hardware-aware adaptive verify width selector:
 /// - Explicit `QWEN4_CONCURRENT_SPEC_MAX_K` override (`2..=16`) always wins.
 /// - On unified-memory GB10 Spark (`unified_memory == true`), defaults to compact `K = 4` for
-///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 `V31 M64` MoE stays active while
+///   `C >= 4` (keeping `C * K >= 16` so native Blackwell W4A4 MoE — V30 M16 for `B >= 16` and V31/V34 M64 for `B >= 512` — stays active while
 ///   eliminating `B = 128..256` verify bloat; `+15%..+25%` over `K = 8`) and `K = 8` for `C < 4`.
 /// - On discrete GPUs (`unified_memory == false`), preserves `K = 8` for `C >= 8` and `K = 16`
 ///   for `C < 8`.
@@ -11592,6 +11592,22 @@ pub fn v33_lmhead_v_blocks(b: usize, b_max: usize, unified_memory: bool) -> usiz
     }
 }
 
+/// Fails startup on GB10 (`unified_memory == true`) when the loaded cubin is missing the V33 ABI
+/// (e.g. an obsolete `qwen4_sm121.cubin` compiled from `qwen4_sm121.cu` alone).
+pub fn validate_gb10_v33_cubin(
+    unified_memory: bool,
+    v33_loaded: bool,
+    cubin_path: &std::path::Path,
+) -> anyhow::Result<()> {
+    if unified_memory && !v33_loaded {
+        anyhow::bail!(
+            "GB10 startup requires V33 kernel ABI in {} (compile qwen4_sm120.cu with `-gencode arch=compute_121a,code=sm_121a -DQWEN4_ENABLE_PDL`; obsolete qwen4_sm121.cubin is not supported)",
+            cubin_path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Shortlist split count (`nvb`) for `dflash2_shortlist_lmhead_w4a4_v33_sm120`: picks exact
 /// 48-SM wave multiples (`48` for `B <= 128`, `24` for `B <= 256`, `16` otherwise) inside the
 /// existing `b_max * 32` stage-1 buffer.
@@ -12499,7 +12515,8 @@ pub fn v18_hc_up_mix_launch() -> LaunchDims {
 }
 
 /// `fused_router_and_shared_gate_up_tc_b8_v18_sm120`: 16 router tiles + 16-row shared tiles +
-/// one shared-gate block.
+/// one parallel shared-gate block (49 CTAs fit in 1.00 wave at 4 CTAs/SM = 192 slots on GB10;
+/// live GB10 A/B proved 49 parallel CTAs = 12.1 us beats serializing on CTA 0 = 14.6 us).
 pub fn v18_router_shared_gu_launch(n_sh: usize) -> LaunchDims {
     ((16 + (n_sh as u32).div_ceil(V17_TC_ROWS_PER_BLOCK) + 1, 1, 1), (128, 1, 1))
 }
@@ -13080,9 +13097,10 @@ pub const V21_HC_LOW_FP16_BYTES: usize = MAX_DECODE_BATCH * qwen4_core::HC_LOWRA
 /// `[18]` u32 arrival counters of the fused HC kernel (zeroed once, self-resetting).
 pub const V21_HC_DOWN_UP_DONE_BYTES: usize = 18 * 4;
 
-/// `fused_hc_down_up_mix_tc_b8_v21_sm120`: 128 blocks of 128 threads.
+/// `fused_hc_down_up_mix_tc_b8_v21_sm120`: 16 clusters of 4 CTAs = 64 blocks (1.00 wave on
+/// 48-SM GB10 at 4 CTAs/SM = 192 slots, zero second-tile loop, deadlock-free DSMEM reduction).
 pub fn v21_hc_down_up_mix_launch() -> LaunchDims {
-    ((128, 1, 1), (128, 1, 1))
+    ((64, 1, 1), (128, 1, 1))
 }
 
 /// `dflash2_attn_sliding_bf16_tc_b8_v21_sm120`: 2 KV heads x `num_splits` x one block per pair
@@ -13242,6 +13260,64 @@ pub const V26_MOE_W4A4_DOWN: usize = 3;
 pub const V26_QSA_PREP_POOL: usize = 4;
 pub const V26_QSA_SCORE_TOPK: usize = 5;
 pub const V26_QSA_SPARSE_PREFILL: usize = 6;
+pub const V26_QSA_SPARSE_VERIFY: usize = 7;
+
+/// V34 Blackwell GB10 (`sm_121a`) architecture-fix kernel ABI (`qwen4_sm120_v34.cuh`):
+/// `(name, parameter count)`.
+pub const V34_KERNEL_ABI: [(&str, usize); 21] = [
+    ("qsa_indexer_prep_pool_mrope3d_v34_sm120", 13),
+    ("full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120", 20),
+    ("full_attn_paged_fp8_verify_tc_pack4_v34_sm120", 17),
+    ("moe_group_and_plan_tiles_v34_sm120", 7),
+    ("moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120", 20),
+    ("moe_w4a4_tma_down_reduce_v34_sm120", 12),
+    ("gemm_bf16_f32_tc_sm121_v34_sm120", 6),
+    ("fused_gdn_in_proj_ab_bf16_tc_v34_sm120", 9),
+    ("vit_gemm_fp8_tc_v34_sm120", 8),
+    ("fused_hc_inject_norm_grid1b_v34_sm120", 9),
+    ("fused_hc_up_mix_quant_nvfp4_v34_sm120", 11),
+    ("fused_qkv_3way_w4a4_tc_v34_sm120", 20),
+    ("full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120", 9),
+    ("gdn_verify_deferred_replay_v34_sm120", 20),
+    ("gdn_conv1d_norm_gate_v34_sm120", 7),
+    ("dflash2_gemm_fp8_m16n8k32_v34_sm120", 8),
+    ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 10),
+    ("dflash2_gate_up_swiglu_fp8_v34_sm120", 7),
+    ("dflash2_attn_sliding_1x_qkt_v34_sm120", 14),
+    ("apply_sparse_penalties_bias_v34_sm120", 12),
+    ("dsmem_cluster_vocab_sample_v34_sm120", 6),
+];
+
+/// Indices into [`V34_KERNEL_ABI`] (and `Kernels::v34`).
+pub const V34_QSA_PREP_POOL_MROPE3D: usize = 0;
+pub const V34_QSA_SPARSE_VERIFY_SPLITK: usize = 1;
+pub const V34_PAGED_VERIFY_PACK4: usize = 2;
+pub const V34_MOE_GROUP_AND_PLAN: usize = 3;
+pub const V34_MOE_TMA_GATE_UP_QUANT: usize = 4;
+pub const V34_MOE_TMA_DOWN_REDUCE: usize = 5;
+pub const V34_GEMM_BF16_F32_TC: usize = 6;
+pub const V34_FUSED_GDN_IN_PROJ_AB: usize = 7;
+pub const V34_VIT_GEMM_FP8_TC: usize = 8;
+pub const V34_HC_INJECT_NORM_GRID1B: usize = 9;
+pub const V34_HC_UP_MIX_QUANT_NVFP4: usize = 10;
+pub const V34_FUSED_QKV_3WAY_W4A4: usize = 11;
+pub const V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL: usize = 12;
+pub const V34_GDN_VERIFY_DEFERRED_REPLAY: usize = 13;
+pub const V34_GDN_CONV_NORM_GATE: usize = 14;
+pub const V34_DFLASH2_GEMM_FP8_M16N8K32: usize = 15;
+pub const V34_DFLASH2_GEMM_NVFP4_TC: usize = 16;
+pub const V34_DFLASH2_GATE_UP_SWIGLU_FP8: usize = 17;
+pub const V34_DFLASH2_ATTN_SLIDING_1X_QKT: usize = 18;
+pub const V34_APPLY_SPARSE_PENALTIES_BIAS: usize = 19;
+pub const V34_DSMEM_CLUSTER_VOCAB_SAMPLE: usize = 20;
+
+/// Persistent CTA count for V34 grouped MoE (`3 CTAs/SM`, i.e. 144 CTAs on 48-SM GB10,
+/// matching the register-pipelined `ld_cs_u4_sm120` occupancy sweet spot proven on GB10).
+pub fn v34_tma_moe_grid(sm_count: usize, _b: i32) -> u32 {
+    let sm = sm_count.max(1);
+    let max_ctas = sm * 4;
+    (sm * 3).min(max_ctas).max(48.min(max_ctas)) as u32
+}
 
 /// Frozen V27 kernel ABI of `qwen4_sm120_v27_lmhead_gdn.cuh`: `(name, parameter count)`.
 pub const V27_KERNEL_ABI: [(&str, usize); 3] = [
@@ -13362,7 +13438,7 @@ pub const W4A4_WIDE_GPU_MIN_B: usize = 512;
 
 /// W4A4 FP4 Tensor Core MoE threshold on unified-memory Blackwell SoCs (`GB10 sm_121a`, 48 SMs):
 /// W4A16 register dequantization is MIO-throttled at ~109 GB/s on 48 SMs, whereas native Blackwell
-/// FP4 Tensor Cores (`V31 M64 W4A4`) eliminate the dequant bottleneck for `B >= 16` (`C = 16/32`
+/// FP4 Tensor Cores (`V30 M16 W4A4` for `B >= 16` and `V31/V34 M64 W4A4` for `B >= 512`) eliminate the dequant bottleneck for `B >= 16` (`C = 16/32`
 /// plain decode, concurrent verify rounds, and prefill).
 pub const W4A4_UMA_GB10_MIN_B: usize = 16;
 
@@ -13496,9 +13572,19 @@ pub fn v27_gdn_workspace_bytes(max_b: usize) -> usize {
 
 /// Rows per routed-MoE tile of the V28 W4A16 kernels (`V28_MOE_BM`).
 pub const V28_MOE_TILE_ROWS: usize = 16;
-/// The only launch shape `gdn_prefill_tc_chunk16_recur_v28_sm120` accepts (4 value-column tiles
-/// of 32 per head, 4 warps x 8 columns each); any other returns without writing.
+/// Default launch shape `gdn_prefill_tc_chunk16_recur_v28_sm120` uses on >=96-SM GPUs (4
+/// value-column tiles of 32 per head, 4 warps x 8 columns each).
 pub const V28_GDN_RECUR_DIMS: LaunchDims = ((32, 4, 1), (128, 1, 1));
+
+/// SM-aware launch shape for `gdn_prefill_tc_chunk16_recur_v28_sm120`: 96 CTAs `(32, 3, 1)` on
+/// 48-SM GB10 (exact 1.00 wave across 96 SM slots, zero wave-2 tail) and `(32, 4, 1)` on wider GPUs.
+pub fn v28_gdn_recur_dims(sm_count: usize) -> LaunchDims {
+    if sm_count <= qwen4_core::GB10_SM_COUNT {
+        ((32, 3, 1), (128, 1, 1))
+    } else {
+        V28_GDN_RECUR_DIMS
+    }
+}
 
 /// V28 paths resolved against `use_sm120`, the env switches and the loaded kernels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -13819,7 +13905,8 @@ pub fn choose_paged_verify_splits(max_kv_len: usize, env: Option<&str>) -> usize
         Some(1) => 1,
         Some(2 | 3) => 2,
         Some(n) if n >= 4 => CONCURRENT_VERIFY_MAX_SPLITS,
-        _ if max_kv_len >= 4096 => 4,
+        _ if max_kv_len >= 6144 => 4,
+        _ if max_kv_len >= 2048 => 2,
         _ => 1,
     }
 }
@@ -14753,14 +14840,20 @@ mod cuda_engine {
         CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, L1PrefixHint, QSA_BLOCK_TOKENS, QSA_HEAD_DIM, QSA_INDEX_QK_DIM,
         QSA_SELECTED_BLOCKS, SpecLmHead, V26_MOE_PLAN_TILES,
         V26_MOE_W4A4_DOWN, V26_MOE_W4A4_GATE_UP, V26_QSA_PREP_POOL, V26_QSA_SCORE_TOPK,
-        V26_QSA_SPARSE_PREFILL, V27_GDN_CHUNK, V27_GDN_PREP, V27_GDN_RECUR, V27_LMHEAD_TOPK32,
+        V26_QSA_SPARSE_PREFILL, V26_QSA_SPARSE_VERIFY, V27_GDN_CHUNK, V27_GDN_PREP, V27_GDN_RECUR, V27_LMHEAD_TOPK32,
+        V34_DFLASH2_ATTN_SLIDING_1X_QKT, V34_DFLASH2_GATE_UP_SWIGLU_FP8,
+        V34_DFLASH2_GEMM_FP8_M16N8K32, V34_DFLASH2_GEMM_NVFP4_TC,
+        V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL, V34_FUSED_GDN_IN_PROJ_AB, V34_FUSED_QKV_3WAY_W4A4,
+        V34_GEMM_BF16_F32_TC, V34_KERNEL_ABI,
+        V34_MOE_GROUP_AND_PLAN, V34_MOE_TMA_DOWN_REDUCE, V34_MOE_TMA_GATE_UP_QUANT,
+        V34_PAGED_VERIFY_PACK4, V34_QSA_PREP_POOL_MROPE3D, V34_QSA_SPARSE_VERIFY_SPLITK, v34_tma_moe_grid,
         Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
         V27_KERNEL_ABI, qsa_indexer_cache_bytes, choose_paged_decode_splits,
         resolve_v25_plain_attn_for_hw, lru_evict_before_insert, lru_touch_decode_graph_key, MAX_CONCURRENT_DECODE_GRAPHS,
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
         v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
         V28_SHARED_DOWN_BF16_TC, V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16,
-        V28_GDN_RECUR, V28_GDN_RECUR_DIMS,
+        V28_GDN_RECUR, v28_gdn_recur_dims,
         should_use_v28_shared_down, should_use_v28_w4a16_moe, should_use_v28_gdn, v28_moe_max_tiles,
         wave3c_profile_fields, kv_page_copy_plan_after_shared,
         l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k,
@@ -15962,36 +16055,64 @@ mod cuda_engine {
                         return None;
                     }
 
-                    let max_ws = self.workspace.bytes();
-                    if (self.pref_set_attr)(
-                        pref,
-                        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                        std::ptr::from_ref(&max_ws).cast(),
-                        std::mem::size_of::<usize>(),
-                    ) != 0
-                    {
-                        return None;
-                    }
-
+                    // Prefer a zero-workspace Blackwell algorithm first so cuBLASLt avoids split-K
+                    // workspace `cuMemsetD8Async` calls (8,565 memsets = 6.6 ms in v10_nsys.sqlite);
+                    // only fall back to the full workspace if no zero-workspace heuristic exists.
+                    let zero_ws: usize = 0;
                     let mut heur = std::mem::zeroed::<CublasLtMatmulHeuristicResult>();
                     let mut found: c_int = 0;
-                    if (self.algo_get_heuristic)(
-                        self.handle,
-                        op_desc,
-                        a_desc,
-                        b_desc,
-                        c_desc,
-                        c_desc,
+                    let ok_zero = (self.pref_set_attr)(
                         pref,
-                        1,
-                        &mut heur,
-                        &mut found,
-                    ) != 0
-                        || found == 0
-                        || heur.state != 0
-                        || heur.workspace_size > self.workspace.bytes()
-                    {
-                        return None;
+                        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                        std::ptr::from_ref(&zero_ws).cast(),
+                        std::mem::size_of::<usize>(),
+                    ) == 0
+                        && (self.algo_get_heuristic)(
+                            self.handle,
+                            op_desc,
+                            a_desc,
+                            b_desc,
+                            c_desc,
+                            c_desc,
+                            pref,
+                            1,
+                            &mut heur,
+                            &mut found,
+                        ) == 0
+                        && found > 0
+                        && heur.state == 0
+                        && heur.workspace_size == 0;
+
+                    if !ok_zero {
+                        let max_ws = self.workspace.bytes();
+                        if (self.pref_set_attr)(
+                            pref,
+                            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                            std::ptr::from_ref(&max_ws).cast(),
+                            std::mem::size_of::<usize>(),
+                        ) != 0
+                        {
+                            return None;
+                        }
+                        found = 0;
+                        if (self.algo_get_heuristic)(
+                            self.handle,
+                            op_desc,
+                            a_desc,
+                            b_desc,
+                            c_desc,
+                            c_desc,
+                            pref,
+                            1,
+                            &mut heur,
+                            &mut found,
+                        ) != 0
+                            || found == 0
+                            || heur.state != 0
+                            || heur.workspace_size > self.workspace.bytes()
+                        {
+                            return None;
+                        }
                     }
                     Some(CachedNvfp4Plan {
                         op_desc,
@@ -16565,7 +16686,7 @@ mod cuda_engine {
                 ];
                 launch_pdl_if_supported(
                     replay_fn,
-                    (32, 16, self.num_linear_layers as u32),
+                    (32, 8, self.num_linear_layers as u32),
                     (128, 1, 1),
                     0,
                     stream,
@@ -16914,6 +17035,8 @@ mod cuda_engine {
         dflash2_attn_partial_v31: Option<CudaFunction>,
         /// V31 kernels in [`V31_KERNEL_ABI`] order (all optional).
         v31: [Option<CudaFunction>; 8],
+        /// V34 Blackwell GB10 architecture-fix kernels in [`V34_KERNEL_ABI`] order (optional).
+        v34: [Option<CudaFunction>; V34_KERNEL_ABI.len()],
     }
 
     impl Kernels {
@@ -17230,8 +17353,17 @@ mod cuda_engine {
                 v30: V30_KERNEL_ABI.map(|(name, _)| opt(name)),
                 dflash2_attn_partial_v31: opt(V31_DFLASH2_ATTN_PARTIAL),
                 v31: V31_KERNEL_ABI.map(|(name, _)| opt(name)),
+                v34: V34_KERNEL_ABI.map(|(name, _)| opt(name)),
                 module,
             })
+        }
+
+        fn v33_loaded(&self) -> bool {
+            self.gdn_verify_pingpong_multi_slot_v33_sm120.is_some()
+                && self.nvfp4_quantize_rows_fp16_v33_sm120.is_some()
+                && self.dflash2_shortlist_lmhead_w4a4_v33_sm120.is_some()
+                && self.fused_hc_up_mix_nvfp4_wide_v33_sm120.is_some()
+                && self.moe_nvfp4_gate_up_swiglu_v33_sm120.is_some()
         }
 
         fn fp16x_caps(&self) -> Nvfp4Fp16xCaps {
@@ -17444,6 +17576,18 @@ mod cuda_engine {
             [V26_QSA_PREP_POOL, V26_QSA_SCORE_TOPK, V26_QSA_SPARSE_PREFILL]
                 .iter()
                 .all(|&i| self.v26[i].is_some())
+        }
+
+        /// The QSA sparse paged verify kernel of V26.
+        fn has_v26_qsa_verify(&self) -> bool {
+            self.v26[V26_QSA_SPARSE_VERIFY].is_some()
+        }
+
+        /// The V34 persistent 1D TMA grouped MoE kernels (fused group+plan, gate_up+SwiGLU+quant, down+reduce).
+        fn has_v34_tma_moe(&self) -> bool {
+            [V34_MOE_GROUP_AND_PLAN, V34_MOE_TMA_GATE_UP_QUANT, V34_MOE_TMA_DOWN_REDUCE]
+                .iter()
+                .all(|&i| self.v34[i].is_some())
         }
 
         /// The V26 activation quantizer and the V27 fused `lm_head` Top-32.
@@ -18278,6 +18422,7 @@ mod cuda_engine {
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
+
     /// `dflash2_gemv_bf16_b8_v15_sm120` or `dflash2_gemv_bf16_tc_b8_v18_sm120` (same ABI):
     /// `Y[B, N] = X[B, K] @ W[N, K]^T` for `B <= 8`.
     fn launch_dflash2_gemv(
@@ -18960,8 +19105,8 @@ mod cuda_engine {
         Ok(())
     }
 
-    /// `dflash2_gemm_fp8_tc_batched_v25_sm120`: `Y[b, n] = X[b, k] @ (scale[n] * W_fp8[n, k])^T`
-    /// for `b = 1..=1024` BF16 rows in one launch.
+    /// `dflash2_gemm_fp8_tc_batched_v25_sm120` or V34 native Blackwell FP8 `m16n8k32`:
+    /// `Y[b, n] = X[b, k] @ (scale[n] * W_fp8[n, k])^T` for `b = 1..=1024` BF16 rows.
     fn launch_v25_gemm_fp8(
         dl: &Dflash2Launch<'_>,
         k: &Kernels,
@@ -18972,6 +19117,16 @@ mod cuda_engine {
     ) -> Result<()> {
         let (mut pw, mut ps, mut px, mut py) = (fp8.w(m), fp8.s(m), x, y);
         let (mut n_a, mut k_a, mut b_a, mut add) = (m.n as i32, m.k as i32, b as i32, 0i32);
+        if k.v34[V34_DFLASH2_GEMM_FP8_M16N8K32].is_some() {
+            return launch_v34(
+                k,
+                V34_DFLASH2_GEMM_FP8_M16N8K32,
+                ((m.n.div_ceil(32) as u32, b.div_ceil(32) as u32, 1), (128, 1, 1)),
+                dl.stream,
+                dl.use_pdl,
+                &mut kernel_args![pw, ps, px, py, n_a, k_a, b_a, add],
+            );
+        }
         launch_v25(
             k,
             V25_DFLASH2_GEMM_FP8,
@@ -18979,6 +19134,31 @@ mod cuda_engine {
             dl.stream,
             dl.use_pdl,
             &mut kernel_args![pw, ps, px, py, n_a, k_a, b_a, add],
+        )
+    }
+
+    /// Multi-slot NVFP4 TC GEMM for DFlash2 (`QWEN4_DFLASH2_NVFP4=1` concurrent draft/ingest).
+    /// `out_ld` is the output row stride in BF16 elements (`m.n` for dense `[B, N]`, or `2 * m.n`
+    /// for interleaved `[B, 2*inter]` gate+up rows consumed by `dflash2_swiglu_bf16_v15_sm120`).
+    fn launch_v34_gemm_nvfp4_dflash2(
+        dl: &Dflash2Launch<'_>,
+        k: &Kernels,
+        nv: &Dflash2Nvfp4Weights,
+        m: Dflash2Nvfp4Mat,
+        (x, y): (u64, u64),
+        b: usize,
+        out_ld: usize,
+    ) -> Result<()> {
+        let (mut pw, mut ps, mut ts, mut px, mut py) = (nv.w(m), nv.s(m), nv.ts(m), x, y);
+        let (mut n_a, mut k_a, mut b_a, mut add, mut ld_a) =
+            (m.n as i32, m.k as i32, b as i32, 0i32, out_ld as i32);
+        launch_v34(
+            k,
+            V34_DFLASH2_GEMM_NVFP4_TC,
+            ((m.n.div_ceil(32) as u32, b.div_ceil(16) as u32, 1), (128, 1, 1)),
+            dl.stream,
+            dl.use_pdl,
+            &mut kernel_args![pw, ps, ts, px, py, n_a, k_a, b_a, add, ld_a],
         )
     }
 
@@ -21045,6 +21225,7 @@ mod cuda_engine {
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
+
     /// Launches V26 kernel `idx` of [`V26_KERNEL_ABI`] (PDL when enabled: every V26 kernel opens
     /// with `pdl_wait_primary()`).
     fn launch_v26(
@@ -21068,6 +21249,7 @@ mod cuda_engine {
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
+
     /// Launches V27 kernel `idx` of [`V27_KERNEL_ABI`] (PDL when enabled).
     fn launch_v27(
         k: &Kernels,
@@ -21089,6 +21271,7 @@ mod cuda_engine {
         // device pointers sized for the launch grid.
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
+
 
     /// Launches V28 kernel `idx` of [`V28_KERNEL_ABI`] (PDL when enabled: every V28 kernel opens
     /// with `pdl_wait_primary()`).
@@ -21115,6 +21298,7 @@ mod cuda_engine {
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
+
     fn launch_v28(
         k: &Kernels,
         idx: usize,
@@ -21135,6 +21319,7 @@ mod cuda_engine {
         // `V28_KERNEL_ABI` above), with device pointers sized for the launch grid.
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
+
 
     fn launch_v30(
         k: &Kernels,
@@ -21157,6 +21342,7 @@ mod cuda_engine {
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
 
+
     fn launch_v31(
         k: &Kernels,
         idx: usize,
@@ -21177,6 +21363,28 @@ mod cuda_engine {
         // pointers sized for the launch grid.
         unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
     }
+
+    /// Launches V34 kernel `idx` of [`V34_KERNEL_ABI`] (PDL when enabled).
+    fn launch_v34(
+        k: &Kernels,
+        idx: usize,
+        dims: LaunchDims,
+        stream: *mut c_void,
+        use_pdl: bool,
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        let (name, n_args) = V34_KERNEL_ABI[idx];
+        let Some(func) = k.v34[idx].as_ref() else {
+            bail!("missing V34 kernel `{name}`");
+        };
+        if args.len() != n_args {
+            bail!("`{name}` takes {n_args} arguments, got {}", args.len());
+        }
+        // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
+        // `qwen4_sm120_v34.cuh` (count checked against `V34_KERNEL_ABI` above).
+        unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
+    }
+
 
     /// `nvfp4_quantize_rows_v26_sm120` of `rows` F32 (`src_bf16 == 0`) or BF16 rows of width `k`
     /// into `(packed, scales, row_gs)`.
@@ -21330,18 +21538,69 @@ mod cuda_engine {
         } else {
             (0, 0, 0)
         };
-        let pairs = (v.k as u32).div_ceil(2);
-        launch_v25(
-            ctx.k,
-            V25_FULL_ATTN_VERIFY,
-            ((2, v.splits, v.c as u32 * pairs), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![
-                p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_out, p_out16, p_po,
-                p_pm, p_pl, max_pages, page_shift, c_a, k_a
-            ],
-        )?;
+        if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse)
+            && ctx.k.has_v26_qsa_verify()
+        {
+            if v.c > 64 {
+                bail!("V26/V34 QSA sparse verify supports at most 64 slots, got c={}", v.c);
+            }
+            let mut p_sel = qsa.selected;
+            let mut p_nsel = qsa.num_selected;
+            if v.splits > 1 && ctx.k.v34[V34_QSA_SPARSE_VERIFY_SPLITK].is_some() {
+                let mut ns_arg = v.splits as i32;
+                let pairs = (v.k as u32).div_ceil(2);
+                launch_v34(
+                    ctx.k,
+                    V34_QSA_SPARSE_VERIFY_SPLITK,
+                    ((2, v.splits, v.c as u32 * pairs), (128, 1, 1)),
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut kernel_args![
+                        p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_sel, p_nsel,
+                        p_out, p_out16, p_po, p_pm, p_pl, max_pages, page_shift, c_a, k_a, ns_arg
+                    ],
+                )?;
+            } else {
+                launch_v26(
+                    ctx.k,
+                    V26_QSA_SPARSE_VERIFY,
+                    ((2, b as u32, 1), (128, 1, 1)),
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut kernel_args![
+                        p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_sel, p_nsel,
+                        p_out, p_out16, max_pages, page_shift, c_a, k_a
+                    ],
+                )?;
+                return Ok(());
+            }
+        } else if v.k >= 4 && ctx.k.v34[V34_PAGED_VERIFY_PACK4].is_some() {
+            let quads = (v.k as u32).div_ceil(4);
+            launch_v34(
+                ctx.k,
+                V34_PAGED_VERIFY_PACK4,
+                ((2, v.splits, v.c as u32 * quads), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_out, p_out16, p_po,
+                    p_pm, p_pl, max_pages, page_shift, c_a, k_a
+                ],
+            )?;
+        } else {
+            let pairs = (v.k as u32).div_ceil(2);
+            launch_v25(
+                ctx.k,
+                V25_FULL_ATTN_VERIFY,
+                ((2, v.splits, v.c as u32 * pairs), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_out, p_out16, p_po,
+                    p_pm, p_pl, max_pages, page_shift, c_a, k_a
+                ],
+            )?;
+        }
         if v.splits == 1 {
             return Ok(());
         }
@@ -21894,7 +22153,7 @@ mod cuda_engine {
         b: i32,
         weights: &[&DenseWeight],
     ) -> Result<Option<PreQuantNvfp4>> {
-        if b < 16 {
+        if b < 9 {
             return Ok(None);
         }
         let Some(lt) = ctx.cublaslt_nvfp4 else {
@@ -22054,6 +22313,11 @@ mod cuda_engine {
         else {
             return Ok(false);
         };
+        let eff_min_b = if ctx.cublaslt_pad_y != 0 {
+            ctx.cublaslt_min_b.min(9)
+        } else {
+            ctx.cublaslt_min_b
+        };
         if !can_use_cublaslt_nvfp4_for_dense(
             b,
             *n,
@@ -22061,7 +22325,7 @@ mod cuda_engine {
             allow_cublaslt_nvfp4,
             scales_128x4.is_some(),
             ctx.cublaslt_nvfp4.is_some(),
-            ctx.cublaslt_min_b,
+            eff_min_b,
         ) {
             return Ok(false);
         }
@@ -22184,7 +22448,26 @@ mod cuda_engine {
         let mut xp = x_ptr;
         match w {
             DenseWeight::Bf16 { buf, n, k: kdim } => {
-                // Use Blackwell BF16 Tensor Core cuBLAS GemmEx for batched prefill (B >= 8).
+                // V34 native Blackwell m16n8k16 BF16->F32 GEMM reading F32 directly when cuBLAS
+                // is absent (1.37x faster than scalar `gemv_bf16_b16` on GB10; when cuBLAS is
+                // present, keep cuBLAS BF16 TC which avoids double-BF16 2x-MMA overhead on B>=16).
+                if b >= 8 && ctx.cublas.is_none() && k.v34[V34_GEMM_BF16_F32_TC].is_some() {
+                    let mut wp = buf.device_ptr();
+                    let mut yp = y_ptr;
+                    let mut n_arg = *n;
+                    let mut k_arg = *kdim;
+                    let mut b_arg = b;
+                    launch_v34(
+                        k,
+                        V34_GEMM_BF16_F32_TC,
+                        (((n_arg as u32).div_ceil(32), (b as u32).div_ceil(16), 1), (128, 1, 1)),
+                        stream,
+                        ctx.use_pdl,
+                        &mut kernel_args![wp, xp, yp, n_arg, k_arg, b_arg],
+                    )?;
+                    return Ok(());
+                }
+                // Fallback for cubins without V34: cuBLAS GemmEx for batched prefill (B >= 8).
                 if b >= 8
                     && let Some(cb) = ctx.cublas
                 {
@@ -22748,8 +23031,9 @@ mod cuda_engine {
             }
             return Ok(Some(s.x_bf16_tmp.device_ptr()));
         }
-        // V29 (`B > 8`): one launch of `hc.up` + sigmoid mix over 16-token tiles instead of
-        // `quantize_act_nvfp4` + a `K = 256` `cuBLASLt` GEMM + `hc_mix_reduce_4x2048`. Only the F32
+        // V29/V33 (`B > 8`): one launch of `hc.up` + sigmoid mix over 16-token tiles (live GB10
+        // A/B proved 16-token weight reuse in V33 beats 1-CTA/token `V34_HC_UP_MIX_QUANT_NVFP4`,
+        // which amplified W_up reads by B and added +30 ms to 33-token prefill). Only the F32
         // `s.x_in` is written (`out_fp16` null), so callers convert it exactly as before.
         if let DenseWeight::Nvfp4 {
             w,
@@ -23028,6 +23312,8 @@ mod cuda_engine {
         let mut eps = 1e-6f32;
         let mut b_arg = b;
         debug_assert_ne!(p_prev_norm, p_next_norm);
+        // Keep V29 `(4, B)` vectorized uint4/float4 HC inject+norm (live GB10 A/B proved `(4, B)`
+        // saturates 4x more SMs than `(1, B)` `V34_HC_INJECT_NORM_GRID1B` at B=1..64).
         launch_v29(
             ctx.k,
             V29_HC_INJECT_WIDE,
@@ -23309,13 +23595,13 @@ mod cuda_engine {
             b,
             *n,
             *k,
-            ctx.k.fused_hc_down_up_mix_tc_b8_v21_sm120.is_some(),
+            ctx.k.fused_hc_down_up_mix_tc_b8_v21_sm120.is_some()
+                && ctx.k.fused_hc_up_mix_tc_b8_v18_sm120.is_some(),
         )
     }
 
-    /// V21 1-launch `hc.down` + `hc.up` + mix: reads the FP16 normed streams in `s.x_bf16_tmp`
-    /// and the F32 `normed`, and writes F32 `s.x_in` + FP16 `s.x_bf16_tmp` exactly like the V18
-    /// `hc_up_mix`. Returns the FP16 block input pointer.
+    /// Deadlock-free 2-phase V21 `hc.down` (4-CTA Blackwell cluster DSMEM, 48 CTAs = 1.00 wave)
+    /// followed by V18 `hc.up` + mix on the same stream: eliminates the P0 128-CTA spinlock.
     fn launch_hc_down_up_mix_v21(
         ctx: &DenseCtx<'_>,
         hc: &HcWeightsGpu,
@@ -23325,6 +23611,7 @@ mod cuda_engine {
     ) -> Result<u64> {
         let (
             Some(func),
+            Some(up_mix_fn),
             DenseWeight::Nvfp4 {
                 w: down_w,
                 scales: down_sc,
@@ -23340,11 +23627,12 @@ mod cuda_engine {
             },
         ) = (
             ctx.k.fused_hc_down_up_mix_tc_b8_v21_sm120.as_ref(),
+            ctx.k.fused_hc_up_mix_tc_b8_v18_sm120.as_ref(),
             &hc.down,
             &hc.up,
         )
         else {
-            bail!("V21 fused HC down + up_mix needs `{V21_HC_DOWN_UP_MIX_TC_B8}` and NVFP4 hc.down / hc.up");
+            bail!("V21 fused HC down + up_mix needs `{V21_HC_DOWN_UP_MIX_TC_B8}`, `{V18_HC_UP_MIX_TC_B8}`, and NVFP4 hc.down / hc.up");
         };
         let mut p_dw = down_w.device_ptr();
         let mut p_ds = down_sc.device_ptr();
@@ -23356,7 +23644,7 @@ mod cuda_engine {
         let mut p_norm = normed;
         let mut p_out = s.x_in.device_ptr();
         let mut p_out_fp16 = s.x_bf16_tmp.device_ptr();
-        let mut p_partials = ctx.hc_low_partials;
+        let mut p_low_f32 = s.hc_low.device_ptr();
         let mut p_low_fp16 = ctx.hc_low_fp16;
         let mut p_done = ctx.hc_down_up_done;
         let mut b_arg = b;
@@ -23372,21 +23660,41 @@ mod cuda_engine {
             (&mut p_norm as *mut u64).cast(),
             (&mut p_out as *mut u64).cast(),
             (&mut p_out_fp16 as *mut u64).cast(),
-            (&mut p_partials as *mut u64).cast(),
+            (&mut p_low_f32 as *mut u64).cast(),
             (&mut p_low_fp16 as *mut u64).cast(),
             (&mut p_done as *mut u64).cast(),
             (&mut b_arg as *mut i32).cast(),
             (&mut n_arg as *mut i32).cast(),
         ];
         let (grid, block) = v21_hc_down_up_mix_launch();
-        // SAFETY: Kernel arguments match `fused_hc_down_up_mix_tc_b8_v21_sm120` (15 args):
-        // (W_down_u8, W_down_scale, down_ts, X_fp16, W_up_u8, W_up_scale, up_ts, normed, out,
-        // out_fp16, partials_f32, hc_low_fp16, done_u32, B, N = 256). `hc_low_partials` holds
-        // `[8, 8, 256]` f32, `hc_low_fp16` `[8, 256]` fp16 and `hc_down_up_done` 18 zeroed u32.
-        // `X_fp16` and `out_fp16` share `s.x_bf16_tmp`: the kernel finishes every `X_fp16` read
-        // (the down phase) before its arrival barrier releases the up + mix phase that writes it.
+        // SAFETY: Phase 1 matches `fused_hc_down_up_mix_tc_b8_v21_sm120` (15 args, 4-CTA DSMEM
+        // cluster reduction writing pre-SiLU F32 `s.hc_low` and post-SiLU FP16 `ctx.hc_low_fp16`).
         unsafe {
             launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
+        }
+        let (up_grid, up_block) = v18_hc_up_mix_launch();
+        let mut up_args: [*mut c_void; 8] = [
+            (&mut p_uw as *mut u64).cast(),
+            (&mut p_us as *mut u64).cast(),
+            (&mut uts as *mut f32).cast(),
+            (&mut p_low_f32 as *mut u64).cast(),
+            (&mut p_norm as *mut u64).cast(),
+            (&mut p_out as *mut u64).cast(),
+            (&mut p_out_fp16 as *mut u64).cast(),
+            (&mut b_arg as *mut i32).cast(),
+        ];
+        // SAFETY: Phase 2 matches `fused_hc_up_mix_tc_b8_v18_sm120` (8 args) ordered after Phase 1
+        // on the same CUDA stream (zero 128-CTA spinlock deadlock).
+        unsafe {
+            launch_pdl_if_supported(
+                up_mix_fn,
+                up_grid,
+                up_block,
+                0,
+                ctx.stream,
+                ctx.use_pdl,
+                &mut up_args,
+            )?;
         }
         Ok(s.x_bf16_tmp.device_ptr())
     }
@@ -23807,21 +24115,36 @@ mod cuda_engine {
         let mut max_tokens = qsa.max_tokens;
         let mut eps = 1e-6f32;
         let mut b_arg = b;
-        launch_v26(
-            ctx.k,
-            V26_QSA_PREP_POOL,
-            ((b as u32, 1, 1), (128, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![p_qk, p_qn, p_kn, p_pos, p_slot, p_idx_q, p_raw, p_pool, max_tokens, eps, b_arg],
-        )?;
+        if ctx.k.v34[V34_QSA_PREP_POOL_MROPE3D].is_some() {
+            let mut p_ph = s.pos_h.device_ptr();
+            let mut p_pw = s.pos_w.device_ptr();
+            launch_v34(
+                ctx.k,
+                V34_QSA_PREP_POOL_MROPE3D,
+                ((b as u32, 1, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool, max_tokens, eps, b_arg
+                ],
+            )?;
+        } else {
+            launch_v26(
+                ctx.k,
+                V26_QSA_PREP_POOL,
+                ((b as u32, 1, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_qk, p_qn, p_kn, p_pos, p_slot, p_idx_q, p_raw, p_pool, max_tokens, eps, b_arg],
+            )?;
+        }
         if !qsa.sparse {
             return Ok(());
         }
         let mut p_score = qsa.score;
         let mut p_sel = qsa.selected;
         let mut p_nsel = qsa.num_selected;
-        let mut max_blocks = qsa.max_tokens / QSA_BLOCK_TOKENS as i32;
+        let mut max_blocks = (qsa.max_tokens + QSA_BLOCK_TOKENS as i32 - 1) / QSA_BLOCK_TOKENS as i32;
         let grid = (b as u32).min(qsa.score_grid);
         launch_v26(
             ctx.k,
@@ -23980,6 +24303,23 @@ mod cuda_engine {
                         )?;
                     }
                 }
+            } else if b >= 64
+                && should_use_v9_full_attn_tc_prefill(
+                    ctx.use_sm120,
+                    b,
+                    k.v34[V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL].is_some(),
+                )
+            {
+                // V34 native Blackwell FP8 m16n8k32 GQA-8 prefill FlashAttention (1 CTA per KV
+                // head = 8x fewer K/V loads, 1D TMA K/V staging, exact same 9 args).
+                launch_v34(
+                    k,
+                    V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL,
+                    ((2, (b as u32).div_ceil(2), 1), (128, 1, 1)),
+                    stream,
+                    ctx.use_pdl,
+                    &mut kernel_args![p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_out, sp, b_arg],
+                )?;
             } else if should_use_v9_full_attn_tc_prefill(
                 ctx.use_sm120,
                 b,
@@ -25095,6 +25435,28 @@ mod cuda_engine {
             )?;
         }
         let mut p_out = s.attn_out.device_ptr();
+        if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse)
+            && ctx.k.has_v26_qsa_verify()
+        {
+            if b > 64 {
+                bail!("V26 QSA sparse verify supports at most 64 slots, got b={b}");
+            }
+            let mut p_sel = qsa.selected;
+            let mut p_nsel = qsa.num_selected;
+            let mut p_out16 = 0u64;
+            let mut k_one = 1i32;
+            return launch_v26(
+                ctx.k,
+                V26_QSA_SPARSE_VERIFY,
+                ((2, b as u32, 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_lens, p_sel, p_nsel,
+                    p_out, p_out16, max_pages, page_shift, b_arg, k_one
+                ],
+            );
+        }
         // The prep kernel already scales Q by 1/sqrt(256).
         let mut scale = 1.0f32;
         // SAFETY: Kernel arguments match `full_attn_paged_fp8_decode_multi_slot_v13_sm120` (13 args).
@@ -25252,6 +25614,59 @@ mod cuda_engine {
                     &mut args,
                 )?;
             }
+            return Ok(());
+        }
+        if let (
+            DenseWeight::Nvfp4 { w: qw, scales: qsc, tensor_scale: qts, n: qn, k: qk, .. },
+            DenseWeight::Nvfp4 { w: kw, scales: ksc, tensor_scale: kts, n: kn, k: kk, .. },
+            DenseWeight::Nvfp4 { w: vw, scales: vsc, tensor_scale: vts, n: vn, k: vk, .. },
+        ) = (&fa.q_proj, &fa.k_proj, &fa.v_proj)
+            && *qk == *kk
+            && *kk == *vk
+            && b >= 16
+            && ctx.cublaslt_nvfp4.is_none()
+            && ctx.k.v34[V34_FUSED_QKV_3WAY_W4A4].is_some()
+            && ctx.k.v26[V26_NVFP4_QUANTIZE_ROWS].is_some()
+        {
+            launch_v26_quantize_rows(
+                ctx,
+                (x_f32, 0),
+                (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
+                b as usize,
+                *qk as usize,
+            )?;
+            let mut p_qw = qw.device_ptr();
+            let mut p_qsc = qsc.device_ptr();
+            let mut q_ts = *qts;
+            let mut p_kw = kw.device_ptr();
+            let mut p_ksc = ksc.device_ptr();
+            let mut k_ts = *kts;
+            let mut p_vw = vw.device_ptr();
+            let mut p_vsc = vsc.device_ptr();
+            let mut v_ts = *vts;
+            let mut p_xpk = s.v26_x_packed.device_ptr();
+            let mut p_xsc = s.v26_x_scales.device_ptr();
+            let mut p_xgs = s.v26_x_gs.device_ptr();
+            let mut p_yq = s.qkv_buf.device_ptr();
+            let mut p_yk = s.k_buf.device_ptr();
+            let mut p_yv = s.v_buf.device_ptr();
+            let mut n_q = *qn;
+            let mut n_k = *kn;
+            let mut n_v = *vn;
+            let mut k_arg = *qk;
+            let mut b_arg = b;
+            let n_tot = (n_q + n_k + n_v) as u32;
+            launch_v34(
+                ctx.k,
+                V34_FUSED_QKV_3WAY_W4A4,
+                ((n_tot.div_ceil(64), (b as u32).div_ceil(32), 1), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qw, p_qsc, q_ts, p_kw, p_ksc, k_ts, p_vw, p_vsc, v_ts, p_xpk, p_xsc, p_xgs,
+                    p_yq, p_yk, p_yv, n_q, n_k, n_v, k_arg, b_arg
+                ],
+            )?;
             return Ok(());
         }
         let x_nvfp4 = prequantize_x_nvfp4(ctx, x_f32, b, &[&fa.q_proj, &fa.k_proj, &fa.v_proj])?;
@@ -25624,22 +26039,53 @@ mod cuda_engine {
                         s.z_buf.device_ptr(),
                         b,
                     )?;
-                    launch_dense_with_fp16x(
-                        ctx,
-                        &la.in_proj_a,
-                        x_f32,
-                        x_fp16,
-                        s.a_buf.device_ptr(),
-                        b,
-                    )?;
-                    launch_dense_with_fp16x(
-                        ctx,
-                        &la.in_proj_b,
-                        x_f32,
-                        x_fp16,
-                        s.b_buf.device_ptr(),
-                        b,
-                    )?;
+                    if let (
+                        DenseWeight::Bf16 { buf: wa_buf, n: na, k: ka },
+                        DenseWeight::Bf16 { buf: wb_buf, n: nb, k: kb },
+                    ) = (&la.in_proj_a, &la.in_proj_b)
+                        && *ka == *kb
+                        && b >= 8
+                        && ctx.cublas.is_none()
+                        && k.v34[V34_FUSED_GDN_IN_PROJ_AB].is_some()
+                    {
+                        let mut p_wa = wa_buf.device_ptr();
+                        let mut p_wb = wb_buf.device_ptr();
+                        let mut p_x = x_f32;
+                        let mut p_ya = s.a_buf.device_ptr();
+                        let mut p_yb = s.b_buf.device_ptr();
+                        let mut na_arg = *na;
+                        let mut nb_arg = *nb;
+                        let mut k_arg = *ka;
+                        let mut b_arg = b;
+                        launch_v34(
+                            k,
+                            V34_FUSED_GDN_IN_PROJ_AB,
+                            (
+                                (((na_arg + nb_arg) as u32).div_ceil(32), (b as u32).div_ceil(16), 1),
+                                (128, 1, 1),
+                            ),
+                            stream,
+                            ctx.use_pdl,
+                            &mut kernel_args![p_wa, p_wb, p_x, p_ya, p_yb, na_arg, nb_arg, k_arg, b_arg],
+                        )?;
+                    } else {
+                        launch_dense_with_fp16x(
+                            ctx,
+                            &la.in_proj_a,
+                            x_f32,
+                            x_fp16,
+                            s.a_buf.device_ptr(),
+                            b,
+                        )?;
+                        launch_dense_with_fp16x(
+                            ctx,
+                            &la.in_proj_b,
+                            x_f32,
+                            x_fp16,
+                            s.b_buf.device_ptr(),
+                            b,
+                        )?;
+                    }
                 }
 
                 // Exact GatedDeltaNet causal depthwise conv1d (k=4) + SiLU BEFORE delta-rule SSM
@@ -25931,7 +26377,7 @@ mod cuda_engine {
                             launch_v28(
                                 k,
                                 V28_GDN_RECUR,
-                                V28_GDN_RECUR_DIMS,
+                                v28_gdn_recur_dims(ctx.sm_grid.sm_count),
                                 stream,
                                 ctx.use_pdl,
                                 args,
@@ -27182,9 +27628,78 @@ mod cuda_engine {
             bail!("W4A4 MoE prefill needs `moe_group_experts_sm120` and `moe_reduce_8slots_shared_sm120`");
         };
         let rows = b as usize;
+        // V34: persistent 48..96-CTA 1D TMA M64 grouped MoE (3 CTAs/SM) fusing group+plan,
+        // gate_up+SwiGLU+HW-quant+shared-seed, and down+weighted-reduce into block_out.
+        let m64 = should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v31_moe_m64());
+        if m64 && k.has_v34_tma_moe() {
+            launch_v26_quantize_rows(
+                ctx,
+                (s.x_in.device_ptr(), 0),
+                (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
+                rows,
+                HIDDEN_SIZE,
+            )?;
+            let mut p_ids = s.topk_ids.device_ptr();
+            let mut p_cnt = s.expert_counts.device_ptr();
+            let mut p_off = s.expert_offsets.device_ptr();
+            let mut p_srt = s.sorted_tok_slot.device_ptr();
+            let mut p_act = s.active_experts.device_ptr();
+            let mut p_tiles = s.v26_tile_offsets.device_ptr();
+            let mut b_arg = b;
+            launch_v34(
+                k,
+                V34_MOE_GROUP_AND_PLAN,
+                ((1, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg],
+            )?;
+            let grid_ctas = v34_tma_moe_grid(ctx.sm_grid.sm_count, b);
+            let mut p_gu8 = moe.gate_u8.device_ptr();
+            let mut p_gsc = moe.gate_sc.device_ptr();
+            let mut p_gts = moe.gate_ts.device_ptr();
+            let mut p_uu8 = moe.up_u8.device_ptr();
+            let mut p_usc = moe.up_sc.device_ptr();
+            let mut p_uts = moe.up_ts.device_ptr();
+            let mut p_xpk = s.v26_x_packed.device_ptr();
+            let mut p_xsc = s.v26_x_scales.device_ptr();
+            let mut p_xgs = s.v26_x_gs.device_ptr();
+            let mut p_mpk = s.v26_mid_packed.device_ptr();
+            let mut p_msc = s.v26_mid_scales.device_ptr();
+            let mut p_mgs = s.v26_mid_gs.device_ptr();
+            let mut p_sho = s.sh_out.device_ptr();
+            let mut p_shg = s.sh_gate_scalar.device_ptr();
+            let mut p_out = s.block_out.device_ptr();
+            launch_v34(
+                k,
+                V34_MOE_TMA_GATE_UP_QUANT,
+                ((grid_ctas, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
+                    p_xsc, p_xgs, p_mpk, p_msc, p_mgs, p_sho, p_shg, p_out, b_arg
+                ],
+            )?;
+            let mut p_du8 = moe.down_u8.device_ptr();
+            let mut p_dsc = moe.down_sc.device_ptr();
+            let mut p_dts = moe.down_ts.device_ptr();
+            let mut p_w = s.topk_weights.device_ptr();
+            launch_v34(
+                k,
+                V34_MOE_TMA_DOWN_REDUCE,
+                ((grid_ctas, 1, 1), (256, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
+                    p_out
+                ],
+            )?;
+            return Ok(());
+        }
         // V31: 64-row tiles (256 threads = 8 warps) halve routed-expert weight streaming traffic on
         // large prefill chunks (`B >= 512`). Otherwise V30 16-row tiles or V26 32-row tiles.
-        let m64 = should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v31_moe_m64());
         let m16 = !m64 && should_use_v30_moe_m16(ctx.v30.moe_m16, b, s.v28_max_tiles);
         let tiles_y = if m64 {
             rows * 8 / 64 + 256
@@ -31229,6 +31744,11 @@ mod cuda_engine {
             }
             let sm_grid = SmGridConfig::for_sm_count(hardware_profile.sm_count);
             let kernels = Kernels::load(&backend, &config.cubin_path)?;
+            super::validate_gb10_v33_cubin(
+                hardware_profile.unified_memory,
+                kernels.v33_loaded(),
+                &config.cubin_path,
+            )?;
             let kv_cache_dtype = if resolved.kv_cache_dtype == KvCacheDType::FP8E4M3
                 && !kernels.supports_fp8_kv()
             {
@@ -32287,7 +32807,7 @@ mod cuda_engine {
             };
             let cublaslt_min_b =
                 parse_cublaslt_min_b_env(std::env::var("QWEN4_CUBLASLT_MIN_B").ok().as_deref());
-            let cublaslt_pad_y = if cublaslt_min_b < 16 && cublaslt_nvfp4.is_some() {
+            let cublaslt_pad_y = if cublaslt_nvfp4.is_some() {
                 Some(backend.alloc_device_bytes_raw(CUBLASLT_PAD_Y_BYTES)?)
             } else {
                 None
@@ -33303,7 +33823,14 @@ mod cuda_engine {
             // The speculative pool's bytes leave `free` before the KV pages are sized.
             let want_spec =
                 parse_default_on_env(std::env::var("QWEN4_CONCURRENT_SPEC").ok().as_deref())
-                    && self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+                    && self
+                        .dflash2
+                        .as_ref()
+                        .is_some_and(|d| {
+                            d.fp8.is_some()
+                                || (d.nvfp4.is_some()
+                                    && self.kernels.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some())
+                        })
                     && self.kernels.v25_loaded().iter().all(|&ok| ok);
             let Some((plan, spec_plan)) = plan_concurrent_pool_with_spec(
                 free,
@@ -34252,7 +34779,7 @@ mod cuda_engine {
                 (self.wave3c.v27_fused_lmhead, self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
             {
                 let v29 = self.wave3c.v29.lmhead;
-                let nvb = if v29 && self.wave3c.v30.lmhead && vocab_mask.is_none() {
+                let nvb = if v29 && self.wave3c.v30.lmhead {
                     super::v33_lmhead_v_blocks(b, spec.b_max, self.hardware_profile.unified_memory)
                 } else {
                     concurrent_verify_lmhead_blocks(v29)
@@ -34283,12 +34810,12 @@ mod cuda_engine {
                     {
                         let mut p_mask = mask_base + (row0 * mask_words * 4) as u64;
                         let mut mw = mask_words as i32;
-                        let dims = v29_lmhead_dims(chunk, nvb);
+                        let dims = v30_lmhead_dims(chunk, nvb);
                         let args = &mut kernel_args![
                             p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg,
                             blocks, p_mask, mw
                         ];
-                        // SAFETY: Kernel arguments match `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` (13 args).
+                        // SAFETY: Kernel arguments match `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` (13 args, 64-row slab).
                         unsafe {
                             launch_pdl_if_supported(
                                 masked_fn, dims.0, dims.1, 0, ctx.stream, ctx.use_pdl, args,
@@ -34441,7 +34968,10 @@ mod cuda_engine {
             slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
         ) -> ConcurrentSpecPartition {
             let t_plan = Instant::now();
-            let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+            let ready = self
+                .dflash2
+                .as_ref()
+                .is_some_and(|d| d.fp8.is_some() || d.nvfp4.is_some())
                 && self.kernels.dflash2_kernels().is_some()
                 && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
                 && self.kernels.v25_loaded().iter().all(|&ok| ok)
@@ -34533,7 +35063,10 @@ mod cuda_engine {
             rows: &[DecodeRow<'_>],
             k: usize,
         ) -> bool {
-            let ready = self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
+            let ready = self
+                .dflash2
+                .as_ref()
+                .is_some_and(|d| d.fp8.is_some() || d.nvfp4.is_some())
                 && self.kernels.dflash2_kernels().is_some()
                 && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
                 && self.kernels.v25_loaded().iter().all(|&ok| ok)
@@ -34632,9 +35165,9 @@ mod cuda_engine {
             let Some((dl, d)) = self.dflash2_engine_launch() else {
                 bail!("concurrent speculative draft needs DFlash2 and its V15 kernels");
             };
-            let Some(fp8) = d.fp8.as_ref() else {
-                bail!("concurrent speculative draft needs the FP8 DFlash2 linears");
-            };
+            if d.fp8.is_none() && d.nvfp4.is_none() {
+                bail!("concurrent speculative draft needs FP8 or NVFP4 DFlash2 linears");
+            }
             let k = &self.kernels;
             let (blk, h) = (CONCURRENT_SPEC_K, DFLASH2_HIDDEN);
             let b = c * blk;
@@ -34674,14 +35207,20 @@ mod cuda_engine {
             let mut normed_by_prev = false;
             for l in 0..DFLASH2_NUM_LAYERS {
                 let ly = &d.layout.layers[l];
-                let fl = &fp8.layout.layers[l];
                 if !normed_by_prev {
                     let residual = if l == 0 { 0 } else { b_res };
                     launch_dflash2_rmsnorm(&dl, x, residual, d.w(ly.input_norm), b_norm, b_res, b)?;
                 }
                 launch_v25_gemm_bf16(&dl, k, d.w(ly.attn_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
                 launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.attn_conv_base), b_conv), 0, b)?;
-                launch_v25_gemm_fp8(&dl, k, fp8, fl.qkv, (b_conv, b_qkv), b)?;
+                if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
+                    let qkv_mat = nv.layout.layers[l].qkv;
+                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, qkv_mat, (b_conv, b_qkv), b, qkv_mat.n)?;
+                } else if let Some(fp8) = d.fp8.as_ref() {
+                    launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].qkv, (b_conv, b_qkv), b)?;
+                } else {
+                    bail!("concurrent speculative draft requires V34 NVFP4 kernel when only NVFP4 DFlash2 is loaded");
+                }
                 launch_v25_qk_norm_rope(&dl, k, d, (l, rings), (b_qkv, row_slots, row_pos), b, false)?;
                 {
                     let mut p_qkv = b_qkv;
@@ -34696,8 +35235,20 @@ mod cuda_engine {
                     let mut p_pl = spec.dflash2_splitkv_l.device_ptr();
                     let (mut ns, mut causal) = (splits, 1i32);
                     let mut stride = (CONCURRENT_SPEC_RING_BYTES / 2) as i32;
-                    let dims = ((2, splits as u32, (c * blk / 2) as u32), (128, 1, 1));
-                    if let Some(ref func) = k.dflash2_attn_partial_v31 {
+                    let dims = ((2, splits as u32, (c * blk.div_ceil(2)) as u32), (128, 1, 1));
+                    if k.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some() {
+                        launch_v34(
+                            k,
+                            V34_DFLASH2_ATTN_SLIDING_1X_QKT,
+                            dims,
+                            dl.stream,
+                            dl.use_pdl,
+                            &mut kernel_args![
+                                p_qkv, p_kr, p_vr, p_prefix, p_ctx_from, p_slots, p_o, p_po, p_pm,
+                                p_pl, ns, causal, blk_a, stride
+                            ],
+                        )?;
+                    } else if let Some(ref func) = k.dflash2_attn_partial_v31 {
                         // SAFETY: Kernel arguments match `dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120` (14 args).
                         unsafe {
                             let mut args = kernel_args![
@@ -34739,7 +35290,14 @@ mod cuda_engine {
                     splits,
                     b,
                 )?;
-                launch_v25_gemm_fp8(&dl, k, fp8, fl.o, (b_attn, b_h), b)?;
+                if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
+                    let o_mat = nv.layout.layers[l].o;
+                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, o_mat, (b_attn, b_h), b, o_mat.n)?;
+                } else if let Some(fp8) = d.fp8.as_ref() {
+                    launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].o, (b_attn, b_h), b)?;
+                } else {
+                    bail!("DFlash2 concurrent draft o-proj requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
+                }
                 match conv_rmsnorm {
                     Some(func) => launch_dflash2_conv_rmsnorm_rows(
                         &dl,
@@ -34756,9 +35314,65 @@ mod cuda_engine {
                 }
                 launch_v25_gemm_bf16(&dl, k, d.w(ly.mlp_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
                 launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.mlp_conv_base), b_conv), 0, b)?;
-                launch_v25_gemm_fp8(&dl, k, fp8, fl.gate_up, (b_conv, spec.blk_mlp_gu.device_ptr()), b)?;
-                launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
-                launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
+                if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
+                    let g_mat = nv.layout.layers[l].gate;
+                    let u_mat = nv.layout.layers[l].up;
+                    let d_mat = nv.layout.layers[l].down;
+                    let gu_ld = g_mat.n + u_mat.n;
+                    launch_v34_gemm_nvfp4_dflash2(
+                        &dl,
+                        k,
+                        nv,
+                        g_mat,
+                        (b_conv, spec.blk_mlp_gu.device_ptr()),
+                        b,
+                        gu_ld,
+                    )?;
+                    launch_v34_gemm_nvfp4_dflash2(
+                        &dl,
+                        k,
+                        nv,
+                        u_mat,
+                        (b_conv, spec.blk_mlp_gu.device_ptr() + (g_mat.n * 2) as u64),
+                        b,
+                        gu_ld,
+                    )?;
+                    launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
+                    launch_v34_gemm_nvfp4_dflash2(
+                        &dl,
+                        k,
+                        nv,
+                        d_mat,
+                        (spec.blk_mlp_mid.device_ptr(), b_h),
+                        b,
+                        d_mat.n,
+                    )?;
+                } else if let Some(fp8) = d.fp8.as_ref() {
+                    let fl = &fp8.layout.layers[l];
+                    if k.v34[V34_DFLASH2_GATE_UP_SWIGLU_FP8].is_some() {
+                        let mut pw = fp8.w(fl.gate_up);
+                        let mut ps = fp8.s(fl.gate_up);
+                        let mut px = b_conv;
+                        let mut pm = spec.blk_mlp_mid.device_ptr();
+                        let mut n_mid = (fl.gate_up.n / 2) as i32;
+                        let mut k_a = fl.gate_up.k as i32;
+                        let mut b_a = b as i32;
+                        launch_v34(
+                            k,
+                            V34_DFLASH2_GATE_UP_SWIGLU_FP8,
+                            (((n_mid as usize).div_ceil(32) as u32, b.div_ceil(32) as u32, 1), (128, 1, 1)),
+                            dl.stream,
+                            dl.use_pdl,
+                            &mut kernel_args![pw, ps, px, pm, n_mid, k_a, b_a],
+                        )?;
+                    } else {
+                        launch_v25_gemm_fp8(&dl, k, fp8, fl.gate_up, (b_conv, spec.blk_mlp_gu.device_ptr()), b)?;
+                        launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
+                    }
+                    launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
+                } else {
+                    bail!("DFlash2 concurrent draft MLP requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
+                }
                 match conv_rmsnorm {
                     Some(func) => {
                         // The next layer's input RMSNorm, or the final norm (no residual out).
@@ -35257,7 +35871,7 @@ mod cuda_engine {
             launch_v25(
                 k,
                 V25_GDN_REPLAY,
-                ((32, 16, (CONCURRENT_GDN_LAYERS * c) as u32), (128, 1, 1)),
+                ((32, 8, (CONCURRENT_GDN_LAYERS * c) as u32), (128, 1, 1)),
                 stream,
                 self.use_pdl,
                 &mut kernel_args![p_live, p_alt, p_rkv, p_rgb, p_num, stride, log, layers, c_a, k_a],
@@ -35335,9 +35949,9 @@ mod cuda_engine {
             let Some((dl, d)) = self.dflash2_engine_launch() else {
                 bail!("concurrent DFlash2 ingest needs DFlash2 and its V15 kernels");
             };
-            let Some(fp8) = d.fp8.as_ref() else {
-                bail!("concurrent DFlash2 ingest needs the FP8 DFlash2 linears");
-            };
+            if d.fp8.is_none() && d.nvfp4.is_none() {
+                bail!("concurrent DFlash2 ingest needs FP8 or NVFP4 DFlash2 linears");
+            }
             let k = &self.kernels;
             let stream = dl.stream;
             let pos: Vec<i32> = rows.iter().map(|r| r.ring_pos).collect();
@@ -35359,11 +35973,29 @@ mod cuda_engine {
             }
             let (b_h, b_norm, b_kv) =
                 (spec.blk_h.device_ptr(), spec.blk_norm.device_ptr(), spec.blk_qkv.device_ptr());
-            launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.fc, (compact, b_h), total)?;
+            if let Some(fp8) = d.fp8.as_ref() {
+                launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.fc, (compact, b_h), total)?;
+            } else {
+                launch_v25_gemm_bf16(
+                    &dl,
+                    k,
+                    d.w(d.layout.fc),
+                    (compact, b_h),
+                    (DFLASH2_HIDDEN, DFLASH2_TAP_ROW_ELEMS),
+                    total,
+                )?;
+            }
             launch_dflash2_rmsnorm(&dl, b_h, 0, d.w(d.layout.hidden_norm), b_norm, 0, total)?;
             let rings = spec.dflash2_rings.device_ptr();
             for l in 0..DFLASH2_NUM_LAYERS {
-                launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].kv(), (b_norm, b_kv), total)?;
+                if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
+                    let kv_mat = nv.layout.layers[l].kv();
+                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, kv_mat, (b_norm, b_kv), total, kv_mat.n)?;
+                } else if let Some(fp8) = d.fp8.as_ref() {
+                    launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].kv(), (b_norm, b_kv), total)?;
+                } else {
+                    bail!("DFlash2 concurrent ingest KV projection requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
+                }
                 launch_v25_qk_norm_rope(
                     &dl,
                     k,
@@ -52944,7 +53576,7 @@ mod tests {
 
     #[test]
     fn wave11b_v21_launch_geometry() {
-        assert_eq!(v21_hc_down_up_mix_launch(), ((128, 1, 1), (128, 1, 1)));
+        assert_eq!(v21_hc_down_up_mix_launch(), ((64, 1, 1), (128, 1, 1)));
         assert_eq!(V21_DFLASH2_SPLITKV_SPLITS, 16);
         // 2 KV heads x 16 splits x 4 row pairs = 128 blocks at the 8-token block.
         assert_eq!(
@@ -54989,6 +55621,7 @@ mod tests {
         names.extend(V26_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
         names.extend(V27_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
         names.extend(V28_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
+        names.extend(V34_KERNEL_ABI.iter().map(|(n, _)| n.to_string()));
         names.sort();
         names.dedup();
         names
@@ -58168,8 +58801,10 @@ mod tests {
     #[test]
     fn w7e_paged_verify_splits_follow_the_longest_slot() {
         assert_eq!(choose_paged_verify_splits(0, None), 1);
-        assert_eq!(choose_paged_verify_splits(4095, None), 1);
-        assert_eq!(choose_paged_verify_splits(4096, None), 4);
+        assert_eq!(choose_paged_verify_splits(2047, None), 1);
+        assert_eq!(choose_paged_verify_splits(2048, None), 2);
+        assert_eq!(choose_paged_verify_splits(6143, None), 2);
+        assert_eq!(choose_paged_verify_splits(6144, None), 4);
         assert_eq!(choose_paged_verify_splits(24_576, None), 4);
         // `QWEN4_PAGED_VERIFY_SPLITS` pins one of the split counts graphs are captured at.
         assert_eq!(choose_paged_verify_splits(24_576, Some("1")), 1);

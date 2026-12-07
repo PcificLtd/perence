@@ -288,10 +288,10 @@ extern "C" __global__ __launch_bounds__(128, 8) void dflash2_qk_norm_rope_multi_
     const float partner = s_y[d ^ 64];
 
     const int pair = d & 63;
-    const double inv_freq = exp(-(2.0 * (double)pair / 128.0) * log((double)rope_theta));
-    const double ang = (double)pos * inv_freq;
-    const double two_pi = 6.283185307179586476925286766559;
-    const float red = (float)(ang - rint(ang * (1.0 / two_pi)) * two_pi);
+    const float inv_freq = expf((-2.0f * (float)pair / 128.0f) * logf(rope_theta));
+    const float ang = (float)pos * inv_freq;
+    const float two_pi = 6.28318530717958647692f;
+    const float red = ang - rintf(ang * (1.0f / two_pi)) * two_pi;
     float s;
     float c;
     __sincosf(red, &s, &c);
@@ -340,8 +340,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int g = lane >> 2;
     const int t = lane & 3;
     const float scale = rsqrtf(128.0f);
-    if (kvh > 1 || block_size < 2 || (block_size & 1) != 0) return;
-    const int pairs_per_slot = block_size >> 1;
+    if (kvh > 1 || block_size < 1) return;
+    const int pairs_per_slot = (block_size + 1) >> 1;
     const int slot_idx = blockIdx.z / pairs_per_slot;
     const int tok_pair = blockIdx.z - slot_idx * pairs_per_slot;
 
@@ -353,6 +353,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int prefix = d_prefix_lens[slot_idx];
     const int qb0 = tok_pair * 2;
     const int qb1 = qb0 + 1;
+    const bool has_qb1 = (qb1 < block_size);
     const int min_ctx_start = max(0, prefix + qb0 - 2047);
     const int ctx_count = max(0, prefix - min_ctx_start);
     const int per = (ctx_count + num_splits - 1) / num_splits;
@@ -361,18 +362,18 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int n_ctx = max(0, k_end - k_beg);
     const int total = n_ctx + ((split == 0) ? block_size : 0);
     const int start0 = max(0, prefix + qb0 - 2047);
-    const int start1 = max(0, prefix + qb1 - 2047);
+    const int start1 = max(0, prefix + (has_qb1 ? qb1 : qb0) - 2047);
 
     // Q fragments of the 16 rows (row g: token qb0, row g + 8: token qb1; head 8 kvh + g).
     const __nv_bfloat16* q0 = qkv_slot + (size_t)qb0 * 2560 + (kvh * 8 + g) * 128 + 2 * t;
-    const __nv_bfloat16* q1 = q0 + 2560;
+    const __nv_bfloat16* q1 = has_qb1 ? (q0 + 2560) : q0;
     uint32_t qf[8][4];
     #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
         qf[ks][0] = lds_u32_bf16_v21_sm120(q0 + ks * 16);
-        qf[ks][1] = lds_u32_bf16_v21_sm120(q1 + ks * 16);
+        qf[ks][1] = has_qb1 ? lds_u32_bf16_v21_sm120(q1 + ks * 16) : 0u;
         qf[ks][2] = lds_u32_bf16_v21_sm120(q0 + ks * 16 + 8);
-        qf[ks][3] = lds_u32_bf16_v21_sm120(q1 + ks * 16 + 8);
+        qf[ks][3] = has_qb1 ? lds_u32_bf16_v21_sm120(q1 + ks * 16 + 8) : 0u;
     }
 
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
@@ -486,13 +487,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
         for (int nt = 0; nt < 4; ++nt) {
             const int d = warp * 32 + nt * 8 + 2 * t;
             *reinterpret_cast<float2*>(&partial_out[idx0 * 128 + d]) = make_float2(o[nt][0], o[nt][1]);
-            *reinterpret_cast<float2*>(&partial_out[idx1 * 128 + d]) = make_float2(o[nt][2], o[nt][3]);
+            if (has_qb1) {
+                *reinterpret_cast<float2*>(&partial_out[idx1 * 128 + d]) = make_float2(o[nt][2], o[nt][3]);
+            }
         }
         if (warp == 0 && t == 0) {
             partial_m[idx0] = m0;
             partial_l[idx0] = l0;
-            partial_m[idx1] = m1;
-            partial_l[idx1] = l1;
+            if (has_qb1) {
+                partial_m[idx1] = m1;
+                partial_l[idx1] = l1;
+            }
         }
     }
     if (num_splits == 1 && out != nullptr) {
@@ -502,7 +507,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
         for (int nt = 0; nt < 4; ++nt) {
             const int d = warp * 32 + nt * 8 + 2 * t;
             *reinterpret_cast<__nv_bfloat162*>(&out[r0 * 128 + d]) = __floats2bfloat162_rn(o[nt][0] * inv0, o[nt][1] * inv0);
-            *reinterpret_cast<__nv_bfloat162*>(&out[r1 * 128 + d]) = __floats2bfloat162_rn(o[nt][2] * inv1, o[nt][3] * inv1);
+            if (has_qb1) {
+                *reinterpret_cast<__nv_bfloat162*>(&out[r1 * 128 + d]) = __floats2bfloat162_rn(o[nt][2] * inv1, o[nt][3] * inv1);
+            }
         }
     }
     pdl_launch_dependents();
@@ -558,7 +565,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_
     int prev_tok = d_anchor_token[slot];
 
     for (int step = 0; step < num_steps; ++step) {
-        const __nv_bfloat16* pred = pred_codebook + (size_t)prev_tok * state_rank;
+        const int safe_prev = (prev_tok >= 0) ? prev_tok : 0;
+        const __nv_bfloat16* pred = pred_codebook + (size_t)safe_prev * state_rank;
         const __nv_bfloat16* proj = slot_proj + (size_t)step * state_rank;
         for (int r = tid; r < state_rank; r += 256) {
             s_a[r] = __bfloat162float(pred[r]) * __bfloat162float(proj[r]);
@@ -567,7 +575,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_
 
         const int32_t* cand = slot_cand + (size_t)step * cand_stride;
         for (int c = warp; c < top_k; c += 8) {
-            const __nv_bfloat16* succ = succ_codebook + (size_t)cand[c] * state_rank;
+            const int32_t cid = cand[c];
+            if (cid < 0) {
+                if (lane == 0) s_scores[c] = -3.402823466e38f;
+                continue;
+            }
+            const __nv_bfloat16* succ = succ_codebook + (size_t)cid * state_rank;
             float dot = 0.0f;
             for (int r = lane * 8; r < state_rank; r += 256) {
                 const uint4 wv = __ldg(reinterpret_cast<const uint4*>(succ + r));

@@ -521,7 +521,7 @@ fn tdd_qsa_sparse_attention_selects_top_2048_and_matches_unfused_softmax() {
 #[test]
 fn tdd_ptx_kernels_target_sm121_h2048_and_swizzle_is_bijection() {
     let specs = all_kernel_specs();
-    assert_eq!(specs.len(), 6);
+    assert_eq!(specs.len(), 3);
     for spec in specs {
         assert_eq!(spec.target_arch, "sm_121");
         assert_eq!(spec.hidden_size, 2048);

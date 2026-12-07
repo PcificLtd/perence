@@ -248,23 +248,19 @@ mod protocol {
     }
 
     fn default_cubin_path() -> PathBuf {
-        for cand in ["target/qwen4_sm120.cubin", "target/qwen4_sm121.cubin"] {
-            let local = PathBuf::from(cand);
-            if local.exists() {
-                return local;
-            }
+        let local = PathBuf::from("target/qwen4_sm120.cubin");
+        if local.exists() {
+            return local;
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            for name in ["qwen4_sm120.cubin", "qwen4_sm121.cubin"] {
-                let beside = dir.join(name);
-                if beside.exists() {
-                    return beside;
-                }
+            let beside = dir.join("qwen4_sm120.cubin");
+            if beside.exists() {
+                return beside;
             }
         }
-        PathBuf::from("target/qwen4_sm121.cubin")
+        PathBuf::from("target/qwen4_sm120.cubin")
     }
 
     pub fn usage() -> &'static str {
@@ -277,7 +273,7 @@ mod protocol {
            --served-model-name <NAME>          Model ID exposed by /v1/models (default: Qwen4-35B-A3B-NVFP4)\n\
            --model-dir <PATH>                  Checkpoint directory (env: MODEL_DIR)\n\
            --cache-image <PATH>                Pre-packed .q4bin image path (env: CACHE_IMAGE)\n\
-           --cubin <PATH>                      Path to qwen4_sm120.cubin / qwen4_sm121.cubin (env: CUBIN_PATH)\n\
+           --cubin <PATH>                      Path to qwen4_sm120.cubin (env: CUBIN_PATH)\n\
            --precision <MODE>                  nvfp4-dense | fp8-dense | stock (default: nvfp4-dense)\n\
            --load-mode <MODE>                  auto | direct | warm | network (env: LOAD_MODE; default: auto)\n\
            --kv-dtype <bf16|fp8>               KV cache dtype override (env: KV_DTYPE; default: hardware profile)\n\

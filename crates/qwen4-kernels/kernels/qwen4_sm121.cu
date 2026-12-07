@@ -61,7 +61,7 @@ extern "C" __global__ void f32_to_bf16_vec(
     if (i < total) dst[i] = __float2bfloat16(src[i]);
 }
 
-// Quantize F32 activation tensor [B, K] -> FP8 E4M3 [B, K] with a single per-tensor scale (for cuBLASLt FP8 TC!)
+// Quantize F32 activation tensor [B, K] -> FP8 E4M3 [B, K] with a single per-tensor scale (used by qwen4_tps_bench)
 extern "C" __global__ void f32_to_fp8_tensor(
     const float* __restrict__ src,
     uint8_t* __restrict__ dst,
@@ -427,16 +427,6 @@ extern "C" __global__ void gemv_nvfp4_b1(
     const float* __restrict__ X, float* __restrict__ Y, int N, int K
 ) { gemv_nvfp4_impl<1>(W_u8, W_scale, tensor_scale, X, Y, N, K, 1); }
 
-extern "C" __global__ void gemv_nvfp4_b8(
-    const uint8_t* __restrict__ W_u8, const uint8_t* __restrict__ W_scale, float tensor_scale,
-    const float* __restrict__ X, float* __restrict__ Y, int N, int K, int B
-) { gemv_nvfp4_impl<8>(W_u8, W_scale, tensor_scale, X, Y, N, K, B); }
-
-extern "C" __global__ void gemv_nvfp4_b16(
-    const uint8_t* __restrict__ W_u8, const uint8_t* __restrict__ W_scale, float tensor_scale,
-    const float* __restrict__ X, float* __restrict__ Y, int N, int K, int B
-) { gemv_nvfp4_impl<16>(W_u8, W_scale, tensor_scale, X, Y, N, K, B); }
-
 extern "C" __global__ void gemv_nvfp4_b1_small_n(
     const uint8_t* __restrict__ W_u8, const uint8_t* __restrict__ W_scale, float tensor_scale,
     const float* __restrict__ X, float* __restrict__ Y, int N, int K
@@ -509,8 +499,8 @@ extern "C" __global__ void grouped_gemma_rmsnorm_8192(
     const int b = blockIdx.x;
     const int s = blockIdx.y;
     if (b >= B) return;
-    const int base = b * 8192 + s * 2048;
-    const int w_base = s * 2048;
+    const size_t base = (size_t)b * 8192 + (size_t)s * 2048;
+    const size_t w_base = (size_t)s * 2048;
 
     float local_sq = 0.0f;
     for (int i = threadIdx.x; i < 2048; i += 256) {
@@ -547,14 +537,14 @@ extern "C" __global__ void hc_mix_reduce_4x2048(
     const int b = blockIdx.x;
     const int col = blockIdx.y * 256 + threadIdx.x;
     if (b >= B || col >= 2048) return;
-    const int base = b * 8192;
+    const size_t base = (size_t)b * 8192;
     float acc = 0.0f;
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
-        int idx = base + s * 2048 + col;
+        const size_t idx = base + (size_t)s * 2048 + col;
         acc = fmaf(sigmoid_f(up_logits[idx]), normed[idx], acc);
     }
-    out[b * 2048 + col] = acc * 0.25f;
+    out[(size_t)b * 2048 + col] = acc * 0.25f;
 }
 
 extern "C" __global__ void hc_combine_4x2048(
@@ -564,12 +554,12 @@ extern "C" __global__ void hc_combine_4x2048(
     const int b = blockIdx.x;
     const int col = blockIdx.y * 256 + threadIdx.x;
     if (b >= B || col >= 2048) return;
-    const float bo = block_out[b * 2048 + col];
-    const int base = b * 8192;
+    const float bo = block_out[(size_t)b * 2048 + col];
+    const size_t base = (size_t)b * 8192;
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
-        float w = 2.0f * sigmoid_f(inject_logits[b * 4 + s] * 0.25f);
-        residual[base + s * 2048 + col] = fmaf(bo, w, residual[base + s * 2048 + col]);
+        float w = 2.0f * sigmoid_f(inject_logits[(size_t)b * 4 + s] * 0.25f);
+        residual[base + (size_t)s * 2048 + col] = fmaf(bo, w, residual[base + (size_t)s * 2048 + col]);
     }
 }
 
@@ -681,7 +671,14 @@ extern "C" __global__ void fused_linear_attn_smem_d128(
 
 // ============================================================================
 // 6. 8-WARP VECTORIZED 128-BIT FLASHDECODING FULL ATTENTION (256 threads/head!)
-//    Splits KV sequence across 8 warps + 128-bit coalesced uint4 KV loads (3.34ms -> ~0.2ms!)
+//    P1 #18 fixes:
+//      1. Eliminates cross-CTA race on k_cache[pos]/v_cache[pos] (and in-batch
+//         kt=0..t when B>1): historical kp < start_pos reads read-only k_cache/
+//         v_cache, while in-batch kt = 0..=t computes K-norm + RoPE into SMEM
+//         in every CTA and reads v_in directly; only leader CTA (qh & 7) == 0
+//         at kt == t persists k_cache[pos]/v_cache[pos] for future launches.
+//      2. Removes hardcoded 2048 window cap (attends over full causal 0..=pos).
+//      3. Bank-conflict-free s_wo[8][264], exact FP32 RoPE, guarded exp_old.
 // ============================================================================
 extern "C" __global__ void fused_full_attn_decode_d256(
     const float* __restrict__ q_and_gate,
@@ -697,7 +694,8 @@ extern "C" __global__ void fused_full_attn_decode_d256(
 ) {
     const int qh = blockIdx.x;
     const int t = blockIdx.y;
-    const int tid = threadIdx.x; // 0..255
+    if (t >= B) return;
+    const int tid = threadIdx.x;  // 0..255
     const int warp_id = tid >> 5; // 0..7
     const int lane = tid & 31;    // 0..31
     const int kvh = qh >> 3;
@@ -708,90 +706,63 @@ extern "C" __global__ void fused_full_attn_decode_d256(
     __shared__ float s_red[8];
     __shared__ float s_wm[8];
     __shared__ float s_wl[8];
-    __shared__ float s_wo[8][256];
+    __shared__ float s_wo[8][264];
 
-    // Step 1: Parallel Q-norm + partial RoPE (all 256 threads cooperate!)
-    float qr = q_and_gate[(size_t)t * 8192 + qh * 512 + tid];
-    float g_val = q_and_gate[(size_t)t * 8192 + qh * 512 + 256 + tid];
-    float qsq_w = warp_reduce_sum(qr * qr);
+    // Step 1: Parallel Q-norm + exact FP32 partial RoPE (all 256 threads cooperate)
+    const float qr = q_and_gate[(size_t)t * 8192 + qh * 512 + tid];
+    const float g_val = q_and_gate[(size_t)t * 8192 + qh * 512 + 256 + tid];
+    const float qsq_w = warp_reduce_sum(qr * qr);
     if (lane == 0) s_red[warp_id] = qsq_w;
     __syncthreads();
     if (tid < 32) {
-        float tot = warp_reduce_sum((tid < 8) ? s_red[tid] : 0.0f);
+        const float tot = warp_reduce_sum((tid < 8) ? s_red[tid] : 0.0f);
         if (tid == 0) s_red[0] = rsqrtf(tot / 256.0f + 1e-6f) * rsqrtf(256.0f);
     }
     __syncthreads();
     s_q[tid] = qr * s_red[0] * (1.0f + __bfloat162float(q_norm_w[tid]));
     __syncthreads();
     if (tid < 32) {
-        float inv_freq = __powf(10000000.0f, -2.0f * (float)tid / 64.0f);
-        float angle = (float)pos * inv_freq;
-        float c = __cosf(angle), s = __sinf(angle);
-        float q0 = s_q[tid], q1 = s_q[tid + 32];
+        const float inv_freq = powf(10000000.0f, -2.0f * (float)tid / 64.0f);
+        const float angle = (float)pos * inv_freq;
+        const float c = cosf(angle), s = sinf(angle);
+        const float q0 = s_q[tid], q1 = s_q[tid + 32];
         s_q[tid] = q0 * c - q1 * s;
         s_q[tid + 32] = q0 * s + q1 * c;
     }
-
-    // Step 2: K-norm + partial RoPE + write KV cache (only leader head of GQA group)
-    if ((qh & 7) == 0) {
-        float kr = k_in[(size_t)t * 512 + kvh * 256 + tid];
-        float ksq_w = warp_reduce_sum(kr * kr);
-        if (lane == 0) s_red[warp_id] = ksq_w;
-        __syncthreads();
-        if (tid < 32) {
-            float tot = warp_reduce_sum((tid < 8) ? s_red[tid] : 0.0f);
-            if (tid == 0) s_red[0] = rsqrtf(tot / 256.0f + 1e-6f);
-        }
-        __syncthreads();
-        s_k[tid] = kr * s_red[0] * (1.0f + __bfloat162float(k_norm_w[tid]));
-        __syncthreads();
-        if (tid < 32) {
-            float inv_freq = __powf(10000000.0f, -2.0f * (float)tid / 64.0f);
-            float angle = (float)pos * inv_freq;
-            float c = __cosf(angle), s = __sinf(angle);
-            float k0 = s_k[tid], k1 = s_k[tid + 32];
-            s_k[tid] = k0 * c - k1 * s;
-            s_k[tid + 32] = k0 * s + k1 * c;
-        }
-        __syncthreads();
-        k_cache[(size_t)pos * 512 + kvh * 256 + tid] = __float2bfloat16(s_k[tid]);
-        v_cache[(size_t)pos * 512 + kvh * 256 + tid] = __float2bfloat16(v_in[(size_t)t * 512 + kvh * 256 + tid]);
-    }
     __syncthreads();
 
-    // Step 3: All 8 warps split KV sequence in stride-8, each lane loads contiguous 8 BF16s (128-bit uint4!)
-    const int d_base = lane << 3; // 0, 8, 16, ..., 248 (contiguous 8 dims per lane!)
+    // Step 2: Historical full-context KV cache scan [0, start_pos) (read-only, race-free, no 2048 cap)
+    const int d_base = lane << 3; // 0, 8, 16, ..., 248
     const float4 q0 = *reinterpret_cast<const float4*>(s_q + d_base);
     const float4 q1 = *reinterpret_cast<const float4*>(s_q + d_base + 4);
 
-    const int window_start = (pos + 1 > 2048) ? (pos + 1 - 2048) : 0;
     float m_max = -1e30f;
     float l_sum = 0.0f;
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
-    for (int kp = window_start + warp_id; kp <= pos; kp += 8) {
+    for (int kp = warp_id; kp < start_pos; kp += 8) {
         const uint4 kraw = *reinterpret_cast<const uint4*>(k_cache + (size_t)kp * 512 + kvh * 256 + d_base);
         const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kraw);
-        float2 k0 = __bfloat1622float2(kb[0]);
-        float2 k1 = __bfloat1622float2(kb[1]);
-        float2 k2 = __bfloat1622float2(kb[2]);
-        float2 k3 = __bfloat1622float2(kb[3]);
+        const float2 k0 = __bfloat1622float2(kb[0]);
+        const float2 k1 = __bfloat1622float2(kb[1]);
+        const float2 k2 = __bfloat1622float2(kb[2]);
+        const float2 k3 = __bfloat1622float2(kb[3]);
 
         float dot = fmaf(q0.x, k0.x, fmaf(q0.y, k0.y, fmaf(q0.z, k1.x, q0.w * k1.y)));
         dot = fmaf(q1.x, k2.x, fmaf(q1.y, k2.y, fmaf(q1.z, k3.x, fmaf(q1.w, k3.y, dot))));
-        float score = __shfl_sync(0xffffffffu, warp_reduce_sum(dot), 0);
+        const float score = __shfl_sync(0xffffffffu, warp_reduce_sum(dot), 0);
 
-        float new_max = fmaxf(m_max, score);
-        float exp_old = __expf(m_max - new_max);
-        float exp_cur = __expf(score - new_max);
+        const float new_max = fmaxf(m_max, score);
+        const float exp_old = (l_sum > 0.0f) ? __expf(m_max - new_max) : 0.0f;
+        const float exp_cur = __expf(score - new_max);
 
         const uint4 vraw = *reinterpret_cast<const uint4*>(v_cache + (size_t)kp * 512 + kvh * 256 + d_base);
         const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vraw);
-        float2 v0 = __bfloat1622float2(vb[0]);
-        float2 v1 = __bfloat1622float2(vb[1]);
-        float2 v2 = __bfloat1622float2(vb[2]);
-        float2 v3 = __bfloat1622float2(vb[3]);
+        const float2 v0 = __bfloat1622float2(vb[0]);
+        const float2 v1 = __bfloat1622float2(vb[1]);
+        const float2 v2 = __bfloat1622float2(vb[2]);
+        const float2 v3 = __bfloat1622float2(vb[3]);
 
         o0 = fmaf(exp_cur, v0.x, o0 * exp_old);
         o1 = fmaf(exp_cur, v0.y, o1 * exp_old);
@@ -804,6 +775,75 @@ extern "C" __global__ void fused_full_attn_decode_d256(
 
         l_sum = l_sum * exp_old + exp_cur;
         m_max = new_max;
+    }
+
+    // Step 3: In-batch causal positions kt = 0..=t (kp = start_pos + kt) computed in-CTA
+    // from read-only k_in/v_in (zero cross-CTA race); only leader CTA writes KV cache at kt == t.
+    for (int kt = 0; kt <= t; ++kt) {
+        const int kp = start_pos + kt;
+        const float kr = k_in[(size_t)kt * 512 + kvh * 256 + tid];
+        const float ksq_w = warp_reduce_sum(kr * kr);
+        if (lane == 0) s_red[warp_id] = ksq_w;
+        __syncthreads();
+        if (tid < 32) {
+            const float tot = warp_reduce_sum((tid < 8) ? s_red[tid] : 0.0f);
+            if (tid == 0) s_red[0] = rsqrtf(tot / 256.0f + 1e-6f);
+        }
+        __syncthreads();
+        s_k[tid] = kr * s_red[0] * (1.0f + __bfloat162float(k_norm_w[tid]));
+        __syncthreads();
+        if (tid < 32) {
+            const float inv_freq = powf(10000000.0f, -2.0f * (float)tid / 64.0f);
+            const float angle = (float)kp * inv_freq;
+            const float c = cosf(angle), s = sinf(angle);
+            const float k0_r = s_k[tid], k1_r = s_k[tid + 32];
+            s_k[tid] = k0_r * c - k1_r * s;
+            s_k[tid + 32] = k0_r * s + k1_r * c;
+        }
+        __syncthreads();
+
+        const __nv_bfloat16 k_bf = __float2bfloat16(s_k[tid]);
+        s_k[tid] = __bfloat162float(k_bf);
+        if (kt == t && (qh & 7) == 0) {
+            k_cache[(size_t)kp * 512 + kvh * 256 + tid] = k_bf;
+            v_cache[(size_t)kp * 512 + kvh * 256 + tid] = __float2bfloat16(v_in[(size_t)kt * 512 + kvh * 256 + tid]);
+        }
+        __syncthreads();
+
+        if (warp_id == (kt & 7)) {
+            const float4 k_lo = *reinterpret_cast<const float4*>(s_k + d_base);
+            const float4 k_hi = *reinterpret_cast<const float4*>(s_k + d_base + 4);
+            float dot = fmaf(q0.x, k_lo.x, fmaf(q0.y, k_lo.y, fmaf(q0.z, k_lo.z, q0.w * k_lo.w)));
+            dot = fmaf(q1.x, k_hi.x, fmaf(q1.y, k_hi.y, fmaf(q1.z, k_hi.z, fmaf(q1.w, k_hi.w, dot))));
+            const float score = __shfl_sync(0xffffffffu, warp_reduce_sum(dot), 0);
+
+            const float new_max = fmaxf(m_max, score);
+            const float exp_old = (l_sum > 0.0f) ? __expf(m_max - new_max) : 0.0f;
+            const float exp_cur = __expf(score - new_max);
+
+            const float* v_row = v_in + (size_t)kt * 512 + kvh * 256 + d_base;
+            const float vv0 = __bfloat162float(__float2bfloat16(v_row[0]));
+            const float vv1 = __bfloat162float(__float2bfloat16(v_row[1]));
+            const float vv2 = __bfloat162float(__float2bfloat16(v_row[2]));
+            const float vv3 = __bfloat162float(__float2bfloat16(v_row[3]));
+            const float vv4 = __bfloat162float(__float2bfloat16(v_row[4]));
+            const float vv5 = __bfloat162float(__float2bfloat16(v_row[5]));
+            const float vv6 = __bfloat162float(__float2bfloat16(v_row[6]));
+            const float vv7 = __bfloat162float(__float2bfloat16(v_row[7]));
+
+            o0 = fmaf(exp_cur, vv0, o0 * exp_old);
+            o1 = fmaf(exp_cur, vv1, o1 * exp_old);
+            o2 = fmaf(exp_cur, vv2, o2 * exp_old);
+            o3 = fmaf(exp_cur, vv3, o3 * exp_old);
+            o4 = fmaf(exp_cur, vv4, o4 * exp_old);
+            o5 = fmaf(exp_cur, vv5, o5 * exp_old);
+            o6 = fmaf(exp_cur, vv6, o6 * exp_old);
+            o7 = fmaf(exp_cur, vv7, o7 * exp_old);
+
+            l_sum = l_sum * exp_old + exp_cur;
+            m_max = new_max;
+        }
+        __syncthreads();
     }
 
     if (lane == 0) {
@@ -820,7 +860,7 @@ extern "C" __global__ void fused_full_attn_decode_d256(
     s_wo[warp_id][d_base + 7] = o7;
     __syncthreads();
 
-    // Step 4: Merge the 8 partial online-softmax states across all 256 threads!
+    // Step 4: Merge the 8 partial online-softmax states across all 256 threads
     float g_max = -1e30f;
     #pragma unroll
     for (int w = 0; w < 8; ++w) g_max = fmaxf(g_max, s_wm[w]);
@@ -828,7 +868,7 @@ extern "C" __global__ void fused_full_attn_decode_d256(
     float g_o = 0.0f;
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
-        float scale_w = (s_wl[w] > 0.0f) ? __expf(s_wm[w] - g_max) : 0.0f;
+        const float scale_w = (s_wl[w] > 0.0f) ? __expf(s_wm[w] - g_max) : 0.0f;
         g_l = fmaf(s_wl[w], scale_w, g_l);
         g_o = fmaf(s_wo[w][tid], scale_w, g_o);
     }
@@ -1472,56 +1512,6 @@ extern "C" __global__ void hc_inject_splitk32_bf16(
     float sum = warp_reduce_sum(acc);
     if (lane == 0) {
         partials[((size_t)b * 4 + s) * 32 + split] = sum;
-    }
-}
-
-// Grid: (16, 4, B), Block: (32, 1, 1) — 64*B blocks, 2 splits/warp (16 lanes/split), 0 SMEM, 0 atomics!
-// partials layout: [B, 4, 32] f32 (128*B floats).
-extern "C" __global__ void hc_inject_splitk32_fp8(
-    const uint8_t* __restrict__ W_inj_fp8,
-    const float* __restrict__ row_scale,
-    const float* __restrict__ normed,
-    float* __restrict__ partials,
-    int B
-) {
-    const int s = blockIdx.y; // 0..3
-    const int b = blockIdx.z; // 0..B-1
-    if (b >= B) return;
-
-    const int lane = threadIdx.x;
-    const int half = lane >> 4;   // 0..1
-    const int hlane = lane & 15;  // 0..15
-    const int split = blockIdx.x * 2 + half; // 0..31
-    const int vec_idx = split * 16 + hlane;  // 0..511 (512 * 16 = 8192)
-
-    const uint4 raw = ld_cs_u4(reinterpret_cast<const uint4*>(W_inj_fp8 + (size_t)s * 8192) + vec_idx);
-    const uint16_t* pairs = reinterpret_cast<const uint16_t*>(&raw);
-    const float* xb = normed + (size_t)b * 8192 + (vec_idx << 4);
-    const float4 x0 = *reinterpret_cast<const float4*>(xb);
-    const float4 x1 = *reinterpret_cast<const float4*>(xb + 4);
-    const float4 x2 = *reinterpret_cast<const float4*>(xb + 8);
-    const float4 x3 = *reinterpret_cast<const float4*>(xb + 12);
-
-    float2 w0 = fp8x2_to_f2(pairs[0]);
-    float2 w1 = fp8x2_to_f2(pairs[1]);
-    float2 w2 = fp8x2_to_f2(pairs[2]);
-    float2 w3 = fp8x2_to_f2(pairs[3]);
-    float acc = fmaf(w0.x, x0.x, fmaf(w0.y, x0.y, fmaf(w1.x, x0.z, w1.y * x0.w)));
-    acc = fmaf(w2.x, x1.x, fmaf(w2.y, x1.y, fmaf(w3.x, x1.z, fmaf(w3.y, x1.w, acc))));
-
-    float2 w4 = fp8x2_to_f2(pairs[4]);
-    float2 w5 = fp8x2_to_f2(pairs[5]);
-    float2 w6 = fp8x2_to_f2(pairs[6]);
-    float2 w7 = fp8x2_to_f2(pairs[7]);
-    acc = fmaf(w4.x, x2.x, fmaf(w4.y, x2.y, fmaf(w5.x, x2.z, fmaf(w5.y, x2.w, acc))));
-    acc = fmaf(w6.x, x3.x, fmaf(w6.y, x3.y, fmaf(w7.x, x3.z, fmaf(w7.y, x3.w, acc))));
-
-    acc += __shfl_down_sync(0xffffffffu, acc, 8);
-    acc += __shfl_down_sync(0xffffffffu, acc, 4);
-    acc += __shfl_down_sync(0xffffffffu, acc, 2);
-    acc += __shfl_down_sync(0xffffffffu, acc, 1);
-    if (hlane == 0) {
-        partials[((size_t)b * 4 + s) * 32 + split] = acc * row_scale[s];
     }
 }
 
@@ -2191,17 +2181,16 @@ extern "C" __global__ void mtp_broadcast_add_4x2048(
     }
 }
 
-// Exact Layer-1 SSD Engram / PLE 4-stream Q/K-gated causal depthwise conv1d residual injection.
-// Grid: (4, 1, 1) (1 block per stream s=0..3, sequential over t=0..B-1), Block: (256, 1, 1).
+// Legacy PLE Engram layer-1 kernel retained for examples/qwen4_tps_bench.rs.
 extern "C" __global__ void fused_ple_engram_layer1_4x2048(
-    float* __restrict__ hc_streams,               // [B, 8192] f32 (in-place residual add)
-    const float* __restrict__ ple_k,              // [B, 8192] f32
-    const float* __restrict__ ple_v,              // [B, 2048] f32
-    const __nv_bfloat16* __restrict__ norm_q_w,   // [8192] bf16
-    const __nv_bfloat16* __restrict__ norm_k_w,   // [8192] bf16
-    const __nv_bfloat16* __restrict__ norm_conv_w,// [8192] bf16
-    const __nv_bfloat16* __restrict__ conv1d_w,   // [8192, 4] bf16 (causal depthwise k=4)
-    float* __restrict__ conv_state,               // [8192, 3] f32 (rolling last 3 gated_v tokens)
+    float* __restrict__ hc_streams,
+    const float* __restrict__ ple_k,
+    const float* __restrict__ ple_v,
+    const __nv_bfloat16* __restrict__ norm_q_w,
+    const __nv_bfloat16* __restrict__ norm_k_w,
+    const __nv_bfloat16* __restrict__ norm_conv_w,
+    const __nv_bfloat16* __restrict__ conv1d_w,
+    float* __restrict__ conv_state,
     float eps,
     int B
 ) {
@@ -2216,7 +2205,6 @@ extern "C" __global__ void fused_ple_engram_layer1_4x2048(
     __shared__ float s_red[2][8];
     __shared__ float s_scalar[2];
 
-    // Load rolling conv_state [8192, 3] into registers once before the token loop.
     float st0[8], st1[8], st2[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -2232,7 +2220,6 @@ extern "C" __global__ void fused_ple_engram_layer1_4x2048(
         const size_t t_stream_base = (size_t)t * 8192 + s_base;
         const size_t t_v_base = (size_t)t * 2048;
 
-        // 1-2. Load q and k, compute 2048-dim RMSNorm denominators in a single pair of reductions.
         float q[8], k[8];
         float q_sq = 0.0f;
         float k_sq = 0.0f;
@@ -2266,7 +2253,6 @@ extern "C" __global__ void fused_ple_engram_layer1_4x2048(
         const float inv_q = s_scalar[0];
         const float inv_k = s_scalar[1];
 
-        // 3. Apply GemmaRMSNorm weights to q & k and compute scaled dot-product gate.
         float local_dot = 0.0f;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -2286,7 +2272,6 @@ extern "C" __global__ void fused_ple_engram_layer1_4x2048(
         __syncthreads();
         const float gate = s_scalar[0];
 
-        // 4-5. Gate ple_v, run causal depthwise conv1d (k=4), shift rolling state, accumulate c^2.
         float c[8];
         float c_sq = 0.0f;
         #pragma unroll
@@ -2306,7 +2291,6 @@ extern "C" __global__ void fused_ple_engram_layer1_4x2048(
             c_sq = fmaf(cv, cv, c_sq);
         }
 
-        // 6. GemmaRMSNorm on conv output -> SiLU -> in-place residual add into hc_streams.
         float c_ws = warp_reduce_sum(c_sq);
         if (lane == 0) s_red[0][warp_id] = c_ws;
         __syncthreads();
@@ -2326,7 +2310,6 @@ extern "C" __global__ void fused_ple_engram_layer1_4x2048(
         }
     }
 
-    // Store updated rolling conv_state [8192, 3] back to global memory once.
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const size_t st_off = (size_t)(s_base + tid + j * 256) * 3;
@@ -2528,7 +2511,7 @@ extern "C" __global__ void full_attn_flash_d256(
 
     __shared__ float s_wm[8];
     __shared__ float s_wl[8];
-    __shared__ float s_wo[8][256];
+    __shared__ float s_wo[8][264];
 
     const int d_base = lane << 3; // 0, 8, 16, ..., 248
     const float* q_head = q_rot + (size_t)t * 4096 + qh * 256 + d_base;
@@ -2580,14 +2563,15 @@ extern "C" __global__ void full_attn_flash_d256(
         s_wm[warp_id] = m_max;
         s_wl[warp_id] = l_sum;
     }
-    s_wo[warp_id][d_base]     = o0;
-    s_wo[warp_id][d_base + 1] = o1;
-    s_wo[warp_id][d_base + 2] = o2;
-    s_wo[warp_id][d_base + 3] = o3;
-    s_wo[warp_id][d_base + 4] = o4;
-    s_wo[warp_id][d_base + 5] = o5;
-    s_wo[warp_id][d_base + 6] = o6;
-    s_wo[warp_id][d_base + 7] = o7;
+    const int wo_base = d_base + (d_base >> 5);
+    s_wo[warp_id][wo_base]     = o0;
+    s_wo[warp_id][wo_base + 1] = o1;
+    s_wo[warp_id][wo_base + 2] = o2;
+    s_wo[warp_id][wo_base + 3] = o3;
+    s_wo[warp_id][wo_base + 4] = o4;
+    s_wo[warp_id][wo_base + 5] = o5;
+    s_wo[warp_id][wo_base + 6] = o6;
+    s_wo[warp_id][wo_base + 7] = o7;
     __syncthreads();
 
     float g_max = -1e30f;
@@ -2599,7 +2583,7 @@ extern "C" __global__ void full_attn_flash_d256(
     for (int w = 0; w < 8; ++w) {
         const float scale_w = (s_wl[w] > 0.0f) ? __expf(s_wm[w] - g_max) : 0.0f;
         g_l = fmaf(s_wl[w], scale_w, g_l);
-        g_o = fmaf(s_wo[w][tid], scale_w, g_o);
+        g_o = fmaf(s_wo[w][tid + (tid >> 5)], scale_w, g_o);
     }
     const size_t out_idx = (size_t)t * 4096 + qh * 256 + tid;
     out[out_idx] = (g_o / fmaxf(g_l, 1e-6f)) * sigmoid_f(gate_in[out_idx]);
@@ -3040,7 +3024,7 @@ extern "C" __global__ void vit_2d_rope_attn_f32(
         for (int w = 0; w < 4; ++w) {
             const float scale_w = (s_wl[w] > 0.0f) ? __expf(s_wm[w] - g_max) : 0.0f;
             g_l = fmaf(s_wl[w], scale_w, g_l);
-            g_o = fmaf(s_wo[w][tid], scale_w, g_o);
+            g_o = fmaf(s_wo[w][tid + (tid >> 5)], scale_w, g_o);
         }
         attn_out[(size_t)q_tok * 1152 + h * 72 + tid] = g_o / fmaxf(g_l, 1e-6f);
     }

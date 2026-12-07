@@ -9140,8 +9140,10 @@ pub(crate) enum SpecGraphAction {
 }
 
 /// Bounded per-pool cache of captured speculative round graphs: a shape's first round runs
-/// eagerly (warming its `cuBLASLt` plans), its second captures, later ones replay. A failed
-/// capture keeps the shape eager. Past [`CONCURRENT_SPEC_GRAPH_CACHE_MAX`] shapes the least
+/// eagerly (warming its `cuBLASLt` plans), its next round without a grammar mask captures, later
+/// ones replay. A grammar round cannot record stage 2 (its mask changes every round), so it
+/// replays a captured shape around an eager stage 2 and runs an uncaptured one eagerly, leaving
+/// the capture to the next unmasked round. A failed recording keeps the shape eager. Past [`CONCURRENT_SPEC_GRAPH_CACHE_MAX`] shapes the least
 /// recently used entry is dropped (which destroys its graphs).
 #[cfg(any(feature = "cuda", test))]
 pub(crate) struct SpecGraphCache<G> {
@@ -9171,6 +9173,7 @@ impl<G> SpecGraphCache<G> {
         enabled: bool,
         cuda_graphs: bool,
         profiling_layers: bool,
+        masked_round: bool,
     ) -> SpecGraphAction {
         let warm_seen = !self.warm.insert(key);
         if !should_use_concurrent_spec_graph(enabled, cuda_graphs, profiling_layers, warm_seen)
@@ -9184,6 +9187,7 @@ impl<G> SpecGraphCache<G> {
                 entry.2 = self.tick;
                 SpecGraphAction::Replay
             }
+            None if masked_round => SpecGraphAction::Eager,
             None => SpecGraphAction::Capture,
         }
     }
@@ -32839,7 +32843,7 @@ mod cuda_engine {
         fn launch_spec_draft_graphed(&mut self, spec: &mut ConcurrentSpecPool, c: usize) -> Result<()> {
             let key = concurrent_spec_graph_key(c, CONCURRENT_SPEC_K, false, false, 1);
             let enabled = self.concurrent_spec_graphs_env && self.wave3c.v29.dflash2_dynlen;
-            match spec.draft_graphs.action(key, enabled, self.use_cuda_graphs, false) {
+            match spec.draft_graphs.action(key, enabled, self.use_cuda_graphs, false, false) {
                 SpecGraphAction::Replay => match spec.draft_graphs.get(key) {
                     Some(graph) => {
                         graph.launch_on(&self.backend)?;
@@ -34017,6 +34021,7 @@ mod cuda_engine {
             // kernel is loaded and the partials fit the drafter's split-KV buffers.
             let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0) + k;
             let want_splits = choose_paged_verify_splits(max_kv_len, self.wave3c.paged_verify_splits_env.as_deref());
+            let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
             let (action, graph_key) = {
                 let Some(spec) = pool.spec.as_mut() else {
                     bail!("concurrent speculative step without a speculative pool");
@@ -34040,13 +34045,13 @@ mod cuda_engine {
                     self.concurrent_spec_graphs_env,
                     self.use_cuda_graphs,
                     self.verify_layer_prof.is_some(),
+                    has_active_grammar,
                 );
                 (action, graph_key)
             };
             let side_stream = self.spec_engram_overlap.as_ref().map(|(s, _)| s.raw());
             let mut captured: Vec<CapturedGraph> = Vec::with_capacity(CONCURRENT_SPEC_GRAPH_STAGES);
             let mut capture_ok = action == SpecGraphAction::Capture;
-            let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
             let mut verify_grammar_mask: Option<(u64, usize)> = None;
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
@@ -34125,10 +34130,10 @@ mod cuda_engine {
                             bail!("concurrent speculative step without a speculative pool");
                         };
                         // Stage 2 with an active grammar runs eagerly with the fresh device bitmask
-                        // while Stages 0, 1, and 3 keep replaying their captured CUDA graphs.
+                        // while Stages 0, 1, and 3 replay their captured CUDA graphs. A masked
+                        // round never captures (`SpecGraphCache::action`).
                         if g == 2 && verify_grammar_mask.is_some() {
                             self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
-                            capture_ok = false;
                             continue;
                         }
                         let replay = match action {
@@ -53448,16 +53453,16 @@ mod tests {
     fn agent4a3_spec_graph_cache_warms_then_captures_then_replays_and_stays_bounded() {
         let mut cache: SpecGraphCache<u32> = SpecGraphCache::default();
         let key = concurrent_spec_graph_key(8, 8, true, false, 1);
-        let on = |cache: &mut SpecGraphCache<u32>, key| cache.action(key, true, true, false);
+        let on = |cache: &mut SpecGraphCache<u32>, key| cache.action(key, true, true, false, false);
         assert_eq!(on(&mut cache, key), SpecGraphAction::Eager, "1st round warms plans eagerly");
         assert_eq!(on(&mut cache, key), SpecGraphAction::Capture, "2nd round captures");
         cache.insert(key, 7);
         assert_eq!(on(&mut cache, key), SpecGraphAction::Replay);
         assert_eq!(cache.get(key), Some(&7));
         // Profiling and disabled rounds bypass a captured graph.
-        assert_eq!(cache.action(key, true, true, true), SpecGraphAction::Eager);
-        assert_eq!(cache.action(key, false, true, false), SpecGraphAction::Eager);
-        assert_eq!(cache.action(key, true, false, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, true, true, true, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, false, true, false, false), SpecGraphAction::Eager);
+        assert_eq!(cache.action(key, true, false, false, false), SpecGraphAction::Eager);
         // A failed capture keeps that key eager for good.
         let bad = concurrent_spec_graph_key(16, 12, true, false, 1);
         assert_eq!(on(&mut cache, bad), SpecGraphAction::Eager);
@@ -53476,6 +53481,50 @@ mod tests {
         assert_eq!(cache.len(), CONCURRENT_SPEC_GRAPH_CACHE_MAX);
         assert_eq!(cache.get(key), Some(&7), "hot key survives");
         assert_eq!(cache.get(concurrent_spec_graph_key(2, 12, false, false, 1)), None, "LRU evicted");
+    }
+
+    #[test]
+    fn area2_masked_capture_remains_retryable() {
+        let mut cache = SpecGraphCache::<()>::default();
+        let key = concurrent_spec_graph_key(16, 4, true, true, 1);
+        let pick = |cache: &mut SpecGraphCache<()>, masked| cache.action(key, true, true, false, masked);
+        assert_eq!(pick(&mut cache, false), SpecGraphAction::Eager, "first sighting warms plans");
+        // A grammar round cannot record stage 2 (its mask changes every round), so it runs the
+        // uncaptured shape eagerly and leaves the capture to the next unmasked round.
+        assert_eq!(pick(&mut cache, true), SpecGraphAction::Eager);
+        assert_eq!(pick(&mut cache, true), SpecGraphAction::Eager);
+        assert_eq!(pick(&mut cache, false), SpecGraphAction::Capture);
+        cache.insert(key, ());
+        // Once captured, a grammar round still replays stages 0, 1 and 3.
+        assert_eq!(pick(&mut cache, true), SpecGraphAction::Replay);
+        assert_eq!(pick(&mut cache, false), SpecGraphAction::Replay);
+        // A real recording error still keeps the shape eager.
+        cache.mark_failed(key);
+        assert_eq!(pick(&mut cache, false), SpecGraphAction::Eager);
+    }
+
+    #[test]
+    fn area4_masked_round_does_not_consume_a_cold_graph_capture() {
+        let mut cache = SpecGraphCache::<()>::default();
+        let key = concurrent_spec_graph_key(4, 4, true, true, 1);
+        assert_eq!(cache.action(key, true, true, false, false), SpecGraphAction::Eager);
+        assert_ne!(cache.action(key, true, true, false, true), SpecGraphAction::Capture);
+        assert_eq!(cache.action(key, true, true, false, false), SpecGraphAction::Capture);
+    }
+
+    #[test]
+    fn masked_spec_round_never_records_a_partial_capture() {
+        // A capturing round has no grammar mask, so stage 2 is always recorded with the others
+        // and only a real recording error can leave the capture incomplete.
+        let src = include_str!("gpu_engine.rs");
+        let start = src.find("fn decode_concurrent_spec_step(").expect("spec step");
+        let body = &src[start..start + src[start..].find("fn decode_concurrent_step(").expect("end")];
+        let decide = body.find("spec.spec_graphs.action(").expect("graph decision");
+        let gate = body.find("let has_active_grammar").expect("grammar gate");
+        assert!(gate < decide, "the grammar gate must feed the graph decision");
+        let bypass = &body[body.find("if g == 2 && verify_grammar_mask.is_some()").expect("masked stage 2")..];
+        let bypass = &bypass[..bypass.find("continue;").expect("bypass end")];
+        assert!(!bypass.contains("capture_ok = false"), "a masked stage 2 must not fail a capture");
     }
 
     #[test]

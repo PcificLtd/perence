@@ -4782,6 +4782,13 @@ fn take_next_concurrent_job_fair(
     pending.remove(idx)
 }
 
+/// Waiting prompts longer than 256 tokens, the `pending_long_count` input of
+/// [`ConcurrentSlotBackend::chunked_prefill_cadence`].
+#[cfg(any(feature = "cuda", test))]
+fn pending_long_prompt_count(pending: &std::collections::VecDeque<ConcurrentJob>) -> usize {
+    pending.iter().filter(|j| j.input.prompt_tokens.len() > 256).count()
+}
+
 /// Oldest `Interactive` job, else the oldest job.
 #[cfg(any(feature = "cuda", test))]
 fn take_next_concurrent_job(
@@ -5510,29 +5517,6 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         }
     };
 
-    while let Some(job) = take_next_concurrent_job(&mut pending) {
-        let decoding = !live.is_empty();
-        if concurrent_job_priority(&job) == qwen4_cache::paged_slot_pool::SlotPriority::Background
-            && job.input.max_tokens > 0
-            && job.input.prompt_tokens.len()
-                > resolve_bg_prefill_chunk(live.len(), sched.prefill_chunk(), None)
-            && backend.supports_chunked_bg_prefill(&job)
-        {
-            pending.push_front(job);
-            break;
-        }
-        let t0 = backend.now_ms();
-        let rejected = admit_concurrent_job(backend, sched, &mut live, job);
-        if decoding {
-            let ms = backend.now_ms() - t0;
-            sched.record_decode_stall(ms);
-        }
-        if let Some(job) = rejected {
-            pending.push_front(job);
-            break;
-        }
-    }
-
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
     let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
@@ -5605,13 +5589,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             && let Some(mut bg) = bg_prefill.take()
         {
             let decoding = live.len();
-            let pending_long_count = pending
-                .iter()
-                .filter(|j| j.input.prompt_tokens.len() > 256)
-                .count();
             let (chunk_limit, decode_stride) = backend.chunked_prefill_cadence(
                 decoding,
-                pending_long_count,
+                pending_long_prompt_count(&pending),
                 sched.prefill_chunk(),
                 (now - bg.started_ms).max(0.0),
             );
@@ -5674,18 +5654,31 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         // within the stall budget while slots decode. Skip new admissions when we already ran a
         // background chunk this tick so active decode slots always get a turn next.
         if !ran_bg_chunk_this_tick {
-            let decoding = live.len();
-            let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
+            let decoding_at_start = live.len();
             let order = concurrent_admission_order(&pending);
             // When <= 1 slot is decoding (initial burst ramp), allow up to `prefill_chunk` to
             // fill the batch quickly; once >= 2 slots decode, bound per-tick admissions to
-            // `bg_chunk` and `max_new_admits_per_tick` so p99 ITL stays tight.
-            let admit_limit = if decoding >= 2 { bg_chunk } else { sched.prefill_chunk() };
+            // the active chunk and `max_new_admits_per_tick` so p99 ITL stays tight.
+            let admit_limit = if decoding_at_start >= 2 {
+                backend.active_prefill_chunk(decoding_at_start, sched.prefill_chunk())
+            } else {
+                sched.prefill_chunk()
+            };
             let budget = sched
-                .admit_chunked_prefill_budget_with_limit(decoding, &order, admit_limit)
-                .min(backend.max_new_admits_per_tick(decoding));
+                .admit_chunked_prefill_budget_with_limit(decoding_at_start, &order, admit_limit)
+                .min(backend.max_new_admits_per_tick(decoding_at_start));
             let mut background_admitted = 0usize;
             for _ in 0..budget.max(1) {
+                // Streams an earlier admission of this tick made live are protected like the
+                // ones that were already decoding.
+                let decoding = live.len();
+                // A tick that started with nothing decoding stops admitting once a stream is
+                // live, so that stream gets its decode turn before more prompts are prefilled;
+                // the rest of the burst is admitted under the live-decode policy below.
+                if decoding_at_start == 0 && decoding > 0 {
+                    break;
+                }
+                let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
                 let Some(job) =
                     take_next_concurrent_job_fair(&mut pending, bg_chunk, &waiting_since, now)
                 else {
@@ -5726,14 +5719,23 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     && job.input.prompt_tokens.len() > bg_chunk
                     && backend.supports_chunked_bg_prefill(&job)
                 {
+                    // The first chunk follows the same cadence as every later one: its width,
+                    // and the decode ticks the live streams get before the second chunk.
+                    let (first_chunk, decode_stride) = backend.chunked_prefill_cadence(
+                        decoding,
+                        pending_long_prompt_count(&pending),
+                        sched.prefill_chunk(),
+                        0.0,
+                    );
                     let t0 = backend.now_ms();
-                    let started = start_chunked_bg_prefill(backend, sched, &mut live, job, bg_chunk);
+                    let started = start_chunked_bg_prefill(backend, sched, &mut live, job, first_chunk);
                     let ms = backend.now_ms() - t0;
                     sched.record_decode_stall(ms);
                     match started {
                         Ok(Some(pending_bg)) => {
                             waiting_since.remove(&job_id);
                             sched.record_interleaved_admissions(1);
+                            bg_decode_cooldown = decode_stride.saturating_sub(1);
                             bg_prefill = Some(pending_bg);
                             break;
                         }
@@ -47705,9 +47707,12 @@ mod tests {
 
         assert!(be.single.is_empty());
         assert_eq!(be.prefills.len(), 8);
-        assert_eq!(be.ticks[0].len(), 8, "first tick batches all 8 slots");
-        // 20 tokens: tok0 from prefill + 19 decode ticks.
-        assert_eq!(be.ticks.len(), 19);
+        // The first live stream decodes once before the rest of the burst is prefilled; from
+        // then on every slot decodes together.
+        assert_eq!(be.ticks[0].len(), 1, "the first live stream is not held by later prefills");
+        assert_eq!(be.ticks[1].len(), 8, "second tick batches all 8 slots");
+        // 20 tokens: tok0 from prefill + 19 decode ticks, the other 7 starting one tick later.
+        assert_eq!(be.ticks.len(), 20);
         for id in 1..=8u64 {
             let s = wave2c_done(&log, id);
             assert_eq!((s.completion_tokens, s.finish_reason), (20, "length"));
@@ -47747,7 +47752,10 @@ mod tests {
 
         assert!(be.single.is_empty());
         assert!(be.ticks.iter().all(|t| t.len() <= 16));
-        assert_eq!(be.ticks[0].len(), 16, "job 9 retired at tok0 and job 17 took its slot");
+        // Job 1 decodes alone first; the next tick's admissions fill the other 15 slots (job 9
+        // retiring at tok0), and job 17 takes job 9's freed slot on the tick after.
+        let rows: Vec<usize> = be.ticks.iter().take(3).map(Vec::len).collect();
+        assert_eq!(rows, [1, 15, 16], "job 9 retired at tok0 and job 17 took its slot");
         for id in [1u64, 2, 4, 6, 7, 8, 10, 16] {
             assert_eq!(wave2c_done(&log, id).completion_tokens, 12);
         }
@@ -47762,9 +47770,11 @@ mod tests {
         let slot_of = |id: u64| be.prefills.iter().find(|p| p.1 == id).map(|p| p.0).unwrap();
         let used: HashSet<usize> = be.prefills.iter().map(|p| p.0).collect();
         assert_eq!(used, (0..16).collect::<HashSet<_>>());
-        // Job 10 takes job 9's slot at admission; the polled job 18 takes a slot freed mid-batch.
+        // Job 10 takes job 9's slot at admission; of the waiting job 17 and the polled job 18,
+        // admitted on the same later tick, one takes the slot job 5 freed mid-batch.
         assert_eq!(slot_of(10), slot_of(9));
-        assert!(be.prefills.iter().filter(|p| p.0 == slot_of(18)).count() >= 2);
+        let reused = |id: u64| be.prefills.iter().filter(|p| p.0 == slot_of(id)).count() >= 2;
+        assert!(reused(17) || reused(18));
         assert_eq!(wave2c_done(&log, 17).completion_tokens, 6);
         assert_eq!(wave2c_done(&log, 18).completion_tokens, 5);
         assert_eq!(log.lock().unwrap().done.len(), 18);
@@ -51266,7 +51276,9 @@ mod tests {
         run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
         assert_eq!(be.promotions, 1);
         assert_eq!(be.preemptions, 0);
-        assert_eq!(be.promoted_tokens_total, 17);
+        // Job 1 decodes once alone before job 2 is prefilled, so job 2 has 2 tokens when job 1
+        // finishes and the promoted path emits the other 18.
+        assert_eq!(be.promoted_tokens_total, 18);
         assert_eq!(wave2c_done(&log, 1).completion_tokens, 3);
         assert_eq!(wave2c_done(&log, 2).completion_tokens, 20);
         assert_eq!(
@@ -51862,7 +51874,7 @@ mod tests {
         assert_eq!(be.inner.released.len(), 4);
         assert!(be.inner.slot_job.is_empty());
         assert_eq!(sched.active_slots(), 0);
-        assert!(be.spec_ticks.first().is_some_and(|t| t.len() == 4));
+        assert!(be.spec_ticks.iter().any(|t| t.len() == 4), "all four slots speculated together");
         assert!(be.spec_ticks.last().is_some_and(|t| t.len() == 1));
         assert!(be.spec_ticks.iter().flatten().any(|&(_, _, n)| n > 1));
     }
@@ -55232,18 +55244,19 @@ mod tests {
     fn w7e_one_short_slot_falls_back_alone_while_the_rest_keep_speculating() {
         let log = Wave2cLogRef::default();
         let mut be = W7MixedBackend::new(3);
-        // 12 pages: job 1 (152-token prompt, 10 pages) and job 2 (8 tokens, 1 page) leave one free
-        // page; job 1 takes it for its K = 8 look-ahead, job 2 cannot reserve one.
-        let mut sched = wave2c_scheduler(4, 12);
-        let jobs = vec![wave2c_job(1, 152, 4, None, None, &log), wave2c_job(2, 8, 4, None, None, &log)];
+        // 13 pages: job 1 (166-token prompt, 11 pages) decodes its first tick alone; job 2
+        // (8 tokens) is then admitted into 1 of the 2 free pages. On the next tick job 1's K = 8
+        // look-ahead takes the last page and job 2 cannot reserve its own.
+        let mut sched = wave2c_scheduler(4, 13);
+        let jobs = vec![wave2c_job(1, 166, 7, None, None, &log), wave2c_job(2, 8, 4, None, None, &log)];
         run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
-        assert_eq!(be.spec_rows[0], vec![0], "slot 0 kept speculating");
+        assert_eq!(be.spec_rows[..2], [vec![0], vec![0]], "slot 0 kept speculating");
         assert_eq!(be.plain_rows[0], vec![1], "only slot 1 fell back to one token");
         assert_eq!(sched.spec_fallback_ticks(), 1);
-        for id in 1..=2 {
+        for (id, n) in [(1, 7), (2, 4)] {
             let s = wave2c_done(&log, id);
-            assert_eq!((s.completion_tokens, s.finish_reason), (4, "length"), "job {id}");
-            assert_eq!(wave2c_tokens(&log, id), (0..4).map(|k| id as i32 * 1000 + k).collect::<Vec<_>>());
+            assert_eq!((s.completion_tokens, s.finish_reason), (n, "length"), "job {id}");
+            assert_eq!(wave2c_tokens(&log, id), (0..n as i32).map(|k| id as i32 * 1000 + k).collect::<Vec<_>>());
         }
         assert_eq!(sched.kv_oom_truncations(), 0);
     }
@@ -55279,9 +55292,11 @@ mod tests {
         let mut sched = wave2c_scheduler(8, 8192);
         let bg = Some(crate::tool_routing::RequestPriority::Background);
         let jobs = vec![wave2c_job(1, 20, 400, None, None, &log), wave2c_job(9, 20, 400, None, None, &log)];
+        // Polls 0 and 1 are the ticks that admit jobs 1 and 9; the background jobs arrive on
+        // the next one, after job 9's prefill stalled job 1's decode.
         let mut arrivals: HashMap<usize, ConcurrentJob> = HashMap::from([
-            (0, wave2c_job(2, 20, 4, bg, None, &log)),
-            (1, wave2c_job(3, 20, 4, bg, None, &log)),
+            (2, wave2c_job(2, 20, 4, bg, None, &log)),
+            (3, wave2c_job(3, 20, 4, bg, None, &log)),
             (5, wave2c_job(4, 20, 4, None, None, &log)),
         ]);
         let mut polls = 0usize;
@@ -55300,10 +55315,11 @@ mod tests {
         let ev = events.lock().unwrap().clone();
         let at = |e: &str| ev.iter().position(|x| x == e).unwrap_or_else(|| panic!("{e} in {ev:?}"));
         let ticks = |from: usize, to: usize| ev[from..to].iter().filter(|e| *e == "tick").count();
-        // The initial prefills stalled decode, so background job 2 waits for the share to decay.
+        // Prefills stalled decode, so background job 2 waits for the share to decay.
         assert!(ticks(at("arrive 2"), at("prefill 2")) >= 10, "{ev:?}");
-        // Job 3 has waited past the 1,500 ms starvation guard by then (two 1,000 ms prefills
-        // went by), yet it still takes the next tick: one background admission per tick.
+        // Job 3 has waited past the 1,500 ms starvation guard by then (two 1,000 ms prefills,
+        // jobs 4 and 2, went by), yet it still takes the next tick: one background admission
+        // per tick.
         assert_eq!(ticks(at("prefill 2"), at("prefill 3")), 1, "{ev:?}");
         // Interactive job 4 never waits for the stall budget.
         assert_eq!(ticks(at("arrive 4"), at("prefill 4")), 0, "{ev:?}");
@@ -57009,5 +57025,208 @@ mod tests {
             arrivals.pop_front().flatten()
         });
         assert_eq!(done.lock().unwrap().len(), 4, "must finish all 4 jobs with no livelock");
+    }
+
+    // ========================================================================================
+    // Prompt admission against live decode: scripted unified-memory backend with a logical
+    // clock that advances `ms_per_tick` per decode step, recording every unit of GPU work.
+    // ========================================================================================
+
+    #[derive(Default)]
+    struct ReviewSlotBackend {
+        /// `(job, kind, size)`: `"whole"` one-shot prefill of `size` prompt tokens, `"chunk"`
+        /// chunked prefill of `size` tokens, `"decode"` (job `0`) a decode step over `size` rows.
+        work: Vec<(u64, &'static str, usize)>,
+        ticks: std::rc::Rc<std::cell::Cell<usize>>,
+        ms_per_tick: f64,
+    }
+
+    impl ConcurrentSlotBackend for ReviewSlotBackend {
+        fn max_seq_len(&self) -> usize {
+            8192
+        }
+        fn now_ms(&mut self) -> f64 {
+            self.ticks.get() as f64 * self.ms_per_tick
+        }
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            self.work.push((job.job_id, "single", 0));
+            (job.on_done)(Ok(GenerateSummary::default()));
+        }
+        /// Decodes one `"solo"` token per round and hands the live state to the reserved slot as
+        /// soon as the yield gate offers one.
+        fn serve_single_preemptible(
+            &mut self,
+            mut job: ConcurrentJob,
+            yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
+        ) -> SingleServeOutcome {
+            let prompt_len = job.input.prompt_tokens.len();
+            let mut generated = Vec::new();
+            while generated.len() < job.input.max_tokens {
+                if !generated.is_empty()
+                    && let Some(res) = yield_gate(generated.len())
+                {
+                    let rope_pos = (prompt_len + generated.len() - 1) as i32;
+                    let summary = GenerateSummary::default();
+                    let ls = LiveConcurrentSlot::resumed(job, generated, rope_pos, summary, (None, None));
+                    return SingleServeOutcome::Yielded { slot: res.slot, ls: Box::new(ls) };
+                }
+                self.work.push((job.job_id, "solo", 1));
+                generated.push(78);
+                let _ = (job.on_token)(78, "x");
+            }
+            (job.on_done)(Ok(GenerateSummary::default()));
+            SingleServeOutcome::Finished
+        }
+        fn supports_chunked_bg_prefill(&self, _: &ConcurrentJob) -> bool {
+            true
+        }
+        fn chunk_interactive_prompts(&self) -> bool {
+            true
+        }
+        fn active_prefill_chunk(&self, decoding: usize, base: usize) -> usize {
+            resolve_active_prefill_chunk(decoding, base, true, None)
+        }
+        fn chunked_prefill_cadence(&self, decoding: usize, pending: usize, base: usize, age: f64) -> (usize, usize) {
+            resolve_chunked_prefill_cadence(decoding, pending, base, true, age, None)
+        }
+        fn max_new_admits_per_tick(&self, decoding: usize) -> usize {
+            resolve_max_new_admits_per_tick(decoding, true)
+        }
+        fn prefill_slot(
+            &mut self,
+            _: usize,
+            _: &[u32],
+            _: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.work.push((job.job_id, "whole", job.input.prompt_tokens.len()));
+            Ok(SlotPrefillOutcome {
+                tok0: Some(77),
+                rope_pos: job.input.prompt_tokens.len() as i32,
+                summary: GenerateSummary::default(),
+            })
+        }
+        fn step_bg_prefill_chunk(
+            &mut self,
+            _: usize,
+            _: &[u32],
+            _: usize,
+            job: &mut ConcurrentJob,
+            cursor: usize,
+            limit: usize,
+        ) -> anyhow::Result<BgPrefillStep> {
+            let end = (cursor + limit).min(job.input.prompt_tokens.len());
+            self.work.push((job.job_id, "chunk", end - cursor));
+            if end < job.input.prompt_tokens.len() {
+                Ok(BgPrefillStep::InProgress { next_cursor: end })
+            } else {
+                Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
+                    tok0: Some(77),
+                    rope_pos: end as i32,
+                    summary: GenerateSummary::default(),
+                })))
+            }
+        }
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.ticks.set(self.ticks.get() + 1);
+            self.work.push((0, "decode", rows.len()));
+            Ok(vec![78; rows.len()])
+        }
+        fn token_text(&mut self, _: usize, _: i32) -> String {
+            "x".into()
+        }
+        fn release_slot(&mut self, _: usize) {}
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            (None, None)
+        }
+        fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+    }
+
+    #[test]
+    fn initial_burst_protects_live_decode() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend::default();
+        let mut sched = wave2c_scheduler(4, 1024);
+        let jobs = vec![wave2c_job(1, 16, 16, None, None, &log), wave2c_job(2, 4096, 2, None, None, &log)];
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        assert!(!backend.work.contains(&(2, "whole", 4096)), "{:?}", backend.work);
+        let first_tick = backend.work.iter().position(|w| w.1 == "decode").expect("decode ran");
+        let preceding: usize = backend.work[..first_tick].iter().filter(|w| w.0 == 2).map(|w| w.2).sum();
+        assert!(preceding <= 256, "{preceding} prompt tokens of job 2 ran before the first decode");
+        assert_eq!(log.lock().unwrap().done.len(), 2);
+    }
+
+    #[test]
+    fn solo_decoder_keeps_streaming_through_a_long_arrival() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend::default();
+        let mut sched = wave2c_scheduler(4, 1024);
+        let mut late = Some(wave2c_job(2, 4096, 2, None, None, &log));
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), vec![wave2c_job(1, 16, 256, None, None, &log)], || {
+            polls += 1;
+            if polls == 2 { late.take() } else { None }
+        });
+        assert_eq!(backend.work.first(), Some(&(1, "solo", 1)), "job 1 started on the single-stream path");
+        assert!(!backend.work.contains(&(2, "whole", 4096)), "{:?}", backend.work);
+        // Between two decode turns of the yielded stream, at most one 256-token chunk runs.
+        let (mut since_decode, mut worst) = (0usize, 0usize);
+        for w in &backend.work {
+            if w.1 == "decode" {
+                since_decode = 0;
+            } else if w.0 == 2 {
+                since_decode += w.2;
+                worst = worst.max(since_decode);
+            }
+        }
+        assert!(worst <= 256, "{worst} prompt tokens ran between two decode turns");
+        assert_eq!(log.lock().unwrap().done.len(), 2);
+    }
+
+    #[test]
+    fn initial_burst_selects_waiting_short_request() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend::default();
+        let mut sched = wave2c_scheduler(4, 1024);
+        let jobs = vec![wave2c_job(1, 4096, 2, None, None, &log), wave2c_job(2, 16, 16, None, None, &log)];
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || None);
+        assert_eq!(backend.work.first().map(|w| w.0), Some(2), "{:?}", backend.work);
+        assert_eq!(log.lock().unwrap().done.len(), 2);
+    }
+
+    #[test]
+    fn lone_long_arrival_obeys_first_stride() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend::default();
+        let mut sched = wave2c_scheduler(4, 1024);
+        let jobs = vec![wave2c_job(1, 16, 64, None, None, &log), wave2c_job(2, 16, 64, None, None, &log)];
+        let mut late = Some(wave2c_job(3, 1024, 1, None, None, &log));
+        let mut polls = 0;
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || {
+            polls += 1;
+            if polls == 3 { late.take() } else { None }
+        });
+        let chunks: Vec<_> = backend.work.iter().enumerate().filter(|(_, w)| w.0 == 3 && w.1 == "chunk").collect();
+        let (first, second) = (chunks[0].0, chunks[1].0);
+        let ticks = backend.work[first + 1..second].iter().filter(|w| w.1 == "decode").count();
+        assert_eq!((chunks[0].1.2, ticks), (128, 20), "{:?}", backend.work);
+        assert_eq!(log.lock().unwrap().done.len(), 3);
+    }
+
+    #[test]
+    fn area4_prefill_burst_services_an_existing_stream() {
+        let log = Wave2cLogRef::default();
+        let mut be = W7MixedBackend::new(0);
+        let events = Arc::clone(&be.events);
+        let mut sched = wave2c_scheduler(4, 4096);
+        let jobs = (1..=4).map(|id| wave2c_job(id, 20, 4, None, None, &log)).collect();
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        let events = events.lock().unwrap();
+        let tick = events.iter().position(|e| e == "tick").expect("decode ran");
+        let last_admit = events.iter().rposition(|e| e.starts_with("prefill ")).expect("prefill ran");
+        assert!(tick < last_admit, "{events:?}");
+        for id in 1..=4 {
+            assert_eq!(wave2c_done(&log, id).completion_tokens, 4, "job {id}");
+        }
     }
 }

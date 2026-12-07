@@ -2531,6 +2531,84 @@ mod cuda_vit {
             })
         }
 
+        /// Pre-allocates the persistent ViT GPU scratch arena at boot for up to `max_patches`
+        /// (e.g., 16,384 patches = ~4,096 merged tokens) so steady-state multimodal requests never
+        /// invoke blocking `cuMemAlloc_v2` / `cuMemFree_v2` during serving.
+        pub fn prewarm_scratch_arena(
+            &self,
+            backend: &CudaBackend,
+            max_patches: usize,
+        ) -> anyhow::Result<()> {
+            if max_patches == 0 {
+                return Ok(());
+            }
+            backend.make_current()?;
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VisionEncoderGpu scratch mutex poisoned"))?;
+            let max_merged = max_patches.div_ceil(4).max(1);
+            let act_elem_bytes = if self.using_v9_pure_bf16_kernels() { 2 } else { 4 };
+            // Packed input buffer: patches f32 + cos/sin + cu_seqlens + grid_thw + pos_embed.
+            let packed_bytes = max_patches * (VIT_PATCH_DIM * 4 + 256) + 64 * 1024;
+            let _ = ensure_device_buf(&mut scratch.d_packed_in, backend, packed_bytes)?;
+            let _ = ensure_pinned_buf(&mut scratch.h_pinned_in, backend, packed_bytes)?;
+            let _ = ensure_device_buf(
+                &mut scratch.d_norm,
+                backend,
+                max_patches * VIT_HIDDEN_SIZE * act_elem_bytes,
+            )?;
+            let bf16_elems = (max_patches * VIT_INTERMEDIATE_SIZE)
+                .max(max_patches * VIT_PATCH_DIM)
+                .max(max_patches * VIT_QKV_DIM)
+                .max(max_merged * VIT_MERGER_HIDDEN_SIZE);
+            let _ = ensure_device_buf(&mut scratch.d_bf16, backend, bf16_elems * 2)?;
+            let _ = ensure_device_buf(
+                &mut scratch.d_x,
+                backend,
+                max_patches * VIT_HIDDEN_SIZE * act_elem_bytes,
+            )?;
+            let qkv_or_mlp_elems = (max_patches * VIT_INTERMEDIATE_SIZE)
+                .max(max_patches * VIT_QKV_DIM)
+                .max(max_merged * VIT_MERGER_HIDDEN_SIZE);
+            let _ = ensure_device_buf(&mut scratch.d_qkv_or_mlp, backend, qkv_or_mlp_elems * 4)?;
+            let _ = ensure_device_buf(
+                &mut scratch.d_attn_or_proj,
+                backend,
+                max_patches * VIT_HIDDEN_SIZE * act_elem_bytes,
+            )?;
+            let _ = ensure_device_buf(&mut scratch.d_img_patch_offsets, backend, 4096)?;
+            Ok(())
+        }
+
+        /// Encodes borrowed `&[&PreprocessedImage]` directly into a caller-provided device buffer
+        /// (`dst_dev_ptr`, at least `total_merged * VIT_OUT_HIDDEN_SIZE * 4` bytes) using the
+        /// persistent ViT scratch arena — zero per-request `cuMemAlloc` / `cuMemFree`.
+        pub fn encode_image_refs_into_device_ptr(
+            &self,
+            backend: &CudaBackend,
+            images: &[&PreprocessedImage],
+            dst_dev_ptr: u64,
+            dst_cap_bytes: usize,
+        ) -> anyhow::Result<usize> {
+            backend.make_current()?;
+            if images.is_empty() {
+                return Ok(0);
+            }
+            let total_merged: usize = images.iter().map(|img| img.num_merged_tokens).sum();
+            let needed_bytes = total_merged * VIT_OUT_HIDDEN_SIZE * 4;
+            if needed_bytes > dst_cap_bytes {
+                anyhow::bail!(
+                    "ViT output buffer too small: needed {needed_bytes} bytes, got {dst_cap_bytes}"
+                );
+            }
+            let mut scratch = self
+                .scratch
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VisionEncoderGpu scratch mutex poisoned"))?;
+            self.encode_image_refs_into_out(backend, images, &mut scratch, dst_dev_ptr)
+        }
+
         /// Encodes borrowed `&[&PreprocessedImage]` (zero `.clone()` of 25 MB `patches_f32`
         /// buffers!) through the 27-block ViT + 2x2 spatial merger while reusing pre-allocated
         /// internal GPU scratch buffers, returning a freshly owned `[total_merged_tokens, 2048]`
@@ -3812,7 +3890,14 @@ mod cuda_vit {
     ) -> anyhow::Result<&'a mut DeviceBuffer> {
         let needs_alloc = slot.as_ref().is_none_or(|buf| buf.bytes() < needed_bytes);
         if needs_alloc {
-            *slot = Some(backend.alloc_device_bytes_raw(needed_bytes)?);
+            // Grow geometrically (next 2 MiB ceiling or 1.5x) so successive slightly larger images
+            // do not repeatedly reallocate and trigger blocking `cuMemFree_v2` stalls.
+            let prev = slot.as_ref().map_or(0, DeviceBuffer::bytes);
+            let grown = needed_bytes
+                .max(prev.saturating_add(prev / 2))
+                .div_ceil(2 * 1024 * 1024)
+                * (2 * 1024 * 1024);
+            *slot = Some(backend.alloc_device_bytes_raw(grown.max(needed_bytes))?);
         }
         Ok(slot.as_mut().expect("device buffer slot initialized"))
     }

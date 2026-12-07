@@ -985,8 +985,7 @@ mod protocol {
                     }
                     None if cache_key.is_some()
                         && hdr_tenant.is_some()
-                        && hdr_run.is_some() =>
-                    {
+                        && hdr_run.is_some() => {
                         Some(RequestContract {
                             tool: ToolId::new("generic"),
                             release: "1".to_string(),
@@ -1350,18 +1349,82 @@ mod protocol {
         expires_at: std::time::Instant,
     }
 
+    /// Hard entry cap on [`VisionHashIndex`] so long-running servers cannot grow unboundedly.
+    pub const MAX_VISION_HASH_INDEX_ENTRIES: usize = 16_384;
+
     /// Which raw-image SHA-256s each tenant scope has in the engine's L3 vision cache, with
     /// their patch grids, so the HTTP task answers the vision-cache probe itself instead of
     /// queueing a job behind a running GPU batch. Filled after a successful prewarm or a
     /// photo-bearing turn that may cache; a miss here is always safe (raw bytes are decoded and
     /// the engine still finds its own L3 entry, hash-only refs get `409`).
-    #[derive(Default)]
     pub struct VisionHashIndex {
         unscoped: std::collections::HashMap<[u8; 32], VisionIndexEntry>,
         scoped: std::collections::HashMap<String, std::collections::HashMap<[u8; 32], VisionIndexEntry>>,
+        max_entries: usize,
+    }
+
+    impl Default for VisionHashIndex {
+        fn default() -> Self {
+            Self::with_capacity(MAX_VISION_HASH_INDEX_ENTRIES)
+        }
     }
 
     impl VisionHashIndex {
+        pub fn with_capacity(max_entries: usize) -> Self {
+            Self {
+                unscoped: std::collections::HashMap::new(),
+                scoped: std::collections::HashMap::new(),
+                max_entries: max_entries.max(1),
+            }
+        }
+
+        fn total_entries(&self) -> usize {
+            self.unscoped.len()
+                + self
+                    .scoped
+                    .values()
+                    .map(std::collections::HashMap::len)
+                    .sum::<usize>()
+        }
+
+        fn contains_key(&self, tenant: Option<&str>, sha256: &[u8; 32]) -> bool {
+            match tenant {
+                Some(t) => self.scoped.get(t).is_some_and(|b| b.contains_key(sha256)),
+                None => self.unscoped.contains_key(sha256),
+            }
+        }
+
+        fn evict_oldest_entry(&mut self) -> bool {
+            let mut oldest: Option<(Option<String>, [u8; 32], std::time::Instant)> = None;
+            for (sha, entry) in &self.unscoped {
+                if oldest.as_ref().is_none_or(|o| entry.expires_at < o.2) {
+                    oldest = Some((None, *sha, entry.expires_at));
+                }
+            }
+            for (tenant, bucket) in &self.scoped {
+                for (sha, entry) in bucket {
+                    if oldest.as_ref().is_none_or(|o| entry.expires_at < o.2) {
+                        oldest = Some((Some(tenant.clone()), *sha, entry.expires_at));
+                    }
+                }
+            }
+            let Some((tenant, sha, _)) = oldest else {
+                return false;
+            };
+            self.remove(tenant.as_deref(), &sha);
+            true
+        }
+
+        #[cfg(test)]
+        pub fn len(&self) -> usize {
+            self.total_entries()
+        }
+
+        #[cfg(test)]
+        pub fn is_empty(&self) -> bool {
+            self.total_entries() == 0
+        }
+
         pub fn insert(
             &mut self,
             tenant: Option<&str>,
@@ -1370,6 +1433,15 @@ mod protocol {
             run_id: Option<&str>,
             expires_at: std::time::Instant,
         ) {
+            if !self.contains_key(tenant, &sha256) && self.total_entries() >= self.max_entries {
+                let now = std::time::Instant::now();
+                self.prune_expired(now);
+                while self.total_entries() >= self.max_entries {
+                    if !self.evict_oldest_entry() {
+                        break;
+                    }
+                }
+            }
             let entry = VisionIndexEntry {
                 grid,
                 run_id: run_id.map(str::to_string),
@@ -1603,6 +1675,11 @@ mod protocol {
         fresh: &[([u8; 32], VisionGrid)],
         now: std::time::Instant,
     ) -> usize {
+        // Blind-key, final-turn, and non-writable requests must never record image hashes into
+        // the plaintext VisionHashIndex.
+        if admission.cache_key.is_some() || admission.final_turn || !admission.cache_write {
+            return 0;
+        }
         let Some(ttl) = admission.cache_ttl().filter(|_| !fresh.is_empty()) else {
             return 0;
         };
@@ -2886,6 +2963,7 @@ mod server_impl {
         },
         Prewarm {
             contract: Option<Box<RequestContract>>,
+            vision_policy: crate::gpu_engine::VisionCachePolicy,
             images: Vec<([u8; 32], PreprocessedImage)>,
             /// Exact L1 tool-prompt prefix from `bake_l1`, rendered off the GPU worker.
             bake_l1_tokens: Option<Vec<i32>>,
@@ -2949,6 +3027,9 @@ mod server_impl {
         /// `QWEN4_ALLOW_LIVE_L1_BAKE`, read once at startup.
         allow_live_l1_bake: Option<bool>,
         extension: Arc<dyn crate::extension::RequestExtension>,
+        /// Sticky flag set by `sweep_expired_caches` and `DELETE /v1/cache/run/{id}` so a full
+        /// `job_tx` channel never drops a pending GPU device-cache purge.
+        pending_device_purge: Arc<AtomicBool>,
     }
 
     struct ServerReadiness {
@@ -3114,6 +3195,8 @@ mod server_impl {
 
         let max_concurrent_slots_override = cli.max_concurrent_slots_override;
         let worker_ext = Arc::clone(&extension);
+        let pending_device_purge = Arc::new(AtomicBool::new(false));
+        let worker_pending_purge = Arc::clone(&pending_device_purge);
         let worker_handle = std::thread::Builder::new()
             .name("qwen4-gpu-worker".to_string())
             .spawn(move || {
@@ -3121,6 +3204,7 @@ mod server_impl {
                     engine_cfg,
                     max_concurrent_slots_override,
                     worker_ext,
+                    worker_pending_purge,
                     ready_tx,
                     job_rx,
                 )
@@ -3167,6 +3251,7 @@ mod server_impl {
                                     std::env::var("QWEN4_ALLOW_LIVE_L1_BAKE").ok().as_deref(),
                                 ),
                                 extension: Arc::clone(&extension),
+                                pending_device_purge: Arc::clone(&pending_device_purge),
                             });
                             spawn_cache_expiry(Arc::clone(&app));
                             info!(
@@ -3269,6 +3354,7 @@ mod server_impl {
                 "evicted expired session/vision cache entries"
             );
         }
+        state.pending_device_purge.store(true, Ordering::Release);
         let _ = state.job_tx.try_send(GpuJob::PurgeDeviceCaches);
         blind + sessions
     }
@@ -3334,6 +3420,7 @@ mod server_impl {
         cfg: LiveEngineConfig,
         max_concurrent_slots_override: Option<usize>,
         extension: Arc<dyn crate::extension::RequestExtension>,
+        pending_device_purge: Arc<AtomicBool>,
         ready_tx: oneshot::Sender<Result<WorkerReady>>,
         job_rx: mpsc::Receiver<GpuJob>,
     ) {
@@ -3434,6 +3521,11 @@ mod server_impl {
         let worker_queue = std::cell::RefCell::new((job_rx, PriorityLanes::<GpuJob>::default()));
         let mut next_job_id: u64 = 1;
         loop {
+            if pending_device_purge.swap(false, Ordering::AcqRel)
+                && let Err(err) = engine.purge_stale_device_caches()
+            {
+                warn!(error = %err, "failed to purge stale GPU-side caches");
+            }
             let (connected, maybe_job) = {
                 let mut q = worker_queue.borrow_mut();
                 let (ref mut rx, ref mut queued) = *q;
@@ -3496,6 +3588,11 @@ mod server_impl {
                             Some(into_concurrent_job(take_job_id(&mut next_job_id), *more))
                         },
                         |eng| {
+                            if pending_device_purge.swap(false, Ordering::AcqRel)
+                                && let Err(err) = eng.purge_stale_device_caches()
+                            {
+                                warn!(error = %err, "failed to purge stale GPU-side caches");
+                            }
                             let ctrl = {
                                 let mut q = worker_queue.borrow_mut();
                                 let (ref mut rx, ref mut queued) = *q;
@@ -3632,6 +3729,7 @@ mod server_impl {
             GpuJob::Generate(job) => process_generate_job(engine, *job),
             GpuJob::Prewarm {
                 contract,
+                vision_policy,
                 images,
                 bake_l1_tokens,
                 reply_tx,
@@ -3645,7 +3743,7 @@ mod server_impl {
                     if baked {
                         info!("prewarm baked the bake_l1 prefix into the L1 tool state bank");
                     }
-                    engine.prewarm_request(contract.as_deref(), &images)
+                    engine.prewarm_request_with_policy(contract.as_deref(), &vision_policy, &images)
                 });
                 let _ = reply_tx.send(result);
             }
@@ -3951,6 +4049,7 @@ mod server_impl {
             Instant::now(),
         );
         // Wake an idle GPU worker to release device images, auto-prefix pins, and DFlash2 rings.
+        state.pending_device_purge.store(true, Ordering::Release);
         let _ = state.job_tx.try_send(GpuJob::PurgeDeviceCaches);
         match deletion.checkpoints {
             CheckpointEviction::Evicted(n) => info!(
@@ -4027,12 +4126,13 @@ mod server_impl {
         admission: &EngineAdmission,
         inputs: &[VisionImageInput],
     ) -> std::io::Result<VisionProbe> {
+        let plaintext_vision_read = admission.cache_read && admission.cache_key.is_none();
         let probe = claim_vision_embeddings(
             &mut state.vision_index.write().expect("vision index lock"),
             &mut crate::gpu_engine::lock_run_scoped(&state.run_scoped.vision),
             admission.tenant_id(),
             inputs,
-            admission.cache_read,
+            plaintext_vision_read,
             Instant::now(),
             SystemTime::now(),
         );
@@ -4343,10 +4443,12 @@ mod server_impl {
                 contract: admission.contract.clone(),
                 priority: admission.priority,
                 tools_json,
-                // Without cache reads the engine gets no image hashes, so it neither looks up
-                // nor stores L3 embeddings for them.
-                vision_inputs: (!image_hashes.is_empty() && admission.cache_read)
-                    .then_some(image_hashes),
+                // Without plaintext cache reads (ZDR, deleted run, or blind-key) the engine gets
+                // no image hashes, so it neither looks up nor stores plaintext L3/VRAM embeddings.
+                vision_inputs: (!image_hashes.is_empty()
+                    && admission.cache_read
+                    && admission.cache_key.is_none())
+                .then_some(image_hashes),
                 request_id: Some(completion_id.clone()),
                 blind_cache_key: admission.cache_key.clone(),
                 cache_turn: admission.cache_turn,
@@ -4798,9 +4900,18 @@ mod server_impl {
             .iter()
             .map(|(sha, img)| (*sha, img.grid_thw))
             .collect();
+        let vision_policy = crate::gpu_engine::VisionCachePolicy::for_prewarm_scoped(
+            admission.contract.as_ref(),
+            admission.tenant_id(),
+            admission.run_id(),
+            admission.cache_ttl().map(|d| d.as_secs()),
+            admission.run_generation,
+            admission.cache_key.is_some(),
+        );
         let (reply_tx, reply_rx) = oneshot::channel();
         let job = GpuJob::Prewarm {
             contract: admission.contract.clone().map(Box::new),
+            vision_policy,
             images,
             bake_l1_tokens,
             reply_tx,
@@ -4811,10 +4922,23 @@ mod server_impl {
         };
         match reply {
             Some(Ok(stats)) => {
-                // Index only a prewarm that stored every image it encoded, so no entry claims
-                // an embedding the engine dropped.
-                if stats.images_already_cached == 0 && stats.images_stored == encoded_grids.len() {
-                    record_vision_index(state, &admission, &encoded_grids);
+                // Record every successfully cached or newly encoded image unconditionally
+                // (never dropping all images just because one was a duplicate or L3 hit),
+                // while still never indexing blind-key requests into plaintext VisionHashIndex.
+                if admission.cache_key.is_none() && !encoded_grids.is_empty() {
+                    if !stats.cached_shas.is_empty() {
+                        let cached_grids: Vec<([u8; 32], VisionGrid)> = encoded_grids
+                            .iter()
+                            .copied()
+                            .filter(|(sha, _)| stats.cached_shas.contains(sha))
+                            .collect();
+                        if !cached_grids.is_empty() {
+                            record_vision_index(state, &admission, &cached_grids);
+                        }
+                    } else if stats.images_already_cached + stats.images_stored >= encoded_grids.len()
+                    {
+                        record_vision_index(state, &admission, &encoded_grids);
+                    }
                 }
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let body = prewarm_response_json(&stats, server_hits, elapsed_ms).to_string();
@@ -5222,6 +5346,7 @@ mod server_impl {
                 ),
                 allow_live_l1_bake: None,
                 extension: Arc::new(crate::extension::DefaultRequestExtension),
+                pending_device_purge: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -5518,6 +5643,7 @@ mod server_impl {
                     let policy = crate::gpu_engine::VisionCachePolicy {
                         tenant: Some("acme".into()),
                         run_id: None,
+                        allow_read: true,
                         write_ttl_secs: Some(60),
                         run_generation: qwen4_cache::RunGeneration::default(),
                     };
@@ -7038,6 +7164,7 @@ mod tests {
             images_stored: 1,
             state_ms: 1.5,
             vision_ms: 20.0,
+            cached_shas: Vec::new(),
         };
         let json = super::protocol::prewarm_response_json(&stats, 2, 30.0);
         assert_eq!(json["l1_state_ready"], true);
@@ -7879,15 +8006,39 @@ mod tests {
 
     #[test]
     fn track_s_cache_ttl_is_capped_at_the_ephemeral_maximum() {
-        use crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS;
+        use crate::tool_routing::{MAX_EPHEMERAL_CACHE_TTL_SECS, MAX_NON_BLIND_CACHE_TTL_SECS};
 
         let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+        // Non-blind caches honor configured TTLs up to 24h (86400s), while clamping beyond 24h.
         let a = admit(
             &[("x-perence-tool", "planner"), ("x-perence-cache-ttl-sec", "7200")],
             body,
             false,
         );
-        assert_eq!(a.contract.expect("planner").cache_ttl_secs, MAX_EPHEMERAL_CACHE_TTL_SECS);
+        assert_eq!(a.contract.expect("planner").cache_ttl_secs, 7200);
+        let a_over = admit(
+            &[("x-perence-tool", "planner"), ("x-perence-cache-ttl-sec", "999999")],
+            body,
+            false,
+        );
+        assert_eq!(
+            a_over.contract.expect("planner").cache_ttl_secs,
+            MAX_NON_BLIND_CACHE_TTL_SECS
+        );
+        // Blind caches with x-perence-cache-key are strictly capped at 300s.
+        let a_blind = admit(
+            &[
+                ("x-perence-tool", "planner"),
+                ("x-perence-cache-key", VALID_CACHE_KEY),
+                ("x-perence-cache-ttl-sec", "7200"),
+            ],
+            body,
+            false,
+        );
+        assert_eq!(
+            a_blind.contract.expect("blind planner").cache_ttl_secs,
+            MAX_EPHEMERAL_CACHE_TTL_SECS
+        );
         let a = admit(
             &[
                 ("x-perence-tool", "planner"),
@@ -7901,7 +8052,7 @@ mod tests {
         assert_eq!(a.cache_ttl(), Some(std::time::Duration::from_secs(60)));
         assert_eq!((a.tenant_id(), a.run_id()), (Some("acme"), Some("run-9")));
         assert_eq!(a.contract.expect("planner").cache_ttl_secs, 60);
-        // A plain request keeps the engine's no-contract path, cached at most the maximum.
+        // A plain request keeps the engine's no-contract path, defaulting to ephemeral TTL.
         let plain = admit(&[], body, false);
         assert_eq!(
             plain.cache_ttl(),
@@ -8912,5 +9063,45 @@ mod tests {
             &crate::extension::DefaultRequestExtension,
         );
         assert_eq!(from_req, from_raw);
+    }
+
+    #[test]
+    fn cache_mem_vision_hash_index_caps_entries_and_evicts_expired_first() {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let mut idx = super::protocol::VisionHashIndex::with_capacity(2);
+        assert!(idx.is_empty());
+        // Insert an expired entry plus a live entry.
+        let expired_sha = [0xEEu8; 32];
+        idx.insert(
+            Some("acme"),
+            expired_sha,
+            (1, 2, 2),
+            Some("run-exp"),
+            now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+        );
+        let live_sha = [0x11u8; 32];
+        idx.insert(
+            Some("acme"),
+            live_sha,
+            (1, 4, 4),
+            Some("run-live"),
+            now + Duration::from_secs(300),
+        );
+        assert_eq!(idx.len(), 2);
+        // Inserting a 3rd entry must evict the expired entry first while preserving the live one.
+        let live_sha2 = [0x22u8; 32];
+        idx.insert(
+            Some("acme"),
+            live_sha2,
+            (1, 4, 4),
+            Some("run-live2"),
+            now + Duration::from_secs(600),
+        );
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.lookup(Some("acme"), &live_sha, now), Some((1, 4, 4)));
+        assert_eq!(idx.lookup(Some("acme"), &live_sha2, now), Some((1, 4, 4)));
+        assert_eq!(idx.lookup(Some("acme"), &expired_sha, now), None);
     }
 }

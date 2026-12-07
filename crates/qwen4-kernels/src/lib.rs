@@ -8,13 +8,14 @@ use thiserror::Error;
 
 pub use backend::{
     CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, ComputeBackend, CpuBackend,
-    DeviceProperties, L2CachePolicy, L2PersistenceWindow, PdlLaunchAttrs, clamp_l2_window_bytes,
-    nvcc_cubin_args,
+    DeviceProperties, L2CachePolicy, L2PersistenceWindow, PdlLaunchAttrs,
+    VMM_DEFAULT_GRANULARITY_BYTES, VmmAllocationPlan, clamp_l2_window_bytes, nvcc_cubin_args,
 };
 #[cfg(feature = "cuda")]
 pub use backend::{
     CapturedGraph, CuTileKernelSpec, CudaBackend, CudaEvent, CudaFunction, CudaLaunchAttribute,
     CudaStream, DeviceBuffer, ManagedBuffer, PinnedHostBuffer, PinnedMappedBuffer, PtxModule,
+    VmmDeviceBuffer,
 };
 pub use fused_ops::{
     FP8_E4M3_MAX, Fp8KvAttnIo, Fp8KvAttnParams, GdnInProj4WayConvIo, GdnInProj4WayOut,

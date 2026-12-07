@@ -193,6 +193,14 @@ impl AlignedHugeBuffer {
                     return Err(err);
                 }
             };
+            // Fault one zero byte per 2 MiB huge page so Linux commits genuine `AnonHugePages`
+            // immediately after `MADV_HUGEPAGE` while preserving OS zero-initialization.
+            // SAFETY: `ptr` is valid for `capacity` bytes (a multiple of `HUGE_PAGE_SIZE`).
+            unsafe {
+                for off in (0..capacity).step_by(HUGE_PAGE_SIZE) {
+                    std::ptr::write_volatile(ptr.as_ptr().add(off), 0);
+                }
+            }
 
             Ok(Self {
                 ptr,

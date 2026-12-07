@@ -2,7 +2,7 @@
 //! `GraphCapturePlan`, and 1P1D `PrefillEngine` / `DecodeReceiver` over `LoopbackTransport`
 //! (with `IbverbsTransport` RoCE v2 support when compiled with `--features rdma`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -56,6 +56,8 @@ struct ActiveDecodeStream {
     adaptive_controller: AdaptiveDraftController,
 }
 
+const MAX_HANDOFF_HISTORY: usize = 4_096;
+
 struct EngineRuntime {
     prefill_engine: PrefillEngine,
     decode_receiver: DecodeReceiver,
@@ -67,7 +69,7 @@ struct EngineRuntime {
     draft_cache_pool: DFlash2CachePool,
     pending_prefills: HashMap<RequestId, PendingPrefillState>,
     decode_streams: HashMap<RequestId, ActiveDecodeStream>,
-    handoff_history: Vec<HandoffTelemetry>,
+    handoff_history: VecDeque<HandoffTelemetry>,
 }
 
 /// Real `InferenceBackend` backed by `Qwen4Model` + `DFlash2DraftModel` + `HybridRadixTree` +
@@ -82,7 +84,7 @@ pub struct Qwen4EngineBackend {
     transport: LoopbackTransport,
     next_bootstrap_room: AtomicU64,
     runtime: AsyncMutex<EngineRuntime>,
-    telemetry_snapshot: RwLock<Vec<HandoffTelemetry>>,
+    telemetry_snapshot: RwLock<VecDeque<HandoffTelemetry>>,
 }
 
 impl Qwen4EngineBackend {
@@ -175,9 +177,9 @@ impl Qwen4EngineBackend {
                 draft_cache_pool,
                 pending_prefills: HashMap::new(),
                 decode_streams: HashMap::new(),
-                handoff_history: Vec::new(),
+                handoff_history: VecDeque::new(),
             }),
-            telemetry_snapshot: RwLock::new(Vec::new()),
+            telemetry_snapshot: RwLock::new(VecDeque::new()),
         })
     }
 
@@ -294,7 +296,7 @@ impl Qwen4EngineBackend {
     pub fn handoff_history(&self) -> Vec<HandoffTelemetry> {
         self.telemetry_snapshot
             .read()
-            .map(|g| g.clone())
+            .map(|g| g.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -508,9 +510,15 @@ impl Qwen4EngineBackend {
             transferred_ssm_bytes: complete.transferred_ssm_bytes,
             first_token_id: ready.first_token_id,
         };
-        rt.handoff_history.push(telemetry.clone());
+        if rt.handoff_history.len() >= MAX_HANDOFF_HISTORY {
+            rt.handoff_history.pop_front();
+        }
+        rt.handoff_history.push_back(telemetry.clone());
         if let Ok(mut snap) = self.telemetry_snapshot.write() {
-            snap.push(telemetry);
+            if snap.len() >= MAX_HANDOFF_HISTORY {
+                snap.pop_front();
+            }
+            snap.push_back(telemetry);
         }
 
         let receipt = PrefillHandoffReceipt {

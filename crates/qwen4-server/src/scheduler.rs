@@ -689,12 +689,12 @@ mod tests {
             .submit_request(SchedulerRequest::new_prompt(1, prompt, 64))
             .unwrap();
 
-        // Step 1 on SlotA: first 8,192 tokens (128 pages of 64 tokens).
+        // Step 1 on SlotA: first 8,192 tokens (512 pages of 16 tokens).
         let diff1 = sched.prepare_next_step().unwrap().unwrap();
         assert_eq!(diff1.slot, BufferSlot::SlotA);
         assert_eq!(diff1.added_requests.len(), 1);
         assert_eq!(diff1.added_requests[0].initial_tokens.len(), 8_192);
-        assert_eq!(diff1.added_requests[0].initial_page_ids.len(), 128);
+        assert_eq!(diff1.added_requests[0].initial_page_ids.len(), 512);
         assert!(diff1.handoff_ready.is_empty());
 
         // Double-buffered overlap: while SlotA is STILL in-flight, SlotB prepares chunk 2 (8,192 tokens).
@@ -704,7 +704,7 @@ mod tests {
         assert!(diff2.added_requests.is_empty());
         assert_eq!(diff2.active_updates.len(), 1);
         assert_eq!(diff2.active_updates[0].new_token_ids.len(), 8_192);
-        assert_eq!(diff2.active_updates[0].newly_appended_page_ids.len(), 128);
+        assert_eq!(diff2.active_updates[0].newly_appended_page_ids.len(), 512);
         assert!(diff2.handoff_ready.is_empty());
 
         // Both slots busy -> third prepare must fail until SlotA commits.
@@ -713,7 +713,7 @@ mod tests {
             SchedulerError::SlotBusy(BufferSlot::SlotA)
         );
 
-        // Commit SlotA, then prepare chunk 3 (remaining 3,616 tokens = 57 pages) on SlotA.
+        // Commit SlotA, then prepare chunk 3 (remaining 3,616 tokens = 226 pages of 16 tokens) on SlotA.
         sched
             .commit_step_output(BackendStepOutput {
                 step_id: diff1.step_id,
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(diff3.slot, BufferSlot::SlotA);
         assert_eq!(diff3.active_updates.len(), 1);
         assert_eq!(diff3.active_updates[0].new_token_ids.len(), 3_616);
-        assert_eq!(diff3.active_updates[0].newly_appended_page_ids.len(), 57);
+        assert_eq!(diff3.active_updates[0].newly_appended_page_ids.len(), 226);
         assert_eq!(diff3.handoff_ready, vec![1]);
     }
 

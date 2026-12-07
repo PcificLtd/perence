@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce, Tag};
@@ -172,8 +172,45 @@ pub enum SealOutcome {
     SkippedZeroTtl,
 }
 
-/// Server-held second factor of one sealed object. Boxed so its address is stable for `mlock`.
-struct ObjectEraseSecret(Box<Zeroizing<[u8; 32]>>);
+/// Server-held second factor of one sealed object.
+///
+/// When OS memory protection is requested, secrets live in dedicated page-aligned `mmap` slabs
+/// rather than the general malloc heap so empty pages are cleanly `munlock`ed and `munmap`ped
+/// without leaking locked pages across requests.
+struct ObjectEraseSecret {
+    storage: SecretStorage,
+}
+
+enum SecretStorage {
+    Heap(Box<Zeroizing<[u8; 32]>>),
+    #[cfg(unix)]
+    Slab {
+        page_id: usize,
+        slot_idx: usize,
+        ptr: *mut [u8; 32],
+    },
+}
+
+// SAFETY: `Slab` uniquely owns its 32-byte slot inside a slab page that remains mapped until
+// this `ObjectEraseSecret` returns the slot in `Drop`.
+unsafe impl Send for SecretStorage {}
+unsafe impl Sync for SecretStorage {}
+
+impl Drop for ObjectEraseSecret {
+    fn drop(&mut self) {
+        self.erase();
+        #[cfg(unix)]
+        if let SecretStorage::Slab {
+            page_id, slot_idx, ..
+        } = self.storage
+        {
+            secret_slab()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .free(page_id, slot_idx);
+        }
+    }
+}
 
 impl fmt::Debug for ObjectEraseSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -716,27 +753,223 @@ impl RunState {
 
 impl ObjectEraseSecret {
     fn generate(mode: MemoryProtectionMode) -> Result<Self, BlindCacheError> {
-        let mut secret = Box::new(Zeroizing::new([0u8; 32]));
-        fill_random(&mut secret[..])?;
         match mode {
-            MemoryProtectionMode::Off => {}
-            MemoryProtectionMode::BestEffort => {
-                protect_secret_region(&secret[..], false)?;
+            MemoryProtectionMode::Off => {
+                let mut secret = Box::new(Zeroizing::new([0u8; 32]));
+                fill_random(&mut secret[..])?;
+                Ok(Self {
+                    storage: SecretStorage::Heap(secret),
+                })
             }
-            MemoryProtectionMode::Strict => {
-                protect_secret_region(&secret[..], true)?;
+            MemoryProtectionMode::BestEffort | MemoryProtectionMode::Strict => {
+                let strict = mode == MemoryProtectionMode::Strict;
+                #[cfg(unix)]
+                {
+                    #[cfg(not(target_os = "linux"))]
+                    if strict {
+                        return Err(BlindCacheError::MemoryProtectionUnavailable(
+                            "MADV_DONTDUMP and mlock protection is only implemented on Linux"
+                                .into(),
+                        ));
+                    }
+                    let (page_id, slot_idx, ptr) = secret_slab().lock().unwrap().alloc(strict)?;
+                    let out = Self {
+                        storage: SecretStorage::Slab {
+                            page_id,
+                            slot_idx,
+                            ptr,
+                        },
+                    };
+                    // SAFETY: `out` uniquely owns the 32-byte slot at `ptr`.
+                    let bytes = unsafe { &mut *ptr };
+                    fill_random(&mut bytes[..])?;
+                    Ok(out)
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut secret = Box::new(Zeroizing::new([0u8; 32]));
+                    fill_random(&mut secret[..])?;
+                    protect_secret_region(&secret[..], strict)?;
+                    Ok(Self {
+                        storage: SecretStorage::Heap(secret),
+                    })
+                }
             }
         }
-        Ok(Self(secret))
     }
 
     fn expose(&self) -> &[u8; 32] {
-        &self.0
+        match &self.storage {
+            SecretStorage::Heap(secret) => secret,
+            #[cfg(unix)]
+            SecretStorage::Slab { ptr, .. } => {
+                // SAFETY: slot remains mapped and exclusively owned for the lifetime of `self`.
+                unsafe { &**ptr }
+            }
+        }
     }
 
     fn erase(&mut self) {
-        self.0.zeroize();
+        match &mut self.storage {
+            SecretStorage::Heap(secret) => secret.zeroize(),
+            #[cfg(unix)]
+            SecretStorage::Slab { ptr, .. } => {
+                // SAFETY: slot remains mapped and exclusively owned for the lifetime of `self`.
+                unsafe { (&mut **ptr).zeroize() };
+            }
+        }
     }
+}
+
+#[cfg(unix)]
+struct ProtectedSlabPage {
+    base: *mut u8,
+    len: usize,
+    locked_in_ram: bool,
+    excluded_from_dump: bool,
+    free_slots: Vec<usize>,
+    live_count: usize,
+}
+
+// SAFETY: `ProtectedSlabPage` pointers are only handed out to unique `ObjectEraseSecret` owners
+// and unmapped only when `live_count == 0`.
+#[cfg(unix)]
+unsafe impl Send for ProtectedSlabPage {}
+
+#[cfg(unix)]
+struct ProtectedSecretSlab {
+    next_page_id: usize,
+    pages: HashMap<usize, ProtectedSlabPage>,
+}
+
+#[cfg(unix)]
+impl ProtectedSecretSlab {
+    fn new() -> Self {
+        Self {
+            next_page_id: 1,
+            pages: HashMap::new(),
+        }
+    }
+
+    fn alloc(&mut self, strict: bool) -> Result<(usize, usize, *mut [u8; 32]), BlindCacheError> {
+        for (&page_id, page) in &mut self.pages {
+            if strict && !(page.locked_in_ram && page.excluded_from_dump) {
+                continue;
+            }
+            if let Some(slot_idx) = page.free_slots.pop() {
+                page.live_count += 1;
+                // SAFETY: `slot_idx * 32 + 32 <= page.len` and `base` is page-aligned (>= 32).
+                let ptr = unsafe { page.base.add(slot_idx * 32) as *mut [u8; 32] };
+                return Ok((page_id, slot_idx, ptr));
+            }
+        }
+        // Allocate a dedicated anonymous page isolated from the general allocator heap.
+        // SAFETY: sysconf has no memory-safety preconditions.
+        let page_size = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+            p if p > 0 => p as usize,
+            _ => 4096,
+        };
+        // SAFETY: anonymous private mmap with valid length and protection flags.
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED || raw.is_null() {
+            return Err(BlindCacheError::MemoryProtectionUnavailable(format!(
+                "mmap(MAP_PRIVATE|MAP_ANONYMOUS) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let base = raw as *mut u8;
+        #[cfg(target_os = "linux")]
+        let (excluded, locked) = {
+            // SAFETY: `[base, base + page_size)` is a freshly mapped anonymous page.
+            let excluded =
+                unsafe { libc::madvise(base as *mut libc::c_void, page_size, libc::MADV_DONTDUMP) }
+                    == 0;
+            let locked = unsafe { libc::mlock(base as *const libc::c_void, page_size) } == 0;
+            (excluded, locked)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (excluded, locked) = (false, false);
+
+        if strict && !(excluded && locked) {
+            // SAFETY: release the freshly mapped page before returning an error.
+            unsafe {
+                if locked {
+                    let _ = libc::munlock(base as *const libc::c_void, page_size);
+                }
+                let _ = libc::munmap(base as *mut libc::c_void, page_size);
+            }
+            return Err(BlindCacheError::MemoryProtectionUnavailable(format!(
+                "madvise(MADV_DONTDUMP) ok={excluded}, mlock ok={locked}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let slots_per_page = (page_size / 32).max(1);
+        let mut free_slots: Vec<usize> = (1..slots_per_page).rev().collect();
+        free_slots.shrink_to_fit();
+        let page_id = self.next_page_id;
+        self.next_page_id += 1;
+        self.pages.insert(
+            page_id,
+            ProtectedSlabPage {
+                base,
+                len: page_size,
+                locked_in_ram: locked,
+                excluded_from_dump: excluded,
+                free_slots,
+                live_count: 1,
+            },
+        );
+        Ok((page_id, 0, base as *mut [u8; 32]))
+    }
+
+    fn free(&mut self, page_id: usize, slot_idx: usize) {
+        let should_unmap = if let Some(page) = self.pages.get_mut(&page_id) {
+            page.live_count = page.live_count.saturating_sub(1);
+            if page.live_count == 0 {
+                true
+            } else {
+                page.free_slots.push(slot_idx);
+                false
+            }
+        } else {
+            false
+        };
+        if should_unmap && let Some(page) = self.pages.remove(&page_id) {
+            // SAFETY: `live_count == 0`, so no `ObjectEraseSecret` references this page anymore.
+            unsafe {
+                if page.locked_in_ram {
+                    let _ = libc::munlock(page.base as *const libc::c_void, page.len);
+                }
+                let _ = libc::munmap(page.base as *mut libc::c_void, page.len);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+}
+
+#[cfg(unix)]
+fn secret_slab() -> &'static Mutex<ProtectedSecretSlab> {
+    static SLAB: OnceLock<Mutex<ProtectedSecretSlab>> = OnceLock::new();
+    SLAB.get_or_init(|| Mutex::new(ProtectedSecretSlab::new()))
+}
+
+/// Number of dedicated protected slab pages currently mapped for [`ObjectEraseSecret`] slots.
+#[cfg(all(test, unix))]
+pub(crate) fn protected_secret_slab_page_count() -> usize {
+    secret_slab().lock().unwrap().page_count()
 }
 
 impl SealedObject {
@@ -1919,7 +2152,9 @@ mod tests {
 
     #[test]
     fn erase_secret_debug_is_redacted() {
-        let s = ObjectEraseSecret(Box::new(Zeroizing::new([0x5A; 32])));
+        let s = ObjectEraseSecret {
+            storage: SecretStorage::Heap(Box::new(Zeroizing::new([0x5A; 32]))),
+        };
         assert_eq!(format!("{s:?}"), "ObjectEraseSecret([REDACTED])");
     }
 
@@ -2148,6 +2383,84 @@ mod tests {
             c.open_object(&KEY_A, open_req(binding("acme", "r"), "ckpt", T0 + 2))
                 .unwrap_err(),
             BlindCacheError::IntegrityFailure
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn object_erase_secret_slab_reuses_slots_and_unmaps_pages_without_mlock_leak() {
+        let mut c = EphemeralRunCache::new(EphemeralRunCacheConfig {
+            max_bytes: 16 * 1024 * 1024,
+            memory_protection: MemoryProtectionMode::BestEffort,
+        });
+        let data = pattern(1024);
+        // Seal 200 distinct objects so multiple slots share the dedicated protected slab page(s).
+        for i in 0..200u32 {
+            let obj = format!("obj-{i}");
+            c.seal_object(&KEY_A, seal_req(binding("acme", "r"), &obj, T0), &data)
+                .unwrap();
+        }
+        let peak_pages = protected_secret_slab_page_count();
+        assert!(
+            (1..=4).contains(&peak_pages),
+            "200 32-byte secrets should pack densely into dedicated slab pages, got {peak_pages}"
+        );
+        // Deleting the run erases and frees every secret, allowing empty slab pages to munlock+munmap.
+        c.delete_run("acme", "r");
+        drop(c);
+        // If no other parallel test holds BestEffort secrets, page count returns to 0;
+        // verify our own fresh isolated secrets allocate and release cleanly.
+        let before = protected_secret_slab_page_count();
+        let secrets: Vec<_> = (0..16)
+            .map(|_| ObjectEraseSecret::generate(MemoryProtectionMode::BestEffort).unwrap())
+            .collect();
+        assert!(protected_secret_slab_page_count() >= before.max(1));
+        drop(secrets);
+        assert!(protected_secret_slab_page_count() <= before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_protected_secret_slab_returns_vmlck_to_baseline() {
+        fn read_vmlck_kb() -> Option<usize> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmLck:") {
+                    return rest.split_whitespace().next()?.parse().ok();
+                }
+            }
+            None
+        }
+
+        // Serialize against parallel ephemeral_blind_cache tests so process-wide VmLck reflects
+        // only this test's isolated ProtectedSecretSlab allocations and munlock+munmap frees.
+        let _global_guard = secret_slab().lock().unwrap_or_else(|e| e.into_inner());
+        let baseline_kb = read_vmlck_kb().unwrap_or(0);
+        let mut slab = ProtectedSecretSlab::new();
+        let mut handles = Vec::with_capacity(256);
+        for _ in 0..256 {
+            let (page_id, slot_idx, _) = slab.alloc(false).unwrap();
+            handles.push((page_id, slot_idx));
+        }
+        let peak_kb = read_vmlck_kb().unwrap_or(0);
+        let peak_pages = slab.page_count();
+        for (page_id, slot_idx) in handles {
+            slab.free(page_id, slot_idx);
+        }
+        let after_kb = read_vmlck_kb().unwrap_or(0);
+        assert_eq!(slab.page_count(), 0);
+        eprintln!(
+            "[BENCH_P2_19_MLOCK] 256 ObjectEraseSecrets: baseline_VmLck={} KiB, peak_VmLck={} KiB ({} slab pages), after_drop_VmLck={} KiB",
+            baseline_kb, peak_kb, peak_pages, after_kb
+        );
+        // 256 secrets pack into <= 4 slab pages instead of 256 leaked OS pages (1,024+ KiB).
+        assert!(
+            peak_kb <= baseline_kb + 64,
+            "256 slabbed secrets should lock <= 64 KiB, got peak={peak_kb} vs baseline={baseline_kb}"
+        );
+        assert!(
+            after_kb <= baseline_kb,
+            "dropping secrets must munlock+munmap slab pages (after={after_kb} KiB > baseline={baseline_kb} KiB)"
         );
     }
 }

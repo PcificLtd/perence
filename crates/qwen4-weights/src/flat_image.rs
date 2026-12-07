@@ -68,10 +68,28 @@ pub fn should_evict_q4bin_page_cache(
     mem_available_bytes: Option<u64>,
     env_override: Option<&str>,
 ) -> bool {
+    should_evict_q4bin_page_cache_for_host(file_bytes, mem_available_bytes, false, env_override)
+}
+
+/// Host-aware page-cache eviction policy for `.q4bin` reads.
+///
+/// On unified-memory (UMA) systems such as GB10 (128 GiB shared CPU+GPU RAM), OS page cache and
+/// GPU weights compete for the exact same physical RAM pool, so leaving a 22 GiB `.q4bin` in page
+/// cache double-buffers the entire model. UMA therefore always evicts unless explicitly disabled
+/// via `QWEN4_Q4BIN_EVICT_PAGE_CACHE=0|false`.
+pub fn should_evict_q4bin_page_cache_for_host(
+    file_bytes: u64,
+    mem_available_bytes: Option<u64>,
+    unified_memory: bool,
+    env_override: Option<&str>,
+) -> bool {
     match env_override.map(str::trim) {
         Some("1" | "true") => return true,
         Some("0" | "false") => return false,
         _ => {}
+    }
+    if unified_memory {
+        return true;
     }
     !mem_available_bytes
         .is_some_and(|avail| avail >= file_bytes.saturating_add(PAGE_CACHE_KEEP_HEADROOM_BYTES))
@@ -236,9 +254,9 @@ pub fn classify_linux_fs_magic(f_type: i64) -> FlatLoadMode {
     match f_type {
         EXT4_SUPER_MAGIC
         | XFS_SUPER_MAGIC
-        | TMPFS_MAGIC
         | OVERLAYFS_SUPER_MAGIC
         | BTRFS_SUPER_MAGIC => FlatLoadMode::Direct,
+        TMPFS_MAGIC => FlatLoadMode::Warm,
         FUSE_SUPER_MAGIC
         | NFS_SUPER_MAGIC
         | SMB2_SUPER_MAGIC
@@ -361,6 +379,9 @@ pub struct FlatStreamOptions {
     /// Persistent `pread` worker threads for the network-filesystem path. Each worker reads whole
     /// chunks into free ring slots and hands them to the consumer in completion order.
     pub parallel_readers: usize,
+    /// Set on unified-memory (UMA) hosts so buffered/network `.q4bin` reads always evict page
+    /// cache instead of double-buffering 22 GiB of weights in shared physical RAM.
+    pub unified_memory: bool,
 }
 
 impl Default for FlatStreamOptions {
@@ -374,11 +395,22 @@ impl Default for FlatStreamOptions {
             chunk_bytes: DIRECT_CHUNK_BYTES,
             auto_detect: false,
             parallel_readers: NVME_PARALLEL_READERS,
+            unified_memory: false,
         }
     }
 }
 
 impl FlatStreamOptions {
+    /// Marks options for a unified-memory host, forcing `.q4bin` page-cache eviction on buffered
+    /// and network reads unless explicitly overridden by `QWEN4_Q4BIN_EVICT_PAGE_CACHE=0`.
+    pub fn with_unified_memory(mut self, unified_memory: bool) -> Self {
+        self.unified_memory = unified_memory;
+        if unified_memory {
+            self.drop_page_cache_after_chunk = true;
+        }
+        self
+    }
+
     /// Local NVMe serverless preset: 16 `O_DIRECT` reader threads, checksum verification disabled.
     pub fn fast_serverless() -> Self {
         Self {
@@ -390,6 +422,7 @@ impl FlatStreamOptions {
             chunk_bytes: DIRECT_CHUNK_BYTES,
             auto_detect: false,
             parallel_readers: NVME_PARALLEL_READERS,
+            unified_memory: false,
         }
     }
 
@@ -407,6 +440,7 @@ impl FlatStreamOptions {
             chunk_bytes: NETWORK_CHUNK_BYTES,
             auto_detect: false,
             parallel_readers: NETWORK_PARALLEL_READERS,
+            unified_memory: false,
         }
     }
 
@@ -426,6 +460,7 @@ impl FlatStreamOptions {
                 chunk_bytes: DIRECT_CHUNK_BYTES,
                 auto_detect: true,
                 parallel_readers: NVME_PARALLEL_READERS,
+                unified_memory: false,
             },
             FlatLoadMode::Direct => Self {
                 threads: 16,
@@ -436,6 +471,7 @@ impl FlatStreamOptions {
                 chunk_bytes: DIRECT_CHUNK_BYTES,
                 auto_detect: false,
                 parallel_readers: NVME_PARALLEL_READERS,
+                unified_memory: false,
             },
             FlatLoadMode::Warm => Self {
                 threads: 16,
@@ -446,6 +482,7 @@ impl FlatStreamOptions {
                 chunk_bytes: DIRECT_CHUNK_BYTES,
                 auto_detect: false,
                 parallel_readers: NVME_PARALLEL_READERS,
+                unified_memory: false,
             },
             FlatLoadMode::Network => Self {
                 verify_checksum,
@@ -474,6 +511,10 @@ impl FlatStreamOptions {
         let mut resolved = Self::for_mode(mode, self.verify_checksum);
         if self.chunk_bytes != DIRECT_CHUNK_BYTES {
             resolved.chunk_bytes = self.chunk_bytes;
+        }
+        if self.unified_memory {
+            resolved.unified_memory = true;
+            resolved.drop_page_cache_after_chunk = true;
         }
         resolved
     }
@@ -549,6 +590,7 @@ impl From<FlatLoadOptions> for FlatStreamOptions {
             chunk_bytes: DIRECT_CHUNK_BYTES,
             auto_detect: false,
             parallel_readers: opts.threads,
+            unified_memory: false,
         }
     }
 }
@@ -1125,7 +1167,17 @@ pub fn save_flat_payload_atomic(
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = path.with_extension("q4bin.tmp");
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("weights.q4bin"));
+    static FLAT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = FLAT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
@@ -2023,9 +2075,10 @@ where
         .verify_checksum
         .then(|| StreamingChecksumCollector::new(data_len));
     let drop_cache = options.drop_page_cache_after_chunk
-        && should_evict_q4bin_page_cache(
+        && should_evict_q4bin_page_cache_for_host(
             (data_offset + data_len) as u64,
             mem_available_bytes(),
+            options.unified_memory,
             std::env::var("QWEN4_Q4BIN_EVICT_PAGE_CACHE").ok().as_deref(),
         );
     let fadvise_willneed = plan.fadvise_willneed;
@@ -3159,11 +3212,10 @@ mod tests {
         assert_eq!(FlatLoadMode::parse_mode("warm"), Some(FlatLoadMode::Warm));
         assert_eq!(FlatLoadMode::parse_mode("network"), Some(FlatLoadMode::Network));
 
-        // 2. Pure Linux statfs f_type classification for local NVMe vs network/FUSE vs unknown.
+        // 2. Pure Linux statfs f_type classification for local NVMe vs tmpfs vs network/FUSE vs unknown.
         for local_magic in [
             0xef53_i64,      // EXT4_SUPER_MAGIC
             0x5846_5342_i64, // XFS_SUPER_MAGIC
-            0x0102_1994_i64, // TMPFS_MAGIC
             0x794c_7630_i64, // OVERLAYFS_SUPER_MAGIC
             0x9123_683e_i64, // BTRFS_SUPER_MAGIC
         ] {
@@ -3173,6 +3225,11 @@ mod tests {
                 "local fs magic {local_magic:#x} must select Direct"
             );
         }
+        assert_eq!(
+            classify_linux_fs_magic(0x0102_1994_i64), // TMPFS_MAGIC
+            FlatLoadMode::Warm,
+            "tmpfs does not support O_DIRECT and must route to Warm"
+        );
         for net_magic in [
             0x6573_5546_i64, // FUSE_SUPER_MAGIC (MooseFS)
             0x6969_i64,      // NFS_SUPER_MAGIC
@@ -3677,6 +3734,20 @@ mod tests {
         }
         assert!(!should_evict_q4bin_page_cache(file, Some(250 * GIB), Some("maybe")));
         assert!(should_evict_q4bin_page_cache(file, None, Some("")));
+        // On UMA (e.g. 128 GiB GB10), always evict even when MemAvailable looks large, unless
+        // explicitly disabled by env override.
+        assert!(should_evict_q4bin_page_cache_for_host(
+            file,
+            Some(128 * GIB),
+            true,
+            None
+        ));
+        assert!(!should_evict_q4bin_page_cache_for_host(
+            file,
+            Some(128 * GIB),
+            true,
+            Some("0")
+        ));
     }
 
     #[test]

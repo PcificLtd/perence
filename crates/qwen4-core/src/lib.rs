@@ -65,7 +65,8 @@ pub const RTX_PRO_6000_VRAM_BYTES: usize = 96 * 1024 * 1024 * 1024;
 
 /// Default serving budget for 1P1D Spark deployment.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 300_000;
-pub const DEFAULT_PAGE_SIZE: usize = 64;
+/// Live GPU paged KV block size (16 tokens per page).
+pub const DEFAULT_PAGE_SIZE: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -359,11 +360,12 @@ impl Qwen4Config {
             * 2
     }
 
-    /// Bytes for one linear-attention conv window slot across all linear layers (BF16).
+    /// Bytes for one linear-attention conv window slot across all linear layers (`[8192, 3]` F32).
     pub fn conv_state_bytes_per_slot(&self) -> usize {
         let qkv_dim = self.linear_num_key_heads * self.linear_key_head_dim * 2
             + self.linear_num_value_heads * self.linear_value_head_dim;
-        self.num_linear_attention_layers() * qkv_dim * self.linear_conv_kernel_dim * 2
+        let conv_history = self.linear_conv_kernel_dim.saturating_sub(1).max(1);
+        self.num_linear_attention_layers() * qkv_dim * conv_history * 4
     }
 
     pub fn rotary_dim(&self) -> usize {
@@ -439,6 +441,11 @@ mod tests {
 
         // 30 layers * 32 value_heads * 128 * 128 * 2 bytes = 31,457,280 bytes (30 MiB)
         assert_eq!(cfg.ssm_state_bytes_per_slot(), 30 * 1024 * 1024);
+        // 30 layers * 8192 channels * (kernel_dim - 1 = 3) * 4 bytes (F32) = 2,949,120 bytes (2.8125 MiB)
+        assert_eq!(cfg.conv_state_bytes_per_slot(), 2_949_120);
+        assert_eq!(DEFAULT_PAGE_SIZE, 16);
+        assert_eq!(PLE_LAYER_ID, 1);
+        assert_eq!(cfg.ple_layer_ids, vec![1]);
     }
 
     #[test]

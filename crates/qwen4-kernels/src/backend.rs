@@ -86,8 +86,8 @@ pub struct L2PersistenceWindow {
 
 impl L2PersistenceWindow {
     /// Build a persisting L2 window clamped to an explicit `max_persisting_bytes` hardware limit,
-    /// clamping `hit_ratio` to `[0.0, 1.0]`, and setting `Persisting` hits with `EvictFirst`
-    /// streaming misses.
+    /// clamping `hit_ratio` to `[0.0, 1.0]`, and setting `Persisting` hits with `Normal` misses
+    /// (avoiding `EvictFirst`, which degrades non-pinned KV/SSM/router reads on GB10).
     pub fn for_limit(
         base_ptr: u64,
         requested_bytes: usize,
@@ -104,7 +104,7 @@ impl L2PersistenceWindow {
                 hit_ratio.clamp(0.0, 1.0)
             },
             hit_prop: L2CachePolicy::Persisting,
-            miss_prop: L2CachePolicy::EvictFirst,
+            miss_prop: L2CachePolicy::Normal,
         }
     }
 
@@ -125,8 +125,7 @@ impl L2PersistenceWindow {
     }
 
     /// Build a GB10 persisting L2 window, clamping size to `GB10_MAX_PERSISTING_L2_BYTES` (18 MiB),
-    /// clamping `hit_ratio` to `[0.0, 1.0]`, and setting `Persisting` hits with `EvictFirst`
-    /// streaming misses.
+    /// clamping `hit_ratio` to `[0.0, 1.0]`, and setting `Persisting` hits with `Normal` misses.
     pub fn for_gb10(base_ptr: u64, requested_bytes: usize, hit_ratio: f32) -> Self {
         Self::for_limit(
             base_ptr,
@@ -481,6 +480,7 @@ mod cuda_impl {
     type CuFunction = *mut c_void;
     type CuStream = *mut c_void;
     type CuEvent = *mut c_void;
+    type CuMemGenericAllocationHandle = u64;
     type CublasLtHandle = *mut c_void;
     type CublasStatus = c_int;
 
@@ -496,6 +496,7 @@ mod cuda_impl {
     const CU_MEM_LOCATION_TYPE_HOST_NUMA: c_uint = 0x03;
     const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 0x03;
     const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0x00;
+    const CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: c_uint = 0x01;
     const CU_DEV_RESOURCE_TYPE_SM: c_uint = 1;
     const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 0x01;
     const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
@@ -1286,22 +1287,25 @@ mod cuda_impl {
         }
     }
 
-    /// Architecture F: 2 MiB VMM device memory allocation (`CU_MEM_LOCATION_TYPE_DEVICE`, 248 GB/s
-    /// on GB10) with optional `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` export/import so a
-    /// weight-keeper daemon can hand off the entire 22 GB `.q4bin` image over a Unix domain socket
-    /// (`SCM_RIGHTS`) in <0.25 s on warm restart.
+    /// 2 MiB CUDA Virtual Memory Management (VMM) device buffer supporting both:
+    /// - Architecture F POSIX FD export/import (`CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`) for
+    ///   sub-second `.q4bin` weight handoff via `qwen4_weight_keeper`, and
+    /// - Elastic multi-chunk growth via [`Self::grow`] without copying existing device pages.
     pub struct VmmDeviceBuffer {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
+        device_ordinal: c_int,
         va_ptr: CuDevicePtr,
-        handle: CuMemGenericAllocationHandle,
+        plan: VmmAllocationPlan,
         mapped_bytes: usize,
         logical_bytes: usize,
+        chunks: Vec<(usize, CuMemGenericAllocationHandle)>,
         posix_exportable: bool,
     }
 
-    // SAFETY: `VmmDeviceBuffer` uniquely owns its VA reservation and physical VMM handle reference.
+    // SAFETY: `VmmDeviceBuffer` uniquely owns its VA reservation and physical VMM handles.
     unsafe impl Send for VmmDeviceBuffer {}
+    // SAFETY: Device pointer reads are synchronized externally via CUDA streams.
     unsafe impl Sync for VmmDeviceBuffer {}
 
     impl VmmDeviceBuffer {
@@ -1317,6 +1321,14 @@ mod cuda_impl {
             self.mapped_bytes
         }
 
+        pub fn reserved_bytes(&self) -> usize {
+            self.plan.virtual_reserve_bytes
+        }
+
+        pub fn granularity(&self) -> usize {
+            self.plan.granularity
+        }
+
         pub fn is_posix_exportable(&self) -> bool {
             self.posix_exportable
         }
@@ -1324,9 +1336,9 @@ mod cuda_impl {
         /// Exports the physical VMM allocation handle as a Linux POSIX file descriptor
         /// (`cuMemExportToShareableHandle`, ~0.075 ms on GB10). Caller owns the returned FD.
         pub fn export_posix_fd(&self) -> Result<i32> {
-            if !self.posix_exportable {
+            if !self.posix_exportable || self.chunks.len() != 1 {
                 return Err(KernelError::CudaUnavailable(
-                    "VmmDeviceBuffer was not created with POSIX FD export enabled".into(),
+                    "VmmDeviceBuffer was not created as a single POSIX FD exportable chunk".into(),
                 ));
             }
             let Some(export_fn) = self.driver.cu_mem_export_to_shareable_handle else {
@@ -1338,34 +1350,114 @@ mod cuda_impl {
                 (self.driver.cu_ctx_set_current)(self.context)
             })?;
             let mut fd: c_int = -1;
+            let handle = self.chunks[0].1;
             // SAFETY: For `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, `shareableHandle` is `*mut c_int`.
             check_cu("cuMemExportToShareableHandle", unsafe {
                 export_fn(
                     ptr::from_mut(&mut fd).cast::<c_void>(),
-                    self.handle,
+                    handle,
                     CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
                     0,
                 )
             })?;
             Ok(fd)
         }
+
+        /// Elastically backs additional 2 MiB physical chunks so `[0..target_bytes)` is mapped.
+        pub fn grow(&mut self, target_bytes: usize) -> Result<usize> {
+            let Some(delta) = self.plan.growth_bytes_needed(self.mapped_bytes, target_bytes) else {
+                return Err(KernelError::OutOfBounds {
+                    name: "VmmDeviceBuffer::grow",
+                    index: target_bytes,
+                    limit: self.plan.virtual_reserve_bytes,
+                });
+            };
+            if delta == 0 {
+                return Ok(self.mapped_bytes);
+            }
+            let (Some(cu_create), Some(cu_map), Some(cu_set_access), Some(cu_release), Some(cu_unmap)) = (
+                self.driver.cu_mem_create,
+                self.driver.cu_mem_map,
+                self.driver.cu_mem_set_access,
+                self.driver.cu_mem_release,
+                self.driver.cu_mem_unmap,
+            ) else {
+                return Err(KernelError::CudaUnavailable(
+                    "CUDA VMM driver symbols unavailable".into(),
+                ));
+            };
+            check_cu("cuCtxSetCurrent", unsafe {
+                (self.driver.cu_ctx_set_current)(self.context)
+            })?;
+            let prop = CuMemAllocationProp {
+                alloc_type: CU_MEM_ALLOCATION_TYPE_PINNED,
+                requested_handle_types: CU_MEM_HANDLE_TYPE_NONE,
+                location: CuMemLocation {
+                    location_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: self.device_ordinal,
+                },
+                win32_handle_metadata: ptr::null_mut(),
+                alloc_flags: CuMemAllocationPropAllocFlags {
+                    compression_type: 0,
+                    gpu_direct_rdma_capable: 0,
+                    usage: 0,
+                    reserved: [0; 4],
+                },
+            };
+            let mut handle: CuMemGenericAllocationHandle = 0;
+            // SAFETY: `prop` matches CUDA VMM `CUmemAllocationProp` ABI; `delta` is granularity-aligned.
+            check_cu("cuMemCreate", unsafe { cu_create(&mut handle, delta, &prop, 0) })?;
+            let map_addr = self.va_ptr + self.mapped_bytes as u64;
+            if let Err(err) = check_cu("cuMemMap", unsafe { cu_map(map_addr, delta, 0, handle, 0) })
+            {
+                unsafe {
+                    let _ = cu_release(handle);
+                }
+                return Err(err);
+            }
+            let access = CuMemAccessDesc {
+                location: CuMemLocation {
+                    location_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: self.device_ordinal,
+                },
+                flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+            };
+            if let Err(err) = check_cu("cuMemSetAccess", unsafe {
+                cu_set_access(map_addr, delta, &access, 1)
+            }) {
+                unsafe {
+                    let _ = cu_unmap(map_addr, delta);
+                    let _ = cu_release(handle);
+                }
+                return Err(err);
+            }
+            self.chunks.push((delta, handle));
+            self.mapped_bytes += delta;
+            self.logical_bytes = self.logical_bytes.max(self.mapped_bytes);
+            Ok(self.mapped_bytes)
+        }
     }
 
     impl Drop for VmmDeviceBuffer {
         fn drop(&mut self) {
-            if self.va_ptr != 0 && self.mapped_bytes > 0 {
-                // SAFETY: Reverses `cuMemMap`, `cuMemRelease`, and `cuMemAddressFree` once on drop.
-                unsafe {
-                    let _ = (self.driver.cu_ctx_set_current)(self.context);
-                    if let Some(unmap) = self.driver.cu_mem_unmap {
-                        let _ = unmap(self.va_ptr, self.mapped_bytes);
+            if self.va_ptr == 0 {
+                return;
+            }
+            // SAFETY: Reverses `cuMemMap`, `cuMemRelease`, and `cuMemAddressFree` once on drop.
+            unsafe {
+                let _ = (self.driver.cu_ctx_set_current)(self.context);
+                if let (Some(cu_unmap), Some(cu_release)) =
+                    (self.driver.cu_mem_unmap, self.driver.cu_mem_release)
+                {
+                    let mut off = 0usize;
+                    for &(len, handle) in &self.chunks {
+                        let _ = cu_unmap(self.va_ptr + off as u64, len);
+                        let _ = cu_release(handle);
+                        off += len;
                     }
-                    if let Some(release) = self.driver.cu_mem_release {
-                        let _ = release(self.handle);
-                    }
-                    if let Some(free) = self.driver.cu_mem_address_free {
-                        let _ = free(self.va_ptr, self.mapped_bytes);
-                    }
+                }
+                if let Some(cu_free_va) = self.driver.cu_mem_address_free {
+                    let _ = cu_free_va(self.va_ptr, self.plan.virtual_reserve_bytes);
                 }
             }
         }
@@ -2814,10 +2906,12 @@ mod cuda_impl {
             Ok(VmmDeviceBuffer {
                 driver: Arc::clone(&self.driver),
                 context: self.context,
+                device_ordinal: self.device,
                 va_ptr,
-                handle,
+                plan: VmmAllocationPlan::new(mapped_bytes, mapped_bytes, gran),
                 mapped_bytes,
                 logical_bytes: bytes,
+                chunks: vec![(mapped_bytes, handle)],
                 posix_exportable,
             })
         }
@@ -2909,10 +3003,12 @@ mod cuda_impl {
             Ok(VmmDeviceBuffer {
                 driver: Arc::clone(&self.driver),
                 context: self.context,
+                device_ordinal: self.device,
                 va_ptr,
-                handle,
+                plan: VmmAllocationPlan::new(mapped_bytes, mapped_bytes, align),
                 mapped_bytes,
                 logical_bytes,
+                chunks: vec![(mapped_bytes, handle)],
                 posix_exportable: true,
             })
         }
@@ -3079,6 +3175,87 @@ mod cuda_impl {
             };
             pool.ensure_mapped(initial_mapped_bytes)?;
             Ok(pool)
+        }
+
+        /// Allocates a 2 MiB VMM-backed device buffer reserving `max_bytes` of contiguous GPU VA
+        /// space and initially backing `initial_bytes` with 2 MiB physical chunks (`cuMemCreate`).
+        pub fn alloc_vmm_bytes(
+            &self,
+            initial_bytes: usize,
+            max_bytes: usize,
+        ) -> Result<VmmDeviceBuffer> {
+            self.make_current()?;
+            let (Some(cu_gran), Some(cu_reserve), Some(cu_free_va)) = (
+                self.driver.cu_mem_get_allocation_granularity,
+                self.driver.cu_mem_address_reserve,
+                self.driver.cu_mem_address_free,
+            ) else {
+                return Err(KernelError::CudaUnavailable(
+                    "CUDA VMM driver symbols unavailable".into(),
+                ));
+            };
+            let prop = CuMemAllocationProp {
+                alloc_type: CU_MEM_ALLOCATION_TYPE_PINNED,
+                requested_handle_types: CU_MEM_HANDLE_TYPE_NONE,
+                location: CuMemLocation {
+                    location_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                    id: self.device,
+                },
+                win32_handle_metadata: ptr::null_mut(),
+                alloc_flags: CuMemAllocationPropAllocFlags {
+                    compression_type: 0,
+                    gpu_direct_rdma_capable: 0,
+                    usage: 0,
+                    reserved: [0; 4],
+                },
+            };
+            let mut gran: usize = VMM_DEFAULT_GRANULARITY_BYTES;
+            check_cu("cuMemGetAllocationGranularity", unsafe {
+                cu_gran(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED)
+            })?;
+            let plan = VmmAllocationPlan::new(initial_bytes, max_bytes, gran);
+            let mut va_ptr: CuDevicePtr = 0;
+            check_cu("cuMemAddressReserve", unsafe {
+                cu_reserve(
+                    &mut va_ptr,
+                    plan.virtual_reserve_bytes,
+                    plan.granularity,
+                    0,
+                    0,
+                )
+            })?;
+            let mut buf = VmmDeviceBuffer {
+                driver: Arc::clone(&self.driver),
+                context: self.context,
+                device_ordinal: self.device,
+                va_ptr,
+                plan,
+                mapped_bytes: 0,
+                logical_bytes: initial_bytes,
+                chunks: Vec::new(),
+                posix_exportable: false,
+            };
+            if plan.initial_mapped_bytes > 0
+                && let Err(err) = buf.grow(plan.initial_mapped_bytes)
+            {
+                let _ = cu_free_va;
+                return Err(err);
+            }
+            Ok(buf)
+        }
+
+        /// Copies `dst.len()` bytes from raw device pointer `src_ptr` into host memory.
+        ///
+        /// # Safety
+        /// `src_ptr` must be valid device memory of at least `dst.len()` bytes in this context.
+        pub unsafe fn copy_dtoh_raw(&self, dst: &mut [u8], src_ptr: u64) -> Result<()> {
+            if dst.is_empty() {
+                return Ok(());
+            }
+            self.make_current()?;
+            check_cu("cuMemcpyDtoH_v2", unsafe {
+                (self.driver.cu_memcpy_dtoh)(dst.as_mut_ptr().cast(), src_ptr, dst.len())
+            })
         }
 
         /// Allocate page-locked host memory (`cuMemHostAlloc`) for peak PCIe 5.0 async HtoD DMA.
@@ -3859,6 +4036,44 @@ pub fn nvcc_cubin_args(sm_major: u32, sm_minor: u32) -> Vec<String> {
     ]
 }
 
+/// 2 MiB CUDA Virtual Memory Management (VMM) physical backing granularity.
+pub const VMM_DEFAULT_GRANULARITY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Pure geometry planner for 2 MiB CUDA VMM (`cuMemAddressReserve` / `cuMemCreate`) allocations,
+/// enabling elastic KV/SSM backing growth without reallocating or copying existing device pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmmAllocationPlan {
+    pub granularity: usize,
+    pub virtual_reserve_bytes: usize,
+    pub initial_mapped_bytes: usize,
+}
+
+impl VmmAllocationPlan {
+    pub fn new(initial_bytes: usize, max_bytes: usize, granularity: usize) -> Self {
+        let gran = granularity.max(VMM_DEFAULT_GRANULARITY_BYTES);
+        let align = |n: usize| n.div_ceil(gran).saturating_mul(gran);
+        let initial_mapped_bytes = if initial_bytes == 0 { 0 } else { align(initial_bytes) };
+        let virtual_reserve_bytes = align(max_bytes.max(initial_bytes).max(gran));
+        Self {
+            granularity: gran,
+            virtual_reserve_bytes,
+            initial_mapped_bytes,
+        }
+    }
+
+    /// Bytes to map in an additional `cuMemCreate` chunk to cover `target_bytes`.
+    pub fn growth_bytes_needed(&self, current_mapped_bytes: usize, target_bytes: usize) -> Option<usize> {
+        if target_bytes <= current_mapped_bytes {
+            return Some(0);
+        }
+        let needed_total = target_bytes.div_ceil(self.granularity).checked_mul(self.granularity)?;
+        if needed_total > self.virtual_reserve_bytes {
+            return None;
+        }
+        Some(needed_total - current_mapped_bytes)
+    }
+}
+
 /// Persisting-L2 ceiling used when the driver does not report
 /// `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`: 96 MiB on RTX PRO 6000 class L2 (128 MiB),
 /// 64 MiB on RTX 5090 class L2 (96 MiB), otherwise the GB10 18 MiB ceiling clamped to the L2 size.
@@ -3889,7 +4104,7 @@ mod tests {
         let w_rtx = L2PersistenceWindow::for_profile(&rtx, 0x1000, ssm_30_mib, 1.0);
         assert_eq!(w_rtx.num_bytes, ssm_30_mib);
         assert_eq!(w_rtx.hit_prop, L2CachePolicy::Persisting);
-        assert_eq!(w_rtx.miss_prop, L2CachePolicy::EvictFirst);
+        assert_eq!(w_rtx.miss_prop, L2CachePolicy::Normal);
 
         // Requesting beyond RTX 5090 ceiling clamps to 64 MiB.
         let w_rtx_over =

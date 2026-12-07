@@ -4369,9 +4369,32 @@ pub fn concurrent_fused_lmhead_chunks(c: usize, wide: bool) -> Vec<(usize, usize
     (0..c).step_by(width).map(|r0| (r0, (c - r0).min(width))).collect()
 }
 
-/// Readback of the GPU-reduced concurrent `lm_head`: `[16, 32]` i32 ids + `[16, 32]` f32 probs per
-/// <= 16-row sweep (4 KiB instead of the 2 MiB of raw `[16, 510, 32]` partials).
-pub const CONCURRENT_TOPK_READBACK_BYTES: usize = CONCURRENT_FUSED_LMHEAD_ROWS * 32 * 8;
+/// Rows one GPU-reduced concurrent `lm_head` readback holds: every row of the largest plain step,
+/// which the batched path reduces in one launch.
+pub const CONCURRENT_TOPK_ROWS: usize = qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+
+/// Pinned readback of the GPU-reduced concurrent `lm_head`: `[64, 32]` i32 ids, then `[64, 32]`
+/// f32 probs, then `[64]` i32 lens (16.25 KiB, allocated once per pool).
+pub const CONCURRENT_TOPK_READBACK_BYTES: usize = CONCURRENT_TOPK_ROWS * (32 * 8 + 4);
+
+/// `(readback offset, bytes)` of the ids, probs and lens of the first `rows` reduced rows: what a
+/// step copies device-to-host (`rows * 260` bytes, 8,320 at `C = 32` instead of 786,432 bytes of
+/// raw 96-split partials).
+pub fn concurrent_topk_readback_spans(rows: usize) -> [(usize, usize); 3] {
+    const PROBS_OFF: usize = CONCURRENT_TOPK_ROWS * 32 * 4;
+    [(0, rows * 32 * 4), (PROBS_OFF, rows * 32 * 4), (2 * PROBS_OFF, rows * 4)]
+}
+
+/// `(id, ln p)` candidates of reduced row `row` in a [`CONCURRENT_TOPK_READBACK_BYTES`] readback.
+pub fn concurrent_topk_readback_row(rb: &[u8], row: usize) -> Vec<(i32, f32)> {
+    const K: usize = 32;
+    let [(ids_off, _), (probs_off, _), (lens_off, _)] = concurrent_topk_readback_spans(0);
+    let word = |off: usize| [rb[off], rb[off + 1], rb[off + 2], rb[off + 3]];
+    let ids: Vec<i32> = (0..K).map(|j| i32::from_le_bytes(word(ids_off + (row * K + j) * 4))).collect();
+    let probs: Vec<f32> = (0..K).map(|j| f32::from_le_bytes(word(probs_off + (row * K + j) * 4))).collect();
+    let len = i32::from_le_bytes(word(lens_off + row * 4)).max(0) as usize;
+    gpu_topk_probs_to_candidates(&ids, &probs, len)
+}
 
 /// Neutral params for the concurrent GPU top-k reduce (`T = 1`, no top-p / min-p, all 32
 /// candidates), so its probabilities are a plain softmax of the raw top-32 logits and every
@@ -13425,7 +13448,7 @@ mod cuda_engine {
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
         sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
-        V30_LMHEAD_TOPK_B16,
+        V30_LMHEAD_TOPK_B16, CONCURRENT_TOPK_ROWS, concurrent_topk_readback_row, concurrent_topk_readback_spans,
         select_adaptive_spec_k_for_hw, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
     use super::{
@@ -13438,7 +13461,7 @@ mod cuda_engine {
         should_use_v14_small_n_k8192_b8, select_v14_moe_down_shared_gated, v14_ple_multi_slot_launch,
         v14_point_mass_mask, host_round_rec, initial_adaptive_mtp_steps,
         CONCURRENT_PLE_PTR_TABLE_BYTES, concurrent_full_logits_rows, full_logits_row_spans,
-        sample_full_logits_row, concurrent_topk_reduce_sampling, gpu_topk_probs_to_candidates, CONCURRENT_TOPK_READBACK_BYTES,
+        sample_full_logits_row, concurrent_topk_reduce_sampling, CONCURRENT_TOPK_READBACK_BYTES,
         BackgroundSessionSaver, CaptureSizes, CaptureSpans, RawCapturedSessionState,
         SESSION_PINNED_POOL_MAX_IDLE, SessionSaveJob, lock_session_caches, plan_capture_spans,
         push_pinned_buf_capped, run_session_save_job,
@@ -17552,9 +17575,9 @@ mod cuda_engine {
         d_rng_u32: DeviceBuffer,    // [4] u32: [seed_lo, seed_hi, step, top_k_eff]
         lmhead_partial_vals: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * 32] f32
         lmhead_partial_ids: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * 32] i32
-        target_topk_ids: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * 32] i32 (2 KiB)
-        target_topk_probs: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * 32] f32 (2 KiB)
-        target_topk_lens: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS] i32 (64 B)
+        target_topk_ids: DeviceBuffer, // [CONCURRENT_TOPK_ROWS * 32] i32 (8 KiB)
+        target_topk_probs: DeviceBuffer, // [CONCURRENT_TOPK_ROWS * 32] f32 (8 KiB)
+        target_topk_lens: DeviceBuffer, // [CONCURRENT_TOPK_ROWS] i32 (256 B)
         draft_topk_ids: DeviceBuffer, // [MAX_VERIFY_DRAFTS * 32] i32 (896 B)
         draft_topk_probs: DeviceBuffer, // [MAX_VERIFY_DRAFTS * 32] f32 (896 B)
         draft_topk_lens: DeviceBuffer, // [MAX_VERIFY_DRAFTS] i32 (28 B)
@@ -17717,9 +17740,9 @@ mod cuda_engine {
                 d_rng_u32: f(GPU_RNG_U32_BYTES / 4)?,
                 lmhead_partial_vals: f(CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
                 lmhead_partial_ids: f(CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
-                target_topk_ids: f(CONCURRENT_FUSED_LMHEAD_ROWS * LMHEAD_TOPK_MAX_K)?,
-                target_topk_probs: f(CONCURRENT_FUSED_LMHEAD_ROWS * LMHEAD_TOPK_MAX_K)?,
-                target_topk_lens: f(CONCURRENT_FUSED_LMHEAD_ROWS)?,
+                target_topk_ids: f(CONCURRENT_TOPK_ROWS * LMHEAD_TOPK_MAX_K)?,
+                target_topk_probs: f(CONCURRENT_TOPK_ROWS * LMHEAD_TOPK_MAX_K)?,
+                target_topk_lens: f(CONCURRENT_TOPK_ROWS)?,
                 draft_topk_ids: f(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K)?,
                 draft_topk_probs: f(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K)?,
                 draft_topk_lens: f(MAX_VERIFY_DRAFTS)?,
@@ -23157,11 +23180,34 @@ mod cuda_engine {
         out_ptrs: (u64, u64, u64, u64),
         b: i32,
     ) -> Result<()> {
+        dispatch_topk_softmax_filter_reduce_from(
+            ctx,
+            s,
+            (s.lmhead_partial_vals.device_ptr(), s.lmhead_partial_ids.device_ptr()),
+            (num_partials, partial_top_k),
+            rng_substream,
+            out_ptrs,
+            b,
+        )
+    }
+
+    /// [`dispatch_topk_softmax_filter_reduce`] over the `[b, num_partials, partial_top_k]` sorted
+    /// partials at `(vals, ids)`, under the sampling params uploaded to `s.d_sample_f32` /
+    /// `s.d_rng_u32` slot 0. One block per row, so any `b` with `num_partials <= 1024`.
+    fn dispatch_topk_softmax_filter_reduce_from(
+        ctx: &DenseCtx<'_>,
+        s: &ScratchGpu,
+        (vals, ids): (u64, u64),
+        (num_partials, partial_top_k): (i32, i32),
+        rng_substream: u32,
+        out_ptrs: (u64, u64, u64, u64),
+        b: i32,
+    ) -> Result<()> {
         let Some(reduce_fn) = ctx.k.gpu_topk_softmax_filter_reduce.as_ref() else {
             bail!("dispatch_topk_softmax_filter_reduce called without loaded kernel");
         };
-        let mut p_pvals = s.lmhead_partial_vals.device_ptr();
-        let mut p_pids = s.lmhead_partial_ids.device_ptr();
+        let mut p_pvals = vals;
+        let mut p_pids = ids;
         let mut num_partials = num_partials;
         let mut ptk = partial_top_k;
         let mut p_sf32 = s.d_sample_f32.device_ptr();
@@ -28168,7 +28214,7 @@ mod cuda_engine {
         /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
         /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
         ple_conv_ptrs: DeviceBuffer,
-        /// Pinned readback of the GPU-reduced `lm_head`: `[16, 32]` ids, `[16, 32]` probs, `[16]` lens.
+        /// Pinned readback of the GPU-reduced `lm_head` ([`CONCURRENT_TOPK_READBACK_BYTES`]).
         topk_readback: PinnedHostBuffer,
         /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
         /// `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs (1,536 bytes total).
@@ -28528,7 +28574,7 @@ mod cuda_engine {
                 graph_failed: HashSet::new(),
                 ple_conv_ptrs: backend.alloc_device_bytes(CONCURRENT_PLE_PTR_TABLE_BYTES)?,
                 topk_readback: backend
-                    .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES + CONCURRENT_FUSED_LMHEAD_ROWS * 4)
+                    .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES)
                     .context("alloc pinned concurrent top-k readback")?,
                 step_ctrl_pinned: backend
                     .alloc_pinned_host_bytes(
@@ -34537,10 +34583,11 @@ mod cuda_engine {
 
             // 6. Fused NVFP4 lm_head top-32 per <= 16-row sweep (eager: the sweeps reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
-            // (2 KiB pinned readback instead of 1 MiB pageable), then sampled per slot on the host.
+            // (pinned `[n, 32]` readback instead of every raw partial), then sampled per slot on the host.
             // Rows with active history penalties skip the top-32 and sample from full logits (6c).
             // 6a. Batched Stage-1 Top-32 path: used whenever `C >= 16` with `128x4` scales, OR
-            // whenever any row has a JSON grammar (pre-top-32 GPU masking!).
+            // whenever any row has a JSON grammar (pre-top-32 GPU masking!); its `[C, nvb, 32]`
+            // partials are merged on the GPU the same way.
             let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
             let row_masks: Option<Vec<Vec<u32>>> = has_active_grammar.then(|| {
                 let vocab = &self.grammar_vocab;
@@ -34558,8 +34605,9 @@ mod cuda_engine {
             };
             let lm_head_128x4 =
                 matches!(self.lm_head, DenseWeight::Nvfp4 { scales_128x4: Some(_), .. });
-            let use_batched_lmhead = (c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
-                || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some());
+            let use_batched_lmhead = self.kernels.gpu_topk_softmax_filter_reduce.is_some()
+                && ((c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4)
+                    || (gpu_mask.is_some() && self.kernels.v31[V31_LMHEAD_MASKED].is_some()));
             let mut full_rows = concurrent_full_logits_rows(rows);
             let mut next = vec![0i32; c];
             if full_rows.len() < c
@@ -34572,28 +34620,36 @@ mod cuda_engine {
                     gpu_mask,
                 )?
             {
-                let per_row = num_partials * LMHEAD_TOPK_MAX_K;
-                let mut vals = vec![0u8; c * per_row * 4];
-                let mut ids = vec![0u8; c * per_row * 4];
-                self.mem_ops
-                    .memcpy_dtoh_async(&mut vals, spec.lmhead_stage1_vals.device_ptr(), stream)?;
-                self.mem_ops
-                    .memcpy_dtoh_async(&mut ids, spec.lmhead_stage1_ids.device_ptr(), stream)?;
+                // GPU merge of the `[C, nvb, 32]` raw partials (best first, ties to the lower id)
+                // under neutral params, then a `C * 260`-byte pinned readback of the final ids,
+                // probs and lens: no host copy or sort of the raw partials.
+                self.upload_gpu_sample_ctrl(0, &concurrent_topk_reduce_sampling(), 0, 0)?;
+                let s = &self.scratch;
+                let out = [
+                    s.target_topk_ids.device_ptr(),
+                    s.target_topk_probs.device_ptr(),
+                    s.target_topk_lens.device_ptr(),
+                ];
+                dispatch_topk_softmax_filter_reduce_from(
+                    &self.dense_ctx(),
+                    s,
+                    (spec.lmhead_stage1_vals.device_ptr(), spec.lmhead_stage1_ids.device_ptr()),
+                    (num_partials as i32, LMHEAD_TOPK_MAX_K as i32),
+                    0,
+                    (out[0], out[1], out[2], 0),
+                    c as i32,
+                )?;
+                let rb = pool.topk_readback.as_mut_slice();
+                for ((off, len), src) in concurrent_topk_readback_spans(c).into_iter().zip(out) {
+                    self.mem_ops.memcpy_dtoh_async(&mut rb[off..off + len], src, stream)?;
+                }
                 self.backend.synchronize()?;
+                let rb = pool.topk_readback.as_slice();
                 for (i, row) in rows.iter().enumerate() {
                     if full_rows.contains(&i) {
                         continue;
                     }
-                    let span = i * per_row * 4..(i + 1) * per_row * 4;
-                    let v: Vec<f32> = vals[span.clone()]
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        .collect();
-                    let d: Vec<i32> = ids[span]
-                        .chunks_exact(4)
-                        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        .collect();
-                    let cands = merge_lmhead_topk_partials(&v, &d, LMHEAD_TOPK_MAX_K);
+                    let cands = concurrent_topk_readback_row(rb, i);
                     let sampler = samplers[row.slot]
                         .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
                     let mask_ref = row_masks.as_ref().map(|m| m[i].as_slice());
@@ -34674,55 +34730,33 @@ mod cuda_engine {
                     bail!("continuous batching requires the fused NVFP4 lm_head top-k kernels");
                 }
                 if gpu_reduce {
-                    const K: usize = LMHEAD_TOPK_MAX_K;
-                    const PROBS_OFF: usize = CONCURRENT_FUSED_LMHEAD_ROWS * K * 4;
-                    const LENS_OFF: usize = 2 * PROBS_OFF;
+                    let s = &self.scratch;
+                    let out = [
+                        s.target_topk_ids.device_ptr(),
+                        s.target_topk_probs.device_ptr(),
+                        s.target_topk_lens.device_ptr(),
+                    ];
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
-                        &self.scratch,
+                        s,
                         ctx.sm_grid.full_lmhead_partials,
-                        K as i32,
+                        LMHEAD_TOPK_MAX_K as i32,
                         0,
-                        (
-                            self.scratch.target_topk_ids.device_ptr(),
-                            self.scratch.target_topk_probs.device_ptr(),
-                            self.scratch.target_topk_lens.device_ptr(),
-                            0,
-                        ),
+                        (out[0], out[1], out[2], 0),
                         n as i32,
                     )?;
                     let rb = pool.topk_readback.as_mut_slice();
-                    self.mem_ops.memcpy_dtoh_async(
-                        &mut rb[..n * K * 4],
-                        self.scratch.target_topk_ids.device_ptr(),
-                        stream,
-                    )?;
-                    self.mem_ops.memcpy_dtoh_async(
-                        &mut rb[PROBS_OFF..PROBS_OFF + n * K * 4],
-                        self.scratch.target_topk_probs.device_ptr(),
-                        stream,
-                    )?;
-                    self.mem_ops.memcpy_dtoh_async(
-                        &mut rb[LENS_OFF..LENS_OFF + n * 4],
-                        self.scratch.target_topk_lens.device_ptr(),
-                        stream,
-                    )?;
+                    for ((off, len), src) in concurrent_topk_readback_spans(n).into_iter().zip(out) {
+                        self.mem_ops.memcpy_dtoh_async(&mut rb[off..off + len], src, stream)?;
+                    }
                     self.backend.synchronize()?;
                     let rb = pool.topk_readback.as_slice();
-                    let word = |off: usize| [rb[off], rb[off + 1], rb[off + 2], rb[off + 3]];
                     for i in 0..n {
                         if skip_rows.contains(&(r0 + i)) {
                             continue;
                         }
                         let row = &rows[r0 + i];
-                        let ids: Vec<i32> = (0..K)
-                            .map(|j| i32::from_le_bytes(word((i * K + j) * 4)))
-                            .collect();
-                        let probs: Vec<f32> = (0..K)
-                            .map(|j| f32::from_le_bytes(word(PROBS_OFF + (i * K + j) * 4)))
-                            .collect();
-                        let len = i32::from_le_bytes(word(LENS_OFF + i * 4)).max(0) as usize;
-                        let cands = gpu_topk_probs_to_candidates(&ids, &probs, len);
+                        let cands = concurrent_topk_readback_row(rb, i);
                         let sampler = samplers[row.slot]
                             .get_or_insert_with(|| TokenSampler::new(row.sampling.seed));
                         next[r0 + i] = sample_from_topk_candidates(
@@ -48601,7 +48635,7 @@ mod tests {
         let (f, u) = pack_gpu_sample_ctrl(&concurrent_topk_reduce_sampling(), 0, 0);
         assert_eq!(f, [1.0, 1.0, 0.0]);
         assert_eq!(u[3], 32);
-        assert_eq!(CONCURRENT_TOPK_READBACK_BYTES, CONCURRENT_FUSED_LMHEAD_ROWS * 32 * 8);
+        assert_eq!(CONCURRENT_TOPK_READBACK_BYTES, CONCURRENT_TOPK_ROWS * 260);
     }
 
     #[test]
@@ -53522,6 +53556,120 @@ mod tests {
         assert_eq!(cache.get(concurrent_spec_graph_key(2, 12, false, false, 1)), None, "LRU evicted");
     }
 
+    /// CPU model of `gpu_topk_softmax_filter_reduce` under [`concurrent_topk_reduce_sampling`]
+    /// for row `row`: cursor merge of `num_partials` sorted 32-entry lists, best value first and
+    /// the lower id on ties, ids `< 0` skipped, then a `T = 1` softmax, written in the readback
+    /// layout.
+    fn reference_topk_reduce(rb: &mut [u8], row: usize, vals: &[f32], ids: &[i32], num_partials: usize) {
+        const K: usize = 32;
+        let mut cur = vec![0usize; num_partials];
+        let mut top: Vec<(i32, f32)> = Vec::new();
+        for _ in 0..K {
+            let mut best: Option<(usize, f32, i32)> = None;
+            for (p, &c) in cur.iter().enumerate() {
+                if c >= K || ids[p * K + c] < 0 {
+                    continue;
+                }
+                let (v, id) = (vals[p * K + c], ids[p * K + c]);
+                if best.is_none_or(|(_, bv, bi)| v > bv || (v == bv && id < bi)) {
+                    best = Some((p, v, id));
+                }
+            }
+            let Some((p, v, id)) = best else { break };
+            cur[p] += 1;
+            top.push((id, v));
+        }
+        let vmax = top[0].1;
+        let e: Vec<f32> = top.iter().map(|t| (t.1 - vmax).exp()).collect();
+        let sum: f32 = e.iter().sum();
+        let [(ids_off, _), (probs_off, _), (lens_off, _)] = concurrent_topk_readback_spans(0);
+        for j in 0..K {
+            let (id, pr) = top.get(j).map_or((-1, 0.0), |t| (t.0, e[j] / sum));
+            rb[ids_off + (row * K + j) * 4..][..4].copy_from_slice(&id.to_le_bytes());
+            rb[probs_off + (row * K + j) * 4..][..4].copy_from_slice(&pr.to_le_bytes());
+        }
+        rb[lens_off + row * 4..][..4].copy_from_slice(&(top.len() as i32).to_le_bytes());
+    }
+
+    #[test]
+    fn area2_readback_has_only_final_raw_pairs() {
+        let c = 32usize;
+        let num_partials = v33_lmhead_v_blocks(c, 512, true);
+        assert_eq!(num_partials, 96);
+        let raw_partial_bytes = 2 * c * num_partials * 32 * 4;
+        assert_eq!(raw_partial_bytes, 786_432, "what the batched step used to copy");
+        let spans = concurrent_topk_readback_spans(c);
+        let copied: usize = spans.iter().map(|s| s.1).sum();
+        assert_eq!(copied, c * 32 * 8 + c * 4, "final ids + probs + lens only");
+        for rows in [1, 16, 32, CONCURRENT_TOPK_ROWS] {
+            for (off, len) in concurrent_topk_readback_spans(rows) {
+                assert!(off + len <= CONCURRENT_TOPK_READBACK_BYTES, "rows={rows}");
+            }
+        }
+
+        // The reduced rows carry the raw merge's candidates, in its order (ties to the lower id),
+        // as logits up to a per-row constant.
+        let mut rb = vec![0u8; CONCURRENT_TOPK_READBACK_BYTES];
+        let mut raw_rows = Vec::new();
+        for row in 0..c {
+            let mut vals = vec![f32::NEG_INFINITY; num_partials * 32];
+            let mut ids = vec![-1i32; num_partials * 32];
+            for p in 0..num_partials {
+                let mut list: Vec<(i32, f32)> = (0..32)
+                    .map(|j| {
+                        let id = (p * 2587 + j * 97 + row * 13) as i32;
+                        // Coarse values tie across partial lists and rows.
+                        let v = ((id * 7919 + row as i32) % 61) as f32 * 0.25 - 4.0;
+                        (id, v)
+                    })
+                    .collect();
+                if p % 7 == 3 {
+                    list.truncate(5);
+                }
+                list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                for (j, (id, v)) in list.into_iter().enumerate() {
+                    ids[p * 32 + j] = id;
+                    vals[p * 32 + j] = v;
+                }
+            }
+            reference_topk_reduce(&mut rb, row, &vals, &ids, num_partials);
+            raw_rows.push(merge_lmhead_topk_partials(&vals, &ids, 32));
+        }
+        let greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+        let stochastic = SamplingParams { temperature: 0.7, top_k: 20, top_p: 0.9, ..SamplingParams::default() };
+        for (row, raw) in raw_rows.iter().enumerate() {
+            let gpu = concurrent_topk_readback_row(&rb, row);
+            let order = |c: &[(i32, f32)]| c.iter().map(|t| t.0).collect::<Vec<_>>();
+            assert_eq!(order(&gpu), order(raw), "row {row}");
+            let shift = raw[0].1 - gpu[0].1;
+            for (g, r) in gpu.iter().zip(raw) {
+                assert!((g.1 + shift - r.1).abs() < 1e-4, "row {row}: {g:?} vs {r:?}");
+            }
+            let pick = |cands: &[(i32, f32)], p: &SamplingParams, seed| {
+                sample_from_topk_candidates(&mut TokenSampler::new(seed), cands, p, &[])
+            };
+            assert_eq!(pick(&gpu, &greedy, 1), pick(raw, &greedy, 1), "row {row}");
+            assert_eq!(pick(&gpu, &greedy, 1), raw[0].0, "greedy keeps the lower id on a tie");
+            for seed in 1..=16u64 {
+                assert_eq!(pick(&gpu, &stochastic, seed), pick(raw, &stochastic, seed), "row {row} seed {seed}");
+            }
+        }
+
+        // The batched step reduces on the GPU into the pool's pinned readback.
+        let src = include_str!("gpu_engine.rs");
+        let start = src.find("&& let Some(num_partials) = self.launch_batched_lmhead_stage1_v25_masked(").expect("batched branch");
+        let branch = &src[start..start + src[start..].find("} else if row_masks.is_some()").expect("branch end")];
+        assert!(branch.contains("dispatch_topk_softmax_filter_reduce_from("), "GPU reduce");
+        assert!(branch.contains("pool.topk_readback"), "pinned readback");
+        assert!(branch.contains("concurrent_topk_readback_spans(c)"));
+        assert!(!branch.contains("vec![0u8"), "no pageable per-step buffers");
+        assert!(!branch.contains("merge_lmhead_topk_partials"), "no host merge of raw partials");
+        let kernel = include_str!("../../qwen4-kernels/kernels/qwen4_sm120.cu");
+        let reduce = &kernel[kernel.find("void gpu_topk_softmax_filter_reduce(").expect("reduce kernel")..];
+        let reduce = &reduce[..reduce.find("} else if (num_partials <= 1024)").expect("cursor path")];
+        assert!(reduce.contains("if ((ov > bv) || (ov == bv && oi < bi))"), "lower-id tie break");
+    }
+
     #[test]
     fn area2_unmasked_head_sweeps_once() {
         let widths = |c, wide| -> Vec<usize> {
@@ -53541,17 +53689,18 @@ mod tests {
     fn concurrent_fused_lmhead_buffers_hold_a_16_row_sweep() {
         assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_TOPK_B16], ("lmhead_nvfp4_topk_b16_v30_sm120", 10));
         let src = include_str!("gpu_engine.rs");
-        for buf in [
-            "lmhead_partial_vals: f(",
-            "lmhead_partial_ids: f(",
-            "target_topk_ids: f(",
-            "target_topk_probs: f(",
-            "target_topk_lens: f(",
+        for (buf, rows) in [
+            ("lmhead_partial_vals: f(", "CONCURRENT_FUSED_LMHEAD_ROWS"),
+            ("lmhead_partial_ids: f(", "CONCURRENT_FUSED_LMHEAD_ROWS"),
+            ("target_topk_ids: f(", "CONCURRENT_TOPK_ROWS"),
+            ("target_topk_probs: f(", "CONCURRENT_TOPK_ROWS"),
+            ("target_topk_lens: f(", "CONCURRENT_TOPK_ROWS"),
         ] {
             let at = src.find(buf).unwrap_or_else(|| panic!("{buf}"));
             let line = &src[at..at + src[at..].find('\n').expect("eol")];
-            assert!(line.contains("CONCURRENT_FUSED_LMHEAD_ROWS"), "{line}");
+            assert!(line.contains(rows), "{line}");
         }
+        const { assert!(CONCURRENT_FUSED_LMHEAD_ROWS <= CONCURRENT_TOPK_ROWS) };
         let body = &src[src.find("fn sample_concurrent_rows_fused_top32(").expect("fused sampler")..];
         let body = &body[..body.find("\n        }\n").expect("fn end")];
         assert!(body.contains("concurrent_fused_lmhead_chunks("), "sweeps follow the planner");

@@ -159,20 +159,79 @@ __device__ __forceinline__ uint64_t v9p_make_evict_first_policy() {
     return policy;
 }
 
-// Streaming MoE weights keep L1 bypass + L2::evict_first on Blackwell (without L2::256B
-// overfetch on 64-byte K-tile rows) so L2 stays hot for KV/SSM.
-__device__ __forceinline__ void v9p_cp_async_ca_16_evict_first(void* smem_dst, const void* gmem_src, uint64_t policy) {
+// Streaming 16-byte cp.async with explicit `.cg` (L1 bypass + L2 cache hint).
+__device__ __forceinline__ void v9p_cp_async_cg_16_evict_first(void* smem_dst, const void* gmem_src, uint64_t policy) {
     const uint32_t dst = (uint32_t)__cvta_generic_to_shared(smem_dst);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     asm volatile(
         "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(dst), "l"(gmem_src), "l"(policy) : "memory"
     );
-#else
+}
+
+// 16-byte cp.async `.ca` (L1+L2 cached) with explicit L2 cache hint (matches its name: `.ca`, never `.cg`).
+__device__ __forceinline__ void v9p_cp_async_ca_16_evict_first(void* smem_dst, const void* gmem_src, uint64_t policy) {
+    const uint32_t dst = (uint32_t)__cvta_generic_to_shared(smem_dst);
     asm volatile(
         "cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(dst), "l"(gmem_src), "l"(policy) : "memory"
     );
+}
+
+// Blackwell 1D TMA bulk copy helper (exp-041: 246.60 GB/s persistent 1D TMA vs 200-219 GB/s cp.async.cg cap).
+__device__ __forceinline__ void v9p_tma_mbarrier_init_sm120(uint64_t* mbar, uint32_t count) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(addr), "r"(count) : "memory");
+#else
+    (void)mbar;
+    (void)count;
+#endif
+}
+
+__device__ __forceinline__ void v9p_tma_mbarrier_expect_tx_sm120(uint64_t* mbar, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(addr), "r"(bytes) : "memory");
+#else
+    (void)mbar;
+    (void)bytes;
+#endif
+}
+
+__device__ __forceinline__ void v9p_tma_cp_async_bulk_1d_sm120(
+    void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* mbar
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    const uint32_t mb = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile(
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+        :: "r"(dst), "l"(gmem_src), "r"(bytes), "r"(mb) : "memory"
+    );
+#else
+    (void)smem_dst;
+    (void)gmem_src;
+    (void)bytes;
+    (void)mbar;
+#endif
+}
+
+__device__ __forceinline__ void v9p_tma_mbarrier_wait_parity_sm120(uint64_t* mbar, uint32_t phase) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    const uint32_t mb = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
+    asm volatile(
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "L_TMA_WAIT_%=:\n\t"
+        "mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n\t"
+        "@!p bra L_TMA_WAIT_%=;\n\t"
+        "}\n\t"
+        :: "r"(mb), "r"(phase) : "memory"
+    );
+#else
+    (void)mbar;
+    (void)phase;
+    __syncthreads();
 #endif
 }
 
@@ -1458,7 +1517,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_tc_pref
     __shared__ __align__(16) __nv_bfloat16 s_q[32][264];
     __shared__ __align__(16) union {
         __nv_bfloat16 k[32][264];
-        __nv_bfloat16 v_T[256][34]; // stride 34 BF16 = 68 B = 17 banks (0 read bank conflicts!)
+        __nv_bfloat16 v_T[256][32]; // XOR-swizzled via (kl ^ ((d & 7) << 2)) -> 0 write & read bank conflicts!
     } s_kv;
 
     // Load Q [32, 256] F32 -> BF16 into s_q[32][264] (2048 float4s = 16 float4s/thread).
@@ -1548,7 +1607,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_tc_pref
         }
         __syncthreads();
 
-        // 3. Load & dequant FP8 V tile [32, 256] -> transposed BF16 s_kv.v_T[256][34]!
+        // 3. Load & dequant FP8 V tile [32, 256] -> transposed XOR-swizzled BF16 s_kv.v_T[256][32]!
         for (int idx = tid; idx < 1024; idx += 128) {
             const int kl = idx >> 5;
             const int d8 = (idx & 31) << 3;
@@ -1562,13 +1621,16 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_tc_pref
                 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const float2 vf = v9p_fp8x2_to_f2(vp2[p]);
-                    s_kv.v_T[d8 + p * 2][kl]     = __float2bfloat16(vf.x * v_sc);
-                    s_kv.v_T[d8 + p * 2 + 1][kl] = __float2bfloat16(vf.y * v_sc);
+                    const int d0 = d8 + p * 2;
+                    const int d1 = d0 + 1;
+                    s_kv.v_T[d0][kl ^ ((d0 & 7) << 2)] = __float2bfloat16(vf.x * v_sc);
+                    s_kv.v_T[d1][kl ^ ((d1 & 7) << 2)] = __float2bfloat16(vf.y * v_sc);
                 }
             } else {
                 #pragma unroll
                 for (int d = 0; d < 8; ++d) {
-                    s_kv.v_T[d8 + d][kl] = __float2bfloat16(0.0f);
+                    const int dd = d8 + d;
+                    s_kv.v_T[dd][kl ^ ((dd & 7) << 2)] = __float2bfloat16(0.0f);
                 }
             }
         }
@@ -1651,8 +1713,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_tc_pref
             #pragma unroll
             for (int dt = 0; dt < 16; ++dt) {
                 const int dc = d_half * 128 + dt * 8 + group_id;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_kv.v_T[dc][kl_base + tid_in_grp * 2]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_kv.v_T[dc][kl_base + 8 + tid_in_grp * 2]);
+                const int sw = (dc & 7) << 2;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_kv.v_T[dc][(kl_base + tid_in_grp * 2) ^ sw]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_kv.v_T[dc][(kl_base + 8 + tid_in_grp * 2) ^ sw]);
                 v9p_mma_m16n8k16_bf16(
                     a0, a1, a2, a3, b0, b1,
                     o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3]
@@ -2215,15 +2278,15 @@ extern "C" __global__ __launch_bounds__(128, 8) void vit_pos_embed_interp_bf16_s
     const int iy = (bh << 1) + (in_block >> 1);
     const int ix = (bw << 1) + (in_block & 1);
 
-    const double pos_h = (h > 1) ? ((double)iy * 47.0 / (double)(h - 1)) : 0.0;
-    const int hf = min((int)floor(pos_h), 47);
+    const float pos_h = (h > 1) ? ((float)iy * 47.0f / (float)(h - 1)) : 0.0f;
+    const int hf = min((int)floorf(pos_h), 47);
     const int hc = min(hf + 1, 47);
-    const float dh = (float)(pos_h - (double)hf);
+    const float dh = pos_h - (float)hf;
 
-    const double pos_w = (w > 1) ? ((double)ix * 47.0 / (double)(w - 1)) : 0.0;
-    const int wf = min((int)floor(pos_w), 47);
+    const float pos_w = (w > 1) ? ((float)ix * 47.0f / (float)(w - 1)) : 0.0f;
+    const int wf = min((int)floorf(pos_w), 47);
     const int wc = min(wf + 1, 47);
-    const float dw = (float)(pos_w - (double)wf);
+    const float dw = pos_w - (float)wf;
 
     const float w00 = (1.0f - dh) * (1.0f - dw);
     const float w01 = (1.0f - dh) * dw;

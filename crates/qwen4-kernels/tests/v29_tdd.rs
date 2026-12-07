@@ -278,14 +278,15 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         .filter(|l| l.starts_with("#include"))
         .collect();
     assert_eq!(
-        includes[includes.len() - 6..],
+        includes[includes.len() - 7..],
         [
             "#include \"qwen4_sm120_v28_prefill.cuh\"",
             "#include \"qwen4_sm120_v29.cuh\"",
             "#include \"qwen4_sm120_v30.cuh\"",
             "#include \"qwen4_sm120_v31.cuh\"",
             "#include \"qwen4_sm120_v32.cuh\"",
-            "#include \"qwen4_sm120_v33.cuh\""
+            "#include \"qwen4_sm120_v33.cuh\"",
+            "#include \"qwen4_sm120_v34.cuh\""
         ]
     );
 

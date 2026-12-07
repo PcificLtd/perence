@@ -9,6 +9,7 @@ use thiserror::Error;
 pub use backend::{
     CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, ComputeBackend, CpuBackend,
     DeviceProperties, L2CachePolicy, L2PersistenceWindow, PdlLaunchAttrs, clamp_l2_window_bytes,
+    nvcc_cubin_args,
 };
 #[cfg(feature = "cuda")]
 pub use backend::{
@@ -55,10 +56,9 @@ pub use fused_ops::{
     splice_ple_conv_state_after_reject_ref, vit_2d_rope_attn_bf16_tiled, vit_2d_rope_attn_f32_ref,
 };
 pub use ptx_kernels::{
-    PTX_FUSED_LINEAR_ATTN_STEP, PTX_FUSED_PARTIAL_ROPE_KV_SCATTER, PTX_FUSED_PLE_GATE_VALUE,
-    PTX_FUSED_RMSNORM_HC_MIX, PTX_FUSED_SWIGLU_NVFP4_GEMV, PTX_QSA_SPARSE_ATTENTION, PdlConfig,
-    PtxKernelSpec, TileShape, all_kernel_specs, pdl_enabled_ptx, recommended_swizzle_group_m,
-    swizzle_cta_id, unswizzle_cta_id,
+    PTX_FUSED_PARTIAL_ROPE_KV_SCATTER, PTX_FUSED_PLE_GATE_VALUE, PTX_FUSED_RMSNORM_HC_MIX,
+    PdlConfig, PtxKernelSpec, TileShape, all_kernel_specs, pdl_enabled_ptx,
+    recommended_swizzle_group_m, swizzle_cta_id, unswizzle_cta_id,
 };
 
 #[derive(Debug, Error)]
@@ -83,6 +83,8 @@ pub enum KernelError {
     CudaDriver { call: &'static str, code: i32 },
     #[error("cuBLASLt call `{call}` failed with status code {code}")]
     CublasLt { call: &'static str, code: i32 },
+    #[error("unsupported CUDA backend operation: {0}")]
+    Unsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, KernelError>;

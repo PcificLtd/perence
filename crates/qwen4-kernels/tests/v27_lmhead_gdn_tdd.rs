@@ -285,7 +285,7 @@ fn v27_defines_no_symbol_already_in_the_including_translation_unit() {
             defined.push(t[..open].split_whitespace().last().unwrap().to_string());
         }
     }
-    assert_eq!(defined.len(), 3 + 8 + 5, "3 kernels, 8 macros, 5 helpers");
+    assert_eq!(defined.len(), 3 + 8 + 6, "3 kernels, 8 macros, 6 helpers");
     let unique: HashSet<&String> = defined.iter().collect();
     assert_eq!(unique.len(), defined.len(), "duplicate definitions");
     for name in &defined {

@@ -334,8 +334,8 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert!(src.contains(doc), "doc: {doc}");
     }
     for code in [
-        "if (vh >= 32 || B <= 0 || num_chunks <= 0 || gridDim.y != 4u || blockDim.x != 128u || norm_w != nullptr) return;",
-        "const int v_col = (int)blockIdx.y * V28_GDN_DV_TILE + warp * 8 + (tq << 1);",
+        "if (vh >= 32 || B <= 0 || num_chunks <= 0 || (gridDim.y != 3u && gridDim.y != 4u) || blockDim.x != 128u || norm_w != nullptr) return;",
+        "const int v_col0 = tile_beg + warp * 8 + (tq << 1);",
     ] {
         assert!(gdn.contains(code), "gdn: {code}");
     }

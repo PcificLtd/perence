@@ -1649,6 +1649,8 @@ mod cuda_vit {
         pub vit_residual_add_ln_bf16_sm120: Option<CudaFunction>,
         pub vit_bias_gelu_bf16_sm120: Option<CudaFunction>,
         pub vit_2d_rope_attn_tc_bf16_sm120: Option<CudaFunction>,
+        /// Native Blackwell FP8 `m16n8k32` ViT GEMM (eliminates Ampere `sm_80` WMMA fallback).
+        pub vit_gemm_fp8_tc_v34_sm120: Option<CudaFunction>,
     }
 
     impl V9VitFastKernels {
@@ -1663,6 +1665,9 @@ mod cuda_vit {
                 vit_bias_gelu_bf16_sm120: module.get_function("vit_bias_gelu_bf16_sm120").ok(),
                 vit_2d_rope_attn_tc_bf16_sm120: module
                     .get_function("vit_2d_rope_attn_tc_bf16_sm120")
+                    .ok(),
+                vit_gemm_fp8_tc_v34_sm120: module
+                    .get_function("vit_gemm_fp8_tc_v34_sm120")
                     .ok(),
             }
         }
@@ -1932,8 +1937,37 @@ mod cuda_vit {
             self.pos_embed_bf16.device_ptr()
         }
 
-        /// Executes a pure-BF16 `cublasGemmEx` (`Y_bf16 = X_bf16 @ W_bf16^T`, FP32 accumulation)
-        /// on `stream` for the V9 pure-BF16 ViT pipeline.
+        fn launch_vit_fp8_gemm(
+            &self,
+            fp8_fn: &CudaFunction,
+            stream: *mut c_void,
+            ptrs: (u64, u64, u64, u64),
+            dims: (i32, i32, i32),
+            out_is_bf16: i32,
+        ) -> anyhow::Result<()> {
+            let (mut wp, mut xp, mut y_bf, mut y_f) = ptrs;
+            let (mut n_out, mut m, mut k) = dims;
+            let mut is_bf = out_is_bf16;
+            let grid = ((n_out as u32).div_ceil(32), (m as u32).div_ceil(32), 1);
+            // SAFETY: Kernel arguments match `vit_gemm_fp8_tc_v34_sm120` (8 args).
+            unsafe {
+                let mut args: [*mut c_void; 8] = [
+                    (&raw mut wp).cast(),
+                    (&raw mut xp).cast(),
+                    (&raw mut y_bf).cast(),
+                    (&raw mut y_f).cast(),
+                    (&raw mut n_out).cast(),
+                    (&raw mut m).cast(),
+                    (&raw mut k).cast(),
+                    (&raw mut is_bf).cast(),
+                ];
+                fp8_fn.launch(grid, (128, 1, 1), 0, stream, &mut args)?;
+            }
+            Ok(())
+        }
+
+        /// Executes a native Blackwell FP8 `m16n8k32` ViT GEMM (`Y_bf16 = X_bf16 @ W_bf16^T`)
+        /// when `vit_gemm_fp8_tc_v34_sm120` is loaded, avoiding Ampere `sm_80` WMMA fallback.
         pub fn gemm_bf16_bf16(
             &self,
             stream: *mut c_void,
@@ -1942,8 +1976,27 @@ mod cuda_vit {
             y_bf16: u64,
             dims: (i32, i32, i32),
         ) -> anyhow::Result<()> {
+            if let Some(fp8_fn) = self.kernels.v9.vit_gemm_fp8_tc_v34_sm120.as_ref() {
+                return self.launch_vit_fp8_gemm(fp8_fn, stream, (w_bf16, x_bf16, y_bf16, 0), dims, 1);
+            }
             self.cublas.bind_stream(stream)?;
             self.cublas.gemm_bf16_bf16(w_bf16, x_bf16, y_bf16, dims)
+        }
+
+        /// Executes a native Blackwell FP8 `m16n8k32` ViT GEMM (`Y_f32 = X_bf16 @ W_bf16^T`)
+        /// when `vit_gemm_fp8_tc_v34_sm120` is loaded, avoiding Ampere `sm_80` WMMA fallback.
+        fn gemm_bf16_f32_fast(
+            &self,
+            stream: *mut c_void,
+            w_bf16: u64,
+            x_bf16: u64,
+            y_f32: u64,
+            dims: (i32, i32, i32),
+        ) -> anyhow::Result<()> {
+            if let Some(fp8_fn) = self.kernels.v9.vit_gemm_fp8_tc_v34_sm120.as_ref() {
+                return self.launch_vit_fp8_gemm(fp8_fn, stream, (w_bf16, x_bf16, 0, y_f32), dims, 0);
+            }
+            self.cublas.gemm_bf16_f32(w_bf16, x_bf16, y_f32, dims)
         }
 
         /// Loads all 333 `model.visual.*` BF16 tensors from `checkpoint_dir` and the ViT CUDA
@@ -2407,7 +2460,8 @@ mod cuda_vit {
                     d_bf16_ptr,
                     total_patches * VIT_PATCH_DIM,
                 )?;
-                self.cublas.gemm_bf16_bf16(
+                self.gemm_bf16_bf16(
+                    stream,
                     self.patch_embed_w.device_ptr(),
                     d_bf16_ptr,
                     d_x_ptr,
@@ -2449,7 +2503,8 @@ mod cuda_vit {
                     }
 
                     // QKV projection + exact `qkv_b` bias -> BF16 for TC FlashAttention.
-                    self.cublas.gemm_bf16_f32(
+                    self.gemm_bf16_f32_fast(
+                        stream,
                         blk.qkv_w.device_ptr(),
                         d_norm_ptr,
                         d_qkv_or_mlp_ptr,
@@ -2481,7 +2536,8 @@ mod cuda_vit {
                     )?;
 
                     // Output projection (pure BF16 -> BF16) + fused `proj_b + residual + LN2`.
-                    self.cublas.gemm_bf16_bf16(
+                    self.gemm_bf16_bf16(
+                        stream,
                         blk.proj_w.device_ptr(),
                         d_attn_or_proj_ptr,
                         d_bf16_ptr,
@@ -2496,7 +2552,8 @@ mod cuda_vit {
                     )?;
 
                     // MLP fc1 (BF16) -> fused `fc1_b + gelu_pytorch_tanh` (in-place BF16) -> fc2 (BF16).
-                    self.cublas.gemm_bf16_bf16(
+                    self.gemm_bf16_bf16(
+                        stream,
                         blk.fc1_w.device_ptr(),
                         d_norm_ptr,
                         d_bf16_ptr,
@@ -2510,7 +2567,8 @@ mod cuda_vit {
                         (n_i32, VIT_INTERMEDIATE_SIZE as i32),
                         true,
                     )?;
-                    self.cublas.gemm_bf16_bf16(
+                    self.gemm_bf16_bf16(
+                        stream,
                         blk.fc2_w.device_ptr(),
                         d_bf16_ptr,
                         d_attn_or_proj_ptr,
@@ -2535,7 +2593,8 @@ mod cuda_vit {
                     d_norm_ptr,
                     (n_i32, VIT_HIDDEN_SIZE as i32),
                 )?;
-                self.cublas.gemm_bf16_bf16(
+                self.gemm_bf16_bf16(
+                    stream,
                     self.merger.fc1_w.device_ptr(),
                     d_norm_ptr,
                     d_bf16_ptr,
@@ -2553,7 +2612,8 @@ mod cuda_vit {
                     (m_merged_i32, VIT_MERGER_HIDDEN_SIZE as i32),
                     false,
                 )?;
-                self.cublas.gemm_bf16_f32(
+                self.gemm_bf16_f32_fast(
+                    stream,
                     self.merger.fc2_w.device_ptr(),
                     d_bf16_ptr,
                     d_out_ptr,

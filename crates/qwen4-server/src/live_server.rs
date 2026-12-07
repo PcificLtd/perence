@@ -248,23 +248,19 @@ mod protocol {
     }
 
     fn default_cubin_path() -> PathBuf {
-        for cand in ["target/qwen4_sm120.cubin", "target/qwen4_sm121.cubin"] {
-            let local = PathBuf::from(cand);
-            if local.exists() {
-                return local;
-            }
+        let local = PathBuf::from("target/qwen4_sm120.cubin");
+        if local.exists() {
+            return local;
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            for name in ["qwen4_sm120.cubin", "qwen4_sm121.cubin"] {
-                let beside = dir.join(name);
-                if beside.exists() {
-                    return beside;
-                }
+            let beside = dir.join("qwen4_sm120.cubin");
+            if beside.exists() {
+                return beside;
             }
         }
-        PathBuf::from("target/qwen4_sm121.cubin")
+        PathBuf::from("target/qwen4_sm120.cubin")
     }
 
     pub fn usage() -> &'static str {

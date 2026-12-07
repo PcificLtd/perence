@@ -337,7 +337,7 @@ fn v26_defines_no_symbol_already_in_the_including_translation_unit() {
         "warp_reduce_max_sm120",
         "fp8x2_to_f2",
         "f32_to_fp8_e4m3_sm120",
-        "encode_e2m1_reg_sm120",
+        "encode_e2m1x2_hw_sm120",
         "mrope_sincos_d64",
         "v9p_cp_async_ca_16",
         "v9p_cp_async_ca_16_evict_first",
@@ -1237,7 +1237,7 @@ fn v26_indexer_constants_match_the_qwen4_config() {
     let src = kernel_source(CUH);
     assert!(src.contains("#define V26_QSA_SEL 512"));
     assert!(src.contains("#define V26_QSA_DENSE_LEN 2048"));
-    assert!(src.contains("mrope_sincos_d64(pos, (lane & 15) << 1, c, s)"));
+    assert!(src.contains("mrope_sincos_d64(rp, pair << 1, c, s)"));
     assert!(src.contains("__shfl_xor_sync(0xffffffffu, x0, 16)"));
 }
 

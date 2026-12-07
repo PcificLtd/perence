@@ -7,7 +7,7 @@
 //   1. `gdn_verify_pingpong_multi_slot_v33_sm120`:
 //      16-BF16 (32 B = 1 full LPDDR5X sector) state tiles (Grid `32 x 8 x C`), eliminating the
 //      50% partial-sector waste (`Sec/Ld = 3.15`, `124 GB/s`) of V25's 8-BF16 (16 B) tiles.
-//   2. `moe_nvfp4_down_atomic_v32_sm120`:
+//   2. `moe_nvfp4_down_atomic_v32_sm120` (retained in v33.cuh to preserve v32.cuh's frozen ABI):
 //      16-lane half-warp `ld_cs_u4_sm120` + SMEM `s_mid[8][64]` + `s_w[4][256]` + `atomicAdd`
 //      into `block_out` (same 10-arg ABI as V19, Grid `32 x min(8*B, 128)`), replacing V19's
 //      scalar 32-bit loads (`119.6 GB/s`, `15.7%` of C=1 GPU time).
@@ -96,7 +96,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gdn_verify_pingpong_multi_s
 
     for (int t = 0; t < K; ++t) {
         const size_t row = row0 + t;
-        const float* qkv_t = qkv + row * 8192;
+        const float* qkv_t = qkv + (size_t)row * 8192;
         const float q_raw = qkv_t[kh * 128 + tid];
         const float k_raw = qkv_t[2048 + kh * 128 + tid];
         s_q[tid] = q_raw;
@@ -162,7 +162,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gdn_verify_pingpong_multi_s
         __syncthreads();
 
         if (tid < 16) {
-            raw_out[row * 4096 + vh * 128 + dv_base + tid] =
+            raw_out[(size_t)row * 4096 + vh * 128 + dv_base + tid] =
                 s_red_y[0][tid] + s_red_y[1][tid] + s_red_y[2][tid] + s_red_y[3][tid];
         }
         if (t + 1 < K) {
@@ -271,7 +271,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
 
     const int m_r = tid >> 6;
     const int m_c = tid & 63;
-    const int sm_idx = ((m_c & 3) << 4) | (m_c >> 2);
+    const int m_j = m_c & 3;
+    const int m_hl = m_c >> 2;
+    const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1)); // zero-conflict XOR swizzle
 
     for (int base = beg; base < end; base += 8) {
         const int chunk_n = min(8, end - base);
@@ -302,8 +304,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
             const int row = row_base + r;
 
             for (int k = 0; k < chunk_n; ++k) {
-                const uint4 mr0 = s_mid[k][hl];
-                const uint4 mr1 = s_mid[k][16 + hl];
+                const uint4 mr0 = s_mid[k][hl ^ (0 << 1)];
+                const uint4 mr1 = s_mid[k][16 + (hl ^ (1 << 1))];
                 const __nv_bfloat162* m0 = reinterpret_cast<const __nv_bfloat162*>(&mr0);
                 const __nv_bfloat162* m1 = reinterpret_cast<const __nv_bfloat162*>(&mr1);
                 __nv_bfloat162 a0 = __hmul2(decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(w0)), m0[0]);
@@ -316,8 +318,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
                 a0 = __hfma2(decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(w1 >> 24)), m1[3], a0);
                 const float2 f0 = __bfloat1622float2(a0);
 
-                const uint4 mr2 = s_mid[k][32 + hl];
-                const uint4 mr3 = s_mid[k][48 + hl];
+                const uint4 mr2 = s_mid[k][32 + (hl ^ (2 << 1))];
+                const uint4 mr3 = s_mid[k][48 + (hl ^ (3 << 1))];
                 const __nv_bfloat162* m2 = reinterpret_cast<const __nv_bfloat162*>(&mr2);
                 const __nv_bfloat162* m3 = reinterpret_cast<const __nv_bfloat162*>(&mr3);
                 __nv_bfloat162 a1 = __hmul2(decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(w2)), m2[0]);
@@ -410,9 +412,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void nvfp4_quantize_rows_fp16_v3
             uint32_t lo = 0u;
             uint32_t hi = 0u;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                lo |= (encode_e2m1_reg_sm120(__fmul_rn(v[i], inv_eff)) & 0xFu) << (4 * i);
-                hi |= (encode_e2m1_reg_sm120(__fmul_rn(v[8 + i], inv_eff)) & 0xFu) << (4 * i);
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t b_lo = static_cast<uint32_t>(
+                    encode_e2m1x2_hw_sm120(__fmul_rn(v[2 * i], inv_eff), __fmul_rn(v[2 * i + 1], inv_eff))
+                );
+                const uint32_t b_hi = static_cast<uint32_t>(
+                    encode_e2m1x2_hw_sm120(__fmul_rn(v[8 + 2 * i], inv_eff), __fmul_rn(v[8 + 2 * i + 1], inv_eff))
+                );
+                lo |= b_lo << (8 * i);
+                hi |= b_hi << (8 * i);
             }
             *reinterpret_cast<uint2*>(dst_packed + (size_t)row * (K >> 1) + ((size_t)blk << 3)) = make_uint2(lo, hi);
             dst_scales[(size_t)row * nblk + blk] = sc;
@@ -451,6 +459,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     __shared__ __align__(16) uint8_t s_sw[2][V27_LM_BN][8];
     __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
     __shared__ int32_t s_vid[2][V27_LM_BN];
+    __shared__ int32_t s_vid_tile[V27_LM_BN];
     __shared__ float s_rs[V30_LM_BM];
 
     pdl_wait_primary();
@@ -460,17 +469,27 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     const int row0 = blockIdx.y * V30_LM_BM;
     if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B) return;
 
-    const int slen = d_short_len[0];
-    if (slen <= 0) {
-        pdl_launch_dependents();
-        return;
-    }
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int tq = lane & 3;
     const float neg_inf = -__int_as_float(0x7f800000);
+
+    const int slen = d_short_len[0];
+    if (slen <= 0) {
+        // Initialize every row's top-32 partial output to (-inf, -1) so downstream reduce never reads garbage.
+        for (int lr = warp; lr < V30_LM_BM; lr += 4) {
+            const int row = row0 + lr;
+            if (row < B) {
+                const size_t base = ((size_t)row * nvb + vb) * V27_TOPK + lane;
+                out_vals[base] = neg_inf;
+                out_ids[base] = -1;
+            }
+        }
+        pdl_launch_dependents();
+        return;
+    }
 
     if (tid < V30_LM_BM) {
         const int row = row0 + tid;
@@ -486,6 +505,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     auto issue_stage = [&](int stage, int it) {
         const int kt = it % K_STAGES;
         const int vt = v_beg + (it / K_STAGES) * V27_LM_BN;
+        // Stage shortlist_ids[vt..vt+128] into SMEM ONCE per V-tile (kt == 0) instead of 16x global re-reads.
+        if (kt == 0) {
+            s_vid_tile[tid] = (vt + tid < v_end) ? shortlist_ids[vt + tid] : -1;
+            __syncthreads();
+        }
         const int col = (tid & 3) << 4;
         #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
@@ -504,12 +528,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
                 row < B ? 8u : 0u
             );
         }
-        const uint64_t w_policy = v9p_make_evict_first_policy();
+        // Keep shortlist weights resident in L2 (`evict_last`) across M-slabs and draft rounds.
+        const uint64_t w_policy = createpolicy_l2_evict_last_sm120();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int r = (tid >> 2) + pass * 32;
-            const bool valid = vt + r < v_end;
-            const int32_t g_vid = valid ? shortlist_ids[vt + r] : fallback_vid;
+            const int32_t raw_vid = s_vid_tile[r];
+            const bool valid = raw_vid >= 0;
+            const int32_t g_vid = valid ? raw_vid : fallback_vid;
             v9p_cp_async_cg_16_zfill_evict_first(
                 &s_w[stage][r][col],
                 w_packed + (size_t)g_vid * 1024 + kt * 64 + col,
@@ -517,10 +543,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
                 w_policy
             );
         }
-        const bool valid = vt + tid < v_end;
-        const int32_t g_vid = valid ? shortlist_ids[vt + tid] : fallback_vid;
+        const int32_t raw_vid_t = s_vid_tile[tid];
+        const bool valid = raw_vid_t >= 0;
+        const int32_t g_vid = valid ? raw_vid_t : fallback_vid;
         if (kt == K_STAGES - 1) {
-            s_vid[stage][tid] = valid ? g_vid : -1;
+            s_vid[stage][tid] = raw_vid_t;
         }
         cp_async_8_zfill_v26(
             &s_sw[stage][tid][0], w_scales + (size_t)g_vid * 128 + kt * 8,
@@ -622,7 +649,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
                             const int32_t vid = s_vid[cur][col];
                             const float val = s_tile[lr][col];
                             const bool cand = vid >= 0 && val == val &&
-                                (fill_cnt[mt][r] < V27_TOPK || val >= cur_min[mt][r]);
+                                (fill_cnt[mt][r] < V27_TOPK || val > cur_min[mt][r]);
                             unsigned mask = __ballot_sync(0xffffffffu, cand);
                             while (mask != 0u) {
                                 const int src = __ffs(mask) - 1;
@@ -827,7 +854,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
     const __half* __restrict__ X_fp16,          // [B, 2048]
     __nv_bfloat16* __restrict__ mid_out_bf      // [B, 8, 512]
 ) {
-    __shared__ __align__(16) uint4 s_x[4][256];
+    __shared__ __align__(16) uint4 s_x[4][256]; // 16 KiB SMEM -> keeps 4-6 CTAs/SM occupancy!
     __shared__ int32_t s_ent[4];
 
     const int g = blockIdx.y;
@@ -856,22 +883,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
     const float gts = gate_ts[e];
     const float uts = up_ts[e];
     const int sm_store_idx = ((tid & 3) << 6) | (tid >> 2);
+    // Keep 16 KiB SMEM (__launch_bounds__(256, 4)) + pure streaming ld_cs_u4_sm120 with
+    // all-4-loads-first overlap. Both a 16 KiB SMEM weight hoist (60.6->81.6 us, halved occupancy)
+    // and dynamic multi_chunk ? __ldg : ld_cs branching (60.6->64.2 us) regressed on GB10.
 
     pdl_launch_dependents();
 
     for (int base = beg; base < end; base += 4) {
         const int n = min(4, end - base);
-        // Issue ALL 16 KiB/CTA of cold-DRAM weight loads immediately so DRAM latency overlaps
-        // with X_fp16 staging and the single block barrier (zero s_w SMEM write-stall).
-        const uint4 gw0 = ld_cs_u4_sm120(g_ptr + lane);
-        const uint4 uw0 = ld_cs_u4_sm120(u_ptr + lane);
-        const uint4 gw1 = ld_cs_u4_sm120(g_ptr + lane + 32);
-        const uint4 uw1 = ld_cs_u4_sm120(u_ptr + lane + 32);
-        const uint16_t gs0_u16 = ld_cs_u16_sm120(gs_ptr + lane);
-        const uint16_t us0_u16 = ld_cs_u16_sm120(us_ptr + lane);
-        const uint16_t gs1_u16 = ld_cs_u16_sm120(gs_ptr + lane + 32);
-        const uint16_t us1_u16 = ld_cs_u16_sm120(us_ptr + lane + 32);
-
         if (tid < n) {
             s_ent[tid] = group_entries[base + tid];
         }
@@ -881,6 +900,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
             s_x[t][sm_store_idx] = reinterpret_cast<const uint4*>(X_fp16 + (size_t)(ent_t >> 3) * 2048)[tid];
         }
         __syncthreads();
+
+        const uint4 gw0 = ld_cs_u4_sm120(g_ptr + lane);
+        const uint4 uw0 = ld_cs_u4_sm120(u_ptr + lane);
+        const uint16_t gs0_u16 = ld_cs_u16_sm120(gs_ptr + lane);
+        const uint16_t us0_u16 = ld_cs_u16_sm120(us_ptr + lane);
+        const uint4 gw1 = ld_cs_u4_sm120(g_ptr + lane + 32);
+        const uint4 uw1 = ld_cs_u4_sm120(u_ptr + lane + 32);
+        const uint16_t gs1_u16 = ld_cs_u16_sm120(gs_ptr + lane + 32);
+        const uint16_t us1_u16 = ld_cs_u16_sm120(us_ptr + lane + 32);
 
         float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};

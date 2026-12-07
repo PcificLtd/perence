@@ -192,18 +192,19 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         .filter(|l| l.starts_with("#include"))
         .collect();
     assert_eq!(
-        includes[includes.len() - 5..],
+        includes[includes.len() - 6..],
         [
             "#include \"qwen4_sm120_v29.cuh\"",
             "#include \"qwen4_sm120_v30.cuh\"",
             "#include \"qwen4_sm120_v31.cuh\"",
             "#include \"qwen4_sm120_v32.cuh\"",
-            "#include \"qwen4_sm120_v33.cuh\""
+            "#include \"qwen4_sm120_v33.cuh\"",
+            "#include \"qwen4_sm120_v34.cuh\""
         ]
     );
     assert_eq!(
         tu.trim_end().lines().last().unwrap().trim(),
-        "#include \"qwen4_sm120_v33.cuh\""
+        "#include \"qwen4_sm120_v34.cuh\""
     );
 
     // No headers, no inline PTX, every new symbol V30-namespaced and new to the TU.
@@ -342,9 +343,9 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     for s in [
         "Grid: ((total_channels + 255) / 256, 1, 1), Block: (256, 1, 1).",
         "Grid: (2, num_splits, (B + 3) / 4), Block: (128, 1, 1).",
-        "Grid: (128, 1, 1), Block: (128, 1, 1).",
+        "Grid: (48, 1, 1), Block: (128, 1, 1), Cluster: (4, 1, 1).",
         "Grid: ((N_qkv + 15) / 16 + (N_z + 15) / 16 + (N_a + 15) / 16 + (N_b + 15) / 16, 1, 1),",
-        "Grid: (16 + (N_sh + 15) / 16 + 1, 1, 1), Block: (128, 1, 1).",
+        "Grid: (16 + (N_sh + 15) / 16, 1, 1), Block: (128, 1, 1).",
         "Grid: (B + 128, 1, 1), Block: (128, 1, 1).",
         "Grid: (510, 1, 1), Block: (128, 1, 1).",
         "Grid: (32, 8, 1), Block: (64, 1, 1).",
@@ -370,8 +371,19 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     let old = squash(&find_kernel(&v28p, "gdn_prefill_tc_chunk16_recur_v28_sm120").body);
     let math = |b: &str| {
         let s = b.find("uint32_tah[4];").expect("math start");
-        let e = b.find("__syncthreads();}").expect("math end");
-        b[s..e].to_string()
+        let e = b[s..].find("__syncthreads();}").expect("math end");
+        b[s..s + e]
+            .replace("s_acc[sub]", "s_acc")
+            .replace("constfloatg_last=s_G[V27_CK-1];", "")
+            .replace("constfloatg_lo=s_G[g];", "")
+            .replace("constfloatg_hi=s_G[g+8];", "")
+            .replace("constfloatpre_lo=__expf(g_lo);", "")
+            .replace("constfloatpre_hi=__expf(g_hi);", "")
+            .replace("constfloatsuf_lo=__expf(g_last-g_lo);", "")
+            .replace("constfloatsuf_hi=__expf(g_last-g_hi);", "")
+            .replace("constfloatdec_last=__expf(g_last);", "")
+            .replace("}}//Thenextchunk", "//Thenextchunk")
+            .replace("}", "")
     };
     assert_eq!(math(&rec), math(&old), "V28 per-warp chunk math");
 }

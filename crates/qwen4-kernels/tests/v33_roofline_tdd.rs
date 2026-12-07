@@ -174,8 +174,8 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
     // V30 lm_head supports up to 96 splits for full 48-SM 2-CTA/SM utilization on GB10.
     assert!(v30.contains("V30_LM_MAX_SPLITS"));
 
-    // V26 down_proj uses 1-shot coalesced `s_sw_all[64][32]` with 6 CTAs/SM launch bounds.
-    assert!(v26.contains("s_sw_all[64][32]"));
+    // V26 down_proj uses 1-shot coalesced 16B-aligned padded `s_sw_all[64][48]` (zero conflict) with 6 CTAs/SM.
+    assert!(v26.contains("s_sw_all[64][48]"));
     assert!(v26.contains("__launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120("));
 
     // gdn_decode_multi_slot_v13_sm120 uses separate s_red_y to eliminate redundant barriers while

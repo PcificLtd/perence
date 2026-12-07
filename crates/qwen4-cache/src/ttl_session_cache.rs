@@ -2597,4 +2597,62 @@ mod tests {
             Err(SessionCacheError::CorruptedCheckpoint { .. })
         ));
     }
+
+    #[test]
+    fn bench_crc32c_vs_sha256_and_ssd_spill_no_fsync_vs_fsync() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        // 1. Checksum speed: 16 MiB checkpoint payload (CRC32C HW vs SHA-256).
+        let payload = vec![0x5Au8; 16 * 1024 * 1024];
+        let t_sha = Instant::now();
+        let mut h = Sha256::new();
+        h.update(&payload);
+        let sha_digest = h.finalize();
+        let sha_ms = t_sha.elapsed().as_secs_f64() * 1e3;
+
+        let t_crc = Instant::now();
+        let crc_val = crc32c(&payload);
+        let crc_ms = t_crc.elapsed().as_secs_f64() * 1e3;
+        assert_ne!(sha_digest[0], 0xFF);
+        assert_ne!(crc_val, 0);
+
+        // 2. NVMe spill latency: 4 MiB checkpoint write + rename without fsync vs with fsync.
+        let dir = TempDir::new("p1_15_spill_bench");
+        let spill_buf = vec![0xA5u8; 4 * 1024 * 1024];
+        let p_nofsync = dir.0.join("spill_nofsync.q4ckpt");
+        let p_fsync = dir.0.join("spill_fsync.q4ckpt");
+
+        let t_nf = Instant::now();
+        {
+            let tmp = dir.0.join("spill_nofsync.tmp");
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            f.write_all(&spill_buf).unwrap();
+            drop(f);
+            std::fs::rename(&tmp, &p_nofsync).unwrap();
+        }
+        let nofsync_ms = t_nf.elapsed().as_secs_f64() * 1e3;
+
+        let t_fs = Instant::now();
+        {
+            let tmp = dir.0.join("spill_fsync.tmp");
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            f.write_all(&spill_buf).unwrap();
+            f.sync_data().unwrap();
+            drop(f);
+            std::fs::rename(&tmp, &p_fsync).unwrap();
+        }
+        let fsync_ms = t_fs.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "[BENCH_P1_15] 16MiB checksum: SHA-256={:.3}ms ({:.2} GB/s) vs CRC32C={:.3}ms ({:.2} GB/s, {:.2}x) | 4MiB spill: fsync={:.3}ms vs no-fsync={:.3}ms ({:.2}x)",
+            sha_ms,
+            16.0 / (sha_ms * 1.024),
+            crc_ms,
+            16.0 / (crc_ms * 1.024),
+            sha_ms / crc_ms.max(1e-6),
+            fsync_ms,
+            nofsync_ms,
+            fsync_ms / nofsync_ms.max(1e-6),
+        );
+    }
 }

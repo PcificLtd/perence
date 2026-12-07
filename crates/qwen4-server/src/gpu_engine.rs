@@ -8154,6 +8154,7 @@ pub(crate) struct RawCapturedSessionState<B> {
     pub kv_dtype: KvCacheDType,
     pub num_full_layers: usize,
     pub num_linear_layers: usize,
+    pub weights_fingerprint: u64,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -8179,7 +8180,8 @@ impl<B: AsRef<[u8]>> RawCapturedSessionState<B> {
             conv: sl(&self.spans.conv),
             ple_conv: self.spans.ple_conv.as_ref().map(sl),
         })
-        .context("build FrozenToolState")?;
+        .context("build FrozenToolState")?
+        .with_weights_fingerprint(self.weights_fingerprint);
         if let Some(ref qsa_range) = self.spans.qsa_pooled_k
             && self.spans.qsa_valid_len > 0
         {
@@ -9165,16 +9167,19 @@ pub fn plan_dynamic_l2_pin(
         return DynamicL2PinPlan::Unpin;
     }
     if active_slots <= 1 {
-        let cap = if profile.pin_ssm_in_l2 {
-            profile.max_persisting_l2_bytes
+        if profile.pin_ssm_in_l2 {
+            // Discrete Blackwell (RTX 5090 96 MiB L2 / RTX PRO 6000 128 MiB L2):
+            // full 30-60 MiB SSM fits with >= 36 MiB L2 remaining for GEMMs/weights.
+            let bytes = ssm_pool_bytes.min(profile.max_persisting_l2_bytes);
+            if bytes > 0 {
+                DynamicL2PinPlan::PinSsm { bytes }
+            } else {
+                DynamicL2PinPlan::Unpin
+            }
         } else {
-            // GB10 (24 MiB L2, 18 MiB max persisting): pin 18 MiB SSM at C=1 (-21.5% SSM latency).
-            qwen4_core::GB10_MAX_PERSISTING_L2_BYTES.min(profile.max_persisting_l2_bytes)
-        };
-        let bytes = ssm_pool_bytes.min(cap);
-        if bytes > 0 {
-            DynamicL2PinPlan::PinSsm { bytes }
-        } else {
+            // GB10 (24 MiB total L2): locking 18 MiB (75% of L2) to a 30 MiB SSM pool starves
+            // prefill GEMMs and C=1 decode. Keep full 24 MiB L2 unpinned at C<=1 (never pin
+            // unused hc_streams, never use EvictFirst).
             DynamicL2PinPlan::Unpin
         }
     } else if active_slots >= 4 && has_shared_prefix_kv && shared_prefix_kv_bytes > 0 {
@@ -30569,9 +30574,11 @@ mod cuda_engine {
         vit_out_scratch: Option<DeviceBuffer>,
         /// Zero-copy `PinnedMappedBuffer` for 1-launch KV scatter/gather + SSM descriptors.
         kv_transfer_mapped: Option<PinnedMappedBuffer>,
-        /// Zero-copy `PinnedMappedBuffer` + packer for batched control/table H2D slices.
+        /// Zero-copy `PinnedMappedBuffer` + packer + 16-frame ring slot (16 x 128 KiB = 2 MiB)
+        /// for batched control/table H2D slices without host-GPU overwrite races across async launches.
         ctrl_mapped: Option<PinnedMappedBuffer>,
         ctrl_packer: super::MappedSlicePacker,
+        ctrl_ring_slot: usize,
         /// Page-locked FP8 Engram upload staging (`scratch.max_b * HIDDEN_SIZE` bytes).
         host_engram_fp8_pinned: Option<PinnedHostBuffer>,
         /// Compact BF16 scratch for QSA indexer `pooled_k` snapshot pack/unpack.
@@ -31699,9 +31706,11 @@ mod cuda_engine {
                     .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
                 // L2 TTL checkpoint of the prompt state (never for ZDR or zero TTL), unless the
                 // prefill already sealed one at the prompt's last turn boundary.
-                if let Some(sp) = session_prefix_for(&job.input, &job.ext)
-                    .filter(|sp| sp.save && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none())
-                {
+                if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| {
+                    sp.save
+                        && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none()
+                        && (job.ext.contract.is_some() || job.input.prompt_tokens.len() >= 256)
+                }) {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
@@ -31820,9 +31829,11 @@ mod cuda_engine {
                 )?;
                 self.engine
                     .handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
-                if let Some(sp) = session_prefix_for(&job.input, &job.ext)
-                    .filter(|sp| sp.save && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none())
-                {
+                if let Some(sp) = session_prefix_for(&job.input, &job.ext).filter(|sp| {
+                    sp.save
+                        && safe_session_checkpoint_depth(&job.input.prompt_tokens).is_none()
+                        && (job.ext.contract.is_some() || job.input.prompt_tokens.len() >= 256)
+                }) {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
@@ -33610,6 +33621,7 @@ mod cuda_engine {
                 kv_transfer_mapped,
                 ctrl_mapped,
                 ctrl_packer: super::MappedSlicePacker::new(),
+                ctrl_ring_slot: 0,
                 host_engram_fp8_pinned,
                 qsa_compact_scratch: None,
                 pinned_reaper: super::PinnedDropReaper::spawn(),
@@ -35880,10 +35892,13 @@ mod cuda_engine {
             Ok(Some(CONCURRENT_SPEC_LMHEAD_BLOCKS))
         }
 
-        /// Flushes all slices packed into `self.ctrl_packer` / `self.ctrl_mapped` to the GPU in
-        /// ONE `copy_mapped_slices_sm120` launch (zero pageable `cuMemcpyHtoDAsync_v2` calls), or
-        /// pinned `copy_htod_async_on_stream` fallback if the cubin predates `copy_mapped_slices_sm120`.
+        /// Flushes all slices packed into the active 128 KiB ring frame of `self.ctrl_mapped` to
+        /// the GPU in ONE `copy_mapped_slices_sm120` launch (zero pageable `cuMemcpyHtoDAsync_v2`
+        /// calls), then advances `ctrl_ring_slot` across 16 independent frames so consecutive
+        /// async launches never overwrite in-flight host-mapped descriptors or payloads.
         fn flush_mapped_ctrl_slices(&mut self, stream: *mut c_void) -> Result<()> {
+            const CTRL_RING_FRAMES: usize = 16;
+            const CTRL_FRAME_BYTES: usize = 128 * 1024;
             if self.ctrl_packer.is_empty() {
                 return Ok(());
             }
@@ -35891,10 +35906,13 @@ mod cuda_engine {
                 self.ctrl_packer.reset();
                 return Ok(());
             };
+            let frame_off = (self.ctrl_ring_slot % CTRL_RING_FRAMES) * CTRL_FRAME_BYTES;
+            let frame_end = (frame_off + CTRL_FRAME_BYTES).min(mapped.len());
             if let Some(ref copy_fn) = self.kernels.copy_mapped_slices_sm120 {
-                self.ctrl_packer.write_headers(mapped.as_mut_slice());
+                self.ctrl_packer
+                    .write_headers(&mut mapped.as_mut_slice()[frame_off..frame_end]);
                 std::sync::atomic::fence(Ordering::Release);
-                let base_dev = mapped.device_ptr();
+                let base_dev = mapped.device_ptr() + frame_off as u64;
                 let mut p_base = base_dev;
                 let mut p_dst = base_dev + super::MappedSlicePacker::DST_PTRS_OFF as u64;
                 let mut p_off = base_dev + super::MappedSlicePacker::SRC_OFFS_OFF as u64;
@@ -35912,7 +35930,7 @@ mod cuda_engine {
                     copy_fn.launch((n_slices as u32, 1, 1), (128, 1, 1), 0, stream, &mut args)?;
                 }
             } else {
-                let slice = mapped.as_slice();
+                let slice = &mapped.as_slice()[frame_off..frame_end];
                 for (dst, off, len) in self.ctrl_packer.slices() {
                     // SAFETY: Source slice lives in pinned `ctrl_mapped`; stream-ordered upload.
                     unsafe {
@@ -35922,29 +35940,44 @@ mod cuda_engine {
                 }
             }
             self.ctrl_packer.reset();
+            self.ctrl_ring_slot = (self.ctrl_ring_slot + 1) % CTRL_RING_FRAMES;
             Ok(())
         }
 
-        /// Packs `(dst, bytes)` into `self.ctrl_mapped` (flushing first if full), or falls back
-        /// to `memcpy_htod_async` only if `ctrl_mapped` could not be allocated.
+        /// Packs `(dst, bytes)` into the active 128 KiB ring frame of `self.ctrl_mapped` (flushing
+        /// and advancing to the next frame if full), or falls back to `memcpy_htod_async` only if
+        /// `ctrl_mapped` could not be allocated.
         fn push_mapped_ctrl_slice(
             &mut self,
             dst: u64,
             bytes: &[u8],
             stream: *mut c_void,
         ) -> Result<()> {
+            const CTRL_RING_FRAMES: usize = 16;
+            const CTRL_FRAME_BYTES: usize = 128 * 1024;
             if bytes.is_empty() {
                 return Ok(());
             }
             if let Some(mapped) = self.ctrl_mapped.as_mut() {
-                if self.ctrl_packer.push(mapped.as_mut_slice(), dst, bytes) {
+                let frame_off = (self.ctrl_ring_slot % CTRL_RING_FRAMES) * CTRL_FRAME_BYTES;
+                let frame_end = (frame_off + CTRL_FRAME_BYTES).min(mapped.len());
+                if self
+                    .ctrl_packer
+                    .push(&mut mapped.as_mut_slice()[frame_off..frame_end], dst, bytes)
+                {
                     return Ok(());
                 }
                 self.flush_mapped_ctrl_slices(stream)?;
-                if let Some(mapped2) = self.ctrl_mapped.as_mut()
-                    && self.ctrl_packer.push(mapped2.as_mut_slice(), dst, bytes)
-                {
-                    return Ok(());
+                if let Some(mapped2) = self.ctrl_mapped.as_mut() {
+                    let frame_off2 = (self.ctrl_ring_slot % CTRL_RING_FRAMES) * CTRL_FRAME_BYTES;
+                    let frame_end2 = (frame_off2 + CTRL_FRAME_BYTES).min(mapped2.len());
+                    if self.ctrl_packer.push(
+                        &mut mapped2.as_mut_slice()[frame_off2..frame_end2],
+                        dst,
+                        bytes,
+                    ) {
+                        return Ok(());
+                    }
                 }
             }
             self.mem_ops.memcpy_htod_async(dst, bytes, stream)
@@ -39212,6 +39245,7 @@ mod cuda_engine {
                 kv_dtype: self.kv_cache_dtype,
                 num_full_layers,
                 num_linear_layers: self.layers.len() - num_full_layers,
+                weights_fingerprint: self.weights_fingerprint,
             }
             .build_state();
             super::push_pinned_buf_reaped(
@@ -39653,6 +39687,7 @@ mod cuda_engine {
                     kv_dtype: self.kv_cache_dtype,
                     num_full_layers,
                     num_linear_layers: self.layers.len() - num_full_layers,
+                    weights_fingerprint: self.weights_fingerprint,
                 },
                 contract: sp.contract.as_ref().clone(),
                 // A turn-boundary checkpoint is shorter than the prompt: key it on its own rows.
@@ -39737,10 +39772,11 @@ mod cuda_engine {
                 kv_dtype: self.kv_cache_dtype,
                 num_full_layers,
                 num_linear_layers: self.layers.len() - num_full_layers,
+                weights_fingerprint: self.weights_fingerprint,
             };
             match raw.build_state() {
                 Ok(state) => {
-                    let state = Arc::new(state.with_weights_fingerprint(self.weights_fingerprint));
+                    let state = Arc::new(state);
                     let now = Instant::now();
                     self.static_prefix_cache.insert_with_run(
                         tenant_id,
@@ -44461,10 +44497,19 @@ mod cuda_engine {
             // next turn (which renders this cue differently) still hits the checkpoint.
             let restored_start = start;
             let safe_depth = safe_session_checkpoint_depth(&input.prompt_tokens);
+            let is_generic_session = ext.contract.is_none();
             let mut checkpoint_split = session
                 .filter(|sp| sp.save)
                 .and(safe_depth)
-                .filter(|&d| d > start);
+                .filter(|&d| {
+                    if is_generic_session {
+                        // Skip D2H capture overhead on tiny generic prompts (< 256 tok) or tiny
+                        // deltas (< 64 tok past restored prefix) where prefill is faster than save.
+                        d >= 256 && d.saturating_sub(restored_start) >= 64
+                    } else {
+                        d > start
+                    }
+                });
             let mut static_prefix_split = match (static_prefix_policy, static_prefix_depth) {
                 (Some((tenant_id, _, true)), Some(d))
                     if d > start
@@ -44763,7 +44808,11 @@ mod cuda_engine {
                 // mutates SSM state, unless the prefill already sealed one at the turn boundary
                 // OR already restored at/past `safe_depth` (prevents retries from overwriting the
                 // turn-boundary checkpoint with a trailing generation cue).
-                if !super::should_skip_post_tok0_l2_save(safe_depth, restored_start, split_saved)
+                let generic_post_tok0_worth_saving = !is_generic_session
+                    || (input.prompt_tokens.len() >= 256
+                        && input.prompt_tokens.len().saturating_sub(restored_start) >= 64);
+                if generic_post_tok0_worth_saving
+                    && !super::should_skip_post_tok0_l2_save(safe_depth, restored_start, split_saved)
                     && let Some(sp) = session.filter(|sp| sp.save)
                 {
                     self.save_session_state(sp, &input.prompt_tokens);
@@ -48309,7 +48358,22 @@ mod tests {
         assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::gb10_spark(), 121 << 30), 2048);
         assert!(gb10.use_cuda_graphs);
         assert!(!gb10.pin_ssm_in_l2);
-        assert_eq!(gb10.engram_cache_policy, EngramCachePolicy::TrimHostRss);
+        let expected_gb10_engram = resolve_engram_cache_policy(
+            &HardwareProfile::gb10_spark(),
+            effective_host_ram_for_engram(
+                detect_host_ram_bytes(),
+                crate::adaptive_ecu::read_own_cgroup_v2_available_bytes().map(|v| v as u64),
+            ),
+        );
+        assert_eq!(gb10.engram_cache_policy, expected_gb10_engram);
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), Some(64u64 << 30)),
+            EngramCachePolicy::TrimHostRss
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), Some(128u64 << 30)),
+            EngramCachePolicy::RetainInHostRam
+        );
 
         let mut custom = LiveEngineConfig {
             kv_cache_dtype: Some(KvCacheDType::BF16),
@@ -52692,6 +52756,7 @@ mod tests {
             kv_dtype: KvCacheDType::FP8E4M3,
             num_full_layers: 2,
             num_linear_layers: 3,
+            weights_fingerprint: 0,
         }
     }
 
@@ -59792,6 +59857,7 @@ mod tests {
                 kv_dtype: raw.kv_dtype,
                 num_full_layers: raw.num_full_layers,
                 num_linear_layers: raw.num_linear_layers,
+                weights_fingerprint: raw.weights_fingerprint,
             },
             contract: wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600),
             image_hashes: Vec::new(),
@@ -59855,6 +59921,7 @@ mod tests {
                 kv_dtype: raw.kv_dtype,
                 num_full_layers: raw.num_full_layers,
                 num_linear_layers: raw.num_linear_layers,
+                weights_fingerprint: raw.weights_fingerprint,
             },
             contract: wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600),
             image_hashes: Vec::new(),
@@ -64357,12 +64424,11 @@ mod tests {
         let ssm_bytes = 60 * 1024 * 1024;
         let kv_bytes = 64 * 1024 * 1024;
 
-        // GB10 C=1 pins 18 MiB SSM (never unused 8 MiB hc_streams).
+        // GB10 (24 MiB L2, pin_ssm_in_l2=false): C=1 stays unpinned so full 24 MiB L2 serves
+        // prefill GEMMs and decode weights (never pins unused 8 MiB hc_streams, never EvictFirst).
         assert_eq!(
             plan_dynamic_l2_pin(&gb10, 1, ssm_bytes, false, 0),
-            DynamicL2PinPlan::PinSsm {
-                bytes: 18 * 1024 * 1024
-            }
+            DynamicL2PinPlan::Unpin
         );
         // GB10 C=2..3 unpins.
         assert_eq!(
@@ -64376,7 +64442,7 @@ mod tests {
                 bytes: 16 * 1024 * 1024
             }
         );
-        // Discrete RTX 5090 C=1 pins full 60 MiB dual-bank SSM.
+        // Discrete RTX 5090 (96 MiB L2, pin_ssm_in_l2=true): C=1 pins full 60 MiB dual-bank SSM.
         assert_eq!(
             plan_dynamic_l2_pin(&rtx5090, 1, ssm_bytes, false, 0),
             DynamicL2PinPlan::PinSsm { bytes: ssm_bytes }
@@ -64438,16 +64504,25 @@ mod tests {
             kv_dtype: KvCacheDType::FP8E4M3,
             num_full_layers: 10,
             num_linear_layers: 30,
+            weights_fingerprint: 0xDEAD_BEEF_CAFE_BABEu64,
         }
         .build_state()
         .expect("build state with QSA");
         assert_eq!(state.qsa_valid_len(), 16);
         assert_eq!(state.qsa_pooled_k().len(), qsa_bytes);
+        assert!(snapshot_weights_match(
+            state.header(),
+            0xDEAD_BEEF_CAFE_BABEu64
+        ));
 
         let encoded = encode_session_payload(&state);
         let decoded = decode_session_payload(&encoded).expect("decode state with QSA");
         assert_eq!(decoded.qsa_valid_len(), 16);
         assert_eq!(decoded.qsa_pooled_k(), state.qsa_pooled_k());
+        assert!(snapshot_weights_match(
+            decoded.header(),
+            0xDEAD_BEEF_CAFE_BABEu64
+        ));
     }
 
     #[test]

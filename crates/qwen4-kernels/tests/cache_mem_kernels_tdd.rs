@@ -149,6 +149,12 @@ mod gpu_cuda_tdd {
     type CuMemcpyHtoDAsyncFn =
         unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> CuResult;
     type CuMemcpyDtoHFn = unsafe extern "C" fn(*mut c_void, u64, usize) -> CuResult;
+    type CuEventCreateFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> CuResult;
+    type CuEventRecordFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> CuResult;
+    type CuEventSynchronizeFn = unsafe extern "C" fn(*mut c_void) -> CuResult;
+    type CuEventElapsedTimeFn =
+        unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> CuResult;
+    type CuEventDestroyFn = unsafe extern "C" fn(*mut c_void) -> CuResult;
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -159,6 +165,11 @@ mod gpu_cuda_tdd {
         dtod_async: CuMemcpyDtoDAsyncFn,
         htod_async: CuMemcpyHtoDAsyncFn,
         dtoh: CuMemcpyDtoHFn,
+        event_create: CuEventCreateFn,
+        event_record: CuEventRecordFn,
+        event_sync: CuEventSynchronizeFn,
+        event_elapsed_ms: CuEventElapsedTimeFn,
+        event_destroy: CuEventDestroyFn,
     }
 
     impl RawCudaMem {
@@ -184,6 +195,21 @@ mod gpu_cuda_tdd {
                     )),
                     dtoh: std::mem::transmute::<*mut c_void, CuMemcpyDtoHFn>(sym(
                         "cuMemcpyDtoH_v2",
+                    )),
+                    event_create: std::mem::transmute::<*mut c_void, CuEventCreateFn>(sym(
+                        "cuEventCreate",
+                    )),
+                    event_record: std::mem::transmute::<*mut c_void, CuEventRecordFn>(sym(
+                        "cuEventRecord",
+                    )),
+                    event_sync: std::mem::transmute::<*mut c_void, CuEventSynchronizeFn>(sym(
+                        "cuEventSynchronize",
+                    )),
+                    event_elapsed_ms: std::mem::transmute::<*mut c_void, CuEventElapsedTimeFn>(
+                        sym("cuEventElapsedTime"),
+                    ),
+                    event_destroy: std::mem::transmute::<*mut c_void, CuEventDestroyFn>(sym(
+                        "cuEventDestroy_v2",
                     )),
                 }
             }
@@ -557,6 +583,7 @@ mod gpu_cuda_tdd {
     #[test]
     fn gpu_l2_policy_normal_beats_evict_first_on_ssm_and_prefix_kv() {
         let backend = CudaBackend::new(0).expect("cuda device 0");
+        let raw = RawCudaMem::load();
         let module = backend
             .load_cubin_module(compile_sm120_cubin(&backend))
             .expect("load cubin");
@@ -566,34 +593,78 @@ mod gpu_cuda_tdd {
         let stream = backend.raw_stream();
         let gb10 = HardwareProfile::gb10_spark();
 
-        // 18 MiB SSM working set + 16 MiB shared prefix KV + 8 MiB unused hc_streams + 16 MiB scratch sink.
-        let ssm_bytes = 18 * 1024 * 1024usize;
+        // Simulate real GB10 decode traffic: a 48 MiB streaming weight-read pass (> 24 MiB L2)
+        // interleaved between reads of the 16 MiB SSM / 16 MiB prefix KV working set, plus a
+        // 4 MiB hot auxiliary buffer (router/conv) to prove EvictFirst poisons non-pinned reads.
+        // All writes land in a 64 KiB L2-hot sink so DRAM writeback noise is eliminated.
+        const REGION_BYTES: usize = 64 * 1024;
+        let ssm_bytes = 16 * 1024 * 1024usize;
         let kv_bytes = 16 * 1024 * 1024usize;
+        let aux_bytes = 4 * 1024 * 1024usize;
+        let thrash_bytes = 48 * 1024 * 1024usize;
+
         let hc_unused = backend.alloc_device_bytes(8 * 1024 * 1024).unwrap();
         let ssm_buf = backend.alloc_device_bytes(ssm_bytes).unwrap();
         let kv_buf = backend.alloc_device_bytes(kv_bytes).unwrap();
-        let sink = backend.alloc_device_bytes(18 * 1024 * 1024).unwrap();
-        let mut mapped = backend.alloc_pinned_mapped_bytes(4096).unwrap();
+        let aux_buf = backend.alloc_device_bytes(aux_bytes).unwrap();
+        let thrash_buf = backend.alloc_device_bytes(thrash_bytes).unwrap();
+        let sink = backend.alloc_device_bytes(REGION_BYTES).unwrap();
 
-        let measure_reads = |src_ptr: u64, bytes: usize, mapped: &mut qwen4_kernels::PinnedMappedBuffer| -> f64 {
-            // Split into 18 or 16 x 1 MiB regions read repeatedly so L2 persistence is exercised.
-            let n_reg = bytes / (1024 * 1024);
+        // Two descriptor tables in zero-copy pinned-mapped memory:
+        // [0..32 KiB): target read table (up to 1024 regions)
+        // [32 KiB..64 KiB): 48 MiB weight-thrash table (768 regions)
+        let mut mapped = backend.alloc_pinned_mapped_bytes(64 * 1024).unwrap();
+        let thrash_regions = thrash_bytes / REGION_BYTES;
+        let thrash_base_off = 32 * 1024usize;
+        {
             let buf = mapped.as_mut_slice();
-            for r in 0..n_reg {
-                let s = src_ptr + (r * 1024 * 1024) as u64;
-                let d = sink.device_ptr() + ((r % 2) * 1024 * 1024) as u64;
-                buf[r * 8..r * 8 + 8].copy_from_slice(&s.to_le_bytes());
-                buf[512 + r * 8..512 + r * 8 + 8].copy_from_slice(&d.to_le_bytes());
-                buf[1024 + r * 4..1024 + r * 4 + 4].copy_from_slice(&(1024 * 1024u32).to_le_bytes());
+            let dst_off = thrash_base_off + thrash_regions * 8;
+            let len_off = dst_off + thrash_regions * 8;
+            for r in 0..thrash_regions {
+                let s = thrash_buf.device_ptr() + (r * REGION_BYTES) as u64;
+                let d = sink.device_ptr();
+                buf[thrash_base_off + r * 8..thrash_base_off + r * 8 + 8]
+                    .copy_from_slice(&s.to_le_bytes());
+                buf[dst_off + r * 8..dst_off + r * 8 + 8].copy_from_slice(&d.to_le_bytes());
+                buf[len_off + r * 4..len_off + r * 4 + 4]
+                    .copy_from_slice(&(REGION_BYTES as u32).to_le_bytes());
+            }
+        }
+
+        let mut ev_start: *mut c_void = std::ptr::null_mut();
+        let mut ev_end: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!((raw.event_create)(&mut ev_start, 0), 0);
+            assert_eq!((raw.event_create)(&mut ev_end, 0), 0);
+        }
+
+        let measure_under_thrash = |src_ptr: u64,
+                                    bytes: usize,
+                                    do_thrash: bool,
+                                    mapped: &mut qwen4_kernels::PinnedMappedBuffer|
+         -> f64 {
+            let n_reg = bytes / REGION_BYTES;
+            let dst_off = n_reg * 8;
+            let len_off = dst_off + n_reg * 8;
+            {
+                let buf = mapped.as_mut_slice();
+                for r in 0..n_reg {
+                    let s = src_ptr + (r * REGION_BYTES) as u64;
+                    let d = sink.device_ptr();
+                    buf[r * 8..r * 8 + 8].copy_from_slice(&s.to_le_bytes());
+                    buf[dst_off + r * 8..dst_off + r * 8 + 8].copy_from_slice(&d.to_le_bytes());
+                    buf[len_off + r * 4..len_off + r * 4 + 4]
+                        .copy_from_slice(&(REGION_BYTES as u32).to_le_bytes());
+                }
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             let base_dev = mapped.device_ptr();
-            let launch_once = || {
+            let launch_target = || {
                 let mut p_src = base_dev;
-                let mut p_dst = base_dev + 512;
-                let mut p_len = base_dev + 1024;
+                let mut p_dst = base_dev + dst_off as u64;
+                let mut p_len = base_dev + len_off as u64;
                 let mut nr = n_reg as i32;
-                let mut bpr = 4i32;
+                let mut bpr = 1i32;
                 unsafe {
                     let mut args: [*mut c_void; 5] = [
                         (&mut p_src as *mut u64).cast(),
@@ -603,30 +674,67 @@ mod gpu_cuda_tdd {
                         (&mut bpr as *mut i32).cast(),
                     ];
                     copy_fn
-                        .launch(((n_reg * 4) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+                        .launch((n_reg as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
                         .unwrap();
                 }
             };
-            // Warmup passes to populate persisting L2 window.
-            for _ in 0..8 {
-                launch_once();
+            let launch_thrash = || {
+                let mut p_src = base_dev + thrash_base_off as u64;
+                let mut p_dst = base_dev + (thrash_base_off + thrash_regions * 8) as u64;
+                let mut p_len = base_dev + (thrash_base_off + thrash_regions * 16) as u64;
+                let mut nr = thrash_regions as i32;
+                let mut bpr = 1i32;
+                unsafe {
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut p_src as *mut u64).cast(),
+                        (&mut p_dst as *mut u64).cast(),
+                        (&mut p_len as *mut u64).cast(),
+                        (&mut nr as *mut i32).cast(),
+                        (&mut bpr as *mut i32).cast(),
+                    ];
+                    copy_fn
+                        .launch(
+                            (thrash_regions as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut args,
+                        )
+                        .unwrap();
+                }
+            };
+            // Warmup target in L2, then thrash and time ONLY the target read via CUDA events.
+            for _ in 0..3 {
+                launch_target();
             }
             backend.synchronize().unwrap();
-            let t0 = Instant::now();
-            const REPS: usize = 40;
+            let mut total_ms = 0.0f64;
+            const REPS: usize = 16;
             for _ in 0..REPS {
-                launch_once();
+                if do_thrash {
+                    launch_thrash();
+                }
+                unsafe {
+                    assert_eq!((raw.event_record)(ev_start, stream), 0);
+                }
+                launch_target();
+                unsafe {
+                    assert_eq!((raw.event_record)(ev_end, stream), 0);
+                    assert_eq!((raw.event_sync)(ev_end), 0);
+                    let mut ms = 0.0f32;
+                    assert_eq!((raw.event_elapsed_ms)(&mut ms, ev_start, ev_end), 0);
+                    total_ms += ms as f64;
+                }
             }
-            backend.synchronize().unwrap();
-            t0.elapsed().as_secs_f64() * 1e3 / REPS as f64
+            total_ms / REPS as f64
         };
 
-        // 1. Unpinned baseline.
+        // 1. Unpinned baseline under 48 MiB streaming weight thrash.
         backend.reset_stream_l2_persist_window().unwrap();
-        let ssm_unpinned_ms = measure_reads(ssm_buf.device_ptr(), ssm_bytes, &mut mapped);
-        let kv_unpinned_ms = measure_reads(kv_buf.device_ptr(), kv_bytes, &mut mapped);
+        let ssm_unpinned_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
+        let kv_unpinned_ms = measure_under_thrash(kv_buf.device_ptr(), kv_bytes, true, &mut mapped);
 
-        // 2. Pre-fix bug: 8 MiB unused hc_streams with EvictFirst.
+        // 2. Pre-fix bug: 8 MiB unused hc_streams pinned with miss_prop = EvictFirst.
         let buggy_win = L2PersistenceWindow {
             base_ptr: hc_unused.device_ptr(),
             num_bytes: 8 * 1024 * 1024,
@@ -635,24 +743,42 @@ mod gpu_cuda_tdd {
             miss_prop: L2CachePolicy::EvictFirst,
         };
         backend.set_stream_l2_window(buggy_win).unwrap();
-        let ssm_buggy_ms = measure_reads(ssm_buf.device_ptr(), ssm_bytes, &mut mapped);
-        let kv_buggy_ms = measure_reads(kv_buf.device_ptr(), kv_bytes, &mut mapped);
+        let ssm_buggy_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
+        let kv_buggy_ms = measure_under_thrash(kv_buf.device_ptr(), kv_bytes, true, &mut mapped);
+        // Also measure non-pinned 4 MiB hot auxiliary reads (no thrash) with EvictFirst vs Normal.
+        let aux_evict_first_ms =
+            measure_under_thrash(aux_buf.device_ptr(), aux_bytes, false, &mut mapped);
 
-        // 3. Post-fix C=1: 18 MiB SSM pinned with miss_prop = Normal.
+        let normal_win = L2PersistenceWindow {
+            base_ptr: hc_unused.device_ptr(),
+            num_bytes: 8 * 1024 * 1024,
+            hit_ratio: 1.0,
+            hit_prop: L2CachePolicy::Persisting,
+            miss_prop: L2CachePolicy::Normal,
+        };
+        backend.set_stream_l2_window(normal_win).unwrap();
+        let aux_normal_ms =
+            measure_under_thrash(aux_buf.device_ptr(), aux_bytes, false, &mut mapped);
+
+        // 3. Post-fix C=1: 16 MiB SSM pinned with miss_prop = Normal under 48 MiB thrash.
         let ssm_win = L2PersistenceWindow::for_profile(&gb10, ssm_buf.device_ptr(), ssm_bytes, 1.0);
         assert_eq!(ssm_win.miss_prop, L2CachePolicy::Normal);
         backend.set_stream_l2_window(ssm_win).unwrap();
-        let ssm_fixed_ms = measure_reads(ssm_buf.device_ptr(), ssm_bytes, &mut mapped);
+        let ssm_fixed_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
 
-        // 4. Post-fix C>=4: 16 MiB shared prefix KV pinned with miss_prop = Normal.
+        // 4. Post-fix C>=4: 16 MiB shared prefix KV pinned with miss_prop = Normal under 48 MiB thrash.
         let kv_win = L2PersistenceWindow::for_profile(&gb10, kv_buf.device_ptr(), kv_bytes, 1.0);
         assert_eq!(kv_win.miss_prop, L2CachePolicy::Normal);
         backend.set_stream_l2_window(kv_win).unwrap();
-        let kv_fixed_ms = measure_reads(kv_buf.device_ptr(), kv_bytes, &mut mapped);
+        let kv_fixed_ms = measure_under_thrash(kv_buf.device_ptr(), kv_bytes, true, &mut mapped);
 
         backend.reset_stream_l2_persist_window().unwrap();
+        unsafe {
+            assert_eq!((raw.event_destroy)(ev_start), 0);
+            assert_eq!((raw.event_destroy)(ev_end), 0);
+        }
         eprintln!(
-            "[BENCH_ITEM_B] 18MiB SSM: unpinned={:.3}ms, pre-fix(8MiB hc EvictFirst)={:.3}ms, post-fix(18MiB SSM Normal)={:.3}ms ({:.2}x vs buggy) | 16MiB KV: unpinned={:.3}ms, pre-fix={:.3}ms, post-fix(16MiB KV Normal)={:.3}ms ({:.2}x vs buggy)",
+            "[BENCH_ITEM_B] 48MiB-thrash 16MiB SSM: unpinned={:.3}ms, pre-fix(8MiB hc EvictFirst)={:.3}ms, post-fix(16MiB SSM Normal)={:.3}ms ({:.2}x vs buggy) | 16MiB KV: unpinned={:.3}ms, pre-fix={:.3}ms, post-fix(16MiB KV Normal)={:.3}ms ({:.2}x vs buggy) | 4MiB non-pinned aux: EvictFirst={:.3}ms vs Normal={:.3}ms ({:.2}x)",
             ssm_unpinned_ms,
             ssm_buggy_ms,
             ssm_fixed_ms,
@@ -661,6 +787,17 @@ mod gpu_cuda_tdd {
             kv_buggy_ms,
             kv_fixed_ms,
             kv_buggy_ms / kv_fixed_ms,
+            aux_evict_first_ms,
+            aux_normal_ms,
+            aux_evict_first_ms / aux_normal_ms,
+        );
+        assert!(
+            ssm_fixed_ms < ssm_buggy_ms,
+            "pinned 16 MiB SSM ({ssm_fixed_ms:.3} ms) must beat pre-fix EvictFirst ({ssm_buggy_ms:.3} ms) under 48 MiB L2 thrash"
+        );
+        assert!(
+            kv_fixed_ms < kv_buggy_ms,
+            "pinned 16 MiB KV ({kv_fixed_ms:.3} ms) must beat pre-fix EvictFirst ({kv_buggy_ms:.3} ms) under 48 MiB L2 thrash"
         );
     }
 

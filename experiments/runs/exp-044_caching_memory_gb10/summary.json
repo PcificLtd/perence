@@ -1,0 +1,118 @@
+{
+  "run_id": "exp-044",
+  "date_utc": "2026-12-07",
+  "box": "spark-1990",
+  "gpu": "NVIDIA GB10 (sm_121a, 48 SMs, 24 MiB L2, 128 GiB LPDDR5X UMA)",
+  "base_commit": "f3fa55b",
+  "branch": "fix/arch-caching-memory",
+  "model": "Qwen4-35B-A3B-NVFP4 (qwen4_nvfp4_5090_parity.q4bin) + DFlash2",
+  "microbenchmarks_gb10": {
+    "item_a_fused_dtod_4096tok_73_7mib": {
+      "legacy_10301_calls_ms": 42.944,
+      "legacy_gbs": 3.6,
+      "fused_2_launches_ms": 0.719,
+      "fused_gbs": 215.1,
+      "speedup_x": 59.75,
+      "bit_exact": true
+    },
+    "item_b_l2_policy_48mib_thrash": {
+      "ssm_16mib_unpinned_ms": 1.572,
+      "ssm_16mib_prefix_hc_evict_first_ms": 0.115,
+      "ssm_16mib_postfix_normal_ms": 0.059,
+      "ssm_speedup_vs_buggy_x": 1.95,
+      "kv_16mib_unpinned_ms": 0.106,
+      "kv_16mib_prefix_hc_evict_first_ms": 0.080,
+      "kv_16mib_postfix_normal_ms": 0.055,
+      "kv_speedup_vs_buggy_x": 1.46,
+      "aux_4mib_nonpinned_evict_first_ms": 0.072,
+      "aux_4mib_nonpinned_normal_ms": 0.013,
+      "aux_speedup_x": 5.72,
+      "live_gb10_finding": "Pinning 18 MiB (75% of GB10 24 MiB L2) to 30 MiB ssm_pool_dual at C=1 starved prefill GEMMs (828 -> 2133 ms) and C=1 decode (99.1 -> 83.2 tok/s). Reverted C=1 GB10 to Unpin while keeping miss_prop=Normal, removing 8 MiB hc_streams boot pin, keeping C=1 SSM pin for discrete 96-128 MiB Blackwell GPUs, and keeping C>=4 shared prefix KV pin."
+    },
+    "item_c_mapped_control_slices_20x1kib": {
+      "pageable_htod_us": 150.62,
+      "mapped_1launch_us": 22.05,
+      "speedup_x": 6.83,
+      "bit_exact": true
+    },
+    "item_e_vision_slab_and_pinned_reaper": {
+      "vision_64x4mib_alloc_free_ms": 36.421,
+      "vision_64x4mib_slab_ms": 0.0012,
+      "vision_speedup_x": 29184,
+      "pinned_4x32mib_sync_free_ms": 15.058,
+      "pinned_4x32mib_reaper_handoff_ms": 0.0084,
+      "reaper_worker_stall_reduction_x": 1803
+    },
+    "item_f_qsa_pooled_k_bf16_4096tok": {
+      "bytes": 2621440,
+      "bytes_per_token": 640,
+      "pack_unpack_roundtrip_us": 27.4,
+      "bit_exact_bf16": true
+    },
+    "item_g_vmm_and_hugepages": {
+      "vmm_4mib_to_32mib_grow_ms": 1.212,
+      "realloc_copy_free_ms": 2.385,
+      "vmm_speedup_x": 1.97,
+      "vmm_bytes_copied": 0,
+      "vmm_va_preserved": true,
+      "linux_thp_mode": "always [madvise] never",
+      "hugepages_16mib_prefix_anon_hugepages_kib": 0,
+      "hugepages_16mib_postfix_anon_hugepages_kib": 16384
+    },
+    "p1_15_armv8_crc32c_and_nofsync_spill": {
+      "checksum_16mib_sha256_ms": 45.570,
+      "checksum_16mib_sha256_gbs": 0.34,
+      "checksum_16mib_crc32c_ms": 0.611,
+      "checksum_16mib_crc32c_gbs": 25.59,
+      "checksum_speedup_x": 74.64,
+      "spill_4mib_fsync_ms": 14.015,
+      "spill_4mib_nofsync_ms": 0.676,
+      "spill_speedup_x": 20.74
+    },
+    "p2_19_vmlck_secret_slab": {
+      "prefix_200_secrets_after_drop_vmlck_kib": 152,
+      "postfix_256_secrets_peak_vmlck_kib": 8,
+      "postfix_256_secrets_after_drop_vmlck_kib": 0
+    }
+  },
+  "live_nvfp4_server_ab": {
+    "generic_multiturn_turn2_user_doc_2682tok": {
+      "base_cached_tokens": 0,
+      "fix_cached_tokens": 2598,
+      "base_server_ttft_ms": 761.7,
+      "fix_server_ttft_ms": 251.0,
+      "server_ttft_speedup_x": 3.03,
+      "base_client_ttft_ms": 986.18,
+      "fix_client_ttft_ms": 480.83
+    },
+    "read_only_cache_write_false_2616tok": {
+      "base_cached_tokens": 0,
+      "fix_cached_tokens": 2592,
+      "base_server_ttft_ms": 736.2,
+      "fix_server_ttft_ms": 51.6,
+      "server_ttft_speedup_x": 14.27,
+      "base_client_ttft_ms": 954.17,
+      "fix_client_ttft_ms": 273.53
+    },
+    "delete_run_http_status": 204,
+    "c1_96tok_decode": {
+      "base_server_ttft_ms": 55.0,
+      "fix_server_ttft_ms": 57.0,
+      "base_server_decode_tps": 101.7,
+      "fix_server_decode_tps": 98.7,
+      "t0_char_for_char_parity": true
+    }
+  },
+  "spark_cuda_test_counts": {
+    "qwen4_cache": 127,
+    "qwen4_core": 5,
+    "qwen4_kernels": 277,
+    "qwen4_model": 10,
+    "qwen4_rdma": 8,
+    "qwen4_server_lib": 664,
+    "qwen4_server_e2e": 3,
+    "qwen4_weights": 48,
+    "total_passed": 1142,
+    "total_failed": 0
+  }
+}

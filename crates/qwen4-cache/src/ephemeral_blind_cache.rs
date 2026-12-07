@@ -2408,4 +2408,40 @@ mod tests {
         drop(secrets);
         assert!(protected_secret_slab_page_count() <= before);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_protected_secret_slab_returns_vmlck_to_baseline() {
+        fn read_vmlck_kb() -> Option<usize> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmLck:") {
+                    return rest.split_whitespace().next()?.parse().ok();
+                }
+            }
+            None
+        }
+
+        let baseline_kb = read_vmlck_kb().unwrap_or(0);
+        let secrets: Vec<_> = (0..256)
+            .map(|_| ObjectEraseSecret::generate(MemoryProtectionMode::BestEffort).unwrap())
+            .collect();
+        let peak_kb = read_vmlck_kb().unwrap_or(0);
+        let peak_pages = protected_secret_slab_page_count();
+        drop(secrets);
+        let after_kb = read_vmlck_kb().unwrap_or(0);
+        eprintln!(
+            "[BENCH_P2_19_MLOCK] 256 ObjectEraseSecrets: baseline_VmLck={} KiB, peak_VmLck={} KiB ({} slab pages), after_drop_VmLck={} KiB",
+            baseline_kb, peak_kb, peak_pages, after_kb
+        );
+        // 256 secrets pack into <= 4 slab pages instead of 256 leaked OS pages (1,024+ KiB).
+        assert!(
+            peak_kb <= baseline_kb + 64,
+            "256 slabbed secrets should lock <= 64 KiB, got peak={peak_kb} vs baseline={baseline_kb}"
+        );
+        assert!(
+            after_kb <= baseline_kb,
+            "dropping secrets must munlock+munmap slab pages (after={after_kb} KiB > baseline={baseline_kb} KiB)"
+        );
+    }
 }

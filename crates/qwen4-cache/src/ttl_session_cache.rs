@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -30,6 +31,8 @@ use crate::run_fence::{RunDeletionFence, RunGeneration};
 pub const DEFAULT_EPHEMERAL_TTL: Duration = Duration::from_secs(300);
 /// Upper bound on any client-requested TTL.
 pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default hard cap on spilled SSD checkpoint files (16 GiB) so disk usage stays bounded.
+pub const DEFAULT_SSD_BUDGET_BYTES: usize = 16 * 1024 * 1024 * 1024;
 /// Spacing of automatic checkpoints inside long prefills.
 pub const CHECKPOINT_CHUNK_TOKENS: usize = 1024;
 /// Reserved run id under which a tenant keeps its static standard/category prefix checkpoints.
@@ -37,8 +40,106 @@ pub const TENANT_STATIC_PREFIX_RUN_ID: &str = "__tenant_prefix__";
 
 const CHECKPOINT_FILE_EXT: &str = ".q4ckpt";
 const CHECKPOINT_TMP_EXT: &str = ".q4ckpt.tmp";
-const CHECKPOINT_FILE_MAGIC: [u8; 8] = *b"Q4CKPT01";
-const CHECKPOINT_FILE_HEADER_BYTES: usize = 8 + 8 + 8 + 32;
+const CHECKPOINT_FILE_MAGIC: [u8; 8] = *b"Q4CKPT02";
+/// `magic(8) | expires_unix_ms(8) | payload_len(8) | crc32c(4) | aad_tag_sha256(32)`.
+const CHECKPOINT_FILE_HEADER_BYTES: usize = 8 + 8 + 8 + 4 + 32;
+
+static CHECKPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hardware-accelerated CRC32C (Castagnoli polynomial `0x82F63B78`) with a bit-exact software
+/// fallback. Used for multi-megabyte ephemeral checkpoint integrity checks (~10-20 GB/s on
+/// ARMv8 CRC / x86_64 SSE4.2 vs ~300 MB/s for scalar SHA-256).
+pub fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: feature detection confirmed ARMv8 CRC instructions are available.
+            return unsafe { crc32c_aarch64(data) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: feature detection confirmed SSE4.2 CRC32 instructions are available.
+            return unsafe { crc32c_x86_64(data) };
+        }
+    }
+    crc32c_software(data)
+}
+
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+
+fn crc32c_software(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+    let mut crc = !0u32;
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        crc = __crc32cd(crc, word);
+    }
+    let mut rem = chunks.remainder();
+    if rem.len() >= 4 {
+        let word = u32::from_le_bytes(rem[..4].try_into().unwrap());
+        crc = __crc32cw(crc, word);
+        rem = &rem[4..];
+    }
+    if rem.len() >= 2 {
+        let half = u16::from_le_bytes(rem[..2].try_into().unwrap());
+        crc = __crc32ch(crc, half);
+        rem = &rem[2..];
+    }
+    for &b in rem {
+        crc = __crc32cb(crc, b);
+    }
+    !crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_x86_64(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let mut crc = !0u64;
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        crc = _mm_crc32_u64(crc, word);
+    }
+    let mut crc32 = crc as u32;
+    for &b in chunks.remainder() {
+        crc32 = _mm_crc32_u8(crc32, b);
+    }
+    !crc32
+}
 
 #[derive(Debug, Error)]
 pub enum SessionCacheError {
@@ -383,6 +484,38 @@ pub struct CheckpointHit {
     pub payload: Arc<[u8]>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingSsdSpill {
+    pub id: Key256,
+    pub dir: PathBuf,
+    pub expires_at: SystemTime,
+    pub prefix_key: Key256,
+    pub payload: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedSsdSpill {
+    pub id: Key256,
+    pub path: PathBuf,
+    pub len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingSsdRead {
+    pub id: Key256,
+    pub path: PathBuf,
+    pub expected_len: usize,
+    pub depth: usize,
+    pub prefix_key: Key256,
+    pub now: SystemTime,
+}
+
+#[derive(Debug, Clone)]
+pub enum LookupStep {
+    Hit(CheckpointHit),
+    NeedSsdRead(PendingSsdRead),
+}
+
 #[derive(Debug)]
 enum Residence {
     Ram(Arc<[u8]>),
@@ -413,6 +546,7 @@ struct PendingUnlink {
 #[derive(Debug)]
 pub struct ConversationCheckpointStore {
     config: CheckpointStoreConfig,
+    ssd_budget_bytes: usize,
     entries: HashMap<Key256, CheckpointEntry>,
     pending_unlinks: HashMap<Key256, PendingUnlink>,
     ram_bytes: usize,
@@ -438,12 +572,28 @@ impl ConversationCheckpointStore {
         }
         Ok(Self {
             config,
+            ssd_budget_bytes: DEFAULT_SSD_BUDGET_BYTES,
             entries: HashMap::new(),
             pending_unlinks: HashMap::new(),
             ram_bytes: 0,
             ssd_bytes: 0,
             tick: 0,
         })
+    }
+
+    /// Sets the maximum total bytes retained in spilled `.q4ckpt` files on SSD.
+    pub fn with_ssd_budget_bytes(mut self, ssd_budget_bytes: usize) -> Self {
+        self.ssd_budget_bytes = ssd_budget_bytes;
+        self
+    }
+
+    /// Updates the maximum total bytes retained in spilled `.q4ckpt` files on SSD.
+    pub fn set_ssd_budget_bytes(&mut self, ssd_budget_bytes: usize) {
+        self.ssd_budget_bytes = ssd_budget_bytes;
+    }
+
+    pub fn ssd_budget_bytes(&self) -> usize {
+        self.ssd_budget_bytes
     }
 
     pub fn ram_bytes(&self) -> usize {
@@ -502,7 +652,10 @@ impl ConversationCheckpointStore {
             self.ram_bytes += put.payload.len();
             Residence::Ram(Arc::from(put.payload))
         } else if let Some(dir) = &self.config.ssd_dir {
-            let path = write_checkpoint_file(dir, &id, expires_at, put.payload)?;
+            if put.payload.len() > self.ssd_budget_bytes {
+                return Ok(PutOutcome::Dropped);
+            }
+            let path = write_checkpoint_file(dir, &id, &prefix_key, expires_at, put.payload)?;
             self.ssd_bytes += put.payload.len();
             Residence::Ssd {
                 path,
@@ -529,7 +682,236 @@ impl ConversationCheckpointStore {
             },
         );
         self.spill_ram_overflow()?;
+        self.evict_ssd_overflow()?;
         Ok(PutOutcome::Stored(tier))
+    }
+
+    /// Lock-free I/O variant of [`Self::put_checkpoint`]: inserts into the in-memory index
+    /// without performing any file I/O or CRC32C under the store lock. Returns any RAM overflow
+    /// entries to spill outside the lock via [`Self::execute_ssd_spill`] + [`Self::commit_ssd_spill`].
+    pub fn put_checkpoint_no_io(
+        &mut self,
+        policy: CacheRetentionPolicy,
+        put: CheckpointPut<'_>,
+        now: SystemTime,
+    ) -> Result<(PutOutcome, Vec<PendingSsdSpill>), SessionCacheError> {
+        let Some(ttl) = policy.clamped_ttl(self.config.max_ttl) else {
+            return Ok((PutOutcome::SkippedZeroDataRetention, Vec::new()));
+        };
+        if put.tenant_id.is_empty() || put.run_id.is_empty() {
+            return Err(SessionCacheError::InvalidInput(
+                "tenant_id and run_id must not be empty".into(),
+            ));
+        }
+        if put.depth == 0 {
+            return Err(SessionCacheError::InvalidInput(
+                "checkpoint depth must be at least 1 token".into(),
+            ));
+        }
+        let prefix_key = put.prefix.keys_at(&[put.depth])?[0].ok_or_else(|| {
+            SessionCacheError::InvalidInput(format!(
+                "checkpoint depth {} exceeds prompt length {}",
+                put.depth,
+                put.prefix.token_ids.len()
+            ))
+        })?;
+        if put
+            .deletion_fence
+            .is_some_and(|(fence, generation)| !fence.admits(put.tenant_id, put.run_id, generation))
+        {
+            return Ok((PutOutcome::SkippedDeletedRun, Vec::new()));
+        }
+        let id = entry_id(put.tenant_id, put.run_id, &prefix_key);
+        self.remove_entry(&id)?;
+
+        let expires_at = now + ttl;
+        let payload_arc: Arc<[u8]> = Arc::from(put.payload);
+        let mut spills = Vec::new();
+        let tier = if payload_arc.len() <= self.config.ram_budget_bytes {
+            self.ram_bytes += payload_arc.len();
+            let last_access = self.next_tick();
+            self.entries.insert(
+                id,
+                CheckpointEntry {
+                    tenant_id: put.tenant_id.to_owned(),
+                    run_id: put.run_id.to_owned(),
+                    depth: put.depth,
+                    prefix_key,
+                    expires_at,
+                    last_access,
+                    residence: Residence::Ram(payload_arc),
+                },
+            );
+            // Select LRU overflow entries to spill asynchronously outside the lock.
+            let mut ram_over = self.ram_bytes.saturating_sub(self.config.ram_budget_bytes);
+            if ram_over > 0 {
+                if let Some(dir) = self.config.ssd_dir.clone() {
+                    let mut ram_candidates: Vec<(u64, Key256, usize)> = self
+                        .entries
+                        .iter()
+                        .filter_map(|(&eid, e)| match &e.residence {
+                            Residence::Ram(b) if eid != id => Some((e.last_access, eid, b.len())),
+                            _ => None,
+                        })
+                        .collect();
+                    ram_candidates.sort_unstable_by_key(|&(access, _, _)| access);
+                    for (_, eid, len) in ram_candidates {
+                        if ram_over == 0 {
+                            break;
+                        }
+                        if len > self.ssd_budget_bytes {
+                            let _ = self.remove_entry(&eid);
+                            ram_over = ram_over.saturating_sub(len);
+                            continue;
+                        }
+                        if let Some(entry) = self.entries.get(&eid)
+                            && let Residence::Ram(bytes) = &entry.residence
+                        {
+                            spills.push(PendingSsdSpill {
+                                id: eid,
+                                dir: dir.clone(),
+                                expires_at: entry.expires_at,
+                                prefix_key: entry.prefix_key,
+                                payload: Arc::clone(bytes),
+                            });
+                            ram_over = ram_over.saturating_sub(len);
+                        }
+                    }
+                } else {
+                    self.spill_ram_overflow()?;
+                }
+            }
+            Tier::HostRam
+        } else if let Some(dir) = self.config.ssd_dir.clone() {
+            if payload_arc.len() > self.ssd_budget_bytes {
+                return Ok((PutOutcome::Dropped, Vec::new()));
+            }
+            let last_access = self.next_tick();
+            self.ram_bytes += payload_arc.len();
+            self.entries.insert(
+                id,
+                CheckpointEntry {
+                    tenant_id: put.tenant_id.to_owned(),
+                    run_id: put.run_id.to_owned(),
+                    depth: put.depth,
+                    prefix_key,
+                    expires_at,
+                    last_access,
+                    residence: Residence::Ram(Arc::clone(&payload_arc)),
+                },
+            );
+            spills.push(PendingSsdSpill {
+                id,
+                dir,
+                expires_at,
+                prefix_key,
+                payload: payload_arc,
+            });
+            Tier::Ssd
+        } else {
+            return Ok((PutOutcome::Dropped, Vec::new()));
+        };
+        Ok((PutOutcome::Stored(tier), spills))
+    }
+
+    /// Executes an SSD spill completely outside the store lock (CRC32C + atomic file write).
+    pub fn execute_ssd_spill(spill: &PendingSsdSpill) -> Result<CompletedSsdSpill, SessionCacheError> {
+        let path = write_checkpoint_file(
+            &spill.dir,
+            &spill.id,
+            &spill.prefix_key,
+            spill.expires_at,
+            &spill.payload,
+        )?;
+        Ok(CompletedSsdSpill {
+            id: spill.id,
+            path,
+            len: spill.payload.len(),
+        })
+    }
+
+    /// Commits a finished unlocked SSD spill back into the index. If the entry was deleted or
+    /// replaced while spilling, removes the orphaned file cleanly. Enforces `ssd_budget_bytes`.
+    pub fn commit_ssd_spill(
+        &mut self,
+        completed: CompletedSsdSpill,
+    ) -> Result<bool, SessionCacheError> {
+        let committed = if let Some(entry) = self.entries.get_mut(&completed.id) {
+            match &entry.residence {
+                Residence::Ram(bytes) if bytes.len() == completed.len => {
+                    entry.residence = Residence::Ssd {
+                        path: completed.path,
+                        len: completed.len,
+                    };
+                    self.ram_bytes = self.ram_bytes.saturating_sub(completed.len);
+                    self.ssd_bytes += completed.len;
+                    true
+                }
+                _ => {
+                    let _ = fs::remove_file(&completed.path);
+                    false
+                }
+            }
+        } else {
+            let _ = fs::remove_file(&completed.path);
+            false
+        };
+        self.evict_ssd_overflow()?;
+        Ok(committed)
+    }
+
+    /// Lock-free I/O variant of [`Self::lookup_best_for_request`]: returns RAM hits immediately
+    /// and SSD hits as a [`PendingSsdRead`] so the caller can read and verify the file via
+    /// [`Self::execute_ssd_read`] outside the store mutex.
+    pub fn lookup_best_no_io(
+        &mut self,
+        tenant_id: &str,
+        run_id: &str,
+        prefix: &PrefixKeyInput<'_>,
+        now: SystemTime,
+    ) -> Result<Option<LookupStep>, SessionCacheError> {
+        let Some(id) = self.deepest_match(tenant_id, &request_runs(run_id), prefix, now)? else {
+            return Ok(None);
+        };
+        let tick = self.next_tick();
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or_else(|| SessionCacheError::InvalidInput("checkpoint entry vanished".into()))?;
+        entry.last_access = tick;
+        match &entry.residence {
+            Residence::Ram(bytes) => Ok(Some(LookupStep::Hit(CheckpointHit {
+                depth: entry.depth,
+                prefix_key: entry.prefix_key,
+                tier: Tier::HostRam,
+                payload: Arc::clone(bytes),
+            }))),
+            Residence::Ssd { path, len } => Ok(Some(LookupStep::NeedSsdRead(PendingSsdRead {
+                id,
+                path: path.clone(),
+                expected_len: *len,
+                depth: entry.depth,
+                prefix_key: entry.prefix_key,
+                now,
+            }))),
+        }
+    }
+
+    /// Reads and CRC32C+AAD verifies a pending SSD checkpoint completely outside the store lock.
+    pub fn execute_ssd_read(pending: &PendingSsdRead) -> Result<CheckpointHit, SessionCacheError> {
+        let payload = read_checkpoint_file(
+            &pending.path,
+            &pending.id,
+            &pending.prefix_key,
+            pending.expected_len,
+            pending.now,
+        )?;
+        Ok(CheckpointHit {
+            depth: pending.depth,
+            prefix_key: pending.prefix_key,
+            tier: Tier::Ssd,
+            payload: Arc::from(payload),
+        })
     }
 
     /// Returns the deepest live checkpoint of `(tenant_id, run_id)` whose prefix key matches the
@@ -597,9 +979,16 @@ impl ConversationCheckpointStore {
             .ok_or_else(|| SessionCacheError::InvalidInput("checkpoint entry vanished".into()))?;
         let (payload, tier) = match &entry.residence {
             Residence::Ram(bytes) => (Arc::clone(bytes), Tier::HostRam),
-            Residence::Ssd { path, len } => {
-                (Arc::from(read_checkpoint_file(path, *len, now)?), Tier::Ssd)
-            }
+            Residence::Ssd { path, len } => (
+                Arc::from(read_checkpoint_file(
+                    path,
+                    id,
+                    &entry.prefix_key,
+                    *len,
+                    now,
+                )?),
+                Tier::Ssd,
+            ),
         };
         entry.last_access = tick;
         Ok(CheckpointHit {
@@ -763,10 +1152,32 @@ impl ConversationCheckpointStore {
                 break;
             };
             let len = bytes.len();
-            let path = write_checkpoint_file(&dir, &id, entry.expires_at, bytes)?;
+            if len > self.ssd_budget_bytes {
+                self.remove_entry(&id)?;
+                continue;
+            }
+            let prefix_key = entry.prefix_key;
+            let path = write_checkpoint_file(&dir, &id, &prefix_key, entry.expires_at, bytes)?;
             entry.residence = Residence::Ssd { path, len };
             self.ram_bytes -= len;
             self.ssd_bytes += len;
+        }
+        Ok(())
+    }
+
+    /// Evicts least-recently-used SSD checkpoints until `self.ssd_bytes <= self.ssd_budget_bytes`.
+    fn evict_ssd_overflow(&mut self) -> Result<(), SessionCacheError> {
+        while self.ssd_bytes > self.ssd_budget_bytes {
+            let Some(id) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| matches!(e.residence, Residence::Ssd { .. }))
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.remove_entry(&id)?;
         }
         Ok(())
     }
@@ -831,24 +1242,54 @@ fn entry_id(tenant_id: &str, run_id: &str, prefix_key: &Key256) -> Key256 {
     Key256(h.finalize())
 }
 
-/// Writes `magic | expires_unix_ms | payload_len | sha256(payload) | payload` to a sibling
-/// temp file, fsyncs it, then renames it into place so readers never see a partial file.
+fn checkpoint_aad_tag(
+    id: &Key256,
+    prefix_key: &Key256,
+    expires_ms: u64,
+    payload_len: u64,
+    payload_crc32c: u32,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"perence.q4.ckpt.aad.v2\0");
+    h.update(&id.0);
+    h.update(&prefix_key.0);
+    h.update(&expires_ms.to_le_bytes());
+    h.update(&payload_len.to_le_bytes());
+    h.update(&payload_crc32c.to_le_bytes());
+    h.finalize()
+}
+
+/// Writes `magic | expires_unix_ms | payload_len | crc32c(payload) | aad_tag | payload` to a
+/// unique sibling temp file and renames it into place so readers never see a partial file.
+///
+/// Ephemeral `.q4ckpt` files are wiped on startup by [`ConversationCheckpointStore::new`], so
+/// `f.sync_all()` is intentionally omitted to avoid stalling request threads on SSD barriers.
 fn write_checkpoint_file(
     dir: &Path,
     id: &Key256,
+    prefix_key: &Key256,
     expires_at: SystemTime,
     payload: &[u8],
 ) -> Result<PathBuf, SessionCacheError> {
     let path = dir.join(format!("{}{CHECKPOINT_FILE_EXT}", id.to_hex()));
-    let tmp = dir.join(format!("{}{CHECKPOINT_TMP_EXT}", id.to_hex()));
+    let seq = CHECKPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{}.{}.{seq}{CHECKPOINT_TMP_EXT}",
+        id.to_hex(),
+        std::process::id()
+    ));
+    let expires_ms = unix_millis(expires_at);
+    let payload_len = payload.len() as u64;
+    let payload_crc = crc32c(payload);
+    let aad_tag = checkpoint_aad_tag(id, prefix_key, expires_ms, payload_len, payload_crc);
     {
         let mut f = create_private_file(&tmp)?;
         f.write_all(&CHECKPOINT_FILE_MAGIC)?;
-        f.write_all(&unix_millis(expires_at).to_le_bytes())?;
-        f.write_all(&(payload.len() as u64).to_le_bytes())?;
-        f.write_all(&sha256(payload))?;
+        f.write_all(&expires_ms.to_le_bytes())?;
+        f.write_all(&payload_len.to_le_bytes())?;
+        f.write_all(&payload_crc.to_le_bytes())?;
+        f.write_all(&aad_tag)?;
         f.write_all(payload)?;
-        f.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
     Ok(path)
@@ -856,6 +1297,8 @@ fn write_checkpoint_file(
 
 fn read_checkpoint_file(
     path: &Path,
+    id: &Key256,
+    prefix_key: &Key256,
     expected_len: usize,
     now: SystemTime,
 ) -> Result<Vec<u8>, SessionCacheError> {
@@ -877,14 +1320,22 @@ fn read_checkpoint_file(
         b.copy_from_slice(&header[at..at + 8]);
         u64::from_le_bytes(b)
     };
-    if u64_at(16) != expected_len as u64 {
+    let expires_ms = u64_at(8);
+    let stored_len = u64_at(16);
+    if stored_len != expected_len as u64 {
         return Err(corrupt("payload length mismatch"));
     }
-    if unix_millis(now) >= u64_at(8) {
+    if unix_millis(now) >= expires_ms {
         return Err(corrupt("expired"));
     }
-    if header[24..56] != sha256(payload) {
-        return Err(corrupt("payload SHA-256 mismatch"));
+    let stored_crc = u32::from_le_bytes(header[24..28].try_into().unwrap());
+    let actual_crc = crc32c(payload);
+    if stored_crc != actual_crc {
+        return Err(corrupt("payload CRC32C mismatch"));
+    }
+    let expected_aad = checkpoint_aad_tag(id, prefix_key, expires_ms, stored_len, actual_crc);
+    if header[28..60] != expected_aad {
+        return Err(corrupt("authenticated prefix AAD tag mismatch"));
     }
     Ok(payload.to_vec())
 }
@@ -1898,7 +2349,14 @@ mod tests {
         const CHILD: &str = "QWEN4_A3_SPILL_MODE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let dir = TempDir::new("a3_mode");
-            let file = write_checkpoint_file(&dir.0, &Key256([0; 32]), t(1), &[0]).unwrap();
+            let file = write_checkpoint_file(
+                &dir.0,
+                &Key256([0; 32]),
+                &Key256([0; 32]),
+                t(1),
+                &[0],
+            )
+            .unwrap();
             assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
             return;
         }
@@ -2045,5 +2503,98 @@ mod tests {
         assert_eq!(cache.evict_expired(t(1)).unwrap(), 1);
         assert!(!file.exists());
         assert_eq!(cache.ssd_bytes(), 0);
+    }
+
+    #[test]
+    fn crc32c_matches_rfc3720_and_software_reference_across_lengths() {
+        assert_eq!(crc32c(b""), 0x0000_0000);
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_software(b"123456789"), 0xE306_9283);
+        let buf: Vec<u8> = (0..4099usize).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+        for len in [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 31, 63, 64, 129, 1024, 4099] {
+            assert_eq!(crc32c(&buf[..len]), crc32c_software(&buf[..len]), "len={len}");
+        }
+    }
+
+    #[test]
+    fn ssd_budget_cap_evicts_lru_spilled_files() {
+        let dir = TempDir::new("ssd_budget_cap");
+        let mut cache = store(32, Some(&dir)).with_ssd_budget_bytes(64);
+        let p1 = text(b"t", &[1, 2, 3, 4]);
+        let p2 = text(b"t", &[5, 6, 7, 8]);
+        let p3 = text(b"t", &[9, 10, 11, 12]);
+        let p4 = text(b"t", &[13, 14, 15, 16]);
+        let payload = [0xABu8; 32];
+        put(&mut cache, ttl(60), ("t", "r1"), &p1, 4, &payload, t(0));
+        put(&mut cache, ttl(60), ("t", "r2"), &p2, 4, &payload, t(1));
+        put(&mut cache, ttl(60), ("t", "r3"), &p3, 4, &payload, t(2));
+        put(&mut cache, ttl(60), ("t", "r4"), &p4, 4, &payload, t(3));
+        assert!(cache.ram_bytes() <= 32);
+        assert!(cache.ssd_bytes() <= 64);
+        assert_eq!(dir.files().len(), 2);
+        // Oldest spilled entry r1 must have been evicted to stay within 64-byte SSD budget.
+        assert!(cache.lookup_deepest("t", "r1", &p1, t(4)).unwrap().is_none());
+        assert!(cache.lookup_deepest("t", "r4", &p4, t(4)).unwrap().is_some());
+    }
+
+    #[test]
+    fn unlocked_spill_and_read_roundtrip_and_aad_rejects_swapped_file() {
+        let dir = TempDir::new("unlocked_spill_aad");
+        let mut cache = store(32, Some(&dir)).with_ssd_budget_bytes(256);
+        let p1 = text(b"t", &[10, 20, 30]);
+        let p2 = text(b"t", &[40, 50, 60]);
+        let (out1, spills1) = cache
+            .put_checkpoint_no_io(
+                ttl(60),
+                CheckpointPut {
+                    tenant_id: "t",
+                    run_id: "r1",
+                    prefix: &p1,
+                    depth: 3,
+                    payload: &[1u8; 32],
+                    deletion_fence: None,
+                },
+                t(0),
+            )
+            .unwrap();
+        assert_eq!(out1, PutOutcome::Stored(Tier::HostRam));
+        assert!(spills1.is_empty());
+
+        let (out2, spills2) = cache
+            .put_checkpoint_no_io(
+                ttl(60),
+                CheckpointPut {
+                    tenant_id: "t",
+                    run_id: "r2",
+                    prefix: &p2,
+                    depth: 3,
+                    payload: &[2u8; 32],
+                    deletion_fence: None,
+                },
+                t(1),
+            )
+            .unwrap();
+        assert_eq!(out2, PutOutcome::Stored(Tier::HostRam));
+        assert_eq!(spills2.len(), 1);
+        let done = ConversationCheckpointStore::execute_ssd_spill(&spills2[0]).unwrap();
+        assert!(cache.commit_ssd_spill(done).unwrap());
+        assert_eq!(cache.ram_bytes(), 32);
+        assert_eq!(cache.ssd_bytes(), 32);
+
+        let step = cache.lookup_best_no_io("t", "r1", &p1, t(2)).unwrap().unwrap();
+        let pending = match step {
+            LookupStep::NeedSsdRead(p) => p,
+            LookupStep::Hit(_) => panic!("expected SSD read for r1"),
+        };
+        let hit = ConversationCheckpointStore::execute_ssd_read(&pending).unwrap();
+        assert_eq!(&*hit.payload, &[1u8; 32]);
+
+        // Tamper with expected prefix_key (simulating a swapped file across prefixes): AAD must fail.
+        let mut forged = pending;
+        forged.prefix_key.0[0] ^= 0xFF;
+        assert!(matches!(
+            ConversationCheckpointStore::execute_ssd_read(&forged),
+            Err(SessionCacheError::CorruptedCheckpoint { .. })
+        ));
     }
 }

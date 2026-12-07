@@ -317,6 +317,87 @@ impl HybridRadixTree {
         Ok(Some(curr_id))
     }
 
+    /// Inserts a sequence of chained `page_hashes` and externally refcounted GPU KV page IDs
+    /// (managed by [`crate::paged_slot_pool::PagedSlotPool`]) with an optional leaf SSM
+    /// checkpoint ID into the radix tree without touching CPU `KvPagePool`/`SsmStatePool`.
+    pub fn insert_prefix_metadata_only(
+        &mut self,
+        page_hashes: &[PageHash],
+        kv_page_ids: &[KvPageId],
+        leaf_ssm_checkpoint: Option<SsmSlotId>,
+    ) -> Result<Option<RadixNodeId>, CacheError> {
+        if page_hashes.len() != kv_page_ids.len() {
+            return Err(CacheError::InvalidRadixOperation(format!(
+                "page_hashes len ({}) != kv_page_ids len ({})",
+                page_hashes.len(),
+                kv_page_ids.len()
+            )));
+        }
+        if page_hashes.is_empty() {
+            return Ok(None);
+        }
+        let last_idx = page_hashes.len() - 1;
+        let mut curr_id = ROOT_NODE_ID;
+        for i in 0..page_hashes.len() {
+            let hash = page_hashes[i];
+            let ssm_ckpt = if i == last_idx {
+                leaf_ssm_checkpoint
+            } else {
+                None
+            };
+            let existing_child = self
+                .nodes
+                .get(&curr_id)
+                .and_then(|n| n.children.get(&hash).copied());
+            if let Some(child_id) = existing_child {
+                self.touch_node(child_id);
+                if let Some(slot_id) = ssm_ckpt
+                    && let Some(child) = self.nodes.get_mut(&child_id)
+                {
+                    if child.ssm_checkpoint.is_none() {
+                        self.cached_ssm_checkpoints += 1;
+                    }
+                    child.ssm_checkpoint = Some(slot_id);
+                }
+                curr_id = child_id;
+            } else {
+                let new_id = RadixNodeId(self.next_node_id);
+                self.next_node_id += 1;
+                let now = self.next_tick();
+                if curr_id != ROOT_NODE_ID
+                    && let Some(parent) = self.nodes.get(&curr_id)
+                    && parent.children.is_empty()
+                    && parent.lock_ref == 0
+                {
+                    self.evictable_leaves
+                        .remove(&(parent.last_access_tick, curr_id));
+                }
+                if let Some(parent) = self.nodes.get_mut(&curr_id) {
+                    parent.children.insert(hash, new_id);
+                }
+                self.nodes.insert(
+                    new_id,
+                    RadixNode {
+                        parent: Some(curr_id),
+                        page_hash: hash,
+                        kv_page_id: Some(kv_page_ids[i]),
+                        ssm_checkpoint: ssm_ckpt,
+                        lock_ref: 0,
+                        last_access_tick: now,
+                        children: HashMap::new(),
+                    },
+                );
+                self.evictable_leaves.insert((now, new_id));
+                self.cached_pages += 1;
+                if ssm_ckpt.is_some() {
+                    self.cached_ssm_checkpoints += 1;
+                }
+                curr_id = new_id;
+            }
+        }
+        Ok(Some(curr_id))
+    }
+
     /// Finds the longest prefix match that has BOTH matched KV pages AND an aligned SSM checkpoint.
     pub fn match_prefix(&mut self, page_hashes: &[PageHash]) -> HybridPrefixMatch {
         let mut curr_id = ROOT_NODE_ID;

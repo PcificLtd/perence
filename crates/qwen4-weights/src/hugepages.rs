@@ -1,6 +1,6 @@
 //! 2 MiB transparent huge-page backing (`MADV_HUGEPAGE`) for GB10 unified memory TLB efficiency.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::{Layout, alloc, dealloc};
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
@@ -140,8 +140,11 @@ impl AlignedHugeBuffer {
             WeightsError::InvalidHugePageAllocation(format!("invalid 2 MiB layout: {e}"))
         })?;
 
+        // Allocate uninitialized pages first, issue MADV_HUGEPAGE before any write faults so the
+        // Linux kernel backs the zero-fill faults with 2 MiB transparent hugepages rather than
+        // 4 KiB base pages.
         // SAFETY: `capacity > 0` and `HUGE_PAGE_SIZE` is a valid power-of-two alignment.
-        let raw = unsafe { alloc_zeroed(layout) };
+        let raw = unsafe { alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
             return Err(WeightsError::InvalidHugePageAllocation(format!(
                 "failed to allocate {capacity} bytes aligned to 2 MiB"
@@ -156,6 +159,9 @@ impl AlignedHugeBuffer {
                 return Err(err);
             }
         };
+
+        // SAFETY: `ptr` is valid for `capacity` bytes and `MADV_HUGEPAGE` has already been applied.
+        unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, capacity) };
 
         Ok(Self {
             ptr,

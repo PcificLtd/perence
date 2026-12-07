@@ -88,6 +88,13 @@ pub struct StateSnapshotHeader {
     /// (legacy files written before this field existed), and is omitted from the JSON header.
     #[serde(default)]
     pub weights_fingerprint: u64,
+    /// Optional compact BF16 QSA indexer pooled K cache (`[num_full_layers, blocks, 128]` BF16,
+    /// 640 B/tok) so restoring a snapshot preserves sparse attention without dense O(N^2) fallback.
+    #[serde(default)]
+    pub qsa_pooled_k_bytes: SectionSpan,
+    /// Valid token prefix length covered by `qsa_pooled_k_bytes` (0 when absent).
+    #[serde(default)]
+    pub qsa_valid_len: usize,
 }
 
 impl StateSnapshotHeader {
@@ -95,6 +102,18 @@ impl StateSnapshotHeader {
     /// fingerprint of `0` means "not fingerprinted" and is accepted, so legacy files keep loading.
     pub fn validate_fingerprint(&self, expected: u64) -> Result<(), StateSnapshotError> {
         if self.weights_fingerprint == 0 || expected == 0 || self.weights_fingerprint == expected {
+            return Ok(());
+        }
+        Err(StateSnapshotError::FingerprintMismatch {
+            stored: self.weights_fingerprint,
+            expected,
+        })
+    }
+
+    /// Strict fingerprint check for live serving: when `expected != 0`, rejects unfingerprinted
+    /// (`0`) snapshots as well as mismatched fingerprints so stale `.q4state` files cannot load.
+    pub fn validate_fingerprint_strict(&self, expected: u64) -> Result<(), StateSnapshotError> {
+        if expected == 0 || self.weights_fingerprint == expected {
             return Ok(());
         }
         Err(StateSnapshotError::FingerprintMismatch {
@@ -172,6 +191,12 @@ impl StateSnapshotHeader {
                 false,
             );
         }
+        if self.qsa_pooled_k_bytes.len > 0 {
+            push_kv_span(&mut out, "qsa_pooled_k_bytes", self.qsa_pooled_k_bytes);
+        }
+        if self.qsa_valid_len > 0 {
+            push_kv_u64(&mut out, "qsa_valid_len", self.qsa_valid_len as u64, false);
+        }
         out.push('}');
         out
     }
@@ -187,7 +212,7 @@ impl StateSnapshotHeader {
         Ok(header)
     }
 
-    fn all_spans(&self) -> [(&'static str, SectionSpan); 9] {
+    fn all_spans(&self) -> [(&'static str, SectionSpan); 10] {
         [
             ("full_k_bytes", self.full_k_bytes),
             ("full_v_bytes", self.full_v_bytes),
@@ -198,6 +223,7 @@ impl StateSnapshotHeader {
             ("conv_bytes", self.conv_bytes),
             ("ple_conv_bytes", self.ple_conv_bytes),
             ("prompt_tokens_bytes", self.prompt_tokens_bytes),
+            ("qsa_pooled_k_bytes", self.qsa_pooled_k_bytes),
         ]
     }
 }
@@ -370,6 +396,8 @@ impl FrozenToolState {
             prompt_tokens_bytes,
             payload_checksum_fnv1a64,
             weights_fingerprint: 0,
+            qsa_pooled_k_bytes: SectionSpan::default(),
+            qsa_valid_len: 0,
         };
 
         let header_json_len = header.to_json().len();
@@ -411,6 +439,38 @@ impl FrozenToolState {
     pub fn with_weights_fingerprint(mut self, fingerprint: u64) -> Self {
         self.header.weights_fingerprint = fingerprint;
         self
+    }
+
+    /// Appends a compact BF16 QSA indexer pooled-K cache section (`[num_full_layers, blocks, 128]`)
+    /// at 256-byte alignment and updates `qsa_valid_len` and `payload_checksum_fnv1a64`.
+    pub fn with_qsa_pooled_k(
+        mut self,
+        qsa_pooled_k: &[u8],
+        qsa_valid_len: usize,
+    ) -> Result<Self, StateSnapshotError> {
+        if qsa_pooled_k.is_empty() || qsa_valid_len == 0 {
+            return Ok(self);
+        }
+        let span = append_aligned_section(&mut self.payload, qsa_pooled_k);
+        self.header.qsa_pooled_k_bytes = span;
+        self.header.qsa_valid_len = qsa_valid_len;
+        self.header.payload_checksum_fnv1a64 = fnv1a64_bytes(&self.payload);
+        let total_header = HEADER_PREFIX_BYTES + self.header.to_json().len();
+        if total_header > HEADER_BOUNDARY_BYTES {
+            return Err(StateSnapshotError::HeaderTooLarge {
+                actual: total_header,
+                limit: HEADER_BOUNDARY_BYTES,
+            });
+        }
+        Ok(self)
+    }
+
+    pub fn qsa_pooled_k(&self) -> &[u8] {
+        self.section(self.header.qsa_pooled_k_bytes)
+    }
+
+    pub fn qsa_valid_len(&self) -> usize {
+        self.header.qsa_valid_len
     }
 
     pub fn header(&self) -> &StateSnapshotHeader {
@@ -1611,6 +1671,8 @@ impl<'a> JsonParser<'a> {
         let mut prompt_tokens_bytes = None;
         let mut payload_checksum_fnv1a64 = None;
         let mut weights_fingerprint = None;
+        let mut qsa_pooled_k_bytes = None;
+        let mut qsa_valid_len = None;
 
         self.skip_ws();
         if self.peek() != Some(b'}') {
@@ -1654,6 +1716,8 @@ impl<'a> JsonParser<'a> {
                         payload_checksum_fnv1a64 = Some(self.parse_u64()?)
                     }
                     "weights_fingerprint" => weights_fingerprint = Some(self.parse_u64()?),
+                    "qsa_pooled_k_bytes" => qsa_pooled_k_bytes = Some(self.parse_span()?),
+                    "qsa_valid_len" => qsa_valid_len = Some(self.parse_usize()?),
                     other => return Err(format!("unknown header field '{other}'")),
                 }
 
@@ -1698,6 +1762,8 @@ impl<'a> JsonParser<'a> {
             payload_checksum_fnv1a64: payload_checksum_fnv1a64
                 .ok_or_else(|| "missing field 'payload_checksum_fnv1a64'".to_string())?,
             weights_fingerprint: weights_fingerprint.unwrap_or_default(),
+            qsa_pooled_k_bytes: qsa_pooled_k_bytes.unwrap_or_default(),
+            qsa_valid_len: qsa_valid_len.unwrap_or_default(),
         })
     }
 }
@@ -2189,6 +2255,40 @@ mod tests {
         let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
         assert!(loaded.header().validate_fingerprint(fingerprint_b).is_err());
         assert!(loaded.header().validate_fingerprint(fingerprint_a).is_ok());
+
+        // Strict validation rejects unfingerprinted (0) snapshots when engine has a fingerprint.
+        let unfingerprinted = make_sample_state("planner", "2.0.0", 12, 4000);
+        assert!(
+            unfingerprinted
+                .header()
+                .validate_fingerprint_strict(fingerprint_a)
+                .is_err()
+        );
+        assert!(
+            loaded
+                .header()
+                .validate_fingerprint_strict(fingerprint_a)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn qsa_pooled_k_roundtrips_through_disk_and_bytes_with_checksum() {
+        let dir = TempDir::new("qsa_pooled_k");
+        let path = dir.path().join("qsa_test.q4state");
+        let qsa_bytes: Vec<u8> = (0..2560usize).map(|i| (i * 13 + 7) as u8).collect();
+        let built = make_sample_state("planner", "2.0.0", 16, 5000)
+            .with_weights_fingerprint(0xCAFE_BABE)
+            .with_qsa_pooled_k(&qsa_bytes, 16)
+            .unwrap();
+        assert_eq!(built.qsa_valid_len(), 16);
+        assert_eq!(built.qsa_pooled_k(), qsa_bytes.as_slice());
+
+        built.save_atomic(&path).unwrap();
+        let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
+        assert_eq!(loaded.qsa_valid_len(), 16);
+        assert_eq!(loaded.qsa_pooled_k(), qsa_bytes.as_slice());
+        assert_eq!(loaded.header().weights_fingerprint, 0xCAFE_BABE);
     }
 
     #[test]

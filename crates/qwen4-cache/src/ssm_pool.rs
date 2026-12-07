@@ -302,9 +302,9 @@ mod tests {
         let pool = SsmStatePool::from_qwen4_config(&cfg, 32).unwrap();
 
         assert_eq!(pool.config().ssm_state_bytes, 30 * 1024 * 1024);
-        assert_eq!(pool.config().conv_state_bytes, 1_966_080);
-        assert_eq!(pool.config().bytes_per_slot(), 33_423_360);
-        assert_eq!(pool.total_memory_bytes(), 32 * 33_423_360);
+        assert_eq!(pool.config().conv_state_bytes, 2_949_120);
+        assert_eq!(pool.config().bytes_per_slot(), 34_406_400);
+        assert_eq!(pool.total_memory_bytes(), 32 * 34_406_400);
         assert_eq!(pool.free_slots(), 32);
 
         let s0_ssm = pool.ssm_state_byte_offset(SsmSlotId(0)).unwrap();
@@ -312,7 +312,7 @@ mod tests {
         let s1_ssm = pool.ssm_state_byte_offset(SsmSlotId(1)).unwrap();
         assert_eq!(s0_ssm, 0);
         assert_eq!(s0_conv, 30 * 1024 * 1024);
-        assert_eq!(s1_ssm, 33_423_360);
+        assert_eq!(s1_ssm, 34_406_400);
     }
 
     #[test]

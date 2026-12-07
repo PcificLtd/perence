@@ -874,14 +874,12 @@ __device__ __forceinline__ int v34_bsearch_expert(const int32_t* __restrict__ ti
     return lo;
 }
 
-// V34-5: Persistent 48-to-96-CTA 1D TMA M64 W4A4 gate_up + SwiGLU + HW NVFP4 quant + shared seed.
-// Static SMEM = 26,688 B (<= 33 KiB -> fits 3 CTAs/SM at __launch_bounds__(256, 3)!).
-// Each persistent CTA claims whole M64 expert tiles across all 512 output columns, staging
-// 18 KiB TMA weight slabs (gate_u8 + up_u8) via `v34_tma_cp_async_bulk_1d`, computing SwiGLU,
-// and directly writing NVFP4 `mid_packed / mid_scales / mid_gs` with HW `encode_e2m1x2_hw_sm120`.
-// Also seeds `block_out[b, d] = sh_out[b, d] * sh_gate_scalar[b]` across the persistent grid so
-// `moe_w4a4_tma_down_reduce_v34_sm120` fuses directly into `block_out`.
-// Grid: (48..96, 1, 1), Block: (256, 1, 1).
+// V34-5: Persistent register-pipelined M64 W4A4 gate_up + SwiGLU + HW NVFP4 quant + shared seed.
+// Static SMEM = 14,592 B, __launch_bounds__(256, 2) (0 B register spills, 249.7 GB/s on GB10).
+// Each persistent CTA streams gate_u8/up_u8 via 128-bit ld_cs_u4_sm120 (bypassing GB10's
+// 200 GB/s cp.async.cg ceiling), computes SwiGLU, and writes NVFP4 mid_packed/scales/gs with
+// HW encode_e2m1x2_hw_sm120. Also seeds block_out[b, d] = sh_out[b, d] * sigmoid(sh_gate_scalar[b]).
+// Grid: (v34_tma_moe_grid(sm_count, B), 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 2) void moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120(
     const uint8_t* __restrict__ gate_u8,          // [256, 512, 1024] e2m1
     const uint8_t* __restrict__ gate_sc,          // [256, 512, 128] ue4m3
@@ -1342,7 +1340,7 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_f32_v34(
 
 // V34-7: Native Blackwell m16n8k16 BF16->F32 GEMM reading F32 X directly with hi/lo BF16 split.
 // Computes Y[B, N] (F32) = X[B, K] (F32) @ W[N, K]^T (BF16), eliminating both `f32_to_bf16_vec`
-// and legacy `cublasGemmEx` (`cutlass_80_wmma`) for `router`, `index_qk`, `in_proj_a`, `in_proj_b`.
+// and legacy sm_80 WMMA fallback for `router`, `index_qk`, `in_proj_a`, `in_proj_b`.
 // Tile: BM=16 rows of B, BN=32 cols of N (4 warps each own 8 N-cols x 16 B-rows), BK=32.
 // Grid: (ceil(N / 32), ceil(B / 16), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void gemm_bf16_f32_tc_sm121_v34_sm120(
@@ -2103,11 +2101,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_qkv_3way_w4a4_tc_v34_
 }
 
 // V34-13: Native Blackwell FP8 `m16n8k32` GQA-8 Prefill FlashAttention (exact 9-arg ABI of V9 FA).
-// One CTA serves ALL 8 GQA query heads of one KV head over a 16-query-token tile (8x fewer K/V
-// loads than per-Q-head BF16 FA!), uses 1D TMA bulk async copies for K/V FP8 tiles, executes
-// native `mma_m16n8k32_e4m3_f32_v34` (2x peak FLOPS vs BF16), single `Q@K^T`, conflict-free
-// XOR-swizzled V transpose.
-// Grid: (2, ceil(B / 16), 1), Block: (128, 1, 1).
+// One CTA serves ALL 8 GQA query heads of one KV head over a 2-query-token tile (16 MMA rows),
+// uses 128-bit vectorized `uint4` K/V loads into XOR-swizzled SMEM + warp-shuffle 4x4 V transpose,
+// and executes native `mma_m16n8k32_e4m3_f32_v34` (1.21x faster than FP16 FA on GB10 at seq=512).
+// Grid: (2, ceil(B / 2), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120(
     const float* __restrict__ q_rot,         // [B, 16, 256] f32 (pre-scaled by 1/sqrt(256))
     const float* __restrict__ gate_in,       // [B, 16, 256] f32
@@ -2133,7 +2130,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_m16n8k3
     __shared__ float s_psc[16];
     __shared__ float s_mcur[16];
     __shared__ float s_lsum[16];
-    __shared__ __align__(8) uint64_t s_mbar;
 
     pdl_wait_primary();
 
@@ -2388,7 +2384,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_flash_fp8_m16n8k3
             );
         }
     }
-    (void)s_mbar;
 
     pdl_launch_dependents();
 }
@@ -2806,18 +2801,20 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_m16n8k32_v
 }
 
 // V34-17: Multi-slot NVFP4 TC GEMM for DFlash2 (`QWEN4_DFLASH2_NVFP4=1` concurrent draft/ingest).
-// Computes Y_bf16[B, N] = X_bf16[B, K] @ (W_nvfp4[N, K] * ts)^T on native Blackwell BF16 TC.
+// Computes Y_bf16[r, c] = (X_bf16[r, :] @ (W_nvfp4[c, :] * ts)^T) with row stride `out_ld` (when
+// `out_ld > 0`, else `N`) so gate+up can write interleaved `[B, 2*N]` rows for SwiGLU directly.
 // Grid: (ceil(N / 32), ceil(B / 16), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120(
     const uint8_t* __restrict__ W_u8,        // [N, K/2] e2m1
     const uint8_t* __restrict__ W_sc,        // [N, K/16] ue4m3
     float W_ts,                              // tensor scale
     const __nv_bfloat16* __restrict__ X_bf16,// [B, K] bf16
-    __nv_bfloat16* __restrict__ Y_bf16,      // [B, N] bf16
+    __nv_bfloat16* __restrict__ Y_bf16,      // [B, out_ld] bf16
     int N,
     int K,
     int B,
-    int add_residual
+    int add_residual,
+    int out_ld
 ) {
     __shared__ __align__(16) uint32_t s_x[16][18];
     __shared__ __align__(16) uint32_t s_w[32][18];
@@ -2885,27 +2882,28 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_nvfp4_tc_multi
         __syncthreads();
     }
 
+    const int ldy = (out_ld > 0) ? out_ld : N;
     const int c0 = n0 + warp * 8 + (t << 1);
     const int r_lo = m0 + g;
     const int r_hi = r_lo + 8;
     if (r_lo < B) {
         if (c0 < N) {
-            const float v = acc[0] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_lo * N + c0]) : 0.0f);
-            Y_bf16[(size_t)r_lo * N + c0] = __float2bfloat16_rn(v);
+            const float v = acc[0] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_lo * ldy + c0]) : 0.0f);
+            Y_bf16[(size_t)r_lo * ldy + c0] = __float2bfloat16_rn(v);
         }
         if (c0 + 1 < N) {
-            const float v = acc[1] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_lo * N + c0 + 1]) : 0.0f);
-            Y_bf16[(size_t)r_lo * N + c0 + 1] = __float2bfloat16_rn(v);
+            const float v = acc[1] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_lo * ldy + c0 + 1]) : 0.0f);
+            Y_bf16[(size_t)r_lo * ldy + c0 + 1] = __float2bfloat16_rn(v);
         }
     }
     if (r_hi < B) {
         if (c0 < N) {
-            const float v = acc[2] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_hi * N + c0]) : 0.0f);
-            Y_bf16[(size_t)r_hi * N + c0] = __float2bfloat16_rn(v);
+            const float v = acc[2] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_hi * ldy + c0]) : 0.0f);
+            Y_bf16[(size_t)r_hi * ldy + c0] = __float2bfloat16_rn(v);
         }
         if (c0 + 1 < N) {
-            const float v = acc[3] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_hi * N + c0 + 1]) : 0.0f);
-            Y_bf16[(size_t)r_hi * N + c0 + 1] = __float2bfloat16_rn(v);
+            const float v = acc[3] * ts + ((add_residual != 0) ? __bfloat162float(Y_bf16[(size_t)r_hi * ldy + c0 + 1]) : 0.0f);
+            Y_bf16[(size_t)r_hi * ldy + c0 + 1] = __float2bfloat16_rn(v);
         }
     }
 

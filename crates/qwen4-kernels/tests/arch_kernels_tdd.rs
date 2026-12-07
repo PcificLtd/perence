@@ -649,6 +649,25 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
         "V34 must provide multi-slot DFlash2 FP8 m16n8k32, NVFP4 TC, fused gate+up+SwiGLU, and 1x QK^T sliding attn"
     );
 
+    // 7. Opus 5.5 P1-1 & P1-2 regression check: NVFP4 DFlash2 gate/up writes interleaved rows
+    //    (stride `out_ld = g_mat.n + u_mat.n`, up offset by `g_mat.n * 2` bytes, NOT `b * g_mat.n * 2`),
+    //    and every NVFP4/FP8 dispatch chain fails loudly when neither backend is ready.
+    let df_nv = extract_kernel_body(&v34, "dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120");
+    assert!(
+        df_nv.contains("const int ldy = (out_ld > 0) ? out_ld : N;")
+            && df_nv.contains("(size_t)r_lo * ldy + c0"),
+        "dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120 must support strided out_ld for interleaved gate+up rows"
+    );
+    assert!(
+        engine.contains("let gu_ld = g_mat.n + u_mat.n;")
+            && engine.contains("spec.blk_mlp_gu.device_ptr() + (g_mat.n * 2) as u64")
+            && !engine.contains("spec.blk_mlp_gu.device_ptr() + (b * g_mat.n * 2) as u64")
+            && engine.contains("DFlash2 concurrent draft o-proj requires FP8 weights or NVFP4")
+            && engine.contains("DFlash2 concurrent draft MLP requires FP8 weights or NVFP4")
+            && engine.contains("DFlash2 concurrent ingest KV projection requires FP8 weights or NVFP4"),
+        "gpu_engine.rs must interleave NVFP4 DFlash2 gate/up per row and fail loudly when kernel is absent"
+    );
+
     // 7. Engine routes B=9..=15 to prequantize_x_nvfp4 (b < 9) and supports d.nvfp4 in concurrent DFlash2.
     assert!(
         engine.contains("if b < 9 {")
@@ -810,7 +829,7 @@ fn v34_cuh_all_21_kernels_have_balanced_syntax_and_exact_param_counts() {
         ("gdn_verify_deferred_replay_v34_sm120", 20),
         ("gdn_conv1d_norm_gate_v34_sm120", 7),
         ("dflash2_gemm_fp8_m16n8k32_v34_sm120", 8),
-        ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 9),
+        ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 10),
         ("dflash2_gate_up_swiglu_fp8_v34_sm120", 7),
         ("dflash2_attn_sliding_1x_qkt_v34_sm120", 14),
         ("apply_sparse_penalties_bias_v34_sm120", 12),

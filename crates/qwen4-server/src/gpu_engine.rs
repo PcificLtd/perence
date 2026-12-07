@@ -13281,7 +13281,7 @@ pub const V34_KERNEL_ABI: [(&str, usize); 21] = [
     ("gdn_verify_deferred_replay_v34_sm120", 20),
     ("gdn_conv1d_norm_gate_v34_sm120", 7),
     ("dflash2_gemm_fp8_m16n8k32_v34_sm120", 8),
-    ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 9),
+    ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 10),
     ("dflash2_gate_up_swiglu_fp8_v34_sm120", 7),
     ("dflash2_attn_sliding_1x_qkt_v34_sm120", 14),
     ("apply_sparse_penalties_bias_v34_sm120", 12),
@@ -13315,7 +13315,8 @@ pub const V34_DSMEM_CLUSTER_VOCAB_SAMPLE: usize = 20;
 /// matching the register-pipelined `ld_cs_u4_sm120` occupancy sweet spot proven on GB10).
 pub fn v34_tma_moe_grid(sm_count: usize, _b: i32) -> u32 {
     let sm = sm_count.max(1);
-    (sm * 3).clamp(48, sm * 4) as u32
+    let max_ctas = sm * 4;
+    (sm * 3).min(max_ctas).max(48.min(max_ctas)) as u32
 }
 
 /// Frozen V27 kernel ABI of `qwen4_sm120_v27_lmhead_gdn.cuh`: `(name, parameter count)`.
@@ -19137,6 +19138,8 @@ mod cuda_engine {
     }
 
     /// Multi-slot NVFP4 TC GEMM for DFlash2 (`QWEN4_DFLASH2_NVFP4=1` concurrent draft/ingest).
+    /// `out_ld` is the output row stride in BF16 elements (`m.n` for dense `[B, N]`, or `2 * m.n`
+    /// for interleaved `[B, 2*inter]` gate+up rows consumed by `dflash2_swiglu_bf16_v15_sm120`).
     fn launch_v34_gemm_nvfp4_dflash2(
         dl: &Dflash2Launch<'_>,
         k: &Kernels,
@@ -19144,16 +19147,18 @@ mod cuda_engine {
         m: Dflash2Nvfp4Mat,
         (x, y): (u64, u64),
         b: usize,
+        out_ld: usize,
     ) -> Result<()> {
         let (mut pw, mut ps, mut ts, mut px, mut py) = (nv.w(m), nv.s(m), nv.ts(m), x, y);
-        let (mut n_a, mut k_a, mut b_a, mut add) = (m.n as i32, m.k as i32, b as i32, 0i32);
+        let (mut n_a, mut k_a, mut b_a, mut add, mut ld_a) =
+            (m.n as i32, m.k as i32, b as i32, 0i32, out_ld as i32);
         launch_v34(
             k,
             V34_DFLASH2_GEMM_NVFP4_TC,
             ((m.n.div_ceil(32) as u32, b.div_ceil(16) as u32, 1), (128, 1, 1)),
             dl.stream,
             dl.use_pdl,
-            &mut kernel_args![pw, ps, ts, px, py, n_a, k_a, b_a, add],
+            &mut kernel_args![pw, ps, ts, px, py, n_a, k_a, b_a, add, ld_a],
         )
     }
 
@@ -21536,6 +21541,9 @@ mod cuda_engine {
         if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse)
             && ctx.k.has_v26_qsa_verify()
         {
+            if v.c > 64 {
+                bail!("V26/V34 QSA sparse verify supports at most 64 slots, got c={}", v.c);
+            }
             let mut p_sel = qsa.selected;
             let mut p_nsel = qsa.num_selected;
             if v.splits > 1 && ctx.k.v34[V34_QSA_SPARSE_VERIFY_SPLITK].is_some() {
@@ -25430,6 +25438,9 @@ mod cuda_engine {
         if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse)
             && ctx.k.has_v26_qsa_verify()
         {
+            if b > 64 {
+                bail!("V26 QSA sparse verify supports at most 64 slots, got b={b}");
+            }
             let mut p_sel = qsa.selected;
             let mut p_nsel = qsa.num_selected;
             let mut p_out16 = 0u64;
@@ -33815,7 +33826,11 @@ mod cuda_engine {
                     && self
                         .dflash2
                         .as_ref()
-                        .is_some_and(|d| d.fp8.is_some() || d.nvfp4.is_some())
+                        .is_some_and(|d| {
+                            d.fp8.is_some()
+                                || (d.nvfp4.is_some()
+                                    && self.kernels.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some())
+                        })
                     && self.kernels.v25_loaded().iter().all(|&ok| ok);
             let Some((plan, spec_plan)) = plan_concurrent_pool_with_spec(
                 free,
@@ -35199,7 +35214,8 @@ mod cuda_engine {
                 launch_v25_gemm_bf16(&dl, k, d.w(ly.attn_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
                 launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.attn_conv_base), b_conv), 0, b)?;
                 if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, nv.layout.layers[l].qkv, (b_conv, b_qkv), b)?;
+                    let qkv_mat = nv.layout.layers[l].qkv;
+                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, qkv_mat, (b_conv, b_qkv), b, qkv_mat.n)?;
                 } else if let Some(fp8) = d.fp8.as_ref() {
                     launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].qkv, (b_conv, b_qkv), b)?;
                 } else {
@@ -35275,9 +35291,12 @@ mod cuda_engine {
                     b,
                 )?;
                 if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, nv.layout.layers[l].o, (b_attn, b_h), b)?;
+                    let o_mat = nv.layout.layers[l].o;
+                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, o_mat, (b_attn, b_h), b, o_mat.n)?;
                 } else if let Some(fp8) = d.fp8.as_ref() {
                     launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].o, (b_attn, b_h), b)?;
+                } else {
+                    bail!("DFlash2 concurrent draft o-proj requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
                 }
                 match conv_rmsnorm {
                     Some(func) => launch_dflash2_conv_rmsnorm_rows(
@@ -35298,17 +35317,36 @@ mod cuda_engine {
                 if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
                     let g_mat = nv.layout.layers[l].gate;
                     let u_mat = nv.layout.layers[l].up;
-                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, g_mat, (b_conv, spec.blk_mlp_gu.device_ptr()), b)?;
+                    let d_mat = nv.layout.layers[l].down;
+                    let gu_ld = g_mat.n + u_mat.n;
+                    launch_v34_gemm_nvfp4_dflash2(
+                        &dl,
+                        k,
+                        nv,
+                        g_mat,
+                        (b_conv, spec.blk_mlp_gu.device_ptr()),
+                        b,
+                        gu_ld,
+                    )?;
                     launch_v34_gemm_nvfp4_dflash2(
                         &dl,
                         k,
                         nv,
                         u_mat,
-                        (b_conv, spec.blk_mlp_gu.device_ptr() + (b * g_mat.n * 2) as u64),
+                        (b_conv, spec.blk_mlp_gu.device_ptr() + (g_mat.n * 2) as u64),
                         b,
+                        gu_ld,
                     )?;
                     launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
-                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, nv.layout.layers[l].down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
+                    launch_v34_gemm_nvfp4_dflash2(
+                        &dl,
+                        k,
+                        nv,
+                        d_mat,
+                        (spec.blk_mlp_mid.device_ptr(), b_h),
+                        b,
+                        d_mat.n,
+                    )?;
                 } else if let Some(fp8) = d.fp8.as_ref() {
                     let fl = &fp8.layout.layers[l];
                     if k.v34[V34_DFLASH2_GATE_UP_SWIGLU_FP8].is_some() {
@@ -35332,6 +35370,8 @@ mod cuda_engine {
                         launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
                     }
                     launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
+                } else {
+                    bail!("DFlash2 concurrent draft MLP requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
                 }
                 match conv_rmsnorm {
                     Some(func) => {
@@ -35949,9 +35989,12 @@ mod cuda_engine {
             let rings = spec.dflash2_rings.device_ptr();
             for l in 0..DFLASH2_NUM_LAYERS {
                 if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, nv.layout.layers[l].kv(), (b_norm, b_kv), total)?;
+                    let kv_mat = nv.layout.layers[l].kv();
+                    launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, kv_mat, (b_norm, b_kv), total, kv_mat.n)?;
                 } else if let Some(fp8) = d.fp8.as_ref() {
                     launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].kv(), (b_norm, b_kv), total)?;
+                } else {
+                    bail!("DFlash2 concurrent ingest KV projection requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
                 }
                 launch_v25_qk_norm_rope(
                     &dl,

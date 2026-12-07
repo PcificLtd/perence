@@ -1656,6 +1656,68 @@ mod gpu {
         });
         println!("  Extra5 DFlash2 FP8 m16n8k32 (64x2048x2048): gemm={us_df_gemm:.1} us, fused_gate_up_swiglu={us_df_glu:.1} us");
 
+        // Extra 5b (Opus P1-1 GPU proof): DFlash2 NVFP4 multi-slot strided gate+up (B=4, out_ld=2*inter)
+        // + dflash2_swiglu_bf16_v15_sm120 matches exact CPU SwiGLU across ALL 4 rows!
+        let (nv_b, nv_k, nv_n) = (4usize, 64usize, 64usize);
+        let nv_x_f: Vec<f32> = (0..nv_b * nv_k).map(|i| det_f32(i + 31, 0.5)).collect();
+        let nv_x_bf: Vec<u16> = nv_x_f.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        let nv_wg = vec![0x12u8; nv_n * (nv_k / 2)]; // +0.5, +1.0 nibbles
+        let nv_wu = vec![0x23u8; nv_n * (nv_k / 2)]; // +1.0, +1.5 nibbles
+        let nv_sc = vec![encode_fp8_e4m3(0.5); nv_n * (nv_k / 16)];
+        let d_nv_x = alloc_copy(backend, &nv_x_bf);
+        let d_nv_wg = alloc_copy(backend, &nv_wg);
+        let d_nv_wu = alloc_copy(backend, &nv_wu);
+        let d_nv_sc = alloc_copy(backend, &nv_sc);
+        let d_nv_gu = alloc_zero(backend, nv_b * 2 * nv_n * 2);
+        let d_nv_mid = alloc_zero(backend, nv_b * nv_n * 2);
+        let f_df_nv = get_fn(fix_sm120, "dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120");
+        let f_df_sw = get_fn(fix_sm120, "dflash2_swiglu_bf16_v15_sm120");
+        let run_nv_mat = |w_ptr: u64, y_ptr: u64| {
+            let mut p0 = w_ptr; let mut p1 = d_nv_sc.device_ptr(); let mut ts = 0.5f32;
+            let mut p3 = d_nv_x.device_ptr(); let mut p4 = y_ptr;
+            let mut ni = nv_n as i32; let mut ki = nv_k as i32; let mut bi = nv_b as i32;
+            let mut add = 0i32; let mut ld = (2 * nv_n) as i32;
+            let mut args: [*mut c_void; 10] = [
+                (&mut p0 as *mut u64).cast(), (&mut p1 as *mut u64).cast(), (&mut ts as *mut f32).cast(),
+                (&mut p3 as *mut u64).cast(), (&mut p4 as *mut u64).cast(), (&mut ni as *mut i32).cast(),
+                (&mut ki as *mut i32).cast(), (&mut bi as *mut i32).cast(), (&mut add as *mut i32).cast(),
+                (&mut ld as *mut i32).cast(),
+            ];
+            unsafe {
+                f_df_nv.launch(((nv_n as u32).div_ceil(32), (nv_b as u32).div_ceil(16), 1), (128, 1, 1), 0, stream, &mut args).unwrap();
+            }
+        };
+        run_nv_mat(d_nv_wg.device_ptr(), d_nv_gu.device_ptr());
+        run_nv_mat(d_nv_wu.device_ptr(), d_nv_gu.device_ptr() + (nv_n * 2) as u64);
+        {
+            let mut p0 = d_nv_gu.device_ptr(); let mut p1 = d_nv_mid.device_ptr();
+            let mut inter = nv_n as i32; let mut bi = nv_b as i32;
+            let mut args: [*mut c_void; 4] = [
+                (&mut p0 as *mut u64).cast(), (&mut p1 as *mut u64).cast(),
+                (&mut bi as *mut i32).cast(), (&mut inter as *mut i32).cast(),
+            ];
+            unsafe {
+                f_df_sw.launch(((nv_n as u32).div_ceil(256), nv_b as u32, 1), (256, 1, 1), 0, stream, &mut args).unwrap();
+            }
+        }
+        backend.synchronize().unwrap();
+        let mid_gpu: Vec<f32> = read_vec::<u16>(&d_nv_mid, nv_b * nv_n).iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+        let wg0 = dequant_nvfp4_row(&nv_wg[..nv_k / 2], &nv_sc[..nv_k / 16], 0.5, nv_k);
+        let wu0 = dequant_nvfp4_row(&nv_wu[..nv_k / 2], &nv_sc[..nv_k / 16], 0.5, nv_k);
+        let mut mid_ref = vec![0.0f32; nv_b * nv_n];
+        for r in 0..nv_b {
+            let xr: Vec<f32> = nv_x_bf[r * nv_k..(r + 1) * nv_k].iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+            let g_val: f32 = xr.iter().zip(&wg0).map(|(a, b)| a * b).sum();
+            let u_val: f32 = xr.iter().zip(&wu0).map(|(a, b)| a * b).sum();
+            let sw = (g_val / (1.0 + (-g_val).exp())) * u_val;
+            for c in 0..nv_n {
+                mid_ref[r * nv_n + c] = sw;
+            }
+        }
+        let err_nv_sw = rel_l2(&mid_gpu, &mid_ref);
+        println!("  Extra5b DFlash2 NVFP4 strided gate+up+SwiGLU (B=4, out_ld=2*inter): PASS rel_l2={err_nv_sw:.4e}");
+        assert!(err_nv_sw < 2e-2, "Extra5b NVFP4 strided gate+up SwiGLU failed: {err_nv_sw}");
+
         // Extra 6: GDN replay 32B full-sector (BASE 16B vs FIX 32B across 30 layers x 4 steps)
         let layers = 30usize;
         let state_elems = 32 * 128 * 128;

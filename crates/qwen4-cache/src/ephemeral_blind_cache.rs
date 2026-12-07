@@ -1117,6 +1117,18 @@ mod tests {
     const MANIFEST: [u8; 32] = [0xAB; 32];
     const T0: u64 = 1_800_000_000;
 
+    /// On 64-bit Arm, the AES-256 cipher and the POLYVAL authenticator inside AES-GCM must be the
+    /// run-time-detected ARMv8 instruction backends, not the software fallbacks that run about
+    /// nine times slower on every checkpoint seal and open.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn area4_arm_release_uses_the_accelerated_cipher_build() {
+        let cipher = std::any::type_name::<aes_gcm::aes::Aes256>();
+        let auth = std::any::type_name::<polyval::Polyval>();
+        assert!(cipher.contains("::autodetect::"), "selected {cipher}");
+        assert!(auth.contains("::autodetect::"), "selected {auth}");
+    }
+
     fn cache_with(max_bytes: usize, memory_protection: MemoryProtectionMode) -> EphemeralRunCache {
         EphemeralRunCache::new(EphemeralRunCacheConfig {
             max_bytes,

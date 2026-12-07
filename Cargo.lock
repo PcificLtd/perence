@@ -580,6 +580,7 @@ dependencies = [
  "getrandom",
  "hkdf",
  "libc",
+ "polyval",
  "qwen4-core",
  "serde",
  "sha2",

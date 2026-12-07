@@ -1,0 +1,24 @@
+{
+  "os": "linux",
+  "arch": "aarch64",
+  "gpu_fingerprint": "NVIDIA GB10",
+  "mem_available_mib": 81220.0390625,
+  "stream_triad_gb_s": 15.50780880265026,
+  "stream_triad_samples_gb_s": [
+    5.615776009170609,
+    16.754039578582958,
+    17.02529728179209,
+    15.118822302431427,
+    16.801286643331014,
+    15.50780880265026,
+    15.196239740685098,
+    16.578724458302233,
+    15.488300300093302,
+    16.635052838442668,
+    15.648405247158514,
+    15.29234927517914
+  ],
+  "process_allowlist_ok": true,
+  "flagged_processes": [],
+  "recommended_design": "crossover (A on node-a / B on node-b, then swap) or same-node interleaved ABAB"
+}

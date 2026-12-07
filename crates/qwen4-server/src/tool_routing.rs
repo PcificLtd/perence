@@ -3394,8 +3394,8 @@ pub struct PrivacyPolicy {
     pub cache_write: bool,
     /// `x-perence-final-turn: true`: no later turn will reuse this prefix.
     pub final_turn: bool,
-    /// `x-perence-priority: interactive`.
-    pub interactive_priority: bool,
+    /// `x-perence-priority`, when the request names one.
+    pub priority: Option<RequestPriority>,
     /// Valid `x-perence-cache-key`.
     pub cache_key: Option<BlindCacheKey>,
     /// `x-perence-cache-key` was present but malformed, so cache access is off (fail closed).
@@ -3446,10 +3446,9 @@ impl PrivacyPolicy {
             cache_ttl_secs,
             cache_write,
             final_turn,
-            interactive_priority: fields
+            priority: fields
                 .header_suffix(HEADER_PRIORITY_SUFFIX)
-                .and_then(|v| RequestPriority::parse(&v))
-                == Some(RequestPriority::Interactive),
+                .and_then(|v| RequestPriority::parse(&v)),
             cache_key,
             cache_key_rejected,
             cache_turn: fields
@@ -3509,7 +3508,7 @@ impl RequestEnvelope {
     }
 
     pub fn interactive_priority(&self) -> bool {
-        self.privacy.interactive_priority
+        self.privacy.priority == Some(RequestPriority::Interactive)
     }
 }
 

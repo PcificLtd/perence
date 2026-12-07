@@ -4713,9 +4713,9 @@ fn mask_host_logits(
 }
 
 #[cfg(any(feature = "cuda", test))]
-fn concurrent_job_priority(job: &ConcurrentJob) -> qwen4_cache::paged_slot_pool::SlotPriority {
+pub(crate) fn concurrent_job_priority(job: &ConcurrentJob) -> qwen4_cache::paged_slot_pool::SlotPriority {
     use qwen4_cache::paged_slot_pool::SlotPriority;
-    match job.ext.contract.as_ref().map(|c| c.priority) {
+    match job.ext.contract.as_ref().map(|c| c.priority).or(job.ext.priority) {
         Some(crate::tool_routing::RequestPriority::Background) => SlotPriority::Background,
         _ => SlotPriority::Interactive,
     }
@@ -4739,20 +4739,23 @@ fn concurrent_admission_order(pending: &std::collections::VecDeque<ConcurrentJob
 /// Picks the next job from `pending` with Interactive priority and Shortest-Remaining-Prefill
 /// fairness: within each priority lane, prefers short prompts (`<= short_limit`) ahead of huge
 /// prompts so a 4K-16K prompt never starves short interactive bursts, unless the oldest huge prompt
-/// has waited `>= 1,500 ms` (anti-starvation aging).
+/// has waited `>= 1,500 ms` (anti-starvation aging). Only jobs `runnable` accepts are candidates,
+/// so an aged job that cannot start right now never holds back one that can; `None` when no
+/// job is runnable.
 #[cfg(any(feature = "cuda", test))]
 fn take_next_concurrent_job_fair(
     pending: &mut std::collections::VecDeque<ConcurrentJob>,
     short_limit: usize,
     waiting_since: &std::collections::HashMap<u64, f64>,
     now_ms: f64,
+    runnable: impl Fn(&ConcurrentJob) -> bool,
 ) -> Option<ConcurrentJob> {
     use qwen4_cache::paged_slot_pool::SlotPriority;
     let pick_in_lane = |lane: SlotPriority| -> Option<usize> {
         let mut first_in_lane: Option<usize> = None;
         let mut first_short: Option<usize> = None;
         for (i, j) in pending.iter().enumerate() {
-            if concurrent_job_priority(j) != lane {
+            if concurrent_job_priority(j) != lane || !runnable(j) {
                 continue;
             }
             if first_in_lane.is_none() {
@@ -4776,10 +4779,29 @@ fn take_next_concurrent_job_fair(
         }
         Some(first_idx)
     };
-    let idx = pick_in_lane(SlotPriority::Interactive)
-        .or_else(|| pick_in_lane(SlotPriority::Background))
-        .unwrap_or(0);
+    let idx = pick_in_lane(SlotPriority::Interactive).or_else(|| pick_in_lane(SlotPriority::Background))?;
     pending.remove(idx)
+}
+
+/// Whether the in-flight chunked prefill `bg` keeps `job` from being admitted now: only one
+/// chunked prefill runs at a time, so Background jobs wait for it, and so do long Interactive
+/// prompts that would themselves be chunked beside an Interactive prompt mid-prefill.
+#[cfg(any(feature = "cuda", test))]
+fn waits_for_chunked_prefill<B: ConcurrentSlotBackend>(
+    backend: &B,
+    bg: Option<&PendingBgPrefill>,
+    job: &ConcurrentJob,
+    decoding: usize,
+    chunk: usize,
+) -> bool {
+    bg.is_some_and(|bg| {
+        concurrent_job_priority(job) == qwen4_cache::paged_slot_pool::SlotPriority::Background
+            || (bg.is_interactive
+                && backend.chunk_interactive_prompts()
+                && decoding > 0
+                && job.input.prompt_tokens.len() > chunk
+                && backend.supports_chunked_bg_prefill(job))
+    })
 }
 
 /// Waiting prompts longer than 256 tokens, the `pending_long_count` input of
@@ -5679,24 +5701,15 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     break;
                 }
                 let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
-                let Some(job) =
-                    take_next_concurrent_job_fair(&mut pending, bg_chunk, &waiting_since, now)
-                else {
+                // A short job that parked the in-flight prefill is admitted ahead of an older
+                // long one that has to wait for that prefill anyway.
+                let Some(job) = take_next_concurrent_job_fair(&mut pending, bg_chunk, &waiting_since, now, |j| {
+                    !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk)
+                }) else {
                     break;
                 };
                 let priority = concurrent_job_priority(&job);
                 let chunk_interactive = backend.chunk_interactive_prompts();
-                if let Some(ref bg) = bg_prefill
-                    && (priority == qwen4_cache::paged_slot_pool::SlotPriority::Background
-                        || (bg.is_interactive
-                            && chunk_interactive
-                            && decoding > 0
-                            && job.input.prompt_tokens.len() > bg_chunk
-                            && backend.supports_chunked_bg_prefill(&job)))
-                {
-                    pending.push_front(job);
-                    break;
-                }
                 if decoding > 0 {
                     let waited = waiting_since.get(&job.job_id).map_or(0.0, |&t| now - t);
                     if !stall_budget_admits(priority, sched.recent_stall_share(), waited, background_admitted) {
@@ -5844,6 +5857,9 @@ pub type YieldGate<'a> = Option<&'a mut dyn FnMut(usize) -> bool>;
 #[derive(Debug, Clone, Default)]
 pub struct GenerateRequestExt {
     pub contract: Option<crate::tool_routing::RequestContract>,
+    /// `x-perence-priority` the request named. The slot scheduler uses it when there is no
+    /// `contract` (a contract carries its own priority); with neither it schedules Interactive.
+    pub priority: Option<crate::tool_routing::RequestPriority>,
     /// OpenAI `tools` array as JSON text.
     pub tools_json: Option<String>,
     /// Hashed images in prompt order (index `i` matches `GenerateInput::images[i]`).
@@ -54440,7 +54456,7 @@ mod tests {
             cache_ttl_secs: 300,
             cache_write,
             final_turn,
-            interactive_priority: false,
+            priority: None,
             cache_key: None,
             cache_key_rejected: false,
             cache_turn: None,
@@ -56263,13 +56279,13 @@ mod tests {
         waited.insert(1u64, 0.0);
         waited.insert(2u64, 100.0);
         // At now=500ms, huge job #1 waited only 500ms < 1500ms, so short job #2 goes first.
-        let picked = take_next_concurrent_job_fair(&mut q, 256, &waited, 500.0).expect("job");
+        let picked = take_next_concurrent_job_fair(&mut q, 256, &waited, 500.0, |_| true).expect("job");
         assert_eq!(picked.job_id, 2);
 
         // At now=2000ms, huge job #1 waited 2000ms >= 1500ms, so aging promotes it ahead of short job #3.
         q.push_back(mk_job(3, 48));
         waited.insert(3u64, 1900.0);
-        let picked_aged = take_next_concurrent_job_fair(&mut q, 256, &waited, 2000.0).expect("job");
+        let picked_aged = take_next_concurrent_job_fair(&mut q, 256, &waited, 2000.0, |_| true).expect("job");
         assert_eq!(picked_aged.job_id, 1);
     }
 
@@ -57228,5 +57244,30 @@ mod tests {
         for id in 1..=4 {
             assert_eq!(wave2c_done(&log, id).completion_tokens, 4, "job {id}");
         }
+    }
+
+    #[test]
+    fn parked_prefill_admits_the_short_job_that_preempted_it() {
+        let log = Wave2cLogRef::default();
+        let mut backend = ReviewSlotBackend { ms_per_tick: 500.0, ..Default::default() };
+        let ticks = backend.ticks.clone();
+        let mut sched = wave2c_scheduler(8, 4096);
+        let jobs = vec![wave2c_job(1, 16, 32, None, None, &log), wave2c_job(2, 16, 32, None, None, &log)];
+        let mut arrivals = std::collections::VecDeque::from([
+            (1, wave2c_job(3, 8192, 2, None, None, &log)),
+            (2, wave2c_job(4, 4096, 2, None, None, &log)),
+            (6, wave2c_job(5, 16, 2, None, None, &log)),
+        ]);
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || {
+            if arrivals.front().is_some_and(|(t, _)| *t <= ticks.get()) {
+                arrivals.pop_front().map(|(_, j)| j)
+            } else {
+                None
+            }
+        });
+        let short = backend.work.iter().position(|w| w.0 == 5).expect("job 5 ran");
+        let before = backend.work[..short].iter().filter(|w| w.1 == "decode").count();
+        assert!(before <= 7, "short arrived at tick 6 and started at tick {before}");
+        assert_eq!(log.lock().unwrap().done.len(), 5);
     }
 }

@@ -839,6 +839,9 @@ mod protocol {
         pub cache_write: bool,
         /// Scheduled in the interactive lane ahead of background work.
         pub interactive: bool,
+        /// `x-perence-priority` the request named, kept for the slot scheduler independently of
+        /// whether a contract is synthesised.
+        pub priority: Option<RequestPriority>,
         /// `x-perence-cache-key`, kept only when the request may read caches: L2 checkpoints of
         /// the run are then sealed under it in the blind cache instead of stored in plaintext.
         pub cache_key: Option<BlindCacheKey>,
@@ -882,9 +885,10 @@ mod protocol {
             I: IntoIterator<Item = (&'a str, &'a str)>,
         {
             let RequestEnvelope { privacy, contract } = envelope;
-            let interactive = contract
-                .as_ref()
-                .map_or(privacy.interactive_priority, RequestContract::interactive_priority);
+            let interactive = contract.as_ref().map_or(
+                privacy.priority == Some(RequestPriority::Interactive),
+                RequestContract::interactive_priority,
+            );
             let header_pairs: Vec<(&str, &str)> = headers.into_iter().collect();
             let hdr_tenant = header_pairs
                 .iter()
@@ -946,7 +950,9 @@ mod protocol {
                     release: "1".to_string(),
                     run_id: hdr_run,
                     tenant_id: hdr_tenant,
-                    priority: RequestPriority::Interactive,
+                    // An explicit priority survives; without one the engine keeps treating the
+                    // request as interactive.
+                    priority: privacy.priority.unwrap_or(RequestPriority::Interactive),
                     zdr: false,
                     cache_ttl_secs: 0,
                     schema_hints: None,
@@ -960,6 +966,7 @@ mod protocol {
                 cache_read,
                 cache_write,
                 interactive,
+                priority: privacy.priority,
                 cache_key,
                 cache_turn,
                 final_turn,
@@ -3974,6 +3981,7 @@ mod server_impl {
             input: gen_input,
             ext: GenerateRequestExt {
                 contract: admission.contract.clone(),
+                priority: admission.priority,
                 tools_json,
                 // Without cache reads the engine gets no image hashes, so it neither looks up
                 // nor stores L3 embeddings for them.
@@ -4746,6 +4754,15 @@ mod server_impl {
             body: serde_json::Value,
             worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
         ) -> String {
+            chat_over_http_with_headers("", body, worker).await
+        }
+
+        /// [`chat_over_http`] with `headers` (CRLF-terminated lines) added to the request.
+        async fn chat_over_http_with_headers(
+            headers: &str,
+            body: serde_json::Value,
+            worker: impl FnOnce(Box<GenerateJob>) + Send + 'static,
+        ) -> String {
             let (job_tx, mut jobs) = mpsc::channel(1);
             let (telemetry_tx, _telemetry) = mpsc::channel(1);
             let cache = EngineSessionCaches::new(
@@ -4801,7 +4818,7 @@ mod server_impl {
                 let mut s = TcpStream::connect(addr).await.unwrap();
                 let body = body.to_string();
                 let request = format!(
-                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
                 s.write_all(request.as_bytes()).await.unwrap();
@@ -4933,6 +4950,33 @@ mod server_impl {
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
             assert!(response.contains(r#""arguments":"{\"score\":7}""#), "{response}");
             assert!(response.contains(r#""finish_reason":"tool_calls""#), "{response}");
+        }
+
+        /// The slot priority the concurrent scheduler gives a plain chat request sent with
+        /// `headers`.
+        async fn slot_priority_over_http(headers: &'static str) -> qwen4_cache::paged_slot_pool::SlotPriority {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let body = serde_json::json!({
+                "messages": [{"role": "user", "content": "Hello"}],
+                "reasoning_effort": "none", "stream": false
+            });
+            chat_over_http_with_headers(headers, body, move |job| {
+                let job = into_concurrent_job(1, *job);
+                tx.send(crate::gpu_engine::concurrent_job_priority(&job)).unwrap();
+            })
+            .await;
+            rx.recv().unwrap()
+        }
+
+        #[tokio::test]
+        async fn area4_generic_background_priority_survives_slot_admission() {
+            use qwen4_cache::paged_slot_pool::SlotPriority::{Background, Interactive};
+            assert_eq!(slot_priority_over_http("X-Perence-Priority: background\r\n").await, Background);
+            let zdr = "X-Perence-Priority: background\r\nX-Perence-Zdr: true\r\n";
+            assert_eq!(slot_priority_over_http(zdr).await, Background);
+            // A request that names no priority keeps the engine's interactive default.
+            assert_eq!(slot_priority_over_http("").await, Interactive);
+            assert_eq!(slot_priority_over_http("X-Perence-Zdr: true\r\n").await, Interactive);
         }
     }
 }
@@ -6993,6 +7037,17 @@ mod tests {
         assert_eq!(seen, Some(("acme".to_string(), "run-1".to_string())));
         assert!(!a.cache_read && !a.cache_write);
         assert!(a.contract.expect("planner").zdr);
+    }
+
+    #[test]
+    fn generic_explicit_background_survives_privacy_contract() {
+        let headers = [("x-perence-priority", "background"), ("x-perence-zdr", "true")];
+        let a = admit(&headers, br#"{"messages":[{"role":"user","content":"hi"}]}"#, false);
+        assert!(!a.interactive);
+        assert_eq!(a.priority, Some(crate::tool_routing::RequestPriority::Background));
+        let contract = a.contract.expect("ZDR forces an engine contract");
+        assert!(contract.zdr);
+        assert!(!contract.interactive_priority());
     }
 
     #[test]

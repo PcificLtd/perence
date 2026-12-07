@@ -53,6 +53,9 @@ mod protocol {
     /// Turn-completion records buffered for the background telemetry logger. When the logger
     /// falls 1024 turns behind, new records are dropped rather than stalling the GPU worker.
     pub const TELEMETRY_CHANNEL_CAPACITY: usize = 1024;
+    /// Ingress GPU worker queue capacity: large enough that burst arrivals (including >64
+    /// background jobs) never head-of-line block interactive HTTP requests before `PriorityLanes`.
+    pub const GPU_JOB_CHANNEL_CAPACITY: usize = 2048;
 
     /// Builds HTTP/1.1 streaming SSE response headers with `X-Accel-Buffering: no` so reverse
     /// proxies (nginx / Cloud Load Balancer) flush the first token immediately.
@@ -2707,7 +2710,8 @@ mod server_impl {
         AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
         CompletionResponsePayload, EngineAdmission, HttpPrepTiming, OpenAiChatRequest,
         PrewarmRequest, PriorityLanes, StreamChoicePayload, StreamChunkPayload,
-        StreamDeltaPayload, StreamToolCallDelta, TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
+        StreamDeltaPayload, StreamToolCallDelta, GPU_JOB_CHANNEL_CAPACITY,
+        TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
         ToolCallFunctionPayload, ToolCallPayload, TurnTelemetryRecord, VisionGrid, VisionHashIndex,
         VisionClaim, check_prewarm_privacy_with_ext, claim_vision_embeddings, delete_run_caches_now,
         encode_bake_state_prompt_tokens,
@@ -3029,7 +3033,7 @@ mod server_impl {
         );
 
         let readiness = Arc::new(ServerReadiness::new());
-        let (job_tx, job_rx) = mpsc::channel::<GpuJob>(64);
+        let (job_tx, job_rx) = mpsc::channel::<GpuJob>(GPU_JOB_CHANNEL_CAPACITY);
         let (ready_tx, mut ready_rx) = oneshot::channel::<Result<WorkerReady>>();
 
         // Turn-completion logging runs here; HTTP handlers only `try_send` finished turns.
@@ -9200,5 +9204,21 @@ mod tests {
             !sse_head.contains("let headers = format_sse_response_headers();\n            stream.write_all"),
             "SSE streaming must defer HTTP 200 OK until first event so errors return HTTP 4xx/5xx"
         );
+    }
+
+    #[test]
+    fn tdd_priority_channel_capacity_prevents_burst_head_of_line_blocking() {
+        let src = include_str!("live_server.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        assert!(
+            !prod.contains("mpsc::channel::<GpuJob>(64)"),
+            "GPU job ingress channel must not be capped at 64 (blocks interactive bursts before PriorityLanes)"
+        );
+        const {
+            assert!(
+                super::protocol::GPU_JOB_CHANNEL_CAPACITY >= 1024,
+                "GPU job ingress channel capacity must accommodate high-concurrency bursts"
+            );
+        }
     }
 }

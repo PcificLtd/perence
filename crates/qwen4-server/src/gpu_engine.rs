@@ -3916,6 +3916,11 @@ impl ConcurrentScheduler {
         self.admit_aliasing(job_id, priority, prompt_len, max_tokens, prefix)
     }
 
+    /// `true` when `key` currently has pinned shared prefix pages in the pool.
+    pub fn has_shared_prefix(&self, key: u64) -> bool {
+        self.pinned_prefixes.iter().any(|p| p.key == key)
+    }
+
     /// [`Self::admit`] for a request whose leading system prompt is `prefix`: it aliases the
     /// automatic pin under `prefix.key` only when that pin belongs to the same tenant scope,
     /// holds exactly the same tokens and is still claimed at `now`; the admission then adds the
@@ -5063,6 +5068,31 @@ pub(crate) trait ConcurrentSlotBackend {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+    /// O(1) estimate of already-cached prefix tokens for suffix-aware SRPT admission ranking.
+    fn estimated_cached_prefix_tokens(
+        &mut self,
+        sched: &ConcurrentScheduler,
+        job: &ConcurrentJob,
+    ) -> usize {
+        if let Some(hint) = self.l1_prefix_hint(job)
+            && sched.has_shared_prefix(hint.key)
+        {
+            return hint.tokens.min(job.input.prompt_tokens.len());
+        }
+        0
+    }
+    /// Optional unified ragged mixed prefill + decode pass: advances `decode_rows` (`0..C`) AND
+    /// up to `prefill_chunk` tokens of `bg_job` (`C..C+P`) inside ONE 40-layer forward pass,
+    /// reading all 35B weights ONCE. Returns `None` when not supported (caller falls back to
+    /// interleaved standalone prefill chunk + decode).
+    fn step_mixed_prefill_decode(
+        &mut self,
+        _bg: MixedPrefillArgs,
+        _bg_job: &mut ConcurrentJob,
+        _decode_rows: &[DecodeRow<'_>],
+    ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+        None
+    }
     /// The L1 `.q4state` prefix `job`'s prefill will restore, when it is certain to (the KV pages
     /// of that prefix can then be shared across slots). Default: none.
     fn l1_prefix_hint(&mut self, _job: &ConcurrentJob) -> Option<L1PrefixHint> {
@@ -5282,6 +5312,149 @@ fn concurrent_admission_order(pending: &std::collections::VecDeque<ConcurrentJob
         .collect()
 }
 
+/// Parameters describing the background prefill chunk piggybacked onto a live decode batch.
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MixedPrefillArgs {
+    pub slot: usize,
+    pub cursor: usize,
+    pub chunk_limit: usize,
+}
+
+/// Maximum consecutive LPM (Longest-Prefix-Match) coalesced admissions before yielding to an
+/// unrelated prefix so cold prompts are never starved while hot prefixes are batched together.
+pub const MAX_LPM_COALESCE_STREAK: usize = 8;
+
+/// Token-budgeted piggyback prefill planner: given `decode_c` active decode rows, `remaining_prefill`
+/// tokens left in the in-flight chunked prefill, the cadence `chunk_limit`, and the unified
+/// forward-pass token budget `t_max`, returns how many prefill tokens `P` can ride inside the
+/// same 40-layer forward pass (`decode_c + P <= t_max`).
+pub fn plan_piggyback_prefill_tokens(
+    decode_c: usize,
+    remaining_prefill: usize,
+    chunk_limit: usize,
+    t_max: usize,
+) -> usize {
+    remaining_prefill
+        .min(chunk_limit)
+        .min(t_max.saturating_sub(decode_c))
+}
+
+/// Fixed prefill chunk sizes eligible for piecewise CUDA graph capture (linear GDN layers +
+/// full-attention pre/post GEMM+MoE captured across 11 pieces, with only the dynamic-`start_pos`
+/// full-attention cores executed eagerly).
+pub fn piecewise_prefill_graph_bucket(b: usize) -> Option<usize> {
+    match b {
+        128 | 256 | 512 | 1024 => Some(b),
+        _ => None,
+    }
+}
+
+/// Fast O(1) FNV-1a signature over the leading 128 tokens of a prompt for bounded LPM
+/// prefix-coalescing admission (`None` for prompts shorter than 128 tokens).
+pub fn prompt_lpm_prefix_signature(tokens: &[i32]) -> Option<u64> {
+    const PREFIX_WINDOW: usize = 128;
+    if tokens.len() < PREFIX_WINDOW {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &t in &tokens[..PREFIX_WINDOW] {
+        for b in t.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(h)
+}
+
+/// Bounded LPM prefix-coalescing state passed into [`take_next_concurrent_job_srpt_lpm`].
+#[cfg(any(feature = "cuda", test))]
+#[derive(Debug, Clone, Copy, Default)]
+struct LpmCoalesceState {
+    last_prefix_sig: Option<u64>,
+    streak: usize,
+}
+
+/// Suffix-aware SRPT + bounded LPM prefix-coalescing admission picker:
+/// - Within each priority lane (`Interactive`, then `Background`), honors anti-starvation aging
+///   (`>= 1,500 ms` -> oldest runnable job in that lane wins immediately).
+/// - Ranks candidates by **uncached suffix tokens** (`prompt_len - cached_prefix_len`) instead of
+///   raw prompt length, so a 12K multi-turn prompt with 11.8K cached tokens (200 uncached) beats
+///   a 400-token cold prompt.
+/// - Coalesces jobs sharing `last_prefix_sig` (up to `MAX_LPM_COALESCE_STREAK` consecutive
+///   admissions) so a cold shared prefix is computed once and immediately reused while hot.
+#[cfg(any(feature = "cuda", test))]
+fn take_next_concurrent_job_srpt_lpm(
+    pending: &mut std::collections::VecDeque<ConcurrentJob>,
+    short_limit: usize,
+    waiting_since: &std::collections::HashMap<u64, f64>,
+    now_ms: f64,
+    lpm: LpmCoalesceState,
+    cached_prefix_len: impl Fn(&ConcurrentJob) -> usize,
+    runnable: impl Fn(&ConcurrentJob) -> bool,
+) -> Option<ConcurrentJob> {
+    use qwen4_cache::paged_slot_pool::SlotPriority;
+    let can_coalesce = lpm.last_prefix_sig.is_some() && lpm.streak < MAX_LPM_COALESCE_STREAK;
+    let last_prefix_sig = lpm.last_prefix_sig;
+    let pick_in_lane = |lane: SlotPriority| -> Option<usize> {
+        let mut first_idx: Option<usize> = None;
+        let mut best_short: Option<(usize, usize)> = None; // (uncached, idx)
+        let mut best_short_lpm: Option<(usize, usize)> = None;
+        let mut best_long: Option<(usize, usize)> = None;
+        let mut best_long_lpm: Option<(usize, usize)> = None;
+        for (i, j) in pending.iter().enumerate() {
+            if concurrent_job_priority(j) != lane || !runnable(j) {
+                continue;
+            }
+            if first_idx.is_none() {
+                first_idx = Some(i);
+            }
+            let uncached = j
+                .input
+                .prompt_tokens
+                .len()
+                .saturating_sub(cached_prefix_len(j));
+            let matches_lpm = can_coalesce
+                && prompt_lpm_prefix_signature(&j.input.prompt_tokens) == last_prefix_sig;
+            if uncached <= short_limit {
+                // Within the short-suffix bucket (`<= short_limit`), preserve FIFO fairness (so
+                // short prompts never starve each other or reorder page allocations), while still
+                // allowing bounded LPM coalescing across short shared prefixes.
+                if best_short.is_none() {
+                    best_short = Some((uncached, i));
+                }
+                if matches_lpm && best_short_lpm.is_none() {
+                    best_short_lpm = Some((uncached, i));
+                }
+            } else {
+                if best_long.is_none_or(|(best_u, _)| uncached < best_u) {
+                    best_long = Some((uncached, i));
+                }
+                if matches_lpm && best_long_lpm.is_none_or(|(best_u, _)| uncached < best_u) {
+                    best_long_lpm = Some((uncached, i));
+                }
+            }
+        }
+        let first = first_idx?;
+        let oldest_waited = waiting_since
+            .get(&pending[first].job_id)
+            .map_or(0.0, |&t| now_ms - t);
+        if oldest_waited >= 1_500.0 {
+            return Some(first);
+        }
+        if let Some((_, idx)) = best_short_lpm.or(best_short) {
+            return Some(idx);
+        }
+        if let Some((_, idx)) = best_long_lpm {
+            return Some(idx);
+        }
+        best_long.map(|(_, idx)| idx).or(Some(first))
+    };
+    let idx = pick_in_lane(SlotPriority::Interactive)
+        .or_else(|| pick_in_lane(SlotPriority::Background))?;
+    pending.remove(idx)
+}
+
 /// Picks the next job from `pending` with Interactive priority and Shortest-Remaining-Prefill
 /// fairness: within each priority lane, prefers short prompts (`<= short_limit`) ahead of huge
 /// prompts so a 4K-16K prompt never starves short interactive bursts, unless the oldest huge prompt
@@ -5296,37 +5469,15 @@ fn take_next_concurrent_job_fair(
     now_ms: f64,
     runnable: impl Fn(&ConcurrentJob) -> bool,
 ) -> Option<ConcurrentJob> {
-    use qwen4_cache::paged_slot_pool::SlotPriority;
-    let pick_in_lane = |lane: SlotPriority| -> Option<usize> {
-        let mut first_in_lane: Option<usize> = None;
-        let mut first_short: Option<usize> = None;
-        for (i, j) in pending.iter().enumerate() {
-            if concurrent_job_priority(j) != lane || !runnable(j) {
-                continue;
-            }
-            if first_in_lane.is_none() {
-                first_in_lane = Some(i);
-            }
-            if first_short.is_none() && j.input.prompt_tokens.len() <= short_limit {
-                first_short = Some(i);
-                break;
-            }
-        }
-        let first_idx = first_in_lane?;
-        if let Some(short_idx) = first_short
-            && short_idx != first_idx
-        {
-            let oldest_waited = waiting_since
-                .get(&pending[first_idx].job_id)
-                .map_or(0.0, |&t| now_ms - t);
-            if oldest_waited < 1_500.0 {
-                return Some(short_idx);
-            }
-        }
-        Some(first_idx)
-    };
-    let idx = pick_in_lane(SlotPriority::Interactive).or_else(|| pick_in_lane(SlotPriority::Background))?;
-    pending.remove(idx)
+    take_next_concurrent_job_srpt_lpm(
+        pending,
+        short_limit,
+        waiting_since,
+        now_ms,
+        LpmCoalesceState::default(),
+        |_| 0,
+        runnable,
+    )
 }
 
 /// Whether the in-flight chunked prefill `bg` keeps `job` from being admitted now: only one
@@ -6237,6 +6388,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
 
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    let mut last_admitted_prefix_sig: Option<u64> = None;
+    let mut lpm_coalesce_streak: usize = 0;
     let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
     let mut bg_decode_cooldown: usize = 0;
     let mut prefill_burst_active = false;
@@ -6317,6 +6470,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         // is waiting (if Interactive is blocked on KV pages held by this bg prefill, let bg finish
         // and release its pages instead of livelocking!).
         let mut ran_bg_chunk_this_tick = false;
+        let mut decoded_via_mixed_this_tick = false;
         let bg_ready_this_tick = if live.is_empty() || bg_decode_cooldown == 0 {
             true
         } else {
@@ -6363,17 +6517,88 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             } else {
                 Ok(())
             };
-            let step_res = resume_res.and_then(|()| {
-                backend.step_bg_prefill_chunk(
-                    bg.slot,
-                    &bg.page_table,
-                    bg.shared_rows,
-                    &mut bg.job,
-                    bg.cursor,
-                    chunk_limit,
-                )
-            });
-            if decoding > 0 {
+            // Token-budgeted `T_max` piggyback prefill on decode: when active decode slots exist,
+            // try to fuse `[C decode rows + P chunked prefill rows]` into ONE unified 40-layer
+            // forward pass so all 35B weights are read once and decode ITL never skips a beat!
+            let remaining_prefill = bg.job.input.prompt_tokens.len().saturating_sub(bg.cursor);
+            let t_max = sched.prefill_chunk().min(512);
+            let piggyback_p = if decoding > 0 {
+                plan_piggyback_prefill_tokens(decoding, remaining_prefill, chunk_limit, t_max)
+            } else {
+                0
+            };
+            let mixed_attempt = if resume_res.is_ok() && piggyback_p > 0 {
+                let decode_slots: Vec<usize> = live.keys().copied().collect();
+                let decode_rows: Vec<DecodeRow<'_>> = decode_slots
+                    .iter()
+                    .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
+                    .map(|(slot, ls)| DecodeRow {
+                        slot,
+                        token: ls.next_token,
+                        rope_pos: ls.rope_pos,
+                        kv_len: ls.history.len(),
+                        page_table: sched
+                            .slot_state(slot)
+                            .map_or(&[][..], |s| s.page_table.as_slice()),
+                        history: &ls.history,
+                        generated: &ls.generated,
+                        sampling: &ls.job.input.sampling,
+                    })
+                    .collect();
+                let mixed_args = MixedPrefillArgs {
+                    slot: bg.slot,
+                    cursor: bg.cursor,
+                    chunk_limit: piggyback_p,
+                };
+                let mixed_res = backend.step_mixed_prefill_decode(mixed_args, &mut bg.job, &decode_rows);
+                drop(decode_rows);
+                mixed_res.map(|res| (decode_slots, res))
+            } else {
+                None
+            };
+            let step_res = match mixed_attempt {
+                Some((decode_slots, Ok((decode_toks, bg_step)))) => {
+                    let step_us = ((backend.now_ms() - t0).max(0.0) * 1000.0) as u64;
+                    backend.record_plain_decode_step(decode_slots.len());
+                    for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
+                        let Some(mut ls) = live.remove(&slot) else {
+                            continue;
+                        };
+                        ls.decode_rounds += 1;
+                        ls.verify_us = ls.verify_us.saturating_add(step_us);
+                        let tok = ls.enforce_thinking_budget(sched, tok);
+                        ls.rope_pos += 1;
+                        match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
+                            Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
+                            None => {
+                                live.insert(slot, ls);
+                            }
+                        }
+                    }
+                    decoded_via_mixed_this_tick = true;
+                    Ok(bg_step)
+                }
+                Some((decode_slots, Err(err))) => {
+                    for &slot in &decode_slots {
+                        if let Some(ls) = live.remove(&slot) {
+                            release_concurrent_slot(backend, sched, slot, ls.zdr());
+                            (ls.job.on_done)(Err(anyhow::anyhow!("mixed prefill/decode step: {err:#}")));
+                        }
+                    }
+                    Err(err)
+                }
+                None => resume_res.and_then(|()| {
+                    backend.step_bg_prefill_chunk(
+                        bg.slot,
+                        &bg.page_table,
+                        bg.shared_rows,
+                        &mut bg.job,
+                        bg.cursor,
+                        chunk_limit,
+                    )
+                }),
+            };
+            if decoding > 0 && !decoded_via_mixed_this_tick {
                 let ms = backend.now_ms() - t0;
                 sched.record_decode_stall(ms);
             }
@@ -6382,7 +6607,11 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 Ok(BgPrefillStep::InProgress { next_cursor }) => {
                     bg.cursor = next_cursor;
                     sched.record_chunked_prefill_chunk(true);
-                    bg_decode_cooldown = decode_stride.saturating_sub(1);
+                    bg_decode_cooldown = if decoded_via_mixed_this_tick {
+                        0
+                    } else {
+                        decode_stride.saturating_sub(1)
+                    };
                     bg_prefill = Some(bg);
                 }
                 Ok(BgPrefillStep::Finished(out)) => {
@@ -6468,13 +6697,34 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 }
                 let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
                 let short_limit = if prefill_burst_active { sched.prefill_chunk() } else { bg_chunk };
-                // A short job that parked the in-flight prefill is admitted ahead of an older
-                // long one that has to wait for that prefill anyway.
-                let Some(job) = take_next_concurrent_job_fair(&mut pending, short_limit, &waiting_since, now, |j| {
-                    !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk)
-                }) else {
+                // Suffix-aware SRPT + bounded LPM prefix-coalescing admission: ranks by uncached
+                // suffix length (not total prompt length) and groups cold shared-prefix siblings
+                // up to MAX_LPM_COALESCE_STREAK while respecting anti-starvation aging.
+                let cached_by_job: std::collections::HashMap<u64, usize> = pending
+                    .iter()
+                    .map(|j| (j.job_id, backend.estimated_cached_prefix_tokens(sched, j)))
+                    .collect();
+                let Some(job) = take_next_concurrent_job_srpt_lpm(
+                    &mut pending,
+                    short_limit,
+                    &waiting_since,
+                    now,
+                    LpmCoalesceState {
+                        last_prefix_sig: last_admitted_prefix_sig,
+                        streak: lpm_coalesce_streak,
+                    },
+                    |j| cached_by_job.get(&j.job_id).copied().unwrap_or(0),
+                    |j| !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk),
+                ) else {
                     break;
                 };
+                let picked_prefix_sig = prompt_lpm_prefix_signature(&job.input.prompt_tokens);
+                if picked_prefix_sig.is_some() && picked_prefix_sig == last_admitted_prefix_sig {
+                    lpm_coalesce_streak = lpm_coalesce_streak.saturating_add(1);
+                } else {
+                    last_admitted_prefix_sig = picked_prefix_sig;
+                    lpm_coalesce_streak = usize::from(picked_prefix_sig.is_some());
+                }
                 let priority = concurrent_job_priority(&job);
                 let chunk_interactive = backend.chunk_interactive_prompts();
                 if decoding > 0 {
@@ -6618,6 +6868,9 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                 }
             }
+        }
+        if decoded_via_mixed_this_tick {
+            continue;
         }
         let t0 = backend.now_ms();
         let before_live = live.len();
@@ -8193,7 +8446,6 @@ impl<T: Send + 'static> BackgroundSessionSaver<T> {
     }
 
     /// Joins all in-flight saves and returns every reclaimed output.
-    #[cfg(test)]
     pub fn join_all(&mut self) -> Vec<T> {
         let mut reclaimed = Vec::with_capacity(self.pending.len());
         for (_, handle) in self.pending.drain(..) {
@@ -15324,9 +15576,10 @@ mod cuda_engine {
         V31_DFLASH2_ATTN_PARTIAL, V31_KERNEL_ABI, V31_LMHEAD_MASKED, V31_MOE_DOWN_M64,
         V31_MOE_DOWN_W4A16, V31_MOE_GATE_UP_M64, V31_MOE_GATE_UP_W4A16, V31_MOE_PLAN_M64,
         V31_NVFP4_GEMV_B16,
-        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, StaticPrefixStateCache,
+        ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, MixedPrefillArgs, StaticPrefixStateCache,
         allocate_per_slot_draft_cap, auto_system_prefix_tokens, can_run_concurrent_spec,
         can_run_concurrent_spec_memory_bounds, concurrent_spec_ingest_rows,
+        piecewise_prefill_graph_bucket, plan_piggyback_prefill_tokens,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
         sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
@@ -21332,6 +21585,28 @@ mod cuda_engine {
         GdnVerify(GdnVerifyLayer),
         /// Full-attention layer of a `C`-slot `K`-token speculative verify (V25).
         AttnVerify(AttnVerifyLayer),
+        /// Unified ragged mixed prefill + decode GDN layer: rows `0..decode_c` advance per-slot
+        /// decode SSM/conv states via pointer tables, while rows `decode_c..B` advance the
+        /// single-stream prefill SSM/conv state in the SAME 40-layer forward pass.
+        MixedGdn {
+            decode_c: i32,
+            ssm_ptr_table: u64,
+            conv_ptr_table: u64,
+            conv_tickets: u64,
+        },
+        /// Unified ragged mixed prefill + decode full-attention layer: rows `0..decode_c` run
+        /// paged FP8 decode attention, while rows `decode_c..B` run single-stream prefill
+        /// attention in the SAME 40-layer forward pass.
+        MixedAttn {
+            decode_c: i32,
+            k_pages: u64,
+            k_scales: u64,
+            v_pages: u64,
+            v_scales: u64,
+            page_tables: u64,
+            seq_lens: u64,
+            max_pages_per_seq: i32,
+        },
     }
 
     /// One GDN layer of the V25 multi-slot verify (see `gdn_verify_pingpong_multi_slot_v25_sm120`).
@@ -24024,9 +24299,19 @@ mod cuda_engine {
         b: i32,
     ) -> Result<()> {
         launch_ple_projections(ctx, ple, s, b)?;
-        let mut p_hc = s.hc_streams.device_ptr();
-        let mut p_k = s.qkv_buf.device_ptr();
-        let mut p_v = s.block_out.device_ptr();
+        dispatch_ple_engram_conv_offset(ctx, ple, s, 0, b)
+    }
+
+    fn dispatch_ple_engram_conv_offset(
+        ctx: &DenseCtx<'_>,
+        ple: &PleLayer1Gpu,
+        s: &ScratchGpu,
+        row_offset: usize,
+        b: i32,
+    ) -> Result<()> {
+        let mut p_hc = s.hc_streams.device_ptr() + (row_offset * HC_COUNT * HIDDEN_SIZE * 4) as u64;
+        let mut p_k = s.qkv_buf.device_ptr() + (row_offset * 8192 * 4) as u64;
+        let mut p_v = s.block_out.device_ptr() + (row_offset * HIDDEN_SIZE * 4) as u64;
         let mut p_nq = ple.norm_query.device_ptr();
         let mut p_nk = ple.norm_key.device_ptr();
         let mut p_nc = ple.norm_conv.device_ptr();
@@ -24046,7 +24331,7 @@ mod cuda_engine {
             ctx.k.ple_engram_layer1_prefill_2d_sm120.as_ref(),
             ctx.k.ple_engram_layer1_update_conv_sm120.as_ref(),
         ) {
-            let mut p_gi = s.ple_gate_inv.device_ptr();
+            let mut p_gi = s.ple_gate_inv.device_ptr() + (row_offset * 8 * 4) as u64;
             let mut unused_flags = 0i32;
             // SAFETY: Kernel arguments match `ple_engram_layer1_prep_gate_prefill_sm120` (9 args).
             unsafe {
@@ -24196,23 +24481,28 @@ mod cuda_engine {
         fa: &FullAttnGpu,
         s: &ScratchGpu,
         pos_ptrs: (u64, u64, u64),
+        row_offset: usize,
         b: i32,
         start_pos: i32,
     ) -> Result<()> {
         let k = ctx.k;
         let stream = ctx.stream;
         let mut b_arg = b;
-        let mut p_qg = s.qkv_buf.device_ptr();
-        let mut p_k = s.k_buf.device_ptr();
-        let mut p_v = s.v_buf.device_ptr();
+        let mut p_qg = s.qkv_buf.device_ptr() + (row_offset * 8192 * 4) as u64;
+        let mut p_k = s.k_buf.device_ptr() + (row_offset * 512 * 4) as u64;
+        let mut p_v = s.v_buf.device_ptr() + (row_offset * 512 * 4) as u64;
         let mut p_qn = fa.q_norm.device_ptr();
         let mut p_kn = fa.k_norm.device_ptr();
-        let (mut p_pt, mut p_ph, mut p_pw) = pos_ptrs;
-        let mut p_qrot = s.q_rot_buf.device_ptr();
-        let mut p_gate = s.gate_buf.device_ptr();
+        let (mut p_pt, mut p_ph, mut p_pw) = (
+            pos_ptrs.0 + (row_offset * 4) as u64,
+            pos_ptrs.1 + (row_offset * 4) as u64,
+            pos_ptrs.2 + (row_offset * 4) as u64,
+        );
+        let mut p_qrot = s.q_rot_buf.device_ptr() + (row_offset * 4096 * 4) as u64;
+        let mut p_gate = s.gate_buf.device_ptr() + (row_offset * 4096 * 4) as u64;
         let mut p_kc = fa.k_cache.device_ptr();
         let mut p_vc = fa.v_cache.device_ptr();
-        let mut p_out = s.attn_out.device_ptr();
+        let mut p_out = s.attn_out.device_ptr() + (row_offset * 4096 * 4) as u64;
         let mut sp = start_pos;
 
         if fa.kv_dtype == KvCacheDType::FP8E4M3
@@ -26190,6 +26480,195 @@ mod cuda_engine {
                     // V25 C-slot K-token verify: the gated output is already normalized.
                     v14_gdn_out_fp16 = Some(dispatch_gdn_verify_multi_slot(ctx, la, s, v, b)?);
                     true
+                } else if let Some(MultiSlotLayer::MixedGdn {
+                    decode_c,
+                    ssm_ptr_table,
+                    conv_ptr_table,
+                    conv_tickets,
+                }) = ctx.multi_slot
+                {
+                    // Unified ragged mixed prefill + decode GDN: rows `0..decode_c` run multi-slot
+                    // decode GDN, and rows `decode_c..b` run single-stream chunked prefill GDN
+                    // against `la.state` + `la.conv_state`, sharing all projections + MoE weights.
+                    let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
+                        bail!("mixed GDN requires gdn_decode_multi_slot_v13_sm120");
+                    };
+                    if !has_gdn_norm {
+                        bail!("mixed GDN requires a GDN RMSNorm gate kernel");
+                    }
+                    let mut p_cw = la.conv1d_w.device_ptr();
+                    let mut p_ssm_tbl = ssm_ptr_table;
+                    let mut p_conv_tbl = conv_ptr_table;
+                    let mut p_tickets = conv_tickets;
+                    let mut dc_arg = decode_c;
+                    // SAFETY: Kernel arguments match `gdn_decode_multi_slot_v13_sm120` (11 args).
+                    unsafe {
+                        let mut args_gdn: [*mut c_void; 11] = [
+                            (&mut p_qkv as *mut u64).cast(),
+                            (&mut p_cw as *mut u64).cast(),
+                            (&mut p_a as *mut u64).cast(),
+                            (&mut p_b as *mut u64).cast(),
+                            (&mut p_alog as *mut u64).cast(),
+                            (&mut p_dt as *mut u64).cast(),
+                            (&mut p_ssm_tbl as *mut u64).cast(),
+                            (&mut p_conv_tbl as *mut u64).cast(),
+                            (&mut p_tickets as *mut u64).cast(),
+                            (&mut p_out as *mut u64).cast(),
+                            (&mut dc_arg as *mut i32).cast(),
+                        ];
+                        launch_pdl_if_supported(
+                            ms_fn,
+                            (32, 8, decode_c as u32),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            ctx.use_pdl,
+                            &mut args_gdn,
+                        )?;
+                    }
+                    let p_rows = b - decode_c;
+                    if p_rows > 0 {
+                        let off = decode_c as usize;
+                        let mut p_qkv_p = p_qkv + (off * 8192 * 4) as u64;
+                        let mut p_a_p = p_a + (off * 32 * 4) as u64;
+                        let mut p_b_p = p_b + (off * 32 * 4) as u64;
+                        let mut p_z_p = p_z + (off * 4096 * 4) as u64;
+                        let mut p_out_p = p_out + (off * 4096 * 4) as u64;
+                        let mut p_cs = la.conv_state.device_ptr();
+                        let mut pb_arg = p_rows;
+                        if should_use_v9_gdn_conv_2d(
+                            ctx.use_sm120,
+                            p_rows,
+                            k.gdn_conv1d_silu_prefill_2d_sm120.is_some()
+                                && k.gdn_conv1d_update_state_sm120.is_some(),
+                        ) && let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
+                            k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
+                            k.gdn_conv1d_update_state_sm120.as_ref(),
+                        ) {
+                            let mut p_qkv_out = s.hc_up.device_ptr();
+                            // SAFETY: Disjoint `s.hc_up` holds convolved prefill rows `0..p_rows`.
+                            unsafe {
+                                let mut args_conv: [*mut c_void; 5] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_cw as *mut u64).cast(),
+                                    (&mut p_cs as *mut u64).cast(),
+                                    (&mut p_qkv_out as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    conv_2d_fn,
+                                    (32, p_rows as u32, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_conv,
+                                )?;
+                                let mut args_upd: [*mut c_void; 3] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_cs as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    conv_upd_fn,
+                                    (32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_upd,
+                                )?;
+                            }
+                            p_qkv_p = p_qkv_out;
+                        } else {
+                            // SAFETY: Kernel arguments match `gdn_conv1d_silu_8192`.
+                            unsafe {
+                                let mut args_conv: [*mut c_void; 4] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_cw as *mut u64).cast(),
+                                    (&mut p_cs as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                k.gdn_conv1d_silu_8192.launch(
+                                    (32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    &mut args_conv,
+                                )?;
+                            }
+                        }
+                        if should_use_v27_gdn_tc(p_rows, ctx.v27_gdn_tc && ctx.use_sm120, false) {
+                            let mut num_chunks = (p_rows as usize).div_ceil(V27_GDN_CHUNK) as i32;
+                            let mut p_wq = s.v27_ws_q.device_ptr();
+                            let mut p_wk = s.v27_ws_k.device_ptr();
+                            let mut p_wg = s.v27_ws_g.device_ptr();
+                            let mut p_ws = s.v27_ws_solve.device_ptr();
+                            let mut p_wm = s.v27_ws_mqk.device_ptr();
+                            launch_v27(
+                                k,
+                                V27_GDN_PREP,
+                                ((num_chunks as u32, 32, 1), (128, 1, 1)),
+                                stream,
+                                ctx.use_pdl,
+                                &mut kernel_args![
+                                    p_qkv_p, p_a_p, p_b_p, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws, p_wm,
+                                    pb_arg, num_chunks
+                                ],
+                            )?;
+                            let mut p_raw_nw = 0u64;
+                            if should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, p_rows) {
+                                let args = &mut kernel_args![
+                                    p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_p, p_z_p, p_raw_nw, p_ssm,
+                                    p_out_p, pb_arg, num_chunks
+                                ];
+                                if ctx.v30.gdn_2warp {
+                                    launch_v30(k, V30_GDN_RECUR_2WARP, V30_GDN_RECUR_2WARP_DIMS, stream, ctx.use_pdl, args)?;
+                                } else {
+                                    launch_v28(k, V28_GDN_RECUR, V28_GDN_RECUR_DIMS, stream, ctx.use_pdl, args)?;
+                                }
+                            } else {
+                                let dv_tiles = v27_gdn_recur_dv_tiles(ctx.sm_grid.sm_count as u32, p_rows).max(2);
+                                launch_v27(
+                                    k,
+                                    V27_GDN_RECUR,
+                                    ((32, dv_tiles, 1), (256, 1, 1)),
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut kernel_args![
+                                        p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_p, p_z_p, p_raw_nw, p_ssm,
+                                        p_out_p, pb_arg, num_chunks
+                                    ],
+                                )?;
+                            }
+                        } else if let Some(ref pref_fn) = k.fused_linear_attn_prefill_sm120_d128 {
+                            // SAFETY: Kernel arguments match `fused_linear_attn_prefill_sm120_d128` (8 args).
+                            unsafe {
+                                let mut args_gdn: [*mut c_void; 8] = [
+                                    (&mut p_qkv_p as *mut u64).cast(),
+                                    (&mut p_a_p as *mut u64).cast(),
+                                    (&mut p_b_p as *mut u64).cast(),
+                                    (&mut p_alog as *mut u64).cast(),
+                                    (&mut p_dt as *mut u64).cast(),
+                                    (&mut p_ssm as *mut u64).cast(),
+                                    (&mut p_out_p as *mut u64).cast(),
+                                    (&mut pb_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    pref_fn,
+                                    (32, 8, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_gdn,
+                                )?;
+                            }
+                        } else {
+                            bail!("mixed GDN prefill needs V27 or fused_linear_attn_prefill_sm120_d128");
+                        }
+                    }
+                    true
                 } else if let Some(MultiSlotLayer::Gdn {
                     ssm_ptr_table,
                     conv_ptr_table,
@@ -26639,6 +27118,43 @@ mod cuda_engine {
                 mark_verify_stage(ctx, VerifyLayerStage::AttnProj)?;
                 if let Some(MultiSlotLayer::AttnVerify(v)) = ctx.multi_slot {
                     dispatch_paged_attn_verify_multi_slot(ctx, fa, s, v, b)?;
+                } else if let Some(MultiSlotLayer::MixedAttn {
+                    decode_c,
+                    k_pages,
+                    k_scales,
+                    v_pages,
+                    v_scales,
+                    page_tables,
+                    seq_lens,
+                    max_pages_per_seq,
+                }) = ctx.multi_slot
+                {
+                    let decode_paged = MultiSlotLayer::Attn {
+                        k_pages,
+                        k_scales,
+                        v_pages,
+                        v_scales,
+                        page_tables,
+                        seq_lens,
+                        max_pages_per_seq,
+                    };
+                    dispatch_paged_attn_core_multi_slot(ctx, fa, s, decode_paged, decode_c)?;
+                    let p_rows = b - decode_c;
+                    if p_rows > 0 {
+                        dispatch_full_attn_core(
+                            ctx,
+                            fa,
+                            s,
+                            (
+                                s.pos_t.device_ptr(),
+                                s.pos_h.device_ptr(),
+                                s.pos_w.device_ptr(),
+                            ),
+                            decode_c as usize,
+                            p_rows,
+                            start_pos,
+                        )?;
+                    }
                 } else if let Some(paged) = ctx.multi_slot {
                     dispatch_paged_attn_core_multi_slot(ctx, fa, s, paged, b)?;
                 } else {
@@ -26654,6 +27170,7 @@ mod cuda_engine {
                             s.pos_h.device_ptr(),
                             s.pos_w.device_ptr(),
                         ),
+                        0,
                         b,
                         start_pos,
                     )?;
@@ -29765,6 +30282,23 @@ mod cuda_engine {
         checkpoint_split: Option<usize>,
         req_seed: u64,
         gpu_rng_step: u32,
+        mm_embeds_ptr: u64,
+        mm_slots_all: Vec<i32>,
+        _mm_pinned_guards: Vec<Arc<DeviceBuffer>>,
+        vision_policy: VisionCachePolicy,
+        vision_keys: Vec<VramVisionKey>,
+        vision_cache_hits: usize,
+    }
+
+    /// Piecewise prefill CUDA graph for a fixed chunk bucket (`128 / 256 / 512 / 1024`):
+    /// captures Layer 0, each inter-attention segment (post-attn + 3 linear GDN layers +
+    /// next pre-attn), and the final post-attn segment while leaving only the dynamic-`start_pos`
+    /// full-attention cores and host Engram upload eager.
+    struct PiecewisePrefillGraph {
+        layer0: CapturedGraph,
+        hc_after_l0: HcPingPongState,
+        pieces: Vec<(CapturedGraph, HcPingPongState)>,
+        final_post: Option<(CapturedGraph, HcPingPongState)>,
     }
 
     /// Live GPU-resident 40-layer Qwen4-35B-A3B-NVFP4 inference engine (GB10 `sm_121` & RTX 5090 `sm_120a`).
@@ -29792,6 +30326,14 @@ mod cuda_engine {
         /// so concurrent non-ZDR requests sharing a compiled schema share 31 KiB bitmasks instead
         /// of duplicating 485-970 MiB per-request caches.
         schema_mask_caches: HashMap<(String, usize), crate::json_grammar::SharedMaskCache>,
+        /// Piecewise prefill CUDA graphs keyed by `(chunk_bucket, ple_active, fuse_into_final_hc)`.
+        prefill_graphs: HashMap<(usize, bool, bool), PiecewisePrefillGraph>,
+        prefill_graph_warmed: HashSet<(usize, bool, bool)>,
+        prefill_graph_failures: GraphCaptureFailureTracker<(usize, bool, bool)>,
+        /// Dedicated non-blocking DMA stream + event for off-TTFT L3 vision embedding copies.
+        vision_dma: Option<(CudaStream, CudaEvent)>,
+        /// Background worker handles for async L3 vision embedding D2H + BF16 pack + store.
+        vision_saver: BackgroundSessionSaver<()>,
         mtp_sync_graphs_full: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_shortlist: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_full_stoch: [Option<CapturedGraph>; MAX_DECODE_BATCH],
@@ -31001,9 +31543,52 @@ mod cuda_engine {
 
         fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
             self.pool.is_some()
-                && job.input.images.is_empty()
                 && job.input.max_tokens > 0
                 && !job.input.prompt_tokens.is_empty()
+                && (job.input.images.is_empty() || self.engine.vision.is_some())
+        }
+
+        fn estimated_cached_prefix_tokens(
+            &mut self,
+            sched: &ConcurrentScheduler,
+            job: &ConcurrentJob,
+        ) -> usize {
+            let mut best = 0usize;
+            if let Some(hint) = self.l1_prefix_hint(job)
+                && sched.has_shared_prefix(hint.key)
+            {
+                best = best.max(hint.tokens);
+            }
+            if let Some((tenant_id, _, _)) = super::resolve_static_prefix_policy(&job.ext) {
+                let role = self.engine.tokenizer.tokenize_segment("system", false);
+                if let Some(d) = auto_system_prefix_tokens(&job.input.prompt_tokens, &role)
+                    && self.engine.static_prefix_cache.contains(
+                        tenant_id,
+                        &job.input.prompt_tokens[..d],
+                        Instant::now(),
+                    )
+                {
+                    best = best.max(d);
+                }
+            }
+            best.min(job.input.prompt_tokens.len())
+        }
+
+        fn step_mixed_prefill_decode(
+            &mut self,
+            bg: MixedPrefillArgs,
+            bg_job: &mut ConcurrentJob,
+            decode_rows: &[DecodeRow<'_>],
+        ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+            let pool = self.pool.as_deref_mut()?;
+            self.engine.step_mixed_prefill_decode_cuda(
+                pool,
+                bg,
+                &bg_job.input,
+                decode_rows,
+                &mut self.samplers,
+                &self.slot_grammars,
+            )
         }
 
         fn active_prefill_chunk(&self, decoding: usize, base_chunk: usize) -> usize {
@@ -31862,6 +32447,10 @@ mod cuda_engine {
                     );
                     None
                 }
+            };
+            let vision_dma = match (backend.create_stream(), backend.create_event()) {
+                (Ok(stream), Ok(event)) => Some((stream, event)),
+                _ => None,
             };
             let prefill_layer_prof =
                 parse_default_off_env(std::env::var("QWEN4_PROFILE_PREFILL_LAYERS").ok().as_deref())
@@ -33066,6 +33655,11 @@ mod cuda_engine {
                 segmented_graph_failures: 0,
                 flight_recorder: crate::telemetry::FlightRecorder::default(),
                 schema_mask_caches: HashMap::new(),
+                prefill_graphs: HashMap::new(),
+                prefill_graph_warmed: HashSet::new(),
+                prefill_graph_failures: GraphCaptureFailureTracker::new(2),
+                vision_dma,
+                vision_saver: BackgroundSessionSaver::default(),
                 mtp_sync_graphs_full: std::array::from_fn(|_| None),
                 mtp_sync_graphs_shortlist: std::array::from_fn(|_| None),
                 mtp_sync_graphs_full_stoch: std::array::from_fn(|_| None),
@@ -33771,9 +34365,15 @@ mod cuda_engine {
             };
             let now = Instant::now();
             let mut injected = 0usize;
+            let mut drained_saver = false;
             for (i, ((img, vref), key)) in input.images.iter().zip(refs).zip(vision_keys).enumerate() {
                 if self.vision_cache.contains(key, img.grid_thw, now) {
                     continue;
+                }
+                if !drained_saver {
+                    // Only join in-flight async vision L3 copies when an image actually misses VRAM.
+                    let _ = self.vision_saver.join_all();
+                    drained_saver = true;
                 }
                 let claimed = ext.vision_claims.get(i).cloned().flatten();
                 let Some(emb) = claimed
@@ -33812,11 +34412,10 @@ mod cuda_engine {
             self.vision_cache.expire(Instant::now());
         }
 
-        /// Writes every image embedding this request has in VRAM (fresh ViT output or a VRAM
-        /// hit under this request's scoped key) into the request's L3 scope when that scope does
-        /// not hold it yet, under the request's TTL and run claim. Runs after the last token, so
-        /// the device-to-host copy is off the critical path; skipped entirely when the request
-        /// may not cache images.
+        /// Writes every image embedding this request has in VRAM into the request's L3 scope
+        /// asynchronously via a dedicated pinned-DMA `CudaStream` + `CudaEvent` + background
+        /// worker (`vision_saver`), removing all `backend.synchronize()` stalls from the TTFT and
+        /// GPU worker critical path.
         fn store_new_vision_embeddings(
             &mut self,
             input: &GenerateInput,
@@ -33824,6 +34423,7 @@ mod cuda_engine {
             policy: &VisionCachePolicy,
             vision_keys: &[VramVisionKey],
         ) -> Result<()> {
+            let _ = self.vision_saver.reclaim_finished();
             let Some(refs) = ext.vision_inputs.as_ref().filter(|r| r.len() == input.images.len())
             else {
                 return Ok(());
@@ -33846,7 +34446,70 @@ mod cuda_engine {
             if writes.is_empty() {
                 return Ok(());
             }
-            self.backend.synchronize()?;
+            let main_stream = self.backend.raw_stream();
+            if let Some((ref dma_stream, ref ready_ev)) = self.vision_dma {
+                // SAFETY: `main_stream` and `dma_stream` belong to this engine's CUDA context.
+                unsafe {
+                    ready_ev.record_on_raw(main_stream)?;
+                    ready_ev.wait_on_raw_stream(dma_stream.raw())?;
+                }
+                for i in writes {
+                    let Some(dev) = self.vision_cache.peek(&vision_keys[i], input.images[i].grid_thw, now)
+                    else {
+                        continue;
+                    };
+                    let bytes = dev.bytes();
+                    let mut pinned = self
+                        .backend
+                        .alloc_pinned_host_bytes(bytes)
+                        .context("alloc pinned L3 vision D2H staging")?;
+                    self.mem_ops.memcpy_dtoh_async(
+                        pinned.as_mut_slice(),
+                        dev.device_ptr(),
+                        dma_stream.raw(),
+                    )?;
+                    let done_ev = self.backend.create_event()?;
+                    done_ev.record_on(dma_stream)?;
+                    let caches = Arc::clone(&self.session_caches);
+                    let policy_owned = policy.clone();
+                    let sha = shas[i];
+                    let grid_thw = input.images[i].grid_thw;
+                    let num_merged_tokens = input.images[i].num_merged_tokens;
+                    let run_id = policy.run_id.clone();
+                    let _ = self.vision_saver.spawn_tagged(run_id, move || {
+                        if let Err(err) = done_ev.synchronize() {
+                            warn!(error = %err, "async vision L3 DMA event sync failed");
+                            return;
+                        }
+                        let raw = pinned.as_slice();
+                        let expected = num_merged_tokens * HIDDEN_SIZE;
+                        if num_merged_tokens == 0 || raw.len() != expected * 4 {
+                            return;
+                        }
+                        let (t, h, w) = grid_thw;
+                        let Ok(t) = u32::try_from(t) else { return; };
+                        let Ok(h) = u32::try_from(h) else { return; };
+                        let Ok(w) = u32::try_from(w) else { return; };
+                        let bf16_embeddings: Vec<u16> = raw
+                            .chunks_exact(4)
+                            .map(|c| {
+                                f32_to_bf16_bits(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            })
+                            .collect();
+                        let emb = qwen4_cache::ttl_session_cache::VisionEmbedding {
+                            grid_thw: [t, h, w],
+                            num_tokens: num_merged_tokens,
+                            bf16_embeddings,
+                        };
+                        if let Err(err) = lock_session_caches(&caches).put_vision(&policy_owned, &sha, emb) {
+                            warn!(error = %err, "async vision L3 store failed");
+                        }
+                        drop(dev);
+                    });
+                }
+                return Ok(());
+            }
+            // Fallback only if DMA stream creation failed at boot.
             for i in writes {
                 let Some(dev) = self.vision_cache.peek(&vision_keys[i], input.images[i].grid_thw, now)
                 else {
@@ -33863,6 +34526,171 @@ mod cuda_engine {
                     .map_err(|err| anyhow!("store vision embedding: {err}"))?;
             }
             Ok(())
+        }
+
+        /// Encodes cache-miss images on the GPU ViT and assembles contiguous VRAM vision
+        /// embeddings + per-token `mm_slots_all` for either single-stream or chunked background
+        /// multimodal prefill. When `own_concat_buf == true`, multi-image concatenation allocates
+        /// a dedicated buffer held by `_mm_pinned_guards` so interactive preemptions can never
+        /// overwrite a parked background prefill's vision embeddings.
+        fn prepare_prompt_vision_embeddings(
+            &mut self,
+            input: &GenerateInput,
+            ext: &GenerateRequestExt,
+            vision_keys: &[VramVisionKey],
+            own_concat_buf: bool,
+        ) -> Result<(u64, Vec<i32>, Vec<Arc<DeviceBuffer>>, u64)> {
+            if input.images.is_empty() {
+                return Ok((0, Vec::new(), Vec::new(), 0));
+            }
+            let stream = self.backend.raw_stream();
+            let t_vis = Instant::now();
+            let vit = self.vision.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "request contains {} image(s), but vision encoder is disabled",
+                    input.images.len()
+                )
+            })?;
+            let expected_mm: usize = input.images.iter().map(|im| im.num_merged_tokens).sum();
+            if vision_keys.len() != input.images.len() {
+                bail!(
+                    "{} VRAM vision keys for {} images",
+                    vision_keys.len(),
+                    input.images.len()
+                );
+            }
+            let img_keys: Vec<(VramVisionKey, (usize, usize, usize))> = input
+                .images
+                .iter()
+                .zip(vision_keys)
+                .map(|(img, key)| (key.clone(), img.grid_thw))
+                .collect();
+            let now = Instant::now();
+            let vision_claim =
+                VisionCachePolicy::for_request(ext).fenced_device_claim(&self.run_fence, now);
+            let mut hit_devs: Vec<(Arc<DeviceBuffer>, usize)> = Vec::new();
+            let plan = plan_vision_batch(&img_keys, |(h, grid_thw)| {
+                let Some(hit) = self.vision_cache.get(&h, grid_thw, now) else {
+                    return false;
+                };
+                if let Some(claim) = &vision_claim {
+                    self.vision_cache.claim(&h, grid_thw, claim.clone());
+                }
+                hit_devs.push(hit);
+                true
+            });
+            let mut guards: Vec<Arc<DeviceBuffer>> = Vec::new();
+            let mut miss_devs: Vec<(Arc<DeviceBuffer>, usize)> =
+                Vec::with_capacity(plan.unique_miss_indices.len());
+            if !plan.unique_miss_indices.is_empty() {
+                let miss_refs: Vec<_> = plan
+                    .unique_miss_indices
+                    .iter()
+                    .map(|&idx| &input.images[idx])
+                    .collect();
+                let (batched_dev, encoded_merged) = vit
+                    .encode_image_refs_to_device(&self.backend, &miss_refs)
+                    .context("encode multimodal image batch on GPU with VisionEncoderGpu")?;
+                let expected_miss_merged: usize =
+                    miss_refs.iter().map(|im| im.num_merged_tokens).sum();
+                if encoded_merged < expected_miss_merged {
+                    bail!(
+                        "vision encoder batch returned {encoded_merged} merged tokens, expected {expected_miss_merged}"
+                    );
+                }
+                if plan.unique_miss_indices.len() == 1 {
+                    let img_idx = plan.unique_miss_indices[0];
+                    let bytes = input.images[img_idx].num_merged_tokens * HIDDEN_SIZE * 4;
+                    let arc_dev = Arc::new(batched_dev);
+                    let (h, grid_thw) = img_keys[img_idx].clone();
+                    self.vision_cache
+                        .insert(h, grid_thw, Arc::clone(&arc_dev), bytes, vision_claim.clone());
+                    miss_devs.push((arc_dev, bytes));
+                } else {
+                    let mut byte_off = 0usize;
+                    for &img_idx in &plan.unique_miss_indices {
+                        let bytes = input.images[img_idx].num_merged_tokens * HIDDEN_SIZE * 4;
+                        let per_img_dev = self
+                            .backend
+                            .alloc_device_bytes_raw(bytes)
+                            .context("alloc per-image VRAM vision cache buffer")?;
+                        self.mem_ops.memcpy_dtod_async(
+                            per_img_dev.device_ptr(),
+                            batched_dev.device_ptr() + byte_off as u64,
+                            bytes,
+                            stream,
+                        )?;
+                        byte_off += bytes;
+                        let arc_dev = Arc::new(per_img_dev);
+                        let (h, grid_thw) = img_keys[img_idx].clone();
+                        self.vision_cache
+                            .insert(h, grid_thw, Arc::clone(&arc_dev), bytes, vision_claim.clone());
+                        miss_devs.push((arc_dev, bytes));
+                    }
+                    guards.push(Arc::new(batched_dev));
+                }
+            }
+            let total_mm_bytes = expected_mm * HIDDEN_SIZE * 4;
+            let mm_embeds_ptr = if plan.slot_sources.len() == 1 {
+                let (arc_dev, bytes) = match plan.slot_sources[0] {
+                    VisionSlotSource::CacheHit(i) => &hit_devs[i],
+                    VisionSlotSource::EncodedMiss(i) => &miss_devs[i],
+                };
+                if *bytes != total_mm_bytes {
+                    bail!("vision encoder returned {} bytes, expected {total_mm_bytes}", *bytes);
+                }
+                let ptr = arc_dev.device_ptr();
+                guards.push(Arc::clone(arc_dev));
+                ptr
+            } else {
+                let dst_base = if own_concat_buf {
+                    let owned = Arc::new(
+                        self.backend
+                            .alloc_device_bytes_raw(total_mm_bytes)
+                            .context("alloc chunked multimodal mm_embeds buffer")?,
+                    );
+                    let ptr = owned.device_ptr();
+                    guards.push(owned);
+                    ptr
+                } else {
+                    self.scratch.ensure_mm_embeds_buf(&self.backend, total_mm_bytes)?
+                };
+                let mut dst_off = 0usize;
+                for src in &plan.slot_sources {
+                    let (arc_dev, bytes) = match *src {
+                        VisionSlotSource::CacheHit(i) => &hit_devs[i],
+                        VisionSlotSource::EncodedMiss(i) => &miss_devs[i],
+                    };
+                    self.mem_ops.memcpy_dtod_async(
+                        dst_base + dst_off as u64,
+                        arc_dev.device_ptr(),
+                        *bytes,
+                        stream,
+                    )?;
+                    dst_off += *bytes;
+                    guards.push(Arc::clone(arc_dev));
+                }
+                if dst_off != total_mm_bytes {
+                    bail!("vision encoder assembled {dst_off} bytes, expected {total_mm_bytes}");
+                }
+                dst_base
+            };
+            let mut mm_slots_all = Vec::with_capacity(input.prompt_tokens.len());
+            let mut cursor = 0i32;
+            for &tok in &input.prompt_tokens {
+                if tok == IMAGE_PAD_ID {
+                    mm_slots_all.push(cursor);
+                    cursor += 1;
+                } else {
+                    mm_slots_all.push(-1);
+                }
+            }
+            if cursor as usize != expected_mm {
+                bail!(
+                    "prompt has {cursor} <|image_pad|> tokens, but vision encoder produced {expected_mm} tokens"
+                );
+            }
+            Ok((mm_embeds_ptr, mm_slots_all, guards, t_vis.elapsed().as_micros() as u64))
         }
 
         /// End-of-turn readback, after the last token reached the client: the whole 96 KiB stamp
@@ -34272,11 +35100,38 @@ mod cuda_engine {
             let now_inst = Instant::now();
             let static_prefix_policy = super::resolve_static_prefix_policy(ext);
 
-            // First chunk initializes single-stream state (including L1 / L2 / static system prefix restore).
+            // First chunk initializes single-stream state (including ViT vision embeddings + L1 / L2 / static system prefix restore).
             if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
                 self.bg_prefill = None;
                 let t_start = now_inst;
                 let mut prefill_breakdown = PrefillBreakdown::default();
+                let vision_policy = VisionCachePolicy::for_request(ext);
+                let vision_claim = vision_policy.fenced_device_claim(&self.run_fence, t_start);
+                self.release_stale_device_images();
+                let vision_keys = request_vision_keys(input, ext, &vision_policy);
+                let mut mm_embeds_ptr = 0u64;
+                let mut mm_slots_all: Vec<i32> = Vec::new();
+                let mut mm_pinned_guards: Vec<Arc<DeviceBuffer>> = Vec::new();
+                let mut vision_cache_hits = 0usize;
+                if !input.images.is_empty() {
+                    let _ = self.inject_l3_vision_embeddings(
+                        input,
+                        ext,
+                        (&vision_policy, &vision_keys, vision_claim.as_ref()),
+                    )?;
+                    vision_cache_hits = input
+                        .images
+                        .iter()
+                        .zip(&vision_keys)
+                        .filter(|(img, key)| self.vision_cache.contains(key, img.grid_thw, t_start))
+                        .count();
+                    let (ptr, slots_vec, guards, vis_us) =
+                        self.prepare_prompt_vision_embeddings(input, ext, &vision_keys, true)?;
+                    mm_embeds_ptr = ptr;
+                    mm_slots_all = slots_vec;
+                    mm_pinned_guards = guards;
+                    prefill_breakdown.vision_us = vis_us;
+                }
                 let mtp_active = self.mtp.is_some() && self.config.mtp_steps > 0;
                 let ple_active = self.ple_layer1.is_some();
                 let compat_ctx = SnapshotCompatCtx {
@@ -34284,7 +35139,7 @@ mod cuda_engine {
                     kv_dtype: self.kv_cache_dtype,
                     mtp_active,
                     ple_active,
-                    mm_slots: &[],
+                    mm_slots: &mm_slots_all,
                     pos_t: &input.pos_t,
                     pos_h: &input.pos_h,
                     pos_w: &input.pos_w,
@@ -34446,6 +35301,12 @@ mod cuda_engine {
                     checkpoint_split,
                     req_seed,
                     gpu_rng_step: 0,
+                    mm_embeds_ptr,
+                    mm_slots_all,
+                    _mm_pinned_guards: mm_pinned_guards,
+                    vision_policy,
+                    vision_keys,
+                    vision_cache_hits,
                 });
             }
 
@@ -34499,13 +35360,14 @@ mod cuda_engine {
             }
             {
                 let _nvtx = crate::nvtx::range(c"prefill_chunk");
+                let chunk_mm_slots = (!cur.mm_slots_all.is_empty()).then(|| &cur.mm_slots_all[cur.start..end]);
                 self.dispatch_40_layers(&ForwardStep {
                     tokens: &input.prompt_tokens[cur.start..end],
                     pos_t: &input.pos_t[cur.start..end],
                     pos_h: &input.pos_h[cur.start..end],
                     pos_w: &input.pos_w[cur.start..end],
-                    mm_embeds_ptr: 0,
-                    mm_slots: None,
+                    mm_embeds_ptr: cur.mm_embeds_ptr,
+                    mm_slots: chunk_mm_slots,
                     engram_history: &input.prompt_tokens[..end],
                     engram_prefix_len: cur.start,
                     start_pos: cur.start as i32,
@@ -34579,15 +35441,29 @@ mod cuda_engine {
                             _ => false,
                         }
                     });
-                    let gram = crate::json_grammar::JsonGrammarState::new(
-                        (**schema).clone(),
+                    let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
+                    let gram = self.new_grammar_state(
+                        schema,
                         start_in_think,
-                        self.tokenizer.think_close_id(),
+                        ext.tenant.as_deref(),
+                        zdr,
                     );
                     super::mask_host_logits(&gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
                 }
                 sampler.sample(&self.host_logits[..VOCAB_SIZE], &input.sampling, &[])
             };
+            if !input.images.is_empty() {
+                if let Err(err) = self.store_new_vision_embeddings(
+                    input,
+                    ext,
+                    &cur.vision_policy,
+                    &cur.vision_keys,
+                ) {
+                    warn!(error = %err, "chunked multimodal async vision L3 write-through failed");
+                }
+                self.vision_cache.drop_unclaimed();
+                self.release_stale_device_images();
+            }
             let drain_us = t_tok0.elapsed().as_micros() as u64;
             let last_chunk_gpu_us = match (ev_chunk_start, ev_chunk_end) {
                 (Some(s), Some(e)) => self.mem_ops.event_elapsed_us(s, e),
@@ -34621,6 +35497,7 @@ mod cuda_engine {
                 ttft_ms,
                 state_restore_ms: cur.state_restore_ms,
                 prefix_reused_tokens: cur.prefix_reused_tokens,
+                vision_cache_hits: cur.vision_cache_hits,
                 session_cache_reused_tokens: cur.session_cache_reused_tokens,
                 decode_stats,
                 ..GenerateSummary::default()
@@ -37388,6 +38265,379 @@ mod cuda_engine {
                 self.ingest_concurrent_ring_rows(pool, rows)?;
             }
 
+            // 6. Sample all `C` decode rows via batched V31 masked / fused top-32 / full logits.
+            self.sample_concurrent_decode_rows(pool, rows, samplers, slot_grammars, final_x_fp16)
+        }
+
+        /// Unified ragged mixed prefill + decode forward pass: runs `[C decode rows | P prefill rows]`
+        /// through ONE 40-layer pass, sharing all 35B dense/MoE weights while dispatching multi-slot
+        /// paged decode ops for rows `0..C` and single-stream prefill ops for rows `C..C+P`.
+        /// Returns `None` on chunk 0 (not yet initialized), the final chunk, or checkpoint split
+        /// boundaries so standalone `step_bg_prefill_chunk` handles state handoff cleanly.
+        fn step_mixed_prefill_decode_cuda(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            bg: MixedPrefillArgs,
+            input: &GenerateInput,
+            decode_rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+        ) -> Option<Result<(Vec<i32>, BgPrefillStep)>> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            let c = decode_rows.len();
+            if c == 0
+                || c > MAX_CONCURRENT_SLOTS
+                || self.kv_cache_dtype != KvCacheDType::FP8E4M3
+                || self.kernels.gdn_decode_multi_slot_v13_sm120.is_none()
+                || self.kernels.full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120.is_none()
+                || self.kernels.full_attn_paged_fp8_decode_multi_slot_v13_sm120.is_none()
+            {
+                return None;
+            }
+            let cur_ref = self.bg_prefill.as_ref()?;
+            if cur_ref.slot != bg.slot || cur_ref.start != bg.cursor || cur_ref.start == 0 {
+                return None;
+            }
+            let max_p = self.max_prefill_chunk.saturating_sub(c);
+            let p = bg.chunk_limit.min(max_p);
+            if p == 0 {
+                return None;
+            }
+            let end = (cur_ref.start + p)
+                .min(cur_ref.prompt_len)
+                .min(cur_ref.checkpoint_split.unwrap_or(usize::MAX))
+                .min(cur_ref.static_prefix_split.unwrap_or(usize::MAX));
+            // Keep the final chunk and split checkpoints on `step_bg_prefill_chunk` so tok0 /
+            // `copy_prefill_state_to_slot` / snapshot saving stay in one single path.
+            if end <= cur_ref.start
+                || end == cur_ref.prompt_len
+                || cur_ref.checkpoint_split == Some(end)
+                || cur_ref.static_prefix_split == Some(end)
+            {
+                return None;
+            }
+            let p_rows = end - cur_ref.start;
+            let total_b = c + p_rows;
+            if total_b > self.scratch.max_b {
+                return None;
+            }
+
+            let res: Result<(Vec<i32>, BgPrefillStep)> = (|| {
+                let mut cur = self
+                    .bg_prefill
+                    .take()
+                    .ok_or_else(|| anyhow!("missing background prefill cursor"))?;
+                let stream = self.backend.raw_stream();
+                let t_mixed = Instant::now();
+                self.release_single_stream_l2_persist();
+                self.stage_concurrent_slot_tables(pool, decode_rows)?;
+
+                // Stage combined tokens, 3D mRoPE positions, and paged decode seq_lens.
+                let mut toks = Vec::with_capacity(total_b);
+                let mut pt = Vec::with_capacity(total_b);
+                let mut ph = Vec::with_capacity(total_b);
+                let mut pw = Vec::with_capacity(total_b);
+                let mut seq_lens = Vec::with_capacity(c);
+                for r in decode_rows {
+                    toks.push(r.token);
+                    pt.push(r.rope_pos);
+                    ph.push(r.rope_pos);
+                    pw.push(r.rope_pos);
+                    seq_lens.push(r.kv_len as i32);
+                }
+                toks.extend_from_slice(&input.prompt_tokens[cur.start..end]);
+                pt.extend_from_slice(&input.pos_t[cur.start..end]);
+                ph.extend_from_slice(&input.pos_h[cur.start..end]);
+                pw.extend_from_slice(&input.pos_w[cur.start..end]);
+
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.token_ids.device_ptr(),
+                    i32_slice_as_bytes(&toks),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_t.device_ptr(),
+                    i32_slice_as_bytes(&pt),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_h.device_ptr(),
+                    i32_slice_as_bytes(&ph),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_w.device_ptr(),
+                    i32_slice_as_bytes(&pw),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    pool.seq_lens.device_ptr(),
+                    i32_slice_as_bytes(&seq_lens),
+                    stream,
+                )?;
+
+                let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                let ple_states: Vec<u64> = if ple_active {
+                    decode_rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect()
+                } else {
+                    Vec::new()
+                };
+                if ple_active {
+                    let mut histories: Vec<&[i32]> = Vec::with_capacity(total_b);
+                    for r in decode_rows {
+                        histories.push(r.history);
+                    }
+                    for t in 0..p_rows {
+                        histories.push(&input.prompt_tokens[..cur.start + t + 1]);
+                    }
+                    if let Some(ref rt) = self.ssd_engram {
+                        let (prefetch, _) = self.engram_lookup_io(histories.len());
+                        prefetch_engram_rows(rt, prefetch, &histories);
+                    }
+                    self.upload_engram_rows(&histories)?;
+                    if self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some() {
+                        let ple_bytes: Vec<u8> =
+                            ple_states.iter().flat_map(|p| p.to_le_bytes()).collect();
+                        self.mem_ops.memcpy_htod_async(
+                            pool.ple_conv_ptrs.device_ptr(),
+                            &ple_bytes,
+                            stream,
+                        )?;
+                    }
+                }
+
+                // 1. Unified embedding over all `B = C + P` rows (multimodal-safe!).
+                let mut p_emb = self.embed_tokens.device_ptr();
+                let mut p_tok = self.scratch.token_ids.device_ptr();
+                let mut p_hc = self.scratch.hc_streams.device_ptr();
+                let mut b_arg = total_b as i32;
+                if !cur.mm_slots_all.is_empty() && cur.mm_embeds_ptr != 0 {
+                    let mut mm_slots = Vec::with_capacity(total_b);
+                    mm_slots.resize(c, -1i32);
+                    mm_slots.extend_from_slice(&cur.mm_slots_all[cur.start..end]);
+                    self.mem_ops.memcpy_htod_async(
+                        self.scratch.mm_slot_for_tok.device_ptr(),
+                        i32_slice_as_bytes(&mm_slots),
+                        stream,
+                    )?;
+                    let mut p_mm = cur.mm_embeds_ptr;
+                    let mut p_slot = self.scratch.mm_slot_for_tok.device_ptr();
+                    // SAFETY: Kernel arguments match `embed_tokens_with_mm_to_hc4`.
+                    unsafe {
+                        let mut args: [*mut c_void; 6] = [
+                            (&mut p_emb as *mut u64).cast(),
+                            (&mut p_tok as *mut u64).cast(),
+                            (&mut p_mm as *mut u64).cast(),
+                            (&mut p_slot as *mut u64).cast(),
+                            (&mut p_hc as *mut u64).cast(),
+                            (&mut b_arg as *mut i32).cast(),
+                        ];
+                        self.kernels.embed_tokens_with_mm_to_hc4.launch(
+                            (total_b as u32, 8, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut args,
+                        )?;
+                    }
+                } else {
+                    // SAFETY: Kernel arguments match `embed_tokens_to_hc4`.
+                    unsafe {
+                        let mut args: [*mut c_void; 4] = [
+                            (&mut p_emb as *mut u64).cast(),
+                            (&mut p_tok as *mut u64).cast(),
+                            (&mut p_hc as *mut u64).cast(),
+                            (&mut b_arg as *mut i32).cast(),
+                        ];
+                        self.kernels.embed_tokens_to_hc4.launch(
+                            (total_b as u32, 8, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut args,
+                        )?;
+                    }
+                }
+
+                // 2. Unified 40-layer forward over `B = C + P` rows.
+                let mut hc_state = HcPingPongState::primary();
+                let mut full_idx = 0usize;
+                let mut lin_idx = 0usize;
+                let base_ctx = self.dense_ctx();
+                for l in 0..self.layers.len() {
+                    if l == 1
+                        && ple_active
+                        && let Some(ref ple) = self.ple_layer1
+                    {
+                        launch_ple_projections(&base_ctx, ple, &self.scratch, total_b as i32)?;
+                        if let Some(ref ms_ple) =
+                            self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120
+                        {
+                            let mut p_hc_p = self.scratch.hc_streams.device_ptr();
+                            let mut p_k_p = self.scratch.qkv_buf.device_ptr();
+                            let mut p_v_p = self.scratch.block_out.device_ptr();
+                            let mut p_nq = ple.norm_query.device_ptr();
+                            let mut p_nk = ple.norm_key.device_ptr();
+                            let mut p_nc = ple.norm_conv.device_ptr();
+                            let mut p_cw = ple.conv1d.device_ptr();
+                            let mut p_cs_tbl = pool.ple_conv_ptrs.device_ptr();
+                            let mut eps = 1e-6f32;
+                            let mut c_arg = c as i32;
+                            // SAFETY: Kernel arguments match `fused_ple_engram_layer1_multi_slot_v14_sm120`.
+                            unsafe {
+                                let mut args: [*mut c_void; 10] = [
+                                    (&mut p_hc_p as *mut u64).cast(),
+                                    (&mut p_k_p as *mut u64).cast(),
+                                    (&mut p_v_p as *mut u64).cast(),
+                                    (&mut p_nq as *mut u64).cast(),
+                                    (&mut p_nk as *mut u64).cast(),
+                                    (&mut p_nc as *mut u64).cast(),
+                                    (&mut p_cw as *mut u64).cast(),
+                                    (&mut p_cs_tbl as *mut u64).cast(),
+                                    (&mut eps as *mut f32).cast(),
+                                    (&mut c_arg as *mut i32).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    ms_ple,
+                                    (4, c as u32, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    self.use_pdl,
+                                    &mut args,
+                                )?;
+                            }
+                        } else {
+                            for (i, &ple_ptr) in ple_states.iter().enumerate() {
+                                let mut p_hc_i = self.scratch.hc_streams.device_ptr()
+                                    + (i * HC_STREAM_BYTES) as u64;
+                                let mut p_k_i =
+                                    self.scratch.qkv_buf.device_ptr() + (i * 8192 * 4) as u64;
+                                let mut p_v_i =
+                                    self.scratch.block_out.device_ptr() + (i * HIDDEN_SIZE * 4) as u64;
+                                let mut p_nq = ple.norm_query.device_ptr();
+                                let mut p_nk = ple.norm_key.device_ptr();
+                                let mut p_nc = ple.norm_conv.device_ptr();
+                                let mut p_cw = ple.conv1d.device_ptr();
+                                let mut p_cs = ple_ptr;
+                                let mut eps = 1e-6f32;
+                                let mut one = 1i32;
+                                // SAFETY: Kernel arguments match `fused_ple_engram_layer1_exact_4x2048`.
+                                unsafe {
+                                    let mut args: [*mut c_void; 10] = [
+                                        (&mut p_hc_i as *mut u64).cast(),
+                                        (&mut p_k_i as *mut u64).cast(),
+                                        (&mut p_v_i as *mut u64).cast(),
+                                        (&mut p_nq as *mut u64).cast(),
+                                        (&mut p_nk as *mut u64).cast(),
+                                        (&mut p_nc as *mut u64).cast(),
+                                        (&mut p_cw as *mut u64).cast(),
+                                        (&mut p_cs as *mut u64).cast(),
+                                        (&mut eps as *mut f32).cast(),
+                                        (&mut one as *mut i32).cast(),
+                                    ];
+                                    self.kernels.fused_ple_engram_layer1_exact_4x2048.launch(
+                                        (4, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        stream,
+                                        &mut args,
+                                    )?;
+                                }
+                            }
+                        }
+                        dispatch_ple_engram_conv_offset(
+                            &base_ctx,
+                            ple,
+                            &self.scratch,
+                            c,
+                            p_rows as i32,
+                        )?;
+                    }
+                    let multi = match &self.layers[l].attn {
+                        AttnGpu::Linear(_) => {
+                            let off = (lin_idx * MAX_CONCURRENT_SLOTS * 8) as u64;
+                            lin_idx += 1;
+                            MultiSlotLayer::MixedGdn {
+                                decode_c: c as i32,
+                                ssm_ptr_table: pool.ssm_ptr_tables.device_ptr() + off,
+                                conv_ptr_table: pool.conv_ptr_tables.device_ptr() + off,
+                                conv_tickets: pool.conv_tickets.device_ptr(),
+                            }
+                        }
+                        AttnGpu::Full(_) => {
+                            let kv = &pool.kv_layers[full_idx];
+                            full_idx += 1;
+                            MultiSlotLayer::MixedAttn {
+                                decode_c: c as i32,
+                                k_pages: kv.k_pages.device_ptr(),
+                                k_scales: kv.k_scales.device_ptr(),
+                                v_pages: kv.v_pages.device_ptr(),
+                                v_scales: kv.v_scales.device_ptr(),
+                                page_tables: pool.page_tables.device_ptr(),
+                                seq_lens: pool.seq_lens.device_ptr(),
+                                max_pages_per_seq: pool.max_pages_per_seq as i32,
+                            }
+                        }
+                    };
+                    let next_hc = if l == 0 && ple_active {
+                        None
+                    } else if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else {
+                        None
+                    };
+                    let ctx = DenseCtx {
+                        multi_slot: Some(multi),
+                        ..base_ctx
+                    };
+                    dispatch_layer(
+                        &ctx,
+                        &self.layers[l],
+                        next_hc,
+                        &self.scratch,
+                        (total_b as i32, cur.start as i32),
+                        None,
+                        &mut hc_state,
+                    )?;
+                }
+
+                // 3. Final HC mix for ONLY the `C` decode rows (`0..C`), then DFlash2 tap ingest
+                //    for both decode rings (rows `0..C`) and prefill ring (rows `C..C+P`).
+                let final_x_fp16 =
+                    launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c as i32, &mut hc_state)?;
+                self.ingest_concurrent_ring_rows(pool, decode_rows)?;
+                if cur.need_dflash2_prefill {
+                    self.dflash2_ingest_forward_at_tap_row(cur.start, p_rows, cur.prompt_len, c)?;
+                }
+                let decode_toks = self.sample_concurrent_decode_rows(
+                    pool,
+                    decode_rows,
+                    samplers,
+                    slot_grammars,
+                    final_x_fp16,
+                )?;
+
+                cur.t_prefill_us += t_mixed.elapsed().as_micros() as u64;
+                cur.start = end;
+                self.cur_pos = end as i32;
+                self.next_rope_pos = cur.next_rope_pos;
+                self.bg_prefill = Some(cur);
+                Ok((decode_toks, BgPrefillStep::InProgress { next_cursor: end }))
+            })();
+            Some(res)
+        }
+
+        fn sample_concurrent_decode_rows(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+            final_x_fp16: Option<u64>,
+        ) -> Result<Vec<i32>> {
+            let c = rows.len();
+            let stream = self.backend.raw_stream();
             // 6. Fused NVFP4 lm_head top-32 per <= 16-row sweep (eager: the sweeps reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
             // (pinned `[n, 32]` readback instead of every raw partial), then sampled per slot on the host.
@@ -41082,7 +42332,10 @@ mod cuda_engine {
             }
             let layer_prof = prefill_prof.as_ref().map(|p| &p.layers);
 
-            // 2. Layer 0 runs on GPU while CPU reads prefetched NVMe Engram rows for Layer 1!
+            // 2. + 3. Piecewise prefill CUDA graphs for fixed chunk buckets (`128 / 256 / 512 / 1024`):
+            // captures Layer 0 and every inter-attention segment (post-attn + 3 linear GDN layers +
+            // next pre-attn) while executing only the dynamic-`start_pos` full-attention cores and
+            // host Engram upload eagerly.
             let mut hc_state = HcPingPongState::primary();
             let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
             // Fuse Layer 39 exit into `final_hc` ONLY when `final_hc` runs with the same batch `b`
@@ -41093,73 +42346,419 @@ mod cuda_engine {
                     step.lm_head_mode,
                     LmHeadMode::LastToken | LmHeadMode::LastTokenGpuTopK { .. }
                 ) && b == 1);
-            let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
             let layer0_next_hc = if ple_active {
                 None
             } else {
                 Some(&self.layers[1].attn_hc)
             };
-            dispatch_layer(
-                &ctx,
-                &self.layers[0],
-                layer0_next_hc,
-                &self.scratch,
-                (b_i32, step.start_pos),
-                self.linear_ckpt_ctx(0, self.active_ssm_bank, record_ckpts),
-                &mut hc_state,
-            )?;
+            let piecewise_key = piecewise_prefill_graph_bucket(b)
+                .filter(|_| {
+                    self.use_cuda_graphs
+                        && step.mm_slots.is_none()
+                        && qsa_sparse.is_none()
+                        && !record_ckpts
+                        && prefill_prof.is_none()
+                })
+                .map(|bucket| (bucket, ple_active, fuse_into_final_hc));
 
-            // Overlap SSD Engram lookup + HtoD upload right before Layer 1.
-            if let Some(p) = &prefill_prof {
-                p.edges.record(PREFILL_EV_BEFORE_PLE, stream)?;
-            }
-            if self.ssd_engram.is_some() && self.ple_layer1.is_some() {
-                debug_assert!(!hc_state.next_norm_down_done);
-                self.upload_engram_rows(&engram_histories)?;
-                if let Some(ref ple) = self.ple_layer1 {
-                    let ctx = self.dense_ctx();
-                    dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
+            if let Some(pkey) = piecewise_key
+                && self.prefill_graphs.contains_key(&pkey)
+            {
+                // Replay captured piecewise prefill graph: 11 graph launches + 10 eager attn cores.
+                {
+                    let pg = self.prefill_graphs.get(&pkey).expect("checked");
+                    pg.layer0.launch_on(&self.backend)?;
+                    hc_state = pg.hc_after_l0;
                 }
-            }
-            if let Some(p) = &prefill_prof {
-                p.edges.record(PREFILL_EV_AFTER_PLE, stream)?;
-            }
-
-            // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
-            let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
-            let mut full_idx = 0usize;
-            for l in 1..self.layers.len() {
-                let next_hc = if l + 1 < self.layers.len() {
-                    Some(&self.layers[l + 1].attn_hc)
-                } else if fuse_into_final_hc {
-                    Some(&self.final_hc)
-                } else {
-                    None
-                };
-                let qsa_ctx;
-                let layer_ctx = match (&self.layers[l].attn, qsa_sparse, self.wave3c.qsa.as_ref()) {
-                    (AttnGpu::Full(_), Some(sparse), Some(qsa)) => {
-                        qsa_ctx = DenseCtx {
-                            qsa: Some(qsa.layer_ctx(full_idx, sparse)),
-                            layer_prof,
-                            ..self.dense_ctx()
-                        };
-                        &qsa_ctx
+                if ple_active {
+                    self.upload_engram_rows(&engram_histories)?;
+                    if let Some(ref ple) = self.ple_layer1 {
+                        let ctx = self.dense_ctx();
+                        dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
                     }
-                    _ => &ctx,
-                };
-                if matches!(self.layers[l].attn, AttnGpu::Full(_)) {
-                    full_idx += 1;
                 }
+                let mut piece_idx = 0usize;
+                for l in 1..self.layers.len() {
+                    if let AttnGpu::Full(ref fa) = self.layers[l].attn {
+                        {
+                            let pg = self.prefill_graphs.get(&pkey).expect("checked");
+                            let (ref g, next_hc_state) = pg.pieces[piece_idx];
+                            g.launch_on(&self.backend)?;
+                            hc_state = next_hc_state;
+                        }
+                        piece_idx += 1;
+                        let ctx = self.dense_ctx();
+                        dispatch_full_attn_core(
+                            &ctx,
+                            fa,
+                            &self.scratch,
+                            (
+                                self.scratch.pos_t.device_ptr(),
+                                self.scratch.pos_h.device_ptr(),
+                                self.scratch.pos_w.device_ptr(),
+                            ),
+                            0,
+                            b_i32,
+                            step.start_pos,
+                        )?;
+                    }
+                }
+                if let Some((ref g, next_hc_state)) = self
+                    .prefill_graphs
+                    .get(&pkey)
+                    .and_then(|pg| pg.final_post.as_ref())
+                {
+                    g.launch_on(&self.backend)?;
+                    hc_state = *next_hc_state;
+                }
+            } else if let Some(pkey) = piecewise_key
+                && self.prefill_graph_warmed.contains(&pkey)
+                && self.prefill_graph_failures.can_attempt(&pkey)
+            {
+                // 2nd call for this bucket: capture piecewise prefill graphs cleanly.
+                let mut capture_ok = true;
+                let mut cap_l0: Option<CapturedGraph> = None;
+                let mut hc_after_l0 = hc_state;
+                let l0_res = match self.backend.begin_graph_capture() {
+                    Ok(()) => {
+                        let ctx = self.dense_ctx();
+                        dispatch_layer(
+                            &ctx,
+                            &self.layers[0],
+                            layer0_next_hc,
+                            &self.scratch,
+                            (b_i32, step.start_pos),
+                            None,
+                            &mut hc_state,
+                        )
+                    }
+                    Err(err) => Err(err),
+                };
+                match (l0_res, self.backend.end_graph_capture()) {
+                    (Ok(()), Ok(g)) => {
+                        g.launch_on(&self.backend)?;
+                        hc_after_l0 = hc_state;
+                        cap_l0 = Some(g);
+                    }
+                    (r, g) => {
+                        capture_ok = false;
+                        warn!(
+                            b,
+                            capture = ?r.err(),
+                            instantiate = ?g.err(),
+                            "piecewise prefill Layer 0 graph capture failed; running eager"
+                        );
+                        let ctx = self.dense_ctx();
+                        dispatch_layer(
+                            &ctx,
+                            &self.layers[0],
+                            layer0_next_hc,
+                            &self.scratch,
+                            (b_i32, step.start_pos),
+                            None,
+                            &mut hc_state,
+                        )?;
+                    }
+                }
+                if ple_active {
+                    self.upload_engram_rows(&engram_histories)?;
+                    if let Some(ref ple) = self.ple_layer1 {
+                        let ctx = self.dense_ctx();
+                        dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
+                    }
+                }
+                let mut pieces: Vec<(CapturedGraph, HcPingPongState)> = Vec::new();
+                let mut final_post: Option<(CapturedGraph, HcPingPongState)> = None;
+                let mut prev_full: Option<usize> = None;
+                let mut seg_start = 1usize;
+                for l in 1..self.layers.len() {
+                    if let AttnGpu::Full(ref fa) = self.layers[l].attn {
+                        if capture_ok {
+                            let seg_hc_in = hc_state;
+                            let seg_res = match self.backend.begin_graph_capture() {
+                                Ok(()) => {
+                                    let ctx = self.dense_ctx();
+                                    let mut r = Ok(());
+                                    if let Some(pf) = prev_full {
+                                        let pf_next = Some(&self.layers[pf + 1].attn_hc);
+                                        r = dispatch_full_layer_post_attn(
+                                            &ctx,
+                                            &self.layers[pf],
+                                            pf_next,
+                                            &self.scratch,
+                                            None,
+                                            b_i32,
+                                            &mut hc_state,
+                                        );
+                                    }
+                                    if r.is_ok() {
+                                        for ml in seg_start..l {
+                                            let next_hc = Some(&self.layers[ml + 1].attn_hc);
+                                            r = dispatch_layer(
+                                                &ctx,
+                                                &self.layers[ml],
+                                                next_hc,
+                                                &self.scratch,
+                                                (b_i32, 0),
+                                                None,
+                                                &mut hc_state,
+                                            );
+                                            if r.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if r.is_ok() {
+                                        r = dispatch_full_layer_pre_attn(
+                                            &ctx,
+                                            &self.layers[l],
+                                            &self.scratch,
+                                            b_i32,
+                                            &mut hc_state,
+                                        );
+                                    }
+                                    r
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match (seg_res, self.backend.end_graph_capture()) {
+                                (Ok(()), Ok(g)) => {
+                                    g.launch_on(&self.backend)?;
+                                    pieces.push((g, hc_state));
+                                }
+                                _ => {
+                                    capture_ok = false;
+                                    hc_state = seg_hc_in;
+                                    let ctx = self.dense_ctx();
+                                    if let Some(pf) = prev_full {
+                                        let pf_next = Some(&self.layers[pf + 1].attn_hc);
+                                        dispatch_full_layer_post_attn(
+                                            &ctx,
+                                            &self.layers[pf],
+                                            pf_next,
+                                            &self.scratch,
+                                            None,
+                                            b_i32,
+                                            &mut hc_state,
+                                        )?;
+                                    }
+                                    for ml in seg_start..l {
+                                        let next_hc = Some(&self.layers[ml + 1].attn_hc);
+                                        dispatch_layer(
+                                            &ctx,
+                                            &self.layers[ml],
+                                            next_hc,
+                                            &self.scratch,
+                                            (b_i32, step.start_pos),
+                                            None,
+                                            &mut hc_state,
+                                        )?;
+                                    }
+                                    dispatch_full_layer_pre_attn(
+                                        &ctx,
+                                        &self.layers[l],
+                                        &self.scratch,
+                                        b_i32,
+                                        &mut hc_state,
+                                    )?;
+                                }
+                            }
+                        } else {
+                            let ctx = self.dense_ctx();
+                            if let Some(pf) = prev_full {
+                                let pf_next = Some(&self.layers[pf + 1].attn_hc);
+                                dispatch_full_layer_post_attn(
+                                    &ctx,
+                                    &self.layers[pf],
+                                    pf_next,
+                                    &self.scratch,
+                                    None,
+                                    b_i32,
+                                    &mut hc_state,
+                                )?;
+                            }
+                            for ml in seg_start..l {
+                                let next_hc = Some(&self.layers[ml + 1].attn_hc);
+                                dispatch_layer(
+                                    &ctx,
+                                    &self.layers[ml],
+                                    next_hc,
+                                    &self.scratch,
+                                    (b_i32, step.start_pos),
+                                    None,
+                                    &mut hc_state,
+                                )?;
+                            }
+                            dispatch_full_layer_pre_attn(
+                                &ctx,
+                                &self.layers[l],
+                                &self.scratch,
+                                b_i32,
+                                &mut hc_state,
+                            )?;
+                        }
+                        let ctx = self.dense_ctx();
+                        dispatch_full_attn_core(
+                            &ctx,
+                            fa,
+                            &self.scratch,
+                            (
+                                self.scratch.pos_t.device_ptr(),
+                                self.scratch.pos_h.device_ptr(),
+                                self.scratch.pos_w.device_ptr(),
+                            ),
+                            0,
+                            b_i32,
+                            step.start_pos,
+                        )?;
+                        prev_full = Some(l);
+                        seg_start = l + 1;
+                    }
+                }
+                // Trailing post-attn + any trailing linear layers after the final full-attention layer.
+                if prev_full.is_some() || seg_start < self.layers.len() {
+                    let tail_hc_in = hc_state;
+                    let run_tail = |engine: &Self, hc: &mut HcPingPongState| -> Result<()> {
+                        let ctx = engine.dense_ctx();
+                        if let Some(pf) = prev_full {
+                            let pf_next = if pf + 1 < engine.layers.len() {
+                                Some(&engine.layers[pf + 1].attn_hc)
+                            } else if fuse_into_final_hc {
+                                Some(&engine.final_hc)
+                            } else {
+                                None
+                            };
+                            dispatch_full_layer_post_attn(
+                                &ctx,
+                                &engine.layers[pf],
+                                pf_next,
+                                &engine.scratch,
+                                None,
+                                b_i32,
+                                hc,
+                            )?;
+                        }
+                        for ml in seg_start..engine.layers.len() {
+                            let next_hc = if ml + 1 < engine.layers.len() {
+                                Some(&engine.layers[ml + 1].attn_hc)
+                            } else if fuse_into_final_hc {
+                                Some(&engine.final_hc)
+                            } else {
+                                None
+                            };
+                            dispatch_layer(
+                                &ctx,
+                                &engine.layers[ml],
+                                next_hc,
+                                &engine.scratch,
+                                (b_i32, 0),
+                                None,
+                                hc,
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    if capture_ok {
+                        let tail_res = match self.backend.begin_graph_capture() {
+                            Ok(()) => run_tail(self, &mut hc_state),
+                            Err(err) => Err(err),
+                        };
+                        match (tail_res, self.backend.end_graph_capture()) {
+                            (Ok(()), Ok(g)) => {
+                                g.launch_on(&self.backend)?;
+                                final_post = Some((g, hc_state));
+                            }
+                            _ => {
+                                capture_ok = false;
+                                hc_state = tail_hc_in;
+                                run_tail(self, &mut hc_state)?;
+                            }
+                        }
+                    } else {
+                        run_tail(self, &mut hc_state)?;
+                    }
+                }
+                if capture_ok && let Some(layer0) = cap_l0 {
+                    self.prefill_graphs.insert(
+                        pkey,
+                        PiecewisePrefillGraph {
+                            layer0,
+                            hc_after_l0,
+                            pieces,
+                            final_post,
+                        },
+                    );
+                } else {
+                    self.prefill_graph_failures.record_failure(pkey);
+                }
+            } else {
+                // Eager path (also warms cuBLASLt plans on the 1st call for a piecewise bucket).
+                if let Some(pkey) = piecewise_key {
+                    self.prefill_graph_warmed.insert(pkey);
+                }
+                let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
                 dispatch_layer(
-                    layer_ctx,
-                    &self.layers[l],
-                    next_hc,
+                    &ctx,
+                    &self.layers[0],
+                    layer0_next_hc,
                     &self.scratch,
                     (b_i32, step.start_pos),
-                    self.linear_ckpt_ctx(l, self.active_ssm_bank, record_ckpts),
+                    self.linear_ckpt_ctx(0, self.active_ssm_bank, record_ckpts),
                     &mut hc_state,
                 )?;
+
+                // Overlap SSD Engram lookup + HtoD upload right before Layer 1.
+                if let Some(p) = &prefill_prof {
+                    p.edges.record(PREFILL_EV_BEFORE_PLE, stream)?;
+                }
+                if self.ssd_engram.is_some() && self.ple_layer1.is_some() {
+                    debug_assert!(!hc_state.next_norm_down_done);
+                    self.upload_engram_rows(&engram_histories)?;
+                    if let Some(ref ple) = self.ple_layer1 {
+                        let ctx = self.dense_ctx();
+                        dispatch_ple_engram_layer1(&ctx, ple, &self.scratch, b_i32)?;
+                    }
+                }
+                if let Some(p) = &prefill_prof {
+                    p.edges.record(PREFILL_EV_AFTER_PLE, stream)?;
+                }
+
+                // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
+                let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
+                let mut full_idx = 0usize;
+                for l in 1..self.layers.len() {
+                    let next_hc = if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else if fuse_into_final_hc {
+                        Some(&self.final_hc)
+                    } else {
+                        None
+                    };
+                    let qsa_ctx;
+                    let layer_ctx = match (&self.layers[l].attn, qsa_sparse, self.wave3c.qsa.as_ref()) {
+                        (AttnGpu::Full(_), Some(sparse), Some(qsa)) => {
+                            qsa_ctx = DenseCtx {
+                                qsa: Some(qsa.layer_ctx(full_idx, sparse)),
+                                layer_prof,
+                                ..self.dense_ctx()
+                            };
+                            &qsa_ctx
+                        }
+                        _ => &ctx,
+                    };
+                    if matches!(self.layers[l].attn, AttnGpu::Full(_)) {
+                        full_idx += 1;
+                    }
+                    dispatch_layer(
+                        layer_ctx,
+                        &self.layers[l],
+                        next_hc,
+                        &self.scratch,
+                        (b_i32, step.start_pos),
+                        self.linear_ckpt_ctx(l, self.active_ssm_bank, record_ckpts),
+                        &mut hc_state,
+                    )?;
+                }
             }
             if let Some(p) = &prefill_prof {
                 p.edges.record(PREFILL_EV_AFTER_LAYERS, stream)?;
@@ -46560,20 +48159,31 @@ mod cuda_engine {
             count: usize,
             seq_end: usize,
         ) -> Result<()> {
+            self.dflash2_ingest_forward_at_tap_row(start_pos, count, seq_end, 0)
+        }
+
+        fn dflash2_ingest_forward_at_tap_row(
+            &mut self,
+            start_pos: usize,
+            count: usize,
+            seq_end: usize,
+            tap_base_row: usize,
+        ) -> Result<()> {
             let _nvtx = crate::nvtx::range(c"ring_ingest");
             let Some(range) = dflash2_ingest_range(start_pos, count, seq_end, DFLASH2_SLIDING_WINDOW)
             else {
                 return Ok(());
             };
+            let tap_row_offset = range.row_offset + tap_base_row;
             let ctx_start_ptr = match self.dflash2_engine_launch() {
                 Some((_, d)) => {
-                    check_dflash2_ingest_rows(d, range.row_offset, range.count)?;
+                    check_dflash2_ingest_rows(d, tap_row_offset, range.count)?;
                     d.ctrl_ptr(DFLASH2_CTRL_CTX_START_BYTE_OFF)
                 }
                 None => return Ok(()),
             };
             let ctx_start = [range.start_pos as i32];
-            if dflash2_ingest_is_decode_shape(range.row_offset, range.count) {
+            if tap_base_row == 0 && dflash2_ingest_is_decode_shape(range.row_offset, range.count) {
                 self.upload_dflash2_ctrl_pinned(PINNED_DFLASH2_CTX_START_OFF, ctx_start_ptr, &ctx_start)?;
             } else {
                 // Pageable source: the driver stages it before returning, so back-to-back
@@ -46584,12 +48194,14 @@ mod cuda_engine {
                     self.backend.raw_stream(),
                 )?;
             }
-            let use_graph = should_use_dflash2_ingest_graph(
-                self.use_cuda_graphs,
-                self.dflash2_ingest_graph,
-                range.row_offset,
-                range.count,
-            ) && self.ensure_dflash2_ingest_graph(range.count);
+            let use_graph = tap_base_row == 0
+                && should_use_dflash2_ingest_graph(
+                    self.use_cuda_graphs,
+                    self.dflash2_ingest_graph,
+                    range.row_offset,
+                    range.count,
+                )
+                && self.ensure_dflash2_ingest_graph(range.count);
             let graph = dflash2_ingest_graph_slot(use_graph, range.count).and_then(|slot| {
                 self.dflash2
                     .as_ref()
@@ -46599,7 +48211,7 @@ mod cuda_engine {
                 Some(graph) => graph.launch_on(&self.backend)?,
                 None => {
                     if let Some((dl, d)) = self.dflash2_engine_launch() {
-                        emit_dflash2_ingest_kernels(&dl, d, range.row_offset, range.count)?;
+                        emit_dflash2_ingest_kernels(&dl, d, tap_row_offset, range.count)?;
                     }
                 }
             }
@@ -63659,6 +65271,234 @@ mod tests {
             &full_passes[..3],
             &["spec", "spec", "spec"],
             "Sampling and RingCoverage vetoes on a subset of slots must NOT fold the batch to plain decode"
+        );
+    }
+
+    #[test]
+    fn tdd_multimodal_chunked_prefill_and_async_vision_l3() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. supports_chunked_bg_prefill must NOT block multimodal requests (`images.is_empty()`).
+        let sup_start = src
+            .find("fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {")
+            .expect("supports_chunked_bg_prefill");
+        let sup_body = &src[sup_start..sup_start + 300];
+        assert!(
+            sup_body.contains("self.engine.vision.is_some()")
+                && !sup_body.contains("&& job.input.images.is_empty()"),
+            "multimodal prompts must enter chunked background prefill whenever vision encoder is present"
+        );
+        // 2. BgPrefillCursor must hold vision embedding state across chunks.
+        let cur_start = src.find("struct BgPrefillCursor {").expect("BgPrefillCursor");
+        let cur_body = &src[cur_start..cur_start + 900];
+        assert!(
+            cur_body.contains("mm_embeds_ptr") && cur_body.contains("mm_slots_all"),
+            "BgPrefillCursor must keep VRAM vision embeddings and mm_slots across chunks"
+        );
+        // 3. store_new_vision_embeddings must NOT block the GPU worker thread with backend.synchronize().
+        let vis_start = src
+            .find("fn store_new_vision_embeddings(")
+            .expect("store_new_vision_embeddings");
+        let vis_body = &src[vis_start..vis_start + 1500];
+        assert!(
+            !vis_body.contains("self.backend.synchronize()?;"),
+            "store_new_vision_embeddings must copy asynchronously on a DMA stream off the TTFT/worker path"
+        );
+    }
+
+    #[test]
+    fn tdd_piggyback_mixed_prefill_decode_and_suffix_srpt_lpm() {
+        // 1. Token-budgeted T_max piggyback prefill planner.
+        assert_eq!(plan_piggyback_prefill_tokens(6, 4096, 512, 262), 256);
+        assert_eq!(plan_piggyback_prefill_tokens(32, 4096, 512, 256), 224);
+        assert_eq!(plan_piggyback_prefill_tokens(64, 100, 512, 256), 100);
+        assert_eq!(plan_piggyback_prefill_tokens(256, 4096, 512, 256), 0);
+
+        // 2. Piecewise prefill CUDA graph fixed chunk buckets.
+        assert_eq!(piecewise_prefill_graph_bucket(128), Some(128));
+        assert_eq!(piecewise_prefill_graph_bucket(256), Some(256));
+        assert_eq!(piecewise_prefill_graph_bucket(512), Some(512));
+        assert_eq!(piecewise_prefill_graph_bucket(1024), Some(1024));
+        assert_eq!(piecewise_prefill_graph_bucket(77), None);
+
+        // 3. Suffix-aware SRPT: 4096-token prompt with 3900 cached tokens (196 uncached) beats
+        //    a 400-token cold prompt (400 uncached) in the same lane.
+        let log = Wave2cLogRef::default();
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(wave2c_job(1, 400, 4, None, None, &log));
+        q.push_back(wave2c_job(2, 4096, 4, None, None, &log));
+        let waited: std::collections::HashMap<u64, f64> = [(1, 0.0), (2, 0.0)].into();
+        let cached_map: std::collections::HashMap<u64, usize> = [(1, 0), (2, 3900)].into();
+        let picked = take_next_concurrent_job_srpt_lpm(
+            &mut q,
+            256,
+            &waited,
+            100.0,
+            LpmCoalesceState::default(),
+            |j| cached_map.get(&j.job_id).copied().unwrap_or(0),
+            |_| true,
+        )
+        .expect("picked");
+        assert_eq!(
+            picked.job_id, 2,
+            "196-token uncached suffix must beat 400-token cold prompt under suffix-aware SRPT"
+        );
+
+        // 4. Bounded LPM prefix coalescing: after admitting prefix X, pick sibling with prefix X
+        //    ahead of unrelated cold prefix Y while streak < MAX_LPM_COALESCE_STREAK.
+        let mut j_x1 = wave2c_job(10, 1024, 4, None, None, &log);
+        let mut j_y = wave2c_job(11, 1024, 4, None, None, &log);
+        let mut j_x2 = wave2c_job(12, 1024, 4, None, None, &log);
+        for t in &mut j_x1.input.prompt_tokens[..256] {
+            *t = 42;
+        }
+        for t in &mut j_y.input.prompt_tokens[..256] {
+            *t = 99;
+        }
+        for t in &mut j_x2.input.prompt_tokens[..256] {
+            *t = 42;
+        }
+        let x_sig = prompt_lpm_prefix_signature(&j_x1.input.prompt_tokens);
+        let mut q2 = std::collections::VecDeque::from([j_y, j_x2]);
+        let w2: std::collections::HashMap<u64, f64> = [(11, 0.0), (12, 0.0)].into();
+        let coalesced = take_next_concurrent_job_srpt_lpm(
+            &mut q2,
+            256,
+            &w2,
+            100.0,
+            LpmCoalesceState { last_prefix_sig: x_sig, streak: 1 },
+            |_| 0,
+            |_| true,
+        )
+        .expect("coalesced");
+        assert_eq!(coalesced.job_id, 12, "LPM coalescing must group sibling sharing hot prefix X");
+        // Once streak reaches MAX_LPM_COALESCE_STREAK, unrelated prefix Y must NOT be starved.
+        let mut j_y2 = wave2c_job(13, 1024, 4, None, None, &log);
+        let mut j_x3 = wave2c_job(14, 1024, 4, None, None, &log);
+        for t in &mut j_y2.input.prompt_tokens[..256] {
+            *t = 99;
+        }
+        for t in &mut j_x3.input.prompt_tokens[..256] {
+            *t = 42;
+        }
+        let mut q3 = std::collections::VecDeque::from([j_y2, j_x3]);
+        let w3: std::collections::HashMap<u64, f64> = [(13, 0.0), (14, 0.0)].into();
+        let bounded = take_next_concurrent_job_srpt_lpm(
+            &mut q3,
+            256,
+            &w3,
+            100.0,
+            LpmCoalesceState {
+                last_prefix_sig: x_sig,
+                streak: MAX_LPM_COALESCE_STREAK,
+            },
+            |_| 0,
+            |_| true,
+        )
+        .expect("bounded");
+        assert_eq!(bounded.job_id, 13, "bounded LPM streak must prevent starving unrelated prefix Y");
+
+        // 5. End-to-end piggyback mixed prefill + decode inside `run_concurrent_batch_with`:
+        //    live decode slots and an in-flight long prompt advance together in ONE unified pass.
+        struct MixedPiggybackBackend {
+            mixed_steps: usize,
+            standalone_chunks: usize,
+            standalone_decodes: usize,
+        }
+        impl ConcurrentSlotBackend for MixedPiggybackBackend {
+            fn serve_single(&mut self, _: ConcurrentJob) {
+                panic!("unexpected single");
+            }
+            fn max_seq_len(&self) -> usize {
+                8192
+            }
+            fn supports_chunked_bg_prefill(&self, _: &ConcurrentJob) -> bool {
+                true
+            }
+            fn chunk_interactive_prompts(&self) -> bool {
+                true
+            }
+            fn prefill_slot(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                Ok(SlotPrefillOutcome {
+                    tok0: Some(10),
+                    rope_pos: job.input.prompt_tokens.len() as i32,
+                    summary: GenerateSummary::default(),
+                })
+            }
+            fn step_bg_prefill_chunk(
+                &mut self,
+                _: usize,
+                _: &[u32],
+                _: usize,
+                job: &mut ConcurrentJob,
+                cursor: usize,
+                chunk_limit: usize,
+            ) -> anyhow::Result<BgPrefillStep> {
+                self.standalone_chunks += 1;
+                let end = (cursor + chunk_limit).min(job.input.prompt_tokens.len());
+                if end < job.input.prompt_tokens.len() {
+                    Ok(BgPrefillStep::InProgress { next_cursor: end })
+                } else {
+                    Ok(BgPrefillStep::Finished(Box::new(SlotPrefillOutcome {
+                        tok0: Some(10),
+                        rope_pos: job.input.prompt_tokens.len() as i32,
+                        summary: GenerateSummary::default(),
+                    })))
+                }
+            }
+            fn step_mixed_prefill_decode(
+                &mut self,
+                bg: MixedPrefillArgs,
+                bg_job: &mut ConcurrentJob,
+                decode_rows: &[DecodeRow<'_>],
+            ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+                let _ = bg.slot;
+                let end = (bg.cursor + bg.chunk_limit).min(bg_job.input.prompt_tokens.len());
+                if end >= bg_job.input.prompt_tokens.len() {
+                    return None;
+                }
+                self.mixed_steps += 1;
+                Some(Ok((
+                    vec![11; decode_rows.len()],
+                    BgPrefillStep::InProgress { next_cursor: end },
+                )))
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.standalone_decodes += 1;
+                Ok(vec![11; rows.len()])
+            }
+            fn token_text(&mut self, _: usize, _: i32) -> String {
+                "x".into()
+            }
+            fn release_slot(&mut self, _: usize) {}
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                (None, None)
+            }
+            fn record_turn_trace(&mut self, _: Arc<crate::telemetry::TurnTrace>, _: bool) {}
+        }
+        let log_mix = Wave2cLogRef::default();
+        let mut mix_backend = MixedPiggybackBackend {
+            mixed_steps: 0,
+            standalone_chunks: 0,
+            standalone_decodes: 0,
+        };
+        let mut sched = wave2c_scheduler(4, 2048);
+        let jobs = vec![
+            wave2c_job(101, 16, 20, None, None, &log_mix),
+            wave2c_job(102, 16, 20, None, None, &log_mix),
+            wave2c_job(103, 4096, 4, None, None, &log_mix),
+        ];
+        run_concurrent_batch_with(&mut mix_backend, Some(&mut sched), jobs, || None);
+        assert_eq!(log_mix.lock().unwrap().done.len(), 3);
+        assert!(
+            mix_backend.mixed_steps >= 5,
+            "expected piggyback mixed prefill+decode steps to fuse interior chunks onto live decode, got {}",
+            mix_backend.mixed_steps
         );
     }
 }

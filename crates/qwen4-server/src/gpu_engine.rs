@@ -2132,9 +2132,10 @@ pub struct SlotSpecTracker {
     /// Actual prior execution mode of this slot (feeds asymmetric Schmitt trigger hysteresis).
     pub last_was_spec: bool,
     /// Armed once when cooldown reaches `0` (or after `SLOT_SPEC_COOLDOWN_TICKS_UMA` plain ticks
-    /// for an unproven plain-first slot) so the slot always gets a real speculative trial round.
+    /// outside cooldown, whether the slot was never probed or left speculation because the
+    /// measured breakeven rose) so the slot always gets a real speculative trial round.
     pub probe_pending: bool,
-    /// Consecutive plain ticks elapsed while `rounds == 0 && cooldown == 0`.
+    /// Consecutive plain ticks elapsed outside cooldown with no probe pending.
     pub plain_ticks_unprobed: u32,
 }
 
@@ -2188,6 +2189,8 @@ impl SlotSpecTracker {
         self.record_spec_round_for_hw(emitted, active_slots, false);
     }
 
+    /// Legacy fixed-threshold policy: cools down once the EMA falls below the hardware table's
+    /// breakeven.
     pub fn record_spec_round_for_hw(
         &mut self,
         emitted: usize,
@@ -2195,16 +2198,33 @@ impl SlotSpecTracker {
         unified_memory: bool,
     ) {
         let breakeven = Self::breakeven_emit_for_hardware(active_slots, unified_memory);
-        self.record_spec_round_with_breakeven(emitted, active_slots, breakeven, unified_memory);
+        self.record_spec_round_exiting_below(emitted, active_slots, breakeven, breakeven, unified_memory);
     }
 
-    /// Updates this slot's acceptance EMA against an explicit `breakeven` emission threshold
-    /// (typically measured live by `OnlineStepTimers` as `T_verify(C) / T_plain(C)`).
+    /// Adaptive policy: updates this slot's acceptance EMA against a live `breakeven` (measured
+    /// by `OnlineStepTimers` as `T_verify(C) / T_plain(C)`). A speculating slot cools down only
+    /// once its EMA leaves the Schmitt stay band, below `(1 - SPEC_SCHMITT_HYSTERESIS) *
+    /// breakeven`, the same threshold admission lets it keep speculating at; a failed probe still
+    /// cools down below `breakeven` itself.
     pub fn record_spec_round_with_breakeven(
         &mut self,
         emitted: usize,
         active_slots: usize,
         breakeven: f32,
+        unified_memory: bool,
+    ) {
+        let stay = breakeven * (1.0 - crate::adaptive_ecu::SPEC_SCHMITT_HYSTERESIS);
+        self.record_spec_round_exiting_below(emitted, active_slots, breakeven, stay, unified_memory);
+    }
+
+    /// Records one speculative round: past warmup, the slot enters cooldown when its EMA is below
+    /// `exit_below`, or at once when a unified-memory probe emits less than `breakeven`.
+    fn record_spec_round_exiting_below(
+        &mut self,
+        emitted: usize,
+        active_slots: usize,
+        breakeven: f32,
+        exit_below: f32,
         unified_memory: bool,
     ) {
         let e = emitted.max(1) as f32;
@@ -2224,7 +2244,7 @@ impl SlotSpecTracker {
             SLOT_SPEC_WARMUP_ROUNDS
         };
         let failed_probe = unified_memory && was_probe && e < breakeven;
-        if failed_probe || (self.rounds >= warmup && self.ema_emit < breakeven) {
+        if failed_probe || (self.rounds >= warmup && self.ema_emit < exit_below) {
             self.cooldown = if unified_memory {
                 SLOT_SPEC_COOLDOWN_TICKS_UMA
             } else {
@@ -2255,7 +2275,9 @@ impl SlotSpecTracker {
                     self.probe_pending = false;
                 }
             }
-        } else if unified_memory && self.rounds == 0 && !self.probe_pending {
+        } else if unified_memory && !self.probe_pending {
+            // Outside cooldown nothing else re-probes a slot: neither one never probed nor one a
+            // rise in the measured breakeven moved to plain decode.
             self.plain_ticks_unprobed = self.plain_ticks_unprobed.saturating_add(1);
             if self.plain_ticks_unprobed >= SLOT_SPEC_COOLDOWN_TICKS_UMA {
                 self.plain_ticks_unprobed = 0;
@@ -2272,8 +2294,8 @@ impl SlotSpecTracker {
 /// Pure ECU-adaptive speculative admission decision for one slot at concurrency `active_c` and
 /// verify width `k`. Ensures:
 /// 1. Slots in active cooldown stay plain.
-/// 2. Slots with `probe_pending` earn one real trial round after cooldown (or periodic plain-first
-///    dwell) so slots can never get permanently trapped in plain mode.
+/// 2. Slots with `probe_pending` earn one real trial round after cooldown (or after a plain dwell
+///    outside cooldown) so slots can never get permanently trapped in plain mode.
 /// 3. Proven slots use asymmetric Schmitt hysteresis keyed by `tr.last_was_spec` and `k`.
 pub fn ecu_slot_allow_spec(
     tr: &SlotSpecTracker,
@@ -34339,15 +34361,16 @@ mod cuda_engine {
                 bail!("concurrent speculative step without a speculative pool");
             };
             let unified = self.hardware_profile.unified_memory;
-            let live_breakeven = if self.sched_mode == crate::adaptive_ecu::SchedMode::Wave9 {
-                SlotSpecTracker::breakeven_emit_for_hardware(c, unified)
-            } else {
-                self.ecu_timers.online_breakeven_emit(c, k, &self.ecu_model)
-            };
+            let fixed_threshold = self.sched_mode == crate::adaptive_ecu::SchedMode::Wave9;
+            let live_breakeven = self.ecu_timers.online_breakeven_emit(c, k, &self.ecu_model);
             for ((&slot, &pos), &n) in slots.iter().zip(&base_pos).zip(&counts) {
                 spec.dflash2_coverage[slot].advance(pos as usize, n);
                 if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
-                    tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                    if fixed_threshold {
+                        tr.record_spec_round_for_hw(n, c, unified);
+                    } else {
+                        tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                    }
                 }
             }
             // One rebuild for every slot's accepted tokens; the next round's single upload (or a
@@ -57538,5 +57561,46 @@ mod tests {
         let before = backend.work[..short].iter().filter(|w| w.1 == "decode").count();
         assert!(before <= 7, "short arrived at tick 6 and started at tick {before}");
         assert_eq!(log.lock().unwrap().done.len(), 5);
+    }
+
+    #[test]
+    fn reprobe_after_measured_exit() {
+        use crate::adaptive_ecu::{BlackwellCostModel, OnlineStepTimers};
+        let model = BlackwellCostModel::from_profile(&qwen4_core::HardwareProfile::gb10_spark(), 8);
+        let mut times = OnlineStepTimers::default();
+        times.record_plain_step(16, 40.0);
+        times.record_verify_round_k(16, 4, 76.0);
+        let mut slot = SlotSpecTracker::default();
+        slot.record_spec_round_with_breakeven(2, 16, 1.9, true);
+        times.record_verify_round_k(16, 4, 140.0);
+        // The new measured ratio is 2.30, so two emitted tokens fall below the stay threshold.
+        assert!(!ecu_slot_allow_spec(&slot, 16, 4, false, true, &times, &model));
+        for _ in 0..SLOT_SPEC_COOLDOWN_TICKS_UMA {
+            slot.record_plain_tick_for_hw(true);
+        }
+        assert!(ecu_slot_allow_spec(&slot, 16, 4, false, true, &times, &model));
+    }
+
+    #[test]
+    fn spec_stays_inside_hysteresis_band() {
+        use crate::adaptive_ecu::{BlackwellCostModel, OnlineStepTimers};
+        let model = BlackwellCostModel::from_profile(&qwen4_core::HardwareProfile::gb10_spark(), 8);
+        let mut times = OnlineStepTimers::default();
+        times.record_plain_step(16, 40.0);
+        times.record_verify_round_k(16, 4, 84.0);
+        let mut slot = SlotSpecTracker::default();
+        let threshold = times.online_breakeven_emit(16, 4, &model);
+        for _ in 0..2 {
+            slot.record_spec_round_with_breakeven(2, 16, threshold, true);
+        }
+        assert!(times.schmitt_allow_spec(16, 4, slot.ema_emit, true, &model));
+        assert!(ecu_slot_allow_spec(&slot, 16, 4, false, true, &times, &model));
+        // The legacy fixed-threshold policy still exits below its table breakeven itself: 3
+        // tokens at C = 16 is inside 90% of 3.5 yet cools down.
+        let mut legacy = SlotSpecTracker::default();
+        for _ in 0..2 {
+            legacy.record_spec_round_for_hw(3, 16, true);
+        }
+        assert_eq!(legacy.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
     }
 }

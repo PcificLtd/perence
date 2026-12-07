@@ -487,6 +487,7 @@ pub struct CheckpointHit {
 #[derive(Debug, Clone)]
 pub struct PendingSsdSpill {
     pub id: Key256,
+    pub version: u64,
     pub dir: PathBuf,
     pub expires_at: SystemTime,
     pub prefix_key: Key256,
@@ -496,6 +497,7 @@ pub struct PendingSsdSpill {
 #[derive(Debug, Clone)]
 pub struct CompletedSsdSpill {
     pub id: Key256,
+    pub version: u64,
     pub path: PathBuf,
     pub len: usize,
 }
@@ -530,6 +532,7 @@ struct CheckpointEntry {
     prefix_key: Key256,
     expires_at: SystemTime,
     last_access: u64,
+    version: u64,
     residence: Residence,
 }
 
@@ -648,6 +651,7 @@ impl ConversationCheckpointStore {
         self.remove_entry(&id)?;
 
         let expires_at = now + ttl;
+        let version = self.next_tick();
         let residence = if put.payload.len() <= self.config.ram_budget_bytes {
             self.ram_bytes += put.payload.len();
             Residence::Ram(Arc::from(put.payload))
@@ -655,7 +659,8 @@ impl ConversationCheckpointStore {
             if put.payload.len() > self.ssd_budget_bytes {
                 return Ok(PutOutcome::Dropped);
             }
-            let path = write_checkpoint_file(dir, &id, &prefix_key, expires_at, put.payload)?;
+            let path =
+                write_checkpoint_file(dir, &id, version, &prefix_key, expires_at, put.payload)?;
             self.ssd_bytes += put.payload.len();
             Residence::Ssd {
                 path,
@@ -678,6 +683,7 @@ impl ConversationCheckpointStore {
                 prefix_key,
                 expires_at,
                 last_access,
+                version,
                 residence,
             },
         );
@@ -730,6 +736,7 @@ impl ConversationCheckpointStore {
         let tier = if payload_arc.len() <= self.config.ram_budget_bytes {
             self.ram_bytes += payload_arc.len();
             let last_access = self.next_tick();
+            let version = self.next_tick();
             self.entries.insert(
                 id,
                 CheckpointEntry {
@@ -739,6 +746,7 @@ impl ConversationCheckpointStore {
                     prefix_key,
                     expires_at,
                     last_access,
+                    version,
                     residence: Residence::Ram(payload_arc),
                 },
             );
@@ -769,6 +777,7 @@ impl ConversationCheckpointStore {
                         {
                             spills.push(PendingSsdSpill {
                                 id: eid,
+                                version: entry.version,
                                 dir: dir.clone(),
                                 expires_at: entry.expires_at,
                                 prefix_key: entry.prefix_key,
@@ -787,6 +796,7 @@ impl ConversationCheckpointStore {
                 return Ok((PutOutcome::Dropped, Vec::new()));
             }
             let last_access = self.next_tick();
+            let version = self.next_tick();
             self.ram_bytes += payload_arc.len();
             self.entries.insert(
                 id,
@@ -797,11 +807,13 @@ impl ConversationCheckpointStore {
                     prefix_key,
                     expires_at,
                     last_access,
+                    version,
                     residence: Residence::Ram(Arc::clone(&payload_arc)),
                 },
             );
             spills.push(PendingSsdSpill {
                 id,
+                version,
                 dir,
                 expires_at,
                 prefix_key,
@@ -819,26 +831,30 @@ impl ConversationCheckpointStore {
         let path = write_checkpoint_file(
             &spill.dir,
             &spill.id,
+            spill.version,
             &spill.prefix_key,
             spill.expires_at,
             &spill.payload,
         )?;
         Ok(CompletedSsdSpill {
             id: spill.id,
+            version: spill.version,
             path,
             len: spill.payload.len(),
         })
     }
 
-    /// Commits a finished unlocked SSD spill back into the index. If the entry was deleted or
-    /// replaced while spilling, removes the orphaned file cleanly. Enforces `ssd_budget_bytes`.
+    /// Commits a finished unlocked SSD spill back into the index. Matches exact `version` so a
+    /// concurrent replacement or locked spill can never be clobbered or unlinked.
     pub fn commit_ssd_spill(
         &mut self,
         completed: CompletedSsdSpill,
     ) -> Result<bool, SessionCacheError> {
         let committed = if let Some(entry) = self.entries.get_mut(&completed.id) {
             match &entry.residence {
-                Residence::Ram(bytes) if bytes.len() == completed.len => {
+                Residence::Ram(bytes)
+                    if entry.version == completed.version && bytes.len() == completed.len =>
+                {
                     entry.residence = Residence::Ssd {
                         path: completed.path,
                         len: completed.len,
@@ -858,6 +874,20 @@ impl ConversationCheckpointStore {
         };
         self.evict_ssd_overflow()?;
         Ok(committed)
+    }
+
+    /// Rolls back a failed unlocked SSD spill (e.g. disk full) by evicting the overflow RAM entry
+    /// if its version still matches and `ram_bytes > ram_budget_bytes`, preventing unbounded RAM growth.
+    pub fn abort_ssd_spill(&mut self, spill: &PendingSsdSpill) -> Result<(), SessionCacheError> {
+        if self.ram_bytes > self.config.ram_budget_bytes
+            && self
+                .entries
+                .get(&spill.id)
+                .is_some_and(|e| e.version == spill.version && matches!(e.residence, Residence::Ram(_)))
+        {
+            self.remove_entry(&spill.id)?;
+        }
+        Ok(())
     }
 
     /// Lock-free I/O variant of [`Self::lookup_best_for_request`]: returns RAM hits immediately
@@ -1157,7 +1187,9 @@ impl ConversationCheckpointStore {
                 continue;
             }
             let prefix_key = entry.prefix_key;
-            let path = write_checkpoint_file(&dir, &id, &prefix_key, entry.expires_at, bytes)?;
+            let version = entry.version;
+            let path =
+                write_checkpoint_file(&dir, &id, version, &prefix_key, entry.expires_at, bytes)?;
             entry.residence = Residence::Ssd { path, len };
             self.ram_bytes -= len;
             self.ssd_bytes += len;
@@ -1267,11 +1299,12 @@ fn checkpoint_aad_tag(
 fn write_checkpoint_file(
     dir: &Path,
     id: &Key256,
+    version: u64,
     prefix_key: &Key256,
     expires_at: SystemTime,
     payload: &[u8],
 ) -> Result<PathBuf, SessionCacheError> {
-    let path = dir.join(format!("{}{CHECKPOINT_FILE_EXT}", id.to_hex()));
+    let path = dir.join(format!("{}_{version:016x}{CHECKPOINT_FILE_EXT}", id.to_hex()));
     let seq = CHECKPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(
         "{}.{}.{seq}{CHECKPOINT_TMP_EXT}",
@@ -2352,6 +2385,7 @@ mod tests {
             let file = write_checkpoint_file(
                 &dir.0,
                 &Key256([0; 32]),
+                0,
                 &Key256([0; 32]),
                 t(1),
                 &[0],
@@ -2596,6 +2630,90 @@ mod tests {
             ConversationCheckpointStore::execute_ssd_read(&forged),
             Err(SessionCacheError::CorruptedCheckpoint { .. })
         ));
+    }
+
+    #[test]
+    fn opus_p2_5_versioned_ssd_spill_rejects_stale_same_len_and_aborts_on_failure() {
+        let dir = TempDir::new("versioned_spill_p2_5");
+        let mut cache = store(32, Some(&dir)).with_ssd_budget_bytes(256);
+        let p1 = text(b"t", &[1, 2, 3]);
+        let p2 = text(b"t", &[4, 5, 6]);
+
+        let (_, spills0) = cache
+            .put_checkpoint_no_io(
+                ttl(60),
+                CheckpointPut {
+                    tenant_id: "t",
+                    run_id: "r1",
+                    prefix: &p1,
+                    depth: 3,
+                    payload: &[0xAAu8; 32],
+                    deletion_fence: None,
+                },
+                t(0),
+            )
+            .unwrap();
+        assert!(spills0.is_empty());
+
+        // Trigger unlocked spill of r1 (version V1), execute it, then overwrite r1 with same-length
+        // payload (version V2) via locked put_checkpoint BEFORE committing V1.
+        let (_, spills_v1) = cache
+            .put_checkpoint_no_io(
+                ttl(60),
+                CheckpointPut {
+                    tenant_id: "t",
+                    run_id: "r2",
+                    prefix: &p2,
+                    depth: 3,
+                    payload: &[0xBBu8; 32],
+                    deletion_fence: None,
+                },
+                t(1),
+            )
+            .unwrap();
+        assert_eq!(spills_v1.len(), 1);
+        let done_v1 = ConversationCheckpointStore::execute_ssd_spill(&spills_v1[0]).unwrap();
+
+        // Replace r1 with a same-length payload (bumps version to V2, spills r2 to SSD).
+        cache
+            .put_checkpoint(
+                ttl(60),
+                CheckpointPut {
+                    tenant_id: "t",
+                    run_id: "r1",
+                    prefix: &p1,
+                    depth: 3,
+                    payload: &[0xCCu8; 32],
+                    deletion_fence: None,
+                },
+                t(2),
+            )
+            .unwrap();
+        // Committing stale V1 spill must return false and leave V2 intact!
+        assert!(!cache.commit_ssd_spill(done_v1).unwrap());
+        let hit = cache.lookup_best_for_request("t", "r1", &p1, t(3)).unwrap().unwrap();
+        assert_eq!(&*hit.payload, &[0xCCu8; 32]);
+
+        // Abort path: if an unlocked spill fails (disk full), abort_ssd_spill evicts overflow RAM.
+        let p3 = text(b"t", &[7, 8, 9]);
+        let (_, spills_fail) = cache
+            .put_checkpoint_no_io(
+                ttl(60),
+                CheckpointPut {
+                    tenant_id: "t",
+                    run_id: "r3",
+                    prefix: &p3,
+                    depth: 3,
+                    payload: &[0xDDu8; 32],
+                    deletion_fence: None,
+                },
+                t(4),
+            )
+            .unwrap();
+        assert_eq!(spills_fail.len(), 1);
+        assert!(cache.ram_bytes() > 32);
+        cache.abort_ssd_spill(&spills_fail[0]).unwrap();
+        assert!(cache.ram_bytes() <= 32);
     }
 
     #[test]

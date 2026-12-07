@@ -7433,6 +7433,13 @@ impl EngineSessionCaches {
         self.checkpoints.commit_ssd_spill(completed)
     }
 
+    pub fn abort_ssd_spill(
+        &mut self,
+        spill: &qwen4_cache::ttl_session_cache::PendingSsdSpill,
+    ) -> Result<(), qwen4_cache::ttl_session_cache::SessionCacheError> {
+        self.checkpoints.abort_ssd_spill(spill)
+    }
+
     /// Lock-free I/O variant of [`Self::restore_checkpoint`]: returns RAM hits immediately and
     /// SSD hits as [`qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead`] so disk reads and
     /// CRC32C+AAD verification run outside the `session_caches` mutex.
@@ -7667,6 +7674,9 @@ pub struct EngineBlindCache {
     /// The engine's run deletion fence (see [`EngineSessionCaches::run_fence`]).
     run_fence: std::sync::Arc<qwen4_cache::RunDeletionFence>,
     weights_fingerprint: u64,
+    /// Per-`(tenant_id, run_id)` monotonic seal counter so each run alternates across the 2
+    /// checkpoint slots independently of other runs or concurrent seals.
+    run_slot_counters: std::sync::Mutex<std::collections::HashMap<(String, String), usize>>,
     hits: std::sync::atomic::AtomicU64,
     seals: std::sync::atomic::AtomicU64,
     deletes: std::sync::atomic::AtomicU64,
@@ -7712,6 +7722,7 @@ impl EngineBlindCache {
             ),
             run_fence,
             weights_fingerprint,
+            run_slot_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
             hits: std::sync::atomic::AtomicU64::new(0),
             seals: std::sync::atomic::AtomicU64::new(0),
             deletes: std::sync::atomic::AtomicU64::new(0),
@@ -7805,9 +7816,17 @@ impl EngineBlindCache {
         let mut staging = WipeOnDrop(Vec::with_capacity(BLIND_PREFIX_KEY_BYTES + payload.len()));
         staging.0.extend_from_slice(&key);
         staging.0.extend_from_slice(payload);
-        let slot_idx =
-            (self.seals.load(std::sync::atomic::Ordering::Relaxed) as usize)
-                % BLIND_CHECKPOINT_SLOTS.len();
+        let slot_idx = {
+            let mut counters = self
+                .run_slot_counters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let run_key = (binding.tenant_id.to_owned(), binding.run_id.to_owned());
+            let next = counters.entry(run_key).or_insert(0);
+            let idx = *next % BLIND_CHECKPOINT_SLOTS.len();
+            *next = next.wrapping_add(1);
+            idx
+        };
         let object_id = BLIND_CHECKPOINT_SLOTS[slot_idx];
         let outcome = self.cache.seal_object(
             client_key.as_bytes(),
@@ -7899,6 +7918,10 @@ impl EngineBlindCache {
     /// Zeroizes the run's erase secrets (its ciphertext becomes undecryptable) and tombstones
     /// it. `false` when the run does not exist or belongs to another tenant.
     pub fn delete_run(&self, tenant_id: &str, run_id: &str) -> bool {
+        self.run_slot_counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(tenant_id.to_owned(), run_id.to_owned()));
         let deleted = self.cache.delete_run(tenant_id, run_id);
         if deleted {
             self.deletes
@@ -7925,6 +7948,10 @@ impl EngineBlindCache {
             .close_run(key.as_bytes(), tenant_id, run_id)
             .is_ok();
         if closed {
+            self.run_slot_counters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(tenant_id.to_owned(), run_id.to_owned()));
             self.deletes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -8319,11 +8346,18 @@ pub(crate) fn run_session_save_job<B: AsRef<[u8]>>(
         )
         .map_err(|err| anyhow::anyhow!("{err}"))?;
     for spill in spills {
-        let completed = qwen4_cache::ttl_session_cache::ConversationCheckpointStore::execute_ssd_spill(&spill)
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
-        let _ = lock_session_caches(caches)
-            .commit_ssd_spill(completed)
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        match qwen4_cache::ttl_session_cache::ConversationCheckpointStore::execute_ssd_spill(&spill) {
+            Ok(completed) => {
+                let _ = lock_session_caches(caches)
+                    .commit_ssd_spill(completed)
+                    .map_err(|err| anyhow::anyhow!("{err}"))?;
+            }
+            Err(err) => {
+                // Evict the overflow RAM entry so disk-full failures never grow RAM past budget.
+                let _ = lock_session_caches(caches).abort_ssd_spill(&spill);
+                return Err(anyhow::anyhow!("{err}"));
+            }
+        }
     }
     Ok(outcome)
 }
@@ -9141,14 +9175,14 @@ where
     }
 }
 
-/// Pure LRU budget tracker for the multi-tool VRAM `.q4state` residency bank (default 512 MiB,
-/// holding all 3 PERENCE tools concurrently for `< 0.1 ms` zero-copy cross-tool DtoD restore).
 /// Dynamic L2 persisting window selection (Item B):
-/// - `C <= 1` (single-stream): pin up to 18 MiB (GB10) / full SSM pool (RTX 5090 / PRO 6000) of
-///   `ssm_pool_dual` with `miss_prop = Normal` (never `hc_streams`, never `EvictFirst`).
-/// - `C >= 4` on GB10 UMA with active shared prefix KV pages: pin up to 16 MiB of shared prefix
-///   KV with `miss_prop = Normal`.
-/// - `2 <= C < 4` (or no shared prefix KV): unpin L2 (`None`).
+/// - `C <= 1` (single-stream): on discrete Blackwell GPUs (`pin_ssm_in_l2 == true`, 96-128 MiB L2),
+///   pin `ssm_pool_dual` with `miss_prop = Normal`. On GB10 (24 MiB total L2, `pin_ssm_in_l2 == false`),
+///   stay `Unpin` so all 24 MiB serve prefill GEMMs and decode weights (never unused `hc_streams`,
+///   never `EvictFirst`).
+/// - `C >= 4` with active shared prefix KV pages: pin up to 16 MiB of shared prefix KV with
+///   `miss_prop = Normal`.
+/// - `2 <= C < 4` (or no shared prefix KV): `Unpin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DynamicL2PinPlan {
     PinSsm { bytes: usize },
@@ -30572,8 +30606,10 @@ mod cuda_engine {
         vision_slab: Option<(DeviceBuffer, Arc<Mutex<super::VisionSlabAllocator>>)>,
         /// Persistent ViT output scratch buffer grown geometrically (eliminates per-image frees).
         vit_out_scratch: Option<DeviceBuffer>,
-        /// Zero-copy `PinnedMappedBuffer` for 1-launch KV scatter/gather + SSM descriptors.
+        /// Zero-copy `PinnedMappedBuffer` + completion event for 1-launch KV/SSM transfers.
         kv_transfer_mapped: Option<PinnedMappedBuffer>,
+        kv_transfer_done: Option<CudaEvent>,
+        kv_transfer_in_flight: bool,
         /// Zero-copy `PinnedMappedBuffer` + packer + 16-frame ring slot (16 x 128 KiB = 2 MiB)
         /// for batched control/table H2D slices without host-GPU overwrite races across async launches.
         ctrl_mapped: Option<PinnedMappedBuffer>,
@@ -33530,6 +33566,7 @@ mod cuda_engine {
                 None
             };
             let kv_transfer_mapped = backend.alloc_pinned_mapped_bytes(1024 * 1024).ok();
+            let kv_transfer_done = backend.create_event().ok();
             let ctrl_mapped = backend.alloc_pinned_mapped_bytes(2 * 1024 * 1024).ok();
             let host_engram_fp8_pinned = backend
                 .alloc_pinned_host_bytes(scratch.max_b * HIDDEN_SIZE)
@@ -33619,6 +33656,8 @@ mod cuda_engine {
                 vision_slab,
                 vit_out_scratch: None,
                 kv_transfer_mapped,
+                kv_transfer_done,
+                kv_transfer_in_flight: false,
                 ctrl_mapped,
                 ctrl_packer: super::MappedSlicePacker::new(),
                 ctrl_ring_slot: 0,
@@ -34715,6 +34754,14 @@ mod cuda_engine {
             copies: &[super::KvPageCopy],
             direction: i32,
         ) -> Result<bool> {
+            if self.kv_transfer_in_flight {
+                if let Some(ref ev) = self.kv_transfer_done {
+                    ev.synchronize()?;
+                } else {
+                    self.backend.synchronize()?;
+                }
+                self.kv_transfer_in_flight = false;
+            }
             let (Some(kv_fn), Some(ssm_fn), Some(mapped)) = (
                 self.kernels.kv_fp8_scatter_gather_all_layers_sm120.as_ref(),
                 self.kernels.ssm_conv_copy_all_layers_sm120.as_ref(),
@@ -34880,6 +34927,11 @@ mod cuda_engine {
                 }
             }
             if reg_idx > 0 {
+                for i in 0..reg_idx {
+                    debug_assert_eq!(ssm_src[i] % 16, 0, "ssm_conv_copy src must be 16-byte aligned");
+                    debug_assert_eq!(ssm_dst[i] % 16, 0, "ssm_conv_copy dst must be 16-byte aligned");
+                    debug_assert_eq!(ssm_len[i] % 16, 0, "ssm_conv_copy len must be a multiple of 16");
+                }
                 let mut p_src = base_dev + SSM_SRC_OFF as u64;
                 let mut p_dst = base_dev + SSM_DST_OFF as u64;
                 let mut p_len = base_dev + SSM_LEN_OFF as u64;
@@ -34903,6 +34955,11 @@ mod cuda_engine {
                     )?;
                 }
             }
+            if let Some(ref ev) = self.kv_transfer_done {
+                // SAFETY: `stream` is `self.backend.raw_stream()`.
+                unsafe { ev.record_on_raw(stream)? };
+            }
+            self.kv_transfer_in_flight = true;
             Ok(true)
         }
 
@@ -35992,42 +36049,87 @@ mod cuda_engine {
             rows: &[DecodeRow<'_>],
         ) -> Result<()> {
             use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            // Validate all page-table lengths BEFORE queueing any slices or updating cached host
+            // state so an error can never leave `pool.row_slots` / `pool.row_tables` out of sync
+            // with the GPU tables.
+            for r in rows {
+                if r.page_table.len() > pool.max_pages_per_seq {
+                    bail!(
+                        "slot {} needs {} pages > {}",
+                        r.slot,
+                        r.page_table.len(),
+                        pool.max_pages_per_seq
+                    );
+                }
+            }
+            debug_assert!(
+                self.ctrl_packer.is_empty(),
+                "ctrl_packer must be flushed before staging concurrent slot tables"
+            );
             let stream = self.backend.raw_stream();
-            self.ctrl_packer.reset();
             let slots: Vec<(usize, u8)> =
                 rows.iter().map(|r| (r.slot, pool.slot_ssm_bank(r.slot))).collect();
-            if pool.row_slots != slots {
-                let mut ssm_tbl = Vec::with_capacity(CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8);
-                let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
-                for lin in 0..CONCURRENT_GDN_LAYERS {
-                    for row in 0..MAX_CONCURRENT_SLOTS {
-                        let (ssm, conv) = slots.get(row).map_or((0, 0), |&(slot, _)| {
-                            (pool.slot_ssm_bank_ptrs(slot, lin).0, pool.slot_conv_ptr(slot, lin))
-                        });
-                        ssm_tbl.extend_from_slice(&ssm.to_le_bytes());
-                        conv_tbl.extend_from_slice(&conv.to_le_bytes());
+            let slots_changed = pool.row_slots != slots;
+            let mut updated_tables: Vec<(usize, Vec<u32>)> = Vec::new();
+            let upload_res: Result<()> = (|| {
+                if slots_changed {
+                    let mut ssm_tbl =
+                        Vec::with_capacity(CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8);
+                    let mut conv_tbl = Vec::with_capacity(ssm_tbl.capacity());
+                    for lin in 0..CONCURRENT_GDN_LAYERS {
+                        for row in 0..MAX_CONCURRENT_SLOTS {
+                            let (ssm, conv) = slots.get(row).map_or((0, 0), |&(slot, _)| {
+                                (
+                                    pool.slot_ssm_bank_ptrs(slot, lin).0,
+                                    pool.slot_conv_ptr(slot, lin),
+                                )
+                            });
+                            ssm_tbl.extend_from_slice(&ssm.to_le_bytes());
+                            conv_tbl.extend_from_slice(&conv.to_le_bytes());
+                        }
+                    }
+                    self.push_mapped_ctrl_slice(
+                        pool.ssm_ptr_tables.device_ptr(),
+                        &ssm_tbl,
+                        stream,
+                    )?;
+                    self.push_mapped_ctrl_slice(
+                        pool.conv_ptr_tables.device_ptr(),
+                        &conv_tbl,
+                        stream,
+                    )?;
+                }
+                for (row, r) in rows.iter().enumerate() {
+                    let unchanged = pool
+                        .row_tables
+                        .get(row)
+                        .is_some_and(|existing| existing.as_slice() == r.page_table);
+                    if !unchanged {
+                        let bytes: Vec<u8> =
+                            r.page_table.iter().flat_map(|p| p.to_le_bytes()).collect();
+                        self.push_mapped_ctrl_slice(
+                            pool.page_tables.device_ptr()
+                                + (row * pool.max_pages_per_seq * 4) as u64,
+                            &bytes,
+                            stream,
+                        )?;
+                        updated_tables.push((row, r.page_table.to_vec()));
                     }
                 }
-                self.push_mapped_ctrl_slice(pool.ssm_ptr_tables.device_ptr(), &ssm_tbl, stream)?;
-                self.push_mapped_ctrl_slice(pool.conv_ptr_tables.device_ptr(), &conv_tbl, stream)?;
+                self.flush_mapped_ctrl_slices(stream)
+            })();
+            if let Err(err) = upload_res {
+                self.ctrl_packer.reset();
+                return Err(err);
+            }
+            if slots_changed {
                 pool.row_slots = slots;
             }
             pool.row_tables.resize(rows.len(), Vec::new());
-            for (row, r) in rows.iter().enumerate() {
-                if r.page_table.len() > pool.max_pages_per_seq {
-                    bail!("slot {} needs {} pages > {}", r.slot, r.page_table.len(), pool.max_pages_per_seq);
-                }
-                if pool.row_tables[row] != r.page_table {
-                    let bytes: Vec<u8> = r.page_table.iter().flat_map(|p| p.to_le_bytes()).collect();
-                    self.push_mapped_ctrl_slice(
-                        pool.page_tables.device_ptr() + (row * pool.max_pages_per_seq * 4) as u64,
-                        &bytes,
-                        stream,
-                    )?;
-                    pool.row_tables[row] = r.page_table.to_vec();
-                }
+            for (row, table) in updated_tables {
+                pool.row_tables[row] = table;
             }
-            self.flush_mapped_ctrl_slices(stream)
+            Ok(())
         }
 
         /// Partitions `rows` into speculative-eligible indices and plain-only `(index, veto)` pairs,
@@ -37077,12 +37179,14 @@ mod cuda_engine {
             if self.verify_layer_prof_pending.as_ref().is_some_and(|(_, arm)| arm.fires(round, c)) {
                 self.verify_layer_prof = self.verify_layer_prof_pending.take().map(|(prof, _)| prof);
             }
-            let has_shared_prefix_kv = c >= 4
-                && rows
-                    .first()
-                    .and_then(|r| r.page_table.first())
-                    .is_some_and(|p0| rows.iter().skip(1).all(|r| r.page_table.first() == Some(p0)));
-            self.update_concurrent_l2_pin(pool, c, has_shared_prefix_kv);
+            let shared_first_page = if c >= 4 {
+                rows.first().and_then(|r| r.page_table.first().copied()).filter(|&p0| {
+                    rows.iter().skip(1).all(|r| r.page_table.first() == Some(&p0))
+                })
+            } else {
+                None
+            };
+            self.update_concurrent_l2_pin(pool, c, shared_first_page);
             let t_round_total = Instant::now();
             let t_draft = Instant::now();
             // Widest K every slot has KV pages and context room for.
@@ -37802,12 +37906,14 @@ mod cuda_engine {
                 bail!("concurrent decode step needs 1..={MAX_CONCURRENT_SLOTS} rows, got {c}");
             }
             let stream = self.backend.raw_stream();
-            let has_shared_prefix_kv = c >= 4
-                && rows
-                    .first()
-                    .and_then(|r| r.page_table.first())
-                    .is_some_and(|p0| rows.iter().skip(1).all(|r| r.page_table.first() == Some(p0)));
-            self.update_concurrent_l2_pin(pool, c, has_shared_prefix_kv);
+            let shared_first_page = if c >= 4 {
+                rows.first().and_then(|r| r.page_table.first().copied()).filter(|&p0| {
+                    rows.iter().skip(1).all(|r| r.page_table.first() == Some(&p0))
+                })
+            } else {
+                None
+            };
+            self.update_concurrent_l2_pin(pool, c, shared_first_page);
 
             // 1. + 2. Per-row slot state pointer tables and page tables.
             self.stage_concurrent_slot_tables(pool, rows)?;
@@ -38504,28 +38610,34 @@ mod cuda_engine {
             &mut self,
             pool: &ConcurrentGpuPool,
             active_slots: usize,
-            has_shared_prefix_kv: bool,
+            shared_first_page: Option<u32>,
         ) {
-            let shared_kv_bytes = pool
-                .kv_layers
-                .first()
-                .map_or(0, |l| l.k_pages.bytes());
+            let page_stride =
+                qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS * qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
+            let (win_base, remaining_kv_bytes) = pool.kv_layers.first().map_or((0, 0), |l| {
+                let off = shared_first_page.map_or(0, |p| (p as usize).saturating_mul(page_stride));
+                let clamped_off = off.min(l.k_pages.bytes());
+                (
+                    l.k_pages.device_ptr() + clamped_off as u64,
+                    l.k_pages.bytes().saturating_sub(clamped_off),
+                )
+            });
             let desired = super::plan_dynamic_l2_pin(
                 &self.hardware_profile,
                 active_slots,
                 self.ssm_pool_dual.bytes(),
-                has_shared_prefix_kv,
-                shared_kv_bytes,
+                shared_first_page.is_some(),
+                remaining_kv_bytes,
             );
             if desired == self.active_l2_pin {
                 return;
             }
             match desired {
                 super::DynamicL2PinPlan::PinSharedPrefixKv { bytes } => {
-                    if let Some(layer0) = pool.kv_layers.first() {
+                    if win_base != 0 {
                         let win = L2PersistenceWindow::for_profile(
                             &self.hardware_profile,
-                            layer0.k_pages.device_ptr(),
+                            win_base,
                             bytes,
                             1.0,
                         );
@@ -38607,16 +38719,11 @@ mod cuda_engine {
             }
         }
 
-        /// Re-pins the single-stream L2 persisting window (`PinSsm` with `miss_prop = Normal` —
-        /// 18 MiB SSM on GB10 or full dual-bank SSM on discrete GPUs; never unused `hc_streams`)
-        /// when single-stream decode resumes.
+        /// Restores the single-stream L2 policy when work returns from concurrent batching:
+        /// - On GB10 (`DynamicL2PinPlan::Unpin`), immediately releases any lingering `C >= 4`
+        ///   shared-prefix KV window so full 24 MiB L2 serves `C = 1` prefill and decode.
+        /// - On discrete Blackwell GPUs (`PinSsm`), re-pins `ssm_pool_dual` with `miss_prop = Normal`.
         fn restore_single_stream_l2_persist(&mut self) {
-            if self.hardware_profile.unified_memory
-                && self.sched_mode == crate::adaptive_ecu::SchedMode::EcuAdaptive
-                && !self.ecu_timers.should_repin_single_stream_l2(1)
-            {
-                return;
-            }
             let desired = super::plan_dynamic_l2_pin(
                 &self.hardware_profile,
                 1,
@@ -38624,6 +38731,18 @@ mod cuda_engine {
                 false,
                 0,
             );
+            if desired == super::DynamicL2PinPlan::Unpin {
+                if self.l2_persist_active || self.active_l2_pin != super::DynamicL2PinPlan::Unpin {
+                    self.release_single_stream_l2_persist();
+                }
+                return;
+            }
+            if self.hardware_profile.unified_memory
+                && self.sched_mode == crate::adaptive_ecu::SchedMode::EcuAdaptive
+                && !self.ecu_timers.should_repin_single_stream_l2(1)
+            {
+                return;
+            }
             if desired == self.active_l2_pin && self.l2_persist_active {
                 return;
             }
@@ -39466,10 +39585,11 @@ mod cuda_engine {
                 // Restore persisted BF16 QSA indexer pooled_k when present so sparse QSA stays
                 // active instead of falling back to dense O(N^2) prefill.
                 let qsa_restored = if hdr.qsa_valid_len > 0 && hdr.qsa_pooled_k_bytes.len > 0 {
+                    let clamped_valid = hdr.qsa_valid_len.min(hdr.prompt_token_len);
                     self.restore_qsa_pooled_k_from_dev(
                         src_base + hdr.qsa_pooled_k_bytes.offset as u64,
                         hdr.qsa_pooled_k_bytes.len,
-                        hdr.qsa_valid_len,
+                        clamped_valid,
                     )?
                 } else {
                     false
@@ -39998,8 +40118,11 @@ mod cuda_engine {
                                 stream,
                             )?;
                         }
-                        qsa_restored =
-                            self.restore_qsa_pooled_k_from_dev(dst_ptr, qspan.len, hdr.qsa_valid_len)?;
+                        qsa_restored = self.restore_qsa_pooled_k_from_dev(
+                            dst_ptr,
+                            qspan.len,
+                            hdr.qsa_valid_len.min(hdr.prompt_token_len),
+                        )?;
                     }
                 }
             }
@@ -64582,5 +64705,137 @@ mod tests {
         let c_start = src.find("fn capture_live_state(").expect("capture fn");
         let c_body = &src[c_start..c_start + 1200];
         assert!(c_body.contains("push_pinned_buf_reaped("));
+
+        // Opus P1 #1: try_launch_kv_ssm_transfer_fused synchronizes and records kv_transfer_done.
+        let kv_start = src
+            .find("fn try_launch_kv_ssm_transfer_fused(")
+            .expect("kv transfer fn");
+        let kv_end = src[kv_start..]
+            .find("fn copy_prefill_state_to_slot(")
+            .expect("kv transfer end");
+        let kv_body = &src[kv_start..kv_start + kv_end];
+        assert!(kv_body.contains("self.kv_transfer_in_flight"));
+        assert!(kv_body.contains("ev.synchronize()?"));
+        assert!(kv_body.contains("ev.record_on_raw(stream)"));
+
+        // Opus P1 #2: stage_concurrent_slot_tables validates all page tables before queueing and
+        // commits pool.row_slots only after flush_mapped_ctrl_slices succeeds.
+        let st_start = src
+            .find("fn stage_concurrent_slot_tables(")
+            .expect("stage fn");
+        let st_end = src[st_start..]
+            .find("fn partition_concurrent_spec_rows(")
+            .expect("stage end");
+        let st_body = &src[st_start..st_start + st_end];
+        let val_pos = st_body.find("r.page_table.len() > pool.max_pages_per_seq").expect("pre-validate");
+        let push_pos = st_body.find("push_mapped_ctrl_slice(").expect("push");
+        let flush_pos = st_body.find("flush_mapped_ctrl_slices(stream)").expect("flush");
+        let commit_pos = st_body.find("pool.row_slots = slots;").expect("commit");
+        assert!(val_pos < push_pos && push_pos < flush_pos && flush_pos < commit_pos);
+
+        // Opus P1 #4: restore_single_stream_l2_persist releases GB10 C>=4 KV pin when returning to C=1.
+        let l2_start = src
+            .find("fn restore_single_stream_l2_persist(")
+            .expect("restore l2 fn");
+        let l2_end = src[l2_start..].find("fn invalidate_qsa(").expect("restore l2 end");
+        let l2_body = &src[l2_start..l2_start + l2_end];
+        assert!(l2_body.contains("if desired == super::DynamicL2PinPlan::Unpin"));
+        assert!(l2_body.contains("self.release_single_stream_l2_persist();"));
+    }
+
+    #[test]
+    fn opus_p1_3_blind_cache_slot_alternation_is_per_run_isolated() {
+        let blind = EngineBlindCache::new(16 * 1024 * 1024, 0xABCD, Arc::default());
+        let key_a = track_g_key(0x11);
+        let key_b = track_g_key(0x22);
+        let contract_a = wave2a_contract(Some("tenant-a"), Some("run-a"), false, 300);
+        let contract_b = wave2a_contract(Some("tenant-b"), Some("run-b"), false, 300);
+
+        let toks_a1: Vec<i32> = (0..16).collect();
+        let toks_a2: Vec<i32> = (0..24).collect();
+        let toks_b1: Vec<i32> = (100..116).collect();
+        let p_a1 = encode_session_payload(&wave4b_raw_state(&toks_a1).build_state().unwrap());
+        let p_a2 = encode_session_payload(&wave4b_raw_state(&toks_a2).build_state().unwrap());
+        let p_b1 = encode_session_payload(&wave4b_raw_state(&toks_b1).build_state().unwrap());
+
+        // Seal run-A slot 0, interleave run-B (must NOT shift run-A's counter!), then seal run-A slot 1.
+        blind
+            .seal_checkpoint(
+                &key_a,
+                &contract_a,
+                Some(1),
+                BlindPrefix {
+                    tokens: &toks_a1,
+                    image_hashes: &[],
+                    mrope_positions: &[],
+                },
+                &p_a1,
+                1000,
+            )
+            .unwrap();
+        blind
+            .seal_checkpoint(
+                &key_b,
+                &contract_b,
+                Some(1),
+                BlindPrefix {
+                    tokens: &toks_b1,
+                    image_hashes: &[],
+                    mrope_positions: &[],
+                },
+                &p_b1,
+                1001,
+            )
+            .unwrap();
+        blind
+            .seal_checkpoint(
+                &key_a,
+                &contract_a,
+                Some(1),
+                BlindPrefix {
+                    tokens: &toks_a2,
+                    image_hashes: &[],
+                    mrope_positions: &[],
+                },
+                &p_a2,
+                1002,
+            )
+            .unwrap();
+
+        // Both run-A checkpoints must coexist: query matching only toks_a1 (diverging at tok 16)
+        // still recovers slot 0, while query matching toks_a2 recovers slot 1!
+        let mut diverged = toks_a1.clone();
+        diverged.extend_from_slice(&[999, 998, 997]);
+        let hit_a1 = blind
+            .open_checkpoint(
+                &key_a,
+                &contract_a,
+                Some(1),
+                BlindPrefix {
+                    tokens: &diverged,
+                    image_hashes: &[],
+                    mrope_positions: &[],
+                },
+                1003,
+            )
+            .expect("interleaved run-B must not cause run-A seal 2 to overwrite run-A slot 0");
+        assert_eq!(hit_a1.header().prompt_token_len, 16);
+
+        let mut extended = toks_a2.clone();
+        extended.push(555);
+        let hit_a2 = blind
+            .open_checkpoint(
+                &key_a,
+                &contract_a,
+                Some(1),
+                BlindPrefix {
+                    tokens: &extended,
+                    image_hashes: &[],
+                    mrope_positions: &[],
+                },
+                1003,
+            )
+            .expect("run-A slot 1 must also exist");
+        assert_eq!(hit_a2.header().prompt_token_len, 24);
     }
 }

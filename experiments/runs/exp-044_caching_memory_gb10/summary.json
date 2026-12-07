@@ -104,15 +104,15 @@
     }
   },
   "spark_cuda_test_counts": {
-    "qwen4_cache": 127,
+    "qwen4_cache": 128,
     "qwen4_core": 5,
     "qwen4_kernels": 277,
     "qwen4_model": 10,
     "qwen4_rdma": 8,
-    "qwen4_server_lib": 664,
+    "qwen4_server_lib": 665,
     "qwen4_server_e2e": 3,
     "qwen4_weights": 48,
-    "total_passed": 1142,
+    "total_passed": 1144,
     "total_failed": 0
   }
 }

@@ -204,7 +204,10 @@ impl Drop for ObjectEraseSecret {
             page_id, slot_idx, ..
         } = self.storage
         {
-            secret_slab().lock().unwrap().free(page_id, slot_idx);
+            secret_slab()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .free(page_id, slot_idx);
         }
     }
 }
@@ -823,6 +826,7 @@ struct ProtectedSlabPage {
     base: *mut u8,
     len: usize,
     locked_in_ram: bool,
+    excluded_from_dump: bool,
     free_slots: Vec<usize>,
     live_count: usize,
 }
@@ -849,6 +853,9 @@ impl ProtectedSecretSlab {
 
     fn alloc(&mut self, strict: bool) -> Result<(usize, usize, *mut [u8; 32]), BlindCacheError> {
         for (&page_id, page) in &mut self.pages {
+            if strict && !(page.locked_in_ram && page.excluded_from_dump) {
+                continue;
+            }
             if let Some(slot_idx) = page.free_slots.pop() {
                 page.live_count += 1;
                 // SAFETY: `slot_idx * 32 + 32 <= page.len` and `base` is page-aligned (>= 32).
@@ -916,6 +923,7 @@ impl ProtectedSecretSlab {
                 base,
                 len: page_size,
                 locked_in_ram: locked,
+                excluded_from_dump: excluded,
                 free_slots,
                 live_count: 1,
             },
@@ -2422,14 +2430,23 @@ mod tests {
             None
         }
 
+        // Serialize against parallel ephemeral_blind_cache tests so process-wide VmLck reflects
+        // only this test's isolated ProtectedSecretSlab allocations and munlock+munmap frees.
+        let _global_guard = secret_slab().lock().unwrap_or_else(|e| e.into_inner());
         let baseline_kb = read_vmlck_kb().unwrap_or(0);
-        let secrets: Vec<_> = (0..256)
-            .map(|_| ObjectEraseSecret::generate(MemoryProtectionMode::BestEffort).unwrap())
-            .collect();
+        let mut slab = ProtectedSecretSlab::new();
+        let mut handles = Vec::with_capacity(256);
+        for _ in 0..256 {
+            let (page_id, slot_idx, _) = slab.alloc(false).unwrap();
+            handles.push((page_id, slot_idx));
+        }
         let peak_kb = read_vmlck_kb().unwrap_or(0);
-        let peak_pages = protected_secret_slab_page_count();
-        drop(secrets);
+        let peak_pages = slab.page_count();
+        for (page_id, slot_idx) in handles {
+            slab.free(page_id, slot_idx);
+        }
         let after_kb = read_vmlck_kb().unwrap_or(0);
+        assert_eq!(slab.page_count(), 0);
         eprintln!(
             "[BENCH_P2_19_MLOCK] 256 ObjectEraseSecrets: baseline_VmLck={} KiB, peak_VmLck={} KiB ({} slab pages), after_drop_VmLck={} KiB",
             baseline_kb, peak_kb, peak_pages, after_kb

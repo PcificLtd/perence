@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Binary magic header for `.q4state` frozen tool state files.
 pub const STATE_SNAPSHOT_MAGIC: [u8; 8] = *b"Q4STAT01";
@@ -243,11 +244,35 @@ pub struct FrozenToolStateInput<'a> {
 }
 
 /// In-memory owner of a frozen tool snapshot header and contiguous 256-byte-aligned binary payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A state marked with [`Self::with_zeroize_on_drop`] (a decrypted or assembled blind checkpoint)
+/// overwrites its plaintext tensor bytes and prompt tokens before its memory is freed, and so do
+/// its clones.
+#[derive(Debug, Clone)]
 pub struct FrozenToolState {
     header: StateSnapshotHeader,
     payload: Vec<u8>,
     prompt_tokens: Vec<i32>,
+    zeroize_on_drop: bool,
+}
+
+/// Equality is over the snapshot contents; whether a copy zeroizes on drop is not part of it.
+impl PartialEq for FrozenToolState {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.payload == other.payload
+            && self.prompt_tokens == other.prompt_tokens
+    }
+}
+
+impl Eq for FrozenToolState {}
+
+impl Drop for FrozenToolState {
+    fn drop(&mut self) {
+        if self.zeroize_on_drop {
+            self.zeroize_payload();
+        }
+    }
 }
 
 impl FrozenToolState {
@@ -287,7 +312,8 @@ impl FrozenToolState {
             .len()
             .checked_mul(4)
             .ok_or_else(|| StateSnapshotError::InvalidInput("prompt_tokens size overflow".into()))?;
-        let mut prompt_raw = Vec::with_capacity(prompt_bytes_len);
+        // The serialized prompt is customer text: wipe this temporary copy when it goes.
+        let mut prompt_raw = Zeroizing::new(Vec::with_capacity(prompt_bytes_len));
         for &tok in input.prompt_tokens {
             prompt_raw.extend_from_slice(&tok.to_le_bytes());
         }
@@ -359,7 +385,26 @@ impl FrozenToolState {
             header,
             payload,
             prompt_tokens: input.prompt_tokens.to_vec(),
+            zeroize_on_drop: false,
         })
+    }
+
+    /// Marks this state (and every clone made from it) to zeroize its plaintext on drop.
+    pub fn with_zeroize_on_drop(mut self) -> Self {
+        self.zeroize_on_drop = true;
+        self
+    }
+
+    /// Whether this state zeroizes its plaintext on drop (it holds blind-run data).
+    pub fn zeroizes_on_drop(&self) -> bool {
+        self.zeroize_on_drop
+    }
+
+    /// Overwrites every tensor byte and prompt token with zeros. Lengths and the header are kept,
+    /// so the state stays well-formed but carries no customer data.
+    pub fn zeroize_payload(&mut self) {
+        self.payload.as_mut_slice().zeroize();
+        self.prompt_tokens.as_mut_slice().zeroize();
     }
 
     /// Stamps the weights + kernels fingerprint that produced this state into its header.
@@ -603,6 +648,7 @@ impl FrozenToolState {
             header,
             payload,
             prompt_tokens,
+            zeroize_on_drop: false,
         })
     }
 }
@@ -2162,5 +2208,31 @@ mod tests {
             .resolve_for_request(Some("planner"), Some("2.0.1"), &tokens)
             .expect("must resolve from in-memory bank even when disk write fails");
         assert_eq!(hit.header().prompt_token_len, tokens.len());
+    }
+
+    #[test]
+    fn zeroize_payload_wipes_every_tensor_byte_and_prompt_token() {
+        let mut state = make_sample_state("planner", "2.0.1", 0xa7, 1000);
+        assert!(state.payload().iter().any(|b| *b != 0));
+        let (payload_len, token_len) = (state.payload().len(), state.prompt_tokens().len());
+        assert!(!state.zeroizes_on_drop(), "ordinary states keep their bytes");
+
+        state.zeroize_payload();
+
+        assert_eq!(state.payload().len(), payload_len, "length kept");
+        assert_eq!(state.prompt_tokens().len(), token_len, "length kept");
+        assert!(state.payload().iter().all(|b| *b == 0), "every tensor byte wiped");
+        assert!(state.prompt_tokens().iter().all(|t| *t == 0), "every token wiped");
+        assert!(state.full_k().iter().all(|b| *b == 0));
+        assert!(state.ssm().iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn zeroize_on_drop_marking_survives_clone_but_not_equality() {
+        let plain = make_sample_state("planner", "2.0.1", 0x11, 7);
+        let protected = plain.clone().with_zeroize_on_drop();
+        assert!(protected.zeroizes_on_drop());
+        assert!(protected.clone().zeroizes_on_drop(), "clones of blind data also wipe");
+        assert_eq!(protected, plain, "equality compares contents only");
     }
 }

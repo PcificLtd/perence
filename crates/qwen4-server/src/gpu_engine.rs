@@ -6660,7 +6660,8 @@ impl EngineBlindCache {
             .split_first_chunk::<BLIND_PREFIX_KEY_BYTES>()
             .ok_or(qwen4_cache::BlindCacheError::IntegrityFailure)?;
         let state = decode_session_payload(payload)
-            .map_err(|_| qwen4_cache::BlindCacheError::IntegrityFailure)?;
+            .map_err(|_| qwen4_cache::BlindCacheError::IntegrityFailure)?
+            .with_zeroize_on_drop();
         let depth = state.header().prompt_token_len;
         let request_key = self.prefix_key(binding.tenant_id, prefix, depth);
         if request_key.as_ref() != Some(sealed_key) || !state.matches_prefix(prefix.tokens) {
@@ -6867,6 +6868,100 @@ impl<B: AsRef<[u8]>> RawCapturedSessionState<B> {
     }
 }
 
+/// Owns a reusable host capture buffer. When `sanitize` is set (a blind run), every byte of the
+/// buffer, including any tail an earlier, larger capture left behind, is zeroized whenever
+/// ownership leaves the save: when [`Self::into_reusable`] hands it back to the idle pool, and when
+/// it is dropped on an error or a panic. A blind checkpoint is only ever stored encrypted, so no
+/// plaintext copy may outlive the save in a buffer that the pool keeps for later requests.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) struct SanitizingCaptureBuf<B: AsMut<[u8]>> {
+    buf: Option<B>,
+    sanitize: bool,
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B: AsMut<[u8]>> SanitizingCaptureBuf<B> {
+    pub fn new(buf: B, sanitize: bool) -> Self {
+        Self {
+            buf: Some(buf),
+            sanitize,
+        }
+    }
+
+    /// Returns the buffer for reuse, zeroized in full first when it held blind state.
+    pub fn into_reusable(mut self) -> B {
+        let mut buf = self.buf.take().expect("capture buffer present");
+        if self.sanitize {
+            zeroize::Zeroize::zeroize(buf.as_mut());
+        }
+        buf
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B: AsMut<[u8]>> Drop for SanitizingCaptureBuf<B> {
+    fn drop(&mut self) {
+        if self.sanitize
+            && let Some(buf) = self.buf.as_mut()
+        {
+            zeroize::Zeroize::zeroize(buf.as_mut());
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B: AsMut<[u8]> + AsRef<[u8]>> AsRef<[u8]> for SanitizingCaptureBuf<B> {
+    fn as_ref(&self) -> &[u8] {
+        self.buf.as_ref().expect("capture buffer present").as_ref()
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+impl<B: AsMut<[u8]>> AsMut<[u8]> for SanitizingCaptureBuf<B> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.buf.as_mut().expect("capture buffer present").as_mut()
+    }
+}
+
+/// Copies `payload` into the front of the reusable host `staging` buffer and runs `upload` on that
+/// prefix. `upload` must finish every transfer that reads the prefix before it returns. When
+/// `sanitize` is set (a decrypted blind checkpoint), the whole staging buffer, including the tail
+/// an earlier, larger payload used, is zeroized afterwards whether the upload succeeded, failed or
+/// panicked, so no plaintext survives in the buffer for the next request.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn upload_via_staging<B: AsMut<[u8]> + ?Sized, T>(
+    staging: &mut B,
+    payload: &[u8],
+    sanitize: bool,
+    upload: impl FnOnce(&[u8]) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    /// Zeroizes the whole staging buffer when dropped, which covers success, early error returns
+    /// and unwinding alike.
+    struct WipeStaging<'a> {
+        bytes: &'a mut [u8],
+        sanitize: bool,
+    }
+    impl Drop for WipeStaging<'_> {
+        fn drop(&mut self) {
+            if self.sanitize {
+                zeroize::Zeroize::zeroize(&mut *self.bytes);
+            }
+        }
+    }
+    let staged = WipeStaging {
+        bytes: staging.as_mut(),
+        sanitize,
+    };
+    anyhow::ensure!(
+        payload.len() <= staged.bytes.len(),
+        "staging buffer of {} bytes cannot hold a {}-byte payload",
+        staged.bytes.len(),
+        payload.len()
+    );
+    staged.bytes[..payload.len()].copy_from_slice(payload);
+    upload(&staged.bytes[..payload.len()])
+}
+
 /// One L2 checkpoint save handed to the background saver thread (owned: no borrows of the
 /// request outlive the decode thread's call).
 #[cfg(any(feature = "cuda", test))]
@@ -6908,7 +7003,7 @@ pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
     turn: Option<u64>,
     job: &SessionSaveJob<B>,
 ) -> anyhow::Result<qwen4_cache::SealOutcome> {
-    let state = job.raw.build_state()?;
+    let state = job.raw.build_state()?.with_zeroize_on_drop();
     let payload = WipeOnDrop(encode_session_payload(&state));
     blind
         .seal_checkpoint(
@@ -6924,6 +7019,38 @@ pub(crate) fn run_blind_session_save_job<B: AsRef<[u8]>>(
             unix_now_secs(),
         )
         .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// Where a background save stores its checkpoint: sealed in the blind cache under the client key,
+/// or in the plaintext checkpoint store when `None`.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) type BlindSaveTarget<'a> = (
+    &'a EngineBlindCache,
+    &'a crate::tool_routing::BlindCacheKey,
+    Option<u64>,
+);
+
+/// The body of one background save thread: stores the checkpoint (sealed when `blind` is set,
+/// plaintext otherwise), logs the outcome and returns the capture buffer for reuse. A blind
+/// capture buffer comes back zeroized in full; see [`SanitizingCaptureBuf`].
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn run_session_save_and_recycle<B: AsRef<[u8]> + AsMut<[u8]>>(
+    caches: &std::sync::Mutex<EngineSessionCaches>,
+    blind: Option<BlindSaveTarget<'_>>,
+    job: SessionSaveJob<SanitizingCaptureBuf<B>>,
+) -> B {
+    let depth = job.raw.prompt_tokens.len();
+    match blind {
+        Some((cache, key, turn)) => match run_blind_session_save_job(cache, key, turn, &job) {
+            Ok(outcome) => tracing::info!(?outcome, depth, "sealed blind L2 session checkpoint"),
+            Err(err) => tracing::warn!(error = %err, "failed to seal blind L2 session checkpoint"),
+        },
+        None => match run_session_save_job(caches, &job) {
+            Ok(outcome) => tracing::info!(?outcome, depth, "saved L2 session checkpoint"),
+            Err(err) => tracing::warn!(error = %err, "failed to save L2 session checkpoint"),
+        },
+    }
+    job.raw.buf.into_reusable()
 }
 
 /// Wall-clock unix seconds, the time base of the blind cache.
@@ -7241,11 +7368,14 @@ fn push_session_section(out: &mut Vec<u8>, bytes: &[u8]) {
 /// Serializes a captured live state (KV + SSM + conv + PLE + MTP boundary) for the L2 store.
 pub fn encode_session_payload(state: &qwen4_cache::FrozenToolState) -> Vec<u8> {
     let hdr = state.header();
-    let tokens: Vec<u8> = state
-        .prompt_tokens()
-        .iter()
-        .flat_map(|t| t.to_le_bytes())
-        .collect();
+    // Customer prompt text: this temporary copy is wiped when it goes.
+    let tokens: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
+        state
+            .prompt_tokens()
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect(),
+    );
     let mut out = Vec::with_capacity(state.payload().len() + 256);
     out.extend_from_slice(SESSION_PAYLOAD_MAGIC);
     push_session_section(&mut out, hdr.tool_id.as_bytes());
@@ -13461,8 +13591,8 @@ mod cuda_engine {
         select_v13_moe_path, should_use_v13_shared_down_prefill, v13_shared_down_tile_rows,
     };
     use super::{
-        BlindPrefix, EngineBlindCache, SharedBlindCache, run_blind_session_save_job,
-        session_checkpoint_save_allowed, unix_now_secs, safe_session_checkpoint_depth, mrope_next_pos,
+        BlindPrefix, EngineBlindCache, SharedBlindCache, SanitizingCaptureBuf,
+        run_session_save_and_recycle, upload_via_staging, session_checkpoint_save_allowed, unix_now_secs, safe_session_checkpoint_depth, mrope_next_pos,
         resolve_w4a4_prefill_min_b_for_hw, qsa_chunk_eligible, qsa_chunk_positions,
         adaptive_think_shrink_ema, dflash2_pacing_sample, should_save_mtp_verify_hc,
         CONCURRENT_SPEC_K, CONCURRENT_SPEC_REPLAY_ROWS, ConcurrentSpecPartition,
@@ -13498,7 +13628,7 @@ mod cuda_engine {
         sample_full_logits_row, concurrent_topk_reduce_sampling, CONCURRENT_TOPK_READBACK_BYTES,
         BackgroundSessionSaver, CaptureSizes, CaptureSpans, RawCapturedSessionState,
         SESSION_PINNED_POOL_MAX_IDLE, SessionSaveJob, lock_session_caches, plan_capture_spans,
-        push_pinned_buf_capped, run_session_save_job,
+        push_pinned_buf_capped,
         combine_v14_drafts, concurrent_graph_bucket, concurrent_graph_reusable,
         concurrent_pool_view, is_exact_l1_hit, parse_default_on_env, parse_mtp_verify_readback,
         plan_l1_bake, plan_vision_l3_write_through, select_v14_gdn_verify, select_v14_hc_pair,
@@ -35417,10 +35547,13 @@ mod cuda_engine {
         /// FP8 scales, MTP K/V + boundary hidden state, active 30 MiB SSM bank, GDN conv pool,
         /// Layer-1 PLE conv) into a reusable pinned capture buffer and synchronizes ONCE
         /// (~1.5 ms over PCIe Gen5) without blocking on unrelated in-flight background saves.
+        /// `sanitize` (a blind run) makes the buffer zeroize in full on every way out of the
+        /// save, a failed capture included; see [`SanitizingCaptureBuf`].
         fn capture_live_state_pinned_raw(
             &mut self,
             prompt_len: usize,
-        ) -> Result<(PinnedHostBuffer, CaptureSpans)> {
+            sanitize: bool,
+        ) -> Result<(SanitizingCaptureBuf<PinnedHostBuffer>, CaptureSpans)> {
             for buf in self.session_saver.reclaim_finished() {
                 push_pinned_buf_capped(&mut self.capture_pinned_pool, buf, SESSION_PINNED_POOL_MAX_IDLE);
             }
@@ -35445,7 +35578,7 @@ mod cuda_engine {
                 ple_conv_bytes: self.ple_layer1.as_ref().map(|_| PLE_CONV_STATE_BYTES),
                 hc_bytes: HC_STREAM_BYTES,
             });
-            let mut pinned = if let Some(pos) = self
+            let pinned = if let Some(pos) = self
                 .capture_pinned_pool
                 .iter()
                 .position(|b| b.len() >= spans.total)
@@ -35457,6 +35590,7 @@ mod cuda_engine {
                     .alloc_pinned_host_bytes(spans.total)
                     .context("alloc pinned capture buffer")?
             };
+            let mut pinned = SanitizingCaptureBuf::new(pinned, sanitize);
             let stream = self.backend.raw_stream();
             let mut copies: Vec<(std::ops::Range<usize>, u64)> = Vec::with_capacity(48);
             let full_layers = self.layers.iter().filter_map(|l| match &l.attn {
@@ -35491,11 +35625,13 @@ mod cuda_engine {
             if let (Some(r), Some(ple)) = (spans.ple_conv.as_ref(), self.ple_layer1.as_ref()) {
                 copies.push((r.clone(), ple.conv_state.device_ptr()));
             }
-            let buf = pinned.as_mut_slice();
+            let buf = pinned.as_mut();
             for (dst, src) in copies {
-                self.mem_ops
-                    .memcpy_dtoh_async(&mut buf[dst], src, stream)
-                    .context("DtoH live state capture")?;
+                if let Err(err) = self.mem_ops.memcpy_dtoh_async(&mut buf[dst], src, stream) {
+                    // Copies already queued must land before the buffer is wiped and freed.
+                    let _ = self.backend.synchronize();
+                    return Err(err).context("DtoH live state capture");
+                }
             }
             self.backend.synchronize()?;
             Ok((pinned, spans))
@@ -35518,7 +35654,7 @@ mod cuda_engine {
             prompt_tokens: &[i32],
             next_rope_pos: i32,
         ) -> Result<FrozenToolState> {
-            let (pinned, spans) = self.capture_live_state_pinned_raw(prompt_tokens.len())?;
+            let (pinned, spans) = self.capture_live_state_pinned_raw(prompt_tokens.len(), false)?;
             let num_full_layers = self
                 .layers
                 .iter()
@@ -35536,7 +35672,7 @@ mod cuda_engine {
                 num_linear_layers: self.layers.len() - num_full_layers,
             }
             .build_state();
-            self.capture_pinned_pool.push(pinned);
+            self.capture_pinned_pool.push(pinned.into_reusable());
             state
         }
 
@@ -35897,7 +36033,7 @@ mod cuda_engine {
             let Some(run_id) = sp.contract.run_id.as_deref() else {
                 return;
             };
-            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len()) {
+            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len(), sp.blind_key.is_some()) {
                 Ok(captured) => captured,
                 Err(err) => {
                     warn!(error = %err, "failed to capture L2 session checkpoint");
@@ -35942,18 +36078,8 @@ mod cuda_engine {
                 .blind_key
                 .map(|key| (Arc::clone(&self.blind_cache), key.clone(), sp.cache_turn));
             let reclaimed = self.session_saver.spawn_tagged(Some(run_id_owned), move || {
-                let depth = job.raw.prompt_tokens.len();
-                match &blind {
-                    Some((cache, key, turn)) => match run_blind_session_save_job(cache, key, *turn, &job) {
-                        Ok(outcome) => info!(?outcome, depth, "sealed blind L2 session checkpoint"),
-                        Err(err) => warn!(error = %err, "failed to seal blind L2 session checkpoint"),
-                    },
-                    None => match run_session_save_job(&caches, &job) {
-                        Ok(outcome) => info!(?outcome, depth, "saved L2 session checkpoint"),
-                        Err(err) => warn!(error = %err, "failed to save L2 session checkpoint"),
-                    },
-                }
-                job.raw.buf
+                let target = blind.as_ref().map(|(cache, key, turn)| (&**cache, key, *turn));
+                run_session_save_and_recycle(&caches, target, job)
             });
             for buf in reclaimed {
                 push_pinned_buf_capped(&mut self.capture_pinned_pool, buf, SESSION_PINNED_POOL_MAX_IDLE);
@@ -35972,7 +36098,7 @@ mod cuda_engine {
             if ttl_secs == 0 {
                 return;
             }
-            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len()) {
+            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len(), false) {
                 Ok(captured) => captured,
                 Err(err) => {
                     warn!(error = %err, "failed to capture static system prefix state");
@@ -36015,41 +36141,55 @@ mod cuda_engine {
             }
             push_pinned_buf_capped(
                 &mut self.capture_pinned_pool,
-                raw.buf,
+                raw.buf.into_reusable(),
                 SESSION_PINNED_POOL_MAX_IDLE,
             );
         }
 
         /// Uploads a snapshot from host memory through the pinned staging buffer into the live
         /// KV / SSM bank 0 / conv / PLE pools and sets `cur_pos` / `next_rope_pos`. Synchronizes
-        /// before returning. Callers validate with [`Self::check_snapshot_fits`] first.
+        /// before returning. Callers validate with [`Self::check_snapshot_fits`] first. A blind
+        /// checkpoint (one that zeroizes on drop) leaves the staging buffer zeroized in full on
+        /// every exit; see [`upload_via_staging`].
         fn upload_snapshot_from_host(&mut self, state: &FrozenToolState) -> Result<()> {
             let hdr = state.header();
+            self.backend.make_current()?;
+            let payload = state.payload();
+            let mut staging = match self.restore_pinned_buf.take() {
+                Some(buf) if buf.len() >= payload.len() => buf,
+                _ => self
+                    .backend
+                    .alloc_pinned_host_bytes(payload.len())
+                    .context("alloc pinned restore buffer")?,
+            };
+            let uploaded = upload_via_staging(&mut staging, payload, state.zeroizes_on_drop(), |staged| {
+                let copied = self.upload_snapshot_sections(hdr, staged);
+                if copied.is_err() {
+                    // Copies already queued must finish reading the staging buffer first.
+                    let _ = self.backend.synchronize();
+                }
+                copied
+            });
+            self.restore_pinned_buf = Some(staging);
+            uploaded?;
+            self.cur_pos = hdr.prompt_token_len as i32;
+            self.invalidate_qsa();
+            self.next_rope_pos = hdr.next_rope_pos;
+            Ok(())
+        }
+
+        /// Copies every snapshot section of `pinned_slice` (the staged payload) into the live
+        /// pools and synchronizes.
+        fn upload_snapshot_sections(
+            &mut self,
+            hdr: &qwen4_cache::StateSnapshotHeader,
+            pinned_slice: &[u8],
+        ) -> Result<()> {
             let (kv_data_bytes, kv_scale_bytes) =
                 kv_layer_data_and_scale_bytes(hdr.prompt_token_len, hdr.kv_dtype);
             let kv_layer_bytes = kv_layer_snapshot_bytes(hdr.prompt_token_len, hdr.kv_dtype);
-            self.backend.make_current()?;
             let stream = self.backend.raw_stream();
-            let payload = state.payload();
-            let need_realloc = self
-                .restore_pinned_buf
-                .as_ref()
-                .is_none_or(|b| b.len() < payload.len());
-            if need_realloc {
-                let pinned = self
-                    .backend
-                    .alloc_pinned_host_bytes(payload.len())
-                    .context("alloc pinned restore buffer")?;
-                self.restore_pinned_buf = Some(pinned);
-            }
-
             let ssm_bank0_ptr = self.ssm_pool_ptr_for_bank(0);
-            let pinned = self
-                .restore_pinned_buf
-                .as_mut()
-                .expect("pinned restore buffer allocated");
-            pinned.as_mut_slice()[..payload.len()].copy_from_slice(payload);
-            let pinned_slice = &pinned.as_slice()[..payload.len()];
 
             let ssm_span = hdr.ssm_bytes;
             let conv_span = hdr.conv_bytes;
@@ -36162,9 +36302,6 @@ mod cuda_engine {
             }
 
             self.backend.synchronize()?;
-            self.cur_pos = hdr.prompt_token_len as i32;
-            self.invalidate_qsa();
-            self.next_rope_pos = hdr.next_rope_pos;
             Ok(())
         }
 
@@ -55087,6 +55224,207 @@ mod tests {
             .expect("open");
         assert_eq!(state.payload(), expected.payload());
         assert_eq!(state.prompt_tokens(), tokens.as_slice());
+    }
+
+    /// Sentinel byte that fills fake transfer buffers, so any byte a wipe misses is visible.
+    const T3A_SENTINEL: u8 = 0xc3;
+
+    /// A fake transfer buffer that records, as it is freed, whether every byte was zero. It lets a
+    /// test prove a wipe happened before the free without ever reading freed memory.
+    struct T3aDropProbe {
+        bytes: Vec<u8>,
+        zero_at_free: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl AsRef<[u8]> for T3aDropProbe {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    impl AsMut<[u8]> for T3aDropProbe {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes
+        }
+    }
+
+    impl Drop for T3aDropProbe {
+        fn drop(&mut self) {
+            *self.zero_at_free.lock().unwrap() = Some(self.bytes.iter().all(|b| *b == 0));
+        }
+    }
+
+    /// A blind save job whose capture buffer is a reused pool buffer `extra` bytes larger than the
+    /// capture, with the capture prefix holding real state and the tail holding sentinel bytes left
+    /// by an earlier, larger capture.
+    fn t3a_blind_job(tokens: &[i32], extra: usize, sanitize: bool) -> SessionSaveJob<SanitizingCaptureBuf<Vec<u8>>> {
+        let raw = wave4b_raw_state(tokens);
+        let mut buf = raw.buf;
+        buf.resize(raw.spans.total + extra, T3A_SENTINEL);
+        SessionSaveJob {
+            raw: RawCapturedSessionState {
+                buf: SanitizingCaptureBuf::new(buf, sanitize),
+                spans: raw.spans,
+                tool_id: raw.tool_id,
+                release: raw.release,
+                prompt_tokens: raw.prompt_tokens,
+                next_rope_pos: raw.next_rope_pos,
+                kv_dtype: raw.kv_dtype,
+                num_full_layers: raw.num_full_layers,
+                num_linear_layers: raw.num_linear_layers,
+            },
+            contract: wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600),
+            image_hashes: Vec::new(),
+            mrope: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn t3a_blind_save_returns_a_fully_zeroized_capture_buffer_to_the_pool() {
+        let caches = Mutex::new(wave2a_caches(None));
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let key = track_g_key(0x66);
+        let tokens: Vec<i32> = (0..40).collect();
+
+        // A larger pooled buffer first, then a smaller one: both come back zero in full.
+        for (turn, extra) in [(1u64, 4096usize), (2, 64)] {
+            let job = t3a_blind_job(&tokens[..40 - turn as usize * 8], extra, true);
+            let total = job.raw.buf.as_ref().len();
+            let buf = run_session_save_and_recycle(&caches, Some((&blind, &key, Some(turn))), job);
+            assert_eq!(buf.len(), total, "the pool gets the same allocation back");
+            assert!(buf.iter().all(|b| *b == 0), "turn {turn}: plaintext survived in the pooled buffer");
+        }
+        assert_eq!(blind.stats().seals, 2, "the checkpoints were still sealed");
+        let mut plain = lock_session_caches(&caches);
+        assert!(plain.restore_checkpoint(&wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600), &tokens, &[], &[])
+            .expect("lookup")
+            .is_none(), "a blind save never reaches the plaintext store");
+    }
+
+    #[test]
+    fn t3a_failed_blind_save_still_zeroizes_the_capture_buffer() {
+        let caches = Mutex::new(wave2a_caches(None));
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let key = track_g_key(0x66);
+        // No tenant: sealing fails after the state was built from the plaintext capture.
+        let mut job = t3a_blind_job(&(0..24).collect::<Vec<i32>>(), 512, true);
+        job.contract = wave2a_contract(None, Some("run-1"), false, 600);
+        let buf = run_session_save_and_recycle(&caches, Some((&blind, &key, Some(1))), job);
+        assert_eq!(blind.stats().seals, 0);
+        assert!(buf.iter().all(|b| *b == 0), "an error exit returned plaintext to the pool");
+    }
+
+    #[test]
+    fn t3a_panicking_blind_save_zeroizes_the_capture_buffer_before_freeing_it() {
+        let zero_at_free = Arc::new(Mutex::new(None));
+        let raw = wave4b_raw_state(&(0..16).collect::<Vec<i32>>());
+        let mut spans = raw.spans.clone();
+        spans.ssm = spans.total..spans.total + 1; // out of range: building the state panics
+        let probe = T3aDropProbe {
+            bytes: raw.buf.clone(),
+            zero_at_free: Arc::clone(&zero_at_free),
+        };
+        let job = SessionSaveJob {
+            raw: RawCapturedSessionState {
+                buf: SanitizingCaptureBuf::new(probe, true),
+                spans,
+                tool_id: raw.tool_id.clone(),
+                release: raw.release.clone(),
+                prompt_tokens: raw.prompt_tokens.clone(),
+                next_rope_pos: raw.next_rope_pos,
+                kv_dtype: raw.kv_dtype,
+                num_full_layers: raw.num_full_layers,
+                num_linear_layers: raw.num_linear_layers,
+            },
+            contract: wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600),
+            image_hashes: Vec::new(),
+            mrope: Vec::new(),
+        };
+        let mut saver: BackgroundSessionSaver<T3aDropProbe> = BackgroundSessionSaver::default();
+        assert!(saver
+            .spawn(move || {
+                let caches = Mutex::new(wave2a_caches(None));
+                let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+                let key = track_g_key(0x66);
+                run_session_save_and_recycle(&caches, Some((&blind, &key, Some(1))), job)
+            })
+            .is_none());
+        assert!(saver.join().is_none(), "the worker panicked, so nothing returns to the pool");
+        assert_eq!(*zero_at_free.lock().unwrap(), Some(true), "the buffer was freed holding plaintext");
+    }
+
+    #[test]
+    fn t3a_plaintext_save_keeps_ordinary_buffer_reuse_without_a_wipe() {
+        let caches = Mutex::new(wave2a_caches(None));
+        let tokens: Vec<i32> = (0..40).collect();
+        let job = t3a_blind_job(&tokens, 32, false);
+        let before = job.raw.buf.as_ref().to_vec();
+        let buf = run_session_save_and_recycle(&caches, None, job);
+        assert_eq!(buf, before, "a plaintext save hands its buffer back untouched");
+        let hit = lock_session_caches(&caches)
+            .restore_checkpoint(&wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600), &tokens, &[], &[])
+            .expect("lookup");
+        assert!(hit.is_some(), "the plaintext checkpoint was stored");
+    }
+
+    #[test]
+    fn t3a_blind_restore_staging_is_zeroized_in_full_after_every_upload() {
+        let mut staging = vec![T3A_SENTINEL; 256];
+        let large: Vec<u8> = (0..200u8).map(|b| b | 1).collect();
+        let small = vec![0x5au8; 48];
+
+        // A larger restore followed by a smaller one: the tail of the first never survives.
+        for payload in [&large, &small] {
+            let mut seen = Vec::new();
+            upload_via_staging(&mut staging, payload, true, |bytes| {
+                seen = bytes.to_vec();
+                Ok(())
+            })
+            .expect("upload");
+            assert_eq!(&seen, payload, "the upload saw exactly the payload");
+            assert!(staging.iter().all(|b| *b == 0), "plaintext survived in the staging buffer");
+        }
+
+        // A failed upload wipes too.
+        let err = upload_via_staging(&mut staging, &large, true, |_| -> anyhow::Result<()> {
+            anyhow::bail!("injected H2D failure")
+        });
+        assert!(err.is_err());
+        assert!(staging.iter().all(|b| *b == 0), "an error exit left plaintext in staging");
+
+        // A panicking upload wipes during unwinding.
+        let mut staging = vec![T3A_SENTINEL; 64];
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = upload_via_staging(&mut staging, &small, true, |_| -> anyhow::Result<()> {
+                panic!("injected panic mid-upload")
+            });
+        }));
+        assert!(unwound.is_err());
+        assert!(staging.iter().all(|b| *b == 0), "a panic left plaintext in staging");
+
+        // Plaintext checkpoints keep ordinary reuse: nothing is wiped.
+        let mut staging = vec![T3A_SENTINEL; 64];
+        upload_via_staging(&mut staging, &small, false, |_| Ok(())).expect("upload");
+        assert_eq!(&staging[..48], small.as_slice());
+        assert!(staging[48..].iter().all(|b| *b == T3A_SENTINEL));
+    }
+
+    #[test]
+    fn t3a_opened_blind_checkpoint_zeroizes_on_drop_and_plaintext_ones_do_not() {
+        let blind = EngineBlindCache::new(1 << 20, 0xfeed);
+        let key = track_g_key(0x66);
+        let contract = wave2a_contract(Some("tenant-a"), Some("run-1"), false, 600);
+        let tokens: Vec<i32> = (0..24).collect();
+        let state = track_g_state(&tokens);
+        let payload = encode_session_payload(&state);
+        blind
+            .seal_checkpoint(&key, &contract, Some(1), track_g_prefix(&tokens, &[]), &payload, unix_now_secs())
+            .expect("seal");
+        let opened = blind
+            .open_checkpoint(&key, &contract, Some(2), track_g_prefix(&tokens, &[]), unix_now_secs())
+            .expect("open");
+        assert!(opened.zeroizes_on_drop(), "decrypted blind state must wipe itself");
+        assert!(!decode_session_payload(&payload).expect("decode").zeroizes_on_drop());
     }
 
     #[test]

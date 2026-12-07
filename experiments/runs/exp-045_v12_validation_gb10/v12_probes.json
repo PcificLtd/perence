@@ -1,0 +1,123 @@
+{
+  "prose_128": {
+    "1": {
+      "reps": [
+        102.01,
+        109.92,
+        109.82
+      ],
+      "median": 109.82,
+      "per_req": 109.82,
+      "temp_c": 61
+    },
+    "4": {
+      "reps": [
+        206.45,
+        205.04,
+        199.75
+      ],
+      "median": 205.04,
+      "per_req": 51.26,
+      "temp_c": 63
+    },
+    "8": {
+      "reps": [
+        264.66,
+        274.62,
+        263.47
+      ],
+      "median": 264.66,
+      "per_req": 33.08,
+      "temp_c": 65
+    },
+    "16": {
+      "reps": [
+        348.39,
+        357.08,
+        363.15
+      ],
+      "median": 357.08,
+      "per_req": 22.32,
+      "temp_c": 68
+    },
+    "32": {
+      "reps": [
+        428.72,
+        425.46,
+        429.82
+      ],
+      "median": 428.72,
+      "per_req": 13.4,
+      "temp_c": 71
+    }
+  },
+  "json_384": {
+    "1": {
+      "agg_tok_s": 108.16,
+      "valid": 1,
+      "total": 1,
+      "wall_s": 1.4
+    },
+    "4": {
+      "agg_tok_s": 178.17,
+      "valid": 4,
+      "total": 4,
+      "wall_s": 4.34
+    },
+    "8": {
+      "agg_tok_s": 226.35,
+      "valid": 8,
+      "total": 8,
+      "wall_s": 8.12
+    },
+    "16": {
+      "agg_tok_s": 301.33,
+      "valid": 16,
+      "total": 16,
+      "wall_s": 9.51
+    },
+    "32": {
+      "agg_tok_s": 369.1,
+      "valid": 31,
+      "total": 32,
+      "wall_s": 17.73
+    },
+    "total_valid": "60/61"
+  },
+  "multi_turn": {
+    "turn1_tps": 73.3,
+    "turn1_ms": 1268.7,
+    "turn1_toks": 93,
+    "turn2_tps": 130.8,
+    "turn2_ms": 711.3,
+    "turn2_toks": 93,
+    "turn2_cached_tokens": 2298,
+    "speedup": 1.78,
+    "delete_http_status": 204
+  },
+  "f7_mixed": {
+    "dec_tokens": 153,
+    "dec_itl_p50_ms": 24.1,
+    "dec_itl_p95_ms": 123.2,
+    "dec_itl_max_ms": 142.6,
+    "long_ttft_ms": 2837.4
+  },
+  "ecu_post_probes": {
+    "active_spec_k": 8,
+    "active_v25_splits": 8,
+    "avail_mib": 83414,
+    "ecu_plan_ns_ema": 101,
+    "engram_pressure_trims": 0,
+    "l2_persist_active": false,
+    "l2_persist_releases": 0,
+    "l2_persist_restores": 0,
+    "plain_steps": 1158,
+    "pressure_state": "green",
+    "pressure_transitions": 0,
+    "sched_mode": "ecu-adaptive",
+    "spec_mode_switches": 74,
+    "spec_rounds": 917,
+    "split_spec_ticks": 0,
+    "temp_c": 74
+  }
+}

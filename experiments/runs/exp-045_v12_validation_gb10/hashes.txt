@@ -1,0 +1,2 @@
+8e265ab5fe2f57adbd3e11b34a195faeece109fc708582dd8cd3bdf97a508060  target/release/qwen4_live_server
+6bab899deaa6ea91210d8e4a03d456f69fcb8c7afb1206fae7d2ec9c84215cbd  target/release/qwen4_sm121a.cubin

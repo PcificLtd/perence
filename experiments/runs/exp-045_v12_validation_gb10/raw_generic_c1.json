@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "label": "v12-7199776-generic-c1",
+  "started_unix": 1796682557,
+  "config": {
+    "url": "http://127.0.0.1:18550",
+    "label": "v12-7199776-generic-c1",
+    "model": "Qwen4-35B-A3B-NVFP4",
+    "profile": "generic",
+    "schema_hints": false,
+    "upload_prewarm": false,
+    "delete_run_cache": false,
+    "no_blind_cache": false,
+    "cache_ttl_secs": 1800,
+    "image_format": "webp",
+    "max_image_edge": 1024,
+    "tools": [
+      "orbit",
+      "safeguard",
+      "dispute-pack",
+      "ask-pcific"
+    ],
+    "include_subjobs": true,
+    "arrival": {
+      "mode": "concurrency",
+      "levels": [
+        1
+      ],
+      "jobs_per_level": 1
+    },
+    "seed": 20261206,
+    "timeout_secs": 240,
+    "temperature": null
+  },
+  "levels": [
+    {
+      "name": "C=1",
+      "concurrency": 1,
+      "rps": null,
+      "wall_secs": 19.340925609,
+      "overall": {
+        "jobs_total": 1,
+        "jobs_passed": 0,
+        "jobs_aborted": 0,
+        "pass_rate": 0.0,
+        "goodput_jobs_per_min": 0.0,
+        "goodput_output_tok_s": 0.0,
+        "job_wall_p50_ms": 19340.404711000003,
+        "job_wall_p95_ms": 19340.404711000003,
+        "ttft_p50_ms": 529.148174,
+        "ttft_p95_ms": 3329.968235,
+        "itl_p50_ms": 23.047924000000002,
+        "itl_p95_ms": 27.555848,
+        "decode_tps_min": 103.41366475437255,
+        "decode_tps_p50": 109.44441165771913,
+        "burst_gap_p95_ms": 27.555848,
+        "trips": 5,
+        "prompt_tokens": 40590,
+        "completion_tokens": 1538,
+        "cached_tokens": 31923,
+        "schema_pass_rate": null,
+        "citation_pass_rate": null,
+        "adversarial_pass_rate": null,
+        "length_truncations": 0,
+        "repetition_loops": 0,
+        "top_failures": [
+          [
+            "orbit_no_terminal_tool",
+            1
+          ]
+        ]
+      },
+      "per_tool": {
+        "orbit": {
+          "jobs_total": 1,
+          "jobs_passed": 0,
+          "jobs_aborted": 0,
+          "pass_rate": 0.0,
+          "goodput_jobs_per_min": 0.0,
+          "goodput_output_tok_s": 0.0,
+          "job_wall_p50_ms": 19340.404711000003,
+          "job_wall_p95_ms": 19340.404711000003,
+          "ttft_p50_ms": 529.148174,
+          "ttft_p95_ms": 3329.968235,
+          "itl_p50_ms": 23.047924000000002,
+          "itl_p95_ms": 27.555848,
+          "decode_tps_min": 103.41366475437255,
+          "decode_tps_p50": 109.44441165771913,
+          "burst_gap_p95_ms": 27.555848,
+          "trips": 5,
+          "prompt_tokens": 40590,
+          "completion_tokens": 1538,
+          "cached_tokens": 31923,
+          "schema_pass_rate": null,
+          "citation_pass_rate": null,
+          "adversarial_pass_rate": null,
+          "length_truncations": 0,
+          "repetition_loops": 0,
+          "top_failures": [
+            [
+              "orbit_no_terminal_tool",
+              1
+            ]
+          ]
+        }
+      },
+      "jobs": [
+        {
+          "index": 0,
+          "tool": "orbit",
+          "tenant": "Lumen & Loop",
+          "scenario": "orbit/find_category",
+          "run_id": "f440bfc8-27f4-4a93-aa4a-3bfa2593425c",
+          "started_ms": 0.052624000000000004,
+          "wall_ms": 19340.404711000003,
+          "passed": false,
+          "aborted": false,
+          "failure": "orbit_no_terminal_tool",
+          "failure_detail": "no submit_listing or cannot_list within 5 trips",
+          "checks": {
+            "schema_ok": null,
+            "citation_ok": null,
+            "adversarial_ok": null
+          },
+          "trips": [
+            {
+              "call": "orbit",
+              "trip": 1,
+              "status": 200,
+              "error": null,
+              "wall_ms": 3428.889307,
+              "ttft_ms": 3329.968235,
+              "itl_p50_ms": 65.968384,
+              "itl_p95_ms": 65.968384,
+              "burst_gap_p95_ms": 65.968384,
+              "prompt_tokens": 7496,
+              "completion_tokens": 28,
+              "cached_tokens": 0,
+              "decode_tps": 283.0539483033501,
+              "finish_reason": "tool_calls",
+              "tool_calls": [
+                "choose_category"
+              ],
+              "repetition_loop": false,
+              "retried_409": false,
+              "aborted": false
+            },
+            {
+              "call": "orbit",
+              "trip": 2,
+              "status": 200,
+              "error": null,
+              "wall_ms": 6051.416037,
+              "ttft_ms": 614.866185,
+              "itl_p50_ms": 23.165509,
+              "itl_p95_ms": 27.65764,
+              "burst_gap_p95_ms": 27.65764,
+              "prompt_tokens": 7933,
+              "completion_tokens": 595,
+              "cached_tokens": 7491,
+              "decode_tps": 109.44441165771913,
+              "finish_reason": "tool_calls",
+              "tool_calls": [
+                "ask_seller",
+                "web_search"
+              ],
+              "repetition_loop": false,
+              "retried_409": false,
+              "aborted": false
+            },
+            {
+              "call": "orbit",
+              "trip": 3,
+              "status": 200,
+              "error": null,
+              "wall_ms": 3123.005041,
+              "ttft_ms": 494.48727399999996,
+              "itl_p50_ms": 22.624419,
+              "itl_p95_ms": 26.688595999999997,
+              "burst_gap_p95_ms": 26.688595999999997,
+              "prompt_tokens": 8213,
+              "completion_tokens": 275,
+              "cached_tokens": 7928,
+              "decode_tps": 104.62170104098824,
+              "finish_reason": "tool_calls",
+              "tool_calls": [
+                "ask_seller"
+              ],
+              "repetition_loop": false,
+              "retried_409": false,
+              "aborted": false
+            },
+            {
+              "call": "orbit",
+              "trip": 4,
+              "status": 200,
+              "error": null,
+              "wall_ms": 2909.472856,
+              "ttft_ms": 433.977953,
+              "itl_p50_ms": 22.607186000000002,
+              "itl_p95_ms": 27.042341,
+              "burst_gap_p95_ms": 27.042341,
+              "prompt_tokens": 8301,
+              "completion_tokens": 256,
+              "cached_tokens": 8208,
+              "decode_tps": 103.41366475437255,
+              "finish_reason": "tool_calls",
+              "tool_calls": [
+                "web_search"
+              ],
+              "repetition_loop": false,
+              "retried_409": false,
+              "aborted": false
+            },
+            {
+              "call": "orbit",
+              "trip": 5,
+              "status": 200,
+              "error": null,
+              "wall_ms": 3641.652051,
+              "ttft_ms": 529.148174,
+              "itl_p50_ms": 24.392922000000002,
+              "itl_p95_ms": 27.803785,
+              "burst_gap_p95_ms": 27.803785,
+              "prompt_tokens": 8647,
+              "completion_tokens": 384,
+              "cached_tokens": 8296,
+              "decode_tps": 123.37334029929627,
+              "finish_reason": "tool_calls",
+              "tool_calls": [
+                "submit_listing"
+              ],
+              "repetition_loop": false,
+              "retried_409": false,
+              "aborted": false
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+
+PCIFIC raw bench: v12-7199776-generic-c8 | http://127.0.0.1:18550 | model Qwen4-35B-A3B-NVFP4 | profile Generic | seed 20261206
+
+== C=8 (wall 164.0s, 0 aborted on purpose) ==
+tool             pass/jobs jobs/min out tok/s  job wall p50/p95    ttft p50/p95   itl p50/p95 dec tok/s min/p50 burst p95    prompt  complete    cached schema   cite advers  len loop
+ALL                4/8         1.46      76.0   126883/164004      2328/14138       34/121         4.4/28.0           121    200218     26545    160892    80%   100%      -    2    0
+ask-pcific         1/2         0.37       2.0    32933/32933       1569/1913        71/689         8.2/27.0           694     17525       875     12442      -      -      -    0    0
+dispute-pack       2/2         0.73      48.4   155710/155710      9766/9766        34/115        28.0/31.9           115     33998      7944     25963   100%   100%      -    0    0
+orbit              1/2         0.37      25.5   135436/135436      2282/5510        34/133         4.4/28.1           133     89090      5756     74392   100%      -      -    0    0
+safeguard          0/2         0.00       0.0   164004/164004     12609/14554       34/114        24.9/29.2           114     59605     11970     48095    50%      -      -    2    0
+top failures: ask_hallucinated_answer x1, length_truncation x1, orbit_no_terminal_tool x1, safeguard_schema_refused x1
+saved /home/maximillan/stage2_v12_7199776/raw_generic_c8.json

@@ -593,6 +593,7 @@ dependencies = [
 name = "qwen4-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "thiserror",
 ]
@@ -645,8 +646,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "bytemuck",
  "fancy-regex",
  "image",
+ "libc",
  "qwen4-cache",
  "qwen4-core",
  "qwen4-kernels",

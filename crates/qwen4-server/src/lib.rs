@@ -18,6 +18,7 @@ pub mod router;
 pub mod scheduler;
 pub mod telemetry;
 pub mod tool_routing;
+pub mod weight_keeper;
 
 pub use backend::{
     BackendError, BackendStepOutput, BoxFuture, FinishReason, InferenceBackend, MockBackend,

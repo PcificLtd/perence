@@ -11,9 +11,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -70,6 +68,20 @@ pub struct EngramShardDesc {
     pub byte_offset: usize,
     pub rows: usize,
     pub dim: usize,
+}
+
+/// Host virtual-address table layout exported for GB10 GPU-direct ATS (Address Translation
+/// Services) gather + FP8->F32 dequantization over resident `mmap(MAP_SHARED)` Engram shards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngramAtsTableLayout {
+    /// Virtual base pointer (`mapped.mmap.as_ptr() + desc.byte_offset`) per logical shard.
+    pub shard_base_ptrs: Vec<u64>,
+    pub layer_multipliers: [i64; PLE_NGRAM_SIZE],
+    pub head_offsets: [i64; PLE_NUM_HEADS],
+    pub head_vocabs: [i64; PLE_NUM_HEADS],
+    pub rows_per_shard: u64,
+    pub total_rows: u64,
+    pub weight_scale: f32,
 }
 
 /// Telemetry returned by `SsdEngramRuntime::lookup_batch_f32` and `lookup_batch_fp8`.
@@ -130,8 +142,10 @@ struct RawTensorEntry {
 const WARM_SEQUENTIAL_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum parallel worker threads used when warming Engram shards from local NVMe.
 const WARM_PARALLEL_MAX_THREADS: usize = 16;
-/// Reusable per-thread `pread` scratch buffer size (`4 MiB`) for parallel Engram warming.
-const WARM_PARALLEL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Linux kernel 5.14+ `madvise` verb that faults read-only page-table entries (`PTE`s) for a
+/// mapped file range in bulk without copying bytes into userspace.
+#[cfg(target_os = "linux")]
+const MADV_POPULATE_READ: libc::c_int = 22;
 /// Poll interval while [`SsdEngramRuntime::pause_warmup`] holds warming (`2 ms` resume latency).
 const WARM_PAUSE_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 /// Maximum batch size for the zero-allocation stack-dedup fast path in `lookup_batch_fp8`
@@ -246,6 +260,7 @@ impl SsdEngramRuntime {
                         .iter()
                         .map(|path| {
                             scope.spawn(move || {
+                                qwen4_core::thread_affinity::restore_service_cpus();
                                 open_and_parse_candidate_file(path, policy, fire_willneed)
                             })
                         })
@@ -831,20 +846,55 @@ impl SsdEngramRuntime {
         }
     }
 
-    /// Warms every mapped Engram shard file into host DDR5 page cache in parallel across
-    /// `num_threads.clamp(1, 16)` workers, partitioning all shard files into `16 MiB` chunks and
-    /// reading via `pread` into a reusable `4 MiB` per-thread scratch buffer.
+    /// Exports host virtual base pointers and n-gram hash metadata for GPU-direct ATS gather on
+    /// unified-memory SoCs (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES=1`)
+    /// after `warm_all_shards_parallel` has populated all `mmap` PTEs.
+    pub fn ats_table_layout(&self) -> EngramAtsTableLayout {
+        let shard_base_ptrs = self
+            .shards
+            .iter()
+            .map(|desc| {
+                let base = self.shard_files[desc.shard_file_idx].mmap.as_ptr() as u64;
+                base + desc.byte_offset as u64
+            })
+            .collect();
+        EngramAtsTableLayout {
+            shard_base_ptrs,
+            layer_multipliers: self.layer_multipliers,
+            head_offsets: self.ngram_heads_offsets,
+            head_vocabs: self.ngram_heads_vocab_sizes,
+            rows_per_shard: self.rows_per_shard as u64,
+            total_rows: self.total_rows as u64,
+            weight_scale: self.weight_scale,
+        }
+    }
+
+    /// Normalizes a token history slice into `[tok_t, prev1, prev2]` with EOS boundary padding,
+    /// matching [`Self::compute_head_rows`] and the GPU ATS gather kernel byte-for-byte.
+    #[inline]
+    pub fn normalized_ngram_triple(history: &[i32]) -> [i32; PLE_NGRAM_SIZE] {
+        let [prev2, prev1, tok_t] = normalized_ngram_key(history, PLE_DEFAULT_EOS_TOKEN_ID);
+        [tok_t, prev1, prev2]
+    }
+
+    /// Warms every mapped Engram shard file into host RAM AND populates the process's `mmap` PTEs
+    /// directly in parallel across `num_threads.clamp(1, 16)` workers, eliminating post-warm minor
+    /// page faults and preparing the table for GB10 GPU-direct ATS gather.
+    ///
+    /// Hard product rule: under [`EngramCachePolicy::TrimHostRss`] (`< 32 GiB` hosts), refuses to
+    /// retain/populate the 20.48 GB table into host RAM and returns `Ok(0)`.
     pub fn warm_all_shards_parallel(&self, num_threads: usize) -> anyhow::Result<usize> {
+        if self.cache_policy == EngramCachePolicy::TrimHostRss {
+            return Ok(0);
+        }
         let _ = self.advise_hugepages_for_retention();
 
         let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
-        let mut max_chunk_len = 0usize;
         for (file_idx, mapped) in self.shard_files.iter().enumerate() {
             let file_len = mapped.mmap.len();
             let mut offset = 0usize;
             while offset < file_len {
                 let len = (file_len - offset).min(WARM_SEQUENTIAL_CHUNK_BYTES);
-                max_chunk_len = max_chunk_len.max(len);
                 chunks.push((file_idx, offset, len));
                 offset += len;
             }
@@ -853,73 +903,63 @@ impl SsdEngramRuntime {
             return Ok(0);
         }
 
-        let mut files = Vec::with_capacity(self.shard_files.len());
-        for mapped in &self.shard_files {
-            let file = File::open(&mapped.path).with_context(|| {
-                format!(
-                    "failed to open Engram shard {} for parallel warming",
-                    mapped.path.display()
-                )
-            })?;
-            #[cfg(target_os = "linux")]
-            {
-                // SAFETY: Valid open read-only FD; advise sequential readahead during warm scan.
-                unsafe {
-                    let _ = libc::posix_fadvise(
-                        file.as_raw_fd(),
-                        0,
-                        0,
-                        libc::POSIX_FADV_WILLNEED,
-                    );
-                }
-            }
-            files.push(file);
-        }
-
         let workers = num_threads
             .clamp(1, WARM_PARALLEL_MAX_THREADS)
             .min(chunks.len());
-        let scratch_len = max_chunk_len.clamp(1, WARM_PARALLEL_SCRATCH_BYTES);
         let next_chunk = AtomicUsize::new(0);
         let total_warmed = AtomicUsize::new(0);
-        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
 
-        let files_ref = &files;
         let chunks_ref = &chunks;
         let shard_files_ref = &self.shard_files;
         let next_ref = &next_chunk;
         let total_ref = &total_warmed;
-        let err_ref = &first_err;
 
         let run_worker = move || {
-            let mut scratch = vec![0u8; scratch_len];
+            qwen4_core::thread_affinity::restore_service_cpus();
             let mut local_bytes = 0usize;
+            let mut sink: u8 = 0;
             loop {
                 let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                 if idx >= chunks_ref.len() {
                     break;
                 }
+                self.wait_while_warmup_paused();
                 let (file_idx, chunk_off, chunk_len) = chunks_ref[idx];
-                let file = &files_ref[file_idx];
-                let mut pos = 0usize;
-                while pos < chunk_len {
-                    self.wait_while_warmup_paused();
-                    let step = (chunk_len - pos).min(scratch.len());
-                    if let Err(e) = file.read_exact_at(&mut scratch[..step], (chunk_off + pos) as u64)
-                    {
-                        let mut guard = err_ref.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(anyhow::Error::new(e).context(format!(
-                                "parallel pread failed while warming Engram shard {}",
-                                shard_files_ref[file_idx].path.display()
-                            )));
-                        }
-                        return;
+                let slice = &shard_files_ref[file_idx].mmap[chunk_off..chunk_off + chunk_len];
+
+                #[cfg(target_os = "linux")]
+                let populated_via_madvise = {
+                    let addr = slice.as_ptr() as usize;
+                    let aligned_addr = addr & !(OS_PAGE_SIZE - 1);
+                    let delta = addr - aligned_addr;
+                    let madv_len = slice.len().saturating_add(delta);
+                    // SAFETY: `slice` is a valid read-only `mmap` slice owned by `self.shard_files`.
+                    // `MADV_POPULATE_READ` prefaults read-only page-table entries directly.
+                    unsafe {
+                        libc::madvise(
+                            aligned_addr as *mut libc::c_void,
+                            madv_len,
+                            MADV_POPULATE_READ,
+                        ) == 0
                     }
-                    pos += step;
-                    local_bytes += step;
+                };
+                #[cfg(not(target_os = "linux"))]
+                let populated_via_madvise = false;
+
+                if !populated_via_madvise {
+                    let mut pos = 0usize;
+                    while pos < slice.len() {
+                        // SAFETY: `pos < slice.len()` and `slice` is a live read-only mmap.
+                        sink ^= unsafe { std::ptr::read_volatile(slice.as_ptr().add(pos)) };
+                        pos += OS_PAGE_SIZE;
+                    }
+                    if let Some(&last) = slice.last() {
+                        sink ^= last;
+                    }
                 }
+                local_bytes += chunk_len;
             }
+            std::hint::black_box(sink);
             total_ref.fetch_add(local_bytes, Ordering::Relaxed);
         };
 
@@ -931,10 +971,6 @@ impl SsdEngramRuntime {
                     scope.spawn(run_worker);
                 }
             });
-        }
-
-        if let Some(err) = first_err.into_inner().unwrap() {
-            return Err(err);
         }
 
         Ok(total_warmed.load(Ordering::Relaxed))
@@ -1141,31 +1177,27 @@ impl SsdEngramRuntime {
                 }
             }
 
-            // 2. Resolve unique histories (parallelized across scoped threads when batch >= 32).
+            // 2. Resolve unique histories across the dedicated P-core worker pool when batch >= 32,
+            //    so workers never inherit single-core GPU-worker affinity or pay thread-spawn latency.
             if tokens >= PARALLEL_FP8_LOOKUP_THRESHOLD && unique_indices.len() > 1 {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(8)
-                    .min(unique_indices.len());
-                let chunk = unique_indices.len().div_ceil(workers);
                 let out_base = out_fp8.as_mut_ptr() as usize;
-                std::thread::scope(|scope| {
-                    for part in unique_indices.chunks(chunk) {
-                        scope.spawn(move || {
-                            for &b in part {
-                                // SAFETY: Every `b` in `unique_indices` is strictly distinct and
-                                // `< tokens`, so `[b * PLE_EMBED_DIM .. (b + 1) * PLE_EMBED_DIM)`
-                                // is disjoint across all worker threads and within `out_fp8`.
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (out_base + b * PLE_EMBED_DIM) as *mut u8,
-                                        PLE_EMBED_DIM,
-                                    )
-                                };
-                                self.copy_single_token_fp8(token_histories[b], dst);
-                            }
-                        });
+                let pool = qwen4_core::thread_affinity::p_core_pool();
+                let workers = pool.worker_count().min(8).min(unique_indices.len()).max(1);
+                let chunk = unique_indices.len().div_ceil(workers);
+                let parts: Vec<&[usize]> = unique_indices.chunks(chunk).collect();
+                pool.parallel_for(parts.len(), |part_idx| {
+                    qwen4_core::thread_affinity::restore_service_cpus();
+                    for &b in parts[part_idx] {
+                        // SAFETY: Every `b` in `unique_indices` is strictly distinct and
+                        // `< tokens`, so `[b * PLE_EMBED_DIM .. (b + 1) * PLE_EMBED_DIM)`
+                        // is disjoint across all worker threads and within `out_fp8`.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out_base + b * PLE_EMBED_DIM) as *mut u8,
+                                PLE_EMBED_DIM,
+                            )
+                        };
+                        self.copy_single_token_fp8(token_histories[b], dst);
                     }
                 });
             } else {
@@ -2534,6 +2566,52 @@ mod tests {
         // Unpaused runtime warms immediately with exact byte counts on every strategy.
         assert_eq!(rt.warm_all_shards_parallel(4).unwrap() as u64, expected);
         assert_eq!(rt.warm_all_shards_single_stream().unwrap(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_host_rss_never_warms_into_ram_and_ats_layout_matches_cpu_lookup() {
+        let (dir, rt_trim) = make_synthetic_runtime("ats_and_trim", 8, 256);
+        assert_eq!(rt_trim.cache_policy(), EngramCachePolicy::TrimHostRss);
+        // Hard <32 GiB SSD rule: TrimHostRss refuses bulk RAM warming.
+        assert_eq!(rt_trim.warm_all_shards_parallel(4).unwrap(), 0);
+
+        let rt_retain = SsdEngramRuntime::open_from_safetensors_dir_deferred(
+            &dir,
+            EngramCachePolicy::RetainInHostRam,
+        )
+        .unwrap();
+        assert_eq!(rt_retain.cache_policy(), EngramCachePolicy::RetainInHostRam);
+        let warmed = rt_retain.warm_all_shards_parallel(4).unwrap();
+        assert_eq!(warmed, rt_retain.mapped_file_bytes());
+
+        // Emulate the GPU ATS kernel's exact address calculation using `ats_table_layout()` and
+        // confirm 0 mismatches against `lookup_batch_f32`.
+        let layout = rt_retain.ats_table_layout();
+        let history = &[42, 7, 999];
+        let triple = SsdEngramRuntime::normalized_ngram_triple(history);
+        let mut expected = vec![0.0f32; PLE_EMBED_DIM];
+        rt_retain.lookup_batch_f32(&[history], &mut expected);
+
+        let bigram = (i64::from(triple[0]).wrapping_mul(layout.layer_multipliers[0]))
+            ^ (i64::from(triple[1]).wrapping_mul(layout.layer_multipliers[1]));
+        let trigram = bigram ^ (i64::from(triple[2]).wrapping_mul(layout.layer_multipliers[2]));
+        for h in 0..PLE_NUM_HEADS {
+            let mix = if h < PLE_HEADS_PER_NGRAM { bigram } else { trigram };
+            let local_row = mix.rem_euclid(layout.head_vocabs[h]) as u64;
+            let global_row = (layout.head_offsets[h] as u64 + local_row).min(layout.total_rows - 1);
+            let shard_idx = (global_row / layout.rows_per_shard) as usize;
+            let row_in_shard = (global_row % layout.rows_per_shard) as usize;
+            let ptr = (layout.shard_base_ptrs[shard_idx] + (row_in_shard * PLE_HEAD_DIM) as u64)
+                as *const u8;
+            // SAFETY: `rt_retain` keeps the mmap alive for the duration of this test.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, PLE_HEAD_DIM) };
+            for d in 0..PLE_HEAD_DIM {
+                let got = fp8_e4m3_to_f32(bytes[d]) * layout.weight_scale;
+                assert_eq!(got.to_bits(), expected[h * PLE_HEAD_DIM + d].to_bits());
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

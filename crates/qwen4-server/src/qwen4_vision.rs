@@ -5,7 +5,6 @@
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -701,16 +700,6 @@ pub fn load_image_from_url_with_policy(
     )
 }
 
-fn parallel_worker_count(item_count: usize) -> usize {
-    if item_count <= 1 {
-        return item_count;
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(item_count)
-}
-
 fn parallel_try_map<T, F>(len: usize, f: F) -> anyhow::Result<Vec<T>>
 where
     T: Send,
@@ -719,51 +708,13 @@ where
     if len == 0 {
         return Ok(Vec::new());
     }
-    let workers = parallel_worker_count(len);
-    if workers <= 1 {
-        let mut out = Vec::with_capacity(len);
-        for idx in 0..len {
-            out.push(f(idx)?);
-        }
-        return Ok(out);
+    if len == 1 {
+        return Ok(vec![f(0)?]);
     }
-
-    let next_idx = AtomicUsize::new(0);
-    let worker_batches: Vec<Vec<(usize, anyhow::Result<T>)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= len {
-                        break;
-                    }
-                    local.push((idx, f(idx)));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("vision preprocessing worker panicked"))
-            .collect()
-    });
-
-    let mut ordered: Vec<Option<anyhow::Result<T>>> = Vec::with_capacity(len);
-    ordered.resize_with(len, || None);
-    for batch in worker_batches {
-        for (idx, res) in batch {
-            ordered[idx] = Some(res);
-        }
-    }
-
-    let mut out = Vec::with_capacity(len);
-    for (idx, slot) in ordered.into_iter().enumerate() {
-        let res = slot.unwrap_or_else(|| bail!("missing parallel vision result for image {idx}"));
-        out.push(res?);
-    }
-    Ok(out)
+    // Bound all concurrent image preprocessing across all HTTP requests to the global 8..=10
+    // A725 efficiency-core pool, eliminating the 32x20 = 640-thread storm and keeping X925
+    // P-cores (and the pinned GPU worker core) uncontested.
+    qwen4_core::thread_affinity::vision_ecore_pool().parallel_try_map(len, f)
 }
 
 /// Decodes, smart-resizes, normalizes, patchifies, and computes 2D RoPE for multiple raw image
@@ -1263,6 +1214,32 @@ pub fn pack_vit_inputs_into(
 #[cfg(feature = "cuda")]
 pub use cuda_vit::{V9VitFastKernels, VisionEncoderGpu};
 
+/// Quantizes a BF16 weight matrix to per-tensor FP8 E4M3 (`scale = max(absmax / 448.0, 1e-12)`),
+/// cutting the 0.89 GB ViT linear weights in half to ~0.45 GB for 214 TFLOPS Blackwell FP8 GEMMs.
+pub fn quantize_bf16_to_fp8_e4m3_per_tensor(bf16_words: &[u16]) -> (Vec<u8>, f32) {
+    let mut absmax = 0.0f32;
+    for &w in bf16_words {
+        let v = f32::from_bits(u32::from(w) << 16).abs();
+        if v.is_finite() && v > absmax {
+            absmax = v;
+        }
+    }
+    let scale = (absmax / qwen4_weights::FP8_E4M3_MAX).max(1e-12);
+    let inv_scale = 1.0 / scale;
+    let mut out = Vec::with_capacity(bf16_words.len());
+    for &w in bf16_words {
+        let v = f32::from_bits(u32::from(w) << 16) * inv_scale;
+        out.push(qwen4_weights::f32_to_fp8_e4m3(v));
+    }
+    (out, scale)
+}
+
+/// Returns `true` when `(m, n, k)` satisfy Blackwell cuBLASLt FP8 E4M3 16-element alignment.
+#[inline]
+pub fn vit_fp8_gemm_shape_supported(m: i32, n: i32, k: i32) -> bool {
+    m > 0 && n > 0 && k > 0 && m % 16 == 0 && n % 16 == 0 && k % 16 == 0
+}
+
 #[cfg(feature = "cuda")]
 mod cuda_vit {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1274,8 +1251,8 @@ mod cuda_vit {
     use std::sync::{Arc, Mutex};
 
     use anyhow::{Context, bail};
-    use qwen4_kernels::backend::{CudaEvent, CudaStream, PinnedHostBuffer};
-    use qwen4_kernels::{CudaBackend, CudaFunction, DeviceBuffer, PtxModule};
+    use qwen4_kernels::backend::{CudaEvent, CudaStream, HostNumaVmmBuffer, PinnedHostBuffer};
+    use qwen4_kernels::{ComputeBackend, CudaBackend, CudaFunction, DeviceBuffer, PtxModule};
     use qwen4_weights::FlatImageHeader;
     use serde::Deserialize;
 
@@ -1315,6 +1292,283 @@ mod cuda_vit {
         c_int,
     ) -> c_int;
     type CublasDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    /// Optional cuBLASLt FP8 E4M3 Tensor Core GEMM runner (214 TFLOPS on GB10, 2x BF16 rate).
+    struct CublasLtFp8VisionGemm {
+        lib: *mut c_void,
+        handle: *mut c_void,
+        workspace: DeviceBuffer,
+        create_matmul_desc: unsafe extern "C" fn(*mut *mut c_void, c_int, c_int) -> c_int,
+        destroy_matmul_desc: unsafe extern "C" fn(*mut c_void) -> c_int,
+        set_matmul_desc_attr:
+            unsafe extern "C" fn(*mut c_void, c_int, *const c_void, usize) -> c_int,
+        create_matrix_layout:
+            unsafe extern "C" fn(*mut *mut c_void, c_int, u64, u64, i64) -> c_int,
+        destroy_matrix_layout: unsafe extern "C" fn(*mut c_void) -> c_int,
+        matmul: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *mut c_void,
+            *const c_void,
+            *const c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut c_void,
+            usize,
+            *mut c_void,
+        ) -> c_int,
+        destroy_handle: unsafe extern "C" fn(*mut c_void) -> c_int,
+    }
+
+    // SAFETY: cuBLASLt handle & workspace are owned exclusively by `VisionEncoderGpu` and serialized.
+    unsafe impl Send for CublasLtFp8VisionGemm {}
+    unsafe impl Sync for CublasLtFp8VisionGemm {}
+
+    impl CublasLtFp8VisionGemm {
+        fn try_new(backend: &CudaBackend) -> Option<Self> {
+            unsafe extern "C" {
+                fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+                fn dlclose(handle: *mut c_void) -> c_int;
+            }
+            let mut lib = ptr::null_mut();
+            for cand in ["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"] {
+                let Ok(c) = CString::new(cand) else {
+                    continue;
+                };
+                // SAFETY: Valid NUL-terminated library soname.
+                lib = unsafe { dlopen(c.as_ptr(), 1) };
+                if !lib.is_null() {
+                    break;
+                }
+            }
+            if lib.is_null() {
+                return None;
+            }
+            let load = |name: &str| CublasVisionGemm::load_sym(lib, name).ok();
+            let (
+                Some(p_create),
+                Some(p_destroy),
+                Some(p_desc_create),
+                Some(p_desc_destroy),
+                Some(p_desc_attr),
+                Some(p_lay_create),
+                Some(p_lay_destroy),
+                Some(p_matmul),
+            ) = (
+                load("cublasLtCreate"),
+                load("cublasLtDestroy"),
+                load("cublasLtMatmulDescCreate"),
+                load("cublasLtMatmulDescDestroy"),
+                load("cublasLtMatmulDescSetAttribute"),
+                load("cublasLtMatrixLayoutCreate"),
+                load("cublasLtMatrixLayoutDestroy"),
+                load("cublasLtMatmul"),
+            )
+            else {
+                unsafe {
+                    let _ = dlclose(lib);
+                }
+                return None;
+            };
+            let workspace = match backend.alloc_device_bytes_raw(32 * 1024 * 1024) {
+                Ok(ws) => ws,
+                Err(_) => {
+                    unsafe {
+                        let _ = dlclose(lib);
+                    }
+                    return None;
+                }
+            };
+            // SAFETY: Loaded symbols match NVIDIA cuBLASLt 13.0 C ABI.
+            unsafe {
+                let create: unsafe extern "C" fn(*mut *mut c_void) -> c_int =
+                    std::mem::transmute(p_create);
+                let destroy_handle: unsafe extern "C" fn(*mut c_void) -> c_int =
+                    std::mem::transmute(p_destroy);
+                let mut handle = ptr::null_mut();
+                if create(&mut handle) != 0 || handle.is_null() {
+                    let _ = dlclose(lib);
+                    return None;
+                }
+                Some(Self {
+                    lib,
+                    handle,
+                    workspace,
+                    create_matmul_desc: std::mem::transmute(p_desc_create),
+                    destroy_matmul_desc: std::mem::transmute(p_desc_destroy),
+                    set_matmul_desc_attr: std::mem::transmute(p_desc_attr),
+                    create_matrix_layout: std::mem::transmute(p_lay_create),
+                    destroy_matrix_layout: std::mem::transmute(p_lay_destroy),
+                    matmul: std::mem::transmute(p_matmul),
+                    destroy_handle,
+                })
+            }
+        }
+
+        /// Computes row-major `Y[n, m] (out_dtype) = X_fp8[n, k] @ W_fp8[m, k]^T * (s_w * s_x)`
+        /// using Blackwell cuBLASLt FP8 E4M3 Tensor Cores (`CUDA_R_8F_E4M3 = 28`).
+        fn gemm_fp8(
+            &self,
+            stream: *mut c_void,
+            w_fp8: (u64, u64),
+            x_fp8: (u64, u64),
+            y_ptr: u64,
+            out_cuda_type: c_int,
+            dims: (i32, i32, i32),
+        ) -> anyhow::Result<()> {
+            const CUBLAS_OP_N: c_int = 0;
+            const CUBLAS_OP_T: c_int = 1;
+            const CUDA_R_32F: c_int = 0;
+            const CUDA_R_8F_E4M3: c_int = 28;
+            const CUBLAS_COMPUTE_32F: c_int = 68;
+            const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
+            const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
+            const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
+            const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
+            const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
+
+            let (m, n, k) = dims;
+            let (w_ptr, w_scale_ptr) = w_fp8;
+            let (x_ptr, x_scale_ptr) = x_fp8;
+            let mut desc = ptr::null_mut();
+            let mut a_lay = ptr::null_mut();
+            let mut b_lay = ptr::null_mut();
+            let mut c_lay = ptr::null_mut();
+            let op_t = CUBLAS_OP_T;
+            let op_n = CUBLAS_OP_N;
+            let fast_accum: i8 = 1;
+            let a_scale = w_scale_ptr as *const c_void;
+            let b_scale = x_scale_ptr as *const c_void;
+            let alpha: f32 = 1.0;
+            let beta: f32 = 0.0;
+
+            let res: anyhow::Result<()> = (|| unsafe {
+                if (self.create_matmul_desc)(&mut desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != 0 {
+                    bail!("cublasLtMatmulDescCreate failed");
+                }
+                if (self.set_matmul_desc_attr)(
+                    desc,
+                    CUBLASLT_MATMUL_DESC_TRANSA,
+                    ptr::from_ref(&op_t).cast(),
+                    std::mem::size_of::<c_int>(),
+                ) != 0
+                    || (self.set_matmul_desc_attr)(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_TRANSB,
+                        ptr::from_ref(&op_n).cast(),
+                        std::mem::size_of::<c_int>(),
+                    ) != 0
+                    || (self.set_matmul_desc_attr)(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        ptr::from_ref(&a_scale).cast(),
+                        std::mem::size_of::<*const c_void>(),
+                    ) != 0
+                    || (self.set_matmul_desc_attr)(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                        ptr::from_ref(&b_scale).cast(),
+                        std::mem::size_of::<*const c_void>(),
+                    ) != 0
+                    || (self.set_matmul_desc_attr)(
+                        desc,
+                        CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                        ptr::from_ref(&fast_accum).cast(),
+                        std::mem::size_of::<i8>(),
+                    ) != 0
+                {
+                    bail!("cublasLtMatmulDescSetAttribute(FP8) failed");
+                }
+                if (self.create_matrix_layout)(&mut a_lay, CUDA_R_8F_E4M3, k as u64, m as u64, k as i64) != 0
+                    || (self.create_matrix_layout)(&mut b_lay, CUDA_R_8F_E4M3, k as u64, n as u64, k as i64) != 0
+                    || (self.create_matrix_layout)(&mut c_lay, out_cuda_type, m as u64, n as u64, m as i64) != 0
+                {
+                    bail!("cublasLtMatrixLayoutCreate(FP8) failed");
+                }
+                let st = (self.matmul)(
+                    self.handle,
+                    desc,
+                    ptr::from_ref(&alpha).cast(),
+                    w_ptr as *const c_void,
+                    a_lay,
+                    x_ptr as *const c_void,
+                    b_lay,
+                    ptr::from_ref(&beta).cast(),
+                    y_ptr as *const c_void,
+                    c_lay,
+                    y_ptr as *mut c_void,
+                    c_lay,
+                    ptr::null(),
+                    self.workspace.device_ptr() as *mut c_void,
+                    self.workspace.bytes(),
+                    stream,
+                );
+                if st != 0 {
+                    bail!("cublasLtMatmul(FP8 {m}x{n}x{k}) failed with status {st}");
+                }
+                Ok(())
+            })();
+
+            // SAFETY: Clean up all created cuBLASLt descriptors regardless of matmul status.
+            unsafe {
+                if !c_lay.is_null() {
+                    let _ = (self.destroy_matrix_layout)(c_lay);
+                }
+                if !b_lay.is_null() {
+                    let _ = (self.destroy_matrix_layout)(b_lay);
+                }
+                if !a_lay.is_null() {
+                    let _ = (self.destroy_matrix_layout)(a_lay);
+                }
+                if !desc.is_null() {
+                    let _ = (self.destroy_matmul_desc)(desc);
+                }
+            }
+            res
+        }
+    }
+
+    impl Drop for CublasLtFp8VisionGemm {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn dlclose(handle: *mut c_void) -> c_int;
+            }
+            // SAFETY: Handle and dlopen library are owned by `self`.
+            unsafe {
+                if !self.handle.is_null() {
+                    let _ = (self.destroy_handle)(self.handle);
+                }
+                if !self.lib.is_null() {
+                    let _ = dlclose(self.lib);
+                }
+            }
+        }
+    }
+
+    struct VitFp8Weight {
+        data: DeviceBuffer,
+        scale: DeviceBuffer,
+    }
+
+    struct VitFp8BlockWeights {
+        qkv_w: VitFp8Weight,
+        proj_w: VitFp8Weight,
+        fc1_w: VitFp8Weight,
+        fc2_w: VitFp8Weight,
+    }
+
+    struct VitFp8Pack {
+        lt: CublasLtFp8VisionGemm,
+        blocks: Vec<VitFp8BlockWeights>,
+        merger_fc1_w: VitFp8Weight,
+        merger_fc2_w: VitFp8Weight,
+    }
 
     struct CublasVisionGemm {
         lib: *mut c_void,
@@ -1685,6 +1939,8 @@ mod cuda_vit {
         vit_add_bias_residual_f32: CudaFunction,
         vit_2d_rope_attn_f32: CudaFunction,
         vit_2d_rope_attn_bf16_sm120: Option<CudaFunction>,
+        vit_bf16_absmax_scale_f32: Option<CudaFunction>,
+        vit_bf16_to_fp8_e4m3_tensor: Option<CudaFunction>,
         v9: V9VitFastKernels,
     }
 
@@ -1700,6 +1956,12 @@ mod cuda_vit {
                 vit_2d_rope_attn_f32: module.get_function("vit_2d_rope_attn_f32")?,
                 vit_2d_rope_attn_bf16_sm120: module
                     .get_function("vit_2d_rope_attn_bf16_sm120")
+                    .ok(),
+                vit_bf16_absmax_scale_f32: module
+                    .get_function("vit_bf16_absmax_scale_f32")
+                    .ok(),
+                vit_bf16_to_fp8_e4m3_tensor: module
+                    .get_function("vit_bf16_to_fp8_e4m3_tensor")
                     .ok(),
                 v9,
                 _module: module,
@@ -1719,6 +1981,11 @@ mod cuda_vit {
     /// all per-request inputs via ONE async pinned `cuMemcpyHtoDAsync`.
     #[derive(Default)]
     struct VitScratchBuffers {
+        /// Zero-copy `HOST_NUMA` VMM ping-pong input buffers on GB10 (eliminates 53 GB/s copy-engine H2D).
+        uma_packed_in: [Option<HostNumaVmmBuffer>; 2],
+        uma_slot_events: [Option<CudaEvent>; 2],
+        uma_slot_in_flight: [bool; 2],
+        uma_slot_idx: usize,
         h_pinned_in: Option<PinnedHostBuffer>,
         d_packed_in: Option<DeviceBuffer>,
         d_img_patch_offsets: Option<DeviceBuffer>,
@@ -1728,6 +1995,8 @@ mod cuda_vit {
         h2d_in_flight: bool,
         d_norm: Option<DeviceBuffer>,
         d_bf16: Option<DeviceBuffer>,
+        d_act_fp8: Option<DeviceBuffer>,
+        d_act_scale: Option<DeviceBuffer>,
         d_x: Option<DeviceBuffer>,
         d_qkv_or_mlp: Option<DeviceBuffer>,
         d_attn_or_proj: Option<DeviceBuffer>,
@@ -1742,6 +2011,7 @@ mod cuda_vit {
         patch_embed_b: VitWeightBuf,
         blocks: Vec<VitBlockWeights>,
         merger: VitMergerWeights,
+        fp8: Option<VitFp8Pack>,
         kernels: VitKernels,
         cublas: CublasVisionGemm,
         scratch: Mutex<VitScratchBuffers>,
@@ -1897,6 +2167,7 @@ mod cuda_vit {
                 Some(handle) => CublasVisionGemm::from_shared_handle(handle, backend.raw_stream())?,
                 None => CublasVisionGemm::new(backend.raw_stream())?,
             };
+            let fp8 = Self::try_build_fp8_pack(backend, &kernels, &blocks, &merger);
 
             Ok(Self {
                 pos_embed_u16,
@@ -1905,10 +2176,136 @@ mod cuda_vit {
                 patch_embed_b,
                 blocks,
                 merger,
+                fp8,
                 kernels,
                 cublas,
                 scratch: Mutex::new(VitScratchBuffers::default()),
             })
+        }
+
+        /// Quantizes the 27 ViT block linears + merger linears from BF16 -> FP8 E4M3 directly on
+        /// the GPU at boot (~2 ms, 0.89 GB -> 0.45 GB) so Blackwell executes ViT at 214 TFLOPS.
+        fn try_build_fp8_pack(
+            backend: &CudaBackend,
+            kernels: &VitKernels,
+            blocks: &[VitBlockWeights],
+            merger: &VitMergerWeights,
+        ) -> Option<VitFp8Pack> {
+            if std::env::var("QWEN4_VIT_FP8")
+                .ok()
+                .as_deref()
+                .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+            {
+                return None;
+            }
+            if backend.device_properties().sm_major < 12 {
+                return None;
+            }
+            let (Some(absmax_fn), Some(quant_fn)) = (
+                kernels.vit_bf16_absmax_scale_f32.as_ref(),
+                kernels.vit_bf16_to_fp8_e4m3_tensor.as_ref(),
+            ) else {
+                return None;
+            };
+            let lt = CublasLtFp8VisionGemm::try_new(backend)?;
+            let stream = backend.raw_stream();
+            let quantize_w = |src_ptr: u64, elems: usize| -> anyhow::Result<VitFp8Weight> {
+                let data = backend.alloc_device_bytes_raw(elems)?;
+                let scale = backend.alloc_device_bytes(4)?;
+                Self::launch_bf16_to_fp8_raw(
+                    backend,
+                    (absmax_fn, quant_fn),
+                    stream,
+                    (src_ptr, data.device_ptr(), scale.device_ptr()),
+                    elems,
+                )?;
+                Ok(VitFp8Weight { data, scale })
+            };
+            let mut fp8_blocks = Vec::with_capacity(blocks.len());
+            for blk in blocks {
+                let qkv_w = quantize_w(blk.qkv_w.device_ptr(), VIT_QKV_DIM * VIT_HIDDEN_SIZE).ok()?;
+                let proj_w =
+                    quantize_w(blk.proj_w.device_ptr(), VIT_HIDDEN_SIZE * VIT_HIDDEN_SIZE).ok()?;
+                let fc1_w = quantize_w(
+                    blk.fc1_w.device_ptr(),
+                    VIT_INTERMEDIATE_SIZE * VIT_HIDDEN_SIZE,
+                )
+                .ok()?;
+                let fc2_w = quantize_w(
+                    blk.fc2_w.device_ptr(),
+                    VIT_HIDDEN_SIZE * VIT_INTERMEDIATE_SIZE,
+                )
+                .ok()?;
+                fp8_blocks.push(VitFp8BlockWeights {
+                    qkv_w,
+                    proj_w,
+                    fc1_w,
+                    fc2_w,
+                });
+            }
+            let merger_fc1_w = quantize_w(
+                merger.fc1_w.device_ptr(),
+                VIT_MERGER_HIDDEN_SIZE * VIT_MERGER_HIDDEN_SIZE,
+            )
+            .ok()?;
+            let merger_fc2_w = quantize_w(
+                merger.fc2_w.device_ptr(),
+                VIT_OUT_HIDDEN_SIZE * VIT_MERGER_HIDDEN_SIZE,
+            )
+            .ok()?;
+            let _ = backend.synchronize();
+            tracing::info!(
+                blocks = fp8_blocks.len(),
+                "Item E: quantized 0.89 GB BF16 ViT linears to FP8 E4M3 (214 TFLOPS Blackwell Tensor Cores)"
+            );
+            Some(VitFp8Pack {
+                lt,
+                blocks: fp8_blocks,
+                merger_fc1_w,
+                merger_fc2_w,
+            })
+        }
+
+        fn launch_bf16_to_fp8_raw(
+            backend: &CudaBackend,
+            fns: (&CudaFunction, &CudaFunction),
+            stream: *mut c_void,
+            ptrs: (u64, u64, u64),
+            elems: usize,
+        ) -> anyhow::Result<()> {
+            let (absmax_fn, quant_fn) = fns;
+            let (src_bf16, dst_fp8, d_scale) = ptrs;
+            // SAFETY: `d_scale` is a 4-byte device float buffer valid on `stream`.
+            unsafe {
+                backend.memset_zero_raw_async(d_scale, 4, stream)?;
+            }
+            let mut p_src = src_bf16;
+            let mut p_dst = dst_fp8;
+            let mut p_scale = d_scale;
+            let mut total = elems as i32;
+            let grid = ((elems as u32).div_ceil(256)).clamp(1, 256);
+            // SAFETY: Argument pointers match `vit_bf16_absmax_scale_f32` and `vit_bf16_to_fp8_e4m3_tensor`.
+            unsafe {
+                let mut args1: [*mut c_void; 3] = [
+                    ptr::from_mut(&mut p_src).cast(),
+                    ptr::from_mut(&mut p_scale).cast(),
+                    ptr::from_mut(&mut total).cast(),
+                ];
+                absmax_fn.launch((grid, 1, 1), (256, 1, 1), 0, stream, &mut args1)?;
+                let mut args2: [*mut c_void; 4] = [
+                    ptr::from_mut(&mut p_src).cast(),
+                    ptr::from_mut(&mut p_dst).cast(),
+                    ptr::from_mut(&mut p_scale).cast(),
+                    ptr::from_mut(&mut total).cast(),
+                ];
+                quant_fn.launch((grid, 1, 1), (256, 1, 1), 0, stream, &mut args2)?;
+            }
+            Ok(())
+        }
+
+        /// Returns `true` when ViT linears are quantized to FP8 E4M3 for 214 TFLOPS execution.
+        pub fn using_fp8_weights(&self) -> bool {
+            self.fp8.is_some()
         }
 
         /// Returns `true` when the fast tiled `sm_120a` BF16 ViT FlashAttention kernel is active.
@@ -2065,6 +2462,7 @@ mod cuda_vit {
 
             let kernels = VitKernels::load(backend, cubin_path)?;
             let cublas = CublasVisionGemm::new(backend.raw_stream())?;
+            let fp8 = Self::try_build_fp8_pack(backend, &kernels, &blocks, &merger);
 
             Ok(Self {
                 pos_embed_u16,
@@ -2073,6 +2471,7 @@ mod cuda_vit {
                 patch_embed_b,
                 blocks,
                 merger,
+                fp8,
                 kernels,
                 cublas,
                 scratch: Mutex::new(VitScratchBuffers::default()),
@@ -2269,72 +2668,114 @@ mod cuda_vit {
                 images.len(),
                 !use_v9_bf16,
             );
-            if scratch.h2d_in_flight {
-                // Only sync the tiny H2D stream (0 us in steady state) so `h_pinned_in` is idle.
-                scratch
-                    .h2d_stream
-                    .as_ref()
-                    .expect("h2d_stream initialized")
-                    .synchronize()?;
-                let needs_dev_realloc = scratch
-                    .d_packed_in
-                    .as_ref()
-                    .is_none_or(|b| b.bytes() < layout.total_bytes);
-                if needs_dev_realloc {
-                    backend.synchronize()?;
+            let mut used_uma_slot: Option<usize> = None;
+            let d_packed_in_ptr = if backend.supports_host_numa_vmm() {
+                let slot = scratch.uma_slot_idx & 1;
+                scratch.uma_slot_idx = (slot + 1) & 1;
+                if scratch.uma_slot_events[slot].is_none() {
+                    scratch.uma_slot_events[slot] = Some(backend.create_event()?);
                 }
-            }
-
-            let pinned_in =
-                ensure_pinned_buf(&mut scratch.h_pinned_in, backend, layout.total_bytes)?;
-            pack_vit_inputs_into(
-                &layout,
-                images,
-                &cu_seqlens,
-                all_pos_embed.as_deref(),
-                pinned_in.as_mut_slice(),
-            );
-            let d_packed_in_ptr =
-                ensure_device_buf(&mut scratch.d_packed_in, backend, layout.total_bytes)?
-                    .device_ptr();
-
-            {
-                let h2d_stream = scratch.h2d_stream.as_ref().expect("h2d_stream initialized");
-                let h2d_done = scratch
-                    .h2d_done_event
+                if scratch.uma_slot_in_flight[slot] {
+                    if let Some(ev) = scratch.uma_slot_events[slot].as_ref() {
+                        ev.synchronize()?;
+                    }
+                    scratch.uma_slot_in_flight[slot] = false;
+                }
+                let need_alloc = scratch.uma_packed_in[slot]
                     .as_ref()
-                    .expect("h2d_done_event initialized");
-                let compute_done = scratch
-                    .compute_done_event
-                    .as_ref()
-                    .expect("compute_done_event initialized");
-                let pinned_slice = &scratch
-                    .h_pinned_in
-                    .as_ref()
-                    .expect("h_pinned_in initialized")
-                    .as_slice()[..layout.total_bytes];
+                    .is_none_or(|b| b.len() < layout.total_bytes);
+                if need_alloc {
+                    scratch.uma_packed_in[slot] = backend.alloc_host_numa_vmm(layout.total_bytes).ok();
+                }
+                if let Some(vmm) = scratch.uma_packed_in[slot].as_mut() {
+                    pack_vit_inputs_into(
+                        &layout,
+                        images,
+                        &cu_seqlens,
+                        all_pos_embed.as_deref(),
+                        &mut vmm.as_mut_slice()[..layout.total_bytes],
+                    );
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    used_uma_slot = Some(slot);
+                    vmm.device_ptr()
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
 
+            let d_packed_in_ptr = if used_uma_slot.is_some() {
+                d_packed_in_ptr
+            } else {
                 if scratch.h2d_in_flight {
-                    // GPU-side dependency ensures back-to-back calls never overwrite `d_packed_in`
-                    // before prior ViT kernels finish reading it (zero CPU stall).
-                    h2d_stream.wait_event(compute_done)?;
+                    // Only sync the tiny H2D stream (0 us in steady state) so `h_pinned_in` is idle.
+                    scratch
+                        .h2d_stream
+                        .as_ref()
+                        .expect("h2d_stream initialized")
+                        .synchronize()?;
+                    let needs_dev_realloc = scratch
+                        .d_packed_in
+                        .as_ref()
+                        .is_none_or(|b| b.bytes() < layout.total_bytes);
+                    if needs_dev_realloc {
+                        backend.synchronize()?;
+                    }
                 }
-                // SAFETY: `d_packed_in_ptr` has `>= layout.total_bytes`, `pinned_slice` is
-                // page-locked host memory kept alive in `scratch.h_pinned_in`, and `h2d_stream`
-                // is synchronized before any subsequent overwrite or deallocation.
-                unsafe {
-                    backend.copy_htod_async_on_stream(
-                        d_packed_in_ptr,
-                        pinned_slice,
-                        h2d_stream.raw(),
-                    )?;
+
+                let pinned_in =
+                    ensure_pinned_buf(&mut scratch.h_pinned_in, backend, layout.total_bytes)?;
+                pack_vit_inputs_into(
+                    &layout,
+                    images,
+                    &cu_seqlens,
+                    all_pos_embed.as_deref(),
+                    pinned_in.as_mut_slice(),
+                );
+                let dev_ptr =
+                    ensure_device_buf(&mut scratch.d_packed_in, backend, layout.total_bytes)?
+                        .device_ptr();
+
+                {
+                    let h2d_stream = scratch.h2d_stream.as_ref().expect("h2d_stream initialized");
+                    let h2d_done = scratch
+                        .h2d_done_event
+                        .as_ref()
+                        .expect("h2d_done_event initialized");
+                    let compute_done = scratch
+                        .compute_done_event
+                        .as_ref()
+                        .expect("compute_done_event initialized");
+                    let pinned_slice = &scratch
+                        .h_pinned_in
+                        .as_ref()
+                        .expect("h_pinned_in initialized")
+                        .as_slice()[..layout.total_bytes];
+
+                    if scratch.h2d_in_flight {
+                        // GPU-side dependency ensures back-to-back calls never overwrite `d_packed_in`
+                        // before prior ViT kernels finish reading it (zero CPU stall).
+                        h2d_stream.wait_event(compute_done)?;
+                    }
+                    // SAFETY: `dev_ptr` has `>= layout.total_bytes`, `pinned_slice` is
+                    // page-locked host memory kept alive in `scratch.h_pinned_in`, and `h2d_stream`
+                    // is synchronized before any subsequent overwrite or deallocation.
+                    unsafe {
+                        backend.copy_htod_async_on_stream(
+                            dev_ptr,
+                            pinned_slice,
+                            h2d_stream.raw(),
+                        )?;
+                    }
+                    h2d_done.record_on(h2d_stream)?;
+                    // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
+                    unsafe {
+                        h2d_done.wait_on_raw_stream(stream)?;
+                    }
                 }
-                h2d_done.record_on(h2d_stream)?;
-                // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
-                unsafe {
-                    h2d_done.wait_on_raw_stream(stream)?;
-                }
-            }
+                dev_ptr
+            };
 
             let d_patches_ptr = d_packed_in_ptr + layout.patches_offset as u64;
             let d_cos_ptr = d_packed_in_ptr + layout.cos_offset as u64;
@@ -2375,10 +2816,85 @@ mod cuda_vit {
                 total_patches * VIT_HIDDEN_SIZE * act_elem_bytes,
             )?
             .device_ptr();
+            let (d_act_fp8_ptr, d_act_scale_ptr) = if self.fp8.is_some() {
+                let fp8_ptr =
+                    ensure_device_buf(&mut scratch.d_act_fp8, backend, bf16_elems)?.device_ptr();
+                let sc_ptr = ensure_device_buf(&mut scratch.d_act_scale, backend, 4)?.device_ptr();
+                (fp8_ptr, sc_ptr)
+            } else {
+                (0, 0)
+            };
 
             let n_i32 = total_patches as i32;
             let num_segs_i32 = (cu_seqlens.len() - 1) as i32;
             let m_merged_i32 = total_merged as i32;
+
+            let fp8_gemm_bf16 = |w: &VitFp8Weight,
+                                 x_bf16: u64,
+                                 y_bf16: u64,
+                                 dims: (i32, i32, i32)|
+             -> anyhow::Result<bool> {
+                const CUDA_R_16BF: c_int = 14;
+                if !super::vit_fp8_gemm_shape_supported(dims.0, dims.1, dims.2) {
+                    return Ok(false);
+                }
+                let (Some(pack), Some(absmax_fn), Some(quant_fn)) = (
+                    self.fp8.as_ref(),
+                    self.kernels.vit_bf16_absmax_scale_f32.as_ref(),
+                    self.kernels.vit_bf16_to_fp8_e4m3_tensor.as_ref(),
+                ) else {
+                    return Ok(false);
+                };
+                Self::launch_bf16_to_fp8_raw(
+                    backend,
+                    (absmax_fn, quant_fn),
+                    stream,
+                    (x_bf16, d_act_fp8_ptr, d_act_scale_ptr),
+                    (dims.1 as usize) * (dims.2 as usize),
+                )?;
+                pack.lt.gemm_fp8(
+                    stream,
+                    (w.data.device_ptr(), w.scale.device_ptr()),
+                    (d_act_fp8_ptr, d_act_scale_ptr),
+                    y_bf16,
+                    CUDA_R_16BF,
+                    dims,
+                )?;
+                Ok(true)
+            };
+            let fp8_gemm_f32 = |w: &VitFp8Weight,
+                                x_bf16: u64,
+                                y_f32: u64,
+                                dims: (i32, i32, i32)|
+             -> anyhow::Result<bool> {
+                const CUDA_R_32F: c_int = 0;
+                if !super::vit_fp8_gemm_shape_supported(dims.0, dims.1, dims.2) {
+                    return Ok(false);
+                }
+                let (Some(pack), Some(absmax_fn), Some(quant_fn)) = (
+                    self.fp8.as_ref(),
+                    self.kernels.vit_bf16_absmax_scale_f32.as_ref(),
+                    self.kernels.vit_bf16_to_fp8_e4m3_tensor.as_ref(),
+                ) else {
+                    return Ok(false);
+                };
+                Self::launch_bf16_to_fp8_raw(
+                    backend,
+                    (absmax_fn, quant_fn),
+                    stream,
+                    (x_bf16, d_act_fp8_ptr, d_act_scale_ptr),
+                    (dims.1 as usize) * (dims.2 as usize),
+                )?;
+                pack.lt.gemm_fp8(
+                    stream,
+                    (w.data.device_ptr(), w.scale.device_ptr()),
+                    (d_act_fp8_ptr, d_act_scale_ptr),
+                    y_f32,
+                    CUDA_R_32F,
+                    dims,
+                )?;
+                Ok(true)
+            };
 
             if use_v9_bf16 {
                 // V9 Pure-BF16 Blackwell `sm_120a` ViT fast path:
@@ -2449,12 +2965,27 @@ mod cuda_vit {
                     }
 
                     // QKV projection + exact `qkv_b` bias -> BF16 for TC FlashAttention.
-                    self.cublas.gemm_bf16_f32(
-                        blk.qkv_w.device_ptr(),
-                        d_norm_ptr,
-                        d_qkv_or_mlp_ptr,
-                        (VIT_QKV_DIM as i32, n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
+                    let qkv_fp8_ok = self
+                        .fp8
+                        .as_ref()
+                        .map(|p| {
+                            fp8_gemm_f32(
+                                &p.blocks[blk_idx].qkv_w,
+                                d_norm_ptr,
+                                d_qkv_or_mlp_ptr,
+                                (VIT_QKV_DIM as i32, n_i32, VIT_HIDDEN_SIZE as i32),
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(false);
+                    if !qkv_fp8_ok {
+                        self.cublas.gemm_bf16_f32(
+                            blk.qkv_w.device_ptr(),
+                            d_norm_ptr,
+                            d_qkv_or_mlp_ptr,
+                            (VIT_QKV_DIM as i32, n_i32, VIT_HIDDEN_SIZE as i32),
+                        )?;
+                    }
                     self.launch_add_bias_residual(
                         stream,
                         d_qkv_or_mlp_ptr,
@@ -2480,13 +3011,28 @@ mod cuda_vit {
                         (num_segs_i32, n_i32),
                     )?;
 
-                    // Output projection (pure BF16 -> BF16) + fused `proj_b + residual + LN2`.
-                    self.cublas.gemm_bf16_bf16(
-                        blk.proj_w.device_ptr(),
-                        d_attn_or_proj_ptr,
-                        d_bf16_ptr,
-                        (VIT_HIDDEN_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
+                    // Output projection (FP8 214 TFLOPS or pure BF16) + fused `proj_b + residual + LN2`.
+                    let proj_fp8_ok = self
+                        .fp8
+                        .as_ref()
+                        .map(|p| {
+                            fp8_gemm_bf16(
+                                &p.blocks[blk_idx].proj_w,
+                                d_attn_or_proj_ptr,
+                                d_bf16_ptr,
+                                (VIT_HIDDEN_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(false);
+                    if !proj_fp8_ok {
+                        self.cublas.gemm_bf16_bf16(
+                            blk.proj_w.device_ptr(),
+                            d_attn_or_proj_ptr,
+                            d_bf16_ptr,
+                            (VIT_HIDDEN_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
+                        )?;
+                    }
                     self.launch_v9_residual_add_ln_bf16(
                         stream,
                         (d_bf16_ptr, blk.proj_b.device_ptr(), d_x_ptr, d_x_ptr),
@@ -2495,13 +3041,28 @@ mod cuda_vit {
                         (n_i32, VIT_HIDDEN_SIZE as i32),
                     )?;
 
-                    // MLP fc1 (BF16) -> fused `fc1_b + gelu_pytorch_tanh` (in-place BF16) -> fc2 (BF16).
-                    self.cublas.gemm_bf16_bf16(
-                        blk.fc1_w.device_ptr(),
-                        d_norm_ptr,
-                        d_bf16_ptr,
-                        (VIT_INTERMEDIATE_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
+                    // MLP fc1 (FP8 214 TFLOPS or BF16) -> fused `fc1_b + gelu` -> fc2.
+                    let fc1_fp8_ok = self
+                        .fp8
+                        .as_ref()
+                        .map(|p| {
+                            fp8_gemm_bf16(
+                                &p.blocks[blk_idx].fc1_w,
+                                d_norm_ptr,
+                                d_bf16_ptr,
+                                (VIT_INTERMEDIATE_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(false);
+                    if !fc1_fp8_ok {
+                        self.cublas.gemm_bf16_bf16(
+                            blk.fc1_w.device_ptr(),
+                            d_norm_ptr,
+                            d_bf16_ptr,
+                            (VIT_INTERMEDIATE_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
+                        )?;
+                    }
                     self.launch_v9_bias_gelu_bf16(
                         stream,
                         d_bf16_ptr,
@@ -2510,12 +3071,27 @@ mod cuda_vit {
                         (n_i32, VIT_INTERMEDIATE_SIZE as i32),
                         true,
                     )?;
-                    self.cublas.gemm_bf16_bf16(
-                        blk.fc2_w.device_ptr(),
-                        d_bf16_ptr,
-                        d_attn_or_proj_ptr,
-                        (VIT_HIDDEN_SIZE as i32, n_i32, VIT_INTERMEDIATE_SIZE as i32),
-                    )?;
+                    let fc2_fp8_ok = self
+                        .fp8
+                        .as_ref()
+                        .map(|p| {
+                            fp8_gemm_bf16(
+                                &p.blocks[blk_idx].fc2_w,
+                                d_bf16_ptr,
+                                d_attn_or_proj_ptr,
+                                (VIT_HIDDEN_SIZE as i32, n_i32, VIT_INTERMEDIATE_SIZE as i32),
+                            )
+                        })
+                        .transpose()?
+                        .unwrap_or(false);
+                    if !fc2_fp8_ok {
+                        self.cublas.gemm_bf16_bf16(
+                            blk.fc2_w.device_ptr(),
+                            d_bf16_ptr,
+                            d_attn_or_proj_ptr,
+                            (VIT_HIDDEN_SIZE as i32, n_i32, VIT_INTERMEDIATE_SIZE as i32),
+                        )?;
+                    }
                 }
 
                 // 3. Patch merger: fuse final block's `fc2 + fc2_b + residual` directly into
@@ -2535,16 +3111,35 @@ mod cuda_vit {
                     d_norm_ptr,
                     (n_i32, VIT_HIDDEN_SIZE as i32),
                 )?;
-                self.cublas.gemm_bf16_bf16(
-                    self.merger.fc1_w.device_ptr(),
-                    d_norm_ptr,
-                    d_bf16_ptr,
-                    (
-                        VIT_MERGER_HIDDEN_SIZE as i32,
-                        m_merged_i32,
-                        VIT_MERGER_HIDDEN_SIZE as i32,
-                    ),
-                )?;
+                let m1_fp8_ok = self
+                    .fp8
+                    .as_ref()
+                    .map(|p| {
+                        fp8_gemm_bf16(
+                            &p.merger_fc1_w,
+                            d_norm_ptr,
+                            d_bf16_ptr,
+                            (
+                                VIT_MERGER_HIDDEN_SIZE as i32,
+                                m_merged_i32,
+                                VIT_MERGER_HIDDEN_SIZE as i32,
+                            ),
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                if !m1_fp8_ok {
+                    self.cublas.gemm_bf16_bf16(
+                        self.merger.fc1_w.device_ptr(),
+                        d_norm_ptr,
+                        d_bf16_ptr,
+                        (
+                            VIT_MERGER_HIDDEN_SIZE as i32,
+                            m_merged_i32,
+                            VIT_MERGER_HIDDEN_SIZE as i32,
+                        ),
+                    )?;
+                }
                 self.launch_v9_bias_gelu_bf16(
                     stream,
                     d_bf16_ptr,
@@ -2553,16 +3148,35 @@ mod cuda_vit {
                     (m_merged_i32, VIT_MERGER_HIDDEN_SIZE as i32),
                     false,
                 )?;
-                self.cublas.gemm_bf16_f32(
-                    self.merger.fc2_w.device_ptr(),
-                    d_bf16_ptr,
-                    d_out_ptr,
-                    (
-                        VIT_OUT_HIDDEN_SIZE as i32,
-                        m_merged_i32,
-                        VIT_MERGER_HIDDEN_SIZE as i32,
-                    ),
-                )?;
+                let m2_fp8_ok = self
+                    .fp8
+                    .as_ref()
+                    .map(|p| {
+                        fp8_gemm_f32(
+                            &p.merger_fc2_w,
+                            d_bf16_ptr,
+                            d_out_ptr,
+                            (
+                                VIT_OUT_HIDDEN_SIZE as i32,
+                                m_merged_i32,
+                                VIT_MERGER_HIDDEN_SIZE as i32,
+                            ),
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                if !m2_fp8_ok {
+                    self.cublas.gemm_bf16_f32(
+                        self.merger.fc2_w.device_ptr(),
+                        d_bf16_ptr,
+                        d_out_ptr,
+                        (
+                            VIT_OUT_HIDDEN_SIZE as i32,
+                            m_merged_i32,
+                            VIT_MERGER_HIDDEN_SIZE as i32,
+                        ),
+                    )?;
+                }
                 self.launch_add_bias_residual(
                     stream,
                     d_out_ptr,
@@ -2762,13 +3376,23 @@ mod cuda_vit {
 
             // Record GPU-only completion marker on `stream` without stalling the host CPU:
             // `scatter_visual_embeddings` consumes `d_out_ptr` on this exact same CUDA stream.
-            if let Some(ref compute_done) = scratch.compute_done_event {
-                // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
-                unsafe {
-                    compute_done.record_on_raw(stream)?;
+            if let Some(slot) = used_uma_slot {
+                if let Some(ref ev) = scratch.uma_slot_events[slot] {
+                    // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
+                    unsafe {
+                        ev.record_on_raw(stream)?;
+                    }
+                    scratch.uma_slot_in_flight[slot] = true;
                 }
+            } else {
+                if let Some(ref compute_done) = scratch.compute_done_event {
+                    // SAFETY: `stream` is the valid primary compute stream owned by `backend`.
+                    unsafe {
+                        compute_done.record_on_raw(stream)?;
+                    }
+                }
+                scratch.h2d_in_flight = true;
             }
-            scratch.h2d_in_flight = true;
             Ok(total_merged)
         }
 
@@ -4052,5 +4676,37 @@ mod tests {
         for (a, b) in src.iter().zip(&back) {
             assert!((a - b).abs() <= a.abs() * (1.0 / 256.0), "{a} vs {b}");
         }
+    }
+
+    #[test]
+    fn vit_fp8_e4m3_quantizer_halves_weight_bytes_and_preserves_accuracy() {
+        let bf16_weights: Vec<u16> = (0..1024)
+            .map(|i| f32_to_bf16(((i as f32) - 512.0) * 0.0041))
+            .collect();
+        let (fp8, scale) = quantize_bf16_to_fp8_e4m3_per_tensor(&bf16_weights);
+        assert_eq!(fp8.len(), bf16_weights.len(), "FP8 halves BF16 byte footprint (1B vs 2B)");
+        assert!(scale > 0.0 && scale.is_finite());
+
+        let mut max_err = 0.0f32;
+        for (&raw_bf16, &code) in bf16_weights.iter().zip(&fp8) {
+            let orig = bf16_to_f32(raw_bf16);
+            let deq = qwen4_weights::fp8_e4m3_to_f32(code) * scale;
+            max_err = max_err.max((orig - deq).abs());
+        }
+        assert!(
+            max_err < 0.12,
+            "FP8 E4M3 per-tensor reconstruction error too large: {max_err}"
+        );
+
+        // Zero tensor must produce a finite non-zero fallback scale and zero codes.
+        let (zeros, z_scale) = quantize_bf16_to_fp8_e4m3_per_tensor(&[0u16; 16]);
+        assert_eq!(zeros, vec![0u8; 16]);
+        assert!(z_scale > 0.0 && z_scale.is_finite());
+
+        // cuBLASLt FP8 GEMM alignment gate (m, n, k multiples of 16).
+        assert!(vit_fp8_gemm_shape_supported(3456, 256, 1152));
+        assert!(vit_fp8_gemm_shape_supported(2048, 64, 4608));
+        assert!(!vit_fp8_gemm_shape_supported(3456, 20, 1152));
+        assert!(!vit_fp8_gemm_shape_supported(0, 64, 1152));
     }
 }

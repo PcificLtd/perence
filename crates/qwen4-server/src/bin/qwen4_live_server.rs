@@ -10,7 +10,17 @@ fn main() {
 }
 
 #[cfg(feature = "cuda")]
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    qwen4_server::live_server::run().await
+fn main() -> anyhow::Result<()> {
+    // Discover CPU topology before spawning Tokio workers so every Tokio worker and blocking
+    // thread is kept off the dedicated GPU worker P-core (e.g. GB10 Cluster 1 cpu15).
+    let service_cpus = qwen4_core::thread_affinity::host_topology()
+        .service_cpus
+        .clone();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            service_cpus.apply_to_current_thread();
+        })
+        .build()?;
+    rt.block_on(qwen4_server::live_server::run())
 }

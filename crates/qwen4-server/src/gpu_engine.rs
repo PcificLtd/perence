@@ -491,6 +491,9 @@ pub struct LiveEngineConfig {
     pub checkpoint_dir: PathBuf,
     pub cache_image: Option<PathBuf>,
     pub cubin_path: PathBuf,
+    /// `true` when the user explicitly passed `--cubin` / `CUBIN_PATH` so live SM probing does not
+    /// override their chosen binary.
+    pub cubin_path_explicit: bool,
     /// `"nvfp4-dense"` | `"fp8-dense"` | `"stock"`.
     pub precision: String,
     /// `"direct"` (NVMe `O_DIRECT`) | `"warm"` (OS page cache) | `"network"` (MooseFS sequential).
@@ -538,7 +541,8 @@ impl Default for LiveEngineConfig {
                 "/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4",
             ),
             cache_image: None,
-            cubin_path: PathBuf::from("target/qwen4_sm121.cubin"),
+            cubin_path: PathBuf::from("target/qwen4_sm121a.cubin"),
+            cubin_path_explicit: false,
             precision: "nvfp4-dense".to_string(),
             load_mode: "auto".to_string(),
             enable_mtp: false,
@@ -573,6 +577,10 @@ pub struct ResolvedEngineSettings {
     pub json_lookahead_active: bool,
 }
 
+/// Hard product floor: hosts with strictly less than 32 GiB RAM MUST use the SSD Engram path
+/// (`EngramCachePolicy::TrimHostRss` with `MADV_RANDOM` intact) and never retain/ATS Engram in RAM.
+pub const ENGRAM_SSD_ONLY_MAX_RAM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
 /// Minimum unified host RAM (96 GiB) required to retain the 19.1 GiB Engram table in unified
 /// memory on GB10 Spark (leaving ~60 GiB free; ECU slow supervisor trims on Yellow/Red pressure).
 pub const ENGRAM_RETAIN_MIN_UMA_RAM_BYTES: u64 = 96 * 1024 * 1024 * 1024;
@@ -592,13 +600,16 @@ pub fn effective_host_ram_for_engram(
 }
 
 /// Resolves the Engram page-cache retention policy from hardware profile and detected host RAM.
-/// Retains hot Engram pages in dedicated host DDR5 RAM on discrete GPUs with >= 64 GiB RAM, and
-/// on high-RAM unified-memory hosts (>= 96 GiB, e.g. 128 GiB GB10 Spark where ~79 GiB stays free
-/// post-boot and the ECU slow supervisor enforces Yellow/Red page-cache trimming).
+/// Hard product rule: any host with `< 32 GiB` RAM MUST use [`EngramCachePolicy::TrimHostRss`]
+/// (SSD path with `MADV_RANDOM` untouched). RAM-resident / ATS Engram is only allowed on big hosts
+/// (`>= 64 GiB` discrete or `>= 96 GiB` unified memory, e.g. 128 GiB GB10 Spark).
 pub fn resolve_engram_cache_policy(
     profile: &HardwareProfile,
     host_ram_bytes: Option<u64>,
 ) -> EngramCachePolicy {
+    if host_ram_bytes.is_some_and(|b| b < ENGRAM_SSD_ONLY_MAX_RAM_BYTES) {
+        return EngramCachePolicy::TrimHostRss;
+    }
     let discrete_retain = !profile.trim_engram_page_cache
         && host_ram_bytes.is_none_or(|b| b >= ENGRAM_RETAIN_MIN_HOST_RAM_BYTES);
     let uma_retain = profile.unified_memory
@@ -608,6 +619,22 @@ pub fn resolve_engram_cache_policy(
     } else {
         EngramCachePolicy::TrimHostRss
     }
+}
+
+/// Strictly guards GPU-direct ATS Engram gather on GB10:
+/// requires `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES == 1`, completed
+/// mmap PTE warmup (`engram_warm_done == true`), `RetainInHostRam` policy, and `>= 96 GiB` RAM.
+/// Never active on `< 32 GiB` hosts or after an ECU pressure trim resets `engram_warm_done = false`.
+pub fn should_use_gpu_ats_engram(
+    uses_host_page_tables: bool,
+    engram_warm_done: bool,
+    policy: EngramCachePolicy,
+    host_ram_bytes: Option<u64>,
+) -> bool {
+    uses_host_page_tables
+        && engram_warm_done
+        && policy == EngramCachePolicy::RetainInHostRam
+        && host_ram_bytes.is_some_and(|b| b >= ENGRAM_RETAIN_MIN_UMA_RAM_BYTES)
 }
 
 #[cfg(target_os = "linux")]
@@ -837,10 +864,128 @@ pub const DEFAULT_V12_MTP_STEPS: usize = 3;
 /// Alias preserved for callers referencing the previous default constant name.
 pub const DEFAULT_V11_MTP_STEPS: usize = DEFAULT_V12_MTP_STEPS;
 
-/// Parses `QWEN4_MTP_STEPS` env var: defaults to `3` when unset/empty/invalid, and clamps valid
-/// integers to `1..=4` so `1`, `2`, `3`, and `4` can be A/B tested live without recompiling.
+/// Ordered `.cubin` filenames to probe for live compute capability `(sm_major, sm_minor)`.
+/// Always prefers the architecture-accelerated `sm_{maj}{min}a.cubin` first (e.g., `sm_121a` on
+/// DGX Spark GB10 or `sm_120a` on RTX 5090 / PRO 6000) so V7..V33 kernels are never silently
+/// dropped by probing an older `sm_120.cubin` first.
+pub fn candidate_cubin_names(sm_major: u32, sm_minor: u32) -> Vec<String> {
+    let mut names = Vec::with_capacity(6);
+    let mut push_unique = |name: String| {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    };
+    if sm_major >= 9 {
+        push_unique(format!("qwen4_sm{sm_major}{sm_minor}a.cubin"));
+    }
+    push_unique(format!("qwen4_sm{sm_major}{sm_minor}.cubin"));
+    for fallback in [
+        "qwen4_sm121a.cubin",
+        "qwen4_sm121.cubin",
+        "qwen4_sm120a.cubin",
+        "qwen4_sm120.cubin",
+    ] {
+        push_unique(fallback.to_string());
+    }
+    names
+}
+
+/// Resolves the best `.cubin` path for live `(sm_major, sm_minor)` using `exists` predicate.
+/// When `explicit` is `true`, returns `configured` unchanged.
+pub fn resolve_cubin_path_for_sm_with<F>(
+    configured: &std::path::Path,
+    explicit: bool,
+    sm_major: u32,
+    sm_minor: u32,
+    exe_dir: Option<&std::path::Path>,
+    mut exists: F,
+) -> PathBuf
+where
+    F: FnMut(&std::path::Path) -> bool,
+{
+    if explicit {
+        return configured.to_path_buf();
+    }
+    let names = candidate_cubin_names(sm_major, sm_minor);
+    for name in &names {
+        let local = PathBuf::from("target").join(name);
+        if exists(&local) {
+            return local;
+        }
+    }
+    if let Some(dir) = exe_dir {
+        for name in &names {
+            let beside = dir.join(name);
+            if exists(&beside) {
+                return beside;
+            }
+        }
+    }
+    if exists(configured) {
+        return configured.to_path_buf();
+    }
+    PathBuf::from("target").join(&names[0])
+}
+
+/// Resolves the live `.cubin` path on disk for `(sm_major, sm_minor)`.
+pub fn resolve_cubin_path_for_sm(
+    configured: &std::path::Path,
+    explicit: bool,
+    sm_major: u32,
+    sm_minor: u32,
+) -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    resolve_cubin_path_for_sm_with(
+        configured,
+        explicit,
+        sm_major,
+        sm_minor,
+        exe_dir.as_deref(),
+        |p| p.exists(),
+    )
+}
+
+/// Returns a loud diagnostic warning when BF16 KV cache on Blackwell (`sm_120`/`sm_121`) would
+/// silently disable continuous batching (`max_concurrent_slots = 1`), CUDA decode graphs, and
+/// FP8 Tensor Core QSA attention.
+pub fn bf16_kv_degradation_warning(
+    kv_dtype: KvCacheDType,
+    profile: &HardwareProfile,
+) -> Option<String> {
+    if kv_dtype == KvCacheDType::BF16 && profile.target_arch.starts_with("sm_12") {
+        Some(format!(
+            "BF16 KV cache on {} disables continuous batching (max_concurrent_slots=1), CUDA decode graphs, and FP8 Tensor Core QSA attention; pass `--kv-dtype fp8` or omit `--kv-dtype` for FP8E4M3",
+            profile.target_arch
+        ))
+    } else {
+        None
+    }
+}
+
+/// `true` when DFlash2 speculative decoding should load (independent of whether shipped MTP
+/// weights are enabled; `QWEN4_MTP_STEPS=0` must NOT disable DFlash2!).
+pub fn should_load_dflash2_spec(
+    has_dir: bool,
+    disabled: bool,
+    v15_suite: bool,
+    lm_head_topk: bool,
+) -> bool {
+    has_dir && !disabled && v15_suite && lm_head_topk
+}
+
+/// `true` when single-stream recurrent rollback checkpoints (`RecurrentCheckpointBank`) must be
+/// allocated: needed whenever EITHER shipped MTP OR DFlash2 speculative verification is active.
+pub fn should_alloc_recurrent_ckpt_bank(mtp_loaded: bool, dflash2_enabled: bool) -> bool {
+    mtp_loaded || dflash2_enabled
+}
+
+/// Parses `QWEN4_MTP_STEPS` env var: `"0"` explicitly disables MTP (`0`), unset/empty/invalid
+/// defaults to `3`, and positive integers clamp to `1..=4`.
 pub fn parse_mtp_steps_env(raw: Option<&str>) -> usize {
     match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
         Some(v) => v.clamp(1, 4),
         None => DEFAULT_V12_MTP_STEPS,
     }
@@ -10922,6 +11067,23 @@ impl Dflash2Coverage {
 /// cooldown skip-ingest or a prefix restore without a ring snapshot) is re-anchored at
 /// `[pos, pos + 1)` via [`Dflash2Coverage::advance`]; without partial-ring support, only a ring
 /// already contiguous at `pos` is ingested.
+/// Coalesces `tap_rows` into contiguous `(src_row, dst_row, count)` DtoD runs so adjacent ring
+/// ingest rows collapse into a single `memcpy_dtod_async` instead of `C` separate 1-row DtoDs.
+pub fn coalesce_spec_ingest_runs(tap_rows: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+    for (dst, &src) in tap_rows.iter().enumerate() {
+        if let Some(last) = runs.last_mut()
+            && last.0 + last.2 == src
+            && last.1 + last.2 == dst
+        {
+            last.2 += 1;
+        } else {
+            runs.push((src, dst, 1));
+        }
+    }
+    runs
+}
+
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn should_ingest_concurrent_ring_row(
     slot: usize,
@@ -14804,7 +14966,10 @@ mod cuda_engine {
         FULL_ATTENTION_INTERVAL, HC_COUNT, HC_LOWRANK, HIDDEN_SIZE, HardwareProfile, KvCacheDType,
         NUM_EXPERTS, NUM_LAYERS, VOCAB_SIZE,
     };
-    use qwen4_kernels::backend::{CudaEvent, CudaStream, PdlLaunchAttrs, PinnedHostBuffer};
+    use qwen4_kernels::backend::{
+        CudaEvent, CudaStream, ElasticVmmKvPool, HostNumaVmmBuffer, PdlLaunchAttrs,
+        PinnedHostBuffer, UmaDeviceOrVmmBuffer, VmmDeviceBuffer,
+    };
     use qwen4_kernels::{
         CapturedGraph, ComputeBackend, CudaBackend, CudaFunction, DeviceBuffer, KernelError,
         L2PersistenceWindow, PtxModule, encode_fp8_e4m3, encode_nvfp4_e2m1,
@@ -14813,8 +14978,7 @@ mod cuda_engine {
     use qwen4_weights::{
         EngramCachePolicy, FlatDType, FlatImageHeader, FlatImageLayout, FlatLoadMode,
         FlatTensorMeta, LoadFilter, MmapHugeAnon, SafetensorsIndex, SsdEngramRuntime, WeightsError,
-        read_flat_image_header, save_flat_payload_atomic, stream_flat_payload_parallel,
-        swizzle_nvfp4_scales_128x4,
+        read_flat_image_header, save_flat_payload_atomic, swizzle_nvfp4_scales_128x4,
     };
     use serde::Deserialize;
     use tracing::{debug, info, warn};
@@ -16144,14 +16308,39 @@ mod cuda_engine {
         }
     }
 
+    /// GPU backing store for the flat `.q4bin` weight image: either a standard `DeviceBuffer`
+    /// (cold NVMe boot) or an imported POSIX-FD `VmmDeviceBuffer` from `qwen4_weight_keeper`
+    /// (Architecture F: <0.25 s warm restart at 248 GB/s).
+    enum FlatGpuBacking {
+        Device(DeviceBuffer),
+        Vmm(VmmDeviceBuffer),
+    }
+
+    impl FlatGpuBacking {
+        fn device_ptr(&self) -> u64 {
+            match self {
+                Self::Device(b) => b.device_ptr(),
+                Self::Vmm(b) => b.device_ptr(),
+            }
+        }
+    }
+
     struct DeviceFlatWeights {
         header: FlatImageHeader,
         index: HashMap<String, usize>,
-        buf: DeviceBuffer,
+        buf: FlatGpuBacking,
     }
 
     impl DeviceFlatWeights {
         fn new(header: FlatImageHeader, buf: DeviceBuffer) -> Self {
+            Self::from_backing(header, FlatGpuBacking::Device(buf))
+        }
+
+        fn from_vmm(header: FlatImageHeader, buf: VmmDeviceBuffer) -> Self {
+            Self::from_backing(header, FlatGpuBacking::Vmm(buf))
+        }
+
+        fn from_backing(header: FlatImageHeader, buf: FlatGpuBacking) -> Self {
             let mut index = HashMap::with_capacity(header.tensors.len());
             for (i, t) in header.tensors.iter().enumerate() {
                 index.insert(t.name.clone(), i);
@@ -16722,6 +16911,7 @@ mod cuda_engine {
         fused_full_attn_decode_fp8_d256: Option<CudaFunction>,
         full_attn_splitkv_reduce_d256: Option<CudaFunction>,
         dequant_fp8_engram_to_f32: Option<CudaFunction>,
+        engram_ats_gather_dequant_fp8_to_f32: Option<CudaFunction>,
         quantize_f32_to_nvfp4_block16_swizzled: Option<CudaFunction>,
         quantize_f32_to_nvfp4_block16_swizzled_padded: Option<CudaFunction>,
         // RTX 5090 (`sm_120a`) GPU argmax/MTP verify, GDN linear attention, and `_devpos` FP8 attention.
@@ -16992,6 +17182,7 @@ mod cuda_engine {
                 fused_full_attn_decode_fp8_d256: opt("fused_full_attn_decode_fp8_d256"),
                 full_attn_splitkv_reduce_d256: opt("full_attn_splitkv_reduce_d256"),
                 dequant_fp8_engram_to_f32: opt("dequant_fp8_engram_to_f32"),
+                engram_ats_gather_dequant_fp8_to_f32: opt("engram_ats_gather_dequant_fp8_to_f32"),
                 quantize_f32_to_nvfp4_block16_swizzled: opt(
                     "quantize_f32_to_nvfp4_block16_swizzled",
                 ),
@@ -29411,6 +29602,54 @@ mod cuda_engine {
         gpu_rng_step: u32,
     }
 
+    /// Device-resident ATS descriptor tables for zero-copy GPU-direct Engram gather on GB10.
+    /// `d_ngrams` uses zero-copy `HOST_NUMA` VMM on GB10 so n-gram triples are written directly by
+    /// CPU with zero `memcpy_htod_async` copy-engine overhead.
+    struct EngramAtsGpuDesc {
+        d_shard_ptrs: DeviceBuffer,
+        d_layer_mults: DeviceBuffer,
+        d_head_offsets: DeviceBuffer,
+        d_head_vocabs: DeviceBuffer,
+        d_ngrams: UmaDeviceOrVmmBuffer,
+        max_batch: usize,
+        rows_per_shard: u64,
+        total_rows: u64,
+        weight_scale: f32,
+    }
+
+    impl EngramAtsGpuDesc {
+        fn new(
+            backend: &CudaBackend,
+            rt: &SsdEngramRuntime,
+            max_batch: usize,
+        ) -> Result<Self> {
+            let layout = rt.ats_table_layout();
+            let mut d_shard_ptrs =
+                backend.alloc_device_bytes_raw(layout.shard_base_ptrs.len() * 8)?;
+            d_shard_ptrs.copy_from_host(bytemuck::cast_slice(&layout.shard_base_ptrs))?;
+            let mut d_layer_mults =
+                backend.alloc_device_bytes_raw(layout.layer_multipliers.len() * 8)?;
+            d_layer_mults.copy_from_host(bytemuck::cast_slice(&layout.layer_multipliers))?;
+            let mut d_head_offsets = backend.alloc_device_bytes_raw(layout.head_offsets.len() * 8)?;
+            d_head_offsets.copy_from_host(bytemuck::cast_slice(&layout.head_offsets))?;
+            let mut d_head_vocabs = backend.alloc_device_bytes_raw(layout.head_vocabs.len() * 8)?;
+            d_head_vocabs.copy_from_host(bytemuck::cast_slice(&layout.head_vocabs))?;
+            let max_batch = max_batch.max(64);
+            let d_ngrams = backend.alloc_uma_or_device_bytes(max_batch * 3 * 4)?;
+            Ok(Self {
+                d_shard_ptrs,
+                d_layer_mults,
+                d_head_offsets,
+                d_head_vocabs,
+                d_ngrams,
+                max_batch,
+                rows_per_shard: layout.rows_per_shard,
+                total_rows: layout.total_rows,
+                weight_scale: layout.weight_scale,
+            })
+        }
+    }
+
     /// Live GPU-resident 40-layer Qwen4-35B-A3B-NVFP4 inference engine (GB10 `sm_121` & RTX 5090 `sm_120a`).
     pub struct LiveQwen4Engine {
         config: LiveEngineConfig,
@@ -29487,6 +29726,13 @@ mod cuda_engine {
         decode_step_pinned: Option<PinnedHostBuffer>,
         decode_out_pinned: Option<PinnedHostBuffer>,
         ssd_engram: Option<Arc<SsdEngramRuntime>>,
+        /// Optional GPU-direct ATS Engram descriptor table (allocated only when
+        /// `uses_host_page_tables && engram_cache_policy == RetainInHostRam && host_ram >= 96 GiB`).
+        engram_ats_gpu: Option<EngramAtsGpuDesc>,
+        /// Detected effective host RAM in bytes (for strict `>= 96 GiB` ATS guard).
+        effective_host_ram_bytes: Option<u64>,
+        /// Scratch buffer of packed `[B, 3]` normalized n-grams for GPU-direct ATS Engram gather.
+        host_engram_ngrams: Vec<i32>,
         /// Device image embeddings, keyed by tenant scope + raw-image SHA-256 + grid.
         vision_cache: super::DeviceVisionCache<Arc<DeviceBuffer>>,
         /// Host image store and the GPU-side run deletion queue (see [`RunScopedCacheHandles`]).
@@ -29506,7 +29752,7 @@ mod cuda_engine {
         engram_warm_status: Arc<Mutex<Option<(f64, f64)>>>,
         last_request_stats: Option<DecodeStats>,
         /// `[40, 256]` `u32` MoE routing histogram (V13 router), zeroed at the start of each turn.
-        moe_hist: Option<DeviceBuffer>,
+        moe_hist: Option<UmaDeviceOrVmmBuffer>,
         /// 128 KiB `%globaltimer` round ring bound to `g_perence_trace_ring` at boot.
         gpu_trace: Option<GpuTraceRing>,
         expert_major_scratch: Option<ExpertMajorScratch>,
@@ -29639,9 +29885,9 @@ mod cuda_engine {
         /// Online step-wall EWMA timers driving Schmitt-triggered speculative breakeven `e*(C)`.
         ecu_timers: crate::adaptive_ecu::OnlineStepTimers,
         /// Background 100 ms slow ECU supervisor publishing lock-free memory/thermal snapshots.
-        ecu_supervisor: crate::adaptive_ecu::EcuSupervisor,
+        ecu_supervisor: std::sync::Arc<crate::adaptive_ecu::EcuSupervisor>,
         /// Lock-free ECU transition and L2-window telemetry counters for `GET /debug/ecu`.
-        ecu_telemetry: crate::adaptive_ecu::EcuTelemetryAtomics,
+        ecu_telemetry: std::sync::Arc<crate::adaptive_ecu::EcuTelemetryAtomics>,
         /// Emitted concurrent tokens since the last host Engram page-cache trim.
         concurrent_engram_tokens_since_trim: usize,
         /// Rate-limiter for ECU pressure-triggered Engram trims (at most once every 10 s).
@@ -29735,10 +29981,10 @@ mod cuda_engine {
         })
     }
 
-    /// VRAM ring the V13 verify / MTP kernels stamp `%globaltimer` rounds into, plus the device
-    /// address of `g_perence_trace_round` (reset to 0 at the start of every turn).
+    /// VRAM (or zero-copy `HOST_NUMA` VMM on GB10) ring the V13 verify / MTP kernels stamp
+    /// `%globaltimer` rounds into, plus the device address of `g_perence_trace_round`.
     struct GpuTraceRing {
-        ring: DeviceBuffer,
+        ring: UmaDeviceOrVmmBuffer,
         round_ptr: u64,
     }
 
@@ -29761,7 +30007,7 @@ mod cuda_engine {
                 "unexpected trace global sizes: ring={ring_sym_bytes}, mask={mask_sym_bytes}, round={round_bytes}"
             );
         }
-        let ring = backend.alloc_device_bytes(crate::telemetry::TRACE_RING_BYTES)?;
+        let ring = backend.alloc_uma_or_device_bytes(crate::telemetry::TRACE_RING_BYTES)?;
         let stream = backend.raw_stream();
         mem_ops.memset_zero_async(ring.device_ptr(), ring.bytes(), stream)?;
         mem_ops.memset_zero_async(round_ptr, 4, stream)?;
@@ -29773,6 +30019,41 @@ mod cuda_engine {
         Ok(Some(GpuTraceRing { ring, round_ptr }))
     }
 
+    /// Sub-allocated view inside a single 2 MiB `HostNumaVmmBuffer` metadata slab on GB10, or an
+    /// owned `DeviceBuffer` fallback on discrete GPUs. Packs all per-step Stage-A control tables
+    /// into ONE 2 MiB TLB entry and eliminates 10 pageable `memcpy_htod_async` launches per round.
+    struct UmaMetaSlot {
+        _fallback: Option<DeviceBuffer>,
+        ptr: u64,
+        bytes: usize,
+        slab_offset: Option<usize>,
+    }
+
+    impl UmaMetaSlot {
+        fn device_ptr(&self) -> u64 {
+            self.ptr
+        }
+
+        fn bytes(&self) -> usize {
+            self.bytes
+        }
+
+        fn write(
+            &self,
+            slab: Option<&mut HostNumaVmmBuffer>,
+            src: &[u8],
+            mem_ops: &CudaMemOps,
+            stream: *mut c_void,
+        ) -> Result<()> {
+            if let (Some(off), Some(vmm)) = (self.slab_offset, slab) {
+                vmm.as_mut_slice()[off..off + src.len()].copy_from_slice(src);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                return Ok(());
+            }
+            mem_ops.memcpy_htod_async(self.ptr, src, stream)
+        }
+    }
+
     /// Continuous-batching state (up to 64 slots): the slot scheduler plus its paged FP8/BF16 KV pool and
     /// per-slot SSM/conv state, allocated only when [`LiveQwen4Engine::enable_concurrent_batching`]
     /// finds enough free VRAM.
@@ -29782,12 +30063,43 @@ mod cuda_engine {
         pool: ConcurrentGpuPool,
     }
 
+    /// Backing buffer for a paged KV layer: either static `DeviceBuffer` or Architecture F's
+    /// `ElasticVmmKvPool` (permanent virtual address for CUDA graphs + on-demand 2 MiB physical
+    /// chunk map/unmap so idle KV reclaims ~5-8 GiB of unified memory).
+    enum ElasticKvBacking {
+        Device(DeviceBuffer),
+        ElasticVmm(ElasticVmmKvPool),
+    }
+
+    impl ElasticKvBacking {
+        fn device_ptr(&self) -> u64 {
+            match self {
+                Self::Device(b) => b.device_ptr(),
+                Self::ElasticVmm(p) => p.device_ptr(),
+            }
+        }
+
+        fn ensure_mapped(&mut self, needed_bytes: usize) -> Result<usize> {
+            match self {
+                Self::Device(_) => Ok(0),
+                Self::ElasticVmm(p) => Ok(p.ensure_mapped(needed_bytes)?),
+            }
+        }
+
+        fn reclaim_idle_above(&mut self, active_bytes: usize) -> Result<usize> {
+            match self {
+                Self::Device(_) => Ok(0),
+                Self::ElasticVmm(p) => Ok(p.reclaim_idle_above(active_bytes)?),
+            }
+        }
+    }
+
     /// One full-attention layer's paged FP8 KV: `[pages, 16, 2, 256]` K / V bytes and
     /// `[pages, 16, 2]` F32 K / V scales (the layout of the V13 paged kernels).
     struct PagedKvLayer {
-        k_pages: DeviceBuffer,
+        k_pages: ElasticKvBacking,
         k_scales: DeviceBuffer,
-        v_pages: DeviceBuffer,
+        v_pages: ElasticKvBacking,
         v_scales: DeviceBuffer,
     }
 
@@ -29886,10 +30198,12 @@ mod cuda_engine {
         /// `[B_max, 16, 32]` F32 / i32 Stage-1 Top-32 partials.
         lmhead_stage1_vals: DeviceBuffer,
         lmhead_stage1_ids: DeviceBuffer,
-        d_slot_ids: DeviceBuffer,        // [spec_slots] i32 pool slot (= ring slot) per row
-        d_base_pos: DeviceBuffer,        // [spec_slots] i32 fed token position per row
-        d_ctx_from: DeviceBuffer,        // [spec_slots] i32 min valid ring pos per row (V31 partial)
-        d_anchors: DeviceBuffer,         // [spec_slots] i32 fed token per row
+        /// Single 2 MiB `HOST_NUMA` VMM slab backing all 10 Stage-A metadata tables on GB10.
+        uma_ctrl_slab: Option<HostNumaVmmBuffer>,
+        d_slot_ids: UmaMetaSlot,         // [spec_slots] i32 pool slot (= ring slot) per row
+        d_base_pos: UmaMetaSlot,         // [spec_slots] i32 fed token position per row
+        d_ctx_from: UmaMetaSlot,         // [spec_slots] i32 min valid ring pos per row (V31 partial)
+        d_anchors: UmaMetaSlot,          // [spec_slots] i32 fed token per row
         d_tokens: DeviceBuffer,          // [B_max] i32 verify tokens
         d_draft_ids: DeviceBuffer,       // [spec_slots * 15] i32
         d_accepted_ids: DeviceBuffer,    // [B_max] i32
@@ -29898,13 +30212,13 @@ mod cuda_engine {
         /// rows past it are padding the verify never reads.
         d_slot_draft_lens: DeviceBuffer,
         /// `[2, spec_slots, 3]` F32 `[inv_temp, top_p, min_p]`: draft selector, then verify.
-        d_sample_f32: DeviceBuffer,
+        d_sample_f32: UmaMetaSlot,
         /// `[2, spec_slots, 4]` u32 `[seed_lo, seed_hi, philox_step, top_k]`: draft, then verify.
-        d_rng_u32: DeviceBuffer,
-        d_ssm_live_ptrs: DeviceBuffer,   // [30 * spec_slots] u64
-        d_ssm_alt_ptrs: DeviceBuffer,    // [30 * spec_slots] u64
-        d_row_pos: DeviceBuffer,         // [B_max] i32 absolute position per DFlash2 row
-        d_row_slots: DeviceBuffer,       // [B_max] i32 ring slot per DFlash2 row
+        d_rng_u32: UmaMetaSlot,
+        d_ssm_live_ptrs: UmaMetaSlot,    // [30 * spec_slots] u64
+        d_ssm_alt_ptrs: UmaMetaSlot,     // [30 * spec_slots] u64
+        d_row_pos: UmaMetaSlot,          // [B_max] i32 absolute position per DFlash2 row
+        d_row_slots: UmaMetaSlot,        // [B_max] i32 ring slot per DFlash2 row
         /// `[2, B_max]` i32: candidate lens, then draft top-k lens.
         d_lens: DeviceBuffer,
         /// Per slot `(seed, next Philox step)`, set on the slot's first speculative round.
@@ -29964,6 +30278,48 @@ mod cuda_engine {
                     .copy_from_host(i32_slice_as_bytes(base_shortlist))
                     .context("upload concurrent spec base shortlist")?;
             }
+            let mut uma_ctrl_slab = if backend.supports_host_numa_vmm() {
+                backend.alloc_host_numa_vmm(256 * 1024).ok()
+            } else {
+                None
+            };
+            let mut slab_cursor = 0usize;
+            let mut alloc_meta = |bytes: usize, label: &str| -> Result<UmaMetaSlot> {
+                if let Some(ref slab) = uma_ctrl_slab {
+                    let aligned = (slab_cursor + 255) & !255;
+                    let end = aligned + bytes;
+                    if end <= slab.len() {
+                        slab_cursor = end;
+                        return Ok(UmaMetaSlot {
+                            _fallback: None,
+                            ptr: slab.device_ptr() + aligned as u64,
+                            bytes,
+                            slab_offset: Some(aligned),
+                        });
+                    }
+                }
+                let dev = zeroed(bytes, label)?;
+                let ptr = dev.device_ptr();
+                Ok(UmaMetaSlot {
+                    _fallback: Some(dev),
+                    ptr,
+                    bytes,
+                    slab_offset: None,
+                })
+            };
+            let d_slot_ids = alloc_meta(s * 4, "slot ids")?;
+            let d_base_pos = alloc_meta(s * 4, "base pos")?;
+            let d_ctx_from = alloc_meta(s * 4, "ctx from")?;
+            let d_anchors = alloc_meta(s * 4, "anchors")?;
+            let d_sample_f32 = alloc_meta(2 * s * 3 * 4, "sample f32")?;
+            let d_rng_u32 = alloc_meta(2 * s * 4 * 4, "rng u32")?;
+            let d_ssm_live_ptrs = alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "live SSM ptrs")?;
+            let d_ssm_alt_ptrs = alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "alt SSM ptrs")?;
+            let d_row_pos = alloc_meta(b * 4, "row positions")?;
+            let d_row_slots = alloc_meta(b * 4, "row slots")?;
+            if uma_ctrl_slab.is_some() && slab_cursor == 0 {
+                uma_ctrl_slab = None;
+            }
             Ok(Self {
                 spec_slots: s,
                 b_max: b,
@@ -30001,21 +30357,22 @@ mod cuda_engine {
                 },
                 lmhead_stage1_vals: raw(lay.lmhead_stage1, "lm_head stage-1 vals")?,
                 lmhead_stage1_ids: raw(lay.lmhead_stage1, "lm_head stage-1 ids")?,
-                d_slot_ids: zeroed(s * 4, "slot ids")?,
-                d_base_pos: zeroed(s * 4, "base pos")?,
-                d_ctx_from: zeroed(s * 4, "ctx from")?,
-                d_anchors: zeroed(s * 4, "anchors")?,
+                uma_ctrl_slab,
+                d_slot_ids,
+                d_base_pos,
+                d_ctx_from,
+                d_anchors,
                 d_tokens: zeroed(b * 4, "tokens")?,
                 d_draft_ids: zeroed(s * super::CONCURRENT_SPEC_REPLAY_ROWS * 4, "draft ids")?,
                 d_accepted_ids: zeroed(b * 4, "accepted ids")?,
                 d_num_accepted: zeroed(s * 4, "num accepted")?,
                 d_slot_draft_lens: zeroed(s * 4, "slot draft lens")?,
-                d_sample_f32: zeroed(2 * s * 3 * 4, "sample f32")?,
-                d_rng_u32: zeroed(2 * s * 4 * 4, "rng u32")?,
-                d_ssm_live_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "live SSM ptrs")?,
-                d_ssm_alt_ptrs: zeroed(CONCURRENT_GDN_LAYERS * s * 8, "alt SSM ptrs")?,
-                d_row_pos: zeroed(b * 4, "row positions")?,
-                d_row_slots: zeroed(b * 4, "row slots")?,
+                d_sample_f32,
+                d_rng_u32,
+                d_ssm_live_ptrs,
+                d_ssm_alt_ptrs,
+                d_row_pos,
+                d_row_slots,
                 d_lens: zeroed(2 * b * 4, "top-k lens")?,
                 rng: vec![None; s],
                 slot_spec_trackers: vec![SlotSpecTracker::default(); s],
@@ -30061,21 +30418,11 @@ mod cuda_engine {
                 &self.d_draft_probs,
                 &self.lmhead_stage1_vals,
                 &self.lmhead_stage1_ids,
-                &self.d_slot_ids,
-                &self.d_base_pos,
-                &self.d_ctx_from,
-                &self.d_anchors,
                 &self.d_tokens,
                 &self.d_draft_ids,
                 &self.d_accepted_ids,
                 &self.d_num_accepted,
                 &self.d_slot_draft_lens,
-                &self.d_sample_f32,
-                &self.d_rng_u32,
-                &self.d_ssm_live_ptrs,
-                &self.d_ssm_alt_ptrs,
-                &self.d_row_pos,
-                &self.d_row_slots,
                 &self.d_lens,
                 &self.shortlist_ids,
                 &self.d_short_len,
@@ -30083,6 +30430,21 @@ mod cuda_engine {
             .iter()
             .map(|b| b.bytes())
             .sum::<usize>()
+                + [
+                    &self.d_slot_ids,
+                    &self.d_base_pos,
+                    &self.d_ctx_from,
+                    &self.d_anchors,
+                    &self.d_sample_f32,
+                    &self.d_rng_u32,
+                    &self.d_ssm_live_ptrs,
+                    &self.d_ssm_alt_ptrs,
+                    &self.d_row_pos,
+                    &self.d_row_slots,
+                ]
+                .iter()
+                .map(|b| b.bytes())
+                .sum::<usize>()
                 + self.multi_slot_logits.as_ref().map_or(0, DeviceBuffer::bytes)
         }
 
@@ -30153,17 +30515,52 @@ mod cuda_engine {
             let rows = plan.kv_pages * KV_PAGE_TOKENS;
             let kv_row_bytes = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
             let scale_row_bytes = qwen4_core::NUM_KV_HEADS * 4;
+            let total_kv_layer_bytes = rows * kv_row_bytes;
+            let props = backend.device_properties();
+            let elastic_vmm = props.unified_memory
+                && props.vmm_supported
+                && super::parse_default_on_env(
+                    std::env::var("QWEN4_ELASTIC_VMM_KV").ok().as_deref(),
+                );
+            // Keep a modest resident floor (8 MiB/layer = 160 MiB across 10 K+V layers) and grow
+            // in 2 MiB VMM chunks on demand while keeping fixed virtual pointers for CUDA graphs.
+            let min_resident_bytes = (8 * 1024 * 1024).min(total_kv_layer_bytes);
+            let alloc_kv_buf = || -> Result<ElasticKvBacking> {
+                if elastic_vmm {
+                    if let Ok(pool) = backend.alloc_elastic_vmm_kv_pool(
+                        total_kv_layer_bytes,
+                        min_resident_bytes,
+                        min_resident_bytes,
+                    ) {
+                        return Ok(ElasticKvBacking::ElasticVmm(pool));
+                    }
+                }
+                Ok(ElasticKvBacking::Device(
+                    backend.alloc_device_bytes_raw(total_kv_layer_bytes)?,
+                ))
+            };
             let kv_layers = (0..qwen4_core::NUM_FULL_ATTENTION_LAYERS)
                 .map(|_| {
                     Ok(PagedKvLayer {
-                        k_pages: backend.alloc_device_bytes_raw(rows * kv_row_bytes)?,
+                        k_pages: alloc_kv_buf()?,
                         k_scales: backend.alloc_device_bytes_raw(rows * scale_row_bytes)?,
-                        v_pages: backend.alloc_device_bytes_raw(rows * kv_row_bytes)?,
+                        v_pages: alloc_kv_buf()?,
                         v_scales: backend.alloc_device_bytes_raw(rows * scale_row_bytes)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()
                 .context("alloc paged KV pool")?;
+            if elastic_vmm
+                && kv_layers
+                    .first()
+                    .is_some_and(|l| matches!(l.k_pages, ElasticKvBacking::ElasticVmm(_)))
+            {
+                info!(
+                    reserved_mib = (total_kv_layer_bytes * 20) / (1024 * 1024),
+                    initial_mib = (min_resident_bytes * 20) / (1024 * 1024),
+                    "Architecture F: enabled Elastic 2 MiB VMM KV pool (fixed VA for CUDA graphs)"
+                );
+            }
             let max_pages_per_seq = max_seq_len.div_ceil(KV_PAGE_TOKENS);
             let table_bytes = CONCURRENT_GDN_LAYERS * MAX_CONCURRENT_SLOTS * 8;
             Ok(Self {
@@ -30194,6 +30591,34 @@ mod cuda_engine {
                     .context("alloc pinned concurrent step ctrl")?,
                 spec: None,
             })
+        }
+
+        fn ensure_kv_pages_mapped(&mut self, page_count: usize) -> Result<()> {
+            if page_count == 0 {
+                return Ok(());
+            }
+            let needed_bytes = page_count
+                * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS
+                * qwen4_core::NUM_KV_HEADS
+                * qwen4_core::FULL_HEAD_DIM;
+            for layer in &mut self.kv_layers {
+                layer.k_pages.ensure_mapped(needed_bytes)?;
+                layer.v_pages.ensure_mapped(needed_bytes)?;
+            }
+            Ok(())
+        }
+
+        fn reclaim_idle_kv_pages(&mut self, active_page_count: usize) -> Result<usize> {
+            let active_bytes = active_page_count
+                * qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS
+                * qwen4_core::NUM_KV_HEADS
+                * qwen4_core::FULL_HEAD_DIM;
+            let mut reclaimed = 0usize;
+            for layer in &mut self.kv_layers {
+                reclaimed += layer.k_pages.reclaim_idle_above(active_bytes)?;
+                reclaimed += layer.v_pages.reclaim_idle_above(active_bytes)?;
+            }
+            Ok(reclaimed)
         }
 
         fn slot_base(&self, slot: usize) -> u64 {
@@ -30960,6 +31385,14 @@ mod cuda_engine {
                     warn!(slot, error = %err, "failed to wipe the slot's DFlash2 shortlist appendix");
                 }
             }
+            // When every concurrent slot is idle, reclaim unused 2 MiB VMM KV chunks above the
+            // resident floor without invalidating captured CUDA graph virtual pointers.
+            if self.decoders.iter().all(Option::is_none)
+                && let Some(pool) = self.pool.as_deref_mut()
+            {
+                let _ = self.engine.backend.synchronize();
+                let _ = pool.reclaim_idle_kv_pages(0);
+            }
         }
 
         fn scrub_vram_on_release(&self) -> bool {
@@ -31067,7 +31500,7 @@ mod cuda_engine {
                         .unwrap_or_default();
                     let cur_kv = ls.history.len().saturating_sub(1);
                     let shared_rows = sched.slot_shared_rows(slot);
-                    if let Some(pool) = self.pool.as_deref()
+                    if let Some(pool) = self.pool.as_deref_mut()
                         && let Err(err) = self.engine.copy_prefill_state_to_slot(
                             pool,
                             slot,
@@ -31185,12 +31618,12 @@ mod cuda_engine {
         /// ViT vision encoder, tool state bank, and Qwen4 tokenizer onto GPU 0.
         pub fn load(mut config: LiveEngineConfig) -> Result<Self> {
             let t_total = Instant::now();
-            if config.enable_mtp
-                && config.mtp_steps > 0
-                && let Ok(raw) = std::env::var("QWEN4_MTP_STEPS")
+            if let Ok(raw) = std::env::var("QWEN4_MTP_STEPS")
                 && !raw.trim().is_empty()
             {
-                config.mtp_steps = parse_mtp_steps_env(Some(&raw));
+                let steps = parse_mtp_steps_env(Some(&raw));
+                config.mtp_steps = steps;
+                config.enable_mtp = steps > 0;
             }
             let max_prose_drafts =
                 parse_max_prose_drafts_env(std::env::var("QWEN4_MAX_PROSE_DRAFTS").ok().as_deref());
@@ -31228,6 +31661,12 @@ mod cuda_engine {
                 config.max_seq_len = vram_capacity_defaults(total_vram_bytes).max_seq_len;
             }
             let sm_grid = SmGridConfig::for_sm_count(hardware_profile.sm_count);
+            config.cubin_path = super::resolve_cubin_path_for_sm(
+                &config.cubin_path,
+                config.cubin_path_explicit,
+                props.sm_major,
+                props.sm_minor,
+            );
             let kernels = Kernels::load(&backend, &config.cubin_path)?;
             let kv_cache_dtype = if resolved.kv_cache_dtype == KvCacheDType::FP8E4M3
                 && !kernels.supports_fp8_kv()
@@ -31239,6 +31678,10 @@ mod cuda_engine {
             } else {
                 resolved.kv_cache_dtype
             };
+            if let Some(msg) = super::bf16_kv_degradation_warning(kv_cache_dtype, &hardware_profile)
+            {
+                warn!("{msg}");
+            }
             let max_prefill_chunk =
                 resolve_prefill_chunk(config.max_prefill_chunk, &hardware_profile, total_vram_bytes);
             let use_sm120 = resolve_use_sm120(
@@ -31290,8 +31733,6 @@ mod cuda_engine {
             );
             let dflash2_pre_dir: Option<std::path::PathBuf> = if !dflash2_disabled
                 && v15_kernels_loaded.dflash2_suite
-                && config.enable_mtp
-                && config.mtp_steps > 0
                 && use_sm120
                 && kernels.f32_to_fp16_vec.is_some()
                 && kernels.gemv_nvfp4_lmhead_topk_batched_sm120.is_some()
@@ -31356,9 +31797,11 @@ mod cuda_engine {
                             return Ok((None, 0.0));
                         }
                         let t_eng = Instant::now();
-                        let rt = SsdEngramRuntime::open_from_safetensors_dir(&eng_dir)
-                            .context("open SSD Engram runtime")?
-                            .with_deferred_cache_policy(engram_policy);
+                        let rt = SsdEngramRuntime::open_from_safetensors_dir_deferred(
+                            &eng_dir,
+                            engram_policy,
+                        )
+                        .context("open SSD Engram runtime (deferred)")?;
                         let ms = t_eng.elapsed().as_secs_f64() * 1000.0;
                         info!(
                             gb = format_args!("{:.2}", rt.total_table_bytes() as f64 / 1e9),
@@ -31422,6 +31865,63 @@ mod cuda_engine {
                 ) = if let (Some(cache_path), Some(header)) =
                     (config.cache_image.as_ref(), pre_header)
                 {
+                    // Architecture F: attempt <1 ms POSIX FD import from `qwen4_weight_keeper`
+                    // daemon before reading 22 GB from NVMe.
+                    let imported_vmm = crate::weight_keeper::weight_keeper_sock_from_env()
+                        .and_then(|sock| {
+                            match crate::weight_keeper::cuda_keeper::try_import_from_weight_keeper(
+                                &backend, &sock, &header,
+                            ) {
+                                Ok(vmm) => vmm,
+                                Err(err) => {
+                                    warn!(
+                                        socket = %sock.display(),
+                                        error = %err,
+                                        "weight keeper import failed; falling back to disk load"
+                                    );
+                                    None
+                                }
+                            }
+                        });
+                    if let Some(vmm_buf) = imported_vmm {
+                        let pos_u16 = if config.enable_vision && flat_header_has_vision(&header) {
+                            header
+                                .tensors
+                                .iter()
+                                .find(|t| t.name == "model.visual.pos_embed.weight")
+                                .and_then(|t| {
+                                    let mut raw = vec![0u8; t.len as usize];
+                                    mem_ops
+                                        .memcpy_dtoh_async(
+                                            &mut raw,
+                                            vmm_buf.device_ptr() + t.offset,
+                                            backend.raw_stream(),
+                                        )
+                                        .ok()?;
+                                    backend.synchronize().ok()?;
+                                    Some(extract_pos_embed_u16(&raw))
+                                })
+                        } else {
+                            None
+                        };
+                        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                        let gb_s = (header.data_len as f64 / 1e9) / (load_ms / 1000.0).max(1e-6);
+                        info!(
+                            cache = %cache_path.display(),
+                            gb = format_args!("{:.2}", header.data_len as f64 / 1e9),
+                            ms = format_args!("{load_ms:.2}"),
+                            "Architecture F: imported 2 MiB VMM weight image via POSIX FD (zero NVMe read)"
+                        );
+                        (
+                            DeviceFlatWeights::from_vmm(header, vmm_buf),
+                            pos_u16,
+                            load_ms,
+                            gb_s,
+                            false,
+                            false,
+                            "vmm-posix-fd".to_string(),
+                        )
+                    } else {
                     let dev_buf = backend
                         .alloc_device_bytes_raw(header.data_len as usize)
                         .context("alloc GPU-native DeviceBuffer for .q4bin")?;
@@ -31459,7 +31959,10 @@ mod cuda_engine {
 
                     let mut stream_opts = resolved.flat_stream_options.resolve_for_path(cache_path);
                     stream_opts.threads = stream_opts.threads.min(V9_DMA_RING_SLOTS);
-                    let stats = if !hardware_profile.unified_memory || stream_opts.sequential_read {
+                    // Use the overlapped V9 pinned DMA ring on GB10 UMA as well so 12 parallel
+                    // `O_DIRECT` NVMe readers overlap directly with async copy-engine DMA instead
+                    // of serializing NVMe reads behind synchronous `cuMemcpyHtoD`!
+                    let stats = {
                         // V9 Cold Boot: ONE contiguous 192 MiB pinned host ring (`<= 12 x 16 MiB`)
                         // + 2 non-blocking copy-engine DMA streams + per-slot `CudaEvent` (ZERO
                         // `Mutex<HashMap>`, ZERO 16x `cuMemHostAlloc`!).
@@ -31562,23 +32065,6 @@ mod cuda_engine {
                                 .context("synchronize .q4bin dual copy-engine DMA stream")?;
                         }
                         stats
-                    } else {
-                        stream_flat_payload_parallel(
-                            cache_path,
-                            &header,
-                            16,
-                            stream_opts.use_o_direct,
-                            |off, slice| {
-                                copy_pos_overlap(off, slice);
-                                // SAFETY: Disjoint `[off, off + slice.len())` inside `dev_buf`.
-                                unsafe { backend.copy_htod_disjoint(dev_ptr, off, slice) }.map_err(
-                                    |e| WeightsError::InvalidFlatImage(format!("HtoD failed: {e}")),
-                                )
-                            },
-                        )
-                        .with_context(|| {
-                            format!("stream .q4bin payload {}", cache_path.display())
-                        })?
                     };
 
                     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
@@ -31607,6 +32093,7 @@ mod cuda_engine {
                         stream_opts.sequential_read,
                         stats.mode.to_string(),
                     )
+                    }
                 } else {
                     let filter = LoadFilter {
                         skip_visual: !config.enable_vision,
@@ -31987,7 +32474,10 @@ mod cuda_engine {
                 None
             };
 
-            let ckpt_bank = if mtp.is_some() {
+            let ckpt_bank = if super::should_alloc_recurrent_ckpt_bank(
+                mtp.is_some(),
+                config.dflash2_dir.is_some() && !dflash2_disabled,
+            ) {
                 Some(RecurrentCheckpointBank::new(
                     &backend,
                     num_linear_layers,
@@ -32150,7 +32640,7 @@ mod cuda_engine {
             let moe_hist = if kernels.moe_router_top8_256_fast_hist_v13_sm120.is_some()
                 && std::env::var("QWEN4_MOE_HIST").map_or(true, |v| v.trim() != "0")
             {
-                Some(backend.alloc_device_bytes(crate::telemetry::MOE_HIST_BYTES)?)
+                Some(backend.alloc_uma_or_device_bytes(crate::telemetry::MOE_HIST_BYTES)?)
             } else {
                 None
             };
@@ -32231,14 +32721,17 @@ mod cuda_engine {
                     let taps_on_linear_layers = layers.iter().all(|l| {
                         l.dflash2_tap.is_none() || matches!(l.attn, AttnGpu::Linear(_))
                     });
-                    if !v15_kernels_loaded.dflash2_suite {
-                        warn!(cubin = %config.cubin_path.display(), "cubin lacks the V15 DFlash2 kernels; DFlash2 disabled");
-                        None
-                    } else if mtp.is_none() || config.mtp_steps == 0 {
-                        warn!("DFlash2 drafts inside the MTP speculative loop; enable MTP to use it");
-                        None
-                    } else if !lm_head_topk {
-                        warn!("DFlash2 needs the NVFP4 lm_head + GPU Top-K kernels; DFlash2 disabled");
+                    if !super::should_load_dflash2_spec(
+                        true,
+                        dflash2_disabled,
+                        v15_kernels_loaded.dflash2_suite,
+                        lm_head_topk,
+                    ) {
+                        if !v15_kernels_loaded.dflash2_suite {
+                            warn!(cubin = %config.cubin_path.display(), "cubin lacks the V15 DFlash2 kernels; DFlash2 disabled");
+                        } else if !lm_head_topk {
+                            warn!("DFlash2 needs the NVFP4 lm_head + GPU Top-K kernels; DFlash2 disabled");
+                        }
                         None
                     } else if !taps_on_linear_layers {
                         bail!("DFlash2 capture layers must be linear-attention layers");
@@ -32391,13 +32884,46 @@ mod cuda_engine {
                 &hardware_profile,
                 MAX_DECODE_BATCH,
             );
-            let ecu_supervisor = crate::adaptive_ecu::EcuSupervisor::start(
+            let ecu_supervisor = std::sync::Arc::new(crate::adaptive_ecu::EcuSupervisor::start(
                 hardware_profile.unified_memory,
                 super::UMA_OS_RESERVE_BYTES,
-            );
+            ));
             let l2_pinned_at_boot = pin_ssm_l2_mb > 0.0 || hc_l2_pinned_at_boot;
-            let ecu_telemetry = crate::adaptive_ecu::EcuTelemetryAtomics::new(sched_mode);
+            let ecu_telemetry = std::sync::Arc::new(crate::adaptive_ecu::EcuTelemetryAtomics::new(
+                sched_mode,
+            ));
             ecu_telemetry.set_l2_persist_active(l2_pinned_at_boot);
+            let effective_host_ram_bytes = if hardware_profile.unified_memory {
+                super::effective_host_ram_for_engram(
+                    super::detect_host_ram_bytes(),
+                    crate::adaptive_ecu::read_own_cgroup_v2_available_bytes().map(|v| v as u64),
+                )
+            } else {
+                super::detect_host_ram_bytes()
+            };
+            let engram_ats_gpu = if props.uses_host_page_tables
+                && resolved.engram_cache_policy == EngramCachePolicy::RetainInHostRam
+                && effective_host_ram_bytes
+                    .is_some_and(|b| b >= super::ENGRAM_RETAIN_MIN_UMA_RAM_BYTES)
+                && kernels.engram_ats_gather_dequant_fp8_to_f32.is_some()
+                && let Some(ref rt) = ssd_engram
+            {
+                match EngramAtsGpuDesc::new(&backend, rt, max_prefill_chunk) {
+                    Ok(desc) => {
+                        info!(
+                            shards = rt.shards().len(),
+                            "prepared GPU-direct ATS Engram gather descriptors (activates after mmap PTE warm)"
+                        );
+                        Some(desc)
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to allocate GPU-direct ATS Engram descriptors; keeping CPU gather");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let unified_memory = hardware_profile.unified_memory;
             let mut engine = Self {
                 config,
@@ -32467,6 +32993,9 @@ mod cuda_engine {
                 decode_step_pinned: None,
                 decode_out_pinned: None,
                 ssd_engram,
+                engram_ats_gpu,
+                effective_host_ram_bytes,
+                host_engram_ngrams: Vec::with_capacity(max_prefill_chunk.max(64) * 3),
                 vision_cache: {
                     let (max_entries, max_bytes) = super::vision_vram_cache_limits(unified_memory);
                     super::DeviceVisionCache::new(max_entries, max_bytes)
@@ -32993,6 +33522,12 @@ mod cuda_engine {
             self.trace_ring.recent_json()
         }
 
+        /// Lock-free ECU telemetry reader for `AppState` so `GET /debug/ecu` never touches `job_tx`.
+        pub fn ecu_telemetry_reader(&self) -> crate::adaptive_ecu::EcuTelemetryReader {
+            self.ecu_supervisor
+                .telemetry_reader(std::sync::Arc::clone(&self.ecu_telemetry))
+        }
+
         /// Lock-free ECU scheduler transition, L2 window, V25 split, and pressure telemetry for
         /// `GET /debug/ecu` (zero GPU sync).
         pub fn ecu_telemetry_json(&self) -> serde_json::Value {
@@ -33192,37 +33727,107 @@ mod cuda_engine {
             if writes.is_empty() {
                 return Ok(());
             }
-            self.backend.synchronize()?;
+            // Item E: keep vision embeddings in VRAM (`self.vision_cache`) and offload L3 host
+            // write-through off the GPU worker thread (zero blocking `backend.synchronize()` on
+            // the serving critical path!).
+            let done_ev = self.backend.create_event()?;
+            // SAFETY: `self.backend.raw_stream()` is the active primary compute stream.
+            unsafe {
+                done_ev.record_on_raw(self.backend.raw_stream())?;
+            }
+            let mut pending: Vec<(Arc<DeviceBuffer>, [u8; 32], (usize, usize, usize), usize)> =
+                Vec::with_capacity(writes.len());
             for i in writes {
-                let Some(dev) = self.vision_cache.peek(&vision_keys[i], input.images[i].grid_thw, now)
+                let Some(dev) =
+                    self.vision_cache
+                        .peek(&vision_keys[i], input.images[i].grid_thw, now)
                 else {
                     continue;
                 };
-                let mut host = vec![0u8; dev.bytes()];
-                dev.copy_to_host(&mut host)?;
-                let floats: Vec<f32> = host
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                lock_session_caches(&self.session_caches)
-                    .put_vision(policy, &shas[i], vision_embedding_from_f32(&input.images[i], &floats)?)
-                    .map_err(|err| anyhow!("store vision embedding: {err}"))?;
+                pending.push((
+                    dev,
+                    shas[i],
+                    input.images[i].grid_thw,
+                    input.images[i].num_merged_tokens,
+                ));
             }
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let backend = Arc::clone(&self.backend);
+            let session_caches = Arc::clone(&self.session_caches);
+            let policy_owned = policy.clone();
+            std::thread::Builder::new()
+                .name("perence-vision-l3-wt".into())
+                .spawn(move || {
+                    qwen4_core::thread_affinity::pin_current_thread_to_pool(
+                        &qwen4_core::thread_affinity::host_topology().e_core_pool,
+                    );
+                    if backend.make_current().is_err() || done_ev.synchronize().is_err() {
+                        return;
+                    }
+                    for (dev, sha, grid_thw, num_merged_tokens) in pending {
+                        let mut host = vec![0u8; dev.bytes()];
+                        if dev.copy_to_host(&mut host).is_err() {
+                            continue;
+                        }
+                        let mut bf16_embeddings = Vec::with_capacity(host.len() / 4);
+                        for c in host.chunks_exact(4) {
+                            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            bf16_embeddings.push(super::f32_to_bf16_bits(f));
+                        }
+                        if bf16_embeddings.len() != num_merged_tokens * HIDDEN_SIZE {
+                            continue;
+                        }
+                        let emb = qwen4_cache::ttl_session_cache::VisionEmbedding {
+                            grid_thw: [grid_thw.0 as u32, grid_thw.1 as u32, grid_thw.2 as u32],
+                            num_tokens: num_merged_tokens,
+                            bf16_embeddings,
+                        };
+                        let _ = lock_session_caches(&session_caches)
+                            .put_vision(&policy_owned, &sha, emb);
+                    }
+                })
+                .ok();
             Ok(())
         }
 
-        /// End-of-turn readback, after the last token reached the client: the whole 96 KiB stamp
-        /// ring and the 40 KiB `[40, 256]` MoE histogram in two async copies and ONE sync. The
-        /// whole ring is copied (~4 us over PCIe) because the kernels own the round counter.
+        /// End-of-turn readback, after the last token reached the client: on GB10 UMA, reads the
+        /// 96 KiB stamp ring and 40 KiB `[40, 256]` MoE histogram directly from zero-copy
+        /// `HOST_NUMA` VMM with zero pageable allocations and zero copy-engine DtoH transfers; on
+        /// discrete GPUs, issues two async copies and one sync.
         fn read_turn_gpu_readback(
             &self,
         ) -> Result<(Vec<crate::telemetry::GpuRoundStamp>, Vec<u32>)> {
             if self.gpu_trace.is_none() && self.moe_hist.is_none() {
                 return Ok((Vec::new(), Vec::new()));
             }
+            let trace_zero_copy = self
+                .gpu_trace
+                .as_ref()
+                .is_none_or(|t| t.ring.is_host_numa_vmm());
+            let moe_zero_copy = self
+                .moe_hist
+                .as_ref()
+                .is_none_or(UmaDeviceOrVmmBuffer::is_host_numa_vmm);
+            if trace_zero_copy && moe_zero_copy {
+                self.backend.synchronize()?;
+                let ring_slice = self
+                    .gpu_trace
+                    .as_ref()
+                    .and_then(|t| t.ring.host_slice())
+                    .map(|s| &s[..TRACE_RING_STAMP_BYTES.min(s.len())])
+                    .unwrap_or(&[]);
+                let hist_slice = self
+                    .moe_hist
+                    .as_ref()
+                    .and_then(UmaDeviceOrVmmBuffer::host_slice)
+                    .unwrap_or(&[]);
+                return Ok(decode_turn_gpu_readback(ring_slice, hist_slice));
+            }
             let stream = self.backend.raw_stream();
             let mut ring = vec![0u8; self.gpu_trace.as_ref().map_or(0, |_| TRACE_RING_STAMP_BYTES)];
-            let mut hist = vec![0u8; self.moe_hist.as_ref().map_or(0, DeviceBuffer::bytes)];
+            let mut hist = vec![0u8; self.moe_hist.as_ref().map_or(0, UmaDeviceOrVmmBuffer::bytes)];
             if let Some(ref trace) = self.gpu_trace {
                 self.mem_ops
                     .memcpy_dtoh_async(&mut ring, trace.ring.device_ptr(), stream)?;
@@ -33410,12 +34015,15 @@ mod cuda_engine {
         /// L1 prefix pages that already hold them, so they are not copied. Stream-ordered, no sync.
         fn copy_prefill_state_to_slot(
             &self,
-            pool: &ConcurrentGpuPool,
+            pool: &mut ConcurrentGpuPool,
             slot: usize,
             page_table: &[u32],
             len: usize,
             shared_rows: usize,
         ) -> Result<()> {
+            if let Some(&max_page) = page_table.iter().max() {
+                pool.ensure_kv_pages_mapped(max_page as usize + 1)?;
+            }
             let stream = self.backend.raw_stream();
             let kv_row = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
             let scale_row = qwen4_core::NUM_KV_HEADS * 4;
@@ -33614,6 +34222,12 @@ mod cuda_engine {
                 );
             }
             self.backend.make_current()?;
+            let engram_rt = self.ssd_engram.clone();
+            let _engram_pause = WarmupPauseGuard::new(move |paused| {
+                if let Some(rt) = &engram_rt {
+                    rt.pause_warmup(paused);
+                }
+            });
             let session = session_prefix_for(input, ext);
             let now_inst = Instant::now();
             let static_prefix_policy = super::resolve_static_prefix_policy(ext);
@@ -34035,7 +34649,7 @@ mod cuda_engine {
                 return Ok(());
             };
             let mut ingest = Vec::new();
-            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut tap_rows = Vec::new();
             for (row, r) in rows.iter().enumerate() {
                 let Some(pos) = r.kv_len.checked_sub(1) else {
                     continue;
@@ -34049,13 +34663,14 @@ mod cuda_engine {
                 ) {
                     continue;
                 }
-                runs.push((row, ingest.len(), 1));
+                tap_rows.push(row);
                 ingest.push(SpecIngestRow {
                     ring_slot: r.slot as i32,
                     ring_pos: pos as i32,
                     tap_row: row,
                 });
             }
+            let runs = super::coalesce_spec_ingest_runs(&tap_rows);
             for ing in &ingest {
                 spec.dflash2_coverage[ing.ring_slot as usize].advance(ing.ring_pos as usize, 1);
             }
@@ -34413,6 +35028,15 @@ mod cuda_engine {
                 pool.row_slots = slots;
             }
             pool.row_tables.resize(rows.len(), Vec::new());
+            let mut max_page_seen = 0usize;
+            for r in rows {
+                if let Some(&p) = r.page_table.iter().max() {
+                    max_page_seen = max_page_seen.max(p as usize + 1);
+                }
+            }
+            if max_page_seen > 0 {
+                pool.ensure_kv_pages_mapped(max_page_seen)?;
+            }
             for (row, r) in rows.iter().enumerate() {
                 if r.page_table.len() > pool.max_pages_per_seq {
                     bail!("slot {} needs {} pages > {}", r.slot, r.page_table.len(), pool.max_pages_per_seq);
@@ -35635,22 +36259,22 @@ mod cuda_engine {
                 })
                 .collect();
             let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
-            for (dst, bytes) in [
-                (spec.d_slot_ids.device_ptr(), i32_slice_as_bytes(&slot_ids)),
-                (spec.d_base_pos.device_ptr(), i32_slice_as_bytes(&base_pos)),
-                (spec.d_ctx_from.device_ptr(), i32_slice_as_bytes(&ctx_from)),
-                (spec.d_anchors.device_ptr(), i32_slice_as_bytes(&anchors)),
-                (spec.d_row_pos.device_ptr(), i32_slice_as_bytes(&row_pos)),
-                (spec.d_row_slots.device_ptr(), i32_slice_as_bytes(&row_slots)),
-                (spec.d_sample_f32.device_ptr(), f32_slice_as_bytes(&sample_f32)),
-                (spec.d_rng_u32.device_ptr(), &u32_bytes),
+            let live_bytes = u64_bytes(&live_tbl);
+            let alt_bytes = u64_bytes(&alt_tbl);
+            for (slot_buf, bytes) in [
+                (&spec.d_slot_ids, i32_slice_as_bytes(&slot_ids)),
+                (&spec.d_base_pos, i32_slice_as_bytes(&base_pos)),
+                (&spec.d_ctx_from, i32_slice_as_bytes(&ctx_from)),
+                (&spec.d_anchors, i32_slice_as_bytes(&anchors)),
+                (&spec.d_row_pos, i32_slice_as_bytes(&row_pos)),
+                (&spec.d_row_slots, i32_slice_as_bytes(&row_slots)),
+                (&spec.d_sample_f32, f32_slice_as_bytes(&sample_f32)),
+                (&spec.d_rng_u32, u32_bytes.as_slice()),
+                (&spec.d_ssm_live_ptrs, live_bytes.as_slice()),
+                (&spec.d_ssm_alt_ptrs, alt_bytes.as_slice()),
             ] {
-                self.mem_ops.memcpy_htod_async(dst, bytes, stream)?;
+                slot_buf.write(spec.uma_ctrl_slab.as_mut(), bytes, &self.mem_ops, stream)?;
             }
-            self.mem_ops
-                .memcpy_htod_async(spec.d_ssm_live_ptrs.device_ptr(), &u64_bytes(&live_tbl), stream)?;
-            self.mem_ops
-                .memcpy_htod_async(spec.d_ssm_alt_ptrs.device_ptr(), &u64_bytes(&alt_tbl), stream)?;
             // The round's single shortlist upload: last round's accepted tokens plus these
             // anchors, in one rebuild.
             spec.shortlist_appendix.add_tokens_for_slots(
@@ -36842,8 +37466,14 @@ mod cuda_engine {
 
         /// Pressure-only rate-limited (10 s) Engram page-cache trim safe to call from single-stream
         /// decode without double-counting the normal 256-token interval trim.
+        /// Also pauses background warmup during ECU Yellow/Red pressure and resets
+        /// `engram_warm_done = false` on trim so GPU-direct ATS never faults on evicted pages.
         fn maybe_trim_engram_on_pressure(&mut self) -> bool {
-            let ecu_trim = self.ecu_supervisor.snapshot().request_page_cache_trim;
+            let snap = self.ecu_supervisor.snapshot();
+            let ecu_trim = snap.request_page_cache_trim;
+            if let Some(ref rt) = self.ssd_engram {
+                rt.pause_warmup(!snap.allow_bg_io || ecu_trim);
+            }
             let ecu_trim_due = ecu_trim
                 && self
                     .last_ecu_engram_trim
@@ -36852,6 +37482,8 @@ mod cuda_engine {
                 self.concurrent_engram_tokens_since_trim = 0;
                 self.last_ecu_engram_trim = Some(Instant::now());
                 self.ecu_telemetry.record_engram_pressure_trim();
+                self.engram_warm_done
+                    .store(false, std::sync::atomic::Ordering::Release);
                 if let Some(ref rt) = self.ssd_engram {
                     let _ = rt.maybe_trim_page_cache(EngramCachePolicy::TrimHostRss);
                 }
@@ -37026,16 +37658,16 @@ mod cuda_engine {
             let scale_row = qwen4_core::NUM_KV_HEADS * 4;
             let runs = coalesce_page_runs(private_pages);
             for layer in &pool.kv_layers {
-                for (buf, row_bytes) in [
-                    (&layer.k_pages, kv_row),
-                    (&layer.v_pages, kv_row),
-                    (&layer.k_scales, scale_row),
-                    (&layer.v_scales, scale_row),
+                for (base_ptr, row_bytes) in [
+                    (layer.k_pages.device_ptr(), kv_row),
+                    (layer.v_pages.device_ptr(), kv_row),
+                    (layer.k_scales.device_ptr(), scale_row),
+                    (layer.v_scales.device_ptr(), scale_row),
                 ] {
                     let page_bytes = KV_PAGE_TOKENS * row_bytes;
                     for &(first, pages) in &runs {
                         self.mem_ops.memset_zero_async(
-                            buf.device_ptr() + (first as usize * page_bytes) as u64,
+                            base_ptr + (first as usize * page_bytes) as u64,
                             pages as usize * page_bytes,
                             stream,
                         )?;
@@ -38043,7 +38675,7 @@ mod cuda_engine {
                 use_pdl: self.use_pdl,
                 stream: self.backend.raw_stream(),
                 v13: V13LaunchCtx {
-                    moe_hist_base: self.moe_hist.as_ref().map_or(0, DeviceBuffer::device_ptr),
+                    moe_hist_base: self.moe_hist.as_ref().map_or(0, UmaDeviceOrVmmBuffer::device_ptr),
                     expert_major: self.expert_major_scratch.as_ref().map(ExpertMajorScratch::ptrs),
                     expert_major_env: self.moe_expert_major_env,
                     v15_moe: self.v15_moe,
@@ -39411,6 +40043,7 @@ mod cuda_engine {
                                     if misses.iter().any(|&(m, _)| m == t) {
                                         let history = &histories[t];
                                         scope.spawn(move || {
+                                            qwen4_core::thread_affinity::restore_service_cpus();
                                             let _ = rt.lookup_batch_fp8(std::slice::from_ref(history), row);
                                         });
                                     }
@@ -39445,6 +40078,7 @@ mod cuda_engine {
                         std::thread::scope(|scope| {
                             for (history, row) in histories.iter().zip(out.chunks_mut(HIDDEN_SIZE)) {
                                 scope.spawn(move || {
+                                    qwen4_core::thread_affinity::restore_service_cpus();
                                     let _ = rt.lookup_batch_fp8(std::slice::from_ref(history), row);
                                 });
                             }
@@ -39467,6 +40101,7 @@ mod cuda_engine {
                         std::thread::scope(|scope| {
                             for (history, row) in histories.iter().zip(out.chunks_mut(HIDDEN_SIZE)) {
                                 scope.spawn(move || {
+                                    qwen4_core::thread_affinity::restore_service_cpus();
                                     let _ = rt.lookup_batch_f32(std::slice::from_ref(history), row);
                                 });
                             }
@@ -39795,11 +40430,87 @@ mod cuda_engine {
         }
 
         /// [`Self::upload_engram_rows`] on `stream`. Writes only `scratch.ple_engram_fp8` and
+        /// `true` when GPU-direct ATS Engram gather can execute safely on the resident OS page
+        /// cache without host gather or HtoD staging.
+        fn can_use_gpu_ats_engram(&self, batch: usize) -> bool {
+            let Some(ref desc) = self.engram_ats_gpu else {
+                return false;
+            };
+            batch > 0
+                && batch <= desc.max_batch
+                && self.kernels.engram_ats_gather_dequant_fp8_to_f32.is_some()
+                && super::should_use_gpu_ats_engram(
+                    self.backend.device_properties().uses_host_page_tables,
+                    self.engram_warm_done
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    self.engram_cache_policy,
+                    self.effective_host_ram_bytes,
+                )
+        }
+
         /// `scratch.ple_engram_in`.
         fn upload_engram_rows_on_stream(&mut self, histories: &[&[i32]], stream: *mut c_void) -> Result<()> {
             let Some(rt) = self.ssd_engram.clone() else {
                 return Ok(());
             };
+            if self.can_use_gpu_ats_engram(histories.len())
+                && self.kernels.engram_ats_gather_dequant_fp8_to_f32.is_some()
+                && self.engram_ats_gpu.is_some()
+            {
+                self.host_engram_ngrams.clear();
+                self.host_engram_ngrams.reserve(histories.len() * 3);
+                for h in histories {
+                    let k = SsdEngramRuntime::normalized_ngram_triple(h);
+                    self.host_engram_ngrams.extend_from_slice(&k);
+                }
+                let raw_ngrams: &[u8] = bytemuck::cast_slice(&self.host_engram_ngrams);
+                let desc = self.engram_ats_gpu.as_mut().expect("checked is_some");
+                if let Some(host_dst) = desc.d_ngrams.host_mut_slice() {
+                    host_dst[..raw_ngrams.len()].copy_from_slice(raw_ngrams);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                } else {
+                    self.mem_ops
+                        .memcpy_htod_async(desc.d_ngrams.device_ptr(), raw_ngrams, stream)?;
+                }
+                let ats_fn = self
+                    .kernels
+                    .engram_ats_gather_dequant_fp8_to_f32
+                    .as_ref()
+                    .expect("checked is_some");
+                let mut p_ngrams = desc.d_ngrams.device_ptr();
+                let mut p_shards = desc.d_shard_ptrs.device_ptr();
+                let mut p_mults = desc.d_layer_mults.device_ptr();
+                let mut p_offs = desc.d_head_offsets.device_ptr();
+                let mut p_vocabs = desc.d_head_vocabs.device_ptr();
+                let mut p_dst = self.scratch.ple_engram_in.device_ptr();
+                let mut rows_per_shard = desc.rows_per_shard;
+                let mut total_rows = desc.total_rows;
+                let mut ws = desc.weight_scale;
+                let mut batch = histories.len() as i32;
+                // SAFETY: Kernel arguments match `engram_ats_gather_dequant_fp8_to_f32`.
+                unsafe {
+                    let mut args: [*mut c_void; 10] = [
+                        (&mut p_ngrams as *mut u64).cast(),
+                        (&mut p_shards as *mut u64).cast(),
+                        (&mut p_mults as *mut u64).cast(),
+                        (&mut p_offs as *mut u64).cast(),
+                        (&mut p_vocabs as *mut u64).cast(),
+                        (&mut p_dst as *mut u64).cast(),
+                        (&mut rows_per_shard as *mut u64).cast(),
+                        (&mut total_rows as *mut u64).cast(),
+                        (&mut ws as *mut f32).cast(),
+                        (&mut batch as *mut i32).cast(),
+                    ];
+                    ats_fn.launch(
+                        (histories.len() as u32, 16, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+                return Ok(());
+            }
             let needed = histories.len() * HIDDEN_SIZE;
             if let Some(ref deq_fn) = self.kernels.dequant_fp8_engram_to_f32 {
                 if let Some(ref mut hot) = self.hot_engram_cache {
@@ -46233,12 +46944,20 @@ mod tests {
         assert_eq!(rtx.engram_cache_policy, EngramCachePolicy::RetainInHostRam);
 
         let gb10 = cfg.resolve_runtime_settings(&HardwareProfile::gb10_spark());
-        assert_eq!(gb10.kv_cache_dtype, KvCacheDType::BF16);
-        // GB10 unified memory keeps its 256-token default even with 121 GiB.
+        assert_eq!(gb10.kv_cache_dtype, KvCacheDType::FP8E4M3);
+        // GB10 unified memory defaults to FP8 KV and 2048-token prefill chunks.
         assert_eq!(resolve_prefill_chunk(None, &HardwareProfile::gb10_spark(), 121 << 30), 2048);
         assert!(gb10.use_cuda_graphs);
         assert!(!gb10.pin_ssm_in_l2);
-        assert_eq!(gb10.engram_cache_policy, EngramCachePolicy::TrimHostRss);
+        // Explicitly verify both host RAM policies rather than relying on macOS returning `None`.
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), Some(16 << 30)),
+            EngramCachePolicy::TrimHostRss
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), Some(128 << 30)),
+            EngramCachePolicy::RetainInHostRam
+        );
 
         let mut custom = LiveEngineConfig {
             kv_cache_dtype: Some(KvCacheDType::BF16),
@@ -46416,6 +47135,7 @@ mod tests {
                 },
                 prompt_tokens_bytes: SectionSpan::default(),
                 payload_checksum_fnv1a64: 0x5678,
+                payload_checksum_crc32c: None,
             };
 
         let pos = [0, 1, 2, 3, 4, 5];
@@ -48383,7 +49103,7 @@ mod tests {
         assert_eq!(parse_mtp_steps_env(Some("")), 3);
         assert_eq!(parse_mtp_steps_env(Some("  ")), 3);
         assert_eq!(parse_mtp_steps_env(Some("nope")), 3);
-        assert_eq!(parse_mtp_steps_env(Some("0")), 1);
+        assert_eq!(parse_mtp_steps_env(Some("0")), 0);
         assert_eq!(parse_mtp_steps_env(Some("1")), 1);
         assert_eq!(parse_mtp_steps_env(Some("2")), 2);
         assert_eq!(parse_mtp_steps_env(Some(" 3 ")), 3);
@@ -48414,6 +49134,122 @@ mod tests {
         assert_eq!(
             effective_speculative_draft_cap_with_prose_limit(false, true, 7, 2),
             7
+        );
+    }
+
+    #[test]
+    fn gb10_profile_cubin_probe_bf16_warning_and_dflash2_without_mtp() {
+        // 1. Live SM cubin probing prioritizes sm_{maj}{min}a.cubin first.
+        let gb10_cands = candidate_cubin_names(12, 1);
+        assert_eq!(
+            gb10_cands,
+            vec![
+                "qwen4_sm121a.cubin",
+                "qwen4_sm121.cubin",
+                "qwen4_sm120a.cubin",
+                "qwen4_sm120.cubin",
+            ]
+        );
+        let rtx_cands = candidate_cubin_names(12, 0);
+        assert_eq!(
+            rtx_cands,
+            vec![
+                "qwen4_sm120a.cubin",
+                "qwen4_sm120.cubin",
+                "qwen4_sm121a.cubin",
+                "qwen4_sm121.cubin",
+            ]
+        );
+        // On GB10 with both sm120 and sm121a present, sm121a wins.
+        let picked = resolve_cubin_path_for_sm_with(
+            std::path::Path::new("target/qwen4_sm120.cubin"),
+            false,
+            12,
+            1,
+            None,
+            |p| {
+                p == std::path::Path::new("target/qwen4_sm120.cubin")
+                    || p == std::path::Path::new("target/qwen4_sm121a.cubin")
+            },
+        );
+        assert_eq!(picked, PathBuf::from("target/qwen4_sm121a.cubin"));
+        // Explicit `--cubin` / `CUBIN_PATH` is never overridden.
+        let explicit = resolve_cubin_path_for_sm_with(
+            std::path::Path::new("/custom/my.cubin"),
+            true,
+            12,
+            1,
+            None,
+            |_| true,
+        );
+        assert_eq!(explicit, PathBuf::from("/custom/my.cubin"));
+
+        // 2. BF16 KV on Blackwell emits a loud degradation warning; FP8 does not.
+        assert!(bf16_kv_degradation_warning(KvCacheDType::BF16, &HardwareProfile::gb10_spark()).is_some());
+        assert!(bf16_kv_degradation_warning(KvCacheDType::FP8E4M3, &HardwareProfile::gb10_spark()).is_none());
+
+        // 3. DFlash2 + recurrent checkpoint bank stay enabled even when QWEN4_MTP_STEPS=0 (mtp_loaded=false).
+        assert!(should_load_dflash2_spec(true, false, true, true));
+        assert!(!should_load_dflash2_spec(true, true, true, true));
+        assert!(should_alloc_recurrent_ckpt_bank(false, true));
+        assert!(should_alloc_recurrent_ckpt_bank(true, false));
+        assert!(!should_alloc_recurrent_ckpt_bank(false, false));
+
+        // 4. Hard <32 GiB SSD Engram rule & strict >=96 GiB ATS guard.
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::rtx_5090(), Some(16 << 30)),
+            EngramCachePolicy::TrimHostRss
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::rtx_5090(), Some(31 << 30)),
+            EngramCachePolicy::TrimHostRss
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), Some(31 << 30)),
+            EngramCachePolicy::TrimHostRss
+        );
+        assert_eq!(
+            resolve_engram_cache_policy(&HardwareProfile::gb10_spark(), Some(128 << 30)),
+            EngramCachePolicy::RetainInHostRam
+        );
+        // ATS requires UsesHostPageTables=1 && engram_warm_done && RetainInHostRam && >=96 GiB.
+        assert!(should_use_gpu_ats_engram(
+            true,
+            true,
+            EngramCachePolicy::RetainInHostRam,
+            Some(128 << 30),
+        ));
+        assert!(!should_use_gpu_ats_engram(
+            false,
+            true,
+            EngramCachePolicy::RetainInHostRam,
+            Some(128 << 30),
+        ));
+        assert!(!should_use_gpu_ats_engram(
+            true,
+            false,
+            EngramCachePolicy::RetainInHostRam,
+            Some(128 << 30),
+        ));
+        assert!(!should_use_gpu_ats_engram(
+            true,
+            true,
+            EngramCachePolicy::TrimHostRss,
+            Some(128 << 30),
+        ));
+        assert!(!should_use_gpu_ats_engram(
+            true,
+            true,
+            EngramCachePolicy::RetainInHostRam,
+            Some(32 << 30),
+        ));
+
+        // 5. Ring-ingest row coalescing collapses contiguous rows into a single DtoD run.
+        assert_eq!(coalesce_spec_ingest_runs(&[]), vec![]);
+        assert_eq!(coalesce_spec_ingest_runs(&[0, 1, 2, 3, 4, 5, 6, 7]), vec![(0, 0, 8)]);
+        assert_eq!(
+            coalesce_spec_ingest_runs(&[0, 1, 2, 5, 6, 10]),
+            vec![(0, 0, 3), (5, 3, 2), (10, 5, 1)]
         );
     }
 
@@ -49399,6 +50235,7 @@ mod tests {
             },
             prompt_tokens_bytes: SectionSpan::default(),
             payload_checksum_fnv1a64: 0,
+            payload_checksum_crc32c: None,
         };
         // An image inside the prefix with 3D M-RoPE positions: L1 tool snapshots refuse it, but
         // an L2 checkpoint's prefix key already covers the image hash and positions.
@@ -53402,29 +54239,25 @@ mod tests {
         assert_eq!(par_s, serial_s);
     }
 
-    /// A checkpoint save started by the pinned GPU worker must run on the service's CPUs, not on
-    /// the single core it would otherwise inherit.
+    /// A checkpoint save started by the pinned GPU worker must run on the service's remaining CPUs
+    /// (excluding the pinned GPU worker core), not on the single core it would otherwise inherit.
     #[cfg(target_os = "linux")]
     #[test]
     fn area2_background_saver_inherits_service_mask() {
-        fn mask() -> String {
-            let s = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-            s.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap().trim().into()
-        }
+        use qwen4_cache::thread_affinity::{CpuSet, pin_current_thread_to_cpu};
         std::thread::spawn(|| {
-            let expected = mask();
+            let service = CpuSet::of_current_thread().expect("Linux reports thread affinity");
             assert!(
-                expected.contains('-') || expected.contains(','),
-                "needs a service allowed at least two CPUs, got {expected}"
+                service.len() >= 2,
+                "needs a service allowed at least two CPUs, got {}",
+                service.len()
             );
-            let cpu = qwen4_cache::thread_affinity::CpuSet::of_current_thread()
-                .and_then(|set| set.cpus().next())
-                .expect("Linux reports thread affinity");
-            assert!(qwen4_cache::thread_affinity::pin_current_thread_to_cpu(cpu));
-            assert_eq!(mask(), cpu.to_string());
+            let cpu = service.cpus().next().expect("at least one CPU");
+            assert!(pin_current_thread_to_cpu(cpu));
+            assert_eq!(CpuSet::of_current_thread(), CpuSet::single(cpu));
             let mut saver = BackgroundSessionSaver::default();
-            saver.spawn_tagged(Some("area2".into()), mask);
-            assert_eq!(saver.join_all(), vec![expected]);
+            saver.spawn_tagged(Some("area2".into()), CpuSet::of_current_thread);
+            assert_eq!(saver.join_all(), vec![Some(service.without(cpu))]);
         })
         .join()
         .unwrap();
@@ -55601,6 +56434,7 @@ mod tests {
             ple_conv_bytes: SectionSpan::default(),
             prompt_tokens_bytes: SectionSpan::default(),
             payload_checksum_fnv1a64: 22,
+            payload_checksum_crc32c: None,
         };
         let key = l1_prefix_key(&hdr);
         assert_eq!(key, l1_prefix_key(&hdr.clone()));
@@ -56108,6 +56942,7 @@ mod tests {
             ple_conv_bytes: SectionSpan::default(),
             prompt_tokens_bytes: SectionSpan::default(),
             payload_checksum_fnv1a64: 0x5678,
+            payload_checksum_crc32c: None,
         }
     }
 
@@ -61961,5 +62796,344 @@ mod tests {
             body.contains("dflash2_attn_partial_v31.is_some()"),
             "ingest_concurrent_ring_rows must pass allow_partial_ring from dflash2_attn_partial_v31"
         );
+    }
+
+    /// Live GB10 hardware verification test (run explicitly on `spark-1990` via
+    /// `cargo test --release -p qwen4-server --features cuda -- --ignored --nocapture`).
+    #[cfg(feature = "cuda")]
+    #[ignore]
+    #[test]
+    fn gb10_live_uma_vmm_ats_green_ctx_and_cpu_topology_proof() {
+        use std::ffi::c_void;
+        use std::path::Path;
+        use std::ptr;
+        use std::time::Instant;
+        use qwen4_core::HIDDEN_SIZE;
+        use qwen4_kernels::ComputeBackend;
+        use qwen4_kernels::backend::CudaBackend;
+        use qwen4_weights::{EngramCachePolicy, SsdEngramRuntime};
+
+        // 1. Live CPU topology on 20-core GB10 Grace SoC.
+        let topo = qwen4_core::thread_affinity::CpuTopology::detect();
+        println!(
+            "[GB10-PROOF] CpuTopology: is_hybrid={} gpu_worker={:?} p_pool={:?} e_pool={:?} service_len={}",
+            topo.is_hybrid,
+            topo.gpu_worker_cpu,
+            topo.p_core_pool,
+            topo.e_core_pool,
+            topo.service_cpus.len()
+        );
+        assert!(topo.is_hybrid);
+        assert_eq!(topo.gpu_worker_cpu, Some(15), "must pick Cluster 1 (16 MiB L3) cpu15");
+        assert!(!topo.service_cpus.contains(15), "SERVICE_CPUS must exclude cpu15");
+        assert_eq!(topo.p_core_pool.len(), 9);
+        assert_eq!(topo.e_core_pool.len(), 10);
+
+        // 2. Live CUDA device properties & hardware profile defaults.
+        let backend = CudaBackend::new(0).expect("CudaBackend::new(0)");
+        let props = backend.device_properties();
+        let hw = props.hardware_profile();
+        println!(
+            "[GB10-PROOF] GPU: {} sm_{}{} sms={} unified={} ats={} vmm={} host_numa_vmm={} posix_fd={} default_kv={:?}",
+            props.name,
+            props.sm_major,
+            props.sm_minor,
+            props.sm_count,
+            props.unified_memory,
+            props.uses_host_page_tables,
+            props.vmm_supported,
+            props.host_numa_vmm_supported,
+            props.posix_fd_export_supported,
+            hw.default_kv_dtype
+        );
+        assert!(props.uses_host_page_tables);
+        assert!(props.vmm_supported);
+        assert!(props.host_numa_vmm_supported);
+        assert!(props.posix_fd_export_supported);
+        assert_eq!(hw.default_kv_dtype, KvCacheDType::FP8E4M3);
+
+        // 3. HOST_NUMA VMM zero-copy buffer.
+        let mut uma = backend.alloc_host_numa_vmm(4 * 1024 * 1024).expect("alloc_host_numa_vmm");
+        for (i, b) in uma.as_mut_slice()[..4096].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) & 0xff) as u8;
+        }
+        assert_ne!(uma.device_ptr(), 0);
+        println!(
+            "[GB10-PROOF] HOST_NUMA VMM: ptr={:#x} len={} MiB (zero-copy CPU+GPU)",
+            uma.device_ptr(),
+            uma.len() / (1024 * 1024)
+        );
+
+        // 4. Elastic 2 MiB VMM KV pool VA invariance + demand map + idle reclaim.
+        let mut kv_pool = backend
+            .alloc_elastic_vmm_kv_pool(64 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024)
+            .expect("alloc_elastic_vmm_kv_pool");
+        let base_va = kv_pool.device_ptr();
+        kv_pool.ensure_mapped(16 * 1024 * 1024).expect("map 16 MiB");
+        assert_eq!(kv_pool.mapped_bytes(), 16 * 1024 * 1024);
+        assert_eq!(kv_pool.device_ptr(), base_va, "VA must stay fixed for CUDA graphs");
+        let freed = kv_pool.reclaim_idle_above(0).expect("reclaim idle");
+        assert_eq!(freed, 14 * 1024 * 1024);
+        assert_eq!(kv_pool.mapped_bytes(), 2 * 1024 * 1024);
+        assert_eq!(kv_pool.device_ptr(), base_va);
+        println!(
+            "[GB10-PROOF] ElasticVmmKvPool: reserved=64MiB mapped=16MiB->2MiB freed={}MiB fixed_va={:#x}",
+            freed / (1024 * 1024),
+            base_va
+        );
+
+        // 5. CUDA Green Context spatial partition (32-SM compute + 16-SM decode).
+        let plan = qwen4_kernels::backend::GreenContextPartitionPlan::for_sm_count(props.sm_count)
+            .expect("plan for GB10 SM count");
+        let gc = backend
+            .create_green_context_pair(plan)
+            .expect("create_green_context_pair");
+        println!(
+            "[GB10-PROOF] CudaGreenContextPair: compute_sms={} decode_sms={}",
+            gc.compute_sms(),
+            gc.decode_sms()
+        );
+        assert_eq!(gc.compute_sms(), 32);
+        assert_eq!(gc.decode_sms(), 16);
+        drop(gc);
+
+        // 6. Live GPU-Direct ATS Engram gather vs CPU lookup_batch_fp8 on real 20.48 GB shards.
+        let ckpt = Path::new("/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4");
+        let cubin = [
+            Path::new("target/qwen4_sm121a.cubin"),
+            Path::new("../../target/qwen4_sm121a.cubin"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .expect("qwen4_sm121a.cubin must exist");
+        assert!(ckpt.exists(), "checkpoint must exist on spark-1990");
+        {
+            let t_open = Instant::now();
+            let rt = SsdEngramRuntime::open_from_safetensors_dir_deferred(
+                ckpt,
+                EngramCachePolicy::RetainInHostRam,
+            )
+            .expect("open_from_safetensors_dir_deferred");
+            let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+            let t_warm = Instant::now();
+            let warmed = rt
+                .warm_all_shards_parallel(8)
+                .expect("warm_all_shards_parallel");
+            let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "[GB10-PROOF] Engram deferred open={open_ms:.2}ms MADV_POPULATE_READ warm={warm_ms:.1}ms bytes={:.2}GB",
+                warmed as f64 / 1e9
+            );
+            let layout = rt.ats_table_layout();
+            let cubin_bytes = std::fs::read(cubin).expect("read cubin");
+            let module = backend.load_cubin_module(&cubin_bytes).expect("load cubin");
+            let ats_fn = module
+                .get_function("engram_ats_gather_dequant_fp8_to_f32")
+                .expect("engram_ats_gather_dequant_fp8_to_f32");
+
+            let mut d_shard_ptrs = backend
+                .alloc_device_bytes_raw(layout.shard_base_ptrs.len() * 8)
+                .expect("alloc shard ptrs");
+            d_shard_ptrs
+                .copy_from_host(bytemuck::cast_slice(&layout.shard_base_ptrs))
+                .expect("upload shard ptrs");
+            let mut d_layer_mults = backend
+                .alloc_device_bytes_raw(layout.layer_multipliers.len() * 8)
+                .expect("alloc mults");
+            d_layer_mults
+                .copy_from_host(bytemuck::cast_slice(&layout.layer_multipliers))
+                .expect("upload mults");
+            let mut d_head_offsets = backend
+                .alloc_device_bytes_raw(layout.head_offsets.len() * 8)
+                .expect("alloc head offsets");
+            d_head_offsets
+                .copy_from_host(bytemuck::cast_slice(&layout.head_offsets))
+                .expect("upload head offsets");
+            let mut d_head_vocabs = backend
+                .alloc_device_bytes_raw(layout.head_vocabs.len() * 8)
+                .expect("alloc head vocabs");
+            d_head_vocabs
+                .copy_from_host(bytemuck::cast_slice(&layout.head_vocabs))
+                .expect("upload head vocabs");
+
+            for &batch in &[1usize, 64, 2048] {
+                let tokens: Vec<i32> = (0..batch + 4)
+                    .map(|i| ((i * 7919 + 17) % 240_000) as i32)
+                    .collect();
+                let windows: Vec<&[i32]> = (0..batch).map(|b| &tokens[b..=b + 2]).collect();
+                let mut ngrams = backend
+                    .alloc_host_numa_vmm((batch * 3 * 4).max(64))
+                    .expect("alloc ngrams uma");
+                let ng_i32: &mut [i32] =
+                    bytemuck::cast_slice_mut(&mut ngrams.as_mut_slice()[..batch * 3 * 4]);
+                for (b, w) in windows.iter().enumerate() {
+                    let tr = SsdEngramRuntime::normalized_ngram_triple(w);
+                    ng_i32[b * 3] = tr[0];
+                    ng_i32[b * 3 + 1] = tr[1];
+                    ng_i32[b * 3 + 2] = tr[2];
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                let d_out = backend
+                    .alloc_device_bytes_raw(batch * HIDDEN_SIZE * 4)
+                    .expect("alloc d_out");
+
+                // Warm up + time GPU-direct ATS kernel (20 iters).
+                let launch = || {
+                    let mut p_ng = ngrams.device_ptr();
+                    let mut p_sp = d_shard_ptrs.device_ptr();
+                    let mut p_m = d_layer_mults.device_ptr();
+                    let mut p_off = d_head_offsets.device_ptr();
+                    let mut p_voc = d_head_vocabs.device_ptr();
+                    let mut p_out = d_out.device_ptr();
+                    let mut rps = layout.rows_per_shard;
+                    let mut tr = layout.total_rows;
+                    let mut ws = layout.weight_scale;
+                    let mut b_i32 = batch as i32;
+                    let mut args: [*mut c_void; 10] = [
+                        ptr::from_mut(&mut p_ng).cast(),
+                        ptr::from_mut(&mut p_sp).cast(),
+                        ptr::from_mut(&mut p_m).cast(),
+                        ptr::from_mut(&mut p_off).cast(),
+                        ptr::from_mut(&mut p_voc).cast(),
+                        ptr::from_mut(&mut p_out).cast(),
+                        ptr::from_mut(&mut rps).cast(),
+                        ptr::from_mut(&mut tr).cast(),
+                        ptr::from_mut(&mut ws).cast(),
+                        ptr::from_mut(&mut b_i32).cast(),
+                    ];
+                    unsafe {
+                        ats_fn
+                            .launch(
+                                (batch as u32, 16, 1),
+                                (32, 1, 1),
+                                0,
+                                backend.raw_stream(),
+                                &mut args,
+                            )
+                            .expect("launch ATS kernel");
+                    }
+                };
+                launch();
+                backend.synchronize().expect("sync warmup");
+                let t_gpu = Instant::now();
+                let iters = 20;
+                for _ in 0..iters {
+                    launch();
+                }
+                backend.synchronize().expect("sync timed");
+                let gpu_us = (t_gpu.elapsed().as_secs_f64() * 1e6) / iters as f64;
+
+                // Compare against CPU `lookup_batch_fp8` (and time CPU path).
+                let mut cpu_fp8 = vec![0u8; batch * HIDDEN_SIZE];
+                let t_cpu = Instant::now();
+                let _ = rt.lookup_batch_fp8(&windows, &mut cpu_fp8);
+                let cpu_us = t_cpu.elapsed().as_secs_f64() * 1e6;
+
+                let mut gpu_bytes = vec![0u8; batch * HIDDEN_SIZE * 4];
+                d_out.copy_to_host(&mut gpu_bytes).expect("d2h out");
+                let gpu_f32: &[f32] = bytemuck::cast_slice(&gpu_bytes);
+                let mut mismatches = 0usize;
+                for idx in 0..batch * HIDDEN_SIZE {
+                    let expected = qwen4_weights::fp8_e4m3_to_f32(cpu_fp8[idx]) * layout.weight_scale;
+                    if (gpu_f32[idx] - expected).abs() > 1e-6 {
+                        mismatches += 1;
+                    }
+                }
+                println!(
+                    "[GB10-PROOF] ATS Engram B={batch:<4}: GPU={gpu_us:>7.1} us vs CPU={cpu_us:>8.1} us ({:.2}x speedup) mismatches={mismatches}/{}",
+                    cpu_us / gpu_us.max(0.1),
+                    batch * HIDDEN_SIZE
+                );
+                assert_eq!(mismatches, 0, "ATS Engram output must match CPU lookup bit-for-bit!");
+            }
+        }
+    }
+
+    /// Standalone GB10 ViT microbenchmark comparing BF16 vs FP8 E4M3 (`CUBLASLT_MATMUL_DESC_FAST_ACCUM=1`)
+    /// + `HOST_NUMA` VMM zero-copy input packing on 15 `1024x1024` images (61,440 patches / 15,360 visual tokens).
+    #[cfg(feature = "cuda")]
+    #[ignore]
+    #[test]
+    fn gb10_live_vit_bf16_vs_fp8_proof() {
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Instant;
+        use crate::qwen4_vision::{PreprocessedImage, VisionEncoderGpu, VIT_PATCH_DIM, VIT_ROPE_HALF_DIM};
+        use qwen4_kernels::backend::CudaBackend;
+
+        let ckpt = Path::new("/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4");
+        let cubin = [
+            Path::new("target/qwen4_sm121a.cubin"),
+            Path::new("../../target/qwen4_sm121a.cubin"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .expect("qwen4_sm121a.cubin");
+
+        let backend = Arc::new(CudaBackend::new(0).expect("CudaBackend::new(0)"));
+        // 15 synthetic 1024x1024 images -> 15 * 4096 = 61,440 patches -> 15,360 visual tokens.
+        let num_images = 15usize;
+        let imgs: Vec<PreprocessedImage> = (0..num_images)
+            .map(|idx| {
+                let patches = 64 * 64;
+                PreprocessedImage {
+                    content_hash: idx as u64,
+                    grid_thw: (1, 64, 64),
+                    num_patches: patches,
+                    num_merged_tokens: 1024,
+                    patches_f32: vec![0.05 * ((idx + 1) as f32); patches * VIT_PATCH_DIM],
+                    rope_cos: vec![1.0; patches * VIT_ROPE_HALF_DIM],
+                    rope_sin: vec![0.0; patches * VIT_ROPE_HALF_DIM],
+                }
+            })
+            .collect();
+        let refs: Vec<&PreprocessedImage> = imgs.iter().collect();
+
+        let bench = |mode_label: &str, fp8_flag: &str| -> (f64, Vec<f32>) {
+            // SAFETY: Single-threaded ignored test process.
+            unsafe {
+                std::env::set_var("QWEN4_VIT_FP8", fp8_flag);
+            }
+            let vit = VisionEncoderGpu::load(&backend, ckpt, cubin).expect("load VisionEncoderGpu");
+            // Warmup (fills cuBLAS/cuBLASLt heuristic caches).
+            let (dev_out, _) = vit
+                .encode_image_refs_to_device(&backend, &refs)
+                .expect("warmup encode");
+            backend.synchronize().expect("sync warmup");
+
+            let iters = 3;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = vit
+                    .encode_image_refs_to_device(&backend, &refs)
+                    .expect("timed encode");
+            }
+            backend.synchronize().expect("sync timed");
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0) / iters as f64;
+            let mut host = vec![0u8; 4096 * 4];
+            dev_out.copy_to_host(&mut host).expect("copy sample");
+            let sample: Vec<f32> = bytemuck::cast_slice(&host).to_vec();
+            println!(
+                "[GB10-VIT-PROOF] {mode_label:<10} (using_fp8={}): 15x 1024x1024 (61,440 patches / 15,360 vis tok) = {ms:.1} ms",
+                vit.using_fp8_weights()
+            );
+            (ms, sample)
+        };
+
+        let (bf16_ms, bf16_sample) = bench("BF16-ViT", "0");
+        let (fp8_ms, fp8_sample) = bench("FP8-ViT", "1");
+        let dot: f64 = bf16_sample
+            .iter()
+            .zip(&fp8_sample)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let n1: f64 = bf16_sample.iter().map(|&a| f64::from(a) * f64::from(a)).sum::<f64>().sqrt();
+        let n2: f64 = fp8_sample.iter().map(|&b| f64::from(b) * f64::from(b)).sum::<f64>().sqrt();
+        let cos_sim = dot / (n1 * n2).max(1e-12);
+        println!(
+            "[GB10-VIT-PROOF] Speedup={:.2}x (BF16={bf16_ms:.1}ms -> FP8={fp8_ms:.1}ms) cosine_sim={cos_sim:.5}",
+            bf16_ms / fp8_ms.max(0.1)
+        );
+        assert!(cos_sim > 0.98, "FP8 ViT cosine similarity too low: {cos_sim}");
     }
 }

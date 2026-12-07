@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod thread_affinity;
+
 /// Compile-time architecture constants for `RadixArk--Qwen4-35B-A3B-NVFP4`.
 pub const HIDDEN_SIZE: usize = 2048;
 pub const NUM_LAYERS: usize = 40;
@@ -28,7 +30,9 @@ pub const NUM_EXPERTS_PER_TOK: usize = 8;
 pub const MOE_INTERMEDIATE_SIZE: usize = 512;
 pub const SHARED_EXPERT_INTERMEDIATE_SIZE: usize = 512;
 pub const VOCAB_SIZE: usize = 248_320;
-pub const PLE_LAYER_ID: usize = 2;
+/// Zero-indexed layer containing Layer-1 PLE/Engram (`model.language_model.layers.1.ple`).
+/// Note: upstream HuggingFace `config.json` records this 1-indexed as `"ple_layer_ids": [2]`.
+pub const PLE_LAYER_ID: usize = 1;
 pub const PLE_EMBED_DIM: usize = 2048;
 pub const PLE_CONV_KERNEL_SIZE: usize = 4;
 pub const NGRAM_SIZE: usize = 3;
@@ -153,7 +157,7 @@ impl HardwareProfile {
             max_persisting_l2_bytes: GB10_MAX_PERSISTING_L2_BYTES,
             unified_memory: true,
             default_prefill_chunk: 2048,
-            default_kv_dtype: KvCacheDType::BF16,
+            default_kv_dtype: KvCacheDType::FP8E4M3,
             trim_engram_page_cache: true,
             default_mtp_steps: 1,
             use_cuda_graphs: true,
@@ -224,10 +228,10 @@ impl HardwareProfile {
             } else {
                 256
             },
-            default_kv_dtype: if unified_memory {
-                KvCacheDType::BF16
-            } else {
+            default_kv_dtype: if sm_major >= 12 || !unified_memory {
                 KvCacheDType::FP8E4M3
+            } else {
+                KvCacheDType::BF16
             },
             trim_engram_page_cache: unified_memory,
             default_mtp_steps: if high_throughput_discrete { 3 } else { 1 },
@@ -506,10 +510,11 @@ mod tests {
         assert_eq!(gb10.max_persisting_l2_bytes, GB10_MAX_PERSISTING_L2_BYTES);
         assert!(gb10.unified_memory);
         assert_eq!(gb10.default_prefill_chunk, 2048);
-        assert_eq!(gb10.default_kv_dtype, KvCacheDType::BF16);
+        assert_eq!(gb10.default_kv_dtype, KvCacheDType::FP8E4M3);
         assert!(gb10.trim_engram_page_cache);
         assert_eq!(gb10.default_mtp_steps, 1);
         assert!(!gb10.pin_ssm_in_l2);
+        assert_eq!(PLE_LAYER_ID, 1);
 
         let rtx = HardwareProfile::rtx_5090();
         assert_eq!(rtx.target_arch, "sm_120a");

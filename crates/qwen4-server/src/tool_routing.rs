@@ -494,7 +494,7 @@ fn constant_node_from_value(val: &Value) -> Option<JsonSchemaNode> {
     Some(JsonSchemaNode::Constant { kind, literal })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct CachedPrefixScan {
     prefix: String,
     cursor: JsonLookaheadCursor,
@@ -545,7 +545,7 @@ impl std::fmt::Debug for ScanCache {
 
 impl Clone for ScanCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self(std::sync::Mutex::new(self.lock_inner().clone()))
     }
 }
 

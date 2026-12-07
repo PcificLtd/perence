@@ -2803,8 +2803,6 @@ pub fn select_adaptive_spec_k_v10(
     4usize.min(widest)
 }
 
-/// `true` when a `C`-slot round can run speculatively; otherwise the step falls back to the
-/// one-token-per-slot decode. `spec_slots` is `None` without a speculative pool or DFlash2.
 /// Widest verify width (`16`, `12` or `8` rows per slot) a `c`-slot round may use: `c * K` must
 /// fit both the forward scratch (`max_rows`) and [`ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS`], past which
 /// the W4A16 MoE verify crosses a tile cliff. So `C = 1..=24` reach `K = 16` and `C = 25..=32`
@@ -5500,8 +5498,6 @@ fn take_next_concurrent_job_srpt_lpm(
     pending.remove(idx)
 }
 
-/// Picks the next job from `pending` with Interactive priority and Shortest-Remaining-Prefill
-/// fairness: within each priority lane, prefers short prompts (`<= short_limit`) ahead of huge
 /// Whether the in-flight chunked prefill `bg` keeps `job` from being admitted now: only one
 /// chunked prefill runs at a time, so Background jobs wait for it, and so do long Interactive
 /// prompts that would themselves be chunked beside an Interactive prompt mid-prefill.
@@ -5795,7 +5791,7 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
         || ls
             .think
             .as_ref()
-            .is_some_and(ThinkingBudgetTracker::needs_sentence_check);
+            .is_some_and(ThinkingBudgetTracker::needs_sentence_check_next);
     let text = if need_text {
         backend.token_text(slot, tok)
     } else {
@@ -6412,6 +6408,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
 
     // When each waiting job was first seen, for the stall budget's starvation guard.
     let mut waiting_since: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    let mut cached_prefix_hints: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
     let mut last_admitted_prefix_sig: Option<u64> = None;
     let mut lpm_coalesce_streak: usize = 0;
     let mut bg_prefill: Option<Box<PendingBgPrefill>> = None;
@@ -6582,25 +6580,46 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             };
             let step_res = match mixed_attempt {
                 Some((decode_slots, Ok((decode_toks, bg_step)))) => {
-                    let step_us = ((backend.now_ms() - t0).max(0.0) * 1000.0) as u64;
-                    backend.record_plain_decode_step(decode_slots.len());
-                    for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
-                        let Some(mut ls) = live.remove(&slot) else {
-                            continue;
-                        };
-                        ls.decode_rounds += 1;
-                        ls.verify_us = ls.verify_us.saturating_add(step_us);
-                        let tok = ls.enforce_thinking_budget(sched, tok);
-                        ls.rope_pos += 1;
-                        match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
-                            Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
-                            None => {
-                                live.insert(slot, ls);
+                    if decode_toks.len() != decode_slots.len() {
+                        let err = anyhow::anyhow!(
+                            "mixed prefill/decode returned {} tokens for {} slots",
+                            decode_toks.len(),
+                            decode_slots.len()
+                        );
+                        for &slot in &decode_slots {
+                            if let Some(ls) = live.remove(&slot) {
+                                release_concurrent_slot(backend, sched, slot, ls.zdr());
+                                (ls.job.on_done)(Err(anyhow::anyhow!("{err}")));
                             }
                         }
+                        Err(err)
+                    } else {
+                        let step_ms = (backend.now_ms() - t0).max(0.0);
+                        let step_us = (step_ms * 1000.0) as u64;
+                        let before_live = live.len();
+                        backend.record_plain_decode_step(decode_slots.len());
+                        for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
+                            let Some(mut ls) = live.remove(&slot) else {
+                                continue;
+                            };
+                            ls.decode_rounds += 1;
+                            ls.verify_us = ls.verify_us.saturating_add(step_us);
+                            let tok = ls.enforce_thinking_budget(sched, tok);
+                            ls.rope_pos += 1;
+                            match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
+                                Some(reason) => finish_concurrent_slot(backend, sched, slot, ls, reason),
+                                None => {
+                                    live.insert(slot, ls);
+                                }
+                            }
+                        }
+                        if live.len() < before_live {
+                            interactive_blocked = false;
+                        }
+                        sched.record_decode_tick(step_ms);
+                        decoded_via_mixed_this_tick = true;
+                        Ok(bg_step)
                     }
-                    decoded_via_mixed_this_tick = true;
-                    Ok(bg_step)
                 }
                 Some((decode_slots, Err(err))) => {
                     for &slot in &decode_slots {
@@ -6677,6 +6696,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             while i < pending.len() {
                 if pending[i].is_cancelled() {
                     if let Some(job) = pending.remove(i) {
+                        waiting_since.remove(&job.job_id);
+                        cached_prefix_hints.remove(&job.job_id);
                         let summary = GenerateSummary {
                             prompt_tokens: job.input.prompt_tokens.len(),
                             finish_reason: "stop",
@@ -6724,10 +6745,13 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 // Suffix-aware SRPT + bounded LPM prefix-coalescing admission: ranks by uncached
                 // suffix length (not total prompt length) and groups cold shared-prefix siblings
                 // up to MAX_LPM_COALESCE_STREAK while respecting anti-starvation aging.
-                let cached_by_job: std::collections::HashMap<u64, usize> = pending
-                    .iter()
-                    .map(|j| (j.job_id, backend.estimated_cached_prefix_tokens(sched, j)))
-                    .collect();
+                // Cache the prefix-length estimate once per queued job so pending jobs never
+                // re-probe disk checkpoints on every tick.
+                for j in &pending {
+                    cached_prefix_hints
+                        .entry(j.job_id)
+                        .or_insert_with(|| backend.estimated_cached_prefix_tokens(sched, j));
+                }
                 let Some(job) = take_next_concurrent_job_srpt_lpm(
                     &mut pending,
                     short_limit,
@@ -6737,18 +6761,12 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         last_prefix_sig: last_admitted_prefix_sig,
                         streak: lpm_coalesce_streak,
                     },
-                    |j| cached_by_job.get(&j.job_id).copied().unwrap_or(0),
+                    |j| cached_prefix_hints.get(&j.job_id).copied().unwrap_or(0),
                     |j| !waits_for_chunked_prefill(&*backend, bg_prefill.as_deref(), j, decoding, bg_chunk),
                 ) else {
                     break;
                 };
                 let picked_prefix_sig = prompt_lpm_prefix_signature(&job.input.prompt_tokens);
-                if picked_prefix_sig.is_some() && picked_prefix_sig == last_admitted_prefix_sig {
-                    lpm_coalesce_streak = lpm_coalesce_streak.saturating_add(1);
-                } else {
-                    last_admitted_prefix_sig = picked_prefix_sig;
-                    lpm_coalesce_streak = usize::from(picked_prefix_sig.is_some());
-                }
                 let priority = concurrent_job_priority(&job);
                 let chunk_interactive = backend.chunk_interactive_prompts();
                 if decoding > 0 {
@@ -6762,6 +6780,14 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                 }
                 let job_id = job.job_id;
+                let record_lpm_admit = |last_sig: &mut Option<u64>, streak: &mut usize| {
+                    if picked_prefix_sig.is_some() && picked_prefix_sig == *last_sig {
+                        *streak = streak.saturating_add(1);
+                    } else {
+                        *last_sig = picked_prefix_sig;
+                        *streak = usize::from(picked_prefix_sig.is_some());
+                    }
+                };
                 // Tail-latency protection: on unified-memory GPUs while decode slots are active,
                 // chunk long Interactive prompts too so one 4K-16K prompt never stalls short
                 // streams; discrete GPUs chunk Background prompts only.
@@ -6797,6 +6823,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     match started {
                         Ok(Some(pending_bg)) => {
                             waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             sched.record_interleaved_admissions(1);
                             bg_decode_cooldown = decode_stride.saturating_sub(1);
                             bg_prefill = Some(pending_bg);
@@ -6804,6 +6832,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         }
                         Ok(None) => {
                             waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             sched.record_interleaved_admissions(1);
                             continue;
                         }
@@ -6822,6 +6852,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 match rejected {
                     None => {
                         waiting_since.remove(&job_id);
+                        cached_prefix_hints.remove(&job_id);
+                        record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                         if decoding > 0 {
                             sched.record_interleaved_admissions(1);
                         }
@@ -6831,6 +6863,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                             // Larger than the whole page pool: the contiguous single-stream cache
                             // serves it.
                             waiting_since.remove(&job_id);
+                            cached_prefix_hints.remove(&job_id);
+                            record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             backend.serve_single(job);
                         } else {
                             if priority
@@ -7047,6 +7081,15 @@ impl ThinkingBudgetTracker {
     /// text ends a sentence.
     pub fn needs_sentence_check(&self) -> bool {
         self.in_think && self.soft.is_some_and(|s| self.reasoning_tokens >= s)
+    }
+
+    /// `true` when the token currently being accepted will reach or exceed the soft budget, so
+    /// its text must be decoded before `observe` advances `reasoning_tokens`.
+    pub fn needs_sentence_check_next(&self) -> bool {
+        self.in_think
+            && self
+                .soft
+                .is_some_and(|s| self.reasoning_tokens.saturating_add(1) >= s)
     }
 
     /// `true` when the next emitted token must be `</think>`: inside the block and at the hard
@@ -9829,6 +9872,22 @@ pub(crate) fn should_use_batched_lmhead_concurrent(
         has_masked_lmhead_kernel
     } else {
         c >= CONCURRENT_BATCHED_LMHEAD_MIN_C && lm_head_128x4
+    }
+}
+
+/// Whether `launch_batched_lmhead_stage1_v25_masked` can enforce a vocabulary grammar bitmask on
+/// the path it will actually launch (either fused NVFP4 V31 masked Stage-1, or cuBLASLt/dense
+/// logits followed by `V31_APPLY_VOCAB_BITMASK`).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn batched_lmhead_can_mask(
+    use_fused_v27: bool,
+    has_v31_masked: bool,
+    has_v31_apply_mask: bool,
+) -> bool {
+    if use_fused_v27 {
+        has_v31_masked
+    } else {
+        has_v31_apply_mask
     }
 }
 
@@ -13981,8 +14040,8 @@ pub fn resolve_w4a4_prefill_min_b(env: Option<usize>, use_sm120: bool, sm_count:
 }
 
 /// Hardware-aware variant of [`resolve_w4a4_prefill_min_b`]: keeps discrete `sm_120a` identical
-/// (`512` on `>= 120` SMs), while enabling native W4A4 FP4 Tensor Core MoE at `B >= 16` on
-/// unified-memory Blackwell SoCs (`GB10 sm_121a`, `>= 48` SMs).
+/// (`512` on `>= 120` SMs), while enabling native W4A4 FP4 Tensor Core MoE at `B >= 9`
+/// ([`W4A4_UMA_GB10_MIN_B`]) on unified-memory Blackwell SoCs (`GB10 sm_121a`, `>= 48` SMs).
 pub fn resolve_w4a4_prefill_min_b_for_hw(
     env: Option<usize>,
     use_sm120: bool,
@@ -15611,7 +15670,7 @@ mod cuda_engine {
         V31_NVFP4_GEMV_B16,
         ADAPTIVE_SPEC_K_MAX_VERIFY_ROWS, BgPrefillStep, GraphCaptureFailureTracker,
         MixedPrefillArgs, StaticPrefixStateCache, allocate_per_slot_draft_cap,
-        auto_system_prefix_tokens, can_run_concurrent_spec_memory_bounds,
+        auto_system_prefix_tokens, batched_lmhead_can_mask, can_run_concurrent_spec_memory_bounds,
         can_use_gpu_stochastic_sampling, concurrent_decode_graph_bucket,
         concurrent_spec_ingest_rows, dflash2_effective_draft_len, dflash2_needs_host_draft_dists,
         f32_to_bf16_bits, piecewise_prefill_graph_bucket,
@@ -32135,6 +32194,8 @@ mod cuda_engine {
                         };
                     }
                     d.coverage = spec.dflash2_coverage[slot];
+                } else if let Some(d) = self.engine.dflash2.as_mut() {
+                    d.coverage.reset();
                 }
             }
             self.engine.cur_pos = written_kv as i32;
@@ -34395,7 +34456,13 @@ mod cuda_engine {
                                     let graph = self.backend.end_graph_capture();
                                     if let (Ok(final_x_fp16), Ok(graph)) = (cap, graph) {
                                         pool.graph_failures.record_success(&gkey);
-                                        let _ = lru_touch_decode_graph_key(&mut pool.decode_graph_lru, gkey, MAX_CONCURRENT_DECODE_GRAPHS);
+                                        if let Some(evicted) = lru_touch_decode_graph_key(
+                                            &mut pool.decode_graph_lru,
+                                            gkey,
+                                            MAX_CONCURRENT_DECODE_GRAPHS,
+                                        ) {
+                                            pool.decode_graphs.remove(&evicted);
+                                        }
                                         pool.decode_graphs.insert(
                                             gkey,
                                             ConcurrentDecodeGraph { graph, ple_states, final_x_fp16 },
@@ -35929,12 +35996,9 @@ mod cuda_engine {
             ))
         }
 
-        /// Builds and uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained
-        /// decoding using a reusable page-locked host staging buffer (eliminates per-step heap
-        /// allocation and CUDA pageable staging-buffer synchronization).
         /// Creates a [`JsonGrammarState`] for `schema`, sharing a tenant-scoped `MaskCache` across
         /// non-ZDR requests that compile to the same `Arc<SchemaNode>` and keeping a private
-        /// request-scoped cache for ZDR requests.
+        /// request-scoped cache for ZDR, anonymous-tenant, or unconstrained `json_object` requests.
         fn new_grammar_state(
             &mut self,
             schema: &Arc<crate::json_grammar::SchemaNode>,
@@ -35952,18 +36016,25 @@ mod cuda_engine {
                 }
             });
             let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
-            if zdr {
+            let tenant = VisionCachePolicy::for_request(ext)
+                .tenant
+                .unwrap_or_default();
+            let unconstrained = matches!(
+                &**schema,
+                crate::json_grammar::SchemaNode::Any
+            ) || matches!(
+                &**schema,
+                crate::json_grammar::SchemaNode::Object(spec) if spec.properties.is_empty()
+            );
+            if zdr || tenant.is_empty() || unconstrained {
                 return crate::json_grammar::JsonGrammarState::new(
                     (**schema).clone(),
                     start_in_think,
                     self.tokenizer.think_close_id(),
                 );
             }
-            let tenant = VisionCachePolicy::for_request(ext)
-                .tenant
-                .unwrap_or_default();
             let key = (tenant, Arc::as_ptr(schema) as usize);
-            if self.schema_mask_caches.len() >= 64 && !self.schema_mask_caches.contains_key(&key) {
+            if self.schema_mask_caches.len() >= 16 && !self.schema_mask_caches.contains_key(&key) {
                 self.schema_mask_caches.clear();
             }
             let mc = Arc::clone(self.schema_mask_caches.entry(key).or_default());
@@ -35975,6 +36046,9 @@ mod cuda_engine {
             )
         }
 
+        /// Uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained decoding
+        /// using a reusable page-locked host staging buffer (eliminates per-step heap allocation
+        /// and CUDA pageable staging-buffer synchronization).
         fn upload_grammar_masks(
             &mut self,
             row_masks: &[Arc<[u32]>],
@@ -36051,11 +36125,15 @@ mod cuda_engine {
                 return Ok(None);
             };
             // Fail closed: never launch an unmasked GPU `lm_head` when a grammar mask was requested.
+            let use_fused_v27 = self.wave3c.v27_fused_lmhead
+                && self.wave3c.lm_head_ts.is_some()
+                && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
             if vocab_mask.is_some()
-                && (self.kernels.v31[V31_LMHEAD_MASKED].is_none()
-                    || !self.wave3c.v27_fused_lmhead
-                    || self.wave3c.lm_head_ts.is_none()
-                    || !matches!(self.lm_head, DenseWeight::Nvfp4 { .. }))
+                && !batched_lmhead_can_mask(
+                    use_fused_v27,
+                    self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
+                    self.kernels.v31[V31_APPLY_VOCAB_BITMASK].is_some(),
+                )
             {
                 return Ok(None);
             }
@@ -36307,6 +36385,14 @@ mod cuda_engine {
                     self.wave3c.concurrent_spec_max_k,
                     unified,
                 );
+                let use_fused_v27 = self.wave3c.v27_fused_lmhead
+                    && self.wave3c.lm_head_ts.is_some()
+                    && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+                let spec_can_mask = batched_lmhead_can_mask(
+                    use_fused_v27,
+                    self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
+                    self.kernels.v31[V31_APPLY_VOCAB_BITMASK].is_some(),
+                );
                 let mut kept = Vec::with_capacity(part.spec_indices.len());
                 for idx in part.spec_indices {
                     let slot = rows[idx].slot;
@@ -36314,6 +36400,10 @@ mod cuda_engine {
                         .get(slot)
                         .and_then(|g| g.as_ref())
                         .is_some();
+                    if has_grammar && !spec_can_mask {
+                        part.plain_vetoes.push((idx, SpecRowVeto::SeqLimit));
+                        continue;
+                    }
                     let allow = match self.sched_mode {
                         SchedMode::AlwaysPlain => active_c <= 1,
                         SchedMode::AlwaysSpec => true,
@@ -38801,9 +38891,19 @@ mod cuda_engine {
                 }
 
                 // 3. Final HC mix for ONLY the `C` decode rows (`0..C`), then DFlash2 tap ingest
-                //    for both decode rings (rows `0..C`) and prefill ring (rows `C..C+P`).
+                //    for both decode rings (rows `0..C`, copied from `d.taps` into `spec.dflash2_verify_taps`)
+                //    and prefill ring (rows `C..C+P`, read directly from `d.taps`).
                 let final_x_fp16 =
                     launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c as i32, &mut hc_state)?;
+                if let (Some(d), Some(spec)) = (self.dflash2.as_ref(), pool.spec.as_ref()) {
+                    let decode_tap_bytes = c * DFLASH2_NUM_LAYERS * HIDDEN_SIZE * 2;
+                    self.mem_ops.memcpy_dtod_async(
+                        spec.dflash2_verify_taps.device_ptr(),
+                        d.taps.device_ptr(),
+                        decode_tap_bytes,
+                        stream,
+                    )?;
+                }
                 self.ingest_concurrent_ring_rows(pool, decode_rows)?;
                 if cur.need_dflash2_prefill {
                     self.dflash2_ingest_forward_at_tap_row(cur.start, p_rows, cur.prompt_len, c)?;
@@ -42620,9 +42720,11 @@ mod cuda_engine {
                 && self.prefill_graph_warmed.contains(&pkey)
                 && !self.prefill_graph_failures.is_disabled(&pkey)
             {
+                debug_assert_eq!(self.active_ssm_bank, 0);
                 // 2nd call for this bucket: capture piecewise prefill graphs cleanly.
                 let mut capture_ok = true;
                 let mut cap_l0: Option<CapturedGraph> = None;
+                let l0_hc_in = hc_state;
                 let mut hc_after_l0 = hc_state;
                 let l0_res = match self.backend.begin_graph_capture() {
                     Ok(()) => {
@@ -42647,6 +42749,7 @@ mod cuda_engine {
                     }
                     (r, g) => {
                         capture_ok = false;
+                        hc_state = l0_hc_in;
                         warn!(
                             b,
                             capture = ?r.err(),
@@ -44739,8 +44842,8 @@ mod cuda_engine {
                 let per_round = dflash2_ns / gpu_rounds.len().max(1) as u64;
                 if per_round > 0 {
                     for r in &mut gpu_rounds {
-                        r.tdb = 1;
-                        r.tde = 1 + per_round;
+                        r.tdb = r.tvb.saturating_sub(per_round);
+                        r.tde = r.tvb;
                     }
                 }
             }
@@ -45212,12 +45315,10 @@ mod cuda_engine {
             // Compute next 1D text RoPE position strictly after all 3D mRoPE prompt positions.
             self.next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
 
-        let mut single_grammar = input
-            .json_schema
-            .as_ref()
-            .map(|schema| self.new_grammar_state(schema, ext, &input.prompt_tokens));
-            let single_has_grammar = single_grammar.is_some();
-            let _ = single_has_grammar;
+            let mut single_grammar = input
+                .json_schema
+                .as_ref()
+                .map(|schema| self.new_grammar_state(schema, ext, &input.prompt_tokens));
 
             // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
             // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
@@ -45641,7 +45742,7 @@ mod cuda_engine {
                         self.cur_pos += 1;
                         self.next_rope_pos += 1;
 
-                        let next_tok = if use_gpu_fast_sampling {
+                        let raw_next_tok = if use_gpu_fast_sampling {
                             let out_ptr = self.scratch.argmax_out_ids.device_ptr();
                             self.sync_and_read_i32_ids(out_ptr, 1)?[0]
                         } else {
@@ -45654,6 +45755,25 @@ mod cuda_engine {
                                 &input.sampling,
                                 &generated_tokens,
                             )
+                        };
+                        let next_tok = if use_gpu_fast_sampling
+                            && let Some(ref mut gram) = single_grammar
+                        {
+                            let is_eos = raw_next_tok == ENDOFTEXT_ID || raw_next_tok == IM_END_ID;
+                            let raw = self.grammar_vocab.raw_piece(raw_next_tok);
+                            if gram.allows_bytes(raw_next_tok, raw, is_eos) {
+                                raw_next_tok
+                            } else {
+                                self.sample_masked_from_x_in_row(
+                                    0,
+                                    gram,
+                                    &mut sampler,
+                                    &input.sampling,
+                                    &generated_tokens,
+                                )?
+                            }
+                        } else {
+                            raw_next_tok
                         };
                         let step_us = t_step.elapsed().as_micros() as u64;
                         decode_stats.engram_us += engram_us;
@@ -45784,12 +45904,10 @@ mod cuda_engine {
                             .config
                             .max_seq_len
                             .saturating_sub(self.cur_pos as usize);
-                        // Prune speculative drafts against active single-stream JSON grammar so
-                        // verify rows are never wasted on schema-illegal draft suffixes and every
-                        // accepted draft is guaranteed schema-valid in O(1).
-                        if let Some(ref gram) = single_grammar
-                            && !gram.is_in_thinking()
-                        {
+                        // Prune speculative drafts against active single-stream JSON grammar (including
+                        // drafts that transition out of `</think>` into JSON) so verify rows are never
+                        // wasted on schema-illegal draft suffixes and every accepted draft is valid.
+                        if let Some(ref gram) = single_grammar {
                             let valid_prefix = crate::json_grammar::prune_drafts_against_grammar(
                                 gram,
                                 &self.grammar_vocab,
@@ -46001,14 +46119,18 @@ mod cuda_engine {
                                 num_accepted.saturating_sub(1)
                             };
                             for &d_tok in &accepted_ids[..drafts_matched] {
-                                mtp_drafts += 1;
-                                mtp_accepted += 1;
-                                accepted += 1;
                                 if let Some(ref mut gram) = single_grammar {
                                     let is_eos = d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID;
                                     let raw = self.grammar_vocab.raw_piece(d_tok);
-                                    let _ = gram.advance_bytes(d_tok, raw, is_eos);
+                                    if !gram.advance_bytes(d_tok, raw, is_eos) {
+                                        mtp_drafts += 1;
+                                        rejected_corr = Some(d_tok);
+                                        break;
+                                    }
                                 }
+                                mtp_drafts += 1;
+                                mtp_accepted += 1;
+                                accepted += 1;
                                 if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
                                     finish_reason = "stop";
                                     stopped_early = true;
@@ -46030,7 +46152,7 @@ mod cuda_engine {
                                     break;
                                 }
                             }
-                            if !stopped_early {
+                            if !stopped_early && rejected_corr.is_none() {
                                 if all_accepted {
                                     gpu_bonus = Some(accepted_ids[k]);
                                 } else {
@@ -46064,6 +46186,14 @@ mod cuda_engine {
                                 };
 
                                 if accept {
+                                    if let Some(ref mut gram) = single_grammar {
+                                        let is_eos = d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID;
+                                        let raw = self.grammar_vocab.raw_piece(d_tok);
+                                        if !gram.advance_bytes(d_tok, raw, is_eos) {
+                                            rejected_corr = Some(d_tok);
+                                            break;
+                                        }
+                                    }
                                     mtp_accepted += 1;
                                     accepted += 1;
                                     if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
@@ -65209,8 +65339,8 @@ mod tests {
             "try_promote_lone_slot must enforce thinking budget on every emitted token"
         );
         assert!(
-            !fn_body.contains("d.coverage.reset()"),
-            "try_promote_lone_slot must preserve the slot's DFlash2 ring instead of resetting d.coverage"
+            fn_body.contains("d.coverage = spec.dflash2_coverage[slot]"),
+            "try_promote_lone_slot must preserve the slot's DFlash2 ring when spec coverage exists"
         );
         // Behavioral unit checks on the pure helpers:
         // 1. Batched lm_head fails closed when grammar mask is active without V31 masked kernel.
@@ -65307,9 +65437,9 @@ mod tests {
         );
         // 3. Single-stream JSON Schema must NOT unconditionally disable speculation.
         let spec_start = src
-            .find("let single_has_grammar = single_grammar.is_some();")
-            .expect("single_has_grammar");
-        let spec_body = &src[spec_start..spec_start + 600];
+            .find("let spec_active = single_stream_spec_active(")
+            .expect("single_stream_spec_active");
+        let spec_body = &src[spec_start.saturating_sub(200)..spec_start + 300];
         assert!(
             !spec_body.contains("!single_has_grammar && single_stream_spec_active"),
             "single-stream JSON Schema must run optimistic lazy grammar verification with DFlash2 speculation"
@@ -65921,5 +66051,74 @@ mod tests {
         assert!(!dflash2_needs_host_draft_dists(false, 0.0, 3));
         assert!(dflash2_needs_host_draft_dists(false, 0.7, 3));
         assert!(!dflash2_needs_host_draft_dists(true, 0.7, 3));
+    }
+
+    #[test]
+    fn tdd_opus_review_p1_p2_behavioral_regression_suite() {
+        // P1-3: batched_lmhead_can_mask allows cuBLASLt + V31_APPLY_VOCAB_BITMASK when fused
+        // V27 is off, and fails closed only when the actually chosen path lacks a mask kernel.
+        assert!(batched_lmhead_can_mask(true, true, false));
+        assert!(!batched_lmhead_can_mask(true, false, true));
+        assert!(batched_lmhead_can_mask(false, false, true));
+        assert!(!batched_lmhead_can_mask(false, true, false));
+
+        // P2-6: ThinkingBudgetTracker::needs_sentence_check_next fires on the boundary token
+        // entering the soft budget (reasoning_tokens + 1 == soft), not one token late.
+        let mut tb = ThinkingBudgetTracker::new(&[100], Some(100), Some(101), Some(3), Some(8))
+            .expect("tracker");
+        assert!(!tb.needs_sentence_check_next());
+        tb.observe(10); // reasoning_tokens = 1
+        assert!(!tb.needs_sentence_check_next());
+        tb.observe(11); // reasoning_tokens = 2 -> next token hits soft=3!
+        assert!(!tb.needs_sentence_check());
+        assert!(tb.needs_sentence_check_next());
+
+        // Exact cliff-aware bucket invariant: never pad c <= b_cliff across b_cliff.
+        assert_eq!(concurrent_decode_graph_bucket(5, 4, 64), Some(8));
+        assert_eq!(concurrent_decode_graph_bucket(3, 3, 64), Some(3));
+        assert_eq!(concurrent_decode_graph_bucket(5, 6, 64), Some(5));
+
+        // Hygiene: greedy TokenSampler::sample must not consume RNG state.
+        let mut s1 = crate::qwen4_sampler::TokenSampler::new(12345);
+        let mut s2 = crate::qwen4_sampler::TokenSampler::new(12345);
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let logits = [0.1f32, 0.9, 0.2, 0.3];
+        assert_eq!(s1.sample(&logits, &greedy, &[]), 1);
+        assert_eq!(
+            s1.next_f32().to_bits(),
+            s2.next_f32().to_bits(),
+            "greedy sample must leave RNG state untouched"
+        );
+
+        // P2-1: prune_drafts_against_grammar prunes drafts that cross </think> into invalid JSON.
+        let schema = crate::json_grammar::SchemaNode::from_json_schema(&serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "integer" } },
+            "required": ["a"],
+            "additionalProperties": false
+        }));
+        let think_close_id = 4;
+        let vocab = crate::json_grammar::GrammarVocab::build_raw(
+            vec![
+                b"hmm".to_vec(),   // 0
+                b"{".to_vec(),     // 1
+                b"\"a\":".to_vec(),// 2
+                b"BAD".to_vec(),   // 3
+                b"</think>".to_vec(), // 4
+            ],
+            vec![99],
+        );
+        let gram = crate::json_grammar::JsonGrammarState::new(schema, true, Some(think_close_id));
+        // Drafts: ["hmm", "</think>", "{", "BAD"] -> first 3 are valid, 4th ("BAD") must be pruned!
+        let valid = crate::json_grammar::prune_drafts_against_grammar(
+            &gram,
+            &vocab,
+            &[0, 4, 1, 3],
+            &[99],
+        );
+        assert_eq!(valid, 3, "must prune schema-illegal draft after </think> transition");
     }
 }

@@ -381,18 +381,15 @@ impl VisionUrlPolicy {
                 "local file image reads require at least one allowlisted directory in QWEN4_LOCAL_IMAGE_DIRS"
             );
         }
-        let canon = std::fs::canonicalize(raw_path)
-            .with_context(|| format!("failed to resolve local image at `{raw_path}`"))?;
-        if !canon.is_file() {
-            bail!("local image path `{raw_path}` is not a regular file");
-        }
+        let canon = match std::fs::canonicalize(raw_path) {
+            Ok(p) if p.is_file() => p,
+            _ => bail!("local image path is not permitted or unreadable"),
+        };
         let allowed = self.allowed_local_dirs.iter().any(|dir| {
             std::fs::canonicalize(dir).is_ok_and(|canon_dir| canon.starts_with(&canon_dir))
         });
         if !allowed {
-            bail!(
-                "local image path `{raw_path}` is outside the configured QWEN4_LOCAL_IMAGE_DIRS allowlist"
-            );
+            bail!("local image path is not permitted or unreadable");
         }
         Ok(canon)
     }
@@ -762,11 +759,14 @@ pub fn load_image_from_url_with_policy(
         );
     }
 
-    let path = Path::new(trimmed);
-    if path.is_file() || trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../") {
+    let looks_local = trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || (policy.allow_local_files && Path::new(trimmed).is_file());
+    if looks_local {
         let allowed = policy.resolve_allowed_local_path(trimmed)?;
         return std::fs::read(&allowed)
-            .with_context(|| format!("failed to read local image at `{}`", allowed.display()));
+            .map_err(|_| anyhow::anyhow!("local image path is not permitted or unreadable"));
     }
 
     bail!(

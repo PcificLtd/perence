@@ -2203,13 +2203,16 @@ mod protocol {
                         .trim()
                         .parse()
                         .map_err(|_| format!("invalid logit_bias token id `{k}`"))?;
-                    if tok_id < 0 {
-                        return Err(format!("logit_bias token id `{tok_id}` must be non-negative"));
+                    if tok_id < 0 || (tok_id as usize) >= qwen4_core::VOCAB_SIZE {
+                        return Err(format!(
+                            "logit_bias token id `{tok_id}` must be in 0..{}",
+                            qwen4_core::VOCAB_SIZE
+                        ));
                     }
                     if !v.is_finite() {
                         return Err(format!("logit_bias for token `{tok_id}` must be finite"));
                     }
-                    pairs.push((tok_id, v));
+                    pairs.push((tok_id, v.clamp(-100.0, 100.0)));
                 }
                 pairs.sort_unstable_by_key(|&(id, _)| id);
                 p.logit_bias = pairs;
@@ -3610,17 +3613,29 @@ mod server_impl {
     ) -> std::io::Result<()> {
         let _ = stream.set_nodelay(true);
         let mut carry_buf: Vec<u8> = Vec::new();
+        let mut req_idx: usize = 0;
         loop {
             let recv_start = Instant::now();
-            let req = match tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                read_http_request(&mut stream, &mut carry_buf),
-            )
-            .await
-            {
-                Ok(Ok(Some(r))) => r,
-                Ok(Ok(None)) | Err(_) => return Ok(()),
-                Ok(Err(err)) => {
+            let req_res = if req_idx == 0 {
+                read_http_request(&mut stream, &mut carry_buf).await
+            } else {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    read_http_request(&mut stream, &mut carry_buf),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => return Ok(()),
+                }
+            };
+            let req = match req_res {
+                Ok(Some(r)) => {
+                    req_idx = req_idx.saturating_add(1);
+                    r
+                }
+                Ok(None) => return Ok(()),
+                Err(err) => {
                     write_error_json(&mut stream, err.status, err.reason, &err.message).await?;
                     return Ok(());
                 }
@@ -5097,6 +5112,11 @@ mod server_impl {
             v.split(',')
                 .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
         });
+        if is_chunked && headers.get("content-length").is_some() {
+            return Err(HttpParseError::bad_request(
+                "request must not include both Transfer-Encoding and Content-Length",
+            ));
+        }
 
         let body_start = header_end + 4;
         let body = if is_chunked {
@@ -5629,6 +5649,18 @@ mod server_impl {
             assert!(all.contains("\"content\":\"two\""), "{all}");
             let _ = worker_task.await;
             let _ = server_task.await;
+        }
+
+        #[tokio::test]
+        async fn tdd_rejects_chunked_plus_content_length_smuggling_with_400() {
+            let (job_tx, jobs) = mpsc::channel(1);
+            let state = review_state(job_tx, review_caches(None), None);
+            let req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nConnection: close\r\n\r\n0\r\n\r\n".to_string();
+            let resp = exchange_over_http(state, jobs, req, |_| {}).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "Transfer-Encoding + Content-Length must be rejected with HTTP 400: {resp}"
+            );
         }
 
         fn hello(stream: bool) -> serde_json::Value {
@@ -9206,5 +9238,30 @@ mod tests {
                 "GPU job ingress channel capacity must accommodate high-concurrency bursts"
             );
         }
+    }
+
+    #[test]
+    fn tdd_logit_bias_rejects_out_of_vocab_and_clamps_range() {
+        let out_of_range: super::protocol::OpenAiChatRequest = serde_json::from_value(
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_bias": { "999999": 5.0 }
+            }),
+        )
+        .unwrap();
+        assert!(
+            out_of_range.sampling_params_checked().is_err(),
+            "token id >= VOCAB_SIZE must be rejected with 400"
+        );
+
+        let extreme: super::protocol::OpenAiChatRequest = serde_json::from_value(
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "logit_bias": { "42": 500.0, "43": -500.0 }
+            }),
+        )
+        .unwrap();
+        let sp = extreme.sampling_params_checked().unwrap();
+        assert_eq!(sp.logit_bias, vec![(42, 100.0), (43, -100.0)]);
     }
 }

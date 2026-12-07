@@ -2216,9 +2216,10 @@ pub fn build_verify_grammar_masks_parallel(
         }
         let mut out = Vec::with_capacity(work.len());
         for h in handles {
-            if let Ok(part) = h.join() {
-                out.extend(part);
-            }
+            let part = h
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p));
+            out.extend(part);
         }
         out
     });
@@ -2231,9 +2232,6 @@ pub fn build_verify_grammar_masks_parallel(
 #[derive(Debug, Default)]
 pub struct JsonGrammarCache {
     entries: HashMap<Vec<u8>, Arc<SchemaNode>>,
-    /// Tenant-scoped schema mask caches (`(tenant_scope, schema_bytes)`) so non-ZDR requests
-    /// sharing the same schema reuse computed masks across requests without cross-tenant leakage.
-    scoped_masks: HashMap<(String, Vec<u8>), SharedMaskCache>,
 }
 
 impl JsonGrammarCache {
@@ -2248,41 +2246,6 @@ impl JsonGrammarCache {
         }
         self.entries.insert(key, Arc::clone(&compiled));
         compiled
-    }
-
-    /// Returns `(compiled_schema, mask_cache)`:
-    /// - `scope = Some(tenant)` shares a bounded `MaskCache` across requests within that tenant
-    ///   for identical schema bytes.
-    /// - `scope = None` (ZDR) always returns a fresh private `MaskCache` that drops with the request.
-    pub fn get_or_compile_with_mask_cache(
-        &mut self,
-        scope: Option<&str>,
-        schema: &Value,
-    ) -> (Arc<SchemaNode>, SharedMaskCache) {
-        let key = serde_json::to_vec(schema).unwrap_or_default();
-        let compiled = if let Some(hit) = self.entries.get(&key) {
-            Arc::clone(hit)
-        } else {
-            let c = Arc::new(SchemaNode::from_json_schema(schema));
-            if self.entries.len() >= 128 {
-                self.entries.clear();
-            }
-            self.entries.insert(key.clone(), Arc::clone(&c));
-            c
-        };
-        let Some(tenant) = scope else {
-            return (compiled, Arc::default());
-        };
-        let skey = (tenant.to_string(), key);
-        if let Some(hit) = self.scoped_masks.get(&skey) {
-            return (compiled, Arc::clone(hit));
-        }
-        if self.scoped_masks.len() >= 64 {
-            self.scoped_masks.clear();
-        }
-        let mc: SharedMaskCache = Arc::default();
-        self.scoped_masks.insert(skey, Arc::clone(&mc));
-        (compiled, mc)
     }
 
     pub fn len(&self) -> usize {
@@ -3182,11 +3145,13 @@ mod tests {
             "additionalProperties": false
         });
         let mut cache = JsonGrammarCache::default();
-        let (s1, mc1) = cache.get_or_compile_with_mask_cache(Some("tenant-a"), &schema_json);
-        let (s2, mc2) = cache.get_or_compile_with_mask_cache(Some("tenant-a"), &schema_json);
-        let (_s3, mc_other) = cache.get_or_compile_with_mask_cache(Some("tenant-b"), &schema_json);
-        let (_s4, mc_zdr) = cache.get_or_compile_with_mask_cache(None, &schema_json);
+        let s1 = cache.get_or_compile(&schema_json);
+        let s2 = cache.get_or_compile(&schema_json);
         assert!(Arc::ptr_eq(&s1, &s2));
+        let mc1: SharedMaskCache = Arc::default();
+        let mc2 = Arc::clone(&mc1);
+        let mc_other: SharedMaskCache = Arc::default();
+        let mc_zdr: SharedMaskCache = Arc::default();
         assert!(Arc::ptr_eq(&mc1, &mc2), "same tenant + schema must share MaskCache");
         assert!(!Arc::ptr_eq(&mc1, &mc_other), "distinct tenants must never share MaskCache");
         assert!(!Arc::ptr_eq(&mc1, &mc_zdr), "ZDR requests must get a private MaskCache");

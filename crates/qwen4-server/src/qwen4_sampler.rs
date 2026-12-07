@@ -180,7 +180,6 @@ impl TokenSampler {
         }
         self.bias_map.clear();
         collect_logit_biases(&params.logit_bias, logits.len(), &mut self.bias_map);
-        let u = self.next_f32();
         let state = PenaltyState::new(params, &self.token_counts, &self.bias_map);
 
         if is_greedy(params) {
@@ -188,6 +187,7 @@ impl TokenSampler {
         }
 
         build_filtered_candidates(logits, params, &state, &mut self.candidates);
+        let u = self.next_f32();
 
         let target = u.clamp(0.0, 1.0 - f32::EPSILON);
         let mut cumsum = 0.0_f32;

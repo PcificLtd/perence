@@ -49,7 +49,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
     const int nvb = (num_v_blocks > 0) ? num_v_blocks : V29_LM_VBLOCKS;
     const int vb = blockIdx.x;
     const int row0 = blockIdx.y * V27_LM_BM;
-    if (nvb > V29_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
+    if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
 
     const int chunk = (V + nvb - 1) / nvb;
     const int v_beg = min(vb * chunk, V);

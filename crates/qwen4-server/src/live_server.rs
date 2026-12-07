@@ -2131,7 +2131,11 @@ mod protocol {
         #[serde(default)]
         pub presence_penalty: Option<f32>,
         #[serde(default)]
+        pub frequency_penalty: Option<f32>,
+        #[serde(default)]
         pub repetition_penalty: Option<f32>,
+        #[serde(default)]
+        pub logit_bias: Option<std::collections::HashMap<String, f32>>,
         #[serde(default)]
         pub max_tokens: Option<usize>,
         #[serde(default)]
@@ -2162,6 +2166,11 @@ mod protocol {
 
     impl OpenAiChatRequest {
         pub fn sampling_params(&self) -> SamplingParams {
+            self.sampling_params_checked()
+                .unwrap_or_else(|_| SamplingParams::default())
+        }
+
+        pub fn sampling_params_checked(&self) -> std::result::Result<SamplingParams, String> {
             let mut p = SamplingParams::default();
             if let Some(t) = self.temperature {
                 p.temperature = t;
@@ -2176,15 +2185,45 @@ mod protocol {
                 p.min_p = mp;
             }
             if let Some(pp) = self.presence_penalty {
+                if !pp.is_finite() {
+                    return Err("presence_penalty must be finite".to_string());
+                }
                 p.presence_penalty = pp;
             }
+            if let Some(fp) = self.frequency_penalty {
+                if !fp.is_finite() {
+                    return Err("frequency_penalty must be finite".to_string());
+                }
+                p.frequency_penalty = fp;
+            }
             if let Some(rp) = self.repetition_penalty {
+                if !rp.is_finite() || rp <= 0.0 {
+                    return Err("repetition_penalty must be finite and > 0".to_string());
+                }
                 p.repetition_penalty = rp;
+            }
+            if let Some(ref lb) = self.logit_bias {
+                let mut pairs: Vec<(i32, f32)> = Vec::with_capacity(lb.len());
+                for (k, &v) in lb {
+                    let tok_id: i32 = k
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid logit_bias token id `{k}`"))?;
+                    if tok_id < 0 {
+                        return Err(format!("logit_bias token id `{tok_id}` must be non-negative"));
+                    }
+                    if !v.is_finite() {
+                        return Err(format!("logit_bias for token `{tok_id}` must be finite"));
+                    }
+                    pairs.push((tok_id, v));
+                }
+                pairs.sort_unstable_by_key(|&(id, _)| id);
+                p.logit_bias = pairs;
             }
             if let Some(s) = self.seed {
                 p.seed = s as u64;
             }
-            p
+            Ok(p)
         }
 
         pub fn effective_enable_thinking(&self) -> Option<bool> {
@@ -4110,7 +4149,14 @@ mod server_impl {
             .model
             .clone()
             .unwrap_or_else(|| state.served_model_name.clone());
-        let sampling = req.sampling_params();
+        let sampling = match req.sampling_params_checked() {
+            Ok(s) => s,
+            Err(msg) => {
+                *keep_alive = false;
+                write_error_json(stream, 400, "Bad Request", &msg).await?;
+                return Ok(());
+            }
+        };
         let max_tokens = req.effective_max_tokens();
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
         let stop_sequences = req.stop.clone().map(|s| s.into_vec()).unwrap_or_default();

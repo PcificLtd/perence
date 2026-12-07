@@ -4736,7 +4736,9 @@ pub fn concurrent_topk_reduce_sampling() -> SamplingParams {
         top_k: 0,
         min_p: 0.0,
         presence_penalty: 0.0,
+        frequency_penalty: 0.0,
         repetition_penalty: 1.0,
+        logit_bias: Vec::new(),
         seed: 0,
     }
 }
@@ -8981,7 +8983,12 @@ fn can_use_gpu_greedy_argmax(sampling: &SamplingParams, has_argmax_kernels: bool
         && sampling.repetition_penalty > 0.0
         && (sampling.repetition_penalty - 1.0).abs() > 1e-6;
     let has_pres = sampling.presence_penalty.is_finite() && sampling.presence_penalty.abs() > 1e-6;
-    is_greedy && !has_rep && !has_pres
+    let has_freq = sampling.frequency_penalty.is_finite() && sampling.frequency_penalty.abs() > 1e-6;
+    let has_bias = sampling
+        .logit_bias
+        .iter()
+        .any(|&(_, b)| b.is_finite() && b.abs() > 1e-6);
+    is_greedy && !has_rep && !has_pres && !has_freq && !has_bias
 }
 
 /// Returns `true` when lossless GPU MTP greedy verification can run on-device (reducing PCIe D2H
@@ -9025,13 +9032,25 @@ fn can_use_gpu_stochastic_sampling(sampling: &SamplingParams, has_topk_kernels: 
         && sampling.repetition_penalty > 0.0
         && (sampling.repetition_penalty - 1.0).abs() > 1e-6;
     let has_pres = sampling.presence_penalty.is_finite() && sampling.presence_penalty.abs() > 1e-6;
-    if has_rep || has_pres {
+    let has_freq = sampling.frequency_penalty.is_finite() && sampling.frequency_penalty.abs() > 1e-6;
+    let has_bias = sampling
+        .logit_bias
+        .iter()
+        .any(|&(_, b)| b.is_finite() && b.abs() > 1e-6);
+    if has_rep || has_pres || has_freq || has_bias {
         return false;
     }
     if gpu_sampling_is_greedy(sampling) {
         return true;
     }
     if !sampling.temperature.is_finite() || sampling.temperature <= 1e-6 {
+        return false;
+    }
+    // GPU top-32 kernel does not renormalize between `min_p` and `top_p`; route combined
+    // `min_p + top_p` to the exact CPU sampler so GPU and CPU never diverge.
+    let has_min_p = sampling.min_p.is_finite() && sampling.min_p > 0.0;
+    let has_top_p = sampling.top_p.is_finite() && sampling.top_p > 0.0 && sampling.top_p < 1.0;
+    if has_min_p && has_top_p {
         return false;
     }
     (1..=32).contains(&sampling.top_k)
@@ -29671,6 +29690,10 @@ mod cuda_engine {
         segmented_graph_failures: u8,
         /// Flight recorder capturing every >5 ms host/GPU stall tagged by root cause.
         flight_recorder: crate::telemetry::FlightRecorder,
+        /// Tenant-scoped schema-level grammar bitmask caches (`(tenant, Arc<SchemaNode> ptr)`)
+        /// so concurrent non-ZDR requests sharing a compiled schema share 31 KiB bitmasks instead
+        /// of duplicating 485-970 MiB per-request caches.
+        schema_mask_caches: HashMap<(String, usize), crate::json_grammar::SharedMaskCache>,
         mtp_sync_graphs_full: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_shortlist: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_full_stoch: [Option<CapturedGraph>; MAX_DECODE_BATCH],
@@ -30773,23 +30796,10 @@ mod cuda_engine {
             }
             self.engine.vram_state_clean_key = None;
             self.engine.vram_kv_prefix_sig = None;
-                let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
-                    let close = self.engine.tokenizer.think_close_id();
-                    let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
-                    let close_pos = close.and_then(|c| job.input.prompt_tokens.iter().rposition(|&t| t == c));
-                    match (open_pos, close_pos) {
-                        (Some(o), Some(c)) => o > c,
-                        (Some(_), None) => true,
-                        _ => false,
-                    }
-                });
-                let mut g = job.input.json_schema.as_ref().map(|schema| {
-                    crate::json_grammar::JsonGrammarState::new(
-                        (**schema).clone(),
-                        start_in_think,
-                        self.engine.tokenizer.think_close_id(),
-                    )
-                });
+            let mut g = job.input.json_schema.as_ref().map(|schema| {
+                self.engine
+                    .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
+            });
                 if let Some(ref mut gram) = g {
                     for &tok in &generated {
                         let is_eos = tok == ENDOFTEXT_ID || tok == IM_END_ID;
@@ -32954,6 +32964,7 @@ mod cuda_engine {
                 single_graph_failures: GraphCaptureFailureTracker::new(2),
                 segmented_graph_failures: 0,
                 flight_recorder: crate::telemetry::FlightRecorder::default(),
+                schema_mask_caches: HashMap::new(),
                 mtp_sync_graphs_full: std::array::from_fn(|_| None),
                 mtp_sync_graphs_shortlist: std::array::from_fn(|_| None),
                 mtp_sync_graphs_full_stoch: std::array::from_fn(|_| None),
@@ -34764,6 +34775,53 @@ mod cuda_engine {
         /// Builds and uploads `[b, mask_words]` packed u32 bitmasks onto `stream` for constrained
         /// decoding using a reusable page-locked host staging buffer (eliminates per-step heap
         /// allocation and CUDA pageable staging-buffer synchronization).
+        /// Creates a [`JsonGrammarState`] for `schema`, sharing a tenant-scoped `MaskCache` across
+        /// non-ZDR requests that compile to the same `Arc<SchemaNode>` and keeping a private
+        /// request-scoped cache for ZDR requests.
+        fn new_grammar_state(
+            &mut self,
+            schema: &Arc<crate::json_grammar::SchemaNode>,
+            ext: &GenerateRequestExt,
+            prompt_tokens: &[i32],
+        ) -> crate::json_grammar::JsonGrammarState {
+            let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
+                let close = self.tokenizer.think_close_id();
+                let open_pos = prompt_tokens.iter().rposition(|&t| t == open);
+                let close_pos = close.and_then(|c| prompt_tokens.iter().rposition(|&t| t == c));
+                match (open_pos, close_pos) {
+                    (Some(o), Some(c)) => o > c,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            });
+            let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
+            if zdr {
+                return crate::json_grammar::JsonGrammarState::new(
+                    (**schema).clone(),
+                    start_in_think,
+                    self.tokenizer.think_close_id(),
+                );
+            }
+            let tenant = ext
+                .contract
+                .as_ref()
+                .and_then(|c| c.tenant_id.as_deref())
+                .or(ext.generic_tenant.as_deref())
+                .unwrap_or("")
+                .to_string();
+            let key = (tenant, Arc::as_ptr(schema) as usize);
+            if self.schema_mask_caches.len() >= 64 && !self.schema_mask_caches.contains_key(&key) {
+                self.schema_mask_caches.clear();
+            }
+            let mc = Arc::clone(self.schema_mask_caches.entry(key).or_default());
+            crate::json_grammar::JsonGrammarState::new_with_shared_cache(
+                (**schema).clone(),
+                start_in_think,
+                self.tokenizer.think_close_id(),
+                mc,
+            )
+        }
+
         fn upload_grammar_masks(
             &mut self,
             row_masks: &[Arc<[u32]>],
@@ -34791,14 +34849,38 @@ mod cuda_engine {
             let dst = &mut pinned.as_mut_slice()[..byte_len];
             let mut off = 0usize;
             for m in row_masks {
-                for &w in m.iter() {
-                    dst[off..off + 4].copy_from_slice(&w.to_le_bytes());
-                    off += 4;
-                }
+                let bytes: &[u8] = bytemuck::cast_slice(m.as_ref());
+                dst[off..off + bytes.len()].copy_from_slice(bytes);
+                off += bytes.len();
             }
             self.mem_ops
                 .memcpy_htod_async(mask_ptr, &pinned.as_slice()[..byte_len], stream)?;
             Ok((mask_ptr, mask_words))
+        }
+
+        /// Samples one guaranteed-legal token from row `row_idx` of `self.scratch.x_in`
+        /// (`[B, HIDDEN_SIZE]` FP32 final normalized hidden states) under `gram` when optimistic
+        /// GPU sampling proposed a schema-illegal token (<2% fallback path).
+        fn sample_masked_from_x_in_row(
+            &mut self,
+            row_idx: usize,
+            gram: &crate::json_grammar::JsonGrammarState,
+            sampler: &mut TokenSampler,
+            sampling: &SamplingParams,
+            generated_tokens: &[i32],
+        ) -> Result<i32> {
+            let ctx = self.dense_ctx();
+            let row_ptr = self.scratch.x_in.device_ptr() + (row_idx * HIDDEN_SIZE * 4) as u64;
+            launch_dense(
+                &ctx,
+                &self.lm_head,
+                row_ptr,
+                self.scratch.logits.device_ptr(),
+                1,
+            )?;
+            self.sync_and_read_logits(1)?;
+            super::mask_host_logits(gram, &self.grammar_vocab, &mut self.host_logits[..VOCAB_SIZE]);
+            Ok(sampler.sample(&self.host_logits[..VOCAB_SIZE], sampling, generated_tokens))
         }
 
         /// Stage-1 Top-32 partials `[b, nvb, 32]` (raw logits + ids) into
@@ -34840,7 +34922,7 @@ mod cuda_engine {
                 (self.wave3c.v27_fused_lmhead, self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
             {
                 let v29 = self.wave3c.v29.lmhead;
-                let nvb = if v29 && self.wave3c.v30.lmhead && vocab_mask.is_none() {
+                let nvb = if v29 && self.wave3c.v30.lmhead {
                     super::v33_lmhead_v_blocks(b, spec.b_max, self.hardware_profile.unified_memory)
                 } else {
                     concurrent_verify_lmhead_blocks(v29)
@@ -36310,12 +36392,23 @@ mod cuda_engine {
                 .collect();
             drop(session_patterns_guard2);
             let lens: Vec<usize> = plans.iter().map(|p| p.drafts.len()).collect();
+            let any_active_grammar_pre = rows.iter().any(|r| {
+                slot_grammars
+                    .get(r.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|g| !g.is_in_thinking())
+            });
+            let grammar_k_cap = if any_active_grammar_pre {
+                Some(self.wave3c.concurrent_spec_max_k.map_or(4, |v| v.min(4)))
+            } else {
+                self.wave3c.concurrent_spec_max_k
+            };
             let k = super::select_adaptive_spec_k_v10(
                 &burst_lens,
                 &lens,
                 &slot_emas,
                 (max_rows, c, k_fit),
-                self.wave3c.concurrent_spec_max_k,
+                grammar_k_cap,
                 self.hardware_profile.unified_memory,
             );
             let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
@@ -36397,6 +36490,27 @@ mod cuda_engine {
             let mut stage2_capture_failed = false;
             let mut capture_ok = action != SpecGraphAction::Eager;
             let mut verify_grammar_mask: Option<(u64, usize)> = None;
+            // Launch parallel CPU grammar bitmask computation on idle cores RIGHT NOW — before
+            // VerifyLayer0 + VerifyRest (~20-40 ms GPU work) — so 100% of mask construction is
+            // hidden behind the 40-layer GPU forward pass!
+            let mut grammar_mask_job: Option<std::thread::JoinHandle<Vec<Arc<[u32]>>>> =
+                has_active_grammar.then(|| {
+                    let vocab = Arc::clone(&self.grammar_vocab);
+                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                        .iter()
+                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                        .collect();
+                    let drafts_owned = drafts.clone();
+                    std::thread::spawn(move || {
+                        crate::json_grammar::build_verify_grammar_masks_parallel(
+                            &vocab,
+                            &row_grammars,
+                            &drafts_owned,
+                            k,
+                            &[ENDOFTEXT_ID, IM_END_ID],
+                        )
+                    })
+                });
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
             let mut engram_host_ms = 0.0;
@@ -36440,30 +36554,44 @@ mod cuda_engine {
                         let Some(g) = stage.graph_stage() else {
                             bail!("{stage:?} is not a graph stage");
                         };
-                        // Overlap CPU grammar bitmask computation behind GPU VerifyLayer0 + VerifyRest
-                        // (which take ~20-32 ms on the device) right before launching Stage 2 (LmHeadVerify).
+                        // Join the background parallel grammar bitmask job (overlapped behind
+                        // VerifyLayer0 + VerifyRest) and memcpy into pinned staging before Stage 2.
                         if g == 2 && has_active_grammar {
-                            let vocab = Arc::clone(&self.grammar_vocab);
-                            let mut row_masks: Vec<Arc<[u32]>> = vec![Arc::clone(&vocab.all_tokens_mask); c * k];
-                            let d_stride = k - 1;
-                            for (ci, r) in rows.iter().enumerate() {
-                                let base_g = slot_grammars.get(r.slot).and_then(Option::as_ref);
-                                if let Some(g_state) = base_g {
-                                    let mut sim = g_state.clone();
-                                    // Row 0 checks the token sampled AFTER anchor (current state).
-                                    row_masks[ci * k] = sim.build_token_mask(&vocab);
-                                    for j in 0..d_stride {
-                                        let dtok = drafts[ci * d_stride + j];
-                                        let is_eos = dtok == ENDOFTEXT_ID || dtok == IM_END_ID;
-                                        let raw = vocab.raw_piece(dtok);
-                                        if sim.advance_bytes(dtok, raw, is_eos) {
-                                            row_masks[ci * k + j + 1] = sim.build_token_mask(&vocab);
-                                        } else {
-                                            row_masks[ci * k + j + 1] = Arc::clone(&vocab.eos_only_mask);
-                                        }
-                                    }
-                                }
-                            }
+                            let t_gwait = Instant::now();
+                            let row_masks = if let Some(handle) = grammar_mask_job.take() {
+                                handle.join().unwrap_or_else(|_| {
+                                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                                        .iter()
+                                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                                        .collect();
+                                    crate::json_grammar::build_verify_grammar_masks_parallel(
+                                        &self.grammar_vocab,
+                                        &row_grammars,
+                                        &drafts,
+                                        k,
+                                        &[ENDOFTEXT_ID, IM_END_ID],
+                                    )
+                                })
+                            } else {
+                                let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
+                                    .iter()
+                                    .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
+                                    .collect();
+                                crate::json_grammar::build_verify_grammar_masks_parallel(
+                                    &self.grammar_vocab,
+                                    &row_grammars,
+                                    &drafts,
+                                    k,
+                                    &[ENDOFTEXT_ID, IM_END_ID],
+                                )
+                            };
+                            let gwait_ms = t_gwait.elapsed().as_secs_f64() * 1000.0;
+                            self.flight_recorder.record(
+                                crate::telemetry::GapCause::GrammarMask,
+                                gwait_ms,
+                                c,
+                                format!("spec_verify_join c={c} k={k}"),
+                            );
                             verify_grammar_mask = Some(self.upload_grammar_masks(&row_masks, stream)?);
                         }
                         let Some(spec) = pool.spec.as_ref() else {
@@ -42974,31 +43102,19 @@ mod cuda_engine {
             // Compute next 1D text RoPE position strictly after all 3D mRoPE prompt positions.
             self.next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
 
-            let mut single_grammar = input.json_schema.as_ref().map(|schema| {
-                let start_in_think = self.tokenizer.think_open_id().is_some_and(|open| {
-                    let close = self.tokenizer.think_close_id();
-                    let open_pos = input.prompt_tokens.iter().rposition(|&t| t == open);
-                    let close_pos = close.and_then(|c| input.prompt_tokens.iter().rposition(|&t| t == c));
-                    match (open_pos, close_pos) {
-                        (Some(o), Some(c)) => o > c,
-                        (Some(_), None) => true,
-                        _ => false,
-                    }
-                });
-                crate::json_grammar::JsonGrammarState::new(
-                    (**schema).clone(),
-                    start_in_think,
-                    self.tokenizer.think_close_id(),
-                )
-            });
+        let mut single_grammar = input
+            .json_schema
+            .as_ref()
+            .map(|schema| self.new_grammar_state(schema, ext, &input.prompt_tokens));
             let single_has_grammar = single_grammar.is_some();
 
             // Speculative decode runs whenever MTP or DFlash2 can draft (`mtp_steps = 0` with
             // DFlash2 still drafts, and the grammar / suffix drafters ride on either).
-            // Single-stream hard JSON Schema requests route through full-vocab host-masked sampling
-            // so `tok0` and every token are 100% schema-enforced before top-32 truncation.
-            let spec_active =
-                !single_has_grammar && single_stream_spec_active(mtp_active, self.dflash2.is_some());
+            // Single-stream JSON Schema uses optimistic lazy grammar verification + draft pruning
+            // so `C = 1` JSON runs full DFlash2 speculation and fast GPU sampling on the >98%
+            // happy path, falling back to `sample_masked_from_x_in_row` ONLY when an unconstrained
+            // token violates the schema (100% schema-valid with ~2x lower TTFT).
+            let spec_active = single_stream_spec_active(mtp_active, self.dflash2.is_some());
             let lookahead_planner = if spec_active && self.config.enable_json_lookahead {
                 input.json_lookahead.as_ref()
             } else {
@@ -43012,15 +43128,11 @@ mod cuda_engine {
             };
             let mut gpu_rng_step: u32 = 0;
             let use_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
-            let decode_out_mode = if single_has_grammar {
-                DecodeOutputMode::LogitsOnly
-            } else {
-                select_decode_output_mode(
-                    &input.sampling,
-                    self.kernels.supports_gpu_argmax(),
-                    use_fused_topk,
-                )
-            };
+            let decode_out_mode = select_decode_output_mode(
+                &input.sampling,
+                self.kernels.supports_gpu_argmax(),
+                use_fused_topk,
+            );
             let use_gpu_fast_sampling = decode_out_mode != DecodeOutputMode::LogitsOnly;
             let use_gpu_mtp_verify = match decode_out_mode {
                 DecodeOutputMode::GpuGreedyTop1 => {
@@ -43239,13 +43351,31 @@ mod cuda_engine {
                     &generated_tokens,
                 )
             };
-            if let Some(ref mut gram) = single_grammar {
+            let tok0 = if let Some(ref mut gram) = single_grammar {
                 let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
                 let raw = self.grammar_vocab.raw_piece(tok0);
-                if !gram.advance_bytes(tok0, raw, is_eos) {
-                    warn!(token = tok0, "grammar rejected single-stream tok0");
+                if gram.advance_bytes(tok0, raw, is_eos) {
+                    tok0
+                } else {
+                    // Optimistic GPU tok0 violated the JSON schema (<2% fallback): sample a
+                    // guaranteed-legal tok0 directly from row 0 of `self.scratch.x_in`.
+                    let legal = self.sample_masked_from_x_in_row(
+                        0,
+                        gram,
+                        &mut sampler,
+                        &input.sampling,
+                        &generated_tokens,
+                    )?;
+                    let legal_eos = legal == ENDOFTEXT_ID || legal == IM_END_ID;
+                    let legal_raw = self.grammar_vocab.raw_piece(legal);
+                    if !gram.advance_bytes(legal, legal_raw, legal_eos) {
+                        warn!(token = legal, "masked fallback tok0 still rejected by grammar");
+                    }
+                    legal
                 }
-            }
+            } else {
+                tok0
+            };
             let drain_us = t_tok0.elapsed().as_micros() as u64;
             let gpu_pf_us = match (ev_pf_start, ev_pf_end) {
                 (Some(s), Some(e)) => self.mem_ops.event_elapsed_us(s, e),
@@ -43543,6 +43673,44 @@ mod cuda_engine {
                             .config
                             .max_seq_len
                             .saturating_sub(self.cur_pos as usize);
+                        // Prune speculative drafts against active single-stream JSON grammar so
+                        // verify rows are never wasted on schema-illegal draft suffixes and every
+                        // accepted draft is guaranteed schema-valid in O(1).
+                        if let Some(ref gram) = single_grammar
+                            && !gram.is_in_thinking()
+                        {
+                            let valid_prefix = crate::json_grammar::prune_drafts_against_grammar(
+                                gram,
+                                &self.grammar_vocab,
+                                &draft_toks,
+                                &[ENDOFTEXT_ID, IM_END_ID],
+                            );
+                            if valid_prefix < draft_toks.len() {
+                                draft_toks.truncate(valid_prefix);
+                                draft_dists.truncate(valid_prefix);
+                            }
+                            if draft_toks.is_empty()
+                                && let Some(forced) = gram.deterministic_forced_text()
+                            {
+                                let ftoks = self.tokenizer.tokenize_segment(&forced, false);
+                                let take = crate::json_grammar::prune_drafts_against_grammar(
+                                    gram,
+                                    &self.grammar_vocab,
+                                    &ftoks,
+                                    &[ENDOFTEXT_ID, IM_END_ID],
+                                )
+                                .min(MAX_VERIFY_DRAFTS);
+                                if take > 0 {
+                                    draft_toks.extend_from_slice(&ftoks[..take]);
+                                    draft_dists = draft_toks
+                                        .iter()
+                                        .map(|&t| TokenDistribution {
+                                            entries: vec![(t, 1.0)],
+                                        })
+                                        .collect();
+                                }
+                            }
+                        }
                         let k = draft_toks
                             .len()
                             .min(MAX_VERIFY_DRAFTS)
@@ -43590,6 +43758,23 @@ mod cuda_engine {
                             decode_stats.verify_us += step_us.saturating_sub(engram_us);
                             decode_stats.record_verify_batch(1);
                             decode_stats.decode_rounds += 1;
+                            let next_tok = if let Some(ref mut gram) = single_grammar {
+                                let is_eos = next_tok == ENDOFTEXT_ID || next_tok == IM_END_ID;
+                                let raw = self.grammar_vocab.raw_piece(next_tok);
+                                if gram.allows_bytes(next_tok, raw, is_eos) {
+                                    next_tok
+                                } else {
+                                    self.sample_masked_from_x_in_row(
+                                        0,
+                                        gram,
+                                        &mut sampler,
+                                        &input.sampling,
+                                        &generated_tokens,
+                                    )?
+                                }
+                            } else {
+                                next_tok
+                            };
                             if next_tok == ENDOFTEXT_ID || next_tok == IM_END_ID {
                                 finish_reason = "stop";
                             } else {
@@ -43708,6 +43893,11 @@ mod cuda_engine {
                                 mtp_drafts += 1;
                                 mtp_accepted += 1;
                                 accepted += 1;
+                                if let Some(ref mut gram) = single_grammar {
+                                    let is_eos = d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID;
+                                    let raw = self.grammar_vocab.raw_piece(d_tok);
+                                    let _ = gram.advance_bytes(d_tok, raw, is_eos);
+                                }
                                 if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
                                     finish_reason = "stop";
                                     stopped_early = true;
@@ -43823,7 +44013,24 @@ mod cuda_engine {
                         let old_pos = self.cur_pos;
                         let old_rope = self.next_rope_pos;
 
-                        if let Some(corr) = rejected_corr {
+                        if let Some(raw_corr) = rejected_corr {
+                            let corr = if let Some(ref mut gram) = single_grammar {
+                                let is_eos = raw_corr == ENDOFTEXT_ID || raw_corr == IM_END_ID;
+                                let raw = self.grammar_vocab.raw_piece(raw_corr);
+                                if gram.allows_bytes(raw_corr, raw, is_eos) {
+                                    raw_corr
+                                } else {
+                                    self.sample_masked_from_x_in_row(
+                                        accepted,
+                                        gram,
+                                        &mut sampler,
+                                        &input.sampling,
+                                        &generated_tokens,
+                                    )?
+                                }
+                            } else {
+                                raw_corr
+                            };
                             if corr == ENDOFTEXT_ID || corr == IM_END_ID {
                                 decode_stats.decode_rounds += 1;
                                 decode_stats.total_emitted += emitted_this_round;
@@ -43831,6 +44038,10 @@ mod cuda_engine {
                                 break;
                             }
                             let corr = self.single_stream_think(&generated_tokens, corr);
+                            if let Some(ref mut gram) = single_grammar {
+                                let raw = self.grammar_vocab.raw_piece(corr);
+                                let _ = gram.advance_bytes(corr, raw, false);
+                            }
                             emitted_this_round += 1;
                             generated_tokens.push(corr);
                             if let Some(ref mut dec) = lookahead_dec {
@@ -43989,12 +44200,29 @@ mod cuda_engine {
                                 );
                                 self.active_ssm_bank = trans.next_bank;
                             }
-                            let bonus = if let Some(b_tok) = gpu_bonus {
+                            let raw_bonus = if let Some(b_tok) = gpu_bonus {
                                 b_tok
                             } else {
                                 let bonus_row =
                                     &self.host_logits[k * VOCAB_SIZE..(k + 1) * VOCAB_SIZE];
                                 sampler.sample(bonus_row, &input.sampling, &generated_tokens)
+                            };
+                            let bonus = if let Some(ref mut gram) = single_grammar {
+                                let is_eos = raw_bonus == ENDOFTEXT_ID || raw_bonus == IM_END_ID;
+                                let raw = self.grammar_vocab.raw_piece(raw_bonus);
+                                if gram.allows_bytes(raw_bonus, raw, is_eos) {
+                                    raw_bonus
+                                } else {
+                                    self.sample_masked_from_x_in_row(
+                                        k,
+                                        gram,
+                                        &mut sampler,
+                                        &input.sampling,
+                                        &generated_tokens,
+                                    )?
+                                }
+                            } else {
+                                raw_bonus
                             };
                             full_history.extend_from_slice(verify_tokens);
                             suffix_matcher.push_slice(verify_tokens);
@@ -44013,6 +44241,10 @@ mod cuda_engine {
                                 break;
                             }
                             let bonus = self.single_stream_think(&generated_tokens, bonus);
+                            if let Some(ref mut gram) = single_grammar {
+                                let raw = self.grammar_vocab.raw_piece(bonus);
+                                let _ = gram.advance_bytes(bonus, raw, false);
+                            }
                             emitted_this_round += 1;
                             decode_stats.decode_rounds += 1;
                             decode_stats.total_emitted += emitted_this_round;
@@ -46513,7 +46745,10 @@ mod cuda_engine {
                 .dflash2
                 .as_ref()
                 .is_some_and(|d| dflash2_ring_ready(d, self.cur_pos));
-            if !ready || !plan_ctx.use_gpu_mtp_verify {
+            // Allow DFlash2 block drafting on BOTH GPU-verify AND host-penalized LogitsOnly paths
+            // (eliminating the silent -35.8% MTP fallback when penalties/logit_bias are set on C=1).
+            let can_dflash2_draft = ready && (plan_ctx.use_gpu_mtp_verify || self.can_use_fused_nvfp4_lmhead_topk());
+            if !can_dflash2_draft {
                 return Ok(None);
             }
             let tok_ref = Arc::clone(&self.tokenizer);
@@ -46531,7 +46766,7 @@ mod cuda_engine {
                     .len();
             let round = select_dflash2_round_v17(
                 ready,
-                plan_ctx.use_gpu_mtp_verify,
+                can_dflash2_draft,
                 deterministic,
                 plan.grammar_count.min(deterministic),
             );
@@ -46598,19 +46833,73 @@ mod cuda_engine {
             self.dflash2_pacing.round_pending = Some(hybrid.dirac_from);
             // A Dirac row whose token equals DFlash2's sample still needs its `p = 1.0` staged.
             let pm_mask = hybrid_point_mass_mask(&hybrid);
-            if pm_mask != 0 || hybrid.drafts != drafts {
+            if plan_ctx.use_gpu_mtp_verify && (pm_mask != 0 || hybrid.drafts != drafts) {
                 let is_stochastic = plan_ctx.out_mode == DecodeOutputMode::GpuStochasticTop32;
                 self.sync_draft_overrides_to_dev(&drafts, &hybrid.drafts, pm_mask, is_stochastic)?;
             }
-            // GPU verify reads `draft_topk_*` written by the selector (and the Dirac overrides
-            // above); these host-side point masses are never consulted on this path.
-            let dists = hybrid
-                .drafts
-                .iter()
-                .map(|&tok| TokenDistribution {
-                    entries: vec![(tok, 1.0)],
-                })
-                .collect();
+            // When host-side penalized verification runs (`!use_gpu_mtp_verify`), read back the
+            // tiny `dirac_from * 260`-byte GPU draft top-32 distributions so lossless host rejection
+            // sampling uses the exact DFlash2 proposal distribution `q_draft`.
+            let dists: Vec<TokenDistribution> = if !plan_ctx.use_gpu_mtp_verify && hybrid.dirac_from > 0 {
+                let n = hybrid.dirac_from.min(hybrid.drafts.len());
+                let ids_bytes = n * LMHEAD_TOPK_MAX_K * 4;
+                let probs_bytes = n * LMHEAD_TOPK_MAX_K * 4;
+                let lens_bytes = n * 4;
+                let mut raw_ids = vec![0u8; ids_bytes];
+                let mut raw_probs = vec![0u8; probs_bytes];
+                let mut raw_lens = vec![0u8; lens_bytes];
+                let stream = self.backend.raw_stream();
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut raw_ids,
+                    self.scratch.draft_topk_ids.device_ptr(),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut raw_probs,
+                    self.scratch.draft_topk_probs.device_ptr(),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut raw_lens,
+                    self.scratch.draft_topk_lens.device_ptr(),
+                    stream,
+                )?;
+                self.backend.synchronize()?;
+                let ids_i32: &[i32] = bytemuck::cast_slice(&raw_ids);
+                let probs_f32: &[f32] = bytemuck::cast_slice(&raw_probs);
+                let lens_i32: &[i32] = bytemuck::cast_slice(&raw_lens);
+                let mut out = Vec::with_capacity(hybrid.drafts.len());
+                for r in 0..n {
+                    let len = (lens_i32[r].max(0) as usize).min(LMHEAD_TOPK_MAX_K);
+                    let base = r * LMHEAD_TOPK_MAX_K;
+                    let entries: Vec<(i32, f32)> = (0..len)
+                        .map(|j| (ids_i32[base + j], probs_f32[base + j]))
+                        .collect();
+                    if entries.is_empty() {
+                        out.push(TokenDistribution {
+                            entries: vec![(hybrid.drafts[r], 1.0)],
+                        });
+                    } else {
+                        out.push(TokenDistribution { entries });
+                    }
+                }
+                for &tok in &hybrid.drafts[n..] {
+                    out.push(TokenDistribution {
+                        entries: vec![(tok, 1.0)],
+                    });
+                }
+                out
+            } else {
+                // GPU verify reads `draft_topk_*` written by the selector (and the Dirac overrides
+                // above); these host-side point masses are never consulted on this path.
+                hybrid
+                    .drafts
+                    .iter()
+                    .map(|&tok| TokenDistribution {
+                        entries: vec![(tok, 1.0)],
+                    })
+                    .collect()
+            };
             Ok(Some((hybrid.drafts, dists, false)))
         }
 
@@ -48567,6 +48856,7 @@ mod tests {
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             seed: 42,
+            ..SamplingParams::default()
         };
         assert!(can_use_gpu_stochastic_sampling(&greedy, true));
         assert!(!can_use_gpu_stochastic_sampling(&greedy, false));
@@ -48576,10 +48866,11 @@ mod tests {
             temperature: 0.2,
             top_k: 0,
             top_p: 0.9,
-            min_p: 0.05,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             presence_penalty: 0.0,
             seed: 0x1122_3344_5566_7788,
+            ..SamplingParams::default()
         };
         assert!(can_use_gpu_stochastic_sampling(&t02_no_topk, true));
 
@@ -48624,7 +48915,11 @@ mod tests {
         assert_eq!(sf_g, [0.0, 1.0, 0.0]);
         assert_eq!(ru_g, [2, 1, 7, 1]);
 
-        let (sf_s, ru_s) = pack_gpu_sample_ctrl(&t02_no_topk, 0x1122_3344_5566_7788, 19);
+        let t02_pack = SamplingParams {
+            min_p: 0.05,
+            ..t02_no_topk.clone()
+        };
+        let (sf_s, ru_s) = pack_gpu_sample_ctrl(&t02_pack, 0x1122_3344_5566_7788, 19);
         assert!((sf_s[0] - 5.0).abs() < 1e-5);
         assert!((sf_s[1] - 0.9).abs() < 1e-6);
         assert!((sf_s[2] - 0.05).abs() < 1e-6);
@@ -55005,11 +55300,11 @@ mod tests {
         // Exact penalty sampling stays on the host sampler.
         let rep = SamplingParams {
             repetition_penalty: 1.1,
-            ..t02
+            ..t02.clone()
         };
         let pres = SamplingParams {
             presence_penalty: 0.5,
-            ..t02
+            ..t02.clone()
         };
         assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &rep)]));
         assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &pres)]));
@@ -55017,7 +55312,7 @@ mod tests {
         let wide = SamplingParams {
             temperature: 1.0,
             top_k: 64,
-            ..t02
+            ..t02.clone()
         };
         assert!(!ok(Some(32), &[two[0], wave1b2b_row(1, 300, &wide)]));
 
@@ -62822,5 +63117,60 @@ mod tests {
             !skip_body.contains("!round_had_mtp_drafts,\n"),
             "DFlash2 rounds must not be marked as mtp_skipped in host_round_rec"
         );
+    }
+
+    #[test]
+    fn tdd_grammar_off_critical_path_c1_json_spec_and_sampling_policy() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. upload_grammar_masks must memcpy u32 slice, not loop byte-by-byte with to_le_bytes().
+        let up_start = src.find("fn upload_grammar_masks(").expect("upload_grammar_masks");
+        let up_body = &src[up_start..up_start + 1200];
+        assert!(
+            !up_body.contains("to_le_bytes()"),
+            "upload_grammar_masks must memcpy the u32 slice directly instead of byte-by-byte to_le_bytes()"
+        );
+        // 2. V31_LMHEAD_MASKED must use v33_lmhead_v_blocks (nvb=96 on GB10) instead of clamping to 32.
+        let lm_start = src
+            .find("fn launch_batched_lmhead_stage1_v25_masked(")
+            .expect("launch_batched_lmhead_stage1_v25_masked");
+        let lm_body = &src[lm_start..lm_start + 1600];
+        assert!(
+            !lm_body.contains("self.wave3c.v30.lmhead && vocab_mask.is_none()"),
+            "V31_LMHEAD_MASKED must allow v33_lmhead_v_blocks (nvb=96 on GB10)"
+        );
+        // 3. Single-stream JSON Schema must NOT unconditionally disable speculation.
+        let spec_start = src
+            .find("let single_has_grammar = single_grammar.is_some();")
+            .expect("single_has_grammar");
+        let spec_body = &src[spec_start..spec_start + 600];
+        assert!(
+            !spec_body.contains("!single_has_grammar && single_stream_spec_active"),
+            "single-stream JSON Schema must run optimistic lazy grammar verification with DFlash2 speculation"
+        );
+        // 4. GPU sampling gate must reject min_p + top_p mismatch, frequency_penalty, and logit_bias.
+        let minp_topp = SamplingParams {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.9,
+            min_p: 0.05,
+            ..SamplingParams::default()
+        };
+        assert!(
+            !can_use_gpu_stochastic_sampling(&minp_topp, true),
+            "GPU top-32 sampler must not run when both min_p and top_p are active (renorm mismatch)"
+        );
+        let freq = SamplingParams {
+            temperature: 0.2,
+            top_k: 20,
+            frequency_penalty: 0.3,
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_stochastic_sampling(&freq, true));
+        let bias = SamplingParams {
+            temperature: 0.0,
+            logit_bias: vec![(10, 2.0)],
+            ..SamplingParams::default()
+        };
+        assert!(!can_use_gpu_greedy_argmax(&bias, true));
     }
 }

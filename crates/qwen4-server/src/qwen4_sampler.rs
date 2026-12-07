@@ -2,7 +2,7 @@
 //! `presence_penalty`, `repetition_penalty`, and deterministic `seed`) plus exact probability
 //! distribution helpers for speculative verification (DFlash2).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,9 +19,13 @@ pub struct SamplingParams {
     pub min_p: f32,
     /// OpenAI additive logit penalty applied once per unique token present in `generated_tokens`.
     pub presence_penalty: f32,
+    /// OpenAI additive logit penalty scaled by token occurrence count in `generated_tokens`.
+    pub frequency_penalty: f32,
     /// Multiplicative repetition penalty (`> 1.0` discourages repeats) applied once per unique
     /// token present in `generated_tokens`.
     pub repetition_penalty: f32,
+    /// OpenAI per-token additive logit biases `(token_id, bias)`.
+    pub logit_bias: Vec<(i32, f32)>,
     /// Deterministic PRNG seed (`0` seeds from high-resolution system clock + counter).
     pub seed: u64,
 }
@@ -34,7 +38,9 @@ impl Default for SamplingParams {
             top_k: 20,
             min_p: 0.0,
             presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             repetition_penalty: 1.0,
+            logit_bias: Vec::new(),
             seed: 0,
         }
     }
@@ -114,7 +120,8 @@ impl TokenDistribution {
 pub struct TokenSampler {
     rng_state: u64,
     candidates: Vec<(usize, f32)>,
-    seen_tokens: HashSet<usize>,
+    token_counts: HashMap<usize, u32>,
+    bias_map: HashMap<usize, f32>,
 }
 
 impl TokenSampler {
@@ -133,7 +140,8 @@ impl TokenSampler {
         Self {
             rng_state,
             candidates: Vec::new(),
-            seen_tokens: HashSet::new(),
+            token_counts: HashMap::new(),
+            bias_map: HashMap::new(),
         }
     }
 
@@ -164,32 +172,22 @@ impl TokenSampler {
 
         let use_rep = has_repetition_penalty(params.repetition_penalty);
         let use_pres = has_presence_penalty(params.presence_penalty);
+        let use_freq = has_frequency_penalty(params.frequency_penalty);
 
-        self.seen_tokens.clear();
-        if penalties_active(params, generated_tokens) {
-            collect_seen_tokens(generated_tokens, logits.len(), &mut self.seen_tokens);
+        self.token_counts.clear();
+        if (use_rep || use_pres || use_freq) && !generated_tokens.is_empty() {
+            collect_token_counts(generated_tokens, logits.len(), &mut self.token_counts);
         }
+        self.bias_map.clear();
+        collect_logit_biases(&params.logit_bias, logits.len(), &mut self.bias_map);
+        let u = self.next_f32();
+        let state = PenaltyState::new(params, &self.token_counts, &self.bias_map);
 
         if is_greedy(params) {
-            return greedy_argmax(
-                logits,
-                &self.seen_tokens,
-                use_rep,
-                params.repetition_penalty,
-                use_pres,
-                params.presence_penalty,
-            );
+            return greedy_argmax(logits, &state);
         }
 
-        let u = self.next_f32();
-        build_filtered_candidates(
-            logits,
-            params,
-            &self.seen_tokens,
-            use_rep,
-            use_pres,
-            &mut self.candidates,
-        );
+        build_filtered_candidates(logits, params, &state, &mut self.candidates);
 
         let target = u.clamp(0.0, 1.0 - f32::EPSILON);
         let mut cumsum = 0.0_f32;
@@ -218,27 +216,24 @@ impl TokenSampler {
 
         let use_rep = has_repetition_penalty(params.repetition_penalty);
         let use_pres = has_presence_penalty(params.presence_penalty);
-        let mut seen = HashSet::new();
-        if penalties_active(params, generated_tokens) {
-            collect_seen_tokens(generated_tokens, logits.len(), &mut seen);
+        let use_freq = has_frequency_penalty(params.frequency_penalty);
+        let mut counts = HashMap::new();
+        if (use_rep || use_pres || use_freq) && !generated_tokens.is_empty() {
+            collect_token_counts(generated_tokens, logits.len(), &mut counts);
         }
+        let mut bias_map = HashMap::new();
+        collect_logit_biases(&params.logit_bias, logits.len(), &mut bias_map);
+        let state = PenaltyState::new(params, &counts, &bias_map);
 
         if is_greedy(params) {
-            let best = greedy_argmax(
-                logits,
-                &seen,
-                use_rep,
-                params.repetition_penalty,
-                use_pres,
-                params.presence_penalty,
-            );
+            let best = greedy_argmax(logits, &state);
             return TokenDistribution {
                 entries: vec![(best, 1.0)],
             };
         }
 
         let mut candidates = Vec::new();
-        build_filtered_candidates(logits, params, &seen, use_rep, use_pres, &mut candidates);
+        build_filtered_candidates(logits, params, &state, &mut candidates);
         let entries = candidates
             .into_iter()
             .map(|(idx, p)| (idx as i32, p))
@@ -284,9 +279,11 @@ impl TokenSampler {
 /// keeps only the top raw scores before sampling matches the full sampler only when this is
 /// `false`.
 pub fn penalties_active(params: &SamplingParams, generated_tokens: &[i32]) -> bool {
-    (has_repetition_penalty(params.repetition_penalty)
-        || has_presence_penalty(params.presence_penalty))
-        && !generated_tokens.is_empty()
+    let history_penalties = (has_repetition_penalty(params.repetition_penalty)
+        || has_presence_penalty(params.presence_penalty)
+        || has_frequency_penalty(params.frequency_penalty))
+        && !generated_tokens.is_empty();
+    history_penalties || has_logit_bias(&params.logit_bias)
 }
 
 #[inline]
@@ -307,59 +304,120 @@ fn has_presence_penalty(presence_penalty: f32) -> bool {
 }
 
 #[inline]
+fn has_frequency_penalty(frequency_penalty: f32) -> bool {
+    frequency_penalty.is_finite() && frequency_penalty.abs() > 1e-6
+}
+
+#[inline]
+fn has_logit_bias(logit_bias: &[(i32, f32)]) -> bool {
+    logit_bias
+        .iter()
+        .any(|&(_, b)| b.is_finite() && b.abs() > 1e-6)
+}
+
+#[inline]
 fn sanitize_logit(v: f32) -> f32 {
     if v.is_nan() { f32::NEG_INFINITY } else { v }
 }
 
-#[inline]
-fn apply_token_penalties(
-    logit: f32,
+struct PenaltyState<'a> {
+    counts: &'a HashMap<usize, u32>,
+    bias_map: &'a HashMap<usize, f32>,
     use_rep: bool,
     repetition_penalty: f32,
     use_pres: bool,
     presence_penalty: f32,
-) -> f32 {
-    let mut v = sanitize_logit(logit);
-    if use_rep {
-        if v > 0.0 {
-            v /= repetition_penalty;
-        } else {
-            v *= repetition_penalty;
-        }
-    }
-    if use_pres {
-        v -= presence_penalty;
-    }
-    v
+    use_freq: bool,
+    frequency_penalty: f32,
 }
 
-fn collect_seen_tokens(generated_tokens: &[i32], vocab_size: usize, seen: &mut HashSet<usize>) {
-    seen.reserve(generated_tokens.len());
+impl<'a> PenaltyState<'a> {
+    fn new(
+        params: &SamplingParams,
+        counts: &'a HashMap<usize, u32>,
+        bias_map: &'a HashMap<usize, f32>,
+    ) -> Self {
+        Self {
+            counts,
+            bias_map,
+            use_rep: has_repetition_penalty(params.repetition_penalty),
+            repetition_penalty: params.repetition_penalty,
+            use_pres: has_presence_penalty(params.presence_penalty),
+            presence_penalty: params.presence_penalty,
+            use_freq: has_frequency_penalty(params.frequency_penalty),
+            frequency_penalty: params.frequency_penalty,
+        }
+    }
+
+    #[inline]
+    fn adjusted_logit(&self, idx: usize, raw: f32) -> f32 {
+        let mut v = sanitize_logit(raw);
+        if !self.counts.is_empty()
+            && let Some(&count) = self.counts.get(&idx)
+            && count > 0
+        {
+            if self.use_rep {
+                if v > 0.0 {
+                    v /= self.repetition_penalty;
+                } else {
+                    v *= self.repetition_penalty;
+                }
+            }
+            if self.use_pres {
+                v -= self.presence_penalty;
+            }
+            if self.use_freq {
+                v -= self.frequency_penalty * (count as f32);
+            }
+        }
+        if !self.bias_map.is_empty()
+            && let Some(&bias) = self.bias_map.get(&idx)
+        {
+            v += bias;
+        }
+        v
+    }
+}
+
+fn collect_token_counts(
+    generated_tokens: &[i32],
+    vocab_size: usize,
+    counts: &mut HashMap<usize, u32>,
+) {
+    counts.reserve(generated_tokens.len().min(512));
     for &tok in generated_tokens {
         if tok >= 0 {
             let idx = tok as usize;
             if idx < vocab_size {
-                seen.insert(idx);
+                *counts.entry(idx).or_insert(0) += 1;
             }
         }
     }
 }
 
-fn greedy_argmax(
-    logits: &[f32],
-    seen: &HashSet<usize>,
-    use_rep: bool,
-    repetition_penalty: f32,
-    use_pres: bool,
-    presence_penalty: f32,
-) -> i32 {
+fn collect_logit_biases(
+    logit_bias: &[(i32, f32)],
+    vocab_size: usize,
+    bias_map: &mut HashMap<usize, f32>,
+) {
+    for &(tok, bias) in logit_bias {
+        if tok >= 0 && bias.is_finite() && bias.abs() > 1e-6 {
+            let idx = tok as usize;
+            if idx < vocab_size {
+                *bias_map.entry(idx).or_insert(0.0) += bias;
+            }
+        }
+    }
+}
+
+fn greedy_argmax(logits: &[f32], state: &PenaltyState<'_>) -> i32 {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
-    let check_seen = !seen.is_empty();
+    let has_any = !state.counts.is_empty() || !state.bias_map.is_empty();
 
     for (idx, &raw) in logits.iter().enumerate() {
-        let v = if check_seen && seen.contains(&idx) {
-            apply_token_penalties(raw, use_rep, repetition_penalty, use_pres, presence_penalty)
+        let v = if has_any {
+            state.adjusted_logit(idx, raw)
         } else {
             sanitize_logit(raw)
         };
@@ -379,26 +437,18 @@ fn cmp_candidate_desc(a: &(usize, f32), b: &(usize, f32)) -> std::cmp::Ordering 
 fn build_filtered_candidates(
     logits: &[f32],
     params: &SamplingParams,
-    seen: &HashSet<usize>,
-    use_rep: bool,
-    use_pres: bool,
+    state: &PenaltyState<'_>,
     candidates: &mut Vec<(usize, f32)>,
 ) {
     let vocab_size = logits.len();
     let inv_temp = 1.0_f32 / params.temperature;
-    let check_seen = !seen.is_empty();
+    let has_any = !state.counts.is_empty() || !state.bias_map.is_empty();
 
     candidates.clear();
     candidates.reserve(vocab_size);
     for (idx, &raw) in logits.iter().enumerate() {
-        let penalized = if check_seen && seen.contains(&idx) {
-            apply_token_penalties(
-                raw,
-                use_rep,
-                params.repetition_penalty,
-                use_pres,
-                params.presence_penalty,
-            )
+        let penalized = if has_any {
+            state.adjusted_logit(idx, raw)
         } else {
             sanitize_logit(raw)
         };
@@ -501,6 +551,7 @@ fn entropy_seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn default_params_match_spec() {
@@ -684,6 +735,7 @@ mod tests {
             presence_penalty: 0.1,
             repetition_penalty: 1.05,
             seed: 2026_0401,
+            ..SamplingParams::default()
         };
         let mut s1 = TokenSampler::new(params.seed);
         let mut s2 = TokenSampler::new(params.seed);
@@ -735,5 +787,28 @@ mod tests {
         }
         assert_eq!(counts[0], 0, "over-drafted token 0 must have zero residual mass");
         assert!(counts[2] > counts[1], "token 2 (0.2 residual) should outweigh token 1 (0.1), got {counts:?}");
+    }
+
+    #[test]
+    fn tdd_frequency_penalty_and_logit_bias_applied_accurately() {
+        let mut sampler = TokenSampler::new(1);
+        let logits = [5.0_f32, 4.5, 4.0];
+        // Token 0 appeared 3 times -> penalized by 3 * 0.5 = 1.5 -> 3.5 < 4.5 (token 1 wins).
+        let freq_params = SamplingParams {
+            temperature: 0.0,
+            frequency_penalty: 0.5,
+            ..Default::default()
+        };
+        assert!(penalties_active(&freq_params, &[0, 0, 0]));
+        assert_eq!(sampler.sample(&logits, &freq_params, &[0, 0, 0]), 1);
+
+        // Logit bias boosts token 2 by +3.0 -> 7.0 > 5.0 (token 2 wins even with empty history).
+        let bias_params = SamplingParams {
+            temperature: 0.0,
+            logit_bias: vec![(2, 3.0)],
+            ..Default::default()
+        };
+        assert!(penalties_active(&bias_params, &[]));
+        assert_eq!(sampler.sample(&logits, &bias_params, &[]), 2);
     }
 }

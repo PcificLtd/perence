@@ -828,15 +828,30 @@ impl PartialEq for JsonGrammarState {
     }
 }
 
+/// Shared, thread-safe grammar bitmask cache that may be reused across requests sharing the same
+/// schema within an isolated non-ZDR scope (or kept private to a single ZDR request).
+pub type SharedMaskCache = Arc<MaskCache>;
+
 impl JsonGrammarState {
-    /// Creates a fresh per-slot grammar state for `schema`.
+    /// Creates a fresh per-slot grammar state for `schema` with a private request-scoped mask cache.
     pub fn new(schema: SchemaNode, start_in_thinking: bool, think_close_id: Option<i32>) -> Self {
+        Self::new_with_shared_cache(schema, start_in_thinking, think_close_id, Arc::default())
+    }
+
+    /// Creates a grammar state backed by `mask_cache` so identical schemas within one non-ZDR
+    /// tenant scope share precomputed 31 KiB token masks instead of rebuilding them per request.
+    pub fn new_with_shared_cache(
+        schema: SchemaNode,
+        start_in_thinking: bool,
+        think_close_id: Option<i32>,
+        mask_cache: SharedMaskCache,
+    ) -> Self {
         Self {
             in_thinking: start_in_thinking && think_close_id.is_some(),
             think_close_id,
             trailing_ws_bytes: 0,
             branches: vec![vec![Frame::Value(schema)]],
-            mask_cache: Arc::default(),
+            mask_cache,
         }
     }
 
@@ -1784,7 +1799,7 @@ impl JsonGrammarState {
 /// and a lookup compares that state exactly, so two states sharing a 64-bit hash can never share
 /// a mask. Bounded to [`MAX_CACHED_MASKS`] entries; the least recently used entry is evicted.
 #[derive(Default)]
-struct MaskCache(Mutex<MaskCacheEntries>);
+pub struct MaskCache(Mutex<MaskCacheEntries>);
 
 #[derive(Default)]
 struct MaskCacheEntries {
@@ -2100,9 +2115,125 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Returns the longest prefix length of `drafts` accepted sequentially by `grammar`, so single-
+/// stream optimistic speculation never spends verify rows on schema-illegal draft suffixes.
+pub fn prune_drafts_against_grammar(
+    grammar: &JsonGrammarState,
+    vocab: &GrammarVocab,
+    drafts: &[i32],
+    eos_ids: &[i32],
+) -> usize {
+    if drafts.is_empty() {
+        return 0;
+    }
+    let mut sim = grammar.clone();
+    let mut valid = 0usize;
+    for &dtok in drafts {
+        let is_eos = eos_ids.contains(&dtok);
+        let raw = vocab.raw_piece(dtok);
+        if sim.advance_bytes(dtok, raw, is_eos) {
+            valid += 1;
+        } else {
+            break;
+        }
+    }
+    valid
+}
+
+/// Builds the `[slot_grammars.len() * k]` verify grammar bitmasks in parallel across idle CPU
+/// cores. Designed to run concurrently on a background thread while the GPU executes Layers 0..39.
+pub fn build_verify_grammar_masks_parallel(
+    vocab: &Arc<GrammarVocab>,
+    slot_grammars: &[Option<JsonGrammarState>],
+    drafts: &[i32],
+    k: usize,
+    eos_ids: &[i32],
+) -> Vec<Arc<[u32]>> {
+    let c = slot_grammars.len();
+    let mut row_masks: Vec<Arc<[u32]>> = vec![Arc::clone(&vocab.all_tokens_mask); c * k];
+    if c == 0 || k == 0 {
+        return row_masks;
+    }
+    let d_stride = k.saturating_sub(1);
+    let mut work: Vec<(usize, JsonGrammarState)> = Vec::new();
+    for (ci, base_g) in slot_grammars.iter().enumerate() {
+        let Some(g_state) = base_g.as_ref() else {
+            continue;
+        };
+        if g_state.is_in_thinking() {
+            row_masks[ci * k] = Arc::clone(&vocab.non_eos_mask);
+        } else {
+            work.push((ci * k, g_state.clone()));
+        }
+        let mut sim = g_state.clone();
+        let mut alive = true;
+        for j in 0..d_stride {
+            let row_idx = ci * k + j + 1;
+            if !alive {
+                row_masks[row_idx] = Arc::clone(&vocab.eos_only_mask);
+                continue;
+            }
+            let dtok = drafts[ci * d_stride + j];
+            let is_eos = eos_ids.contains(&dtok);
+            let raw = vocab.raw_piece(dtok);
+            if sim.advance_bytes(dtok, raw, is_eos) {
+                if sim.is_in_thinking() {
+                    row_masks[row_idx] = Arc::clone(&vocab.non_eos_mask);
+                } else {
+                    work.push((row_idx, sim.clone()));
+                }
+            } else {
+                alive = false;
+                row_masks[row_idx] = Arc::clone(&vocab.eos_only_mask);
+            }
+        }
+    }
+    if work.is_empty() {
+        return row_masks;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(work.len());
+    if workers <= 1 {
+        for (row_idx, st) in work {
+            row_masks[row_idx] = st.build_token_mask(vocab);
+        }
+        return row_masks;
+    }
+    let chunk_size = work.len().div_ceil(workers);
+    let computed: Vec<(usize, Arc<[u32]>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in work.chunks(chunk_size) {
+            let vocab_ref = Arc::clone(vocab);
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|(idx, st)| (*idx, st.build_token_mask(&vocab_ref)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut out = Vec::with_capacity(work.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                out.extend(part);
+            }
+        }
+        out
+    });
+    for (row_idx, mask) in computed {
+        row_masks[row_idx] = mask;
+    }
+    row_masks
+}
+
 #[derive(Debug, Default)]
 pub struct JsonGrammarCache {
     entries: HashMap<Vec<u8>, Arc<SchemaNode>>,
+    /// Tenant-scoped schema mask caches (`(tenant_scope, schema_bytes)`) so non-ZDR requests
+    /// sharing the same schema reuse computed masks across requests without cross-tenant leakage.
+    scoped_masks: HashMap<(String, Vec<u8>), SharedMaskCache>,
 }
 
 impl JsonGrammarCache {
@@ -2117,6 +2248,41 @@ impl JsonGrammarCache {
         }
         self.entries.insert(key, Arc::clone(&compiled));
         compiled
+    }
+
+    /// Returns `(compiled_schema, mask_cache)`:
+    /// - `scope = Some(tenant)` shares a bounded `MaskCache` across requests within that tenant
+    ///   for identical schema bytes.
+    /// - `scope = None` (ZDR) always returns a fresh private `MaskCache` that drops with the request.
+    pub fn get_or_compile_with_mask_cache(
+        &mut self,
+        scope: Option<&str>,
+        schema: &Value,
+    ) -> (Arc<SchemaNode>, SharedMaskCache) {
+        let key = serde_json::to_vec(schema).unwrap_or_default();
+        let compiled = if let Some(hit) = self.entries.get(&key) {
+            Arc::clone(hit)
+        } else {
+            let c = Arc::new(SchemaNode::from_json_schema(schema));
+            if self.entries.len() >= 128 {
+                self.entries.clear();
+            }
+            self.entries.insert(key.clone(), Arc::clone(&c));
+            c
+        };
+        let Some(tenant) = scope else {
+            return (compiled, Arc::default());
+        };
+        let skey = (tenant.to_string(), key);
+        if let Some(hit) = self.scoped_masks.get(&skey) {
+            return (compiled, Arc::clone(hit));
+        }
+        if self.scoped_masks.len() >= 64 {
+            self.scoped_masks.clear();
+        }
+        let mc: SharedMaskCache = Arc::default();
+        self.scoped_masks.insert(skey, Arc::clone(&mc));
+        (compiled, mc)
     }
 
     pub fn len(&self) -> usize {
@@ -3001,5 +3167,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tdd_shared_schema_mask_cache_and_parallel_verify_masks() {
+        let vocab = Arc::new(parity_vocab());
+        let schema_json = json!({
+            "type": "object",
+            "properties": {
+                "status": { "enum": ["ok", "err"] },
+                "count": { "type": "integer" }
+            },
+            "required": ["status", "count"],
+            "additionalProperties": false
+        });
+        let mut cache = JsonGrammarCache::default();
+        let (s1, mc1) = cache.get_or_compile_with_mask_cache(Some("tenant-a"), &schema_json);
+        let (s2, mc2) = cache.get_or_compile_with_mask_cache(Some("tenant-a"), &schema_json);
+        let (_s3, mc_other) = cache.get_or_compile_with_mask_cache(Some("tenant-b"), &schema_json);
+        let (_s4, mc_zdr) = cache.get_or_compile_with_mask_cache(None, &schema_json);
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert!(Arc::ptr_eq(&mc1, &mc2), "same tenant + schema must share MaskCache");
+        assert!(!Arc::ptr_eq(&mc1, &mc_other), "distinct tenants must never share MaskCache");
+        assert!(!Arc::ptr_eq(&mc1, &mc_zdr), "ZDR requests must get a private MaskCache");
+
+        let mut st1 = JsonGrammarState::new_with_shared_cache((*s1).clone(), false, None, mc1);
+        assert!(st1.advance_bytes(0, br#"{"status":"#, false));
+        let m1 = st1.build_token_mask(&vocab);
+
+        let mut st2 = JsonGrammarState::new_with_shared_cache((*s2).clone(), false, None, mc2);
+        assert!(st2.advance_bytes(0, br#"{"status":"#, false));
+        CANDIDATE_CHECKS.with(|n| n.set(0));
+        let m2 = st2.build_token_mask(&vocab);
+        assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0, "second request hits shared schema MaskCache");
+        assert!(Arc::ptr_eq(&m1, &m2));
+
+        // Parallel verify bitmask batch builder must match sequential bit-for-bit.
+        let slot_grammars = vec![Some(st1.clone()), None, Some(st2.clone())];
+        let k = 4usize;
+        let drafts = vec![0i32; slot_grammars.len() * (k - 1)];
+        let par_masks = build_verify_grammar_masks_parallel(&vocab, &slot_grammars, &drafts, k, &[]);
+        assert_eq!(par_masks.len(), slot_grammars.len() * k);
+        assert_eq!(par_masks[0].as_ref(), m1.as_ref());
+        assert_eq!(par_masks[k].as_ref(), vocab.all_tokens_mask.as_ref());
     }
 }

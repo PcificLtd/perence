@@ -1081,12 +1081,24 @@ pub struct ParsedToolCall {
     pub arguments_json: String,
 }
 
+/// Incremental OpenAI SSE delta for an in-progress `<tool_call>` so streaming clients see
+/// the function name and arguments arrive live instead of blacking out until `</tool_call>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallStreamDelta {
+    pub index: usize,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments_delta: String,
+}
+
 /// Incremental output emitted by `Qwen4ResponseStreamParser::push_text` / `finish`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamParseOutput {
     pub reasoning_content: String,
     pub content: String,
     pub tool_calls: Vec<ParsedToolCall>,
+    /// Live incremental deltas emitted while inside `<tool_call>...</tool_call>`.
+    pub tool_call_deltas: Vec<ToolCallStreamDelta>,
     /// Calls the model produced that cannot be published: malformed markup, a function the
     /// request did not offer, or arguments that do not fit the declared parameter types.
     pub tool_call_errors: Vec<String>,
@@ -1097,6 +1109,7 @@ impl StreamParseOutput {
         self.reasoning_content.is_empty()
             && self.content.is_empty()
             && self.tool_calls.is_empty()
+            && self.tool_call_deltas.is_empty()
             && self.tool_call_errors.is_empty()
     }
 }
@@ -1126,6 +1139,15 @@ enum StreamParserState {
     InToolCall,
 }
 
+#[derive(Debug)]
+struct ActiveToolCallStream {
+    index: usize,
+    id: String,
+    name: String,
+    scan_offset: usize,
+    emitted_params: usize,
+}
+
 /// Streaming parser for Qwen4 assistant outputs combining `<think>...</think>` reasoning blocks
 /// and XML `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`
 /// invocations with JSON Schema parameter type coercion.
@@ -1135,6 +1157,7 @@ pub struct Qwen4ResponseStreamParser {
     buf: String,
     tools: HashMap<String, OfferedTool>,
     next_tool_call_index: usize,
+    active_tool_stream: Option<ActiveToolCallStream>,
     /// Set by `finish` when generation stopped inside a `<tool_call>` that never completed.
     unfinished_tool_call: bool,
 }
@@ -1155,6 +1178,7 @@ impl Qwen4ResponseStreamParser {
             buf: String::new(),
             tools: HashMap::new(),
             next_tool_call_index: 0,
+            active_tool_stream: None,
             unfinished_tool_call: false,
         }
     }
@@ -1245,11 +1269,26 @@ impl Qwen4ResponseStreamParser {
                     break;
                 }
                 StreamParserState::InToolCall => {
+                    // Stream function name and completed parameters live as they arrive so SSE
+                    // clients do not experience a multi-second blackout until `</tool_call>`.
+                    self.emit_incremental_tool_deltas(&mut out);
                     if let Some(close_idx) = self.buf.find(TOOL_CALL_CLOSE) {
                         let raw_body = self.buf[..close_idx].to_string();
                         self.buf.drain(..close_idx + TOOL_CALL_CLOSE.len());
-                        match self.parse_xml_tool_call(&raw_body) {
-                            Ok(parsed) => out.tool_calls.push(parsed),
+                        let active = self.active_tool_stream.take();
+                        let reserved_id = active.as_ref().map(|a| a.id.clone());
+                        match self.parse_xml_tool_call_with_id(&raw_body, reserved_id) {
+                            Ok(parsed) => {
+                                if let Some(a) = active {
+                                    out.tool_call_deltas.push(ToolCallStreamDelta {
+                                        index: a.index,
+                                        id: None,
+                                        name: None,
+                                        arguments_delta: "}".to_string(),
+                                    });
+                                }
+                                out.tool_calls.push(parsed);
+                            }
                             Err(ToolCallError::Incomplete) => out
                                 .tool_call_errors
                                 .push("tool call closed before its </function> tag".to_string()),
@@ -1258,7 +1297,6 @@ impl Qwen4ResponseStreamParser {
                         self.state = StreamParserState::InContent;
                         continue;
                     }
-                    // Wait for `</tool_call>` so raw XML never leaks into `content`.
                     break;
                 }
             }
@@ -1282,8 +1320,20 @@ impl Qwen4ResponseStreamParser {
             StreamParserState::InToolCall => {
                 // If generation stopped right after `</function>` without `</tool_call>`,
                 // recover the complete tool call instead of dropping it.
-                match self.parse_xml_tool_call(&remaining) {
-                    Ok(parsed) => out.tool_calls.push(parsed),
+                let active = self.active_tool_stream.take();
+                let reserved_id = active.as_ref().map(|a| a.id.clone());
+                match self.parse_xml_tool_call_with_id(&remaining, reserved_id) {
+                    Ok(parsed) => {
+                        if let Some(a) = active {
+                            out.tool_call_deltas.push(ToolCallStreamDelta {
+                                index: a.index,
+                                id: None,
+                                name: None,
+                                arguments_delta: "}".to_string(),
+                            });
+                        }
+                        out.tool_calls.push(parsed);
+                    }
                     Err(ToolCallError::Incomplete) => self.unfinished_tool_call = true,
                     Err(ToolCallError::Invalid(msg)) => out.tool_call_errors.push(msg),
                 }
@@ -1297,7 +1347,91 @@ impl Qwen4ResponseStreamParser {
         self.unfinished_tool_call
     }
 
-    fn parse_xml_tool_call(&mut self, raw_body: &str) -> Result<ParsedToolCall, ToolCallError> {
+    fn emit_incremental_tool_deltas(&mut self, out: &mut StreamParseOutput) {
+        let scan_end = self.buf.find(TOOL_CALL_CLOSE).unwrap_or(self.buf.len());
+        if self.active_tool_stream.is_none() {
+            let slice = &self.buf[..scan_end];
+            if let Some(func_open) = slice.find("<function=") {
+                let after_open = &slice[func_open + "<function=".len()..];
+                if let Some(name_end) = after_open.find('>') {
+                    let name = after_open[..name_end].trim().to_string();
+                    if !name.is_empty()
+                        && self
+                            .tools
+                            .get(&name)
+                            .is_some_and(|t| t.strict_schema.is_none())
+                    {
+                        let idx = self.next_tool_call_index;
+                        self.next_tool_call_index += 1;
+                        let id = format!("call_{idx}");
+                        let body_start = func_open + "<function=".len() + name_end + 1;
+                        out.tool_call_deltas.push(ToolCallStreamDelta {
+                            index: idx,
+                            id: Some(id.clone()),
+                            name: Some(name.clone()),
+                            arguments_delta: "{".to_string(),
+                        });
+                        self.active_tool_stream = Some(ActiveToolCallStream {
+                            index: idx,
+                            id,
+                            name,
+                            scan_offset: body_start,
+                            emitted_params: 0,
+                        });
+                    }
+                }
+            }
+        }
+        let Some(ref mut active) = self.active_tool_stream else {
+            return;
+        };
+        let Some(offered) = self.tools.get(&active.name) else {
+            return;
+        };
+        let props_schema = offered
+            .parameters
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object);
+        let strict = offered.strict_schema.is_some();
+        while active.scan_offset < scan_end {
+            let rest = &self.buf[active.scan_offset..scan_end];
+            let Some(p_open) = rest.find("<parameter=") else {
+                break;
+            };
+            let after_p = &rest[p_open + "<parameter=".len()..];
+            let Some(key_end) = after_p.find('>') else {
+                break;
+            };
+            let key = after_p[..key_end].trim();
+            let after_key = &after_p[key_end + 1..];
+            let Some(val_end) = after_key.find("</parameter>") else {
+                break;
+            };
+            let raw_val = strip_single_outer_newlines(&after_key[..val_end]);
+            let param_schema = props_schema.and_then(|props| props.get(key));
+            if let Ok(coerced) = coerce_parameter_value(raw_val, param_schema, strict) {
+                let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+                let val_json = serde_json::to_string(&coerced).unwrap_or_else(|_| "null".to_string());
+                let sep = if active.emitted_params == 0 { "" } else { "," };
+                out.tool_call_deltas.push(ToolCallStreamDelta {
+                    index: active.index,
+                    id: None,
+                    name: None,
+                    arguments_delta: format!("{sep}{key_json}:{val_json}"),
+                });
+                active.emitted_params += 1;
+            }
+            active.scan_offset +=
+                p_open + "<parameter=".len() + key_end + 1 + val_end + "</parameter>".len();
+        }
+    }
+
+    fn parse_xml_tool_call_with_id(
+        &mut self,
+        raw_body: &str,
+        reserved_id: Option<String>,
+    ) -> Result<ParsedToolCall, ToolCallError> {
         let func_open_idx = raw_body.find("<function=").ok_or(ToolCallError::Incomplete)?;
         let after_open = &raw_body[func_open_idx + "<function=".len()..];
         let name_end = after_open.find('>').ok_or(ToolCallError::Incomplete)?;
@@ -1351,8 +1485,11 @@ impl Qwen4ResponseStreamParser {
             }
         }
 
-        let id = format!("call_{}", self.next_tool_call_index);
-        self.next_tool_call_index += 1;
+        let id = reserved_id.unwrap_or_else(|| {
+            let id = format!("call_{}", self.next_tool_call_index);
+            self.next_tool_call_index += 1;
+            id
+        });
         Ok(ParsedToolCall {
             id,
             name,
@@ -2363,5 +2500,42 @@ mod tests {
         bad_out.tool_call_errors.extend(bad_tail.tool_call_errors);
         assert!(bad_out.tool_calls.is_empty());
         assert!(!bad_out.tool_call_errors.is_empty());
+    }
+
+    #[test]
+    fn tdd_tool_call_streams_without_waiting_for_closing_tag() {
+        let tool = ToolDefinition::function(
+            "search",
+            None,
+            Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "q": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["q"]
+            })),
+        );
+        let mut sp = Qwen4ResponseStreamParser::new(false).with_tools(&[tool]);
+        let part1 = sp.push_text("<tool_call><function=search><parameter=q>rust</parameter>");
+        // Before `</tool_call>` arrives, we must already have incremental tool call output!
+        assert!(
+            !part1.tool_call_deltas.is_empty(),
+            "streaming parser must emit incremental tool_call_deltas before </tool_call>"
+        );
+        let part2 = sp.push_text("<parameter=limit>5</parameter></function></tool_call>");
+        let mut combined_args = String::new();
+        let mut saw_name = None;
+        for d in part1.tool_call_deltas.iter().chain(&part2.tool_call_deltas) {
+            if let Some(ref n) = d.name {
+                saw_name = Some(n.clone());
+            }
+            combined_args.push_str(&d.arguments_delta);
+        }
+        assert_eq!(saw_name.as_deref(), Some("search"));
+        let parsed_val: Value = serde_json::from_str(&combined_args)
+            .expect("concatenated streamed tool_call_deltas must form valid JSON");
+        assert_eq!(parsed_val["q"], Value::String("rust".to_string()));
+        assert_eq!(parsed_val["limit"], Value::Number(5.into()));
     }
 }

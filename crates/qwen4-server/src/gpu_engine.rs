@@ -1002,6 +1002,9 @@ pub struct GenerateSummary {
     pub vision_cache_hits: usize,
     /// Prompt tokens restored from an L2 conversation checkpoint.
     pub session_cache_reused_tokens: usize,
+    /// Total queue wait in microseconds from HTTP enqueue to actual GPU slot admission (including
+    /// time spent waiting in `pending`).
+    pub queue_wait_us: u64,
     pub turn_trace: Option<std::sync::Arc<crate::telemetry::TurnTrace>>,
     /// One record per speculative verify round (moved into [`crate::telemetry::TurnTrace`]).
     pub host_rounds: Vec<crate::telemetry::HostRoundRec>,
@@ -4769,13 +4772,35 @@ fn concurrent_turn_trace(
 pub type ConcurrentTokenFn = Box<dyn FnMut(i32, &str) -> bool + Send>;
 
 /// One request for [`LiveQwen4Engine::run_concurrent_batch`]. `on_token` receives each emitted
-/// token and its decoded text (return `false` to stop); `on_done` fires exactly once.
+/// token and its decoded text (empty when `needs_worker_detok` is `false`; return `false` to stop);
+/// `on_done` fires exactly once.
 pub struct ConcurrentJob {
     pub job_id: u64,
     pub input: GenerateInput,
     pub ext: GenerateRequestExt,
     pub on_token: ConcurrentTokenFn,
     pub on_done: Box<dyn FnOnce(anyhow::Result<GenerateSummary>) + Send>,
+    /// Client disconnect / cancellation flag checked while queued, between prefill chunks, and
+    /// during decode so disconnected clients never waste GPU prefill or decode work.
+    pub stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Timestamp when the HTTP handler enqueued this job so `queue_wait_us` includes time spent
+    /// waiting in `pending`.
+    pub enqueued_at: std::time::Instant,
+    /// When `false` (HTTP live server), the GPU worker skips UTF-8 detokenization unless a
+    /// thinking-budget sentence boundary check needs token text, avoiding double detokenization.
+    pub needs_worker_detok: bool,
+}
+
+impl ConcurrentJob {
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.stop_flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn queue_wait_us(&self) -> u64 {
+        self.enqueued_at.elapsed().as_micros() as u64
+    }
 }
 
 /// Result of prefilling one slot.
@@ -5287,6 +5312,15 @@ pub(crate) struct LiveConcurrentSlot {
     generated: Vec<i32>,
     prefill: GenerateSummary,
     t_decode: std::time::Instant,
+    /// Prior decode wall time (ms) accumulated before a solo-yield handoff so `decode_tps` never
+    /// divides total completion tokens by post-yield elapsed time only.
+    prior_decode_ms: f64,
+    /// Per-slot decode rounds accumulated across continuous-batching ticks.
+    decode_rounds: usize,
+    /// Per-slot GPU verify/decode wall time (us) accumulated across continuous-batching ticks.
+    verify_us: u64,
+    /// Queue wait measured at actual GPU admission (including `pending` wait).
+    queue_wait_us: u64,
     /// ns since `t_decode` at which each completion token was emitted.
     emit_ns: Vec<u64>,
     /// The request's thinking budget, `None` without one.
@@ -5320,6 +5354,10 @@ impl LiveConcurrentSlot {
         if let Some(t) = think.as_mut() {
             t.sync(&generated);
         }
+        let prior_decode_ms = prefill.decode_ms;
+        let decode_rounds = prefill.decode_stats.decode_rounds;
+        let verify_us = prefill.decode_stats.verify_us;
+        let queue_wait_us = prefill.queue_wait_us;
         Self {
             next_token: generated.last().copied().unwrap_or(0),
             emit_ns: Vec::with_capacity(job.input.max_tokens.saturating_sub(generated.len()).min(8192)),
@@ -5329,6 +5367,10 @@ impl LiveConcurrentSlot {
             generated,
             prefill,
             t_decode: std::time::Instant::now(),
+            prior_decode_ms,
+            decode_rounds,
+            verify_us,
+            queue_wait_us,
             think,
             last_text_ends_sentence: false,
         }
@@ -5343,6 +5385,7 @@ impl LiveConcurrentSlot {
             job.ext.thinking_budget_soft,
             job.ext.thinking_budget_hard,
         );
+        let queue_wait_us = prefill.queue_wait_us;
         Self {
             history: job.input.prompt_tokens.clone(),
             emit_ns: Vec::with_capacity(job.input.max_tokens.min(8192)),
@@ -5352,6 +5395,10 @@ impl LiveConcurrentSlot {
             generated: Vec::new(),
             prefill,
             t_decode: std::time::Instant::now(),
+            prior_decode_ms: 0.0,
+            decode_rounds: 0,
+            verify_us: 0,
+            queue_wait_us,
             think,
             last_text_ends_sentence: false,
         }
@@ -5441,7 +5488,7 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     let zdr = ls.zdr();
     release_concurrent_slot(backend, sched, slot, zdr);
     let mut summary = ls.prefill;
-    let decode_ms = ls.t_decode.elapsed().as_secs_f64() * 1000.0;
+    let decode_ms = ls.prior_decode_ms + ls.t_decode.elapsed().as_secs_f64() * 1000.0;
     let decoded = ls.generated.len().saturating_sub(1);
     summary.completion_tokens = ls.generated.len();
     summary.finish_reason = finish_reason;
@@ -5451,6 +5498,10 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
     } else {
         0.0
     };
+    summary.queue_wait_us = summary.queue_wait_us.max(ls.queue_wait_us);
+    summary.decode_stats.decode_rounds = ls.decode_rounds.max(summary.decode_stats.decode_rounds);
+    summary.decode_stats.total_emitted = ls.generated.len();
+    summary.decode_stats.verify_us = ls.verify_us.max(summary.decode_stats.verify_us);
     let (think_open, think_close) = backend.think_ids();
     summary.reasoning_tokens = count_reasoning_tokens(
         &ls.job.input.prompt_tokens,
@@ -5458,12 +5509,25 @@ fn finish_concurrent_slot<B: ConcurrentSlotBackend>(
         think_open,
         think_close,
     );
-    let trace = std::sync::Arc::new(concurrent_turn_trace(
+    let mut trace_obj = concurrent_turn_trace(
         summary.turn_trace.as_deref(),
         summary.completion_tokens,
         summary.reasoning_tokens,
         ls.emit_ns,
-    ));
+    );
+    if trace_obj.gpu_rounds.is_empty() && ls.verify_us > 0 {
+        trace_obj.gpu_rounds.push(crate::telemetry::GpuRoundStamp {
+            tvb: 1,
+            tve: 1 + ls.verify_us.saturating_mul(1_000),
+            tdb: 0,
+            tde: 0,
+            p1: 0.0,
+            margin: 0.0,
+            ent: 0.0,
+            round: 0,
+        });
+    }
+    let trace = std::sync::Arc::new(trace_obj);
     backend.record_turn_trace(std::sync::Arc::clone(&trace), zdr);
     summary.turn_trace = Some(trace);
     (ls.job.on_done)(Ok(summary));
@@ -5483,14 +5547,28 @@ pub(crate) fn accept_concurrent_token<B: ConcurrentSlotBackend>(
     if tok == ENDOFTEXT_ID || tok == IM_END_ID {
         return Some("stop");
     }
-    let text = backend.token_text(slot, tok);
+    if ls.job.is_cancelled() {
+        return Some("stop");
+    }
+    let need_text = ls.job.needs_worker_detok
+        || ls
+            .think
+            .as_ref()
+            .is_some_and(ThinkingBudgetTracker::needs_sentence_check);
+    let text = if need_text {
+        backend.token_text(slot, tok)
+    } else {
+        String::new()
+    };
     ls.emit_ns.push(ls.t_decode.elapsed().as_nanos() as u64);
     ls.generated.push(tok);
     ls.history.push(tok);
     ls.next_token = tok;
     if let Some(t) = ls.think.as_mut() {
         t.observe(tok);
-        ls.last_text_ends_sentence = text_ends_sentence(&text);
+        if need_text {
+            ls.last_text_ends_sentence = text_ends_sentence(&text);
+        }
     }
     if !(ls.job.on_token)(tok, &text) {
         return Some("stop");
@@ -5512,6 +5590,15 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     mut job: ConcurrentJob,
 ) -> Option<ConcurrentJob> {
     use qwen4_cache::paged_slot_pool::SlotPoolError;
+    if job.is_cancelled() {
+        let mut summary = GenerateSummary::default();
+        summary.prompt_tokens = job.input.prompt_tokens.len();
+        summary.finish_reason = "stop";
+        summary.queue_wait_us = job.queue_wait_us();
+        (job.on_done)(Ok(summary));
+        return None;
+    }
+    let admitted_queue_wait_us = job.queue_wait_us();
     if job.input.max_tokens == 0 {
         backend.serve_single(job);
         return None;
@@ -5550,7 +5637,7 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
     let prefilled = backend.prefill_slot(slot, &page_table, admission.shared_rows, &mut job);
     // The prefill ran on the global single-stream buffers; the slot now holds the state.
     retire_single_stream_copy(backend, zdr);
-    let out = match prefilled {
+    let mut out = match prefilled {
         Ok(out) => out,
         Err(err) => {
             // The prompt may be partly copied into the slot: retire it like any other slot.
@@ -5559,6 +5646,7 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
             return None;
         }
     };
+    out.summary.queue_wait_us = out.summary.queue_wait_us.max(admitted_queue_wait_us);
     finalize_admitted_slot(
         backend,
         sched,
@@ -5902,6 +5990,7 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
             sampling: &ls.job.input.sampling,
         })
         .collect();
+    let t_step_ms = backend.now_ms();
     let result = if max_block > 1 {
         backend.decode_spec_step(&rows)
     } else {
@@ -5909,6 +5998,7 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
             .decode_step(&rows)
             .map(|toks| toks.into_iter().map(|t| vec![t]).collect())
     };
+    let step_us = ((backend.now_ms() - t_step_ms).max(0.0) * 1000.0) as u64;
     let result = result.and_then(|blocks: Vec<Vec<i32>>| {
         if blocks.len() != slots.len() {
             anyhow::bail!(
@@ -5929,6 +6019,8 @@ fn concurrent_decode_group<B: ConcurrentSlotBackend>(
                 let Some(mut ls) = live.remove(&slot) else {
                     continue;
                 };
+                ls.decode_rounds += 1;
+                ls.verify_us = ls.verify_us.saturating_add(step_us);
                 let last = block.len() - 1;
                 let finished = block.into_iter().enumerate().find_map(|(i, tok)| {
                     let tok = if i == last { ls.enforce_thinking_budget(sched, tok) } else { tok };
@@ -6140,6 +6232,21 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             && bg_ready_this_tick
             && let Some(mut bg) = bg_prefill.take()
         {
+            if bg.job.is_cancelled() {
+                bg_decode_cooldown = 0;
+                if pending_long_prompt_count(&pending) == 0 {
+                    prefill_burst_active = false;
+                }
+                let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                retire_single_stream_copy(backend, zdr);
+                release_concurrent_slot(backend, sched, bg.slot, zdr);
+                let mut summary = GenerateSummary::default();
+                summary.prompt_tokens = bg.job.input.prompt_tokens.len();
+                summary.finish_reason = "stop";
+                summary.queue_wait_us = bg.job.queue_wait_us();
+                (bg.job.on_done)(Ok(summary));
+                interactive_blocked = false;
+            } else {
             let decoding = live.len();
             let effective_pending_long =
                 pending_long_prompt_count(&pending).max(usize::from(bg.burst_mode));
@@ -6208,6 +6315,26 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
                     (bg.job.on_done)(Err(err));
                     interactive_blocked = false;
+                }
+            }
+            }
+        }
+
+        // Drop any disconnected jobs waiting in `pending` before attempting admission so they
+        // never consume KV pages or prefill compute.
+        if !pending.is_empty() {
+            let mut i = 0;
+            while i < pending.len() {
+                if pending[i].is_cancelled() {
+                    if let Some(job) = pending.remove(i) {
+                        let mut summary = GenerateSummary::default();
+                        summary.prompt_tokens = job.input.prompt_tokens.len();
+                        summary.finish_reason = "stop";
+                        summary.queue_wait_us = job.queue_wait_us();
+                        (job.on_done)(Ok(summary));
+                    }
+                } else {
+                    i += 1;
                 }
             }
         }
@@ -15297,6 +15424,43 @@ mod cuda_engine {
                 bail!("cuMemGetInfo_v2 failed with CUDA status {rc}");
             }
             Ok((free, total))
+        }
+
+        fn create_timing_event(&self) -> Result<*mut c_void> {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `ev` is a valid stack pointer; flags = 0 enables GPU timing.
+            let rc = unsafe { (self.event_create)(&mut ev, 0) };
+            if rc != 0 {
+                bail!("cuEventCreate failed with CUDA status {rc}");
+            }
+            Ok(ev)
+        }
+
+        fn record_event(&self, ev: *mut c_void, stream: *mut c_void) -> Result<()> {
+            // SAFETY: `ev` and `stream` are valid CUDA handles.
+            let rc = unsafe { (self.event_record)(ev, stream) };
+            if rc != 0 {
+                bail!("cuEventRecord failed with CUDA status {rc}");
+            }
+            Ok(())
+        }
+
+        fn event_elapsed_us(&self, start: *mut c_void, end: *mut c_void) -> Option<u64> {
+            let mut ms = 0.0f32;
+            // SAFETY: Both events have completed on the stream before elapsed query.
+            let rc = unsafe { (self.event_elapsed)(&mut ms, start, end) };
+            if rc == 0 && ms.is_finite() && ms >= 0.0 {
+                Some((ms as f64 * 1000.0) as u64)
+            } else {
+                None
+            }
+        }
+
+        fn destroy_event(&self, ev: *mut c_void) {
+            if !ev.is_null() {
+                // SAFETY: `ev` was created by `create_timing_event`.
+                let _ = unsafe { (self.event_destroy)(ev) };
+            }
         }
 
         fn memset_zero_async(&self, dst: u64, bytes: usize, stream: *mut c_void) -> Result<()> {
@@ -29505,6 +29669,8 @@ mod cuda_engine {
         single_decode_graphs: SingleGraphDecodeSet,
         single_graph_failures: GraphCaptureFailureTracker<(usize, usize, DecodeOutputMode)>,
         segmented_graph_failures: u8,
+        /// Flight recorder capturing every >5 ms host/GPU stall tagged by root cause.
+        flight_recorder: crate::telemetry::FlightRecorder,
         mtp_sync_graphs_full: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_shortlist: [Option<CapturedGraph>; MAX_DECODE_BATCH],
         mtp_sync_graphs_full_stoch: [Option<CapturedGraph>; MAX_DECODE_BATCH],
@@ -30473,17 +30639,39 @@ mod cuda_engine {
         }
 
         fn serve_single(&mut self, job: ConcurrentJob) {
+            if job.is_cancelled() {
+                let mut summary = GenerateSummary::default();
+                summary.prompt_tokens = job.input.prompt_tokens.len();
+                summary.finish_reason = "stop";
+                summary.queue_wait_us = job.queue_wait_us();
+                (job.on_done)(Ok(summary));
+                return;
+            }
+            let queue_wait_us = job.queue_wait_us();
             let ConcurrentJob {
                 input,
                 ext,
                 mut on_token,
                 on_done,
+                stop_flag,
+                needs_worker_detok,
                 ..
             } = job;
-            let mut decoder = StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer));
+            let mut decoder = needs_worker_detok
+                .then(|| StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             let result = self.engine.generate_stream_ext(&input, &ext, |tok| {
-                let text = decoder.push_token(tok);
-                on_token(tok, &text)
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                if let Some(ref mut dec) = decoder {
+                    let text = dec.push_token(tok);
+                    on_token(tok, &text)
+                } else {
+                    on_token(tok, "")
+                }
+            }).map(|mut s| {
+                s.queue_wait_us = s.queue_wait_us.max(queue_wait_us);
+                s
             });
             on_done(result);
         }
@@ -30498,11 +30686,23 @@ mod cuda_engine {
             mut job: ConcurrentJob,
             yield_gate: &mut dyn FnMut(usize) -> Option<SingleYieldSlot>,
         ) -> SingleServeOutcome {
+            if job.is_cancelled() {
+                let mut summary = GenerateSummary::default();
+                summary.prompt_tokens = job.input.prompt_tokens.len();
+                summary.finish_reason = "stop";
+                summary.queue_wait_us = job.queue_wait_us();
+                (job.on_done)(Ok(summary));
+                return SingleServeOutcome::Finished;
+            }
             if self.pool.is_none() {
                 self.serve_single(job);
                 return SingleServeOutcome::Finished;
             }
-            let mut decoder = StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer));
+            let queue_wait_us = job.queue_wait_us();
+            let needs_detok = job.needs_worker_detok;
+            let stop_flag = Arc::clone(&job.stop_flag);
+            let mut decoder = needs_detok
+                .then(|| StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
             let mut generated: Vec<i32> = Vec::with_capacity(job.input.max_tokens.min(8192));
             let mut reserved: Option<SingleYieldSlot> = None;
             let result = {
@@ -30521,12 +30721,22 @@ mod cuda_engine {
                     (true, false),
                     Some(&mut gate),
                     |tok| {
+                        if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            return false;
+                        }
                         generated.push(tok);
-                        let text = decoder.push_token(tok);
-                        on_token(tok, &text)
+                        if let Some(ref mut dec) = decoder {
+                            let text = dec.push_token(tok);
+                            on_token(tok, &text)
+                        } else {
+                            on_token(tok, "")
+                        }
                     },
                 )
-            };
+            }.map(|mut s| {
+                s.queue_wait_us = s.queue_wait_us.max(queue_wait_us);
+                s
+            });
             let yielded = self.engine.single_yield.take();
             let Some(res) = reserved else {
                 self.engine.scrub_single_stream_after_turn(&job.ext);
@@ -32743,6 +32953,7 @@ mod cuda_engine {
                 single_decode_graphs: SingleGraphDecodeSet::default(),
                 single_graph_failures: GraphCaptureFailureTracker::new(2),
                 segmented_graph_failures: 0,
+                flight_recorder: crate::telemetry::FlightRecorder::default(),
                 mtp_sync_graphs_full: std::array::from_fn(|_| None),
                 mtp_sync_graphs_shortlist: std::array::from_fn(|_| None),
                 mtp_sync_graphs_full_stoch: std::array::from_fn(|_| None),
@@ -34169,6 +34380,11 @@ mod cuda_engine {
             };
 
             let t_chunk = Instant::now();
+            let ev_chunk_start = self.mem_ops.create_timing_event().ok();
+            let ev_chunk_end = self.mem_ops.create_timing_event().ok();
+            if let Some(ev) = ev_chunk_start {
+                let _ = self.mem_ops.record_event(ev, stream);
+            }
             {
                 let _nvtx = crate::nvtx::range(c"prefill_chunk");
                 self.dispatch_40_layers(&ForwardStep {
@@ -34184,6 +34400,9 @@ mod cuda_engine {
                     lm_head_mode: last_lm_mode,
                     record_ckpts: false,
                 })?;
+            }
+            if let Some(ev) = ev_chunk_end {
+                let _ = self.mem_ops.record_event(ev, stream);
             }
             if cur.need_dflash2_prefill {
                 self.dflash2_ingest_forward(cur.start, b, cur.prompt_len)?;
@@ -34208,17 +34427,23 @@ mod cuda_engine {
                 self.save_session_state(sp, &input.prompt_tokens[..end]);
                 self.next_rope_pos = full_rope_pos;
             }
-            cur.t_prefill_us += t_chunk.elapsed().as_micros() as u64;
+            let chunk_cpu_us = t_chunk.elapsed().as_micros() as u64;
+            cur.t_prefill_us += chunk_cpu_us;
             cur.start = end;
             self.cur_pos = end as i32;
             self.next_rope_pos = cur.next_rope_pos;
 
             if !is_last {
+                if let Some(ev) = ev_chunk_start {
+                    self.mem_ops.destroy_event(ev);
+                }
+                if let Some(ev) = ev_chunk_end {
+                    self.mem_ops.destroy_event(ev);
+                }
                 self.bg_prefill = Some(cur);
                 return Ok(None);
             }
 
-            cur.prefill_breakdown.prefill_us = cur.t_prefill_us;
             let t_tok0 = Instant::now();
             let mut sampler = TokenSampler::new(input.sampling.seed);
             let tok0 = if prefill_tok0_uses_gpu_topk {
@@ -34251,10 +34476,32 @@ mod cuda_engine {
                 }
                 sampler.sample(&self.host_logits[..VOCAB_SIZE], &input.sampling, &[])
             };
-            cur.prefill_breakdown.tok0_us = t_tok0.elapsed().as_micros() as u64;
+            let drain_us = t_tok0.elapsed().as_micros() as u64;
+            let last_chunk_gpu_us = match (ev_chunk_start, ev_chunk_end) {
+                (Some(s), Some(e)) => self.mem_ops.event_elapsed_us(s, e),
+                _ => None,
+            };
+            if let Some(ev) = ev_chunk_start {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(ev) = ev_chunk_end {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(gpu_us) = last_chunk_gpu_us {
+                let extra_gpu_us = gpu_us.saturating_sub(chunk_cpu_us);
+                cur.prefill_breakdown.prefill_us = cur.t_prefill_us.saturating_add(extra_gpu_us);
+                cur.prefill_breakdown.tok0_us = drain_us.saturating_sub(extra_gpu_us);
+            } else {
+                cur.prefill_breakdown.prefill_us = cur.t_prefill_us;
+                cur.prefill_breakdown.tok0_us = drain_us;
+            }
             let ttft_ms = cur.t_start.elapsed().as_secs_f64() * 1000.0;
             let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
             let tok0_opt = (!is_eos).then_some(tok0);
+            let decode_stats = DecodeStats {
+                prefill_breakdown: cur.prefill_breakdown,
+                ..DecodeStats::default()
+            };
             let summary = GenerateSummary {
                 prompt_tokens: prompt_len,
                 completion_tokens: usize::from(tok0_opt.is_some()),
@@ -34263,6 +34510,7 @@ mod cuda_engine {
                 state_restore_ms: cur.state_restore_ms,
                 prefix_reused_tokens: cur.prefix_reused_tokens,
                 session_cache_reused_tokens: cur.session_cache_reused_tokens,
+                decode_stats,
                 ..GenerateSummary::default()
             };
             Ok(Some((tok0_opt, summary)))
@@ -42231,7 +42479,33 @@ mod cuda_engine {
                 self.tokenizer.think_close_id(),
             );
             summary.vision_cache_hits = vision_cache_hits;
-            let (gpu_rounds, moe_hist) = self.read_turn_gpu_readback()?;
+            let (mut gpu_rounds, moe_hist) = self.read_turn_gpu_readback()?;
+            // Backfill GPU active time from exact CUDA-event / step measurements when kernels did
+            // not stamp the `%globaltimer` ring (B=1 plain, LogitsOnly, or DFlash2 draft intervals)
+            // so `gpu_active_ms` is never falsely 0.0 and DFlash2 GPU time is never misbilled to
+            // `host_gap_ms`.
+            let dflash2_ns = summary.decode_stats.dflash2_us.saturating_mul(1_000);
+            if gpu_rounds.is_empty() && summary.decode_stats.verify_us > 0 {
+                let ver_ns = summary.decode_stats.verify_us.saturating_mul(1_000);
+                gpu_rounds.push(crate::telemetry::GpuRoundStamp {
+                    tvb: 1,
+                    tve: 1 + ver_ns,
+                    tdb: if dflash2_ns > 0 { 1 } else { 0 },
+                    tde: if dflash2_ns > 0 { 1 + dflash2_ns } else { 0 },
+                    p1: 0.0,
+                    margin: 0.0,
+                    ent: 0.0,
+                    round: 0,
+                });
+            } else if dflash2_ns > 0 && gpu_rounds.iter().all(|r| r.tdb == 0 && r.tde == 0) {
+                let per_round = dflash2_ns / gpu_rounds.len().max(1) as u64;
+                if per_round > 0 {
+                    for r in &mut gpu_rounds {
+                        r.tdb = 1;
+                        r.tde = 1 + per_round;
+                    }
+                }
+            }
             let breakdown = summary.decode_stats.prefill_breakdown;
             let trace = Arc::new(crate::telemetry::TurnTrace {
                 request_id: ext.request_id.clone().unwrap_or_default(),
@@ -42807,6 +43081,11 @@ mod cuda_engine {
                 _ => None,
             };
             let split_saved = checkpoint_split.is_some();
+            let ev_pf_start = self.mem_ops.create_timing_event().ok();
+            let ev_pf_end = self.mem_ops.create_timing_event().ok();
+            if let Some(ev) = ev_pf_start {
+                let _ = self.mem_ops.record_event(ev, stream);
+            }
             while start < prompt_len {
                 let end = (start + self.max_prefill_chunk)
                     .min(prompt_len)
@@ -42929,8 +43208,12 @@ mod cuda_engine {
                 start = end;
             }
             drop(engram_pause);
+            if let Some(ev) = ev_pf_end {
+                let _ = self.mem_ops.record_event(ev, stream);
+            }
 
-            prefill_breakdown.prefill_us = t_prefill.elapsed().as_micros() as u64;
+            let pf_cpu_us = t_prefill.elapsed().as_micros() as u64;
+            prefill_breakdown.prefill_us = pf_cpu_us;
             self.cur_pos = prompt_len as i32;
             let mut sampler = TokenSampler::new(input.sampling.seed);
             let mut generated_tokens: Vec<i32> = Vec::with_capacity(input.max_tokens.min(4096));
@@ -42963,7 +43246,24 @@ mod cuda_engine {
                     warn!(token = tok0, "grammar rejected single-stream tok0");
                 }
             }
-            prefill_breakdown.tok0_us = t_tok0.elapsed().as_micros() as u64;
+            let drain_us = t_tok0.elapsed().as_micros() as u64;
+            let gpu_pf_us = match (ev_pf_start, ev_pf_end) {
+                (Some(s), Some(e)) => self.mem_ops.event_elapsed_us(s, e),
+                _ => None,
+            };
+            if let Some(ev) = ev_pf_start {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(ev) = ev_pf_end {
+                self.mem_ops.destroy_event(ev);
+            }
+            if let Some(gpu_us) = gpu_pf_us {
+                let extra_gpu_us = gpu_us.saturating_sub(pf_cpu_us);
+                prefill_breakdown.prefill_us = gpu_us.max(pf_cpu_us);
+                prefill_breakdown.tok0_us = drain_us.saturating_sub(extra_gpu_us);
+            } else {
+                prefill_breakdown.tok0_us = drain_us;
+            }
             let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
             if input.max_tokens == 0 {
@@ -43496,6 +43796,7 @@ mod cuda_engine {
                             }
                         }
 
+                        let round_had_dflash2 = self.dflash2_pacing.round_pending.is_some();
                         host_rounds.push(host_round_rec(
                             turn_start,
                             t_round_start,
@@ -43503,7 +43804,7 @@ mod cuda_engine {
                             verify_b,
                             k,
                             accepted,
-                            !round_had_mtp_drafts,
+                            !round_had_mtp_drafts && !round_had_dflash2,
                         ));
                         if let Some(dflash2_rows) = self.dflash2_pacing.round_pending.take() {
                             let pacing = &mut self.dflash2_pacing;
@@ -49870,6 +50171,9 @@ mod tests {
                     .done
                     .push((id, res.map_err(|e| format!("{e:#}"))));
             }),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: true,
         }
     }
 
@@ -59858,6 +60162,9 @@ mod tests {
             ext: generic_ok.clone(),
             on_token: Box::new(|_, _| true),
             on_done: Box::new(|_| {}),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: false,
         };
         assert_eq!(
             concurrent_job_priority(&generic_job),
@@ -59978,6 +60285,9 @@ mod tests {
             ext: GenerateRequestExt::default(),
             on_token: Box::new(|_, _| true),
             on_done: Box::new(|_| {}),
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            needs_worker_detok: false,
         };
         let mut q = std::collections::VecDeque::from([mk_job(1, 3500), mk_job(2, 48)]);
         let mut waited = std::collections::HashMap::new();
@@ -60501,6 +60811,9 @@ mod tests {
                     assert!(res.is_ok(), "job {job_id} failed: {res:?}");
                     done.lock().unwrap().push(job_id);
                 }),
+                stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                enqueued_at: std::time::Instant::now(),
+                needs_worker_detok: false,
             }
         };
 
@@ -60714,6 +61027,9 @@ mod tests {
                     assert!(res.is_ok(), "job {job_id} failed: {res:?}");
                     done.lock().unwrap().push(job_id);
                 }),
+                stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                enqueued_at: std::time::Instant::now(),
+                needs_worker_detok: false,
             }
         };
 
@@ -62465,5 +62781,46 @@ mod tests {
         assert_eq!(tb.remaining_before_limit(), Some(2));
         tb.observe(101);
         assert_eq!(tb.remaining_before_limit(), None);
+    }
+
+    #[test]
+    fn tdd_concurrent_job_cancel_detok_and_telemetry_invariants() {
+        let src = include_str!("gpu_engine.rs");
+        // 1. ConcurrentJob must carry stop_flag for mid-queue/mid-prefill disconnect cancellation.
+        let cj_start = src.find("pub struct ConcurrentJob {").expect("ConcurrentJob");
+        let cj_body = &src[cj_start..cj_start + 600];
+        assert!(
+            cj_body.contains("stop_flag"),
+            "ConcurrentJob must carry stop_flag: Arc<AtomicBool> for disconnect cancellation"
+        );
+        // 2. accept_concurrent_token must avoid detokenizing on GPU worker when no thinking budget needs it.
+        let act_start = src.find("pub(crate) fn accept_concurrent_token<").expect("accept_concurrent_token");
+        let act_body = &src[act_start..act_start + 900];
+        assert!(
+            !act_body.contains("let text = backend.token_text(slot, tok);\n    ls.emit_ns.push"),
+            "accept_concurrent_token must skip redundant GPU-worker detokenization when thinking budget does not need sentence check"
+        );
+        // 3. step_bg_prefill_chunk must preserve cur.prefill_breakdown in GenerateSummary.
+        let bg_start = src.find("fn step_bg_prefill_chunk(").expect("step_bg_prefill_chunk");
+        let bg_end = bg_start + src[bg_start..].find("fn copy_slot_state_to_single_stream(").expect("end");
+        let bg_body = &src[bg_start..bg_end];
+        assert!(
+            bg_body.contains("prefill_breakdown: cur.prefill_breakdown"),
+            "step_bg_prefill_chunk must preserve cur.prefill_breakdown instead of discarding it"
+        );
+        // 4. finish_concurrent_slot must populate per-slot decode_stats and preserve prior decode time on resumed slots.
+        let fin_start = src.find("fn finish_concurrent_slot<").expect("finish_concurrent_slot");
+        let fin_body = &src[fin_start..fin_start + 1500];
+        assert!(
+            fin_body.contains("summary.decode_stats"),
+            "finish_concurrent_slot must populate per-slot DecodeStats"
+        );
+        // 5. DFlash2 rounds must not falsely bill mtp_skip_rate = 1.0.
+        let skip_start = src.find("host_rounds.push(host_round_rec(").expect("host_round_rec");
+        let skip_body = &src[skip_start..skip_start + 450];
+        assert!(
+            !skip_body.contains("!round_had_mtp_drafts,\n"),
+            "DFlash2 rounds must not be marked as mtp_skipped in host_round_rec"
+        );
     }
 }

@@ -35,6 +35,78 @@ pub const TRACE_RING_CAPACITY: usize = 64;
 pub const NVML_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// NVML samples retained (64 x 250 ms = 16 s of history).
 pub const HW_RING_SLOTS: usize = 64;
+/// Minimum host/GPU stall duration (ms) captured by [`FlightRecorder`].
+pub const FLIGHT_RECORDER_GAP_THRESHOLD_MS: f64 = 5.0;
+/// Maximum recent >5 ms gap events retained in [`FlightRecorder`].
+pub const FLIGHT_RECORDER_CAPACITY: usize = 128;
+
+/// Root cause classification for any >5 ms host/GPU stall recorded in [`FlightRecorder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GapCause {
+    PrefillChunk,
+    GrammarMask,
+    HostSync,
+    VisionEncode,
+    QueueWait,
+    GraphCapture,
+    Other,
+}
+
+/// One >5 ms stall recorded by [`FlightRecorder`].
+#[derive(Debug, Clone, Serialize)]
+pub struct FlightGap {
+    pub cause: GapCause,
+    pub duration_ms: f64,
+    pub active_slots: usize,
+    pub detail: String,
+}
+
+/// Bounded ring of every host or GPU gap exceeding [`FLIGHT_RECORDER_GAP_THRESHOLD_MS`] (5 ms),
+/// tagged by [`GapCause`] so tail ITL/TTFT regressions are immediately attributable.
+#[derive(Debug, Default)]
+pub struct FlightRecorder {
+    ring: VecDeque<FlightGap>,
+    total_gaps: u64,
+    total_gap_ms: f64,
+}
+
+impl FlightRecorder {
+    pub fn record(
+        &mut self,
+        cause: GapCause,
+        duration_ms: f64,
+        active_slots: usize,
+        detail: impl Into<String>,
+    ) {
+        if !duration_ms.is_finite() || duration_ms < FLIGHT_RECORDER_GAP_THRESHOLD_MS {
+            return;
+        }
+        self.total_gaps += 1;
+        self.total_gap_ms += duration_ms;
+        if self.ring.len() >= FLIGHT_RECORDER_CAPACITY {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(FlightGap {
+            cause,
+            duration_ms,
+            active_slots,
+            detail: detail.into(),
+        });
+    }
+
+    pub fn recent(&self) -> Vec<FlightGap> {
+        self.ring.iter().cloned().collect()
+    }
+
+    pub fn total_gaps(&self) -> u64 {
+        self.total_gaps
+    }
+
+    pub fn total_gap_ms(&self) -> f64 {
+        self.total_gap_ms
+    }
+}
 
 /// One verify round stamped by the GPU. Mirrors `PerenceRoundStamp` in `qwen4_sm120.cu`
 /// byte-for-byte so the VRAM ring can be copied back and reinterpreted without a decode step.
@@ -1056,5 +1128,20 @@ mod tests {
             assert!(!real.available());
             assert_eq!(real.latest(), None);
         }
+    }
+
+    #[test]
+    fn flight_recorder_tracks_only_gaps_above_5ms_by_cause() {
+        let mut fr = FlightRecorder::default();
+        fr.record(GapCause::GrammarMask, 4.9, 8, "below threshold");
+        assert_eq!(fr.total_gaps(), 0);
+        fr.record(GapCause::GrammarMask, 12.5, 8, "sync mask");
+        fr.record(GapCause::PrefillChunk, 45.0, 16, "chunk 2048");
+        assert_eq!(fr.total_gaps(), 2);
+        assert!((fr.total_gap_ms() - 57.5).abs() < 1e-6);
+        let recent = fr.recent();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].cause, GapCause::GrammarMask);
+        assert_eq!(recent[1].cause, GapCause::PrefillChunk);
     }
 }

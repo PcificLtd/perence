@@ -38175,8 +38175,10 @@ mod cuda_engine {
                     ingest_ms,
                 ],
             );
-            let round_ms = t_round_total.elapsed().as_secs_f32() * 1000.0;
-            self.ecu_timers.record_verify_round_k(c, k, round_ms);
+            if !row_modes.iter().any(|&m| m == PerSlotMode::HostPenaltyAnchor) {
+                let round_ms = t_round_total.elapsed().as_secs_f32() * 1000.0;
+                self.ecu_timers.record_verify_round_k(c, k, round_ms);
+            }
             self.ecu_telemetry.record_concurrent_step(true, 0, k);
             Ok(accepted)
         }

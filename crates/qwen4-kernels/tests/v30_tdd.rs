@@ -532,6 +532,49 @@ fn v30_two_slab_tiles_and_lmhead_warp_rows_cover_every_token_once() {
 }
 
 #[test]
+fn v30_lmhead_b16_reads_and_writes_only_live_rows_at_b_9_to_15() {
+    // The concurrent plain step sweeps `B = 9..=15` rows (not a multiple of 16) in one launch.
+    let src = kernel_source(CUH);
+    let helper = squash(&strip_comments(&src[src.find("void nvfp4_tc_accum_b16_v30_sm120(").expect("helper")..]));
+    let helper = &helper[..helper.find("constintn_chunks").expect("activation setup")];
+    assert!(helper.contains("constbooltok0=g<B;constbooltok1=g+8<B;"));
+    assert!(helper.contains("const__half*xg0=X+(size_t)(tok0?g:0)*(size_t)x_stride+o2;"));
+    assert!(helper.contains("const__half*xg1=X+(size_t)(tok1?g+8:0)*(size_t)x_stride+o2;"));
+    let k = squash(&find_kernel(&src, "lmhead_nvfp4_topk_b16_v30_sm120").body);
+    assert!(k.contains("if(B<1||B>V30_MAX_B||N<=0||top_k<=0)return;"));
+    assert!(k.contains("nvfp4_tc_accum_b16_v30_sm120(st,X_fp16,K,K,B,warp_id,lane,acc0,acc1);"));
+    assert_eq!(k.matches("constintb=warp_id+4*q;if(b<B)").count(), 2, "Top-K update and write");
+
+    let (grid, top_k) = (564usize, 32usize);
+    for b in 9..=15usize {
+        // Activation reads: lane group g reads token g (slab 0) and g + 8 (slab 1), padded
+        // tokens read row 0, so every load stays inside the `[B, K]` FP16 rows.
+        for g in 0..8usize {
+            let t0 = if g < b { g } else { 0 };
+            let t1 = if g + 8 < b { g + 8 } else { 0 };
+            assert!(t0 < b && t1 < b, "B={b} g={g}");
+        }
+        // Partial writes: `[B, gridDim.x, top_k]`, live rows only, each once per block.
+        let mut written = vec![0u32; b * grid * top_k];
+        for blk in [0usize, grid - 1] {
+            for w in 0..4usize {
+                for q in 0..4usize {
+                    let row = w + 4 * q;
+                    if row < b {
+                        for r in 0..top_k {
+                            written[(row * grid + blk) * top_k + r] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(written.iter().all(|&n| n <= 1), "B={b}: no slot written twice");
+        let per_block = written.iter().filter(|&&n| n == 1).count();
+        assert_eq!(per_block, 2 * b * top_k, "B={b}: every live row written by both sampled blocks");
+    }
+}
+
+#[test]
 fn v30_gdn_2warp_ctas_cover_all_value_columns_once() {
     let mut seen = [0u32; 128];
     for by in 0..8usize {

@@ -4356,9 +4356,22 @@ pub fn sample_full_logits_row(
     sampler.sample(logits, params, generated)
 }
 
-/// Readback of the GPU-reduced concurrent `lm_head`: `[8, 32]` i32 ids + `[8, 32]` f32 probs per
-/// <= 8-row chunk (2 KiB instead of the 1 MiB of raw `[8, 510, 32]` partials).
-pub const CONCURRENT_TOPK_READBACK_BYTES: usize = MAX_DECODE_BATCH * 32 * 8;
+/// Rows one fused FP16-activation `lm_head` top-32 sweep covers in a concurrent plain step:
+/// `lmhead_nvfp4_topk_b16_v30_sm120` feeds each decoded weight fragment to two 8-row slabs.
+pub const CONCURRENT_FUSED_LMHEAD_ROWS: usize = 16;
+
+/// `(first_row, rows)` fused `lm_head` top-32 sweeps of a `c`-row concurrent plain step. With the
+/// 16-row kernel (`wide`) every sweep covers up to [`CONCURRENT_FUSED_LMHEAD_ROWS`] rows, so
+/// `C = 9..=16` reads the 286 MB vocabulary head once instead of twice (and `C = 32` twice instead
+/// of four times); without it the 8-row kernels sweep [`MAX_DECODE_BATCH`] rows each.
+pub fn concurrent_fused_lmhead_chunks(c: usize, wide: bool) -> Vec<(usize, usize)> {
+    let width = if wide { CONCURRENT_FUSED_LMHEAD_ROWS } else { MAX_DECODE_BATCH };
+    (0..c).step_by(width).map(|r0| (r0, (c - r0).min(width))).collect()
+}
+
+/// Readback of the GPU-reduced concurrent `lm_head`: `[16, 32]` i32 ids + `[16, 32]` f32 probs per
+/// <= 16-row sweep (4 KiB instead of the 2 MiB of raw `[16, 510, 32]` partials).
+pub const CONCURRENT_TOPK_READBACK_BYTES: usize = CONCURRENT_FUSED_LMHEAD_ROWS * 32 * 8;
 
 /// Neutral params for the concurrent GPU top-k reduce (`T = 1`, no top-p / min-p, all 32
 /// candidates), so its probabilities are a plain softmax of the raw top-32 logits and every
@@ -12084,6 +12097,8 @@ pub const V30_GDN_RECUR_2WARP: usize = 8;
 pub const V30_MOE_GATE_UP_W4A4_M16: usize = 9;
 pub const V30_MOE_DOWN_W4A4_M16: usize = 10;
 pub const V30_LMHEAD_W4A4_TOPK32: usize = 11;
+/// `lmhead_nvfp4_topk_b16_v30_sm120`: the FP16-activation fused `lm_head` top-k at `B = 1..=16`.
+pub const V30_LMHEAD_TOPK_B16: usize = 7;
 /// The only launch shape `gdn_recur_2warp_v30_sm120` accepts: 256 CTAs (32 heads x 8 tiles of 16
 /// value columns) of 2 warps, enough to cover all 170 RTX 5090 SMs where V28's 128 CTAs left 42
 /// idle. Any other shape returns without writing.
@@ -13409,7 +13424,8 @@ mod cuda_engine {
         auto_system_prefix_tokens, can_run_concurrent_spec, concurrent_spec_ingest_rows,
         concurrent_spec_tap_runs, concurrent_spec_verify_positions, concurrent_spec_verify_tokens,
         flip_ssm_bank, ecu_slot_allow_spec, partition_concurrent_spec_slots,
-        sample_from_topk_candidates_masked,
+        sample_from_topk_candidates_masked, CONCURRENT_FUSED_LMHEAD_ROWS, concurrent_fused_lmhead_chunks,
+        V30_LMHEAD_TOPK_B16,
         select_adaptive_spec_k_for_hw, should_use_v31_moe_m64, spec_ssm_bank_ptrs, v31_profile_fields,
     };
     use super::{
@@ -17534,11 +17550,11 @@ mod cuda_engine {
         // V8-P4 device sampling control + Top-K buffers (100% CUDA Graph safe for T=0.0 & T=0.2!).
         d_sample_f32: DeviceBuffer, // [3] f32: [inv_temp, top_p, min_p]
         d_rng_u32: DeviceBuffer,    // [4] u32: [seed_lo, seed_hi, step, top_k_eff]
-        lmhead_partial_vals: DeviceBuffer, // [MAX_DECODE_BATCH * full_lmhead_partials * 32] f32
-        lmhead_partial_ids: DeviceBuffer, // [MAX_DECODE_BATCH * full_lmhead_partials * 32] i32
-        target_topk_ids: DeviceBuffer, // [MAX_DECODE_BATCH * 32] i32 (1 KiB)
-        target_topk_probs: DeviceBuffer, // [MAX_DECODE_BATCH * 32] f32 (1 KiB)
-        target_topk_lens: DeviceBuffer, // [MAX_DECODE_BATCH] i32 (32 B)
+        lmhead_partial_vals: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * 32] f32
+        lmhead_partial_ids: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * 32] i32
+        target_topk_ids: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * 32] i32 (2 KiB)
+        target_topk_probs: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS * 32] f32 (2 KiB)
+        target_topk_lens: DeviceBuffer, // [CONCURRENT_FUSED_LMHEAD_ROWS] i32 (64 B)
         draft_topk_ids: DeviceBuffer, // [MAX_VERIFY_DRAFTS * 32] i32 (896 B)
         draft_topk_probs: DeviceBuffer, // [MAX_VERIFY_DRAFTS * 32] f32 (896 B)
         draft_topk_lens: DeviceBuffer, // [MAX_VERIFY_DRAFTS] i32 (28 B)
@@ -17699,11 +17715,11 @@ mod cuda_engine {
                 d_mtp_sync_ctrl: f(DECODE_CTRL_BYTES / 4)?,
                 d_sample_f32: f(GPU_SAMPLE_F32_BYTES / 4)?,
                 d_rng_u32: f(GPU_RNG_U32_BYTES / 4)?,
-                lmhead_partial_vals: f(MAX_DECODE_BATCH * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
-                lmhead_partial_ids: f(MAX_DECODE_BATCH * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
-                target_topk_ids: f(MAX_DECODE_BATCH * LMHEAD_TOPK_MAX_K)?,
-                target_topk_probs: f(MAX_DECODE_BATCH * LMHEAD_TOPK_MAX_K)?,
-                target_topk_lens: f(MAX_DECODE_BATCH)?,
+                lmhead_partial_vals: f(CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
+                lmhead_partial_ids: f(CONCURRENT_FUSED_LMHEAD_ROWS * full_lmhead_partials * LMHEAD_TOPK_MAX_K)?,
+                target_topk_ids: f(CONCURRENT_FUSED_LMHEAD_ROWS * LMHEAD_TOPK_MAX_K)?,
+                target_topk_probs: f(CONCURRENT_FUSED_LMHEAD_ROWS * LMHEAD_TOPK_MAX_K)?,
+                target_topk_lens: f(CONCURRENT_FUSED_LMHEAD_ROWS)?,
                 draft_topk_ids: f(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K)?,
                 draft_topk_probs: f(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K)?,
                 draft_topk_lens: f(MAX_VERIFY_DRAFTS)?,
@@ -22836,8 +22852,18 @@ mod cuda_engine {
         ((partials as u32, gy, gz), block)
     }
 
+    /// `lmhead_nvfp4_topk_b16_v30_sm120` when it can score `lm_head`: the V18 tensor-core
+    /// `lm_head` top-k widened to two 8-row slabs, so `B = 9..=16` FP16 rows read every weight
+    /// byte once (slab 0 runs the exact V17 instruction sequence).
+    fn fused_lmhead_topk_b16<'a>(ctx: &DenseCtx<'a>, lm_head: &DenseWeight) -> Option<&'a CudaFunction> {
+        ctx.k.v30[V30_LMHEAD_TOPK_B16]
+            .as_ref()
+            .filter(|_| ctx.use_sm120 && matches!(lm_head, DenseWeight::Nvfp4 { k, .. } if *k % 64 == 0))
+    }
+
     /// V8-P4: Fused persistent NVFP4 `lm_head` + Stage-1 Top-K (`top_k = 1` greedy or `32`
-    /// stochastic) for `B = 1..=8`: stages `X_fp16` once in 32 KiB SMEM and writes ZERO 4-8 MB logits!
+    /// stochastic) for `B = 1..=8`, and `B = 9..=16` in one sweep through
+    /// [`fused_lmhead_topk_b16`]: stages `X_fp16` once in SMEM and writes ZERO 4-8 MB logits!
     fn dispatch_fused_lmhead_topk(
         ctx: &DenseCtx<'_>,
         lm_head: &DenseWeight,
@@ -22847,9 +22873,17 @@ mod cuda_engine {
         top_k: i32,
     ) -> Result<bool> {
         let (x_f32, x_fp16_opt) = x_f32_and_fp16;
-        if !ctx.use_sm120 || !(1..=MAX_DECODE_BATCH as i32).contains(&b) {
+        if !ctx.use_sm120 || !(1..=CONCURRENT_FUSED_LMHEAD_ROWS as i32).contains(&b) {
             return Ok(false);
         }
+        let b16_topk_fn = if b > MAX_DECODE_BATCH as i32 {
+            let Some(b16) = fused_lmhead_topk_b16(ctx, lm_head) else {
+                return Ok(false);
+            };
+            Some(b16)
+        } else {
+            None
+        };
         let v18_topk_fn = ctx.k.gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120.as_ref().filter(|_| {
             matches!(lm_head, DenseWeight::Nvfp4 { k: kd, .. }
                 if should_use_v18_lmhead_topk(ctx.v18_lmhead_tc, ctx.use_sm120, b, ctx.v17_tc_min_b, *kd, true))
@@ -22858,7 +22892,9 @@ mod cuda_engine {
             should_use_v19_lmhead_fast(ctx.v19, ctx.use_sm120, b, top_k, v18_topk_fn.is_some(), true)
         });
         let partials = ctx.sm_grid.full_lmhead_partials;
-        let (topk_fn_opt, (topk_grid, topk_block)) = if let Some(v18) = v18_topk_fn {
+        let (topk_fn_opt, (topk_grid, topk_block)) = if let Some(b16) = b16_topk_fn {
+            (Some(b16), with_grid_x(v18_lmhead_topk_launch(), partials))
+        } else if let Some(v18) = v18_topk_fn {
             (Some(v18), with_grid_x(v18_lmhead_topk_launch(), partials))
         } else if let Some(v19) = v19_topk_fn {
             (Some(v19), with_grid_x(v19_lmhead_topk_fast_launch(), partials))
@@ -22915,8 +22951,10 @@ mod cuda_engine {
         let mut p_pvals = s.lmhead_partial_vals.device_ptr();
         let mut p_pids = s.lmhead_partial_ids.device_ptr();
         // SAFETY: Kernel arguments match `gemv_nvfp4_lmhead_topk_batched_sm120` and its V18
-        // tensor-core / V19 fast variants (10 args); all write `ctx.sm_grid.full_lmhead_partials`
-        // partials per row.
+        // tensor-core / V19 fast / V30 16-row variants (10 args); all write
+        // `ctx.sm_grid.full_lmhead_partials` partials per row into `lmhead_partial_*`, which hold
+        // `CONCURRENT_FUSED_LMHEAD_ROWS >= b` rows, from `[b, K]` FP16 rows (`x_bf16_tmp` holds
+        // `max_b >= 8` rows of 8,192 halves, so 16 rows of `K = 2048`).
         unsafe {
             let mut args: [*mut c_void; 10] = [
                 (&mut wp as *mut u64).cast(),
@@ -28130,7 +28168,7 @@ mod cuda_engine {
         /// `[64]` u64 per-row Layer-1 PLE conv pointers for the V14.1 multi-slot PLE kernel
         /// (uploaded each step, <= 512 bytes; captured graphs read it at a fixed address).
         ple_conv_ptrs: DeviceBuffer,
-        /// Pinned readback of the GPU-reduced `lm_head`: `[8, 32]` ids, `[8, 32]` probs, `[8]` lens.
+        /// Pinned readback of the GPU-reduced `lm_head`: `[16, 32]` ids, `[16, 32]` probs, `[16]` lens.
         topk_readback: PinnedHostBuffer,
         /// Pinned per-step control staging: `[0..256)` toks, `[256..512)` pos, `[512..768)` lens,
         /// `[768..1024)` base_lens, `[1024..1536)` ple_conv_ptrs (1,536 bytes total).
@@ -28490,7 +28528,7 @@ mod cuda_engine {
                 graph_failed: HashSet::new(),
                 ple_conv_ptrs: backend.alloc_device_bytes(CONCURRENT_PLE_PTR_TABLE_BYTES)?,
                 topk_readback: backend
-                    .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES + MAX_DECODE_BATCH * 4)
+                    .alloc_pinned_host_bytes(CONCURRENT_TOPK_READBACK_BYTES + CONCURRENT_FUSED_LMHEAD_ROWS * 4)
                     .context("alloc pinned concurrent top-k readback")?,
                 step_ctrl_pinned: backend
                     .alloc_pinned_host_bytes(
@@ -34497,7 +34535,7 @@ mod cuda_engine {
                 self.ingest_concurrent_ring_rows(pool, rows)?;
             }
 
-            // 6. Fused NVFP4 lm_head top-32 per <= 8-row chunk (eager: the chunks reuse one
+            // 6. Fused NVFP4 lm_head top-32 per <= 16-row sweep (eager: the sweeps reuse one
             // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
             // (2 KiB pinned readback instead of 1 MiB pageable), then sampled per slot on the host.
             // Rows with active history penalties skip the top-32 and sample from full logits (6c).
@@ -34598,8 +34636,9 @@ mod cuda_engine {
         }
 
         /// Samples every row of a concurrent plain step not in `skip_rows` from the fused NVFP4
-        /// `lm_head` top-32 of its `<= 8`-row chunk, GPU-reduced to a 2 KiB pinned readback when
-        /// the reduce kernel is loaded, raw partials merged on the host otherwise.
+        /// `lm_head` top-32 of its sweep ([`concurrent_fused_lmhead_chunks`]: up to 16 rows per
+        /// vocabulary sweep), GPU-reduced to a pinned readback when the reduce kernel is loaded,
+        /// raw partials merged on the host otherwise.
         fn sample_concurrent_rows_fused_top32(
             &mut self,
             pool: &mut ConcurrentGpuPool,
@@ -34618,8 +34657,8 @@ mod cuda_engine {
             let ctx = self.dense_ctx();
             let x_f32 = self.scratch.x_in.device_ptr();
             let partials = ctx.sm_grid.full_lmhead_partials as usize * LMHEAD_TOPK_MAX_K;
-            for r0 in (0..c).step_by(MAX_DECODE_BATCH) {
-                let n = (c - r0).min(MAX_DECODE_BATCH);
+            let wide = fused_lmhead_topk_b16(&ctx, &self.lm_head).is_some();
+            for (r0, n) in concurrent_fused_lmhead_chunks(c, wide) {
                 if (r0..r0 + n).all(|r| skip_rows.contains(&r)) {
                     continue;
                 }
@@ -34636,7 +34675,7 @@ mod cuda_engine {
                 }
                 if gpu_reduce {
                     const K: usize = LMHEAD_TOPK_MAX_K;
-                    const PROBS_OFF: usize = MAX_DECODE_BATCH * K * 4;
+                    const PROBS_OFF: usize = CONCURRENT_FUSED_LMHEAD_ROWS * K * 4;
                     const LENS_OFF: usize = 2 * PROBS_OFF;
                     dispatch_topk_softmax_filter_reduce(
                         &ctx,
@@ -48562,7 +48601,7 @@ mod tests {
         let (f, u) = pack_gpu_sample_ctrl(&concurrent_topk_reduce_sampling(), 0, 0);
         assert_eq!(f, [1.0, 1.0, 0.0]);
         assert_eq!(u[3], 32);
-        assert_eq!(CONCURRENT_TOPK_READBACK_BYTES, MAX_DECODE_BATCH * 32 * 8);
+        assert_eq!(CONCURRENT_TOPK_READBACK_BYTES, CONCURRENT_FUSED_LMHEAD_ROWS * 32 * 8);
     }
 
     #[test]
@@ -53481,6 +53520,42 @@ mod tests {
         assert_eq!(cache.len(), CONCURRENT_SPEC_GRAPH_CACHE_MAX);
         assert_eq!(cache.get(key), Some(&7), "hot key survives");
         assert_eq!(cache.get(concurrent_spec_graph_key(2, 12, false, false, 1)), None, "LRU evicted");
+    }
+
+    #[test]
+    fn area2_unmasked_head_sweeps_once() {
+        let widths = |c, wide| -> Vec<usize> {
+            concurrent_fused_lmhead_chunks(c, wide).iter().map(|&(_, n)| n).collect()
+        };
+        for c in 9..=15 {
+            assert_eq!(widths(c, true), vec![c], "C={c} must read the vocabulary head once");
+        }
+        assert_eq!(concurrent_fused_lmhead_chunks(32, true), vec![(0, 16), (16, 16)]);
+        assert_eq!(concurrent_fused_lmhead_chunks(5, true), vec![(0, 5)], "C <= 8 is unchanged");
+        // Without the 16-row kernel the 8-row kernels keep their sweeps.
+        assert_eq!(concurrent_fused_lmhead_chunks(9, false), vec![(0, 8), (8, 1)]);
+        assert_eq!(concurrent_fused_lmhead_chunks(0, true), vec![]);
+    }
+
+    #[test]
+    fn concurrent_fused_lmhead_buffers_hold_a_16_row_sweep() {
+        assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_TOPK_B16], ("lmhead_nvfp4_topk_b16_v30_sm120", 10));
+        let src = include_str!("gpu_engine.rs");
+        for buf in [
+            "lmhead_partial_vals: f(",
+            "lmhead_partial_ids: f(",
+            "target_topk_ids: f(",
+            "target_topk_probs: f(",
+            "target_topk_lens: f(",
+        ] {
+            let at = src.find(buf).unwrap_or_else(|| panic!("{buf}"));
+            let line = &src[at..at + src[at..].find('\n').expect("eol")];
+            assert!(line.contains("CONCURRENT_FUSED_LMHEAD_ROWS"), "{line}");
+        }
+        let body = &src[src.find("fn sample_concurrent_rows_fused_top32(").expect("fused sampler")..];
+        let body = &body[..body.find("\n        }\n").expect("fn end")];
+        assert!(body.contains("concurrent_fused_lmhead_chunks("), "sweeps follow the planner");
+        assert!(!body.contains("step_by(MAX_DECODE_BATCH)"));
     }
 
     #[test]

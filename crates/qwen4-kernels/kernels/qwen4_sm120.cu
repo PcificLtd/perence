@@ -2046,6 +2046,154 @@ extern "C" __global__ void dequant_fp8_engram_to_f32(
     }
 }
 
+// Architecture A / Item D: GPU-Direct ATS Engram fused gather + FP8 E4M3 -> F32 dequantization.
+// Reads resident `mmap(MAP_SHARED)` Engram shards directly over GB10 host page tables
+// (`CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 1`) with 1 warp per
+// (token, head) issuing a single coalesced 128-byte read per head (32 lanes x 4 FP8 bytes).
+// Grid: (batch_size, 16, 1), Block: (32, 1, 1).
+extern "C" __global__ void engram_ats_gather_dequant_fp8_to_f32(
+    const int32_t* __restrict__ token_ngrams,   // [batch_size, 3] normalized (tok_t, prev1, prev2)
+    const uint64_t* __restrict__ shard_ptrs,    // [num_shards] host mmap virtual base addresses
+    const int64_t* __restrict__ layer_mults,    // [3]
+    const int64_t* __restrict__ head_offsets,   // [16]
+    const int64_t* __restrict__ head_vocabs,    // [16]
+    float* __restrict__ dst_f32,                // [batch_size, 2048]
+    uint64_t rows_per_shard,
+    uint64_t total_rows,
+    float weight_scale,
+    int batch_size
+) {
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    const int lane = threadIdx.x;
+    if (b >= batch_size || h >= 16 || lane >= 32) return;
+
+    const int64_t tok_t = (int64_t)token_ngrams[b * 3 + 0];
+    const int64_t prev1 = (int64_t)token_ngrams[b * 3 + 1];
+    const int64_t prev2 = (int64_t)token_ngrams[b * 3 + 2];
+
+    const int64_t bigram_mix = (tok_t * layer_mults[0]) ^ (prev1 * layer_mults[1]);
+    const int64_t mix = (h < 8) ? bigram_mix : (bigram_mix ^ (prev2 * layer_mults[2]));
+
+    const int64_t vocab = head_vocabs[h];
+    int64_t rem = mix % vocab;
+    if (rem < 0) rem += vocab;
+
+    uint64_t global_row = (uint64_t)head_offsets[h] + (uint64_t)rem;
+    if (global_row >= total_rows) {
+        global_row = total_rows - 1;
+    }
+
+    const uint64_t shard_idx = global_row / rows_per_shard;
+    const uint64_t row_in_shard = global_row % rows_per_shard;
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(
+        shard_ptrs[shard_idx] + row_in_shard * 128ull
+    ) + lane * 4;
+
+    uint32_t raw4;
+    if ((((uintptr_t)src) & 3u) == 0u) {
+        raw4 = *reinterpret_cast<const uint32_t*>(src);
+    } else {
+        raw4 = (uint32_t)src[0]
+             | ((uint32_t)src[1] << 8)
+             | ((uint32_t)src[2] << 16)
+             | ((uint32_t)src[3] << 24);
+    }
+    const float2 f0 = fp8x2_to_f2((uint16_t)(raw4 & 0xffffu));
+    const float2 f1 = fp8x2_to_f2((uint16_t)(raw4 >> 16));
+
+    float4* dst_v = reinterpret_cast<float4*>(dst_f32 + ((size_t)b * 2048u) + ((size_t)h * 128u));
+    dst_v[lane] = make_float4(
+        f0.x * weight_scale,
+        f0.y * weight_scale,
+        f1.x * weight_scale,
+        f1.y * weight_scale
+    );
+}
+
+// Item E: Fast BF16 -> per-tensor FP8 E4M3 quantization for ViT weights & activations (enables
+// full-rate 214 TFLOPS FP8 Tensor Core ViT GEMMs on Blackwell GB10).
+// Step 1: reduce per-tensor absmax into `*d_scale = max(absmax / 448.0f, 1e-12f)`.
+extern "C" __global__ void vit_bf16_absmax_scale_f32(
+    const __nv_bfloat16* __restrict__ src,
+    float* __restrict__ d_scale,
+    int total
+) {
+    __shared__ float s_max[256];
+    const int tid = threadIdx.x;
+    const int gid = blockIdx.x * blockDim.x + tid;
+    const int stride = gridDim.x * blockDim.x;
+    float local_max = 0.0f;
+    // Vectorized 16-byte (8x BF16) loads saturate LPDDR5X bandwidth on GB10.
+    const int vec_n = total >> 3;
+    const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src);
+    for (int vi = gid; vi < vec_n; vi += stride) {
+        const uint4 pack = src_v[vi];
+        const __nv_bfloat16* elems = reinterpret_cast<const __nv_bfloat16*>(&pack);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float v = fabsf(__bfloat162float(elems[j]));
+            if (v > local_max) local_max = v;
+        }
+    }
+    const int tail_start = vec_n << 3;
+    for (int i = tail_start + gid; i < total; i += stride) {
+        const float v = fabsf(__bfloat162float(src[i]));
+        if (v > local_max) local_max = v;
+    }
+    s_max[tid] = local_max;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off && s_max[tid + off] > s_max[tid]) {
+            s_max[tid] = s_max[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float scale = fmaxf(s_max[0] / 448.0f, 1e-12f);
+        // Atomic float max for non-negative floats via int bitcast.
+        atomicMax(reinterpret_cast<int*>(d_scale), __float_as_int(scale));
+    }
+}
+
+// Step 2: vectorized BF16 -> FP8 E4M3 quantization (`q = clamp(x / scale, -448, 448)`).
+extern "C" __global__ void vit_bf16_to_fp8_e4m3_tensor(
+    const __nv_bfloat16* __restrict__ src,
+    uint8_t* __restrict__ dst_fp8,
+    const float* __restrict__ d_scale,
+    int total
+) {
+    const float inv_scale = 1.0f / fmaxf(*d_scale, 1e-12f);
+    const int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int vec_n = total >> 3;
+    const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src);
+    uint2* __restrict__ dst_v = reinterpret_cast<uint2*>(dst_fp8);
+    for (int vi = gid; vi < vec_n; vi += stride) {
+        const uint4 pack = src_v[vi];
+        const __nv_bfloat16* elems = reinterpret_cast<const __nv_bfloat16*>(&pack);
+        uint8_t q[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float v = __bfloat162float(elems[j]) * inv_scale;
+            const float clamped = fminf(fmaxf(v, -448.0f), 448.0f);
+            q[j] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3));
+        }
+        uint2 out_pack;
+        out_pack.x = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8)
+            | (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+        out_pack.y = static_cast<uint32_t>(q[4]) | (static_cast<uint32_t>(q[5]) << 8)
+            | (static_cast<uint32_t>(q[6]) << 16) | (static_cast<uint32_t>(q[7]) << 24);
+        dst_v[vi] = out_pack;
+    }
+    const int tail_start = vec_n << 3;
+    for (int i = tail_start + gid; i < total; i += stride) {
+        const float v = __bfloat162float(src[i]) * inv_scale;
+        const float clamped = fminf(fmaxf(v, -448.0f), 448.0f);
+        dst_fp8[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
 // ============================================================================
 // 20. CUBLASLT BLOCK-16 NVFP4 PREFILL ACTIVATION QUANTIZATION (128x4 SWIZZLED)
 // ============================================================================

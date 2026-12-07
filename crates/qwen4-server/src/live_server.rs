@@ -183,6 +183,7 @@ mod protocol {
         pub checkpoint_dir: PathBuf,
         pub cache_image: Option<PathBuf>,
         pub cubin_path: PathBuf,
+        pub cubin_path_explicit: bool,
         pub precision: String,
         pub load_mode: String,
         pub enable_mtp: bool,
@@ -221,6 +222,7 @@ mod protocol {
                 ),
                 cache_image: None,
                 cubin_path: default_cubin_path(),
+                cubin_path_explicit: false,
                 precision: "nvfp4-dense".to_string(),
                 load_mode: "auto".to_string(),
                 enable_mtp: false,
@@ -248,19 +250,33 @@ mod protocol {
     }
 
     fn default_cubin_path() -> PathBuf {
-        let local = PathBuf::from("target/qwen4_sm120.cubin");
-        if local.exists() {
-            return local;
+        for cand in [
+            "target/qwen4_sm121a.cubin",
+            "target/qwen4_sm121.cubin",
+            "target/qwen4_sm120a.cubin",
+            "target/qwen4_sm120.cubin",
+        ] {
+            let local = PathBuf::from(cand);
+            if local.exists() {
+                return local;
+            }
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
-            let beside = dir.join("qwen4_sm120.cubin");
-            if beside.exists() {
-                return beside;
+            for name in [
+                "qwen4_sm121a.cubin",
+                "qwen4_sm121.cubin",
+                "qwen4_sm120a.cubin",
+                "qwen4_sm120.cubin",
+            ] {
+                let beside = dir.join(name);
+                if beside.exists() {
+                    return beside;
+                }
             }
         }
-        PathBuf::from("target/qwen4_sm120.cubin")
+        PathBuf::from("target/qwen4_sm121a.cubin")
     }
 
     pub fn usage() -> &'static str {
@@ -277,6 +293,7 @@ mod protocol {
            --precision <MODE>                  nvfp4-dense | fp8-dense | stock (default: nvfp4-dense)\n\
            --load-mode <MODE>                  auto | direct | warm | network (env: LOAD_MODE; default: auto)\n\
            --kv-dtype <bf16|fp8>               KV cache dtype override (env: KV_DTYPE; default: hardware profile)\n\
+           --profile <gb10>                    Hardware preset (gb10 sets FP8 KV + NVFP4 lm_head)\n\
            --nvfp4-lm-head                     Quantize lm_head.weight to NVFP4 (~223 MB less traffic/token, env: NVFP4_LM_HEAD)\n\
            --no-nvfp4-lm-head                  Keep lm_head.weight in BF16 (overrides NVFP4_LM_HEAD)\n\
            --skip-checksum                     Skip post-load CPU checksum scan (fast serverless cold boot)\n\
@@ -321,6 +338,7 @@ mod protocol {
         let mut port: u16 = 8000;
         let mut explicit_bind: Option<String> = None;
         let mut mtp_steps_set = false;
+        let mut nvfp4_lm_head_set = false;
 
         // Apply environment-variable fallbacks first so explicit CLI flags always win.
         if let Some(v) = env("PORT").filter(|s| !s.trim().is_empty()) {
@@ -337,6 +355,7 @@ mod protocol {
         }
         if let Some(v) = env("CUBIN_PATH").filter(|s| !s.trim().is_empty()) {
             cfg.cubin_path = PathBuf::from(v.trim());
+            cfg.cubin_path_explicit = true;
         }
         if let Some(v) = env("STATE_DIR").filter(|s| !s.trim().is_empty()) {
             cfg.state_dir = Some(PathBuf::from(v.trim()));
@@ -357,6 +376,7 @@ mod protocol {
         }
         if let Some(v) = env("NVFP4_LM_HEAD").filter(|s| !s.trim().is_empty()) {
             cfg.nvfp4_lm_head = parse_bool_env("NVFP4_LM_HEAD", &v)?;
+            nvfp4_lm_head_set = true;
         }
         if let Some(v) = env("SWIZZLE_NVFP4_SCALES").filter(|s| !s.trim().is_empty()) {
             cfg.swizzle_nvfp4_scales = parse_bool_env("SWIZZLE_NVFP4_SCALES", &v)?;
@@ -379,7 +399,7 @@ mod protocol {
         if let Some(v) = env("QWEN4_MTP_STEPS").filter(|s| !s.trim().is_empty()) {
             let steps = crate::gpu_engine::parse_mtp_steps_env(Some(&v));
             cfg.mtp_steps = steps;
-            cfg.enable_mtp = true;
+            cfg.enable_mtp = steps > 0;
             mtp_steps_set = true;
         } else if let Some(v) = env("MTP_STEPS").filter(|s| !s.trim().is_empty()) {
             let steps: usize = v
@@ -428,6 +448,23 @@ mod protocol {
                 }
                 "--cubin" => {
                     cfg.cubin_path = PathBuf::from(next_val(&mut i, "--cubin")?);
+                    cfg.cubin_path_explicit = true;
+                }
+                "--profile" => {
+                    let v = next_val(&mut i, "--profile")?;
+                    match v.trim().to_ascii_lowercase().as_str() {
+                        "gb10" | "gb10-spark" | "spark" => {
+                            if cfg.kv_cache_dtype.is_none() {
+                                cfg.kv_cache_dtype = Some(KvCacheDType::FP8E4M3);
+                            }
+                            if !nvfp4_lm_head_set {
+                                cfg.nvfp4_lm_head = true;
+                            }
+                        }
+                        other => {
+                            return Err(format!("invalid --profile value: {other:?} (expected gb10)"));
+                        }
+                    }
                 }
                 "--precision" => {
                     cfg.precision = next_val(&mut i, "--precision")?;
@@ -447,9 +484,11 @@ mod protocol {
                 }
                 "--nvfp4-lm-head" => {
                     cfg.nvfp4_lm_head = true;
+                    nvfp4_lm_head_set = true;
                 }
                 "--no-nvfp4-lm-head" => {
                     cfg.nvfp4_lm_head = false;
+                    nvfp4_lm_head_set = true;
                 }
                 "--skip-checksum" => {
                     cfg.skip_checksum = true;
@@ -1318,7 +1357,8 @@ mod protocol {
     /// the engine still finds its own L3 entry, hash-only refs get `409`).
     #[derive(Default)]
     pub struct VisionHashIndex {
-        entries: std::collections::HashMap<(Option<String>, [u8; 32]), VisionIndexEntry>,
+        unscoped: std::collections::HashMap<[u8; 32], VisionIndexEntry>,
+        scoped: std::collections::HashMap<String, std::collections::HashMap<[u8; 32], VisionIndexEntry>>,
     }
 
     impl VisionHashIndex {
@@ -1330,14 +1370,25 @@ mod protocol {
             run_id: Option<&str>,
             expires_at: std::time::Instant,
         ) {
-            self.entries.insert(
-                (tenant.map(str::to_string), sha256),
-                VisionIndexEntry {
-                    grid,
-                    run_id: run_id.map(str::to_string),
-                    expires_at,
-                },
-            );
+            let entry = VisionIndexEntry {
+                grid,
+                run_id: run_id.map(str::to_string),
+                expires_at,
+            };
+            match tenant {
+                Some(t) => {
+                    if let Some(bucket) = self.scoped.get_mut(t) {
+                        bucket.insert(sha256, entry);
+                    } else {
+                        let mut bucket = std::collections::HashMap::new();
+                        bucket.insert(sha256, entry);
+                        self.scoped.insert(t.to_string(), bucket);
+                    }
+                }
+                None => {
+                    self.unscoped.insert(sha256, entry);
+                }
+            }
         }
 
         pub fn lookup(
@@ -1346,31 +1397,57 @@ mod protocol {
             sha256: &[u8; 32],
             now: std::time::Instant,
         ) -> Option<VisionGrid> {
-            self.entries
-                .get(&(tenant.map(str::to_string), *sha256))
-                .filter(|e| e.expires_at > now)
-                .map(|e| e.grid)
+            let entry = match tenant {
+                Some(t) => self.scoped.get(t)?.get(sha256)?,
+                None => self.unscoped.get(sha256)?,
+            };
+            (entry.expires_at > now).then_some(entry.grid)
         }
 
         /// Drops expired entries; returns how many.
         pub fn prune_expired(&mut self, now: std::time::Instant) -> usize {
-            let before = self.entries.len();
-            self.entries.retain(|_, e| e.expires_at > now);
-            before - self.entries.len()
+            let mut dropped = 0usize;
+            let before_unscoped = self.unscoped.len();
+            self.unscoped.retain(|_, e| e.expires_at > now);
+            dropped += before_unscoped - self.unscoped.len();
+            self.scoped.retain(|_, bucket| {
+                let before = bucket.len();
+                bucket.retain(|_, e| e.expires_at > now);
+                dropped += before - bucket.len();
+                !bucket.is_empty()
+            });
+            dropped
         }
 
         /// Drops the entry of `sha256` in `tenant`'s scope (one whose embedding is gone).
         fn remove(&mut self, tenant: Option<&str>, sha256: &[u8; 32]) {
-            self.entries.remove(&(tenant.map(str::to_string), *sha256));
+            match tenant {
+                Some(t) => {
+                    if let Some(bucket) = self.scoped.get_mut(t) {
+                        bucket.remove(sha256);
+                        if bucket.is_empty() {
+                            self.scoped.remove(t);
+                        }
+                    }
+                }
+                None => {
+                    self.unscoped.remove(sha256);
+                }
+            }
         }
 
         /// Drops every entry `run_id` of `tenant` cached; returns how many.
         pub fn remove_run(&mut self, tenant: &str, run_id: &str) -> usize {
-            let before = self.entries.len();
-            self.entries.retain(|(t, _), e| {
-                t.as_deref() != Some(tenant) || e.run_id.as_deref() != Some(run_id)
-            });
-            before - self.entries.len()
+            let Some(bucket) = self.scoped.get_mut(tenant) else {
+                return 0;
+            };
+            let before = bucket.len();
+            bucket.retain(|_, e| e.run_id.as_deref() != Some(run_id));
+            let dropped = before - bucket.len();
+            if bucket.is_empty() {
+                self.scoped.remove(tenant);
+            }
+            dropped
         }
     }
 
@@ -2130,9 +2207,120 @@ mod protocol {
         pub extra_body: Option<Value>,
         #[serde(default)]
         pub user: Option<String>,
+        #[serde(default)]
+        pub prompt_cache_key: Option<Value>,
+        #[serde(default)]
+        pub prompt_cache_retention: Option<Value>,
+        #[serde(default)]
+        pub store: Option<Value>,
+        #[serde(default)]
+        pub cache_control: Option<Value>,
+        #[serde(default)]
+        pub system: Option<Value>,
+        #[serde(default)]
+        pub perence_schema_hints: Option<Value>,
     }
 
     impl OpenAiChatRequest {
+        /// Builds the lightweight contract metadata JSON value directly from the already-parsed
+        /// request without re-parsing multi-MB base64 multimodal bodies a second time.
+        pub fn to_contract_value(&self) -> Value {
+            let mut root = serde_json::Map::new();
+            for (key, val) in [
+                ("metadata", self.metadata.as_ref()),
+                ("extra_body", self.extra_body.as_ref()),
+                ("prompt_cache_key", self.prompt_cache_key.as_ref()),
+                ("prompt_cache_retention", self.prompt_cache_retention.as_ref()),
+                ("store", self.store.as_ref()),
+                ("cache_control", self.cache_control.as_ref()),
+                ("system", self.system.as_ref()),
+                ("perence_schema_hints", self.perence_schema_hints.as_ref()),
+            ] {
+                if let Some(v) = val {
+                    root.insert(key.to_string(), v.clone());
+                }
+            }
+            if let Some(ref u) = self.user {
+                root.insert("user".to_string(), Value::String(u.clone()));
+            }
+            let messages = self
+                .messages
+                .iter()
+                .map(|m| {
+                    let mut msg = serde_json::Map::new();
+                    msg.insert("role".to_string(), Value::String(m.role.clone()));
+                    if let Some(ref content) = m.content {
+                        match content {
+                            crate::qwen4_chat::MessageContent::Text(t) => {
+                                msg.insert("content".to_string(), Value::String(t.clone()));
+                            }
+                            crate::qwen4_chat::MessageContent::Parts(parts) => {
+                                let out_parts: Vec<Value> = parts
+                                    .iter()
+                                    .map(|p| {
+                                        let mut part = serde_json::Map::new();
+                                        match p {
+                                            crate::qwen4_chat::ContentPart::Text { text } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("text".to_string()),
+                                                );
+                                                part.insert(
+                                                    "text".to_string(),
+                                                    Value::String(text.clone()),
+                                                );
+                                            }
+                                            crate::qwen4_chat::ContentPart::ImageUrl { .. } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("image_url".to_string()),
+                                                );
+                                            }
+                                            crate::qwen4_chat::ContentPart::Image { .. } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("image".to_string()),
+                                                );
+                                            }
+                                            crate::qwen4_chat::ContentPart::VideoUrl { .. } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("video_url".to_string()),
+                                                );
+                                            }
+                                            crate::qwen4_chat::ContentPart::Video { .. } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("video".to_string()),
+                                                );
+                                            }
+                                            crate::qwen4_chat::ContentPart::AudioUrl { .. } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("audio_url".to_string()),
+                                                );
+                                            }
+                                            crate::qwen4_chat::ContentPart::Audio { .. } => {
+                                                part.insert(
+                                                    "type".to_string(),
+                                                    Value::String("audio".to_string()),
+                                                );
+                                            }
+                                        }
+                                        Value::Object(part)
+                                    })
+                                    .collect();
+                                msg.insert("content".to_string(), Value::Array(out_parts));
+                            }
+                        }
+                    }
+                    Value::Object(msg)
+                })
+                .collect();
+            root.insert("messages".to_string(), Value::Array(messages));
+            Value::Object(root)
+        }
+
         pub fn sampling_params(&self) -> SamplingParams {
             let mut p = SamplingParams::default();
             if let Some(t) = self.temperature {
@@ -2706,9 +2894,6 @@ mod server_impl {
         RecentTraces {
             reply_tx: oneshot::Sender<serde_json::Value>,
         },
-        EcuTelemetry {
-            reply_tx: oneshot::Sender<serde_json::Value>,
-        },
         /// Inline purge of GPU-side caches (device vision claims, auto-prefix pins, DFlash2 ring
         /// snapshots) so DELETE and TTL expiry clear VRAM even when the server is idle.
         PurgeDeviceCaches,
@@ -2729,6 +2914,7 @@ mod server_impl {
         session_patterns: Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
         run_fence: Arc<qwen4_cache::RunDeletionFence>,
         blind_cache: SharedBlindCache,
+        ecu_telemetry: crate::adaptive_ecu::EcuTelemetryReader,
     }
 
     struct AppState {
@@ -2758,6 +2944,8 @@ mod server_impl {
         run_scoped: RunScopedCacheHandles,
         session_patterns: Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
         blind_cache: SharedBlindCache,
+        /// Lock-free ECU telemetry handle for `GET /debug/ecu` (never touches `job_tx`).
+        ecu_telemetry: crate::adaptive_ecu::EcuTelemetryReader,
         /// `QWEN4_ALLOW_LIVE_L1_BAKE`, read once at startup.
         allow_live_l1_bake: Option<bool>,
         extension: Arc<dyn crate::extension::RequestExtension>,
@@ -2872,6 +3060,7 @@ mod server_impl {
             checkpoint_dir: cli.checkpoint_dir.clone(),
             cache_image: cli.cache_image.clone(),
             cubin_path: cli.cubin_path.clone(),
+            cubin_path_explicit: cli.cubin_path_explicit,
             precision: cli.precision.clone(),
             load_mode: cli.load_mode.clone(),
             enable_mtp: cli.enable_mtp,
@@ -2973,6 +3162,7 @@ mod server_impl {
                                 run_scoped: ready.run_scoped,
                                 session_patterns: ready.session_patterns,
                                 blind_cache: ready.blind_cache,
+                                ecu_telemetry: ready.ecu_telemetry,
                                 allow_live_l1_bake: parse_allow_live_l1_bake(
                                     std::env::var("QWEN4_ALLOW_LIVE_L1_BAKE").ok().as_deref(),
                                 ),
@@ -3216,6 +3406,7 @@ mod server_impl {
             session_patterns,
             run_fence,
             blind_cache,
+            ecu_telemetry: engine.ecu_telemetry_reader(),
         };
         if ready_tx.send(Ok(ready)).is_err() {
             return;
@@ -3349,7 +3540,6 @@ mod server_impl {
                 .is_some_and(RequestContract::interactive_priority),
             GpuJob::DebugProfile { .. }
             | GpuJob::RecentTraces { .. }
-            | GpuJob::EcuTelemetry { .. }
             | GpuJob::PurgeDeviceCaches => true,
         }
     }
@@ -3369,7 +3559,6 @@ mod server_impl {
             job,
             GpuJob::Prewarm { .. }
             | GpuJob::RecentTraces { .. }
-            | GpuJob::EcuTelemetry { .. }
             | GpuJob::PurgeDeviceCaches
         )
     }
@@ -3462,9 +3651,6 @@ mod server_impl {
             }
             GpuJob::RecentTraces { reply_tx } => {
                 let _ = reply_tx.send(engine.recent_traces_json());
-            }
-            GpuJob::EcuTelemetry { reply_tx } => {
-                let _ = reply_tx.send(engine.ecu_telemetry_json());
             }
             GpuJob::PurgeDeviceCaches => {
                 if let Err(err) = engine.purge_stale_device_caches() {
@@ -3663,27 +3849,9 @@ mod server_impl {
                     .await?;
                     return Ok(());
                 };
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let sent = state
-                    .job_tx
-                    .send(GpuJob::EcuTelemetry { reply_tx })
-                    .await
-                    .is_ok();
-                match (sent, reply_rx.await) {
-                    (true, Ok(ecu)) => {
-                        let body = serde_json::to_string(&ecu).expect("serialize ecu telemetry");
-                        write_json_response(&mut stream, 200, "OK", &body).await?;
-                    }
-                    _ => {
-                        write_error_json(
-                            &mut stream,
-                            503,
-                            "Service Unavailable",
-                            "GPU worker is not accepting requests",
-                        )
-                        .await?;
-                    }
-                }
+                let ecu = state.ecu_telemetry.snapshot_json();
+                let body = serde_json::to_string(&ecu).expect("serialize ecu telemetry");
+                write_json_response(&mut stream, 200, "OK", &body).await?;
             }
             ("GET", "/debug/traces/recent") => {
                 let Some(state) = readiness.get_ready().await else {
@@ -3972,11 +4140,15 @@ mod server_impl {
         let header_pairs = || req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         // Privacy first: ZDR, cache-write and a malformed cache key are known before any tool
         // resolution or cache probe, and hold even when no PERENCE tool resolves.
-        let admission = admit_request(
-            state,
-            parse_request_envelope_with_ext(header_pairs(), body, &*state.extension),
-            req_headers,
-        );
+        // Avoid re-parsing multi-MB base64 JSON bodies unless per-message `cache_control` hints
+        // are present in the raw payload.
+        let envelope = if body.windows(13).any(|w| w == b"cache_control") {
+            parse_request_envelope_with_ext(header_pairs(), body, &*state.extension)
+        } else {
+            let view = req.to_contract_value();
+            crate::RequestEnvelope::parse_with_ext(header_pairs(), Some(&view), &*state.extension)
+        };
+        let admission = admit_request(state, envelope, req_headers);
         let tool_hint = req.resolve_tool_hint_with_ext(header_pairs(), &*state.extension);
         let json_lookahead = req.json_schema_lookahead_with_ext(&*state.extension);
         let json_schema = super::protocol::extract_response_format_schema(req.response_format.as_ref());
@@ -5045,6 +5217,9 @@ mod server_impl {
                 run_scoped,
                 session_patterns,
                 blind_cache,
+                ecu_telemetry: crate::adaptive_ecu::EcuTelemetryReader::static_for_mode(
+                    crate::adaptive_ecu::SchedMode::EcuAdaptive,
+                ),
                 allow_live_l1_bake: None,
                 extension: Arc::new(crate::extension::DefaultRequestExtension),
             })
@@ -5637,6 +5812,34 @@ mod server_impl {
                 matches!(jobs.try_recv(), Ok(GpuJob::PurgeDeviceCaches)),
                 "DELETE /v1/cache/run must wake an idle GPU worker to purge device caches"
             );
+        }
+
+        #[tokio::test]
+        async fn debug_ecu_reads_lock_free_without_touching_gpu_worker_queue() {
+            // Drop `job_rx` so any attempt to send a `GpuJob` to the GPU worker fails;
+            // `GET /debug/ecu` must still return 200 OK lock-free from `AppState`.
+            let (job_tx, job_rx) = mpsc::channel(1);
+            drop(job_rx);
+            let state = review_state(job_tx, review_caches(None), None);
+            let readiness = Arc::new(ServerReadiness::new());
+            readiness.set_ready(Arc::clone(&state)).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req = "GET /debug/ecu HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            let server = async {
+                let (s, _) = listener.accept().await.unwrap();
+                handle_connection(s, readiness).await.unwrap();
+            };
+            let client = async {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                s.write_all(req.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                s.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let ((), response) = tokio::join!(server, client);
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.contains("\"sched_mode\""), "{response}");
         }
     }
 }
@@ -6495,14 +6698,14 @@ mod tests {
         assert!(clamped_high.enable_mtp);
         assert_eq!(clamped_high.mtp_steps, 4);
 
-        // `QWEN4_MTP_STEPS=0` clamps to 1 (strict 1..=4 for A/B testing).
+        // `QWEN4_MTP_STEPS=0` disables MTP (0 steps, does not load MTP weights) without breaking DFlash2.
         let env_low: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "0")]);
-        let clamped_low =
+        let disabled_mtp =
             super::protocol::parse_cli_with_env(&[], |k| env_low.get(k).map(|v| (*v).to_string()))
                 .expect("parse QWEN4_MTP_STEPS=0")
                 .expect("not help");
-        assert!(clamped_low.enable_mtp);
-        assert_eq!(clamped_low.mtp_steps, 1);
+        assert!(!disabled_mtp.enable_mtp);
+        assert_eq!(disabled_mtp.mtp_steps, 0);
 
         // `--mtp-steps 4` and `MTP_STEPS=4` are accepted in V12, while `5` is rejected.
         let cli_4 = super::protocol::parse_cli_with_env(
@@ -8649,5 +8852,65 @@ mod tests {
             recorded, 0,
             "a deleted generic run without a contract must still be fenced out of vision_index"
         );
+    }
+
+    #[test]
+    fn cli_profile_gb10_sets_fp8_kv_and_nvfp4_lm_head_and_respects_overrides() {
+        let args = vec!["--profile".to_string(), "gb10".to_string()];
+        let cfg = super::protocol::parse_cli_with_env(&args, |_| None)
+            .expect("parse --profile gb10")
+            .expect("not help");
+        assert_eq!(cfg.kv_cache_dtype, Some(qwen4_core::KvCacheDType::FP8E4M3));
+        assert!(cfg.nvfp4_lm_head);
+        assert!(!cfg.cubin_path_explicit);
+
+        let override_args = vec![
+            "--profile".to_string(),
+            "gb10".to_string(),
+            "--no-nvfp4-lm-head".to_string(),
+            "--kv-dtype".to_string(),
+            "bf16".to_string(),
+            "--cubin".to_string(),
+            "/tmp/custom.cubin".to_string(),
+        ];
+        let overridden = super::protocol::parse_cli_with_env(&override_args, |_| None)
+            .expect("parse overridden --profile gb10")
+            .expect("not help");
+        assert_eq!(overridden.kv_cache_dtype, Some(qwen4_core::KvCacheDType::BF16));
+        assert!(!overridden.nvfp4_lm_head);
+        assert!(overridden.cubin_path_explicit);
+    }
+
+    #[test]
+    fn openai_chat_request_to_contract_value_matches_envelope_without_second_json_parse() {
+        let raw = br#"{
+            "model": "Qwen4-35B-A3B-NVFP4",
+            "user": "user-42",
+            "store": false,
+            "prompt_cache_key": "k-1",
+            "prompt_cache_retention": "in_memory",
+            "metadata": {"tenant_id": "acme"},
+            "messages": [
+                {"role": "system", "content": "be helpful"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}
+            ]
+        }"#;
+        let req: super::protocol::OpenAiChatRequest = serde_json::from_slice(raw).unwrap();
+        let view = req.to_contract_value();
+        let headers = [("x-perence-tenant-id", "acme")];
+        let from_req = crate::tool_routing::RequestEnvelope::parse_with_ext(
+            headers,
+            Some(&view),
+            &crate::extension::DefaultRequestExtension,
+        );
+        let from_raw = super::protocol::parse_request_envelope_with_ext(
+            headers,
+            raw,
+            &crate::extension::DefaultRequestExtension,
+        );
+        assert_eq!(from_req, from_raw);
     }
 }

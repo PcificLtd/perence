@@ -24,8 +24,8 @@ pub use ssd_vault::SsdPrefixVault;
 pub use state_snapshot::{
     DEFAULT_MAX_HOST_BYTES, FrozenToolState, FrozenToolStateInput, HEADER_BOUNDARY_BYTES,
     PAYLOAD_SECTION_ALIGN, STATE_SNAPSHOT_MAGIC, STATE_SNAPSHOT_VERSION, SectionSpan,
-    StateSnapshotError, StateSnapshotHeader, ToolStateBank, ToolStateKey, fnv1a64_bytes,
-    fnv1a64_tokens,
+    StateSnapshotError, StateSnapshotHeader, ToolStateBank, ToolStateKey, crc32c_combine,
+    crc32c_hw, crc32c_parallel, crc32c_sw, fnv1a64_bytes, fnv1a64_tokens,
 };
 pub use session_patterns::{
     DEFAULT_MAX_PATTERN_SESSIONS, DEFAULT_SESSION_PATTERN_TTL, MAX_SESSION_PATTERN_TOKENS,

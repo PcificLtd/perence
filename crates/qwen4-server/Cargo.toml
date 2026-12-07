@@ -11,8 +11,10 @@ rdma = ["qwen4-rdma/rdma"]
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+bytemuck.workspace = true
 fancy-regex.workspace = true
 image.workspace = true
+libc.workspace = true
 qwen4-cache.workspace = true
 qwen4-core.workspace = true
 qwen4-kernels.workspace = true

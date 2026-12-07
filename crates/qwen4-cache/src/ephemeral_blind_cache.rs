@@ -1244,7 +1244,9 @@ mod tests {
             let seen = std::thread::scope(|scope| {
                 spawn_crypto_worker(scope, CpuSet::of_current_thread).join().unwrap()
             });
-            assert_eq!(seen, Some(service));
+            // Service CPUs explicitly exclude the pinned GPU worker core so crypto workers
+            // fan out across all remaining cores without preempting the GPU worker.
+            assert_eq!(seen, Some(service.without(cpu)));
         })
         .join()
         .unwrap();

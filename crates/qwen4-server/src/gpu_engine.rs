@@ -4717,6 +4717,17 @@ pub(crate) trait ConcurrentSlotBackend {
     /// pinned prefix or other slot shares) still belong to it. The GPU backend zeroes the slot's
     /// private VRAM when [`should_scrub_slot_vram`] says so. Default: nothing.
     fn scrub_released_slot(&mut self, _slot: usize, _private_pages: &[u32], _zdr: bool) {}
+    /// The administrator's `QWEN4_SCRUB_VRAM_ON_RELEASE` setting: zero every request's VRAM on
+    /// release, not only ZDR ones. Default: off.
+    fn scrub_vram_on_release(&self) -> bool {
+        false
+    }
+    /// Zeroes the global single-stream buffers, which hold a copy of a slot-bound request's
+    /// state while it prefills, prefills in chunks, yields into a slot or decodes as a promoted
+    /// lone slot. The driver calls it after the last use of that copy, on every exit (success,
+    /// preemption back to the slot, or error), whenever [`should_scrub_slot_vram`] says so.
+    /// Default: nothing.
+    fn scrub_single_stream(&mut self) {}
     fn think_ids(&self) -> (Option<i32>, Option<i32>);
     /// Publishes a finished slot's turn trace (`/debug/traces/recent`; never for ZDR).
     fn record_turn_trace(&mut self, trace: std::sync::Arc<crate::telemetry::TurnTrace>, zdr: bool);
@@ -4999,6 +5010,16 @@ fn release_concurrent_slot<B: ConcurrentSlotBackend>(
     backend.release_slot(slot);
 }
 
+/// Scrubs the backend's global single-stream copy of a slot-bound request after its last use
+/// (see [`ConcurrentSlotBackend::scrub_single_stream`]) when the request is ZDR or the
+/// administrator asked for every release to be scrubbed.
+#[cfg(any(feature = "cuda", test))]
+fn retire_single_stream_copy<B: ConcurrentSlotBackend>(backend: &mut B, zdr: bool) {
+    if should_scrub_slot_vram(zdr, backend.scrub_vram_on_release()) {
+        backend.scrub_single_stream();
+    }
+}
+
 /// Admits a yielding single-stream job (`prompt_len` prompt + `generated` tokens, the last not
 /// yet fed) into a free slot: pages for every row, prefill marked complete, decoded count set.
 /// `None` (nothing reserved) when no slot or pages are free.
@@ -5148,10 +5169,15 @@ fn admit_concurrent_job<B: ConcurrentSlotBackend>(
         .slot_state(slot)
         .map(|s| s.page_table.clone())
         .unwrap_or_default();
-    let out = match backend.prefill_slot(slot, &page_table, admission.shared_rows, &mut job) {
+    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+    let prefilled = backend.prefill_slot(slot, &page_table, admission.shared_rows, &mut job);
+    // The prefill ran on the global single-stream buffers; the slot now holds the state.
+    retire_single_stream_copy(backend, zdr);
+    let out = match prefilled {
         Ok(out) => out,
         Err(err) => {
-            let _ = sched.release(slot);
+            // The prompt may be partly copied into the slot: retire it like any other slot.
+            release_concurrent_slot(backend, sched, slot, zdr);
             (job.on_done)(Err(err));
             return None;
         }
@@ -5312,11 +5338,13 @@ fn start_chunked_bg_prefill<B: ConcurrentSlotBackend>(
         }
         Ok(BgPrefillStep::Finished(out)) => {
             sched.record_chunked_prefill_chunk(false);
+            retire_single_stream_copy(backend, job.ext.contract.as_ref().is_some_and(|c| c.zdr));
             finalize_admitted_slot(backend, sched, live, (slot, l1_hint, auto_hint), job, *out);
             Ok(None)
         }
         Err(err) => {
             let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+            retire_single_stream_copy(backend, zdr);
             release_concurrent_slot(backend, sched, slot, zdr);
             (job.on_done)(Err(err));
             Ok(None)
@@ -5575,9 +5603,13 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             SingleServeOutcome::Finished if arrived.is_none() => return,
             SingleServeOutcome::Finished => {}
             SingleServeOutcome::Yielded { slot, ls } => {
+                retire_single_stream_copy(backend, zdr);
                 live.insert(slot, *ls);
             }
-            SingleServeOutcome::YieldFailed { slot } => release_concurrent_slot(backend, sched, slot, zdr),
+            SingleServeOutcome::YieldFailed { slot } => {
+                retire_single_stream_copy(backend, zdr);
+                release_concurrent_slot(backend, sched, slot, zdr);
+            }
         }
         pending.extend(arrived);
         if !live.is_empty() {
@@ -5639,7 +5671,10 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             && let Some(ref mut bg) = bg_prefill
             && !bg.parked_in_slot
         {
-            match backend.park_bg_prefill_to_slot(bg.slot, &bg.page_table, bg.cursor, bg.shared_rows) {
+            let parked = backend.park_bg_prefill_to_slot(bg.slot, &bg.page_table, bg.cursor, bg.shared_rows);
+            // The interactive job takes the global buffers next; resuming copies the slot back.
+            retire_single_stream_copy(backend, bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr));
+            match parked {
                 Ok(()) => {
                     bg.parked_in_slot = true;
                     sched.record_chunked_prefill_preemption();
@@ -5711,6 +5746,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     sched.record_chunked_prefill_chunk(false);
                     bg_decode_cooldown = 0;
                     interactive_blocked = false;
+                    retire_single_stream_copy(backend, bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr));
                     finalize_admitted_slot(
                         backend,
                         sched,
@@ -5723,6 +5759,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 Err(err) => {
                     bg_decode_cooldown = 0;
                     let zdr = bg.job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                    retire_single_stream_copy(backend, zdr);
                     release_concurrent_slot(backend, sched, bg.slot, zdr);
                     (bg.job.on_done)(Err(err));
                     interactive_blocked = false;
@@ -5875,20 +5912,25 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                 .saturating_sub(ls_ref.generated.len());
             if should_promote_lone_straggler(live.len(), pending.len(), remaining) {
                 let ls = live.remove(&slot).expect("lone slot present");
+                // Every exit but `Skipped` is past the last use of the global copy the
+                // promotion made: completion, preemption back to the slot, or an error.
                 match backend.try_promote_lone_slot(slot, sched, ls, &mut poll_new_jobs) {
                     LoneSlotPromotion::Skipped(ls) => {
                         live.insert(slot, ls);
                     }
                     LoneSlotPromotion::Finished { ls, reason } => {
+                        retire_single_stream_copy(backend, ls.zdr());
                         finish_concurrent_slot(backend, sched, slot, ls, reason);
                         continue;
                     }
                     LoneSlotPromotion::Preempted { ls, arriving } => {
+                        retire_single_stream_copy(backend, ls.zdr());
                         live.insert(slot, ls);
                         pending.push_back(*arriving);
                         continue;
                     }
                     LoneSlotPromotion::Failed { ls, err } => {
+                        retire_single_stream_copy(backend, ls.zdr());
                         release_concurrent_slot(backend, sched, slot, ls.zdr());
                         (ls.job.on_done)(Err(anyhow::anyhow!("promoted straggler decode: {err}")));
                         continue;
@@ -29408,7 +29450,7 @@ mod cuda_engine {
                     return SingleServeOutcome::YieldFailed { slot: res.slot };
                 }
             };
-            let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+            // The driver scrubs the single-stream copy after this handoff, whatever its outcome.
             let fed = &generated[..generated.len().saturating_sub(1)];
             let handoff = (|| -> Result<()> {
                 let pool = self
@@ -29419,9 +29461,6 @@ mod cuda_engine {
                 let mut fed_history = job.input.prompt_tokens.clone();
                 fed_history.extend_from_slice(fed);
                 self.engine.handoff_prefill_to_spec(pool, res.slot, &fed_history)?;
-                if zdr {
-                    self.engine.scrub_single_stream_state()?;
-                }
                 Ok(())
             })();
             if let Err(err) = handoff {
@@ -29518,11 +29557,8 @@ mod cuda_engine {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
             }
-            if job.ext.contract.as_ref().is_some_and(|c| c.zdr) {
-                // The prompt state now lives in the slot; the single-stream copy must not
-                // outlive it.
-                self.engine.scrub_single_stream_state()?;
-            }
+            // The prompt state now lives in the slot; the driver scrubs the single-stream copy
+            // (see `retire_single_stream_copy`).
             let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
                 let close = self.engine.tokenizer.think_close_id();
                 let open_pos = job.input.prompt_tokens.iter().rposition(|&t| t == open);
@@ -29609,23 +29645,15 @@ mod cuda_engine {
                 .ok_or_else(|| anyhow!("continuous batching is not enabled"))?;
             let force_dflash2_prefill =
                 prefill_slot_forces_dflash2(pool.spec.is_some(), job.input.max_tokens);
-            let is_zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
-            let step = match self.engine.step_bg_prefill_chunk(
+            // On an error or the final chunk the driver scrubs the single-stream copy.
+            let step = self.engine.step_bg_prefill_chunk(
                 slot,
                 &job.input,
                 &job.ext,
                 cursor,
                 chunk_limit,
                 force_dflash2_prefill,
-            ) {
-                Ok(s) => s,
-                Err(err) => {
-                    if is_zdr {
-                        let _ = self.engine.scrub_single_stream_state();
-                    }
-                    return Err(err);
-                }
-            };
+            )?;
             let Some((tok0, summary)) = step else {
                 let next_cursor = self
                     .engine
@@ -29649,9 +29677,6 @@ mod cuda_engine {
                 {
                     self.engine.save_session_state(&sp, &job.input.prompt_tokens);
                 }
-            }
-            if job.ext.contract.as_ref().is_some_and(|c| c.zdr) {
-                self.engine.scrub_single_stream_state()?;
             }
             let start_in_think = self.engine.tokenizer.think_open_id().is_some_and(|open| {
                 let close = self.engine.tokenizer.think_close_id();
@@ -29903,6 +29928,16 @@ mod cuda_engine {
                 ) {
                     warn!(slot, error = %err, "failed to wipe the slot's DFlash2 shortlist appendix");
                 }
+            }
+        }
+
+        fn scrub_vram_on_release(&self) -> bool {
+            self.engine.scrub_vram_on_release
+        }
+
+        fn scrub_single_stream(&mut self) {
+            if let Err(err) = self.engine.scrub_single_stream_state() {
+                warn!(error = %err, "failed to scrub the single-stream copy of a slot's state");
             }
         }
 
@@ -55428,6 +55463,8 @@ mod tests {
         scrubs: Vec<(usize, Vec<u32>, bool)>,
         /// Simulates a failed state handoff into the reserved slot.
         fail_handoff: bool,
+        /// Scrubs of the global single-stream copy.
+        global_scrubs: usize,
     }
 
     impl ConcurrentSlotBackend for E3PreemptBackend {
@@ -55505,6 +55542,9 @@ mod tests {
             assert!(self.inner.slot_job.contains_key(&slot), "scrub runs before the release");
             self.scrubs.push((slot, private_pages.to_vec(), zdr));
         }
+        fn scrub_single_stream(&mut self) {
+            self.global_scrubs += 1;
+        }
         fn think_ids(&self) -> (Option<i32>, Option<i32>) {
             self.inner.think_ids()
         }
@@ -55521,6 +55561,7 @@ mod tests {
             gate_calls: 0,
             scrubs: Vec::new(),
             fail_handoff: false,
+            global_scrubs: 0,
         }
     }
 
@@ -55612,6 +55653,354 @@ mod tests {
         counts.sort_unstable();
         assert_eq!(counts, vec![2, 3]);
         assert_eq!(sched.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn t3a_yielded_zdr_job_scrubs_the_global_copy_on_handoff_and_on_failure() {
+        use crate::tool_routing::RequestPriority::Interactive;
+        for fail_handoff in [false, true] {
+            let log = Wave2cLogRef::default();
+            let mut be = e3_backend();
+            be.fail_handoff = fail_handoff;
+            let mut sched = wave2c_scheduler(4, 4096);
+            // The arrival is not ZDR, so every global scrub belongs to the yielding ZDR job.
+            let mut arrival = Some(wave2c_job(2, 30, 6, None, None, &log));
+            let mut polls = 0;
+            run_concurrent_batch_with(&mut be, Some(&mut sched), vec![wave2c_job(1, 20, 12, Some(Interactive), None, &log)], || {
+                polls += 1;
+                if polls == 2 { arrival.take() } else { None }
+            });
+            assert_eq!(be.yields, vec![(1, 2)]);
+            assert_eq!(be.global_scrubs, 1, "fail_handoff={fail_handoff}: the yielded ZDR state stayed in the global copy");
+            assert_eq!(sched.telemetry().kv_pages_used, 0);
+        }
+    }
+
+    /// How the fake promotes a lone straggler onto the global single-stream buffers.
+    #[derive(Clone, Copy)]
+    enum T3aPromo {
+        Finish,
+        PreemptAfter(usize),
+        FailCopy,
+    }
+
+    /// Fake backend that tracks which request's state the global single-stream buffers hold,
+    /// separately from slot scrubs. A protected copy (ZDR, or any request under the scrub-all
+    /// setting) that is still there when another request writes the buffers, or at the end, is
+    /// a leak.
+    struct T3aScrubBackend {
+        inner: Wave2cBackend,
+        scrub_all: bool,
+        fail_prefill: bool,
+        fail_chunk: bool,
+        chunked: bool,
+        promo: Option<T3aPromo>,
+        promotions: usize,
+        preemptions: usize,
+        /// `(job, protected)` whose state the global buffers hold.
+        global: Option<(u64, bool)>,
+        slot_scrubs: Vec<(usize, Vec<u32>, bool)>,
+        global_scrubs: Vec<u64>,
+    }
+
+    impl T3aScrubBackend {
+        fn new() -> Self {
+            Self {
+                inner: Wave2cBackend::new(),
+                scrub_all: false,
+                fail_prefill: false,
+                fail_chunk: false,
+                chunked: false,
+                promo: None,
+                promotions: 0,
+                preemptions: 0,
+                global: None,
+                slot_scrubs: Vec::new(),
+                global_scrubs: Vec::new(),
+            }
+        }
+
+        fn write_global(&mut self, job: u64, zdr: bool) {
+            if let Some((held, true)) = self.global {
+                assert_eq!(held, job, "job {held}'s protected state was still in the global copy when job {job} overwrote it");
+            }
+            self.global = Some((job, zdr || self.scrub_all));
+        }
+
+        fn assert_no_protected_global(&self) {
+            assert!(
+                !matches!(self.global, Some((_, true))),
+                "protected state left in the global copy: {:?}",
+                self.global
+            );
+        }
+    }
+
+    fn t3a_job_zdr(job: &ConcurrentJob) -> bool {
+        job.ext.contract.as_ref().is_some_and(|c| c.zdr)
+    }
+
+    impl ConcurrentSlotBackend for T3aScrubBackend {
+        fn max_seq_len(&self) -> usize {
+            self.inner.max_seq_len()
+        }
+        fn serve_single(&mut self, job: ConcurrentJob) {
+            self.inner.serve_single(job);
+        }
+        fn prefill_slot(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &mut ConcurrentJob,
+        ) -> anyhow::Result<SlotPrefillOutcome> {
+            self.write_global(job.job_id, t3a_job_zdr(job));
+            if self.fail_prefill {
+                // The copy into the slot failed part way: the slot holds some of the prompt.
+                self.inner.slot_job.insert(slot, (job.job_id, job.input.prompt_tokens.len()));
+                anyhow::bail!("injected prefill-copy error");
+            }
+            self.inner.prefill_slot(slot, page_table, shared_prefix_rows, job)
+        }
+        fn supports_chunked_bg_prefill(&self, _job: &ConcurrentJob) -> bool {
+            self.chunked
+        }
+        fn step_bg_prefill_chunk(
+            &mut self,
+            slot: usize,
+            page_table: &[u32],
+            shared_prefix_rows: usize,
+            job: &mut ConcurrentJob,
+            cursor: usize,
+            chunk_limit: usize,
+        ) -> anyhow::Result<BgPrefillStep> {
+            self.write_global(job.job_id, t3a_job_zdr(job));
+            let len = job.input.prompt_tokens.len();
+            let end = (cursor + chunk_limit).min(len);
+            if self.fail_chunk && cursor > 0 {
+                self.inner.slot_job.insert(slot, (job.job_id, len));
+                anyhow::bail!("injected chunk error");
+            }
+            if end < len {
+                return Ok(BgPrefillStep::InProgress { next_cursor: end });
+            }
+            self.inner
+                .prefill_slot(slot, page_table, shared_prefix_rows, job)
+                .map(|out| BgPrefillStep::Finished(Box::new(out)))
+        }
+        fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+            self.inner.decode_step(rows)
+        }
+        fn token_text(&mut self, slot: usize, token: i32) -> String {
+            self.inner.token_text(slot, token)
+        }
+        fn release_slot(&mut self, slot: usize) {
+            self.inner.release_slot(slot);
+        }
+        fn scrub_released_slot(&mut self, slot: usize, private_pages: &[u32], zdr: bool) {
+            assert!(self.inner.slot_job.contains_key(&slot), "scrub runs before the release");
+            self.slot_scrubs.push((slot, private_pages.to_vec(), zdr));
+        }
+        fn scrub_vram_on_release(&self) -> bool {
+            self.scrub_all
+        }
+        fn scrub_single_stream(&mut self) {
+            let held = self.global.take().expect("a global scrub with nothing in the global copy");
+            self.global_scrubs.push(held.0);
+        }
+        fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+            self.inner.think_ids()
+        }
+        fn record_turn_trace(&mut self, trace: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+            self.inner.record_turn_trace(trace, zdr);
+        }
+        fn try_promote_lone_slot(
+            &mut self,
+            slot: usize,
+            sched: &mut ConcurrentScheduler,
+            mut ls: LiveConcurrentSlot,
+            poll_new_jobs: &mut dyn FnMut() -> Option<ConcurrentJob>,
+        ) -> LoneSlotPromotion {
+            let Some(promo) = self.promo else {
+                return LoneSlotPromotion::Skipped(ls);
+            };
+            self.promotions += 1;
+            self.write_global(ls.job.job_id, ls.zdr());
+            if let T3aPromo::FailCopy = promo {
+                return LoneSlotPromotion::Failed {
+                    ls,
+                    err: "injected copy failure".into(),
+                };
+            }
+            let mut emitted = 0usize;
+            loop {
+                if let T3aPromo::PreemptAfter(n) = promo
+                    && emitted == n
+                    && let Some(arriving) = poll_new_jobs()
+                {
+                    self.preemptions += 1;
+                    return LoneSlotPromotion::Preempted {
+                        ls,
+                        arriving: Box::new(arriving),
+                    };
+                }
+                let tok = ls.next_token + 1;
+                ls.rope_pos += 1;
+                emitted += 1;
+                if let Some(reason) = accept_concurrent_token(&mut self.inner, sched, slot, &mut ls, tok) {
+                    return LoneSlotPromotion::Finished { ls, reason };
+                }
+            }
+        }
+    }
+
+    fn t3a_count(scrubs: &[u64], job: u64) -> usize {
+        scrubs.iter().filter(|j| **j == job).count()
+    }
+
+    #[test]
+    fn area1_failed_prefill_retires_private_slot() {
+        use crate::tool_routing::RequestPriority::Interactive;
+        let log = Wave2cLogRef::default();
+        let mut backend = T3aScrubBackend::new();
+        backend.fail_prefill = true;
+        let mut sched = wave2c_scheduler(2, 32);
+        let job = wave2c_job(1, 16, 2, Some(Interactive), None, &log);
+        let mut live = std::collections::BTreeMap::new();
+        assert!(admit_concurrent_job(&mut backend, &mut sched, &mut live, job).is_none());
+        assert!(log.lock().unwrap().done[0].1.is_err());
+        assert_eq!(sched.active_slots(), 0);
+        assert_eq!(backend.slot_scrubs.len(), 1, "the failed slot was released without a scrub");
+        assert!(backend.slot_scrubs[0].2, "scrubbed as ZDR");
+        assert_eq!(backend.slot_scrubs[0].1.len(), 1, "its one private page");
+        assert_eq!(backend.inner.released, [backend.slot_scrubs[0].0]);
+        assert_eq!(backend.global_scrubs, [1], "the partial global copy was not scrubbed");
+        backend.assert_no_protected_global();
+    }
+
+    #[test]
+    fn t3a_zdr_completion_scrubs_each_slot_and_each_global_copy() {
+        use crate::tool_routing::RequestPriority::Interactive;
+        let log = Wave2cLogRef::default();
+        let mut be = T3aScrubBackend::new();
+        let mut sched = wave2c_scheduler(4, 4096);
+        let jobs = vec![
+            wave2c_job(1, 20, 3, Some(Interactive), None, &log),
+            wave2c_job(2, 20, 3, Some(Interactive), None, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert_eq!(be.slot_scrubs.len(), 2);
+        assert!(be.slot_scrubs.iter().all(|s| s.2));
+        assert_eq!((t3a_count(&be.global_scrubs, 1), t3a_count(&be.global_scrubs, 2)), (1, 1));
+        be.assert_no_protected_global();
+    }
+
+    #[test]
+    fn t3a_promoted_zdr_straggler_scrubs_slot_and_global_on_every_exit() {
+        use crate::tool_routing::RequestPriority::Interactive;
+        // Completion on the promoted path.
+        let log = Wave2cLogRef::default();
+        let mut be = T3aScrubBackend::new();
+        be.promo = Some(T3aPromo::Finish);
+        let mut sched = wave2c_scheduler(16, 4096);
+        let jobs = vec![
+            wave2c_job(1, 16, 3, Some(Interactive), None, &log),
+            wave2c_job(2, 16, 20, Some(Interactive), None, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert_eq!(be.promotions, 1);
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, 20);
+        assert_eq!(be.slot_scrubs.len(), 2, "both slots scrubbed");
+        assert_eq!(t3a_count(&be.global_scrubs, 2), 2, "prefill and promotion copies both scrubbed");
+        be.assert_no_protected_global();
+        assert_eq!(sched.telemetry().kv_pages_used, 0);
+
+        // Preemption back to the slot, then a second promotion to completion.
+        let log = Wave2cLogRef::default();
+        let mut be = T3aScrubBackend::new();
+        be.promo = Some(T3aPromo::PreemptAfter(3));
+        let mut sched = wave2c_scheduler(16, 4096);
+        let jobs = vec![
+            wave2c_job(1, 16, 2, Some(Interactive), None, &log),
+            wave2c_job(2, 16, 25, Some(Interactive), None, &log),
+        ];
+        let mut late = Some(wave2c_job(3, 16, 4, Some(Interactive), None, &log));
+        let mut poll = 0usize;
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || {
+            poll += 1;
+            if poll == 3 { late.take() } else { None }
+        });
+        assert_eq!(be.preemptions, 1);
+        assert!(be.promotions >= 2);
+        assert_eq!(wave2c_done(&log, 2).completion_tokens, 25);
+        assert_eq!(wave2c_done(&log, 3).completion_tokens, 4);
+        assert_eq!(
+            t3a_count(&be.global_scrubs, 2),
+            1 + be.promotions,
+            "the preempted promotion's global copy was not scrubbed"
+        );
+        assert_eq!(be.slot_scrubs.len(), 3);
+        be.assert_no_protected_global();
+
+        // A failed copy onto the global buffers.
+        let log = Wave2cLogRef::default();
+        let mut be = T3aScrubBackend::new();
+        be.promo = Some(T3aPromo::FailCopy);
+        let mut sched = wave2c_scheduler(16, 4096);
+        let jobs = vec![
+            wave2c_job(1, 16, 2, Some(Interactive), None, &log),
+            wave2c_job(2, 16, 20, Some(Interactive), None, &log),
+        ];
+        run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+        assert_eq!(be.promotions, 1);
+        assert!(log.lock().unwrap().done.iter().any(|(j, r)| *j == 2 && r.is_err()));
+        assert_eq!(be.slot_scrubs.len(), 2);
+        assert_eq!(t3a_count(&be.global_scrubs, 2), 2, "the failed promotion's global copy was not scrubbed");
+        be.assert_no_protected_global();
+        assert_eq!(sched.telemetry().kv_pages_used, 0);
+    }
+
+    #[test]
+    fn t3a_scrub_all_setting_scrubs_global_copies_of_ordinary_requests() {
+        for scrub_all in [true, false] {
+            let log = Wave2cLogRef::default();
+            let mut be = T3aScrubBackend::new();
+            be.scrub_all = scrub_all;
+            be.promo = Some(T3aPromo::Finish);
+            let mut sched = wave2c_scheduler(16, 4096);
+            // Not ZDR: only the administrator's setting asks for scrubs.
+            let jobs = vec![wave2c_job(1, 16, 3, None, None, &log), wave2c_job(2, 16, 20, None, None, &log)];
+            run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+            assert_eq!(be.promotions, 1);
+            if scrub_all {
+                assert_eq!(t3a_count(&be.global_scrubs, 1), 1);
+                assert_eq!(t3a_count(&be.global_scrubs, 2), 2, "prefill and promoted copies");
+                be.assert_no_protected_global();
+            } else {
+                assert!(be.global_scrubs.is_empty(), "ordinary requests keep their state for reuse");
+            }
+            assert_eq!(be.slot_scrubs.len(), 2, "slot scrubs are always offered, with the ZDR flag");
+            assert!(be.slot_scrubs.iter().all(|s| !s.2));
+        }
+    }
+
+    #[test]
+    fn t3a_chunked_prefill_scrubs_the_global_copy_when_it_finishes_or_fails() {
+        use crate::tool_routing::RequestPriority::Background;
+        for fail_chunk in [false, true] {
+            let log = Wave2cLogRef::default();
+            let mut be = T3aScrubBackend::new();
+            be.chunked = true;
+            be.fail_chunk = fail_chunk;
+            let mut sched = wave2c_scheduler(4, 1024);
+            let jobs = vec![wave2c_job(1, 4096, 2, Some(Background), None, &log)];
+            run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
+            assert_eq!(log.lock().unwrap().done[0].1.is_err(), fail_chunk);
+            assert_eq!(be.global_scrubs, [1], "fail_chunk={fail_chunk}: the chunked global copy was not scrubbed");
+            assert_eq!(be.slot_scrubs.len(), 1);
+            be.assert_no_protected_global();
+            assert_eq!(sched.telemetry().kv_pages_used, 0);
+        }
     }
 
     #[test]

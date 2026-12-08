@@ -73,7 +73,7 @@ Both machines are DGX Sparks with the same GB10 GPU, driver and CUDA version, an
 | Tool calls, C=1 / C=8 (tok/s) | **100.2 / 176.8** | 83.5 / 161.7 |
 | Recovery after a mid-decode cancel (ms, lower is better) | **60.1** | 230.1 |
 | 180 s soak at C=4, requests completed (0 errors on both) | **284** | 277 |
-| Peak memory used (GiB, lower is better) | **51.1** | 80.8 |
+| Peak memory used (GB, lower is better) | **51.1** | 80.8 |
 
 ### Where Basalt is ahead
 

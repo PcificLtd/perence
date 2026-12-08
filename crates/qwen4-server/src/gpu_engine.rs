@@ -69082,7 +69082,7 @@ mod tests {
         );
     }
 
-    /// Live GB10 hardware verification test (run explicitly on `spark-1990` via
+    /// Live GB10 hardware verification test (run explicitly on a DGX Spark via
     /// `cargo test --release -p qwen4-server --features cuda -- --ignored --nocapture`).
     #[cfg(feature = "cuda")]
     #[ignore]
@@ -69182,7 +69182,9 @@ mod tests {
         drop(gc);
 
         // 6. Live GPU-Direct ATS Engram gather vs CPU lookup_batch_fp8 on real 20.48 GB shards.
-        let ckpt = Path::new("/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4");
+        let ckpt_dir = std::env::var("MODEL_DIR")
+            .expect("set MODEL_DIR to the Qwen4-35B-A3B-NVFP4 checkpoint directory");
+        let ckpt = Path::new(&ckpt_dir);
         let cubin = [
             Path::new("target/qwen4_sm121a.cubin"),
             Path::new("../../target/qwen4_sm121a.cubin"),
@@ -69190,7 +69192,7 @@ mod tests {
         .into_iter()
         .find(|p| p.exists())
         .expect("qwen4_sm121a.cubin must exist");
-        assert!(ckpt.exists(), "checkpoint must exist on spark-1990");
+        assert!(ckpt.exists(), "checkpoint from MODEL_DIR must exist");
         {
             let t_open = Instant::now();
             let rt = SsdEngramRuntime::open_from_safetensors_dir_deferred(
@@ -69345,7 +69347,9 @@ mod tests {
         use crate::qwen4_vision::{PreprocessedImage, VisionEncoderGpu, VIT_PATCH_DIM, VIT_ROPE_HALF_DIM};
         use qwen4_kernels::backend::CudaBackend;
 
-        let ckpt = Path::new("/home/maximillan/models/qwen4-35b-a3b/RadixArk--Qwen4-35B-A3B-NVFP4");
+        let ckpt_dir = std::env::var("MODEL_DIR")
+            .expect("set MODEL_DIR to the Qwen4-35B-A3B-NVFP4 checkpoint directory");
+        let ckpt = Path::new(&ckpt_dir);
         let cubin = [
             Path::new("target/qwen4_sm121a.cubin"),
             Path::new("../../target/qwen4_sm121a.cubin"),

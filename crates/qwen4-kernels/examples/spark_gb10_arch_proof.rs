@@ -1752,10 +1752,8 @@ mod gpu {
     }
 
     pub fn run() {
-        let base_dir = std::env::var("PERENCE_BASE_DIR")
-            .unwrap_or_else(|_| "/home/maximillan/perence-fix-arch-kernels-base".into());
-        let fix_dir = std::env::var("PERENCE_FIX_DIR")
-            .unwrap_or_else(|_| "/home/maximillan/perence-fix-arch-kernels".into());
+        let base_dir = std::env::var("PERENCE_BASE_DIR").expect("set PERENCE_BASE_DIR to a checkout with built cubins");
+        let fix_dir = std::env::var("PERENCE_FIX_DIR").expect("set PERENCE_FIX_DIR to a checkout with built cubins");
         let backend = CudaBackend::new(0).expect("init CUDA device 0");
         let props = backend.device_properties();
         println!(

@@ -44,7 +44,6 @@ __device__ __forceinline__ void nvfp4_tc_accum_b16_v30_sm120(
     const int g = lane >> 2;
     const int t = lane & 3;
     const int o2 = ((t & 1) << 3) | ((t & 2) << 1);
-    const uint32_t sel = (t & 2) ? 0x3276u : 0x5410u;
     const bool two = B > 8;
     const bool tok0 = g < B;
     const bool tok1 = g + 8 < B;
@@ -56,7 +55,8 @@ __device__ __forceinline__ void nvfp4_tc_accum_b16_v30_sm120(
 
     #pragma unroll 1
     for (int c = warp_id; c < n_chunks; c += 4) {
-        const uint32_t lo0 = s.lo0, lo1 = s.lo1, hi0 = s.hi0, hi1 = s.hi1, slo = s.slo, shi = s.shi;
+        const uint4 wv = s.wv;
+        const uint32_t sv = s.sv;
         if (c + 4 < n_chunks) nvfp4_tc_load_chunk_v17_sm120(s, c + 4);
 
         uint2 xv0[4];
@@ -64,17 +64,13 @@ __device__ __forceinline__ void nvfp4_tc_accum_b16_v30_sm120(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             xv0[j] = tok0 ? *reinterpret_cast<const uint2*>(xg0 + (c << 6) + (j << 4)) : make_uint2(0u, 0u);
-            xv1[j] = tok1 ? *reinterpret_cast<const uint2*>(xg1 + (c << 6) + (j << 4)) : make_uint2(0u, 0u);
+            if (two) {
+                xv1[j] = tok1 ? *reinterpret_cast<const uint2*>(xg1 + (c << 6) + (j << 4)) : make_uint2(0u, 0u);
+            }
         }
 
-        const uint32_t plo0 = __shfl_xor_sync(0xffffffffu, lo0, 2);
-        const uint32_t plo1 = __shfl_xor_sync(0xffffffffu, lo1, 2);
-        const uint32_t phi0 = __shfl_xor_sync(0xffffffffu, hi0, 2);
-        const uint32_t phi1 = __shfl_xor_sync(0xffffffffu, hi1, 2);
-        const uint32_t wl0 = __byte_perm(lo0, plo0, sel);
-        const uint32_t wl1 = __byte_perm(lo1, plo1, sel);
-        const uint32_t wh0 = __byte_perm(hi0, phi0, sel);
-        const uint32_t wh1 = __byte_perm(hi1, phi1, sel);
+        uint32_t wl0, wl1, wh0, wh1, slo, shi;
+        nvfp4_tc_unpack_chunk_v17_sm120(wv, sv, lane, wl0, wl1, wh0, wh1, slo, shi);
         const float2 sl01 = fp8x2_to_f2(static_cast<uint16_t>(slo & 0xFFFFu));
         const float2 sl23 = fp8x2_to_f2(static_cast<uint16_t>(slo >> 16));
         const float2 sh01 = fp8x2_to_f2(static_cast<uint16_t>(shi & 0xFFFFu));
@@ -1716,7 +1712,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
 // weight fragments to four 16-row slabs. For B = 256 this halves the number of row groups
 // that read each weight tile, from eight to four. One 16-row score buffer serves all slabs
 // in turn to keep enough shared memory for two blocks per multiprocessor.
-#define V30_LM_MAX_SPLITS 96
+#define V30_LM_MAX_SPLITS 340
 
 // Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1). nvb = num_v_blocks > 0 ? num_v_blocks : 32.
 // Writes the V29 [B, nvb, 32] partials, sorted by value descending and ID ascending.
@@ -1837,16 +1833,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int bo = (kk << 5) + (tq << 2);
-            uint32_t af[M_TILES][4];
-            uint32_t sfa[M_TILES];
+            uint32_t af[M_TILES][4] = {};
+            uint32_t sfa[M_TILES] = {};
             #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
-                const int r = mt * 16 + g;
-                af[mt][0] = lds_b32_v26(&s_a[r][bo]);
-                af[mt][1] = lds_b32_v26(&s_a[r + 8][bo]);
-                af[mt][2] = lds_b32_v26(&s_a[r][bo + 16]);
-                af[mt][3] = lds_b32_v26(&s_a[r + 8][bo + 16]);
-                sfa[mt] = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
+                if (row0 + mt * 16 < B) {
+                    const int r = mt * 16 + g;
+                    af[mt][0] = lds_b32_v26(&s_a[r][bo]);
+                    af[mt][1] = lds_b32_v26(&s_a[r + 8][bo]);
+                    af[mt][2] = lds_b32_v26(&s_a[r][bo + 16]);
+                    af[mt][3] = lds_b32_v26(&s_a[r + 8][bo + 16]);
+                    sfa[mt] = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
+                }
             }
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {

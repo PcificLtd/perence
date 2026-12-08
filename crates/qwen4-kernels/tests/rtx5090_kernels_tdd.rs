@@ -756,11 +756,24 @@ fn tdd_qwen4_sm120_cu_hardware_performance_and_correctness_invariants() {
     .unwrap();
 
     // 1. FP8 KV cache reads in attention MUST use normal cacheable loads (preserving 8x GQA L2
-    //    cache reuse on RTX 5090's 96 MiB L2) rather than streaming evict-first `ld_cs_u2_sm120`.
-    assert!(
-        !sm120_src.contains("ld_cs_u2_sm120"),
-        "FP8 KV cache loads must not use streaming evict-first ld_cs_u2_sm120 (breaks 8x GQA L2 reuse)"
-    );
+    //    cache reuse on RTX 5090's 96 MiB L2) rather than streaming evict-first `ld_cs_u2_sm120`
+    //    (`ld_cs_u2_sm120` is allowed only as a helper for one-shot NVFP4 `w_scales` streaming).
+    for attn_fn in [
+        "void fused_full_attn_decode_fp8_d256_batched_devpos(",
+        "void full_attn_decode_fp8_tc_b8_v20_sm120(",
+        "void full_attn_paged_fp8_decode_multi_slot_v13_sm120(",
+    ] {
+        if let Some(start) = sm120_src.find(attn_fn) {
+            let end = sm120_src[start..]
+                .find("\nextern \"C\"")
+                .map(|off| start + off)
+                .unwrap_or(sm120_src.len());
+            assert!(
+                !sm120_src[start..end].contains("ld_cs_u2_sm120"),
+                "FP8 KV cache loads in {attn_fn} must not use streaming evict-first ld_cs_u2_sm120"
+            );
+        }
+    }
 
     // 2. Zero s_lut shared-memory LUTs in qwen4_sm120.cu: lm_head GEMV must use direct register
     //    Blackwell FP4 decode (`decode_fp4x2_to_h2_sm120`) + packed `__hfma2` with 0 bytes SMEM.
@@ -5009,16 +5022,17 @@ fn tdd_v11_qwen4_sm120_exports_all_v11_kernels_and_surgical_invariants() {
     }
 
     // SMOKING GUN #5: 4 KiB SMEM-staged moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120 for B=1..=8
-    // (V12 upgraded weight loads to L2::evict_normal to share duplicate intra-layer experts across B>1).
+    // (Batch 1 upgraded one-shot routed weight loads to L2::evict_first `ld_cs_*` so routed experts
+    // never evict hot L2 state on RTX 5090).
     {
         let moe_gu = body_of("void moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120(");
         assert!(
             moe_gu.contains("uint4 s_x[256]")
                 && moe_gu.contains("smem_x_swiz_u4_sm120")
-                && moe_gu.contains("ld_l2_normal_u8_v8_sm120")
+                && moe_gu.contains("ld_cs_u8_v8_sm120")
                 && moe_gu.contains("ld_l2_normal_u4_sm120")
                 && moe_gu.contains("gridDim.z > 1"),
-            "moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120 must stage X_fp16 in 4 KiB swizzled SMEM s_x[256], load with ld_l2_normal_u8_v8_sm120/ld_l2_normal_u4_sm120, and support both (128,8,B) and (128,B*8,1) grids"
+            "moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120 must stage X_fp16 in 4 KiB swizzled SMEM s_x[256], stream 32B-aligned loads with ld_cs_u8_v8_sm120, and support both (128,8,B) and (128,B*8,1) grids"
         );
     }
 }
@@ -5507,16 +5521,16 @@ fn tdd_v12_qwen4_sm120_l2_normal_moe_and_3x_occupancy_lmhead_invariants() {
         );
     }
 
-    // V12-A: BOTH DirectL2Batched MoE kernels MUST use ld_l2_normal_* and ZERO ld_cs_*!
+    // V12-A / Batch 1: BOTH DirectL2Batched MoE kernels use streaming `ld_cs_*` (evict-first) so
+    // one-shot routed expert weights never thrash the 60 MiB hardware-persisting L2 window.
     {
         let moe_gu = body_of("void moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120(");
         assert!(
-            moe_gu.contains("ld_l2_normal_u8_v8_sm120")
-                && moe_gu.contains("ld_l2_normal_u32_sm120")
+            moe_gu.contains("ld_cs_u8_v8_sm120")
+                && moe_gu.contains("ld_cs_u32_sm120")
                 && moe_gu.contains("ld_l2_normal_u4_sm120")
-                && moe_gu.contains("ld_l2_normal_u16_sm120")
-                && !moe_gu.contains("ld_cs_"),
-            "moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120 must use ld_l2_normal_* and ZERO ld_cs_* so duplicate intra-layer experts stay in the 36 MiB non-pinned L2 partition"
+                && moe_gu.contains("ld_l2_normal_u16_sm120"),
+            "moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120 must stream 32B-aligned routed weights with ld_cs_*"
         );
 
         let moe_dn = body_of("void moe_nvfp4_down_reduce_l2_batched_sm120(");
@@ -5526,13 +5540,12 @@ fn tdd_v12_qwen4_sm120_l2_normal_moe_and_3x_occupancy_lmhead_invariants() {
             "moe_nvfp4_down_reduce_l2_batched_sm120 must keep s_fp4_bf16_lut hoisted ABOVE pdl_wait_primary()"
         );
         assert!(
-            moe_dn.contains("ld_l2_normal_u8_v8_sm120")
-                && moe_dn.contains("ld_l2_normal_u32_sm120")
+            moe_dn.contains("ld_cs_u8_v8_sm120")
+                && moe_dn.contains("ld_cs_u32_sm120")
                 && moe_dn.contains("ld_l2_normal_u4_sm120")
                 && moe_dn.contains("ld_l2_normal_u16_sm120")
-                && !moe_dn.contains("ld_cs_")
                 && !moe_dn.contains("atomicAdd"),
-            "moe_nvfp4_down_reduce_l2_batched_sm120 must use 32B-aligned ld_l2_normal_u8_v8_sm120 + ld_l2_normal_u4_sm120 fallback, ZERO ld_cs_*, and ZERO atomicAdd"
+            "moe_nvfp4_down_reduce_l2_batched_sm120 must use 32B-aligned ld_cs_u8_v8_sm120 + ld_l2_normal_u4_sm120 fallback and ZERO atomicAdd"
         );
 
         // Keep L2::evict_first (`ld_cs_*`) untouched for B=1 DirectStreamingB1 and full-vocab lm_head!
@@ -8311,9 +8324,7 @@ fn tdd_v17_qwen4_sm120_tensor_core_kernels_exported_with_frozen_abi() {
     let accum = v17_helper_body(&src, "__device__ __forceinline__ void nvfp4_tc_accum_v17_sm120(");
     for needle in [
         "const int o2 = ((t & 1) << 3) | ((t & 2) << 1);",
-        "const uint32_t sel = (t & 2) ? 0x3276u : 0x5410u;",
-        "__shfl_xor_sync(0xffffffffu, lo0, 2)",
-        "__byte_perm(lo0, plo0, sel)",
+        "nvfp4_tc_unpack_chunk_v17_sm120(",
         "(c << 6) + (j << 4)",
         "mma_m16n8k16_f16_v17_sm120(",
         "acc[0] = fmaf(d0, sc_lo, acc[0]);",
@@ -8325,9 +8336,13 @@ fn tdd_v17_qwen4_sm120_tensor_core_kernels_exported_with_frozen_abi() {
         assert!(accum.contains(needle), "nvfp4_tc_accum_v17_sm120 must contain `{needle}`");
     }
     let load = v17_helper_body(&src, "__device__ __forceinline__ void nvfp4_tc_load_chunk_v17_sm120(");
-    assert!(load.contains("s.w_lo + 8 * c)") && load.contains("s.w_lo + 8 * c + 4)"), "chunk c = two 16-byte spans");
+    assert!(
+        load.contains("ld_cs_u4_sm120(s.w_ptr + (c << 1))")
+            && load.contains("ld_evict_last_u4_v18_sm120(s.w_ptr + (c << 1))"),
+        "chunk c uses 128-bit uint4 streaming / evict-last loads"
+    );
     let begin = v17_helper_body(&src, "__device__ __forceinline__ Nvfp4TcStreamV17Sm120 nvfp4_tc_begin_v17_sm120(");
-    assert!(begin.contains("+ t;"), "lane t loads u32 index t of each 16-byte span");
+    assert!(begin.contains("+ (t & 1);"), "lanes t=0..3 own one 16-byte span each");
     let store = v17_helper_body(&src, "__device__ __forceinline__ float tc_tile_sum_v17_sm120(");
     assert!(store.contains("((s_red[0][l][j] + s_red[1][l][j]) + s_red[2][l][j]) + s_red[3][l][j]"), "warp-order sum");
     let tile = v17_helper_body(&src, "__device__ __forceinline__ void tc_tile_store_f32_v17_sm120(");
@@ -9693,7 +9708,7 @@ fn tdd_v19_qwen4_sm120_kernels_exported_with_frozen_abi() {
     let acc = v17_helper_body(&src, "__device__ __forceinline__ void nvfp4_tc_accum_bf16x_v19_sm120(");
     for needle in [
         "const int o2 = ((t & 1) << 3) | ((t & 2) << 1);",
-        "const uint32_t sel = (t & 2) ? 0x3276u : 0x5410u;",
+        "nvfp4_tc_unpack_chunk_v17_sm120(",
         "mma_m16n8k16_bf16_c0_v19_sm120(",
         "fp4x2_to_bf16x2_bits_v19_sm120(wl)",
         "acc[0] = fmaf(d0, sc_lo, acc[0]);",
@@ -10615,17 +10630,15 @@ fn tdd_v21_qwen4_sm120_kernels_exported_with_frozen_abi() {
     let c = v13_body_of(&src, "void dflash2_conv_proj_and_grouped_conv_v21_sm120(");
     for needle in [
         "mma_m16n8k16_bf16_v17_sm120(",
-        "coeffs_all[(size_t)col * 512 + row]",
-        "atomicAdd(conv_done, 1u)",
-        "static_cast<uint32_t>((N >> 4) - 1)",
-        "*conv_done = 0u;",
-        "__ldcg(&coeffs_all[",
-        "for (int idx = tid; idx < B * 2048; idx += 128)",
+        "s_coeff[8][2][8]",
         "pdl_launch_dependents();",
     ] {
         assert!(c.contains(needle), "v21 conv_proj + grouped conv must contain `{needle}`");
     }
-    assert!(!c.contains("__nanosleep") && !c.contains("while ("), "v21 conv fusion never spins");
+    assert!(
+        !c.contains("__nanosleep") && !c.contains("while (") && !c.contains("atomicAdd(conv_done"),
+        "v21 group-local conv fusion never spins or waits on conv_done"
+    );
 }
 
 fn v21_permutation(n: usize, mul: usize, add: usize) -> Vec<usize> {

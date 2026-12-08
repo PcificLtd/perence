@@ -2612,7 +2612,7 @@ pub struct ConcurrentSpecPartition {
 }
 
 /// Number of plain decode ticks a low-acceptance slot waits before re-probing speculation.
-pub const SLOT_SPEC_COOLDOWN_TICKS: u32 = 16;
+pub const SLOT_SPEC_COOLDOWN_TICKS: u32 = 32;
 /// Extended cooldown on unified-memory Spark (`273 GB/s` bus) so prose batches stay in plain
 /// decode rather than burning slow `B = C * K` verify probes every 16 tokens.
 pub const SLOT_SPEC_COOLDOWN_TICKS_UMA: u32 = 48;
@@ -2665,11 +2665,11 @@ fn read_cgroup_v2_available_bytes() -> Option<usize> {
     crate::adaptive_ecu::read_own_cgroup_v2_available_bytes()
 }
 
-/// Returns `true` when a plain concurrent decode step on unified memory should skip per-tick
-/// DFlash2 ring ingest (saving `~26.2 MB/tick` of LPDDR5X traffic and host staging while every
-/// slot is in sustained low-acceptance plain prose; V31 partial-ring attention resumes cleanly).
-pub fn should_skip_plain_ring_ingest(unified_memory: bool, all_slots_in_cooldown: bool) -> bool {
-    unified_memory && all_slots_in_cooldown
+/// Returns `true` when a plain concurrent decode step should skip per-tick DFlash2 ring ingest
+/// while every slot is in sustained low-acceptance plain cooldown (saving the 5-layer DFlash2
+/// forward pass + host staging; V31 partial-ring attention resumes cleanly on re-probe).
+pub fn should_skip_plain_ring_ingest(_unified_memory: bool, all_slots_in_cooldown: bool) -> bool {
+    all_slots_in_cooldown
 }
 /// Minimum speculative rounds before acceptance gating can pause a slot.
 pub const SLOT_SPEC_WARMUP_ROUNDS: u32 = 3;
@@ -2800,7 +2800,7 @@ impl SlotSpecTracker {
         } else {
             SLOT_SPEC_WARMUP_ROUNDS
         };
-        let failed_probe = unified_memory && was_probe && prev_rounds > 0 && e < breakeven;
+        let failed_probe = was_probe && prev_rounds > 0 && e < breakeven;
         if failed_probe || (self.rounds >= warmup && self.ema_emit < exit_below && e < breakeven) {
             self.cooldown = if unified_memory {
                 SLOT_SPEC_COOLDOWN_TICKS_UMA
@@ -2818,25 +2818,23 @@ impl SlotSpecTracker {
 
     pub fn record_plain_tick_for_hw(&mut self, unified_memory: bool) {
         self.last_was_spec = false;
+        let cooldown_ticks = if unified_memory {
+            SLOT_SPEC_COOLDOWN_TICKS_UMA
+        } else {
+            SLOT_SPEC_COOLDOWN_TICKS
+        };
         if self.cooldown > 0 {
             self.cooldown -= 1;
             if self.cooldown == 0 {
-                if unified_memory {
-                    // Single explicit re-probe round without wiping EMA history back to 4.0.
-                    self.rounds = SLOT_SPEC_WARMUP_ROUNDS.saturating_sub(1);
-                    self.probe_pending = true;
-                } else {
-                    // Discrete GPUs preserve the legacy 3-round warmup after cooldown.
-                    self.rounds = 0;
-                    self.ema_emit = 4.0;
-                    self.probe_pending = false;
-                }
+                // Single explicit re-probe round without wiping EMA history back to 4.0.
+                self.rounds = SLOT_SPEC_WARMUP_ROUNDS.saturating_sub(1);
+                self.probe_pending = true;
             }
-        } else if unified_memory && !self.probe_pending {
+        } else if !self.probe_pending {
             // Outside cooldown nothing else re-probes a slot: neither one never probed nor one a
             // rise in the measured breakeven moved to plain decode.
             self.plain_ticks_unprobed = self.plain_ticks_unprobed.saturating_add(1);
-            if self.plain_ticks_unprobed >= SLOT_SPEC_COOLDOWN_TICKS_UMA {
+            if self.plain_ticks_unprobed >= cooldown_ticks {
                 self.plain_ticks_unprobed = 0;
                 self.probe_pending = true;
             }
@@ -3388,7 +3386,7 @@ pub fn select_adaptive_spec_k_v10(
     max_k_override: Option<usize>,
     unified_memory: bool,
 ) -> usize {
-    if max_k_override.is_some() || !unified_memory || c < 4 {
+    if max_k_override.is_some() || c < 4 {
         return select_adaptive_spec_k_for_hw(lens, max_rows, c, k_fit, max_k_override, unified_memory);
     }
     let max_fit_rows = max_rows / c.max(1);
@@ -3997,8 +3995,8 @@ pub const V25_PLE_ROLLBACK: usize = 15;
 pub const V25_STOCH_VERIFY: usize = 17;
 
 /// Smallest non-speculative concurrent step that takes the batched `cuBLASLt` `lm_head` (one GEMM
-/// for all rows instead of `C / 8` serial fused top-k chunks).
-pub const CONCURRENT_BATCHED_LMHEAD_MIN_C: usize = 16;
+/// for all rows instead of `C / 8` serial fused top-k chunks; `C = 1..=16` uses 510-CTA V30 B16).
+pub const CONCURRENT_BATCHED_LMHEAD_MIN_C: usize = 17;
 
 /// Index of `gpu_logits_topk32_stage1_v25_sm120` in [`V25_KERNEL_ABI`].
 pub const V25_LOGITS_TOPK32_STAGE1: usize = 16;
@@ -26092,11 +26090,21 @@ mod cuda_engine {
         let mut n_splits = v.splits as i32;
         let mut rows = b;
         let mut p_red_out16 = out16_ptr.unwrap_or(0);
+        let mut p_red_out = if p_red_out16 != 0
+            && ctx.use_sm120
+            && b <= 8
+            && matches!(fa.o_proj, DenseWeight::Nvfp4 { .. })
+            && full_attn_bf16_nvfp4_ready(ctx, fa, b).is_none()
+        {
+            0u64
+        } else {
+            p_out
+        };
         // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args): merges
-        // `[B, 16, splits, 256]` partials with gate and writes both FP32 `out` and FP16 `out16`.
+        // `[B, 16, splits, 256]` partials with gate and writes FP16 `out16` (and nullable FP32 `out`).
         unsafe {
             let mut args: [*mut c_void; 8] =
-                kernel_args![p_po, p_pm, p_pl, p_gate, p_out, p_red_out16, n_splits, rows];
+                kernel_args![p_po, p_pm, p_pl, p_gate, p_red_out, p_red_out16, n_splits, rows];
             launch_pdl_if_supported(reduce_fn, (16, b as u32, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
         Ok(out16_ptr)
@@ -30162,6 +30170,16 @@ mod cuda_engine {
                     &mut args_dec,
                 )?;
             }
+            let mut p_red_out = if p_out_fp16 != 0
+                && ctx.use_sm120
+                && b <= 8
+                && matches!(fa.o_proj, DenseWeight::Nvfp4 { .. })
+                && full_attn_bf16_nvfp4_ready(ctx, fa, b).is_none()
+            {
+                0u64
+            } else {
+                p_out
+            };
             // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args).
             unsafe {
                 let mut args_red: [*mut c_void; 8] = [
@@ -30169,7 +30187,7 @@ mod cuda_engine {
                     (&mut p_part_m as *mut u64).cast(),
                     (&mut p_part_l as *mut u64).cast(),
                     (&mut p_gate as *mut u64).cast(),
-                    (&mut p_out as *mut u64).cast(),
+                    (&mut p_red_out as *mut u64).cast(),
                     (&mut p_out_fp16 as *mut u64).cast(),
                     (&mut ns_arg as *mut i32).cast(),
                     (&mut b_arg as *mut i32).cast(),
@@ -34350,14 +34368,14 @@ mod cuda_engine {
 
     /// V19 routed experts: the V15 expert-major gate/up + SwiGLU (groups already written by the
     /// V19 Stage 2), then the atomic down into `block_out`. No group build, no slot reduce.
-    fn launch_v19_expert_major_moe(
+    /// Launches the live V33 / V15 expert-major MoE `gate_up + SwiGLU` kernel (shared by both
+    /// `launch_v19_expert_major_moe` and `/debug/profile` so component timings match live decode).
+    fn launch_v19_moe_gate_up_profile_parity(
         ctx: &DenseCtx<'_>,
-        down_atomic: &CudaFunction,
         b: i32,
-        (gate_up, down): ([u64; 6], [u64; 3]),
-        routed: (u64, u64, u64),
+        gate_up: [u64; 6],
+        x_fp16_and_mid: (u64, u64),
         em: ExpertMajorScratchPtrs,
-        out: u64,
     ) -> Result<()> {
         let Some(gate_up_fn) = ctx
             .k
@@ -34368,7 +34386,7 @@ mod cuda_engine {
             bail!("V19 MoE selected without `{V15_MOE_GATE_UP_EXPERT_MAJOR}`");
         };
         let [mut p_gu8, mut p_gsc, mut p_gts, mut p_uu8, mut p_usc, mut p_uts] = gate_up;
-        let (p_w, mut p_x_fp16, mut p_mid) = routed;
+        let (mut p_x_fp16, mut p_mid) = x_fp16_and_mid;
         let mut p_num = em.num_active;
         let mut p_act = em.active_experts;
         let mut p_off = em.group_offsets;
@@ -34391,8 +34409,21 @@ mod cuda_engine {
                 (&mut p_x_fp16 as *mut u64).cast(),
                 (&mut p_mid as *mut u64).cast(),
             ];
-            launch_pdl_if_supported(gate_up_fn, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
+            launch_pdl_if_supported(gate_up_fn, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)
         }
+    }
+
+    fn launch_v19_expert_major_moe(
+        ctx: &DenseCtx<'_>,
+        down_atomic: &CudaFunction,
+        b: i32,
+        (gate_up, down): ([u64; 6], [u64; 3]),
+        routed: (u64, u64, u64),
+        em: ExpertMajorScratchPtrs,
+        out: u64,
+    ) -> Result<()> {
+        let (p_w, p_x_fp16, p_mid) = routed;
+        launch_v19_moe_gate_up_profile_parity(ctx, b, gate_up, (p_x_fp16, p_mid), em)?;
         launch_v19_moe_down_atomic(ctx, down_atomic, down, (p_w, p_mid), em, out, b)
     }
 
@@ -46207,7 +46238,7 @@ mod cuda_engine {
             // Launch parallel CPU grammar bitmask computation on idle cores RIGHT NOW — before
             // VerifyLayer0 + VerifyRest (~20-40 ms GPU work) — so 100% of mask construction is
             // hidden behind the 40-layer GPU forward pass!
-            let mut grammar_mask_job: Option<std::thread::JoinHandle<Vec<Arc<[u32]>>>> =
+            let mut grammar_mask_job: Option<crate::json_grammar::PendingGrammarMasks> =
                 has_active_grammar.then(|| {
                     let vocab = Arc::clone(&self.grammar_vocab);
                     let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
@@ -46215,15 +46246,13 @@ mod cuda_engine {
                         .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
                         .collect();
                     let drafts_owned = drafts.clone();
-                    std::thread::spawn(move || {
-                        crate::json_grammar::build_verify_grammar_masks_parallel(
-                            &vocab,
-                            &row_grammars,
-                            &drafts_owned,
-                            k,
-                            &[ENDOFTEXT_ID, IM_END_ID],
-                        )
-                    })
+                    crate::json_grammar::submit_verify_grammar_masks_async(
+                        vocab,
+                        row_grammars,
+                        drafts_owned,
+                        k,
+                        [ENDOFTEXT_ID, IM_END_ID],
+                    )
                 });
             let mut hc_state = HcPingPongState::primary();
             let mut hc_after_l0 = hc_state;
@@ -46273,19 +46302,7 @@ mod cuda_engine {
                         if g == 2 && has_active_grammar {
                             let t_gwait = Instant::now();
                             let row_masks = if let Some(handle) = grammar_mask_job.take() {
-                                handle.join().unwrap_or_else(|_| {
-                                    let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
-                                        .iter()
-                                        .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
-                                        .collect();
-                                    crate::json_grammar::build_verify_grammar_masks_parallel(
-                                        &self.grammar_vocab,
-                                        &row_grammars,
-                                        &drafts,
-                                        k,
-                                        &[ENDOFTEXT_ID, IM_END_ID],
-                                    )
-                                })
+                                handle.wait()
                             } else {
                                 let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
                                     .iter()
@@ -46847,23 +46864,20 @@ mod cuda_engine {
             // computation overlaps 100% behind GPU execution on plain concurrent decode too!
             let has_active_grammar_pre =
                 super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
-            let prebuilt_masks_job: Option<std::thread::JoinHandle<Vec<Arc<[u32]>>>> =
+            let prebuilt_masks_job: Option<crate::json_grammar::PendingGrammarMasks> =
                 has_active_grammar_pre.then(|| {
                     let vocab = Arc::clone(&self.grammar_vocab);
                     let row_grammars: Vec<Option<crate::json_grammar::JsonGrammarState>> = rows
                         .iter()
                         .map(|r| slot_grammars.get(r.slot).and_then(Option::as_ref).cloned())
                         .collect();
-                    std::thread::spawn(move || {
-                        let empty_drafts: Vec<i32> = Vec::new();
-                        crate::json_grammar::build_verify_grammar_masks_parallel(
-                            &vocab,
-                            &row_grammars,
-                            &empty_drafts,
-                            1,
-                            &[ENDOFTEXT_ID, IM_END_ID],
-                        )
-                    })
+                    crate::json_grammar::submit_verify_grammar_masks_async(
+                        vocab,
+                        row_grammars,
+                        Vec::new(),
+                        1,
+                        [ENDOFTEXT_ID, IM_END_ID],
+                    )
                 });
 
             // 4. + 5. Embedding, 40 layers at B = run_b, final HC mix: one graph launch per step
@@ -46950,7 +46964,7 @@ mod cuda_engine {
                 self.ingest_concurrent_ring_rows(pool, rows)?;
             }
 
-            let prebuilt_masks = prebuilt_masks_job.and_then(|h| h.join().ok());
+            let prebuilt_masks = prebuilt_masks_job.map(|h| h.wait());
             // 6. Sample ONLY the `C` live decode rows (`0..c`) via batched V31 masked / fused top-32 / full logits.
             self.sample_concurrent_decode_rows(
                 pool,
@@ -59440,40 +59454,59 @@ mod cuda_engine {
                                 .expect("verified by select_moe_decode_path"),
                         )
                     };
-                    let gu_us = time_gpu_loop(&self.backend, WARMUP, ITERS, || {
-                        let mut p_gu8 = moe.gate_u8.device_ptr();
-                        let mut p_gsc = moe.gate_sc.device_ptr();
-                        let mut p_gts = moe.gate_ts.device_ptr();
-                        let mut p_uu8 = moe.up_u8.device_ptr();
-                        let mut p_usc = moe.up_sc.device_ptr();
-                        let mut p_uts = moe.up_ts.device_ptr();
-                        let mut p_ids = s.topk_ids.device_ptr();
-                        let mut p_x_fp16 = s.x_bf16_tmp.device_ptr();
-                        let mut p_mid = s.moe_mid.device_ptr();
-                        // SAFETY: Kernel arguments match `moe_nvfp4_gate_up_swiglu_fp16x_*_sm120` (9 args).
-                        unsafe {
-                            let mut args: [*mut c_void; 9] = [
-                                (&mut p_gu8 as *mut u64).cast(),
-                                (&mut p_gsc as *mut u64).cast(),
-                                (&mut p_gts as *mut u64).cast(),
-                                (&mut p_uu8 as *mut u64).cast(),
-                                (&mut p_usc as *mut u64).cast(),
-                                (&mut p_uts as *mut u64).cast(),
-                                (&mut p_ids as *mut u64).cast(),
-                                (&mut p_x_fp16 as *mut u64).cast(),
-                                (&mut p_mid as *mut u64).cast(),
-                            ];
-                            launch_pdl_if_supported(
-                                gu_fn,
-                                (128, 8, b as u32),
-                                (128, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args,
+                    let gu_us = if let Some((_, _, em)) = v19_moe {
+                        time_gpu_loop(&self.backend, WARMUP, ITERS, || {
+                            launch_v19_moe_gate_up_profile_parity(
+                                &ctx,
+                                b,
+                                [
+                                    moe.gate_u8.device_ptr(),
+                                    moe.gate_sc.device_ptr(),
+                                    moe.gate_ts.device_ptr(),
+                                    moe.up_u8.device_ptr(),
+                                    moe.up_sc.device_ptr(),
+                                    moe.up_ts.device_ptr(),
+                                ],
+                                (s.x_bf16_tmp.device_ptr(), s.moe_mid.device_ptr()),
+                                em,
                             )
-                        }
-                    })?;
+                        })?
+                    } else {
+                        time_gpu_loop(&self.backend, WARMUP, ITERS, || {
+                            let mut p_gu8 = moe.gate_u8.device_ptr();
+                            let mut p_gsc = moe.gate_sc.device_ptr();
+                            let mut p_gts = moe.gate_ts.device_ptr();
+                            let mut p_uu8 = moe.up_u8.device_ptr();
+                            let mut p_usc = moe.up_sc.device_ptr();
+                            let mut p_uts = moe.up_ts.device_ptr();
+                            let mut p_ids = s.topk_ids.device_ptr();
+                            let mut p_x_fp16 = s.x_bf16_tmp.device_ptr();
+                            let mut p_mid = s.moe_mid.device_ptr();
+                            // SAFETY: Kernel arguments match `moe_nvfp4_gate_up_swiglu_fp16x_*_sm120` (9 args).
+                            unsafe {
+                                let mut args: [*mut c_void; 9] = [
+                                    (&mut p_gu8 as *mut u64).cast(),
+                                    (&mut p_gsc as *mut u64).cast(),
+                                    (&mut p_gts as *mut u64).cast(),
+                                    (&mut p_uu8 as *mut u64).cast(),
+                                    (&mut p_usc as *mut u64).cast(),
+                                    (&mut p_uts as *mut u64).cast(),
+                                    (&mut p_ids as *mut u64).cast(),
+                                    (&mut p_x_fp16 as *mut u64).cast(),
+                                    (&mut p_mid as *mut u64).cast(),
+                                ];
+                                launch_pdl_if_supported(
+                                    gu_fn,
+                                    (128, 8, b as u32),
+                                    (128, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args,
+                                )
+                            }
+                        })?
+                    };
                     let dn_us = if let Some((_, v19_down, em)) = v19_moe {
                         time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                             launch_v19_moe_down_atomic(
@@ -74078,8 +74111,7 @@ mod tests {
             ecu_slot_allow_spec(&fresh, 4, 8, false, true, &timers_hi, &gb10),
             "plain-first slot must get a periodic trial after 48 plain ticks"
         );
-        // Opus 5.5 P1 regression guard: discrete GPUs keep the legacy 3-round warmup after
-        // cooldown (a single low-emit round does NOT immediately re-enter cooldown).
+        // Discrete GPUs also use single-shot re-probing after cooldown.
         let mut disc = SlotSpecTracker::default();
         for _ in 0..SLOT_SPEC_WARMUP_ROUNDS {
             disc.record_spec_round_for_hw(1, 8, false);
@@ -74089,10 +74121,10 @@ mod tests {
             disc.record_plain_tick_for_hw(false);
         }
         assert_eq!(disc.cooldown, 0);
-        assert!(!disc.probe_pending, "discrete GPUs must not arm single-shot failed_probe");
-        assert_eq!(disc.rounds, 0);
+        assert!(disc.probe_pending, "discrete GPUs must arm single-shot failed_probe");
+        assert_eq!(disc.rounds, SLOT_SPEC_WARMUP_ROUNDS - 1);
         disc.record_spec_round_for_hw(1, 8, false);
-        assert_eq!(disc.cooldown, 0, "discrete GPU must allow 3-round warmup after cooldown");
+        assert_eq!(disc.cooldown, SLOT_SPEC_COOLDOWN_TICKS, "failed discrete probe re-enters cooldown immediately");
     }
 
     #[test]
@@ -74170,10 +74202,10 @@ mod tests {
             select_adaptive_spec_k_v10(&[15; 8], &[15; 8], &[3.0; 8], (4096, 8, 16), None, true),
             16
         );
-        // Discrete GPU preserves Wave 9 K = 8 / 12 / 16 behavior.
+        // Discrete GPU also uses compact K = 4 prose floor at C >= 4 (expanding to 8/12/16 on bursts).
         assert_eq!(
             select_adaptive_spec_k_v10(&[0; 16], &[7; 16], &[2.4; 16], (4096, 16, 16), None, false),
-            8
+            4
         );
     }
 
@@ -74474,11 +74506,12 @@ mod tests {
             !tracker.allow_spec(16),
             "single low-acceptance re-probe on UMA must immediately re-enter cooldown"
         );
-        // Skipping parasitic plain-tick DFlash2 ring ingest activates only on unified memory
-        // when every slot in the plain step is in low-acceptance cooldown.
+        // Skipping parasitic plain-tick DFlash2 ring ingest activates on both unified memory
+        // and discrete GPUs whenever every slot in the plain step is in low-acceptance cooldown.
         assert!(should_skip_plain_ring_ingest(true, true));
         assert!(!should_skip_plain_ring_ingest(true, false));
-        assert!(!should_skip_plain_ring_ingest(false, true));
+        assert!(should_skip_plain_ring_ingest(false, true));
+        assert!(!should_skip_plain_ring_ingest(false, false));
     }
 
     #[test]
@@ -77931,14 +77964,16 @@ mod tests {
             "try_promote_lone_slot must preserve the slot's DFlash2 ring when spec coverage exists"
         );
         // Behavioral unit checks on the pure helpers:
-        // 1. Batched lm_head fails closed when grammar mask is active without V31 masked kernel.
-        assert!(should_use_batched_lmhead_concurrent(true, 16, true, false, false));
-        assert!(should_use_batched_lmhead_concurrent(true, 16, true, true, true));
+        // 1. Batched lm_head starts at C >= 17 (C=1..=16 stays on 510-CTA V30 B16) and fails
+        //    closed when grammar mask is active without V31 masked kernel.
+        assert!(!should_use_batched_lmhead_concurrent(true, 16, true, false, false));
+        assert!(should_use_batched_lmhead_concurrent(true, 17, true, false, false));
+        assert!(should_use_batched_lmhead_concurrent(true, 17, true, true, true));
         assert!(
-            !should_use_batched_lmhead_concurrent(true, 16, true, true, false),
+            !should_use_batched_lmhead_concurrent(true, 17, true, true, false),
             "must fail closed when grammar mask is active and V31_LMHEAD_MASKED is missing"
         );
-        assert!(!should_use_batched_lmhead_concurrent(false, 16, true, true, true));
+        assert!(!should_use_batched_lmhead_concurrent(false, 17, true, true, true));
 
         // 2. Per-key graph capture failure tracker only disables the failed key after retries.
         let mut tracker: GraphCaptureFailureTracker<(usize, usize)> =

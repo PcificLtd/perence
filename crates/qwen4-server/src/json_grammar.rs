@@ -2202,31 +2202,146 @@ pub fn build_verify_grammar_masks_parallel(
         }
         return row_masks;
     }
-    let chunk_size = work.len().div_ceil(workers);
-    let computed: Vec<(usize, Arc<[u32]>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in work.chunks(chunk_size) {
-            let vocab_ref = Arc::clone(vocab);
-            handles.push(s.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|(idx, st)| (*idx, st.build_token_mask(&vocab_ref)))
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut out = Vec::with_capacity(work.len());
-        for h in handles {
-            let part = h
-                .join()
-                .unwrap_or_else(|p| std::panic::resume_unwind(p));
-            out.extend(part);
-        }
-        out
-    });
+    let computed = global_grammar_mask_pool().run_batch(vocab, work);
     for (row_idx, mask) in computed {
         row_masks[row_idx] = mask;
     }
     row_masks
+}
+
+/// Asynchronous handle for a verify grammar bitmask batch submitted to the persistent worker pool
+/// (zero per-step `pthread_create` overhead on Strict JSON `C=8`).
+pub struct PendingGrammarMasks {
+    rx: std::sync::mpsc::Receiver<Vec<Arc<[u32]>>>,
+}
+
+impl PendingGrammarMasks {
+    pub fn wait(self) -> Option<Vec<Arc<[u32]>>> {
+        self.rx.recv().ok()
+    }
+}
+
+/// Submits [`build_verify_grammar_masks_parallel`] onto a persistent background dispatcher thread
+/// so the GPU worker can overlap CPU mask building behind Layers 0..39 without spawning OS threads
+/// on every decode step.
+pub fn submit_verify_grammar_masks_async(
+    vocab: Arc<GrammarVocab>,
+    slot_grammars: Vec<Option<JsonGrammarState>>,
+    drafts: Vec<i32>,
+    k: usize,
+    eos_ids: [i32; 2],
+) -> PendingGrammarMasks {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = global_grammar_mask_pool().dispatch_tx.send(GrammarDispatchJob {
+        vocab,
+        slot_grammars,
+        drafts,
+        k,
+        eos_ids,
+        reply: tx,
+    });
+    PendingGrammarMasks { rx }
+}
+
+struct GrammarDispatchJob {
+    vocab: Arc<GrammarVocab>,
+    slot_grammars: Vec<Option<JsonGrammarState>>,
+    drafts: Vec<i32>,
+    k: usize,
+    eos_ids: [i32; 2],
+    reply: std::sync::mpsc::SyncSender<Vec<Arc<[u32]>>>,
+}
+
+struct GrammarWorkerTask {
+    vocab: Arc<GrammarVocab>,
+    chunk: Vec<(usize, JsonGrammarState)>,
+    reply: std::sync::mpsc::SyncSender<Vec<(usize, Arc<[u32]>)>>,
+}
+
+struct GrammarMaskThreadPool {
+    dispatch_tx: std::sync::mpsc::Sender<GrammarDispatchJob>,
+    worker_txs: Vec<std::sync::mpsc::Sender<GrammarWorkerTask>>,
+}
+
+impl GrammarMaskThreadPool {
+    fn new() -> Self {
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let mut worker_txs = Vec::with_capacity(num_workers);
+        for idx in 0..num_workers {
+            let (tx, rx) = std::sync::mpsc::channel::<GrammarWorkerTask>();
+            let _ = std::thread::Builder::new()
+                .name(format!("qwen4-grammar-{idx}"))
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let out: Vec<(usize, Arc<[u32]>)> = task
+                            .chunk
+                            .into_iter()
+                            .map(|(row_idx, st)| (row_idx, st.build_token_mask(&task.vocab)))
+                            .collect();
+                        let _ = task.reply.send(out);
+                    }
+                });
+            worker_txs.push(tx);
+        }
+        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel::<GrammarDispatchJob>();
+        let _ = std::thread::Builder::new()
+            .name("qwen4-grammar-dispatch".to_string())
+            .spawn(move || {
+                while let Ok(job) = dispatch_rx.recv() {
+                    let masks = build_verify_grammar_masks_parallel(
+                        &job.vocab,
+                        &job.slot_grammars,
+                        &job.drafts,
+                        job.k,
+                        &job.eos_ids,
+                    );
+                    let _ = job.reply.send(masks);
+                }
+            });
+        Self {
+            dispatch_tx,
+            worker_txs,
+        }
+    }
+
+    fn run_batch(
+        &self,
+        vocab: &Arc<GrammarVocab>,
+        work: Vec<(usize, JsonGrammarState)>,
+    ) -> Vec<(usize, Arc<[u32]>)> {
+        let n_workers = self.worker_txs.len().min(work.len()).max(1);
+        let chunk_size = work.len().div_ceil(n_workers);
+        let mut iter = work.into_iter();
+        let mut receivers = Vec::with_capacity(n_workers);
+        for tx in self.worker_txs.iter().take(n_workers) {
+            let chunk: Vec<(usize, JsonGrammarState)> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            let _ = tx.send(GrammarWorkerTask {
+                vocab: Arc::clone(vocab),
+                chunk,
+                reply,
+            });
+            receivers.push(rx);
+        }
+        let mut out = Vec::new();
+        for rx in receivers {
+            if let Ok(part) = rx.recv() {
+                out.extend(part);
+            }
+        }
+        out
+    }
+}
+
+fn global_grammar_mask_pool() -> &'static GrammarMaskThreadPool {
+    static POOL: std::sync::OnceLock<GrammarMaskThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(GrammarMaskThreadPool::new)
 }
 
 #[derive(Debug, Default)]

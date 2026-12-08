@@ -1,0 +1,190 @@
+use crate::protocol::ShmEngineMetrics;
+use anyhow::{Result, bail};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+
+pub const SHM_SIZE: usize = 4096;
+pub const SHM_MAGIC: u64 = 0x5045_5245_4E43_4531; // "PERENCE1"
+pub const SHM_VERSION: u32 = 1;
+const MAX_LAYERS: usize = 40;
+const MAX_HIST: usize = 16;
+
+#[repr(C)]
+struct ShmRawHeader {
+    magic: u64,
+    version: u32,
+    active_batch: u32,
+    seqlock: AtomicU64,
+    timestamp_ns: u64,
+    l2_pinned_bytes: u64,
+    kv_used_pages: u32,
+    kv_total_pages: u32,
+    prefix_hit_pct: f64,
+    gdn_slab_mib: f64,
+    spec_slab_mib: f64,
+    num_layers: u32,
+    num_hist: u32,
+    layer_timings_ms: [f32; MAX_LAYERS],
+    dflash_accept_hist: [u32; MAX_HIST],
+    engine: [u8; 32],
+    model: [u8; 64],
+    l2_owner: [u8; 64],
+}
+
+const _: () = assert!(std::mem::size_of::<ShmRawHeader>() <= SHM_SIZE);
+
+pub struct ShmTelemetryWriter {
+    path: PathBuf,
+    seq: AtomicU64,
+}
+
+impl ShmTelemetryWriter {
+    pub fn create(path: &Path) -> Result<Self> {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        f.set_len(SHM_SIZE as u64)?;
+        let zeros = [0u8; SHM_SIZE];
+        f.write_all(&zeros)?;
+        f.flush()?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            seq: AtomicU64::new(0),
+        })
+    }
+
+    pub fn write(&self, metrics: &ShmEngineMetrics) -> Result<()> {
+        let mut buf = [0u8; SHM_SIZE];
+        let next_even = self.seq.fetch_add(2, Ordering::SeqCst) + 2;
+
+        let mut f = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        f.seek(SeekFrom::Start(16))?;
+        f.write_all(&(next_even - 1).to_le_bytes())?;
+        fence(Ordering::Release);
+
+        let mut hdr = ShmRawHeader {
+            magic: SHM_MAGIC,
+            version: SHM_VERSION,
+            active_batch: metrics.active_batch,
+            seqlock: AtomicU64::new(next_even),
+            timestamp_ns: metrics.timestamp_ns,
+            l2_pinned_bytes: metrics.l2_pinned_bytes,
+            kv_used_pages: metrics.kv_used_pages,
+            kv_total_pages: metrics.kv_total_pages,
+            prefix_hit_pct: metrics.prefix_hit_pct,
+            gdn_slab_mib: metrics.gdn_slab_mib,
+            spec_slab_mib: metrics.spec_slab_mib,
+            num_layers: metrics.layer_timings_ms.len().min(MAX_LAYERS) as u32,
+            num_hist: metrics.dflash_accept_hist.len().min(MAX_HIST) as u32,
+            layer_timings_ms: [0.0; MAX_LAYERS],
+            dflash_accept_hist: [0; MAX_HIST],
+            engine: [0; 32],
+            model: [0; 64],
+            l2_owner: [0; 64],
+        };
+        for (i, &v) in metrics.layer_timings_ms.iter().take(MAX_LAYERS).enumerate() {
+            hdr.layer_timings_ms[i] = v;
+        }
+        for (i, &v) in metrics.dflash_accept_hist.iter().take(MAX_HIST).enumerate() {
+            hdr.dflash_accept_hist[i] = v;
+        }
+        copy_cstr(&mut hdr.engine, &metrics.engine);
+        copy_cstr(&mut hdr.model, &metrics.model);
+        copy_cstr(&mut hdr.l2_owner, &metrics.l2_owner);
+
+        // SAFETY: ShmRawHeader is #[repr(C)], plain bytes, <= SHM_SIZE.
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&hdr as *const ShmRawHeader).cast::<u8>(),
+                std::mem::size_of::<ShmRawHeader>(),
+            )
+        };
+        buf[..raw_bytes.len()].copy_from_slice(raw_bytes);
+
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&buf)?;
+        f.flush()?;
+        Ok(())
+    }
+}
+
+/// Lock-free, zero-blocking reader for the 4 KiB SHM drop box.
+pub fn read_shm_telemetry(path: &Path) -> Result<Option<ShmEngineMetrics>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let meta = f.metadata()?;
+    if (meta.len() as usize) < std::mem::size_of::<ShmRawHeader>() {
+        return Ok(None);
+    }
+
+    let mut buf = [0u8; SHM_SIZE];
+    for _ in 0..4 {
+        f.seek(SeekFrom::Start(0))?;
+        let n = f.read(&mut buf)?;
+        if n < std::mem::size_of::<ShmRawHeader>() {
+            return Ok(None);
+        }
+        let seq1 = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+        if (seq1 & 1) == 1 || seq1 == 0 {
+            continue;
+        }
+        fence(Ordering::Acquire);
+        let mut seq2_bytes = [0u8; 8];
+        f.seek(SeekFrom::Start(16))?;
+        f.read_exact(&mut seq2_bytes)?;
+        let seq2 = u64::from_le_bytes(seq2_bytes);
+        if seq1 != seq2 {
+            continue;
+        }
+
+        // SAFETY: Reading aligned copy of ShmRawHeader from byte buffer.
+        let hdr: ShmRawHeader =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<ShmRawHeader>()) };
+        if hdr.magic != SHM_MAGIC || hdr.version != SHM_VERSION {
+            bail!("invalid SHM magic or version");
+        }
+
+        let n_layers = (hdr.num_layers as usize).min(MAX_LAYERS);
+        let n_hist = (hdr.num_hist as usize).min(MAX_HIST);
+
+        return Ok(Some(ShmEngineMetrics {
+            engine: read_cstr(&hdr.engine),
+            model: read_cstr(&hdr.model),
+            timestamp_ns: hdr.timestamp_ns,
+            l2_pinned_bytes: hdr.l2_pinned_bytes,
+            l2_owner: read_cstr(&hdr.l2_owner),
+            kv_used_pages: hdr.kv_used_pages,
+            kv_total_pages: hdr.kv_total_pages,
+            prefix_hit_pct: hdr.prefix_hit_pct,
+            gdn_slab_mib: hdr.gdn_slab_mib,
+            spec_slab_mib: hdr.spec_slab_mib,
+            active_batch: hdr.active_batch,
+            layer_timings_ms: hdr.layer_timings_ms[..n_layers].to_vec(),
+            dflash_accept_hist: hdr.dflash_accept_hist[..n_hist].to_vec(),
+        }));
+    }
+
+    Ok(None)
+}
+
+fn copy_cstr(dst: &mut [u8], src: &str) {
+    let bytes = src.as_bytes();
+    let len = bytes.len().min(dst.len().saturating_sub(1));
+    dst[..len].copy_from_slice(&bytes[..len]);
+    dst[len] = 0;
+}
+
+fn read_cstr(buf: &[u8]) -> String {
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}

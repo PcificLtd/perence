@@ -1,0 +1,300 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.activeBanner {
+  padding: 16px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.activeTitle {
+  font-size: 16px;
+  color: var(--ok);
+}
+
+.activeMeta {
+  font-size: 12.5px;
+  color: var(--body);
+}
+
+.splitGrid {
+  display: grid;
+  grid-template-columns: 0.95fr 1.35fr;
+  gap: 20px;
+  align-items: start;
+}
+
+@media (max-width: 1080px) {
+  .splitGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cardBox {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sectionHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sectionTitle {
+  font-size: 17px;
+}
+
+.meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.runList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 540px;
+  overflow-y: auto;
+}
+
+.runItem {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+  transition: border-color var(--duration-micro) var(--ease), background var(--duration-micro) var(--ease);
+}
+
+.runItem:hover {
+  border-color: var(--line-strong);
+}
+
+.runItemSelected {
+  border-color: var(--ink);
+  background: var(--surface-strong);
+}
+
+.runTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.runName {
+  font-family: var(--fontFamilyHeader);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.statusTag {
+  font-family: var(--fontFamily);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.statusOk {
+  color: var(--ok);
+}
+
+.statusBad {
+  color: var(--bad);
+}
+
+.runSub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.metricChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.metricChip {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-small);
+  background: var(--bg-base);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+/* DVR Time-Travel Scrubber */
+.dvrControls {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.btnPrimary {
+  border: none;
+  border-radius: var(--radius-pill);
+  padding: 7px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  background: var(--chip-bg);
+  color: var(--chip-ink);
+  cursor: pointer;
+  box-shadow: var(--button-shadow);
+}
+
+.btnQuiet {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background: var(--bg-base);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.scrubber {
+  flex: 1;
+  min-width: 180px;
+  accent-color: var(--ink);
+}
+
+.dvrCanvasWrap {
+  height: 150px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-base);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.dvrCanvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.dvrSnapshot {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 780px) {
+  .dvrSnapshot {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.snapTile {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.snapLabel {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.snapVal {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* A/B Diff Panel */
+.compareSelectors {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.select {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-inner);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-base);
+  color: var(--ink);
+  font-family: var(--fontFamilyCode);
+  font-size: 12.5px;
+}
+
+.tableWrap {
+  overflow-x: auto;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.table tr:last-child td {
+  border-bottom: none;
+}
+
+.table th.numCell,
+.table td.numCell {
+  text-align: right;
+}
+
+.table td.deltaOk {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.table td.deltaBad {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+.table td.deltaNeutral {
+  color: var(--muted);
+}
+
+.emptyBox {
+  padding: 28px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}

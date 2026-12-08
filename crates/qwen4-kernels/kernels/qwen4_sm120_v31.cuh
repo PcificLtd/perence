@@ -37,10 +37,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
 ) {
     constexpr int M_TILES = V30_LM_BM / 16;
     constexpr int WARP_ROWS = 16 / 4;
-    __shared__ __align__(16) uint8_t s_a[2][V30_LM_BM][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_w[2][V27_LM_BN][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_sa[2][V30_LM_BM][8];
-    __shared__ __align__(16) uint8_t s_sw[2][V27_LM_BN][8];
+    __shared__ __align__(16) uint8_t s_a[V30_LM_BM][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_w[V27_LM_BN][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_sa[V30_LM_BM][8];
+    __shared__ __align__(16) uint8_t s_sw[V27_LM_BN][8];
     __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
     __shared__ float s_rs[V30_LM_BM];
 
@@ -68,47 +68,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         s_rs[tid] = (r < B) ? act_gs[r] * w_ts[0] : 0.0f;
     }
 
-    auto issue_stage = [&](int stage, int it) {
-        const int kt = it & 15;
-        const int vt = v_beg + (it >> 4) * V27_LM_BN;
-        const int col = (tid & 3) << 4;
-        #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int r = (tid >> 2) + pass * 32;
-            const int row = row0 + r;
-            v9p_cp_async_ca_16(
-                &s_a[stage][r][col],
-                act_packed + (size_t)min(row, B - 1) * 1024 + kt * 64 + col,
-                (row < B) ? 16u : 0u
-            );
-        }
-        if (tid < V30_LM_BM) {
-            const int row = row0 + tid;
-            cp_async_8_zfill_v26(
-                &s_sa[stage][tid][0],
-                act_scales + (size_t)min(row, B - 1) * 128 + kt * 8,
-                (row < B) ? 8u : 0u
-            );
-        }
-        // Keep 286 MiB vocab shared in L2 across sibling M-slabs whenever gridDim.y > 1.
-        const uint64_t w_policy = (gridDim.y > 1u)
-            ? createpolicy_l2_evict_normal_sm120()
-            : v9p_make_evict_first_policy();
-        #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
-            const int idx = tid + pass * 128;
-            const int r = idx >> 2;
-            const int c = (idx & 3) << 4;
-            const bool ok = vt + r < v_end;
-            v9p_cp_async_cg_16_zfill_evict_first(
-                &s_w[stage][r][c], w_packed + (size_t)(ok ? vt + r : v_beg) * 1024 + kt * 64 + c, ok ? 16u : 0u, w_policy
-            );
-        }
-        const bool ok_s = vt + tid < v_end;
-        cp_async_8_zfill_v26(
-            &s_sw[stage][tid][0], w_scales + (size_t)(ok_s ? vt + tid : v_beg) * 128 + kt * 8, ok_s ? 8u : 0u
-        );
-    };
+    // V15 Batch 5D: Direct 128-bit ld_cs_u4_sm120 / ld_l2_normal_u4_sm120 streaming breaks
+    // GB10s 200 GB/s cp.async.cg ceiling on the 286 MiB vocab while halving SMEM (0 spills).
+    const int ld_r0 = tid >> 2;
+    const int ld_col = (tid & 3) << 4;
+    const bool share_w_l2 = (gridDim.y > 1u);
 
     float tk_v[M_TILES][WARP_ROWS];
     int32_t tk_i[M_TILES][WARP_ROWS];
@@ -136,21 +100,49 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
     }
 
     const int total = n_tiles * 16;
-    if (total > 0) {
-        issue_stage(0, 0);
-        v9p_cp_async_commit();
-    }
 
     #pragma unroll 1
     for (int it = 0; it < total; ++it) {
-        const int cur = it & 1;
-        if (it + 1 < total) {
-            issue_stage(cur ^ 1, it + 1);
-            v9p_cp_async_commit();
-            v9p_cp_async_wait<1>();
-        } else {
-            v9p_cp_async_wait<0>();
+        const int kt = it & 15;
+        const int vt = v_beg + (it >> 4) * V27_LM_BN;
+        const int a_row0 = row0 + ld_r0;
+        const int a_row1 = row0 + ld_r0 + 32;
+        const uint4 a0 = (a_row0 < B)
+            ? *reinterpret_cast<const uint4*>(act_packed + (size_t)a_row0 * 1024 + kt * 64 + ld_col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 a1 = (a_row1 < B)
+            ? *reinterpret_cast<const uint4*>(act_packed + (size_t)a_row1 * 1024 + kt * 64 + ld_col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint2 sa = (tid < V30_LM_BM && row0 + tid < B)
+            ? *reinterpret_cast<const uint2*>(act_scales + (size_t)(row0 + tid) * 128 + kt * 8)
+            : make_uint2(0u, 0u);
+        uint4 wv[4];
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int r = ld_r0 + pass * 32;
+            if (vt + r < v_end) {
+                const uint4* wp = reinterpret_cast<const uint4*>(
+                    w_packed + (size_t)(vt + r) * 1024 + kt * 64 + ld_col
+                );
+                wv[pass] = share_w_l2 ? ld_l2_normal_u4_sm120(wp) : ld_cs_u4_sm120(wp);
+            } else {
+                wv[pass] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
+        const uint2 sw = (vt + tid < v_end)
+            ? *reinterpret_cast<const uint2*>(w_scales + (size_t)(vt + tid) * 128 + kt * 8)
+            : make_uint2(0u, 0u);
+
+        *reinterpret_cast<uint4*>(&s_a[ld_r0][ld_col]) = a0;
+        *reinterpret_cast<uint4*>(&s_a[ld_r0 + 32][ld_col]) = a1;
+        if (tid < V30_LM_BM) {
+            *reinterpret_cast<uint2*>(&s_sa[tid][0]) = sa;
+        }
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            *reinterpret_cast<uint4*>(&s_w[ld_r0 + pass * 32][ld_col]) = wv[pass];
+        }
+        *reinterpret_cast<uint2*>(&s_sw[tid][0]) = sw;
         __syncthreads();
 
         #pragma unroll
@@ -161,18 +153,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
             #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
                 const int r = mt * 16 + g;
-                af[mt][0] = lds_b32_v26(&s_a[cur][r][bo]);
-                af[mt][1] = lds_b32_v26(&s_a[cur][r + 8][bo]);
-                af[mt][2] = lds_b32_v26(&s_a[cur][r][bo + 16]);
-                af[mt][3] = lds_b32_v26(&s_a[cur][r + 8][bo + 16]);
-                sfa[mt] = lds_b32_v26(&s_sa[cur][r + ((tq & 1) << 3)][kk << 2]);
+                af[mt][0] = lds_b32_v26(&s_a[r][bo]);
+                af[mt][1] = lds_b32_v26(&s_a[r + 8][bo]);
+                af[mt][2] = lds_b32_v26(&s_a[r][bo + 16]);
+                af[mt][3] = lds_b32_v26(&s_a[r + 8][bo + 16]);
+                sfa[mt] = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
             }
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int n = warp * 32 + nt * 8 + g;
-                const uint32_t b0 = lds_b32_v26(&s_w[cur][n][bo]);
-                const uint32_t b1 = lds_b32_v26(&s_w[cur][n][bo + 16]);
-                const uint32_t sb = lds_b32_v26(&s_sw[cur][n][kk << 2]);
+                const uint32_t b0 = lds_b32_v26(&s_w[n][bo]);
+                const uint32_t b1 = lds_b32_v26(&s_w[n][bo + 16]);
+                const uint32_t sb = lds_b32_v26(&s_sw[n][kk << 2]);
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     if (row0 + mt * 16 < B) {

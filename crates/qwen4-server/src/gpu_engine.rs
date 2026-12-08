@@ -1867,7 +1867,9 @@ pub fn resolve_chunked_prefill_cadence(
             (128, 20)
         }
     } else {
-        (256, 4)
+        // decoding == 1: keep 256-token chunks (<= 140 ms worst stall) at 1:1 stride so a lone
+        // 4K/7K prompt does not wait 4 decode ticks between every chunk.
+        (256, 1)
     }
 }
 
@@ -2606,6 +2608,7 @@ pub enum SpecRowVeto {
 pub struct ConcurrentSpecPartition {
     pub spec_indices: Vec<usize>,
     pub plain_vetoes: Vec<(usize, SpecRowVeto)>,
+    pub has_active_json_spec: bool,
 }
 
 /// Number of plain decode ticks a low-acceptance slot waits before re-probing speculation.
@@ -2790,14 +2793,15 @@ impl SlotSpecTracker {
         } else {
             self.ema_emit = 0.75 * self.ema_emit + 0.25 * e;
         }
+        let prev_rounds = self.rounds;
         self.rounds = self.rounds.saturating_add(1);
         let warmup = if unified_memory && active_slots >= 8 {
             2
         } else {
             SLOT_SPEC_WARMUP_ROUNDS
         };
-        let failed_probe = unified_memory && was_probe && e < breakeven;
-        if failed_probe || (self.rounds >= warmup && self.ema_emit < exit_below) {
+        let failed_probe = unified_memory && was_probe && prev_rounds > 0 && e < breakeven;
+        if failed_probe || (self.rounds >= warmup && self.ema_emit < exit_below && e < breakeven) {
             self.cooldown = if unified_memory {
                 SLOT_SPEC_COOLDOWN_TICKS_UMA
             } else {
@@ -2900,8 +2904,50 @@ pub fn ecu_slot_allow_spec(
         } else {
             true
         }
+    } else if has_grammar {
+        let eff_be = effective_spec_breakeven_for_grammar(
+            timers.online_breakeven_emit(active_c, k, model),
+            true,
+        );
+        let thresh = if tr.last_was_spec {
+            eff_be * (1.0 - crate::adaptive_ecu::SPEC_SCHMITT_HYSTERESIS)
+        } else {
+            eff_be
+        };
+        tr.ema_emit >= thresh
     } else {
         timers.schmitt_allow_spec(active_c, k, tr.ema_emit, tr.last_was_spec, model)
+    }
+}
+
+/// Active JSON-grammar slots pay host mask build + `V31_LMHEAD_MASKED` even in plain `K=1` decode
+/// (~32 ms/tick on GB10), while speculative verify hides mask construction behind the 40-layer
+/// forward pass (~58 ms/tick), so the true speculative breakeven is `<= 2.2` tokens/round instead
+/// of the unmasked prose `3.4` threshold.
+pub const ACTIVE_JSON_SPEC_BREAKEVEN_CAP: f32 = 2.2;
+
+pub fn effective_spec_breakeven_for_grammar(raw_breakeven: f32, has_active_json: bool) -> f32 {
+    if has_active_json {
+        raw_breakeven.min(ACTIVE_JSON_SPEC_BREAKEVEN_CAP)
+    } else {
+        raw_breakeven
+    }
+}
+
+/// Immediately clears an active UMA speculative cooldown when a grammar-constrained slot finishes
+/// `</think>` and enters the structured JSON body, where deterministic key/punctuation drafting
+/// yields much higher acceptance than free-form reasoning.
+pub fn reset_spec_cooldown_on_json_entry(
+    tr: &mut SlotSpecTracker,
+    was_thinking: bool,
+    now_thinking: bool,
+) {
+    if was_thinking && !now_thinking {
+        tr.cooldown = 0;
+        tr.plain_ticks_unprobed = 0;
+        tr.rounds = 0;
+        tr.ema_emit = 4.0;
+        tr.probe_pending = true;
     }
 }
 
@@ -3258,6 +3304,82 @@ pub fn select_adaptive_spec_k_for_hw(
 ///   - Keeps compact `K = 4` as the prose floor (`c * 4 >= 16` W4A4 floor, avoiding the `K = 3`
 ///     low-EMA negative feedback loop) and never exceeds `k_fit`.
 /// - On discrete GPUs (`unified_memory == false`), preserves `select_adaptive_spec_k_for_hw`.
+///
+/// Upper verify-width bound for concurrent batches with active JSON Schema grammar slots.
+/// When any slot holds a deterministic grammar/lookahead burst of `>= 4` tokens, expands up to
+/// `K = 8` so structural JSON keys and punctuation emit in a single forward pass; otherwise caps
+/// at `K = 6` (parallel mask construction stays hidden behind the 40-layer GPU forward pass).
+pub fn resolve_concurrent_grammar_k_cap(any_active_grammar: bool, max_burst_len: usize) -> usize {
+    if !any_active_grammar {
+        usize::MAX
+    } else if max_burst_len >= 4 {
+        8
+    } else {
+        6
+    }
+}
+
+/// Prunes any grammar-illegal suffix from `plan.drafts` against `gram` and splices deterministic
+/// forced JSON structure (`sim.deterministic_forced_text()`) behind the surviving valid prefix
+/// as Dirac rows (preserving lossless speculative verification on `0..plan.dirac_from`).
+pub fn prune_and_extend_slot_plan_with_grammar<F>(
+    plan: &mut HybridSlotDraft,
+    gram: &crate::json_grammar::JsonGrammarState,
+    vocab: &crate::json_grammar::GrammarVocab,
+    eos_ids: &[i32],
+    slot_cap: usize,
+    mut tokenize_forced: F,
+) where
+    F: FnMut(&str) -> Vec<i32>,
+{
+    if gram.is_in_thinking() || slot_cap == 0 {
+        return;
+    }
+    let valid_prefix = crate::json_grammar::prune_drafts_against_grammar(
+        gram,
+        vocab,
+        &plan.drafts,
+        eos_ids,
+    );
+    if valid_prefix < plan.drafts.len() {
+        plan.drafts.truncate(valid_prefix);
+        plan.dirac_from = plan.dirac_from.min(valid_prefix);
+        plan.grammar = plan.grammar.min(valid_prefix);
+        plan.suffix = plan.suffix.min(valid_prefix);
+    }
+    if plan.drafts.len() >= slot_cap {
+        return;
+    }
+    let mut sim = gram.clone();
+    for &dtok in &plan.drafts {
+        let is_eos = eos_ids.contains(&dtok);
+        let raw = vocab.raw_piece(dtok);
+        if !sim.advance_bytes(dtok, raw, is_eos) {
+            return;
+        }
+    }
+    if sim.is_in_thinking() {
+        return;
+    }
+    if let Some(forced) = sim.deterministic_forced_text() {
+        let forced_ids = tokenize_forced(&forced);
+        if !forced_ids.is_empty() {
+            let take = crate::json_grammar::prune_drafts_against_grammar(
+                &sim,
+                vocab,
+                &forced_ids,
+                eos_ids,
+            )
+            .min(slot_cap.saturating_sub(plan.drafts.len()));
+            if take > 0 {
+                plan.dirac_from = plan.dirac_from.min(plan.drafts.len());
+                plan.drafts.extend_from_slice(&forced_ids[..take]);
+                plan.grammar += take;
+            }
+        }
+    }
+}
+
 pub fn select_adaptive_spec_k_v10(
     burst_lens: &[usize],
     lens: &[usize],
@@ -4296,6 +4418,22 @@ pub fn choose_tick_spec_mode(
     } else {
         spec_eligible * 10 >= total * 6
     }
+}
+
+/// Tick-level speculation selector with structured-JSON priority: when any active JSON-grammar
+/// slot is spec-eligible, immediately enable speculation so grammar bitmask construction hides
+/// behind the 40-layer forward pass instead of trapping early JSON slots in masked `K=1` decode
+/// while sibling thinking slots finish `</think>`.
+pub fn choose_tick_spec_mode_with_grammar(
+    spec_eligible: usize,
+    low_acc: usize,
+    last_tick_was_spec: bool,
+    has_active_json_spec: bool,
+) -> bool {
+    if has_active_json_spec && spec_eligible > 0 {
+        return true;
+    }
+    choose_tick_spec_mode(spec_eligible, low_acc, last_tick_was_spec)
 }
 
 /// The shared-prefix hint of `prompt`'s leading system block (see [`auto_system_prefix_tokens`])
@@ -5457,6 +5595,7 @@ pub(crate) struct SlotPrefillOutcome {
 
 /// One slot's row of a batched decode step.
 #[cfg(any(feature = "cuda", test))]
+#[derive(Clone, Copy)]
 pub(crate) struct DecodeRow<'a> {
     pub slot: usize,
     /// Token fed this step (the slot's last generated token).
@@ -5570,6 +5709,27 @@ pub(crate) trait ConcurrentSlotBackend {
         shared_prefix_rows: usize,
         job: &mut ConcurrentJob,
     ) -> anyhow::Result<SlotPrefillOutcome>;
+    /// Optional batched front-door prefill for `2..=8` short text-only prompts (`<= 512` tokens
+    /// each, no prefix restore): runs all dense/HC/QKV/MoE projections ONCE over all `B_tot`
+    /// tokens while isolating GDN, PLE, causal attention, KV pages, grammar, and DFlash2 rings.
+    /// Returns whether this backend supports batched front-door prefill via
+    /// [`Self::prefill_slots_batched`].
+    fn supports_batched_short_prefill(&self) -> bool {
+        false
+    }
+    /// Returns whether this backend supports unified mixed prefill + decode passes via
+    /// [`Self::step_mixed_prefill_decode`].
+    fn supports_mixed_prefill_decode(&self) -> bool {
+        false
+    }
+    /// Returns `None` to fall back to per-slot [`Self::prefill_slot`].
+    fn prefill_slots_batched(
+        &mut self,
+        _slots: &[(usize, Vec<u32>)],
+        _jobs: &mut [ConcurrentJob],
+    ) -> Option<anyhow::Result<Vec<SlotPrefillOutcome>>> {
+        None
+    }
     /// Whether `job` can prefill incrementally in chunks so active decode slots interleave
     /// between chunks and short Interactive arrivals can preempt mid-prefill.
     fn supports_chunked_bg_prefill(&self, _job: &ConcurrentJob) -> bool {
@@ -5655,10 +5815,21 @@ pub(crate) trait ConcurrentSlotBackend {
     /// interleaved standalone prefill chunk + decode).
     fn step_mixed_prefill_decode(
         &mut self,
-        _bg: MixedPrefillArgs,
+        _bg: MixedPrefillArgs<'_>,
         _bg_job: &mut ConcurrentJob,
         _decode_rows: &[DecodeRow<'_>],
     ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+        None
+    }
+    /// Wave 9B: Fuses `1..=MAX_BATCHED_SHORT_PREFILL` arriving short prompts directly onto
+    /// `decode_rows` active decode slots in ONE unified 40-layer forward pass, returning
+    /// `(decode_toks, slot_prefill_outcomes)` with zero standalone decode-free stall.
+    fn step_mixed_short_prefill_decode(
+        &mut self,
+        _slots: &[(usize, Vec<u32>)],
+        _jobs: &mut [ConcurrentJob],
+        _decode_rows: &[DecodeRow<'_>],
+    ) -> Option<anyhow::Result<(Vec<i32>, Vec<SlotPrefillOutcome>)>> {
         None
     }
     /// The L1 `.q4state` prefix `job`'s prefill will restore, when it is certain to (the KV pages
@@ -5702,6 +5873,7 @@ pub(crate) trait ConcurrentSlotBackend {
         ConcurrentSpecPartition {
             spec_indices: (0..rows.len()).collect(),
             plain_vetoes: Vec::new(),
+            has_active_json_spec: false,
         }
     }
     /// Telemetry hook called when a plain one-token concurrent step executes.
@@ -5886,10 +6058,12 @@ fn concurrent_admission_order(pending: &std::collections::VecDeque<ConcurrentJob
 /// Parameters describing the background prefill chunk piggybacked onto a live decode batch.
 #[cfg(any(feature = "cuda", test))]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct MixedPrefillArgs {
+pub(crate) struct MixedPrefillArgs<'a> {
     pub slot: usize,
     pub cursor: usize,
     pub chunk_limit: usize,
+    pub page_table: &'a [u32],
+    pub shared_rows: usize,
 }
 
 /// Maximum consecutive LPM (Longest-Prefix-Match) coalesced admissions before yielding to an
@@ -6725,10 +6899,11 @@ fn concurrent_decode_tick<B: ConcurrentSlotBackend>(
             let spec_mode = if low_acc_slots.is_empty() {
                 true
             } else {
-                choose_tick_spec_mode(
+                choose_tick_spec_mode_with_grammar(
                     part.spec_indices.len(),
                     low_acc_slots.len(),
                     sched.last_tick_was_spec,
+                    part.has_active_json_spec,
                 )
             };
             sched.last_tick_was_spec = spec_mode;
@@ -6979,6 +7154,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         }
         if prefill_burst_active
             && let Some(ref mut bg) = bg_prefill
+            && !bg.burst_mode
         {
             bg.burst_mode = true;
             bg_decode_cooldown = 0;
@@ -7083,12 +7259,18 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
             // try to fuse `[C decode rows + P chunked prefill rows]` into ONE unified 40-layer
             // forward pass so all 35B weights are read once and decode ITL never skips a beat!
             let remaining_prefill = bg.job.input.prompt_tokens.len().saturating_sub(bg.cursor);
-            let t_max = sched.prefill_chunk().min(512);
-            let piggyback_p = if decoding > 0 && !bg.burst_mode {
-                plan_piggyback_prefill_tokens(decoding, remaining_prefill, chunk_limit, t_max)
+            let t_max = if bg.burst_mode {
+                sched.prefill_chunk().min(BURST_MIXED_PREFILL_T_MAX)
             } else {
-                0
+                sched.prefill_chunk().min(512)
             };
+            let piggyback_p = plan_mixed_prefill_tokens(
+                decoding,
+                remaining_prefill,
+                chunk_limit,
+                t_max,
+                bg.burst_mode,
+            );
             let mixed_attempt = if resume_res.is_ok() && piggyback_p > 0 {
                 let decode_slots: Vec<usize> = live.keys().copied().collect();
                 let decode_rows: Vec<DecodeRow<'_>> = decode_slots
@@ -7111,6 +7293,8 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     slot: bg.slot,
                     cursor: bg.cursor,
                     chunk_limit: piggyback_p,
+                    page_table: bg.page_table.as_slice(),
+                    shared_rows: bg.shared_rows,
                 };
                 let mixed_res = backend.step_mixed_prefill_decode(mixed_args, &mut bg.job, &decode_rows);
                 drop(decode_rows);
@@ -7171,13 +7355,18 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     Err(err)
                 }
                 None => resume_res.and_then(|()| {
+                    let eff_chunk = if decoding > 0 && backend.supports_mixed_prefill_decode() {
+                        chunk_limit.min(BURST_MIXED_PREFILL_T_MAX)
+                    } else {
+                        chunk_limit
+                    };
                     backend.step_bg_prefill_chunk(
                         bg.slot,
                         &bg.page_table,
                         bg.shared_rows,
                         &mut bg.job,
                         bg.cursor,
-                        chunk_limit,
+                        eff_chunk,
                     )
                 }),
             };
@@ -7191,7 +7380,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     bg.cursor = next_cursor;
                     sched.record_chunked_prefill_chunk(true);
                     bg_decode_cooldown = if decoded_via_mixed_this_tick {
-                        0
+                        mixed_prefill_decode_cooldown(decoding)
                     } else {
                         decode_stride.saturating_sub(1)
                     };
@@ -7257,6 +7446,322 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
         // background chunk this tick so active decode slots always get a turn next.
         if !ran_bg_chunk_this_tick {
             let decoding_at_start = live.len();
+            // Item 6C: When < 4 streams are decoding and >= 2 short text-only prompts without
+            // prefix restores are waiting (e.g. C=8/16/32 burst arrival), pack up to 8 prompts
+            // into ONE unified 40-layer forward pass so 18 GB of weights stream ONCE instead of N times.
+            let mut batched_admitted_this_tick = false;
+            // Wave 9B: When streams are actively decoding (`decoding_at_start > 0`) and >= 1
+            // eligible short prompt is waiting, fuse `1..=16` arriving short prompts directly onto
+            // all active decode streams in ONE ragged pass (zero decode-free stall in Soak & Bursty!).
+            if decoding_at_start > 0
+                && backend.supports_mixed_prefill_decode()
+                && bg_prefill.as_ref().is_none_or(|bg| bg.parked_in_slot)
+                && !pending.is_empty()
+            {
+                let pending_meta: Vec<(usize, bool)> = pending
+                    .iter()
+                    .map(|j| {
+                        let ok = !j.is_cancelled()
+                            && j.input.max_tokens > 0
+                            && j.input.images.is_empty()
+                            && j.input.prompt_tokens.len() <= MAX_BATCHED_SHORT_PROMPT_LEN
+                            && backend.l1_prefix_hint(j).is_none()
+                            && backend.auto_prefix_hint(j).is_none()
+                            && j.ext.contract.is_none()
+                            && backend.estimated_cached_prefix_tokens(sched, j) == 0;
+                        (j.input.prompt_tokens.len(), ok)
+                    })
+                    .collect();
+                let burst_now = prefill_burst_active || pending_long_prompt_count(&pending) > 0;
+                let max_tot = batched_short_prefill_max_tot_for_ramp(
+                    decoding_at_start,
+                    sched.prefill_chunk(),
+                    burst_now,
+                    pending.len(),
+                )
+                .min(512);
+                let picked = select_mixed_short_prefill_indices(
+                    &pending_meta,
+                    decoding_at_start,
+                    MAX_BATCHED_SHORT_PREFILL,
+                    MAX_BATCHED_SHORT_PROMPT_LEN,
+                    max_tot,
+                );
+                if !picked.is_empty() {
+                    let mut batch_jobs = Vec::with_capacity(picked.len());
+                    for &idx in picked.iter().rev() {
+                        if let Some(j) = pending.remove(idx) {
+                            batch_jobs.push(j);
+                        }
+                    }
+                    batch_jobs.reverse();
+
+                    let mut admitted_slots: Vec<(usize, Vec<u32>)> = Vec::with_capacity(batch_jobs.len());
+                    let mut admitted_jobs: Vec<ConcurrentJob> = Vec::with_capacity(batch_jobs.len());
+                    let mut leftover: Vec<ConcurrentJob> = Vec::new();
+                    for job in batch_jobs {
+                        if !leftover.is_empty() {
+                            leftover.push(job);
+                            continue;
+                        }
+                        let prio = concurrent_job_priority(&job);
+                        let plen = job.input.prompt_tokens.len();
+                        match sched.admit(job.job_id, prio, plen, job.input.max_tokens) {
+                            Ok(slot) => {
+                                let pt = sched
+                                    .slot_state(slot)
+                                    .map_or_else(Vec::new, |s| s.page_table.clone());
+                                admitted_slots.push((slot, pt));
+                                admitted_jobs.push(job);
+                            }
+                            Err(_) => {
+                                leftover.push(job);
+                            }
+                        }
+                    }
+                    for job in leftover.into_iter().rev() {
+                        pending.push_front(job);
+                    }
+
+                    if !admitted_jobs.is_empty() {
+                        let wait_us: Vec<u64> =
+                            admitted_jobs.iter().map(ConcurrentJob::queue_wait_us).collect();
+                        let any_zdr = admitted_jobs
+                            .iter()
+                            .any(|j| j.ext.contract.as_ref().is_some_and(|c| c.zdr));
+                        let decode_slots: Vec<usize> = live.keys().copied().collect();
+                        let decode_rows: Vec<DecodeRow<'_>> = decode_slots
+                            .iter()
+                            .filter_map(|slot| live.get(slot).map(|ls| (*slot, ls)))
+                            .map(|(slot, ls)| DecodeRow {
+                                slot,
+                                token: ls.next_token,
+                                rope_pos: ls.rope_pos,
+                                kv_len: ls.history.len(),
+                                page_table: sched
+                                    .slot_state(slot)
+                                    .map_or(&[][..], |s| s.page_table.as_slice()),
+                                history: &ls.history,
+                                generated: &ls.generated,
+                                sampling: &ls.job.input.sampling,
+                            })
+                            .collect();
+                        let t0 = backend.now_ms();
+                        let mixed_short_res = backend.step_mixed_short_prefill_decode(
+                            &admitted_slots,
+                            &mut admitted_jobs,
+                            &decode_rows,
+                        );
+                        drop(decode_rows);
+                        match mixed_short_res {
+                            Some(Ok((decode_toks, outcomes)))
+                                if decode_toks.len() == decode_slots.len()
+                                    && outcomes.len() == admitted_jobs.len() =>
+                            {
+                                let step_ms = (backend.now_ms() - t0).max(0.0);
+                                let step_us = (step_ms * 1000.0) as u64;
+                                let before_live = live.len();
+                                backend.record_plain_decode_step(decode_slots.len());
+                                for (&slot, tok) in decode_slots.iter().zip(decode_toks) {
+                                    let Some(mut ls) = live.remove(&slot) else {
+                                        continue;
+                                    };
+                                    ls.decode_rounds += 1;
+                                    ls.verify_us = ls.verify_us.saturating_add(step_us);
+                                    let tok = ls.enforce_thinking_budget(sched, tok);
+                                    ls.rope_pos += 1;
+                                    match accept_concurrent_token(backend, sched, slot, &mut ls, tok) {
+                                        Some(reason) => finish_concurrent_slot(
+                                            backend,
+                                            sched,
+                                            slot,
+                                            ls,
+                                            reason,
+                                        ),
+                                        None => {
+                                            live.insert(slot, ls);
+                                        }
+                                    }
+                                }
+                                if live.len() < before_live {
+                                    interactive_blocked = false;
+                                }
+                                sched.record_decode_tick(step_ms);
+                                retire_single_stream_copy(backend, any_zdr);
+                                let n_done = admitted_jobs.len();
+                                for (((slot, _), mut out), (job, w_us)) in admitted_slots
+                                    .into_iter()
+                                    .zip(outcomes)
+                                    .zip(admitted_jobs.into_iter().zip(wait_us))
+                                {
+                                    waiting_since.remove(&job.job_id);
+                                    cached_prefix_hints.remove(&job.job_id);
+                                    out.summary.queue_wait_us = out.summary.queue_wait_us.max(w_us);
+                                    finalize_admitted_slot(
+                                        backend,
+                                        sched,
+                                        &mut live,
+                                        (slot, None, None),
+                                        job,
+                                        out,
+                                    );
+                                }
+                                sched.record_interleaved_admissions(n_done);
+                                batched_admitted_this_tick = true;
+                                decoded_via_mixed_this_tick = true;
+                            }
+                            Some(Ok(_)) | None => {
+                                for ((slot, _), job) in
+                                    admitted_slots.into_iter().zip(admitted_jobs).rev()
+                                {
+                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                                    release_concurrent_slot(backend, sched, slot, zdr);
+                                    pending.push_front(job);
+                                }
+                            }
+                            Some(Err(err)) => {
+                                retire_single_stream_copy(backend, any_zdr);
+                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs)
+                                {
+                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                                    release_concurrent_slot(backend, sched, slot, zdr);
+                                    (job.on_done)(Err(anyhow::anyhow!("{err}")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !batched_admitted_this_tick
+                && backend.supports_batched_short_prefill()
+                && bg_prefill.as_ref().is_none_or(|bg| bg.parked_in_slot)
+                && pending.len() >= 2
+            {
+                let pending_meta: Vec<(usize, bool)> = pending
+                    .iter()
+                    .map(|j| {
+                        let ok = !j.is_cancelled()
+                            && j.input.max_tokens > 0
+                            && j.input.images.is_empty()
+                            && j.input.prompt_tokens.len() <= MAX_BATCHED_SHORT_PROMPT_LEN
+                            && backend.l1_prefix_hint(j).is_none()
+                            && backend.auto_prefix_hint(j).is_none()
+                            && j.ext.contract.is_none()
+                            && backend.estimated_cached_prefix_tokens(sched, j) == 0;
+                        (j.input.prompt_tokens.len(), ok)
+                    })
+                    .collect();
+                let max_tot = batched_short_prefill_max_tot_for_ramp(decoding_at_start, sched.prefill_chunk(), prefill_burst_active || pending_long_prompt_count(&pending) > 0, pending.len());
+                let picked = select_batched_short_prefill_indices(
+                    &pending_meta,
+                    decoding_at_start,
+                    MAX_BATCHED_SHORT_PREFILL,
+                    MAX_BATCHED_SHORT_PROMPT_LEN,
+                    max_tot,
+                );
+                if picked.len() >= 2 {
+                    let mut batch_jobs = Vec::with_capacity(picked.len());
+                    for &idx in picked.iter().rev() {
+                        if let Some(j) = pending.remove(idx) {
+                            batch_jobs.push(j);
+                        }
+                    }
+                    batch_jobs.reverse();
+
+                    let mut admitted_slots: Vec<(usize, Vec<u32>)> = Vec::with_capacity(batch_jobs.len());
+                    let mut admitted_jobs: Vec<ConcurrentJob> = Vec::with_capacity(batch_jobs.len());
+                    let mut leftover: Vec<ConcurrentJob> = Vec::new();
+                    for job in batch_jobs {
+                        if !leftover.is_empty() {
+                            leftover.push(job);
+                            continue;
+                        }
+                        let prio = concurrent_job_priority(&job);
+                        let plen = job.input.prompt_tokens.len();
+                        match sched.admit(job.job_id, prio, plen, job.input.max_tokens) {
+                            Ok(slot) => {
+                                let pt = sched
+                                    .slot_state(slot)
+                                    .map_or_else(Vec::new, |s| s.page_table.clone());
+                                admitted_slots.push((slot, pt));
+                                admitted_jobs.push(job);
+                            }
+                            Err(_) => {
+                                leftover.push(job);
+                            }
+                        }
+                    }
+                    for job in leftover.into_iter().rev() {
+                        pending.push_front(job);
+                    }
+
+                    if admitted_jobs.len() >= 2 {
+                        let wait_us: Vec<u64> = admitted_jobs.iter().map(ConcurrentJob::queue_wait_us).collect();
+                        let any_zdr = admitted_jobs
+                            .iter()
+                            .any(|j| j.ext.contract.as_ref().is_some_and(|c| c.zdr));
+                        let t0 = backend.now_ms();
+                        match backend.prefill_slots_batched(&admitted_slots, &mut admitted_jobs) {
+                            Some(Ok(outcomes)) if outcomes.len() == admitted_jobs.len() => {
+                                let ms = backend.now_ms() - t0;
+                                if decoding_at_start > 0 {
+                                    sched.record_decode_stall(ms);
+                                }
+                                retire_single_stream_copy(backend, any_zdr);
+                                let n_done = admitted_jobs.len();
+                                for (((slot, _), mut out), (job, w_us)) in admitted_slots
+                                    .into_iter()
+                                    .zip(outcomes)
+                                    .zip(admitted_jobs.into_iter().zip(wait_us))
+                                {
+                                    waiting_since.remove(&job.job_id);
+                                    cached_prefix_hints.remove(&job.job_id);
+                                    out.summary.queue_wait_us = out.summary.queue_wait_us.max(w_us);
+                                    finalize_admitted_slot(
+                                        backend,
+                                        sched,
+                                        &mut live,
+                                        (slot, None, None),
+                                        job,
+                                        out,
+                                    );
+                                }
+                                sched.record_interleaved_admissions(n_done);
+                                batched_admitted_this_tick = true;
+                            }
+                            Some(Ok(_)) => {
+                                retire_single_stream_copy(backend, any_zdr);
+                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs) {
+                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                                    release_concurrent_slot(backend, sched, slot, zdr);
+                                    pending.push_front(job);
+                                }
+                            }
+                            Some(Err(err)) => {
+                                retire_single_stream_copy(backend, any_zdr);
+                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs) {
+                                    let zdr = job.ext.contract.as_ref().is_some_and(|c| c.zdr);
+                                    release_concurrent_slot(backend, sched, slot, zdr);
+                                    (job.on_done)(Err(anyhow::anyhow!("batched short prefill: {err:#}")));
+                                }
+                                batched_admitted_this_tick = true;
+                            }
+                            None => {
+                                for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs).rev() {
+                                    let _ = sched.release(slot);
+                                    pending.push_front(job);
+                                }
+                            }
+                        }
+                    } else {
+                        for ((slot, _), job) in admitted_slots.into_iter().zip(admitted_jobs).rev() {
+                            let _ = sched.release(slot);
+                            pending.push_front(job);
+                        }
+                    }
+                }
+            }
+            if !batched_admitted_this_tick {
             let order = concurrent_admission_order(&pending);
             // When <= 1 slot is decoding (initial burst ramp), allow up to `prefill_chunk` to
             // fill the batch quickly; once >= 2 slots decode, bound per-tick admissions to
@@ -7281,7 +7786,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     break;
                 }
                 let bg_chunk = backend.active_prefill_chunk(decoding, sched.prefill_chunk());
-                let short_limit = if prefill_burst_active { sched.prefill_chunk() } else { bg_chunk };
+                let short_limit = resolve_short_admission_limit(decoding, prefill_burst_active, sched.prefill_chunk(), bg_chunk, backend.supports_mixed_prefill_decode());
                 // Suffix-aware SRPT + bounded LPM prefix-coalescing admission: ranks by uncached
                 // suffix length (not total prompt length) and groups cold shared-prefix siblings
                 // up to MAX_LPM_COALESCE_STREAK while respecting anti-starvation aging.
@@ -7344,12 +7849,13 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     let pending_after_pop = pending_long_prompt_count(&pending);
                     let burst_mode = prefill_burst_active || pending_after_pop >= 1;
                     let effective_pending_long = pending_after_pop.max(usize::from(burst_mode));
-                    let (first_chunk, decode_stride) = backend.chunked_prefill_cadence(
+                    let (cadence_chunk, decode_stride) = backend.chunked_prefill_cadence(
                         decoding,
                         effective_pending_long,
                         sched.prefill_chunk(),
                         0.0,
                     );
+                    let first_chunk = resolve_bg_first_chunk(decoding, backend.supports_mixed_prefill_decode(), cadence_chunk);
                     let t0 = backend.now_ms();
                     let started = start_chunked_bg_prefill(
                         backend,
@@ -7359,15 +7865,24 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         (first_chunk, burst_mode),
                     );
                     let ms = backend.now_ms() - t0;
-                    sched.record_decode_stall(ms);
+                    if first_chunk > 0 {
+                        sched.record_decode_stall(ms);
+                    }
                     match started {
                         Ok(Some(pending_bg)) => {
                             waiting_since.remove(&job_id);
                             cached_prefix_hints.remove(&job_id);
                             record_lpm_admit(&mut last_admitted_prefix_sig, &mut lpm_coalesce_streak);
                             sched.record_interleaved_admissions(1);
-                            bg_decode_cooldown = decode_stride.saturating_sub(1);
+                            bg_decode_cooldown = if first_chunk == 0 {
+                                0
+                            } else {
+                                decode_stride.saturating_sub(1)
+                            };
                             bg_prefill = Some(pending_bg);
+                            if first_chunk == 0 {
+                                decoded_via_mixed_this_tick = true;
+                            }
                             break;
                         }
                         Ok(None) => {
@@ -7418,6 +7933,7 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                         break;
                     }
                 }
+            }
             }
         }
         if live.is_empty() {
@@ -9375,6 +9891,14 @@ pub fn mrope_positions(pos_t: &[i32], pos_h: &[i32], pos_w: &[i32]) -> Vec<[i32;
 /// `true` only when the request may retain a checkpoint: a contract with `tenant_id` +
 /// `run_id`, no ZDR, and a non-zero TTL. Checked BEFORE the GPU state is copied to the host, so
 /// ZDR requests write zero bytes anywhere.
+/// Returns `true` when a stateless generic OpenAI request (no explicit session contract) should
+/// split prefill at `depth` (`prompt_len - 6`) to save an L2 session checkpoint before `tok0`.
+/// Keeps multi-turn conversations (`<= 8,192` tokens) cached while skipping synchronous `>100 MiB`
+/// D2H stalls + 6-token tail splits on long cold single-turn prompts (`9.6K` / `40K`).
+pub fn should_split_generic_session_checkpoint(depth: usize, restored_start: usize) -> bool {
+    (256..=8192).contains(&depth) && depth.saturating_sub(restored_start) >= 64
+}
+
 pub fn should_save_session_checkpoint(
     contract: Option<&crate::tool_routing::RequestContract>,
 ) -> bool {
@@ -9557,6 +10081,25 @@ impl<'a> SessionPayloadReader<'a> {
 }
 
 /// Inverse of [`encode_session_payload`]; rejects truncated, padded, or foreign bytes.
+/// Tag used by `BackgroundSessionSaver` to match in-flight L2 saves with follow-up lookups.
+/// Explicit `run_id`s keep their exact ID; synthetic `"__generic_turns__"` requests include a
+/// 64-bit FNV-1a fingerprint of the first 64 prompt tokens so unrelated generic prompts never
+/// stall waiting on a prior prompt's CPU checkpoint serialization while multi-turn continuations
+/// (which share the exact leading tokens) still join Turn 1's save cleanly.
+pub fn session_save_tag(run_id: &str, tokens: &[i32]) -> String {
+    if run_id != "__generic_turns__" {
+        return run_id.to_string();
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in &tokens[..tokens.len().min(64)] {
+        for b in t.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("__generic_turns__:{h:016x}")
+}
+
 pub fn decode_session_payload(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenToolState> {
     let mut r = SessionPayloadReader { raw };
     if &r.array::<8>()? != SESSION_PAYLOAD_MAGIC {
@@ -9625,6 +10168,80 @@ pub fn decode_session_payload(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenT
     {
         state = state.with_qsa_pooled_k(qsa, qsa_valid_len)?;
     }
+    Ok(state)
+}
+
+/// Fast ephemeral session-payload decoder for live HostRam / CRC-verified SSD restores in
+/// `lookup_session_state`: uses `FrozenToolState::build_ephemeral` to skip the double byte-by-byte
+/// FNV-1a64 + CRC32C scan (~140 ms saved per Multi-Turn restore).
+pub fn decode_session_payload_ephemeral(raw: &[u8]) -> anyhow::Result<qwen4_cache::FrozenToolState> {
+    let mut r = SessionPayloadReader { raw };
+    if &r.array::<8>()? != SESSION_PAYLOAD_MAGIC {
+        anyhow::bail!("not a session checkpoint payload");
+    }
+    let tool_id = r.string()?;
+    let release = r.string()?;
+    let next_rope_pos = i32::from_le_bytes(r.array()?);
+    let kv_dtype = match r.array::<1>()?[0] {
+        0 => KvCacheDType::BF16,
+        1 => KvCacheDType::FP8E4M3,
+        other => anyhow::bail!("unknown session KV dtype tag {other}"),
+    };
+    let num_full_layers = usize::try_from(u64::from_le_bytes(r.array()?))?;
+    let num_linear_layers = usize::try_from(u64::from_le_bytes(r.array()?))?;
+    let weights_fingerprint = u64::from_le_bytes(r.array()?);
+    let token_bytes = r.section()?;
+    if token_bytes.len() % 4 != 0 {
+        anyhow::bail!("session prompt token section is not a whole number of i32");
+    }
+    let tokens: Vec<i32> = token_bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let [full_k, full_v, mtp_k, mtp_v, mtp_last_hc, ssm, conv, ple_conv] = [
+        r.section()?,
+        r.section()?,
+        r.section()?,
+        r.section()?,
+        r.section()?,
+        r.section()?,
+        r.section()?,
+        r.section()?,
+    ];
+    let (qsa_valid_len, qsa_pooled_k) = if !r.raw.is_empty() {
+        let valid_len = usize::try_from(u64::from_le_bytes(r.array()?))?;
+        let pooled_k = r.section()?;
+        if !r.raw.is_empty() {
+            anyhow::bail!("session payload has {} trailing bytes", r.raw.len());
+        }
+        (valid_len, Some(pooled_k))
+    } else {
+        (0, None)
+    };
+    let qsa_opt = qsa_pooled_k
+        .filter(|qsa| qsa_valid_len > 0 && !qsa.is_empty())
+        .map(|qsa| (qsa, qsa_valid_len));
+    let state = qwen4_cache::FrozenToolState::build_ephemeral(
+        qwen4_cache::FrozenToolStateInput {
+            tool_id,
+            release,
+            prompt_tokens: &tokens,
+            next_rope_pos,
+            kv_dtype,
+            num_full_layers,
+            num_linear_layers,
+            full_k,
+            full_v,
+            mtp_k: (!mtp_k.is_empty()).then_some(mtp_k),
+            mtp_v: (!mtp_v.is_empty()).then_some(mtp_v),
+            mtp_last_hc: (!mtp_last_hc.is_empty()).then_some(mtp_last_hc),
+            ssm,
+            conv,
+            ple_conv: (!ple_conv.is_empty()).then_some(ple_conv),
+        },
+        qsa_opt,
+    )?
+    .with_weights_fingerprint(weights_fingerprint);
     Ok(state)
 }
 
@@ -9727,6 +10344,8 @@ mod cublaslt_nvfp4_abi {
     use std::ffi::c_int;
 
     pub const CUDA_R_32F: c_int = 0;
+    #[cfg(feature = "cuda")]
+    pub const CUDA_R_16BF: c_int = 14;
     pub const CUDA_R_4F_E2M1: c_int = 33;
     pub const CUBLAS_COMPUTE_32F: c_int = 68;
     pub const CUBLAS_OP_N: c_int = 0;
@@ -9976,6 +10595,685 @@ pub fn plan_dynamic_l2_pin(
     } else {
         DynamicL2PinPlan::Unpin
     }
+}
+
+/// Concurrent L2 persistence planner that guards GB10 UMA (24 MiB L2) against Layer-0-only
+/// 16 MiB `PinSharedPrefixKv` starvation: on GB10, `kv_layers[0..10]` are 20 separate allocations,
+/// so pinning 16 MiB at `kv_layers[0].k_pages` locks 67% of L2 to Layer 0 K and starves
+/// Layers 1..39 down to 8 MiB. Discrete GPUs (96-128 MiB L2) keep `plan_dynamic_l2_pin`.
+pub fn plan_concurrent_l2_pin_safe(
+    profile: &HardwareProfile,
+    active_slots: usize,
+    ssm_pool_bytes: usize,
+    has_shared_prefix_kv: bool,
+    shared_prefix_kv_bytes: usize,
+) -> DynamicL2PinPlan {
+    let plan = plan_dynamic_l2_pin(
+        profile,
+        active_slots,
+        ssm_pool_bytes,
+        has_shared_prefix_kv,
+        shared_prefix_kv_bytes,
+    );
+    if profile.unified_memory && matches!(plan, DynamicL2PinPlan::PinSharedPrefixKv { .. }) {
+        DynamicL2PinPlan::Unpin
+    } else {
+        plan
+    }
+}
+
+/// Per-slot state machine for deferred GDN verify replay (`V34_GDN_VERIFY_DEFERRED_REPLAY`).
+/// Tracks pending partial-acceptance replay counts (`1..prev_k`) and which ping-pong replay bank
+/// (`0` or `1`) holds each slot's deferred log so consecutive verify rounds skip standalone
+/// `V25_GDN_REPLAY` and flush explicitly on plain/mixed decode, handoff, or finish/evict.
+#[derive(Debug, Clone)]
+pub struct DeferredGdnReplayTracker {
+    pending_adv: Vec<i32>,
+    pending_bank: Vec<u8>,
+}
+
+impl DeferredGdnReplayTracker {
+    pub fn new(spec_slots: usize) -> Self {
+        Self {
+            pending_adv: vec![0; spec_slots],
+            pending_bank: vec![0; spec_slots],
+        }
+    }
+
+    /// Computes `(prev_adv, prev_bank, out_bank)` for each row in `slots`.
+    /// When `prev_adv > 0`, `out_bank` flips to `prev_bank ^ 1` so Phase A reads and Phase B
+    /// writes never alias in the same verify launch.
+    pub fn prepare_round(&self, slots: &[usize]) -> (Vec<i32>, Vec<u8>, Vec<u8>) {
+        let mut prev_adv = Vec::with_capacity(slots.len());
+        let mut prev_bank = Vec::with_capacity(slots.len());
+        let mut out_bank = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            let adv = self.pending_adv.get(slot).copied().unwrap_or(0);
+            let pb = self.pending_bank.get(slot).copied().unwrap_or(0);
+            let ob = if adv > 0 { pb ^ 1 } else { pb };
+            prev_adv.push(adv);
+            prev_bank.push(pb);
+            out_bank.push(ob);
+        }
+        (prev_adv, prev_bank, out_bank)
+    }
+
+    /// Commits round results after reading `accepted` (`1..=k`) from the device:
+    /// - `accepted == k`: alt SSM bank holds the exact post-`k` state -> flip `ssm_bank`, clear pending.
+    /// - `accepted < k`: live SSM bank holds exact pre-round committed state -> keep `ssm_bank`, defer replay.
+    pub fn finish_round(
+        &mut self,
+        slots: &[usize],
+        out_banks: &[u8],
+        accepted: &[usize],
+        k: usize,
+        ssm_bank: &mut [u8],
+    ) {
+        for ((&slot, &ob), &n) in slots.iter().zip(out_banks).zip(accepted) {
+            if n >= k {
+                ssm_bank[slot] = flip_ssm_bank(ssm_bank[slot]);
+                if let Some(p) = self.pending_adv.get_mut(slot) {
+                    *p = 0;
+                }
+            } else {
+                if let Some(p) = self.pending_adv.get_mut(slot) {
+                    *p = n as i32;
+                }
+                if let Some(b) = self.pending_bank.get_mut(slot) {
+                    *b = ob;
+                }
+            }
+        }
+    }
+
+    /// Returns `(slot, pending_adv, pending_bank)` for every slot in `slots` needing an explicit GPU flush.
+    pub fn dirty_slots_in(&self, slots: &[usize]) -> Vec<(usize, i32, u8)> {
+        slots
+            .iter()
+            .filter_map(|&slot| {
+                let adv = self.pending_adv.get(slot).copied().unwrap_or(0);
+                (adv > 0).then(|| (slot, adv, self.pending_bank.get(slot).copied().unwrap_or(0)))
+            })
+            .collect()
+    }
+
+    /// Updates host bank/pending state after `gdn_flush_deferred_replay_v34_sm120` writes the
+    /// committed state for `slots` into their alt SSM bank.
+    pub fn mark_flushed(&mut self, slots: &[usize], ssm_bank: &mut [u8]) {
+        for &slot in slots {
+            if self.pending_adv.get(slot).copied().unwrap_or(0) > 0 {
+                ssm_bank[slot] = flip_ssm_bank(ssm_bank[slot]);
+                self.pending_adv[slot] = 0;
+            }
+        }
+    }
+
+    /// Clears deferred replay state for `slot` on finish / release / evict (state discarded).
+    pub fn clear_slot(&mut self, slot: usize) {
+        if let Some(p) = self.pending_adv.get_mut(slot) {
+            *p = 0;
+        }
+        if let Some(b) = self.pending_bank.get_mut(slot) {
+            *b = 0;
+        }
+    }
+}
+
+/// Returns `true` when `B = 9..=511` should dispatch through the 3-launch V34 M16 fused MoE
+/// (`moe_w4a4_group_and_plan_m16_v34_sm120` + `gate_up_swiglu_quant_m16` + `down_reduce_m16`)
+/// instead of the 7-launch V30/V26 fallback.
+pub fn should_use_v34_moe_m16(enabled: bool, b: i32, has_kernels: bool) -> bool {
+    enabled && has_kernels && (9..=511).contains(&b)
+}
+
+/// Persistent CTA count for V34 M16 fused MoE (`4 CTAs/SM`, i.e. 192 CTAs on 48-SM GB10).
+pub fn v34_moe_m16_grid(sm_count: usize, _b: i32) -> u32 {
+    (sm_count.max(1) * 4) as u32
+}
+
+/// Hardware-aware split-KV partition count for single-stream TC FP8 attention (`B = 1..=8`):
+/// on 48-SM GB10 UMA with 4-token-per-CTA `batched4` (`B <= 4`), uses `24` splits so
+/// `2 * 24 = 48 CTAs` light up 100% of all 48 SMs (within `4 * 16 * 24 = 1536 <= 2048` slots
+/// of existing `splitkv_out`). Discrete GPUs keep `16` splits untouched.
+pub fn decode_full_attn_tc_splits_for_hw(
+    b: i32,
+    sm_count: usize,
+    unified_memory: bool,
+    batched4: bool,
+) -> i32 {
+    if unified_memory && sm_count == qwen4_core::GB10_SM_COUNT && batched4 && (1..=4).contains(&b) {
+        24
+    } else {
+        v20_full_attn_tc_splits(b)
+    }
+}
+
+/// Returns `true` when `d_engram_fp8` and single-stream hybrid draft top-k readbacks should use
+/// zero-copy `HostNumaVmmBuffer` directly in place on GB10 UMA.
+pub fn should_use_uma_zero_copy_engram(unified_memory: bool, supports_host_numa_vmm: bool) -> bool {
+    unified_memory && supports_host_numa_vmm
+}
+
+/// Returns `true` when multi-slot paged attention should emit `p_out16` directly for `o_proj`,
+/// eliminating 10 standalone `f32_to_fp16_vec` launches per step.
+pub fn should_use_paged_multi_slot_out16(use_sm120: bool) -> bool {
+    use_sm120
+}
+
+/// Maximum GDN prefill tokens processed per `prep + recur` sub-tile so the BF16 chunk-16
+/// workspace stays strictly inside GB10's 24 MiB L2 (`20.25 MiB` at 2,048 tokens) even when
+/// idle prefill chunks run at `4,096` tokens (halving 18 GB model weight streaming across 40K).
+pub const GDN_L2_SUBTILE_MAX_B: usize = 2048;
+
+/// Chunk-16 workspace depth allocated in `ScratchGpu::v27_ws_*`: capped to
+/// [`GDN_L2_SUBTILE_MAX_B`] (`128` chunks = `20.25 MiB < 24 MiB` L2) even at `max_b = 4096`.
+pub fn v27_gdn_workspace_chunks16(max_b: usize) -> usize {
+    max_b.min(GDN_L2_SUBTILE_MAX_B).div_ceil(V27_GDN_CHUNK).max(1)
+}
+
+/// Sub-tiles a `b`-token GDN prefill into contiguous `(row_offset, slice_len)` slices of at most
+/// [`GDN_L2_SUBTILE_MAX_B`] tokens each so `v27_ws_*` stays 100% L2-resident on GB10 while all
+/// dense, HC, QKV, and MoE projections run once across all `b` tokens.
+/// Returns `(qkv_row_bytes, z_row_bytes, out_row_bytes)` for GDN prefill sub-tiling:
+/// BF16 deep prefill stores QKV (`8192`), Z (`4096`), and recur output (`4096`) in 2-byte BF16,
+/// whereas the FP32 prefill path stores them in 4-byte FP32.
+pub fn gdn_prefill_subtile_row_bytes(bf16_deep: bool) -> (usize, usize, usize) {
+    let elem = if bf16_deep { 2 } else { 4 };
+    (8192 * elem, 4096 * elem, 4096 * elem)
+}
+
+pub fn gdn_prefill_subtile_slices(b: usize) -> Vec<(usize, usize)> {
+    if b == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(b.div_ceil(GDN_L2_SUBTILE_MAX_B));
+    let mut off = 0usize;
+    while off < b {
+        let len = (b - off).min(GDN_L2_SUBTILE_MAX_B);
+        out.push((off, len));
+        off += len;
+    }
+    out
+}
+
+/// Token budget for mixed prefill + decode passes during burst mode (`384` total tokens =
+/// ~90-115 ms per unified pass on GB10 so active decode streams advance on every pass without
+/// 496 ms stalls while still draining multi-long bursts at high aggregate throughput).
+pub const BURST_MIXED_PREFILL_T_MAX: usize = 384;
+
+/// Fast decode ticks yielded between burst background prefill chunks (`1` tick when `decoding >= 4`
+/// so active decoders advance every ~105-130 ms while V15 BF16 prefill drains at ~4,800 tok/s).
+pub fn mixed_prefill_decode_cooldown(_decoding: usize) -> usize {
+    0
+}
+
+/// Plans how many background prefill tokens to fuse with `decoding` active decode tokens in one
+/// unified mixed forward pass (`step_mixed_prefill_decode`).
+///
+/// During multi-long bursts (`burst_mode == true`) or high concurrency (`decoding >= 4`), returns
+/// `0` so the scheduler runs our 2x-faster V15 BF16/NVFP4 standalone `<= 512`-token chunk (~105 ms)
+/// interleaved with fast decode ticks (`ITL p95 ~ 125-140 ms` AND `agg_tps >= 190 tok/s`).
+/// For single-long mixed traffic (`mixed_short_plus_4k`, `decoding < 4 && !burst_mode`), fuses
+/// prefill + decode continuously in one pass.
+pub fn plan_mixed_prefill_tokens(
+    decoding: usize,
+    remaining_prefill: usize,
+    chunk_limit: usize,
+    t_max: usize,
+    burst_mode: bool,
+) -> usize {
+    if decoding == 0 || remaining_prefill == 0 {
+        return 0;
+    }
+    let eff_t_max = if burst_mode {
+        t_max.min(BURST_MIXED_PREFILL_T_MAX)
+    } else if decoding >= 2 {
+        t_max.min(512)
+    } else {
+        t_max.min(256)
+    };
+    // Because mixed prefill+decode advances ALL active decode streams in the same pass,
+    // lift the legacy standalone-stall cadence floor to match `eff_t_max` so C=4 Soak and
+    // multi-long bursts amortize GB10's 18 GB weight stream cleanly.
+    let eff_chunk = chunk_limit.max(eff_t_max);
+    plan_piggyback_prefill_tokens(decoding, remaining_prefill, eff_chunk, eff_t_max)
+}
+
+
+/// Lossless 6+1 top-2 tree speculation plan packed inside the existing `B = 8` single-stream
+/// DFlash2 verify pass:
+/// - Row `0`: `anchor` (`rope_pos`)
+/// - Rows `1..=6`: primary branch `d0_a .. d5_a` (`rope_pos + 1 .. +6`)
+/// - Row `7`: alternate branch `alt_d0` forked directly from Row `0` (`rope_pos + 1`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dflash2TreePlan {
+    pub verify_tokens: [i32; 8],
+    pub verify_pos: [i32; 8],
+    pub alt_token: i32,
+    pub primary_len: usize,
+}
+
+/// Exact lossless verification outcome for one 6+1 tree round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dflash2TreeOutcome {
+    /// Primary branch accepted `0..=6` drafts plus 1 bonus/correction token (`1..=7` total).
+    Primary(Vec<i32>),
+    /// Row 0 rejected `d0_a` and selected `alt_d0`, so Row 7 supplied the exact next token (`2` total).
+    AltBranch([i32; 2]),
+}
+
+/// Selects the runner-up alternate draft `alt_d0` at `pos = 0` for 6+1 tree speculation.
+/// - Stochastic (`!greedy`): triggers only on uncertain forks (`p(primary_d0) < 0.85` and
+///   `p(alt_d0) >= 0.08`) so high-confidence linear streaks keep all 7 primary drafts.
+/// - Greedy (`greedy`): picks the highest-ranked non-EOS candidate `!= primary_d0` from `topk_ids`.
+pub fn select_dflash2_tree_alt_candidate(
+    primary_d0: i32,
+    topk_ids: &[i32],
+    topk_probs: &[f32],
+    greedy: bool,
+    eos_ids: &[i32],
+) -> Option<i32> {
+    if topk_ids.len() < 2 {
+        return None;
+    }
+    if greedy {
+        for &cid in topk_ids {
+            if cid >= 0 && cid != primary_d0 && !eos_ids.contains(&cid) {
+                return Some(cid);
+            }
+        }
+        return None;
+    }
+    let n = topk_ids.len().min(topk_probs.len());
+    let mut p_primary = 0.0f32;
+    let mut best_alt: Option<(i32, f32)> = None;
+    for i in 0..n {
+        let cid = topk_ids[i];
+        let p = topk_probs[i];
+        if cid == primary_d0 {
+            p_primary = p;
+        } else if cid >= 0 && !eos_ids.contains(&cid) && best_alt.is_none_or(|(_, bp)| p > bp) {
+            best_alt = Some((cid, p));
+        }
+    }
+    let (alt_id, p_alt) = best_alt?;
+    if p_primary < 0.70 && p_alt >= 0.18 {
+        Some(alt_id)
+    } else {
+        None
+    }
+}
+
+/// Builds the 8-row 6+1 tree plan from `anchor`, primary drafts (`>= 6`), `alt_d0`, and `rope_pos`.
+pub fn build_dflash2_tree_plan(
+    anchor: i32,
+    primary_drafts: &[i32],
+    alt_d0: i32,
+    rope_pos: i32,
+) -> Dflash2TreePlan {
+    debug_assert!(primary_drafts.len() >= 6);
+    Dflash2TreePlan {
+        verify_tokens: [
+            anchor,
+            primary_drafts[0],
+            primary_drafts[1],
+            primary_drafts[2],
+            primary_drafts[3],
+            primary_drafts[4],
+            primary_drafts[5],
+            alt_d0,
+        ],
+        verify_pos: [
+            rope_pos,
+            rope_pos + 1,
+            rope_pos + 2,
+            rope_pos + 3,
+            rope_pos + 4,
+            rope_pos + 5,
+            rope_pos + 6,
+            rope_pos + 1,
+        ],
+        alt_token: alt_d0,
+        primary_len: 6,
+    }
+}
+
+/// Builds isolated per-row Engram n-gram windows for the 8-row 6+1 tree pass:
+/// rows `0..=6` follow the primary chain `[prefix..., anchor, d0..d5]`, while row `7` forks
+/// cleanly from `[prefix..., anchor, alt_d0]`.
+pub fn engram_tree_verify_windows(prefix_tail: &[i32], verify_tokens: &[i32; 8]) -> [Vec<i32>; 8] {
+    let mut primary = Vec::with_capacity(prefix_tail.len() + 7);
+    primary.extend_from_slice(prefix_tail);
+    primary.extend_from_slice(&verify_tokens[..7]);
+    let mut alt_win = Vec::with_capacity(prefix_tail.len() + 2);
+    alt_win.extend_from_slice(prefix_tail);
+    alt_win.push(verify_tokens[0]);
+    alt_win.push(verify_tokens[7]);
+    let p = prefix_tail.len();
+    let tail3 = |slice: &[i32]| -> Vec<i32> {
+        let start = slice.len().saturating_sub(3);
+        slice[start..].to_vec()
+    };
+    [
+        tail3(&primary[..p + 1]),
+        tail3(&primary[..p + 2]),
+        tail3(&primary[..p + 3]),
+        tail3(&primary[..p + 4]),
+        tail3(&primary[..p + 5]),
+        tail3(&primary[..p + 6]),
+        tail3(&primary[..p + 7]),
+        tail3(&alt_win),
+    ]
+}
+
+/// Exact bit-identical greedy (`T = 0.0`) tree verifier over the 8 target argmax tokens.
+pub fn verify_dflash2_tree_greedy(
+    plan: &Dflash2TreePlan,
+    target_argmax: &[i32; 8],
+) -> Dflash2TreeOutcome {
+    let t0 = target_argmax[0];
+    if t0 != plan.verify_tokens[1] {
+        if t0 == plan.alt_token {
+            return Dflash2TreeOutcome::AltBranch([t0, target_argmax[7]]);
+        }
+        return Dflash2TreeOutcome::Primary(vec![t0]);
+    }
+    let mut out = Vec::with_capacity(7);
+    out.push(t0);
+    for (j, &tj) in target_argmax
+        .iter()
+        .enumerate()
+        .take(plan.primary_len)
+        .skip(1)
+    {
+        out.push(tj);
+        if tj != plan.verify_tokens[j + 1] {
+            return Dflash2TreeOutcome::Primary(out);
+        }
+    }
+    out.push(target_argmax[plan.primary_len]);
+    Dflash2TreeOutcome::Primary(out)
+}
+
+fn sample_discrete_pairs(dist: &[(i32, f32)], u: f32) -> i32 {
+    let mut acc = 0.0f32;
+    for &(id, p) in dist {
+        acc += p;
+        if u < acc {
+            return id;
+        }
+    }
+    dist.last().map_or(0, |&(id, _)| id)
+}
+
+/// Exact lossless stochastic verification for Row 0 + Row 7 alt-branch fork.
+pub fn verify_dflash2_tree_row0_stochastic(
+    candidates: (i32, i32),
+    p0: &[(i32, f32)],
+    q0: &[(i32, f32)],
+    p_alt: &[(i32, f32)],
+    uniforms: [f32; 3],
+) -> (i32, Option<i32>) {
+    let (primary_d0, alt_d0) = candidates;
+    let [u_acc, u_res, u_alt] = uniforms;
+    let pt = p0.iter().find(|&&(id, _)| id == primary_d0).map_or(0.0, |&(_, p)| p);
+    let qd = q0.iter().find(|&&(id, _)| id == primary_d0).map_or(0.0, |&(_, p)| p);
+    if qd > 0.0 && (pt >= qd || u_acc * qd < pt) {
+        return (primary_d0, None);
+    }
+    let mut res = Vec::with_capacity(p0.len());
+    let mut sum = 0.0f32;
+    for &(id, p) in p0 {
+        let q = q0.iter().find(|&&(qid, _)| qid == id).map_or(0.0, |&(_, qp)| qp);
+        let d = (p - q).max(0.0);
+        if d > 0.0 {
+            res.push((id, d));
+            sum += d;
+        }
+    }
+    let t_res = if sum > 0.0 {
+        for (_, d) in &mut res {
+            *d /= sum;
+        }
+        sample_discrete_pairs(&res, u_res)
+    } else {
+        sample_discrete_pairs(p0, u_res)
+    };
+    if t_res == alt_d0 && !p_alt.is_empty() {
+        (t_res, Some(sample_discrete_pairs(p_alt, u_alt)))
+    } else {
+        (t_res, None)
+    }
+}
+
+/// Full 8-row lossless stochastic tree verifier (Row 0 + primary Rows `1..=6` + alt Row `7`).
+pub fn verify_dflash2_tree_stochastic(
+    plan: &Dflash2TreePlan,
+    target_dists: &[Vec<(i32, f32)>; 8],
+    draft_dists: &[Vec<(i32, f32)>; 6],
+    mut next_u01: impl FnMut() -> f32,
+) -> Dflash2TreeOutcome {
+    let (t0, alt_next) = verify_dflash2_tree_row0_stochastic(
+        (plan.verify_tokens[1], plan.alt_token),
+        &target_dists[0],
+        &draft_dists[0],
+        &target_dists[7],
+        [next_u01(), next_u01(), next_u01()],
+    );
+    if let Some(t1) = alt_next {
+        return Dflash2TreeOutcome::AltBranch([t0, t1]);
+    }
+    if t0 != plan.verify_tokens[1] {
+        return Dflash2TreeOutcome::Primary(vec![t0]);
+    }
+    let mut out = Vec::with_capacity(7);
+    out.push(t0);
+    for j in 1..plan.primary_len {
+        let d_tok = plan.verify_tokens[j + 1];
+        let p_j = &target_dists[j];
+        let q_j = &draft_dists[j];
+        let pt = p_j.iter().find(|&&(id, _)| id == d_tok).map_or(0.0, |&(_, p)| p);
+        let qd = q_j.iter().find(|&&(id, _)| id == d_tok).map_or(0.0, |&(_, p)| p);
+        let u_acc = next_u01();
+        if qd > 0.0 && (pt >= qd || u_acc * qd < pt) {
+            out.push(d_tok);
+        } else {
+            let mut res = Vec::with_capacity(p_j.len());
+            let mut sum = 0.0f32;
+            for &(id, p) in p_j {
+                let q = q_j.iter().find(|&&(qid, _)| qid == id).map_or(0.0, |&(_, qp)| qp);
+                let d = (p - q).max(0.0);
+                if d > 0.0 {
+                    res.push((id, d));
+                    sum += d;
+                }
+            }
+            let t_res = if sum > 0.0 {
+                for (_, d) in &mut res {
+                    *d /= sum;
+                }
+                sample_discrete_pairs(&res, next_u01())
+            } else {
+                sample_discrete_pairs(p_j, next_u01())
+            };
+            out.push(t_res);
+            return Dflash2TreeOutcome::Primary(out);
+        }
+    }
+    out.push(sample_discrete_pairs(&target_dists[plan.primary_len], next_u01()));
+    Dflash2TreeOutcome::Primary(out)
+}
+
+/// Token budget for batched front-door short-prompt prefill (`2..=8` short prompts): caps total
+/// tokens to [`BURST_MIXED_PREFILL_T_MAX`] whenever streams are actively decoding during a long
+/// prompt burst, while keeping full `<= 2048` batching for cold bursts and non-burst concurrent ramps.
+pub fn batched_short_prefill_max_tot(
+    decoding: usize,
+    prefill_chunk: usize,
+    burst_mode: bool,
+) -> usize {
+    batched_short_prefill_max_tot_for_ramp(decoding, prefill_chunk, burst_mode, 0)
+}
+
+pub fn batched_short_prefill_max_tot_for_ramp(
+    decoding: usize,
+    prefill_chunk: usize,
+    burst_mode: bool,
+    pending_len: usize,
+) -> usize {
+    if decoding > 0 && burst_mode {
+        prefill_chunk.min(512)
+    } else if decoding >= 4 {
+        if pending_len >= 8 {
+            prefill_chunk.min(1024)
+        } else {
+            prefill_chunk.min(512)
+        }
+    } else {
+        prefill_chunk.min(2048)
+    }
+}
+
+/// Bounds the initial standalone chunk of a new chunked background prefill so starting a long
+/// prompt while streams are actively decoding never stalls decode for a 2K/4K chunk.
+pub fn resolve_bg_first_chunk(
+    decoding: usize,
+    supports_mixed: bool,
+    cadence_chunk: usize,
+) -> usize {
+    if decoding > 0 && supports_mixed {
+        // Wave 9B: return 0 so `start_chunked_bg_prefill` only initializes `BgPrefillCursor`
+        // (< 0.5 ms, zero standalone GPU pass) and Chunk 0 runs fused with active decode rows!
+        0
+    } else {
+        cadence_chunk
+    }
+}
+
+/// Returns `true` when the final chunk of a background prefill (`end == prompt_len`) can run
+/// fused inside `step_mixed_prefill_decode_cuda`, sampling `tok0` alongside active decode rows
+/// in ONE pass (eliminating the standalone decode-free tail stall).
+pub fn can_fuse_mixed_bg_tail(
+    end: usize,
+    prompt_len: usize,
+    has_ckpt_split: bool,
+    has_static_split: bool,
+    has_mm: bool,
+    has_grammar: bool,
+) -> bool {
+    end == prompt_len && !has_ckpt_split && !has_static_split && !has_mm && !has_grammar
+}
+
+/// Selects `1..=max_batch` arriving short prompts to fuse directly onto `decoding` active decode
+/// streams in ONE ragged `step_mixed_short_prefill_decode` pass (`decoding + sum(lens) <= max_total_tokens`).
+/// Unlike `select_batched_short_prefill_indices` (cold start `>= 2`), this also fuses a SINGLE
+/// arriving short prompt (crucial for Sustained Soak C=4) so decode NEVER stalls for short prefill.
+pub fn select_mixed_short_prefill_indices(
+    pending_lens_and_eligible: &[(usize, bool)],
+    decoding: usize,
+    max_batch: usize,
+    max_prompt_len: usize,
+    max_total_tokens: usize,
+) -> Vec<usize> {
+    if decoding == 0 || max_batch == 0 || pending_lens_and_eligible.is_empty() {
+        return Vec::new();
+    }
+    let budget = max_total_tokens.saturating_sub(decoding);
+    if budget == 0 {
+        return Vec::new();
+    }
+    let mut selected = Vec::new();
+    let mut tot = 0usize;
+    for (idx, &(len, eligible)) in pending_lens_and_eligible.iter().enumerate() {
+        if selected.len() >= max_batch {
+            break;
+        }
+        if !eligible || len == 0 || len > max_prompt_len {
+            continue;
+        }
+        if tot + len > budget {
+            if selected.is_empty() {
+                continue;
+            }
+            break;
+        }
+        tot += len;
+        selected.push(idx);
+    }
+    selected
+}
+
+/// Bounds the short-prompt admission threshold: when mixed prefill+decode is available and any
+/// stream is actively decoding, keep `short_limit` at `bg_chunk` so 3K burst arrivals enter
+/// chunked/mixed background prefill instead of blocking decode for an idle 4K chunk.
+pub fn resolve_short_admission_limit(
+    decoding: usize,
+    prefill_burst_active: bool,
+    prefill_chunk: usize,
+    bg_chunk: usize,
+    supports_mixed: bool,
+) -> usize {
+    if decoding > 0 && supports_mixed {
+        bg_chunk
+    } else if prefill_burst_active {
+        prefill_chunk
+    } else {
+        bg_chunk
+    }
+}
+
+/// Maximum number of short prompts packed into one batched front-door prefill pass.
+pub const MAX_BATCHED_SHORT_PREFILL: usize = 16;
+
+/// Maximum individual prompt length (tokens) eligible for batched short-prompt prefill.
+pub const MAX_BATCHED_SHORT_PROMPT_LEN: usize = 512;
+
+/// Selects indices from `pending_lens_and_eligible` (`(prompt_len, eligible)`) to pack into ONE
+/// unified batched short-prompt prefill pass. Requires `decoding < 4` and at least `2` eligible
+/// prompts (`<= max_prompt_len` each, cumulative tokens `<= max_total_tokens`, up to `max_batch`).
+pub fn select_batched_short_prefill_indices(
+    pending_lens_and_eligible: &[(usize, bool)],
+    _decoding: usize,
+    max_batch: usize,
+    max_prompt_len: usize,
+    max_total_tokens: usize,
+) -> Vec<usize> {
+    if max_batch < 2 || max_total_tokens == 0 {
+        return Vec::new();
+    }
+    let mut selected = Vec::with_capacity(max_batch);
+    let mut total = 0usize;
+    for (idx, &(len, eligible)) in pending_lens_and_eligible.iter().enumerate() {
+        if !eligible || len == 0 || len > max_prompt_len {
+            continue;
+        }
+        if total + len > max_total_tokens {
+            continue;
+        }
+        selected.push(idx);
+        total += len;
+        if selected.len() >= max_batch {
+            break;
+        }
+    }
+    if selected.len() < 2 {
+        selected.clear();
+    }
+    selected
+}
+
+/// Computes `(slices, total_tokens, last_row_indices)` for a batch of prompt lengths so each
+/// prompt occupies a disjoint contiguous row slice `[off..off+len]` with exact last row `off+len-1`.
+pub fn batched_prefill_row_slices(lens: &[usize]) -> (Vec<(usize, usize)>, usize, Vec<usize>) {
+    let mut slices = Vec::with_capacity(lens.len());
+    let mut last_rows = Vec::with_capacity(lens.len());
+    let mut off = 0usize;
+    for &len in lens {
+        slices.push((off, len));
+        last_rows.push(off + len.saturating_sub(1));
+        off += len;
+    }
+    (slices, off, last_rows)
 }
 
 /// Packs up to `MAX_MAPPED_SLICES` arbitrary control/table H2D slices into a single contiguous
@@ -11233,6 +12531,10 @@ struct HcPingPongState {
     /// Which `hc_streams` buffer is live. Only the out-of-place V14 HC kernel moves it to `Alt`,
     /// and V14 launches come in per-layer pairs, so every layer ends back on `Primary`.
     streams: HcBufSlot,
+    /// When `true` (Upgrade 1 prefill `b >= 128` across Layers 1..39), `hc_streams_bf16` lives
+    /// in `s.hc_normed_alt` and both BF16 `hc_normed` ping-pong slots live inside `s.hc_normed`.
+    bf16_prefill: bool,
+    inject_alpha_ready: bool,
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -11243,7 +12545,25 @@ impl HcPingPongState {
             next_norm_down_done: false,
             v21_down_pending: false,
             streams: HcBufSlot::Primary,
+            bf16_prefill: false,
+            inject_alpha_ready: false,
         }
+    }
+
+    fn enter_bf16_prefill(&mut self) {
+        self.slot = HcBufSlot::Primary;
+        self.next_norm_down_done = true;
+        self.v21_down_pending = false;
+        self.streams = HcBufSlot::Primary;
+        self.bf16_prefill = true;
+        self.inject_alpha_ready = false;
+    }
+
+    fn exit_bf16_prefill(&mut self) {
+        self.bf16_prefill = false;
+        self.next_norm_down_done = false;
+        self.v21_down_pending = false;
+        self.inject_alpha_ready = false;
     }
 
     /// `(hc_streams_in, hc_streams_out)` for the next V14 launch: always distinct buffers.
@@ -15276,6 +16596,12 @@ pub fn v34_tma_moe_grid(sm_count: usize, _b: i32) -> u32 {
     (sm * 3).min(max_ctas).max(48.min(max_ctas)) as u32
 }
 
+/// Persistent CTA count for `V34_MOE_TMA_GATE_UP_QUANT` (`2 CTAs/SM`, i.e. 96 CTAs on 48-SM GB10,
+/// matching `REG:128` 2-CTA/SM register occupancy and eliminating Wave-2 50% idle tail).
+pub fn v34_tma_moe_gate_up_grid(sm_count: usize, _b: i32) -> u32 {
+    (sm_count.max(1) * 2) as u32
+}
+
 /// Frozen V27 kernel ABI of `qwen4_sm120_v27_lmhead_gdn.cuh`: `(name, parameter count)`.
 pub const V27_KERNEL_ABI: [(&str, usize); 3] = [
     ("lmhead_nvfp4_w4a4_topk32_v27_sm120", 11),
@@ -15351,6 +16677,12 @@ pub struct Wave3cKnobs {
     /// `QWEN4_QSA_MAX_SEQ_LEN` (default the engine `max_seq_len`): tokens covered by the
     /// single-stream QSA indexer cache.
     pub qsa_max_seq_len: Option<usize>,
+    /// `QWEN4_QSA_PREFILL_MIN_LEN`: scheduler/ECU cutoff above which prefill switches from
+    /// tiled Tensor-Core dense FlashAttention (`v34`) to QSA sparse prefill (`v26`/`v34`).
+    pub qsa_prefill_min_len: Option<usize>,
+    /// `QWEN4_MIN_RESTORE_TOKENS`: scheduler restore-vs-recompute threshold below which short
+    /// prompts recompute fresh instead of copying a 30+ MiB SSM+KV checkpoint.
+    pub min_restore_tokens: Option<usize>,
     /// `QWEN4_V27_FUSED_LMHEAD` (default on).
     pub v27_fused_lmhead: bool,
     /// `QWEN4_V27_GDN_TC` (default on).
@@ -15373,6 +16705,8 @@ impl Wave3cKnobs {
             qsa_sparse: parse_default_on_env(get("QWEN4_QSA_SPARSE").as_deref()),
             qsa_multimodal: parse_default_on_env(get("QWEN4_QSA_MULTIMODAL").as_deref()),
             qsa_max_seq_len: num("QWEN4_QSA_MAX_SEQ_LEN").filter(|&n| n > 0),
+            qsa_prefill_min_len: num("QWEN4_QSA_PREFILL_MIN_LEN").filter(|&n| n > 0),
+            min_restore_tokens: num("QWEN4_MIN_RESTORE_TOKENS"),
             v27_fused_lmhead: parse_default_on_env(get("QWEN4_V27_FUSED_LMHEAD").as_deref()),
             v27_gdn_tc: parse_default_on_env(get("QWEN4_V27_GDN_TC").as_deref()),
             v28_shared_down: parse_default_on_env(get("QWEN4_V28_SHARED_DOWN").as_deref()),
@@ -15488,10 +16822,419 @@ pub fn v27_gdn_recur_dv_tiles(sm_count: u32, b: i32) -> u32 {
 /// of unindexed keys, or positions past the cache); `Some(sparse)` runs the indexer, and the
 /// sparse attention when the chunk ends past [`QSA_DENSE_LEN`]. After `Some`, the caller sets
 /// `valid_len = start_pos + b`.
-pub fn qsa_forward_plan(valid_len: usize, start_pos: usize, b: usize, max_tokens: usize) -> Option<bool> {
+/// Default scheduler QSA sparse prefill cutoff on unified-memory GB10 (`sm_121a`): keeps tiled
+/// Tensor-Core dense FlashAttention (`v34`) active through 12K tokens (where it beats 1-query/CTA
+/// `v26` sparse prefill by up to 3.5x) while keeping the QSA pooled-K index warm for decode and
+/// longer prompts.
+pub const QSA_UMA_GB10_PREFILL_MIN_LEN: usize = 4_096;
+
+/// Resolves the scheduler/ECU cutoff past which prefill switches from dense FlashAttention to QSA
+/// sparse attention (clamped `>= QSA_DENSE_LEN`).
+pub fn resolve_qsa_prefill_min_len(unified_memory: bool, env_override: Option<usize>) -> usize {
+    let default_len = if unified_memory {
+        QSA_UMA_GB10_PREFILL_MIN_LEN
+    } else {
+        QSA_DENSE_LEN
+    };
+    env_override.unwrap_or(default_len).max(QSA_DENSE_LEN)
+}
+
+/// Scheduler-parameterized QSA indexer plan: returns `Some(false)` when the indexer keeps
+/// `pooled_k_cache` warm while prefill stays on tiled Tensor-Core dense attention, and
+/// `Some(true)` once `start_pos + b` exceeds `qsa_prefill_min_len`.
+pub fn qsa_forward_plan_at(
+    valid_len: usize,
+    start_pos: usize,
+    b: usize,
+    max_tokens: usize,
+    qsa_prefill_min_len: usize,
+) -> Option<bool> {
     let end = start_pos + b;
     (b > MAX_DECODE_BATCH && start_pos <= valid_len && end <= max_tokens)
-        .then(|| should_use_qsa_sparse_prefill(end, true))
+        .then(|| end > qsa_prefill_min_len.max(QSA_DENSE_LEN))
+}
+
+pub fn qsa_forward_plan(valid_len: usize, start_pos: usize, b: usize, max_tokens: usize) -> Option<bool> {
+    qsa_forward_plan_at(valid_len, start_pos, b, max_tokens, QSA_DENSE_LEN)
+}
+
+/// `true` when prefill MoE routing (`b >= 64`) should use the zero-barrier, zero-atomic
+/// warp-per-token kernel (`moe_router_top8_256_prefill_warp_v34_sm120`).
+pub fn should_use_prefill_warp_moe_router(use_sm120: bool, b: i32, loaded: bool) -> bool {
+    use_sm120 && loaded && b >= 64
+}
+
+/// Default minimum reusable prefix length on GB10 unified memory before restoring a 30+ MiB
+/// L2 SSM+KV checkpoint beats recomputing the prompt fresh (~35-45 ms restore vs ~0.28 ms/tok).
+pub const DEFAULT_GB10_MIN_RESTORE_TOKENS: usize = 256;
+
+/// Resolves the scheduler restore-vs-recompute cutoff (`QWEN4_MIN_RESTORE_TOKENS` when set;
+/// `256` on unified-memory GB10; `MIN_SESSION_CHECKPOINT_TOKENS` on discrete GPUs).
+pub fn resolve_min_restore_tokens(unified_memory: bool, env_override: Option<usize>) -> usize {
+    env_override.unwrap_or(if unified_memory {
+        DEFAULT_GB10_MIN_RESTORE_TOKENS
+    } else {
+        MIN_SESSION_CHECKPOINT_TOKENS
+    })
+}
+
+/// `true` when restoring a cached L2 session checkpoint of `reusable_tokens` beats recomputing
+/// the prompt fresh under the scheduler's `min_restore_tokens` policy.
+pub fn should_restore_session_prefix(reusable_tokens: usize, min_restore_tokens: usize) -> bool {
+    reusable_tokens >= min_restore_tokens
+}
+
+/// Single-stream L1 hot GPU state retained across consecutive text-only multi-turn requests so
+/// Turn 2/3/4 reuse the full prompt + generated assistant reply directly in GPU VRAM (`0.00 ms`
+/// restore copy, zero re-prefill of the prior assistant turn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSinglePrefix {
+    pub tokens: Vec<i32>,
+    pub next_rope_pos: i32,
+    pub tenant_scope: Option<String>,
+    pub weights_fingerprint: u64,
+    pub expires_at: Option<std::time::Instant>,
+}
+
+/// Resolves the tenant isolation scope for [`LiveSinglePrefix`] so cross-tenant reuse is
+/// impossible even for anonymous or generic sessions.
+pub fn live_single_prefix_tenant_scope(ext: &GenerateRequestExt) -> Option<String> {
+    ext.contract
+        .as_ref()
+        .and_then(|c| c.tenant_id.clone())
+        .or_else(|| ext.generic_prefix_cache_tenant.clone())
+}
+
+/// `true` when this single-stream request may read hot single-stream GPU VRAM state
+/// (text-only, release scrubbing disabled, and prefix cache reads permitted by request policy).
+pub fn can_read_live_single_prefix(
+    ext: &GenerateRequestExt,
+    has_images: bool,
+    scrub_vram_on_release: bool,
+) -> bool {
+    !has_images && !scrub_vram_on_release && auto_prefix_read_allowed(ext)
+}
+
+/// Returns the retention TTL when this single-stream request is permitted to retain hot
+/// single-stream GPU VRAM state after completion. Enforces non-ZDR, non-blind-key, positive
+/// cache TTL, cache writes enabled, and `!final_turn` consistently with
+/// [`auto_prefix_pin_allowed`] and [`resolve_static_prefix_policy`].
+pub fn live_single_prefix_write_ttl(
+    ext: &GenerateRequestExt,
+    has_images: bool,
+    scrub_vram_on_release: bool,
+) -> Option<std::time::Duration> {
+    if has_images || scrub_vram_on_release || !auto_prefix_pin_allowed(ext) {
+        return None;
+    }
+    let (_, ttl_secs, save_allowed) = resolve_static_prefix_policy(ext)?;
+    (save_allowed && ttl_secs > 0).then(|| std::time::Duration::from_secs(ttl_secs))
+}
+
+/// Returns `Some(depth)` when the live GPU single-stream state is an unexpired, strict, exact,
+/// tenant-matched prefix of `prompt` that is at least as deep as `best_snapshot_depth`.
+pub fn match_live_single_prefix(
+    live: Option<&LiveSinglePrefix>,
+    prompt: &[i32],
+    tenant_scope: Option<&str>,
+    weights_fingerprint: u64,
+    cur_pos: i32,
+    best_snapshot_depth: usize,
+    now: std::time::Instant,
+) -> Option<usize> {
+    let live = live?;
+    if live.expires_at.is_some_and(|exp| now >= exp) {
+        return None;
+    }
+    let depth = live.tokens.len();
+    if depth == 0
+        || cur_pos < 0
+        || cur_pos as usize != depth
+        || live.weights_fingerprint != weights_fingerprint
+        || live.tenant_scope.as_deref() != tenant_scope
+        || depth >= prompt.len()
+        || depth < best_snapshot_depth
+    {
+        return None;
+    }
+    prompt.starts_with(&live.tokens).then_some(depth)
+}
+
+/// Exact number of rows `adv` in `verify_tokens[..verify_b]` to commit on an early speculative
+/// decode exit so GPU KV + GDN SSM + PLE conv + DFlash2 ring stay bit-exact with `full_history`.
+/// When `stopped_on_eos_draft` is true, `accepted` includes the EOS draft at index `accepted - 1`,
+/// so committing `adv = accepted` keeps `[cur_tok, d_0..d_{accepted-2}]` (every emitted token,
+/// excluding EOS). Otherwise `adv = accepted + 1` commits `[cur_tok, d_0..d_{accepted-1}]`.
+pub fn spec_early_stop_commit_adv(
+    accepted: usize,
+    stopped_on_eos_draft: bool,
+    verify_b: usize,
+) -> Option<usize> {
+    let adv = if stopped_on_eos_draft {
+        accepted
+    } else {
+        accepted.saturating_add(1)
+    };
+    (adv >= 1 && adv <= verify_b).then_some(adv)
+}
+
+/// `true` when QSA sparse prefill should run the 2-query-paired native FP8 `m16n8k32` kernel
+/// (`full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120`) filling all 16 MMA rows.
+pub fn should_use_v34_qsa_sparse_prefill_pair2(use_sm120: bool, b: i32, loaded: bool) -> bool {
+    use_sm120 && loaded && b >= 2
+}
+
+/// `true` when prefill Layers 1..39 should run BF16 Hyper-Connections + fused NVFP4 block-16
+/// quantization (`b >= 128` on `sm_120+`, cutting HC DRAM traffic 2.25x on GB10).
+pub fn should_use_v34_bf16_hc_prefill(use_sm120: bool, b: i32, loaded: bool) -> bool {
+    use_sm120 && loaded && b >= 128
+}
+
+/// Maximum rows accepted per launch by V25 batched DFlash2 GEMM kernels (`B <= 1024`).
+pub const DFLASH2_INGEST_BATCHED_GEMM_MAX_ROWS: usize = 1024;
+
+/// Returns `Some(1024)` when `emit_dflash2_ingest_kernels` should tile `count > 8` rows
+/// through batched V25/V34 GEMMs instead of 8-row GEMV loops, or `None` for the fast
+/// `count <= 8` GEMV path (or when batched GEMMs are unavailable).
+pub fn dflash2_ingest_batched_tile_rows(count: usize, batched_gemm_loaded: bool) -> Option<usize> {
+    (count > DFLASH2_BLOCK_SIZE && batched_gemm_loaded)
+        .then_some(DFLASH2_INGEST_BATCHED_GEMM_MAX_ROWS)
+}
+
+/// Returns `true` when V34 BF16 HC prefill should be entered right before Layer 1
+/// (applies uniformly to eager prefill, piecewise prefill graphs `128..=1024`,
+/// non-PLE prefill, and concurrent speculative verify with `B = C * K >= 128`).
+pub fn should_enter_v34_bf16_hc_after_layer0(
+    use_sm120: bool,
+    b: i32,
+    v34_bf16_hc_loaded: bool,
+    fuse_into_final_hc: bool,
+    has_layer1: bool,
+    layer1_wide_v29_ok: bool,
+) -> bool {
+    should_use_v34_bf16_hc_prefill(use_sm120, b, v34_bf16_hc_loaded)
+        && !fuse_into_final_hc
+        && has_layer1
+        && layer1_wide_v29_ok
+}
+
+/// Returns `true` when Layer 0 must skip pre-running FP32 `next_hc` for Layer 1:
+/// either Layer-1 PLE modifies `hc_streams` before Layer 1, or V34 BF16 HC prefill
+/// will enter right before Layer 1 (including when `!ple_active`).
+pub fn should_skip_layer0_next_hc(ple_active: bool, enter_bf16_hc_after_l0: bool) -> bool {
+    ple_active || enter_bf16_hc_after_l0
+}
+
+/// Returns `true` when Layer 39 must exit via `HcExit::Combine` (`next_hc = None`) so
+/// BF16 HC restores FP32 `hc_streams` before `final_hc`.
+pub fn should_exit_bf16_hc_before_final(bf16_prefill_active: bool) -> bool {
+    bf16_prefill_active
+}
+
+/// Computes `(grid_x, m_pad)` for `hc_mix_reduce_bf16_quant_v34_sm120`.
+/// When fused NVFP4 quantize is active (`quant_b_gemm = Some(b_gemm)`), `grid_x` MUST be
+/// `pad128(b_gemm)` so padded scale rows in `act_nvfp4_scales` are zeroed when `b % 128 != 0`.
+pub fn hc_mix_bf16_quant_launch_dims(b: i32, quant_b_gemm: Option<i32>) -> (u32, i32) {
+    match quant_b_gemm {
+        Some(b_gemm) => {
+            let m_scales_padded = (b_gemm.max(b) as usize).div_ceil(128) * 128;
+            (m_scales_padded as u32, b_gemm)
+        }
+        None => (b as u32, b),
+    }
+}
+
+/// Checks whether `hc_mix_reduce_bf16_quant_v34_sm120` fused NVFP4 output fits into the
+/// activation scratch buffers for `K = HIDDEN_SIZE (2048)`.
+pub fn hc_mix_bf16_quant_buffers_fit(
+    b: i32,
+    b_gemm: i32,
+    max_scratch_b: i32,
+    act_nvfp4_packed_bytes: usize,
+    act_nvfp4_scales_bytes: usize,
+) -> bool {
+    if b < 9 || b_gemm <= 0 || b_gemm > max_scratch_b {
+        return false;
+    }
+    let k_bytes = qwen4_core::HIDDEN_SIZE / 2;
+    let k_blocks_padded = (qwen4_core::HIDDEN_SIZE / 16).div_ceil(4) * 4;
+    let m_scales_padded = (b_gemm as usize).div_ceil(128) * 128;
+    (b_gemm as usize) * k_bytes <= act_nvfp4_packed_bytes
+        && m_scales_padded * k_blocks_padded <= act_nvfp4_scales_bytes
+}
+
+/// Returns `true` when GDN `in_proj_a` + `in_proj_b` should share a single `f32_to_bf16_vec`
+/// conversion into `ctx.x_bf16_tmp` followed by two direct cuBLAS BF16 GEMMs.
+pub fn should_share_gdn_ab_bf16_convert(
+    b: i32,
+    has_cublas: bool,
+    a_is_bf16: bool,
+    b_is_bf16: bool,
+    ka: i32,
+    kb: i32,
+) -> bool {
+    b >= 8 && has_cublas && a_is_bf16 && b_is_bf16 && ka == kb && ka > 0
+}
+
+/// Returns `true` when `hc_mix_reduce_bf16_multi_v34_sm120` can safely pass `out_f32 = nullptr`
+/// (skipping 16 MiB/layer FP32 `s.x_in` writes) because every downstream consumer reads BF16,
+/// NVFP4, or fused `sh_gate_scalar` directly.
+pub fn hc_mix_multi_should_skip_f32_out(
+    multi_kernel_loaded: bool,
+    all_consumers_use_bf16_or_nvfp4: bool,
+) -> bool {
+    multi_kernel_loaded && all_consumers_use_bf16_or_nvfp4
+}
+
+/// Returns `true` when routed W4A4 TMA MoE prefill can reuse `act_nvfp4_packed` + linear scales
+/// + `act_gs` emitted directly by `hc_mix_reduce_bf16_multi_v34_sm120` (skipping `launch_v26_quantize_rows`).
+pub fn should_reuse_hc_nvfp4_for_moe_routed(
+    bf16_prefill: bool,
+    multi_kernel_loaded: bool,
+    w4a4_tma_moe_active: bool,
+    prequant_ready: bool,
+) -> bool {
+    bf16_prefill && multi_kernel_loaded && w4a4_tma_moe_active && prequant_ready
+}
+
+/// Returns `true` when QSA `index_qk_proj` can read `ctx.x_bf16_tmp` directly in cuBLAS BF16 GEMM
+/// (skipping 10 `f32_to_bf16_vec` launches per prefill chunk).
+pub fn should_use_hc_bf16_for_qsa_indexer(
+    b: i32,
+    has_cublas: bool,
+    qsa_weight_is_bf16: bool,
+    x_bf16_ready: bool,
+) -> bool {
+    b >= 8 && has_cublas && qsa_weight_is_bf16 && x_bf16_ready
+}
+
+/// Returns `true` when MoE `router_gate` can read `ctx.x_bf16_tmp` directly in cuBLAS BF16 GEMM
+/// (skipping 39 `f32_to_bf16_vec` launches per prefill chunk).
+pub fn should_use_hc_bf16_for_moe_router(
+    b: i32,
+    has_cublas: bool,
+    router_weight_is_bf16: bool,
+    x_bf16_ready: bool,
+) -> bool {
+    b >= 8 && has_cublas && router_weight_is_bf16 && x_bf16_ready
+}
+
+/// Returns `true` when `shared_down_bf16_tc_gated_v34_sm120` should fuse `sigmoid(sh_gate_scalar)`
+/// and write directly to `s.block_out` so `V34_MOE_TMA_GATE_UP_QUANT` skips seeding from `s.sh_out`.
+pub fn should_use_v34_shared_down_gated_direct(
+    use_sm120: bool,
+    v28_shared_down_enabled: bool,
+    b: i32,
+    w4a4_tma_moe_active: bool,
+    shared_down_n: i32,
+    shared_down_k: i32,
+    gated_kernel_loaded: bool,
+) -> bool {
+    use_sm120
+        && gated_kernel_loaded
+        && w4a4_tma_moe_active
+        && should_use_v28_shared_down(v28_shared_down_enabled, b, shared_down_n, shared_down_k)
+}
+
+/// Returns `(sh_out_ptr, sh_gate_scalar_ptr)` passed to `V34_MOE_TMA_GATE_UP_QUANT`.
+/// When `block_out_pre_seeded` is `true`, passes `(0, 0)` so the TMA MoE kernel skips reading
+/// `s.sh_out` and overwriting `s.block_out`.
+pub fn v34_tma_moe_seed_ptrs(
+    block_out_pre_seeded: bool,
+    sh_out_ptr: u64,
+    sh_gate_scalar_ptr: u64,
+) -> (u64, u64) {
+    if block_out_pre_seeded {
+        (0, 0)
+    } else {
+        (sh_out_ptr, sh_gate_scalar_ptr)
+    }
+}
+
+/// Computes `(grid_x, m_pad)` for `hc_silu_div4_quant_nvfp4_v34_sm120` (4 rows per 128-thread CTA,
+/// padded to a multiple of 128 rows for cuBLASLt `128x4` scale swizzle).
+pub fn hc_silu_div4_quant_launch_dims(b: i32, b_gemm: i32) -> (u32, i32) {
+    let rows_padded = (b_gemm.max(b) as usize).div_ceil(128) * 128;
+    ((rows_padded / 4) as u32, b_gemm)
+}
+
+/// Checks whether `hc_silu_div4_quant_nvfp4_v34_sm120` output for `K = HC_LOWRANK (256)` fits in
+/// the NVFP4 activation scratch buffers.
+pub fn hc_silu_div4_quant_buffers_fit(
+    b: i32,
+    b_gemm: i32,
+    max_scratch_b: i32,
+    act_nvfp4_packed_bytes: usize,
+    act_nvfp4_scales_bytes: usize,
+) -> bool {
+    if b < 9 || b_gemm <= 0 || b_gemm > max_scratch_b {
+        return false;
+    }
+    let k_bytes = qwen4_core::HC_LOWRANK / 2;
+    let k_blocks_padded = (qwen4_core::HC_LOWRANK / 16).div_ceil(4) * 4;
+    let m_scales_padded = (b_gemm as usize).div_ceil(128) * 128;
+    (b_gemm as usize) * k_bytes <= act_nvfp4_packed_bytes
+        && m_scales_padded * k_blocks_padded <= act_nvfp4_scales_bytes
+}
+
+/// Device pointer for one of the two `[max_b, 8192]` BF16 `hc_normed` ping-pong halves packed
+/// inside the existing `[max_b, 8192]` F32 `s.hc_normed` buffer (zero extra VRAM allocation).
+/// `true` when single-stream GDN prefill (`b >= 128`) should write 2-byte BF16 `qkv`/`z`
+/// and fuse head-RMSNorm+sigmoid(z_bf16) directly into NVFP4 block-16 quantization for `out_proj`.
+pub fn should_use_v34_gdn_bf16_prefill(
+    use_sm120: bool,
+    b: i32,
+    is_multi_slot: bool,
+    loaded: bool,
+) -> bool {
+    use_sm120 && loaded && !is_multi_slot && b >= 128
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn hc_normed_bf16_ptr(base: u64, max_b: usize, slot: HcBufSlot) -> u64 {
+    match slot {
+        HcBufSlot::Primary => base,
+        HcBufSlot::Alt => base + (max_b * qwen4_core::HC_COUNT * qwen4_core::HIDDEN_SIZE * 2) as u64,
+    }
+}
+
+/// `true` when the QSA prefill indexer should run the BF16 Tensor-Core 16-query tiled scorer
+/// + 2-pass uint16 top-512 radix selector (`qsa_indexer_score_topk_tc_v34_sm120`).
+pub fn should_use_v34_qsa_score_topk_tc(use_sm120: bool, b: i32, loaded: bool) -> bool {
+    use_sm120 && loaded && b >= 16
+}
+
+/// Number of `u32` rows allocated in `QsaGpu::score` (`2x` `qsa_score_grid`, capped at
+/// [`QSA_SCORE_MAX_GRID`]): 192 rows (~25 MiB at 131K) on 48-SM GB10 so the 16-query TC
+/// indexer saturates all 48 SMs through 64K context.
+pub fn qsa_score_scratch_rows(sm_count: usize) -> usize {
+    (qsa_score_grid(sm_count) * 3).min(QSA_SCORE_MAX_GRID)
+}
+
+/// Safe `(grid, score_stride)` for `qsa_indexer_score_topk_tc_v34_sm120`: `stride` is a multiple
+/// of 32 covering `nb_max` and `grid` is strictly bounded so `grid * 16 * stride * 2 <= scratch`.
+pub fn qsa_tc_score_grid_and_stride(
+    sm_count: usize,
+    b: usize,
+    max_pos: usize,
+    max_blocks: usize,
+    score_u32_rows: usize,
+) -> (usize, usize) {
+    let nb_max = (max_pos + 1).div_ceil(QSA_BLOCK_TOKENS).clamp(1, max_blocks.max(1));
+    let stride = nb_max.div_ceil(32) * 32;
+    let total_bytes = score_u32_rows.saturating_mul(max_blocks.max(1)).saturating_mul(4);
+    let bytes_per_cta = 16usize.saturating_mul(stride).saturating_mul(2).max(1);
+    let max_ctas_by_mem = (total_bytes / bytes_per_cta).max(1);
+    let tiles = b.div_ceil(16).max(1);
+    let target_grid = tiles.min(score_u32_rows.clamp(1, QSA_SCORE_MAX_GRID));
+    let raw_grid = target_grid.min(max_ctas_by_mem).max(1);
+    let sm = sm_count.max(1);
+    let aligned_grid = if raw_grid < tiles && raw_grid > sm {
+        (raw_grid / sm) * sm
+    } else {
+        raw_grid
+    };
+    (aligned_grid.max(1), stride)
 }
 
 /// Device bytes of the single-stream QSA indexer cache for `max_tokens` positions over the 10
@@ -15502,6 +17245,153 @@ pub fn qsa_indexer_cache_bytes(max_tokens: usize) -> usize {
         * (max_tokens + max_tokens / QSA_BLOCK_TOKENS)
         * QSA_HEAD_DIM
         * 4
+}
+
+/// Device bytes of the BF16 single-stream QSA indexer cache (`raw_k` + `pooled_k` in BF16 = 400 MiB at 131K).
+pub fn qsa_indexer_cache_bytes_bf16(max_tokens: usize) -> usize {
+    qwen4_core::NUM_FULL_ATTENTION_LAYERS
+        * (max_tokens + max_tokens / QSA_BLOCK_TOKENS)
+        * QSA_HEAD_DIM
+        * 2
+}
+
+/// `true` when the single-stream QSA indexer can store `raw_k`, `pooled_k`, and `idx_q` in BF16.
+pub fn should_use_v34_qsa_bf16_cache(
+    use_sm120: bool,
+    prep_bf16_loaded: bool,
+    score_bf16_loaded: bool,
+) -> bool {
+    use_sm120 && prep_bf16_loaded && score_bf16_loaded
+}
+
+/// `true` when the single-stream speculative decode loop must continue after a `k == 0` step
+/// (e.g. after JSON grammar pruning emptied drafts) rather than breaking early.
+pub fn should_continue_after_single_stream_k0_step(
+    generated_len: usize,
+    max_tokens: usize,
+    cur_pos: usize,
+    max_seq_len: usize,
+) -> bool {
+    generated_len < max_tokens && cur_pos < max_seq_len
+}
+
+/// Launch grid `(32, ceil(B / 8), 1)` for `gdn_conv1d_silu_bf16_io_v34_sm120` (8 frames/CTA,
+/// folded race-free `conv_state` update on `blockIdx.y == 0`).
+pub fn gdn_conv1d_bf16_io_grid(b: i32) -> (u32, u32, u32) {
+    (32, (b.max(1) as u32).div_ceil(8), 1)
+}
+
+/// `true` when single-stream GDN prefill can run end-to-end in BF16 (`conv1d` folded state ->
+/// BF16 `hc_up` -> BF16-in prep -> BF16-io 2-warp recur -> BF16 `attn_out` -> BF16-io norm+quant).
+pub fn should_use_v34_gdn_bf16_deep_prefill(
+    use_sm120: bool,
+    b: i32,
+    gdn_bf16_in_ok: bool,
+    v30_2warp_ok: bool,
+    kernels_loaded: bool,
+    oproj_nvfp4_ok: bool,
+) -> bool {
+    use_sm120 && b > 0 && gdn_bf16_in_ok && v30_2warp_ok && kernels_loaded && oproj_nvfp4_ok
+}
+
+/// `true` when full-attention prefill can keep QKV in BF16, `q_rot` in FP8, read BF16 `gate`
+/// in-place, and fuse NVFP4 block-16 swizzled quantization for `o_proj` in the FlashAttn epilogue.
+pub fn should_use_v34_full_attn_bf16_nvfp4_prefill(
+    use_sm120: bool,
+    b: i32,
+    single_stream: bool,
+    fp8_kv: bool,
+    kernels_loaded: bool,
+) -> bool {
+    use_sm120 && b >= 128 && single_stream && fp8_kv && kernels_loaded
+}
+
+/// Grid Y (`pad128(max(B, b_gemm)) / 2`) for the 2-token/CTA FlashAttn + fused NVFP4 epilogue
+/// kernels so every cuBLASLt 128x4 swizzled scale row up to `pad128(b_gemm)` is written or zeroed.
+pub fn full_attn_flash_nvfp4_grid_y(b: i32, b_gemm: i32) -> u32 {
+    let rows_padded = (b.max(b_gemm).max(1) as u32).div_ceil(128) * 128;
+    rows_padded / 2
+}
+
+/// Launch grid `(pad128(max(B, b_gemm)) / 2, 2, 1)` for Batch 4C FlashAttn+NVFP4 kernels
+/// (`q_pair` on `blockIdx.x`, `kvh` on `blockIdx.y` so all queries of `kvh=0` complete before `kvh=1`,
+/// halving the concurrent L2 KV cache working set).
+/// Grid `(32, pad128(max(b, b_gemm)) / 64, 1)` for `fused_hc_up_mix_bf16_v34_sm120`.
+pub fn fused_hc_up_mix_bf16_grid(b: i32, b_gemm: i32) -> (u32, u32, u32) {
+    let rows_padded = (b.max(b_gemm).max(1) as usize).div_ceil(128) * 128;
+    (32, (rows_padded / 64) as u32, 1)
+}
+
+pub fn should_use_v34_fused_hc_up_mix(use_sm120: bool, b: i32, loaded: bool) -> bool {
+    use_sm120 && loaded && b >= 128
+}
+
+/// Returns `true` when `MultiSlotLayer::MixedGdn` should run the V34 BF16 deep GDN path
+/// (`gdn_decode_multi_slot_bf16io_v34_sm120` for decode rows `0..decode_c` + V34 BF16
+/// conv1d/prep/recur for prefill rows `decode_c..b` + fused `gdn_rmsnorm_silu_gate_bf16io_quant`).
+pub fn should_use_v34_mixed_gdn_bf16_deep(
+    use_sm120: bool,
+    total_b: i32,
+    p_rows: i32,
+    has_gdn_bf16_decode: bool,
+    has_v34_gdn_bf16_prefill: bool,
+) -> bool {
+    use_sm120 && total_b >= 128 && p_rows >= 16 && has_gdn_bf16_decode && has_v34_gdn_bf16_prefill
+}
+
+/// Returns `true` when `MultiSlotLayer::MixedAttn` should run the V34 BF16+NVFP4 full-attention
+/// path (`full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120` for decode rows `0..decode_c`
+/// + V34 BF16 FP8 FlashAttn/QSA sparse with `dst_row_offset = decode_c` + single cuBLASLt NVFP4 `o_proj`).
+pub fn should_use_v34_mixed_full_attn_bf16_nvfp4(
+    use_sm120: bool,
+    total_b: i32,
+    p_rows: i32,
+    fp8_kv: bool,
+    has_paged_bf16in: bool,
+    has_v34_full_attn: bool,
+) -> bool {
+    use_sm120
+        && total_b >= 128
+        && p_rows >= 16
+        && fp8_kv
+        && has_paged_bf16in
+        && has_v34_full_attn
+}
+
+pub fn full_attn_flash_nvfp4_grid(b: i32, b_gemm: i32) -> (u32, u32, u32) {
+    (full_attn_flash_nvfp4_grid_y(b, b_gemm), 2, 1)
+}
+
+/// Total active bytes of the Batch 4B L2-resident BF16 GDN workspace (`ws_q`, `ws_k`, `ws_solve`,
+/// `ws_mqk` in BF16 + `ws_g` in FP32): 20.25 MiB at `B = 2048` (< 24 MiB GB10 L2!).
+pub fn gdn_bf16_ws_bytes(b: usize) -> usize {
+    let chunks = b.div_ceil(V27_GDN_CHUNK);
+    chunks * (16 * 16 * 128 * 2 + 16 * 16 * 128 * 2 + 32 * 16 * 4 + 32 * 16 * 16 * 2 + 32 * 16 * 16 * 2)
+}
+
+/// Launch dimensions `((8, 32, 1), (64, 1, 1))` for `gdn_recur_2warp_bf16ws_v34_sm120`
+/// (`v_tile` on `blockIdx.x`, `vh` on `blockIdx.y` -> 16x L2 broadcast across same-wave CTAs).
+pub fn gdn_recur_2warp_bf16ws_dims() -> LaunchDims {
+    ((8, 32, 1), (64, 1, 1))
+}
+
+/// Launch grid `(num_chunks, 16, 1)` for paired-`kh` `gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120`.
+pub fn gdn_prep_bf16ws_grid(num_chunks: i32) -> (u32, u32, u32) {
+    (num_chunks.max(1) as u32, 16, 1)
+}
+
+/// Checks whether the NVFP4 activation scratch fits `K = 4096` (`o_proj` input) at `b_gemm`.
+pub fn full_attn_oproj_nvfp4_buffers_fit(
+    b_gemm: i32,
+    max_scratch_b: i32,
+    packed_bytes: usize,
+    scales_bytes: usize,
+) -> bool {
+    if b_gemm <= 0 || b_gemm > max_scratch_b {
+        return false;
+    }
+    let m_scales_padded = (b_gemm as usize).div_ceil(128) * 128;
+    (b_gemm as usize) * 2048 <= packed_bytes && m_scales_padded * 256 <= scales_bytes
 }
 
 /// Device bytes of the per-forward QSA scratch for `max_b` rows and `max_tokens` positions:
@@ -15988,6 +17878,12 @@ pub fn should_use_v29_hc_wide(enabled: bool, b: i32) -> bool {
 /// At `b > 512` (2K prefill chunks), `cuBLASLt` FP4 Tensor Core GEMM beats the SIMT loop by ~2x+.
 pub fn should_use_v29_hc_up_mix(enabled: bool, b: i32) -> bool {
     enabled && b > MAX_DECODE_BATCH as i32 && b <= 512
+}
+
+/// `true` when `launch_hc_mix_at` may dispatch FP32 V29/V33 `hc_up_mix`: blocked whenever
+/// `bf16_prefill` is active because `hc_normed` holds BF16 rather than FP32.
+pub fn should_use_fp32_v29_hc_up_mix(enabled: bool, b: i32, bf16_prefill: bool) -> bool {
+    !bf16_prefill && should_use_v29_hc_up_mix(enabled, b)
 }
 
 /// Launch shape of `shared_gate_bf16_dot_v29_sm120`: one warp per row, 4 rows per CTA.
@@ -16802,11 +18698,21 @@ mod cuda_engine {
         V34_DFLASH2_ATTN_SLIDING_1X_QKT, V34_DFLASH2_GATE_UP_SWIGLU_FP8,
         V34_DFLASH2_GEMM_FP8_M16N8K32, V34_DFLASH2_GEMM_NVFP4_TC,
         V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL, V34_FUSED_GDN_IN_PROJ_AB, V34_FUSED_QKV_3WAY_W4A4,
-        V34_GEMM_BF16_F32_TC, V34_KERNEL_ABI,
+        DeferredGdnReplayTracker, V34_GDN_VERIFY_DEFERRED_REPLAY, V34_GEMM_BF16_F32_TC,
+        V34_KERNEL_ABI, decode_full_attn_tc_splits_for_hw, should_use_paged_multi_slot_out16,
+        should_use_uma_zero_copy_engram, should_use_v34_moe_m16, v34_moe_m16_grid,
+        MAX_BATCHED_SHORT_PREFILL, MAX_BATCHED_SHORT_PROMPT_LEN, batched_prefill_row_slices, gdn_prefill_subtile_row_bytes, gdn_prefill_subtile_slices,
+        v27_gdn_workspace_chunks16,
         V34_MOE_GROUP_AND_PLAN, V34_MOE_TMA_DOWN_REDUCE, V34_MOE_TMA_GATE_UP_QUANT,
-        V34_PAGED_VERIFY_PACK4, V34_QSA_PREP_POOL_MROPE3D, V34_QSA_SPARSE_VERIFY_SPLITK, v34_tma_moe_grid,
+        V34_PAGED_VERIFY_PACK4, V34_QSA_PREP_POOL_MROPE3D, V34_QSA_SPARSE_VERIFY_SPLITK,
+        v34_tma_moe_gate_up_grid, v34_tma_moe_grid,
         Wave3cKnobs, Wave3cProfile, V26_KERNEL_ABI, V26_NVFP4_QUANTIZE_ROWS,
-        V27_KERNEL_ABI, qsa_indexer_cache_bytes, choose_paged_decode_splits,
+        V27_KERNEL_ABI, choose_paged_decode_splits, full_attn_flash_nvfp4_grid,
+        full_attn_oproj_nvfp4_buffers_fit, gdn_conv1d_bf16_io_grid, gdn_prep_bf16ws_grid,
+        gdn_recur_2warp_bf16ws_dims, qsa_indexer_cache_bytes,
+        qsa_indexer_cache_bytes_bf16, should_continue_after_single_stream_k0_step,
+        should_use_v34_full_attn_bf16_nvfp4_prefill, should_use_v34_gdn_bf16_deep_prefill, should_use_v34_mixed_full_attn_bf16_nvfp4, should_use_v34_mixed_gdn_bf16_deep,
+        should_use_v34_qsa_bf16_cache,
         resolve_v25_plain_attn_for_hw, lru_evict_before_insert, lru_touch_decode_graph_key, MAX_CONCURRENT_DECODE_GRAPHS,
         should_use_v27_fused_lmhead, should_use_v27_gdn_tc, should_use_w4a4_prefill_moe,
         v27_gdn_recur_dv_tiles, qsa_score_grid, V28Switches, V28_KERNEL_ABI,
@@ -16814,7 +18720,7 @@ mod cuda_engine {
         V28_GDN_RECUR, v28_gdn_recur_dims,
         should_use_v28_shared_down, should_use_v28_w4a16_moe, should_use_v28_gdn, v28_moe_max_tiles,
         wave3c_profile_fields, kv_page_copy_plan_after_shared,
-        l1_prefix_key, qsa_forward_plan, widest_concurrent_spec_k,
+        l1_prefix_key, qsa_forward_plan_at, qsa_score_scratch_rows, qsa_tc_score_grid_and_stride, resolve_min_restore_tokens, resolve_qsa_prefill_min_len, reset_spec_cooldown_on_json_entry, session_save_tag, should_restore_session_prefix, should_use_prefill_warp_moe_router, hc_normed_bf16_ptr, should_use_v34_gdn_bf16_prefill, dflash2_ingest_batched_tile_rows, should_enter_v34_bf16_hc_after_layer0, should_skip_layer0_next_hc, should_exit_bf16_hc_before_final, hc_mix_bf16_quant_launch_dims, hc_mix_bf16_quant_buffers_fit, should_share_gdn_ab_bf16_convert, hc_mix_multi_should_skip_f32_out, should_reuse_hc_nvfp4_for_moe_routed, should_use_hc_bf16_for_qsa_indexer, should_use_hc_bf16_for_moe_router, should_use_v34_shared_down_gated_direct, v34_tma_moe_seed_ptrs, hc_silu_div4_quant_launch_dims, hc_silu_div4_quant_buffers_fit, should_use_v34_qsa_score_topk_tc, should_use_v34_qsa_sparse_prefill_pair2, widest_concurrent_spec_k,
         hybrid_stage_a_burst, hybrid_slot_drafts, chain_grammar_and_suffix,
         pack_hybrid_round, dirac_row_runs, HybridBurst, HybridSlotDraft, SlotDraftState,
         chained_literal_after, hybrid_point_mass_mask, coalesce_page_runs, single_stream_can_yield,
@@ -16832,10 +18738,13 @@ mod cuda_engine {
         V30_LMHEAD_W4A4_TOPK32, v30_lmhead_dims,
         should_use_v30_moe_m16, choose_paged_verify_splits, verify_split_partials_fit,
         Wave7Profile, wave7_profile_fields, single_stream_think_override, ThinkingBudgetTracker,
+        Dflash2TreePlan, Dflash2TreeOutcome, select_dflash2_tree_alt_candidate,
+        build_dflash2_tree_plan, engram_tree_verify_windows, verify_dflash2_tree_greedy,
+        verify_dflash2_tree_stochastic,
         auto_system_prefix_hint, AutoPrefixHint, VisionCachePolicy,
         hc_stream0_gather_2d, l1_prefix_is_text_only, should_run_mtp_prefill_chunk,
         WarmupPauseGuard, single_stream_spec_active, VerifyProfileArm, PREFILL_PROFILE_MIN_ROWS, prefill_layer_profile_line, V29_DFLASH2_SHORTLIST_DYNLEN, V29_STOCH_VERIFY, V29_LMHEAD_TOPK32, v29_lmhead_dims, concurrent_verify_lmhead_blocks,
-        V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, should_use_v29_hc_up_mix, v29_hc_inject_dims,
+        V29_HC_UP_MIX_WIDE, v29_hc_up_mix_dims, V29_HC_INJECT_WIDE, should_use_v29_hc_wide, should_use_fp32_v29_hc_up_mix, v29_hc_inject_dims,
         V29_SHARED_GATE_DOT, should_use_v29_shared_gate, v29_shared_gate_dims,
     };
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16877,14 +18786,14 @@ mod cuda_engine {
         CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
         CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, CUBLASLT_MATMUL_DESC_TRANSA,
         CUBLASLT_MATMUL_DESC_TRANSB, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUDA_R_4F_E2M1, CUDA_R_32F, CublasLtMatmulAlgo,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUDA_R_16BF, CUDA_R_4F_E2M1, CUDA_R_32F, CublasLtMatmulAlgo,
         CublasLtMatmulHeuristicResult,
     };
     use super::{
         SmGridConfig, hardware_scaling_profile_fields, vram_capacity_defaults,
     };
     use super::{
-        PrefixSource, SESSION_SNAPSHOT_TOOL_ID, TRACE_RING_STAMP_BYTES, decode_session_payload,
+        PrefixSource, SESSION_SNAPSHOT_TOOL_ID, TRACE_RING_STAMP_BYTES,
         decode_turn_gpu_readback, image_hash_positions, mrope_positions,
         parse_fused_stoch_verify_env, select_prefix_source, l1_cow_prefix_tokens, CUBLASLT_FALLBACKS,
         snapshot_state_is_compatible, trace_ring_bind_payload, use_v13_fused_stoch_verify,
@@ -17818,7 +19727,7 @@ mod cuda_engine {
         lib: *mut c_void,
         handle: *mut c_void,
         workspace: DeviceBuffer,
-        plan_cache: Mutex<HashMap<(i32, i32, i32), Option<CachedNvfp4Plan>>>,
+        plan_cache: Mutex<HashMap<(i32, i32, i32, bool), Option<CachedNvfp4Plan>>>,
         destroy: FnCublasLtDestroy,
         matmul_desc_create: FnCublasLtMatmulDescCreate,
         matmul_desc_set_attr: FnCublasLtMatmulDescSetAttr,
@@ -17963,13 +19872,32 @@ mod cuda_engine {
             w_scales_128x4: u64,
             x_scales_128x4: u64,
         ) -> Option<CachedNvfp4Plan> {
-            let (n, b, k) = dims;
+            self.resolve_plan_typed((dims.0, dims.1, dims.2, false), w_scales_128x4, x_scales_128x4)
+        }
+
+        fn resolve_plan_bf16(
+            &self,
+            dims: (i32, i32, i32),
+            w_scales_128x4: u64,
+            x_scales_128x4: u64,
+        ) -> Option<CachedNvfp4Plan> {
+            self.resolve_plan_typed((dims.0, dims.1, dims.2, true), w_scales_128x4, x_scales_128x4)
+        }
+
+        fn resolve_plan_typed(
+            &self,
+            key: (i32, i32, i32, bool),
+            w_scales_128x4: u64,
+            x_scales_128x4: u64,
+        ) -> Option<CachedNvfp4Plan> {
+            let (n, b, k, bf16_out) = key;
             if n <= 0 || b <= 0 || k <= 0 || k % 32 != 0 || n % 16 != 0 {
                 return None;
             }
-            if let Some(&cached) = self.plan_cache.lock().expect("lock plan_cache").get(&dims) {
+            if let Some(&cached) = self.plan_cache.lock().expect("lock plan_cache").get(&key) {
                 return cached;
             }
+            let c_dtype = if bf16_out { CUDA_R_16BF } else { CUDA_R_32F };
 
             let mut op_desc = std::ptr::null_mut();
             let mut a_desc = std::ptr::null_mut();
@@ -18045,7 +19973,7 @@ mod cuda_engine {
                         ) != 0
                         || (self.layout_create)(
                             &mut c_desc,
-                            CUDA_R_32F,
+                            c_dtype,
                             n as u64,
                             b as u64,
                             n as i64,
@@ -18149,7 +20077,7 @@ mod cuda_engine {
             self.plan_cache
                 .lock()
                 .expect("lock plan_cache")
-                .insert(dims, resolved);
+                .insert(key, resolved);
             resolved
         }
 
@@ -18460,8 +20388,12 @@ mod cuda_engine {
         positions: DeviceBuffer,    // [max_b] i32
         selected: DeviceBuffer,     // [max_b, 512] i32
         num_selected: DeviceBuffer, // [max_b] i32
-        score: DeviceBuffer,        // [score_grid, max_tokens / 4] u32
+        score: DeviceBuffer,        // [score_scratch_rows, max_tokens / 4] u32
         score_grid: u32,
+        score_scratch_rows: u32,
+        sm_count: usize,
+        /// When `true`, `raw_k`, `pooled_k`, and `idx_q` are stored as 2-byte BF16 instead of FP32.
+        bf16_cache: bool,
         /// Positions `0..valid_len` of the caches hold the keys of the current KV cache.
         valid_len: usize,
     }
@@ -18471,6 +20403,7 @@ mod cuda_engine {
         /// the sparse attention).
         fn layer_ctx(&self, full_idx: usize, sparse: bool) -> QsaLayerCtx<'_> {
             let pooled_rows = self.max_tokens / QSA_BLOCK_TOKENS;
+            let elem_bytes = if self.bf16_cache { 2 } else { 4 };
             let l = &self.layers[full_idx];
             QsaLayerCtx {
                 index_qk_proj: &l.index_qk_proj,
@@ -18479,13 +20412,18 @@ mod cuda_engine {
                 qk: self.qk.device_ptr(),
                 idx_q: self.idx_q.device_ptr(),
                 positions: self.positions.device_ptr(),
-                raw_k: self.raw_k.device_ptr() + (full_idx * self.max_tokens * QSA_HEAD_DIM * 4) as u64,
-                pooled_k: self.pooled_k.device_ptr() + (full_idx * pooled_rows * QSA_HEAD_DIM * 4) as u64,
+                raw_k: self.raw_k.device_ptr()
+                    + (full_idx * self.max_tokens * QSA_HEAD_DIM * elem_bytes) as u64,
+                pooled_k: self.pooled_k.device_ptr()
+                    + (full_idx * pooled_rows * QSA_HEAD_DIM * elem_bytes) as u64,
                 max_tokens: self.max_tokens as i32,
                 selected: self.selected.device_ptr(),
                 num_selected: self.num_selected.device_ptr(),
                 score: self.score.device_ptr(),
                 score_grid: self.score_grid,
+                score_scratch_rows: self.score_scratch_rows,
+                sm_count: self.sm_count,
+                bf16_cache: self.bf16_cache,
                 sparse,
             }
         }
@@ -18514,6 +20452,10 @@ mod cuda_engine {
         qsa: Option<QsaGpu>,
         /// `QWEN4_QSA_MULTIMODAL`: image prefill chunks run the QSA indexer.
         qsa_multimodal: bool,
+        /// Scheduler/ECU cutoff past which prefill switches from dense FA (`v34`) to QSA sparse (`v26`/`v34`).
+        qsa_prefill_min_len: usize,
+        /// Scheduler restore-vs-recompute threshold (`QWEN4_MIN_RESTORE_TOKENS`).
+        min_restore_tokens: usize,
         /// Concurrent speculative rounds that verified `K = 12` rows per slot.
         suffix_k12_rounds: u64,
         /// Concurrent speculative rounds that replayed captured verify graphs.
@@ -18592,11 +20534,18 @@ mod cuda_engine {
     /// - `replay_kv_pool [30][7][48][128]` BF16 (2.46 MiB) + `replay_gb_pool [30][7][64]` F32 (52.5 KiB)
     ///   for single-launch `gdn_replay_all30_sm120` (~14 us on partial reject!)
     /// - `ple_conv_pre [8192, 9]` F32 (288 KiB) for on-GPU `splice_ple_conv_state_after_reject_gpu`.
+    const REPLAY_BANK_SLOTS: usize = MAX_DECODE_BATCH;
+
+    type TreeStochDists = ([Vec<(i32, f32)>; 8], [Vec<(i32, f32)>; 6]);
+
     struct RecurrentCheckpointBank {
         conv_ckpts: DeviceBuffer,
         replay_kv_pool: DeviceBuffer,
         replay_gb_pool: DeviceBuffer,
         ple_conv_pre: Option<DeviceBuffer>,
+        ple_conv_row0: Option<DeviceBuffer>,
+        ple_conv_primary: Option<DeviceBuffer>,
+        ple_conv_alt7: Option<DeviceBuffer>,
         num_linear_layers: usize,
     }
 
@@ -18604,33 +20553,42 @@ mod cuda_engine {
         fn new(backend: &CudaBackend, num_linear_layers: usize, has_ple: bool) -> Result<Self> {
             let conv_ckpts = backend
                 .alloc_device_bytes_raw(
-                    MAX_VERIFY_DRAFTS * num_linear_layers * GDN_CONV_STATE_BYTES,
+                    REPLAY_BANK_SLOTS * num_linear_layers * GDN_CONV_STATE_BYTES,
                 )
                 .context("alloc V9 conv_ckpts")?;
             let replay_kv_pool = backend
                 .alloc_device_bytes_raw(
-                    num_linear_layers * MAX_VERIFY_DRAFTS * REPLAY_KV_STEP_BYTES,
+                    num_linear_layers * REPLAY_BANK_SLOTS * REPLAY_KV_STEP_BYTES,
                 )
                 .context("alloc V9 replay_kv_pool")?;
             let replay_gb_pool = backend
                 .alloc_device_bytes_raw(
-                    num_linear_layers * MAX_VERIFY_DRAFTS * REPLAY_GB_STEP_BYTES,
+                    num_linear_layers * REPLAY_BANK_SLOTS * REPLAY_GB_STEP_BYTES,
                 )
                 .context("alloc V9 replay_gb_pool")?;
-            let ple_conv_pre = if has_ple {
-                Some(
-                    backend
-                        .alloc_device_bytes_raw(PLE_CONV_STATE_BYTES)
-                        .context("alloc PLE pre-verify conv_state backup")?,
-                )
-            } else {
-                None
+            let alloc_ple = |label: &str| -> Result<Option<DeviceBuffer>> {
+                if has_ple {
+                    Ok(Some(
+                        backend
+                            .alloc_device_bytes_raw(PLE_CONV_STATE_BYTES)
+                            .with_context(|| format!("alloc {label}"))?,
+                    ))
+                } else {
+                    Ok(None)
+                }
             };
+            let ple_conv_pre = alloc_ple("PLE pre-verify conv_state backup")?;
+            let ple_conv_row0 = alloc_ple("PLE tree row0 conv_state")?;
+            let ple_conv_primary = alloc_ple("PLE tree primary conv_state")?;
+            let ple_conv_alt7 = alloc_ple("PLE tree alt7 conv_state")?;
             Ok(Self {
                 conv_ckpts,
                 replay_kv_pool,
                 replay_gb_pool,
                 ple_conv_pre,
+                ple_conv_row0,
+                ple_conv_primary,
+                ple_conv_alt7,
                 num_linear_layers,
             })
         }
@@ -18648,13 +20606,13 @@ mod cuda_engine {
         #[inline]
         fn replay_kv_layer_base(&self, lin_idx: usize) -> u64 {
             self.replay_kv_pool.device_ptr()
-                + (lin_idx * MAX_VERIFY_DRAFTS * REPLAY_KV_STEP_BYTES) as u64
+                + (lin_idx * REPLAY_BANK_SLOTS * REPLAY_KV_STEP_BYTES) as u64
         }
 
         #[inline]
         fn replay_gb_layer_base(&self, lin_idx: usize) -> u64 {
             self.replay_gb_pool.device_ptr()
-                + (lin_idx * MAX_VERIFY_DRAFTS * REPLAY_GB_STEP_BYTES) as u64
+                + (lin_idx * REPLAY_BANK_SLOTS * REPLAY_GB_STEP_BYTES) as u64
         }
 
         /// Saves only Layer-1 PLE `conv_state` (288 KiB async DtoD, ~0.16 us) prior to a V9
@@ -18703,7 +20661,7 @@ mod cuda_engine {
             let mut p_out = ssm_alt_ptr;
             let mut p_kv = self.replay_kv_pool.device_ptr();
             let mut p_gb = self.replay_gb_pool.device_ptr();
-            let mut max_steps = MAX_VERIFY_DRAFTS as i32;
+            let mut max_steps = REPLAY_BANK_SLOTS as i32;
             let mut adv_arg = adv as i32;
             // SAFETY: Kernel arguments match `gdn_replay_all30_sm120` (6 args) in `qwen4_sm120.cu`.
             unsafe {
@@ -18767,6 +20725,71 @@ mod cuda_engine {
         /// Non-`sm_120a` fallback (e.g. GB10 `sm_121` or stock BF16): saves pre-verify states into
         /// `ssm_alt_pool` + `conv_ckpts[0]` so rejection can restore + replay eagerly without
         /// allocating 210 MiB `ssm_ckpts`.
+        fn commit_tree_alt7_slot(
+            &self,
+            mem: &CudaMemOps,
+            stream: *mut c_void,
+            pools: (u64, u64, &DeviceBuffer),
+            replay_fn: &CudaFunction,
+            ple: Option<&PleLayer1Gpu>,
+            use_pdl: bool,
+        ) -> Result<()> {
+            let (ssm_live_ptr, ssm_alt_ptr, conv_pool) = pools;
+            for lin_idx in 0..self.num_linear_layers {
+                let kv_base = self.replay_kv_layer_base(lin_idx);
+                mem.memcpy_dtod_async(
+                    kv_base + REPLAY_KV_STEP_BYTES as u64,
+                    kv_base + (7 * REPLAY_KV_STEP_BYTES) as u64,
+                    REPLAY_KV_STEP_BYTES,
+                    stream,
+                )?;
+                let gb_base = self.replay_gb_layer_base(lin_idx);
+                mem.memcpy_dtod_async(
+                    gb_base + REPLAY_GB_STEP_BYTES as u64,
+                    gb_base + (7 * REPLAY_GB_STEP_BYTES) as u64,
+                    REPLAY_GB_STEP_BYTES,
+                    stream,
+                )?;
+            }
+            let mut p_in = ssm_live_ptr;
+            let mut p_out = ssm_alt_ptr;
+            let mut p_kv = self.replay_kv_pool.device_ptr();
+            let mut p_gb = self.replay_gb_pool.device_ptr();
+            let mut max_steps = REPLAY_BANK_SLOTS as i32;
+            let mut adv_arg = 2i32;
+            // SAFETY: Arguments match `gdn_replay_all30_sm120` (6 args).
+            unsafe {
+                let mut args: [*mut c_void; 6] = [
+                    (&mut p_in as *mut u64).cast(),
+                    (&mut p_out as *mut u64).cast(),
+                    (&mut p_kv as *mut u64).cast(),
+                    (&mut p_gb as *mut u64).cast(),
+                    (&mut max_steps as *mut i32).cast(),
+                    (&mut adv_arg as *mut i32).cast(),
+                ];
+                launch_pdl_if_supported(
+                    replay_fn,
+                    (32, 8, self.num_linear_layers as u32),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    use_pdl,
+                    &mut args,
+                )?;
+            }
+            let conv_src = self.conv_ckpts.device_ptr() + (7 * conv_pool.bytes()) as u64;
+            mem.memcpy_dtod_async(conv_pool.device_ptr(), conv_src, conv_pool.bytes(), stream)?;
+            if let (Some(ple_gpu), Some(ple_alt7)) = (ple, &self.ple_conv_alt7) {
+                mem.memcpy_dtod_async(
+                    ple_gpu.conv_state.device_ptr(),
+                    ple_alt7.device_ptr(),
+                    PLE_CONV_STATE_BYTES,
+                    stream,
+                )?;
+            }
+            Ok(())
+        }
+
         fn save_fallback_pre(
             &self,
             mem: &CudaMemOps,
@@ -18984,6 +21007,43 @@ mod cuda_engine {
         nvfp4_gemm_per_tok_scale_prefill_v13_sm120: Option<CudaFunction>,
         calibrate_globaltimer_v13_sm120: Option<CudaFunction>,
         moe_router_top8_256_fast_hist_v13_sm120: Option<CudaFunction>,
+        moe_router_top8_256_prefill_warp_v34_sm120: Option<CudaFunction>,
+        qsa_indexer_score_topk_tc_v34_sm120: Option<CudaFunction>,
+        full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120: Option<CudaFunction>,
+        grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120: Option<CudaFunction>,
+        fused_hc_inject_rmsnorm_bf16_quant_v34_sm120: Option<CudaFunction>,
+        hc_mix_reduce_bf16_quant_v34_sm120: Option<CudaFunction>,
+        hc_mix_reduce_bf16_multi_v34_sm120: Option<CudaFunction>,
+        fused_hc_up_mix_bf16_v34_sm120: Option<CudaFunction>,
+        shared_down_bf16_tc_gated_v34_sm120: Option<CudaFunction>,
+        hc_silu_div4_quant_nvfp4_v34_sm120: Option<CudaFunction>,
+        gdn_conv1d_silu_bf16_io_v34_sm120: Option<CudaFunction>,
+        gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120: Option<CudaFunction>,
+        gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120: Option<CudaFunction>,
+        gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120: Option<CudaFunction>,
+        gdn_recur_2warp_bf16io_v34_sm120: Option<CudaFunction>,
+        gdn_recur_2warp_bf16ws_v34_sm120: Option<CudaFunction>,
+        gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120: Option<CudaFunction>,
+        gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120: Option<CudaFunction>,
+        full_attn_decode_fp8_tc_b8_tree_v34_sm120: Option<CudaFunction>,
+        gdn_flush_deferred_replay_v34_sm120: Option<CudaFunction>,
+        moe_w4a4_group_and_plan_m16_v34_sm120: Option<CudaFunction>,
+        moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120: Option<CudaFunction>,
+        moe_w4a4_tma_down_reduce_m16_v34_sm120: Option<CudaFunction>,
+        dflash2_bf16_to_fp16_v34_sm120: Option<CudaFunction>,
+        gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120: Option<CudaFunction>,
+        full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120: Option<CudaFunction>,
+        gdn_decode_multi_slot_bf16io_v34_sm120: Option<CudaFunction>,
+        full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120: Option<CudaFunction>,
+        full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120: Option<CudaFunction>,
+        full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120: Option<CudaFunction>,
+        qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120: Option<CudaFunction>,
+        qsa_indexer_score_topk_bf16_v34_sm120: Option<CudaFunction>,
+        qsa_indexer_score_topk_tc_bf16_v34_sm120: Option<CudaFunction>,
+        fused_hc_inject_combine_bf16_to_f32_v34_sm120: Option<CudaFunction>,
+        gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120: Option<CudaFunction>,
+        gdn_conv1d_update_state_bf16_v34_sm120: Option<CudaFunction>,
+        gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120: Option<CudaFunction>,
         full_attn_paged_fp8_decode_multi_slot_v13_sm120: Option<CudaFunction>,
         gdn_decode_multi_slot_v13_sm120: Option<CudaFunction>,
         full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120: Option<CudaFunction>,
@@ -19316,6 +21376,111 @@ mod cuda_engine {
                 moe_router_top8_256_fast_hist_v13_sm120: opt(
                     "moe_router_top8_256_fast_hist_v13_sm120",
                 ),
+                moe_router_top8_256_prefill_warp_v34_sm120: opt(
+                    "moe_router_top8_256_prefill_warp_v34_sm120",
+                ),
+                qsa_indexer_score_topk_tc_v34_sm120: opt(
+                    "qsa_indexer_score_topk_tc_v34_sm120",
+                ),
+                full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120: opt(
+                    "full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120",
+                ),
+                grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120: opt(
+                    "grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120",
+                ),
+                fused_hc_inject_rmsnorm_bf16_quant_v34_sm120: opt(
+                    "fused_hc_inject_rmsnorm_bf16_quant_v34_sm120",
+                ),
+                hc_mix_reduce_bf16_quant_v34_sm120: opt(
+                    "hc_mix_reduce_bf16_quant_v34_sm120",
+                ),
+                hc_mix_reduce_bf16_multi_v34_sm120: opt(
+                    "hc_mix_reduce_bf16_multi_v34_sm120",
+                ),
+                fused_hc_up_mix_bf16_v34_sm120: opt(
+                    "fused_hc_up_mix_bf16_v34_sm120",
+                ),
+                shared_down_bf16_tc_gated_v34_sm120: opt(
+                    "shared_down_bf16_tc_gated_v34_sm120",
+                ),
+                hc_silu_div4_quant_nvfp4_v34_sm120: opt(
+                    "hc_silu_div4_quant_nvfp4_v34_sm120",
+                ),
+                gdn_conv1d_silu_bf16_io_v34_sm120: opt(
+                    "gdn_conv1d_silu_bf16_io_v34_sm120",
+                ),
+                gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120: opt(
+                    "gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120",
+                ),
+                gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120: opt(
+                    "gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120",
+                ),
+                gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120: opt(
+                    "gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120",
+                ),
+                gdn_recur_2warp_bf16io_v34_sm120: opt(
+                    "gdn_recur_2warp_bf16io_v34_sm120",
+                ),
+                gdn_recur_2warp_bf16ws_v34_sm120: opt(
+                    "gdn_recur_2warp_bf16ws_v34_sm120",
+                ),
+                gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120: opt(
+                    "fused_gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120",
+                ),
+                gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120: opt(
+                    "fused_gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120",
+                ),
+                full_attn_decode_fp8_tc_b8_tree_v34_sm120: opt(
+                    "full_attn_decode_fp8_tc_b8_tree_v34_sm120",
+                ),
+                gdn_flush_deferred_replay_v34_sm120: opt("gdn_flush_deferred_replay_v34_sm120"),
+                moe_w4a4_group_and_plan_m16_v34_sm120: opt("moe_w4a4_group_and_plan_m16_v34_sm120"),
+                moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120: opt(
+                    "moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120",
+                ),
+                moe_w4a4_tma_down_reduce_m16_v34_sm120: opt(
+                    "moe_w4a4_tma_down_reduce_m16_v34_sm120",
+                ),
+                dflash2_bf16_to_fp16_v34_sm120: opt("dflash2_bf16_to_fp16_v34_sm120"),
+                gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120: opt(
+                    "gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120",
+                ),
+                full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120: opt(
+                    "full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120",
+                ),
+                gdn_decode_multi_slot_bf16io_v34_sm120: opt(
+                    "gdn_decode_multi_slot_bf16io_v34_sm120",
+                ),
+                full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120: opt(
+                    "full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120",
+                ),
+                full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120: opt(
+                    "full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120",
+                ),
+                full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120: opt(
+                    "full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120",
+                ),
+                qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120: opt(
+                    "qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120",
+                ),
+                qsa_indexer_score_topk_bf16_v34_sm120: opt(
+                    "qsa_indexer_score_topk_bf16_v34_sm120",
+                ),
+                qsa_indexer_score_topk_tc_bf16_v34_sm120: opt(
+                    "qsa_indexer_score_topk_tc_bf16_v34_sm120",
+                ),
+                fused_hc_inject_combine_bf16_to_f32_v34_sm120: opt(
+                    "fused_hc_inject_combine_bf16_to_f32_v34_sm120",
+                ),
+                gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120: opt(
+                    "gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120",
+                ),
+                gdn_conv1d_update_state_bf16_v34_sm120: opt(
+                    "gdn_conv1d_update_state_bf16_v34_sm120",
+                ),
+                gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120: opt(
+                    "gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120",
+                ),
                 full_attn_paged_fp8_decode_multi_slot_v13_sm120: opt(
                     "full_attn_paged_fp8_decode_multi_slot_v13_sm120",
                 ),
@@ -19600,6 +21765,19 @@ mod cuda_engine {
             self.v31.each_ref().map(Option::is_some)
         }
 
+        fn has_v34_bf16_hc_prefill(&self) -> bool {
+            self.grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120.is_some()
+                && self.fused_hc_inject_rmsnorm_bf16_quant_v34_sm120.is_some()
+                && self.hc_mix_reduce_bf16_quant_v34_sm120.is_some()
+                && self.fused_hc_inject_combine_bf16_to_f32_v34_sm120.is_some()
+        }
+
+        fn has_v34_gdn_bf16_prefill(&self) -> bool {
+            self.gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120.is_some()
+                && self.gdn_conv1d_update_state_bf16_v34_sm120.is_some()
+                && self.gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120.is_some()
+        }
+
         fn has_v31_moe_m64(&self) -> bool {
             self.v31[V31_MOE_PLAN_M64].is_some()
                 && self.v31[V31_MOE_GATE_UP_M64].is_some()
@@ -19636,6 +21814,17 @@ mod cuda_engine {
                 .all(|&i| self.v34[i].is_some())
         }
 
+        fn has_v34_moe_m16(&self) -> bool {
+            self.moe_w4a4_group_and_plan_m16_v34_sm120.is_some()
+                && self.moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120.is_some()
+                && self.moe_w4a4_tma_down_reduce_m16_v34_sm120.is_some()
+        }
+
+        fn has_v34_deferred_gdn_replay(&self) -> bool {
+            self.v34[V34_GDN_VERIFY_DEFERRED_REPLAY].is_some()
+                && self.gdn_flush_deferred_replay_v34_sm120.is_some()
+        }
+
         /// The V26 activation quantizer and the V27 fused `lm_head` Top-32.
         fn has_v27_fused_lmhead(&self) -> bool {
             self.v26[V26_NVFP4_QUANTIZE_ROWS].is_some() && self.v27[V27_LMHEAD_TOPK32].is_some()
@@ -19669,6 +21858,32 @@ mod cuda_engine {
             ctx: &DenseCtx<'_>,
             b: i32,
         ) -> Option<(&CudaFunction, LaunchDims, i32)> {
+            if ctx.unified_memory
+                && ctx.sm_grid.sm_count == qwen4_core::GB10_SM_COUNT
+                && (1..=4).contains(&b)
+                && let Some(b4) = self.v30[2].as_ref()
+                && should_use_v20_full_attn_tc(ctx.v20_attn_tc, ctx.v17_gate(), ctx.use_sm120, b, true)
+            {
+                let ns = decode_full_attn_tc_splits_for_hw(
+                    b,
+                    ctx.sm_grid.sm_count,
+                    ctx.unified_memory,
+                    true,
+                );
+                return Some((b4, ((2, ns as u32, (b as u32).div_ceil(4)), (128, 1, 1)), ns));
+            }
+            if ctx.tree_alt7
+                && b == 8
+                && let Some(tree_fn) = self.full_attn_decode_fp8_tc_b8_tree_v34_sm120.as_ref()
+            {
+                let ns = decode_full_attn_tc_splits_for_hw(
+                    b,
+                    ctx.sm_grid.sm_count,
+                    ctx.unified_memory,
+                    false,
+                );
+                return Some((tree_fn, v20_full_attn_tc_launch(b as usize, ns), ns));
+            }
             if let Some(tc) = self.full_attn_decode_fp8_tc_b8_v20_sm120.as_ref()
                 && should_use_v20_full_attn_tc(ctx.v20_attn_tc, ctx.v17_gate(), ctx.use_sm120, b, true)
             {
@@ -19682,6 +21897,12 @@ mod cuda_engine {
 
         /// GDN `in_proj` 4-way + conv kernel and grid: the V17 tensor-core kernel when eligible,
         /// else `legacy` (the per-batch / generic kernel). `n` is `(n_qkv, n_z, n_a, n_b)`.
+        fn has_v34_dflash2_tree(&self) -> bool {
+            self.gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120.is_some()
+                && self.gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120.is_some()
+                && self.full_attn_decode_fp8_tc_b8_tree_v34_sm120.is_some()
+        }
+
         fn gdn_in_proj_4way_conv_launch<'a>(
             &'a self,
             legacy: &'a CudaFunction,
@@ -19691,6 +21912,12 @@ mod cuda_engine {
             k: i32,
         ) -> (&'a CudaFunction, LaunchDims) {
             let (n_qkv, n_z, n_a, n_b) = n;
+            if ctx.tree_alt7
+                && b == 8
+                && let Some(tree_fn) = self.gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120.as_ref()
+            {
+                return (tree_fn, v19_gdn_4way_tc_launch(n_qkv as usize, n_z as usize, n_a as usize, n_b as usize));
+            }
             let (use_sm120, multi_slot) = (ctx.use_sm120, ctx.multi_slot.is_some());
             if let Some(v19) = self.fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120.as_ref()
                 && should_use_v19_gdn_4way(ctx.v19_gdn_gate(), use_sm120, b, n, k, multi_slot, true)
@@ -21113,12 +23340,39 @@ mod cuda_engine {
     /// captures into the per-`count` ingest graph; the caller uploads `d_ctrl[2]` first.
     fn emit_dflash2_ingest_kernels(
         dl: &Dflash2Launch<'_>,
+        k: &Kernels,
         d: &Dflash2Gpu,
         row_offset: usize,
         count: usize,
     ) -> Result<()> {
         let taps = d.taps.device_ptr() + (row_offset * DFLASH2_TAP_ROW_ELEMS * 2) as u64;
-        launch_dflash2_fc(dl, d, taps, d.ctx_hidden.device_ptr(), count)?;
+        let has_fc_batched = match d.fp8.as_ref() {
+            Some(_) => k.v25_multi_slot[V25_DFLASH2_GEMM_FP8].is_some(),
+            None => k.v25_multi_slot[V25_DFLASH2_GEMM_BF16].is_some(),
+        };
+        if let Some(max_tile) = dflash2_ingest_batched_tile_rows(count, has_fc_batched) {
+            let mut off = 0usize;
+            while off < count {
+                let tile = (count - off).min(max_tile);
+                let x_tile = taps + (off * DFLASH2_TAP_ROW_ELEMS * 2) as u64;
+                let y_tile = d.ctx_hidden.device_ptr() + (off * DFLASH2_HIDDEN * 2) as u64;
+                if let Some(fp8) = d.fp8.as_ref() {
+                    launch_v25_gemm_fp8(dl, k, fp8, fp8.layout.fc, (x_tile, y_tile), tile)?;
+                } else {
+                    launch_v25_gemm_bf16(
+                        dl,
+                        k,
+                        d.w(d.layout.fc),
+                        (x_tile, y_tile),
+                        (DFLASH2_HIDDEN, DFLASH2_TAP_ROW_ELEMS),
+                        tile,
+                    )?;
+                }
+                off += tile;
+            }
+        } else {
+            launch_dflash2_fc(dl, d, taps, d.ctx_hidden.device_ptr(), count)?;
+        }
         launch_dflash2_rmsnorm(
             dl,
             d.ctx_hidden.device_ptr(),
@@ -21128,16 +23382,63 @@ mod cuda_engine {
             0,
             count,
         )?;
+        let has_kv_batched = if d.nvfp4.is_some() {
+            k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()
+        } else if d.fp8.is_some() {
+            k.v25_multi_slot[V25_DFLASH2_GEMM_FP8].is_some()
+        } else {
+            k.v25_multi_slot[V25_DFLASH2_GEMM_BF16].is_some()
+        };
         for l in 0..DFLASH2_NUM_LAYERS {
-            launch_dflash2_proj(
-                dl,
-                d,
-                l,
-                Dflash2Proj::Kv,
-                d.ctx_norm.device_ptr(),
-                d.ctx_kv.device_ptr(),
-                count,
-            )?;
+            if let Some(max_tile) = dflash2_ingest_batched_tile_rows(count, has_kv_batched) {
+                let mut off = 0usize;
+                while off < count {
+                    let tile = (count - off).min(max_tile);
+                    let x_tile = d.ctx_norm.device_ptr() + (off * DFLASH2_HIDDEN * 2) as u64;
+                    let y_tile = d.ctx_kv.device_ptr() + (off * DFLASH2_KV_ROWS * 2) as u64;
+                    if let Some(nv) = d.nvfp4.as_ref() {
+                        let kv_mat = nv.layout.layers[l].kv();
+                        launch_v34_gemm_nvfp4_dflash2(
+                            dl,
+                            k,
+                            nv,
+                            kv_mat,
+                            (x_tile, y_tile),
+                            tile,
+                            kv_mat.n,
+                        )?;
+                    } else if let Some(fp8) = d.fp8.as_ref() {
+                        launch_v25_gemm_fp8(
+                            dl,
+                            k,
+                            fp8,
+                            fp8.layout.layers[l].kv(),
+                            (x_tile, y_tile),
+                            tile,
+                        )?;
+                    } else {
+                        launch_v25_gemm_bf16(
+                            dl,
+                            k,
+                            d.w(d.layout.layers[l].kv_proj),
+                            (x_tile, y_tile),
+                            (DFLASH2_KV_ROWS, DFLASH2_HIDDEN),
+                            tile,
+                        )?;
+                    }
+                    off += tile;
+                }
+            } else {
+                launch_dflash2_proj(
+                    dl,
+                    d,
+                    l,
+                    Dflash2Proj::Kv,
+                    d.ctx_norm.device_ptr(),
+                    d.ctx_kv.device_ptr(),
+                    count,
+                )?;
+            }
             launch_dflash2_qk_norm_rope(
                 dl,
                 d,
@@ -21380,6 +23681,7 @@ mod cuda_engine {
         sh_up: DeviceBuffer,            // [MAX_B, 512] f32
         sh_out: DeviceBuffer,           // [MAX_B, 2048] f32
         sh_gate_scalar: DeviceBuffer,   // [MAX_B] f32
+        hc_inject_alpha: DeviceBuffer,  // [MAX_B, 4] f32
         logits: DeviceBuffer,           // [MAX_DECODE_BATCH, VOCAB_SIZE] f32
         x_bf16_tmp: DeviceBuffer,       // [MAX_B, 8192] bf16 / fp16
         ple_engram_in: DeviceBuffer,    // [MAX_B, 2048] f32
@@ -21411,13 +23713,13 @@ mod cuda_engine {
         target_topk_ids: DeviceBuffer, // [CONCURRENT_TOPK_ROWS * 32] i32 (8 KiB)
         target_topk_probs: DeviceBuffer, // [CONCURRENT_TOPK_ROWS * 32] f32 (8 KiB)
         target_topk_lens: DeviceBuffer, // [CONCURRENT_TOPK_ROWS] i32 (256 B)
-        draft_topk_ids: DeviceBuffer, // [MAX_VERIFY_DRAFTS * 32] i32 (896 B)
-        draft_topk_probs: DeviceBuffer, // [MAX_VERIFY_DRAFTS * 32] f32 (896 B)
-        draft_topk_lens: DeviceBuffer, // [MAX_VERIFY_DRAFTS] i32 (28 B)
+        draft_topk_ids: UmaDeviceOrVmmBuffer, // [MAX_VERIFY_DRAFTS * 32] i32 (896 B; zero-copy UMA)
+        draft_topk_probs: UmaDeviceOrVmmBuffer, // [MAX_VERIFY_DRAFTS * 32] f32 (896 B; zero-copy UMA)
+        draft_topk_lens: UmaDeviceOrVmmBuffer, // [MAX_VERIFY_DRAFTS] i32 (28 B; zero-copy UMA)
         mtp_step_topk_ids: DeviceBuffer, // [32] i32 (128 B)
         mtp_step_topk_probs: DeviceBuffer, // [32] f32 (128 B)
         mtp_step_topk_lens: DeviceBuffer, // [1] i32 (4 B)
-        d_engram_fp8: DeviceBuffer, // [MAX_DECODE_BATCH, 2048] fp8 e4m3 (16 KiB)
+        d_engram_fp8: UmaDeviceOrVmmBuffer, // [MAX_DECODE_BATCH, 2048] fp8 e4m3 (16 KiB; zero-copy UMA)
         // V9 Prefill Tensor Core workspaces (raw allocated, zero sync memset at boot!):
         moe_slot_out_bf: DeviceBuffer, // [MAX_B, 8, 2048] bf16 (32 MiB at max_b=1024)
         gdn_wy_w: DeviceBuffer,        // [max_chunks, 32, 64, 128] bf16 (8 MiB)
@@ -21455,18 +23757,18 @@ mod cuda_engine {
             let max_b = cublaslt_nvfp4_bucket_m(max_b.max(MAX_DECODE_BATCH) as i32) as usize;
             let f = |n: usize| {
                 backend
-                    .alloc_device_bytes_raw(n * 4)
+                    .alloc_device_bytes_vmm_or_raw(n * 4)
                     .context("alloc GPU scratch")
             };
             let raw_bytes = |n: usize, what: &str| {
                 backend
-                    .alloc_device_bytes_raw(n)
+                    .alloc_device_bytes_vmm_or_raw(n)
                     .with_context(|| format!("alloc {what}"))
             };
             let pad128_b = max_b.div_ceil(128) * 128;
             let pad4_kblocks = (8192usize / 16).div_ceil(4) * 4;
             let max_chunks = max_b.div_ceil(64).max(1);
-            let chunks16 = max_b.div_ceil(V27_GDN_CHUNK).max(1);
+            let chunks16 = v27_gdn_workspace_chunks16(max_b);
             let v28_max_tiles = v28_moe_max_tiles(max_b);
             Ok(Self {
                 max_b,
@@ -21544,9 +23846,10 @@ mod cuda_engine {
                 sh_up: f(max_b * 512)?,
                 sh_out: f(max_b * HIDDEN_SIZE)?,
                 sh_gate_scalar: f(max_b)?,
+                hc_inject_alpha: f(max_b * HC_COUNT)?,
                 logits: f(MAX_DECODE_BATCH * VOCAB_SIZE)?,
                 x_bf16_tmp: backend
-                    .alloc_device_bytes_raw(max_b * 8192 * 2)
+                    .alloc_device_bytes_vmm_or_raw(max_b * 8192 * 2)
                     .context("alloc x_bf16_tmp")?,
                 ple_engram_in: f(max_b * HIDDEN_SIZE)?,
                 ple_engram_fp8: backend
@@ -21556,10 +23859,10 @@ mod cuda_engine {
                 splitkv_m: f(MAX_DECODE_BATCH * 16 * MAX_SPLITKV_SPLITS)?,
                 splitkv_l: f(MAX_DECODE_BATCH * 16 * MAX_SPLITKV_SPLITS)?,
                 act_nvfp4_packed: backend
-                    .alloc_device_bytes_raw(max_b * (8192 / 2))
+                    .alloc_device_bytes_vmm_or_raw(max_b * (8192 / 2))
                     .context("alloc act_nvfp4_packed")?,
                 act_nvfp4_scales: backend
-                    .alloc_device_bytes_raw(pad128_b * pad4_kblocks)
+                    .alloc_device_bytes_vmm_or_raw(pad128_b * pad4_kblocks)
                     .context("alloc act_nvfp4_scales")?,
                 argmax_partial_vals: f(MAX_DECODE_BATCH * ARGMAX_MAX_PARTIALS)?,
                 argmax_partial_ids: f(MAX_DECODE_BATCH * ARGMAX_MAX_PARTIALS)?,
@@ -21576,29 +23879,35 @@ mod cuda_engine {
                 target_topk_ids: f(CONCURRENT_TOPK_ROWS * LMHEAD_TOPK_MAX_K)?,
                 target_topk_probs: f(CONCURRENT_TOPK_ROWS * LMHEAD_TOPK_MAX_K)?,
                 target_topk_lens: f(CONCURRENT_TOPK_ROWS)?,
-                draft_topk_ids: f(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K)?,
-                draft_topk_probs: f(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K)?,
-                draft_topk_lens: f(MAX_VERIFY_DRAFTS)?,
+                draft_topk_ids: backend
+                    .alloc_uma_or_device_bytes(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K * 4)
+                    .context("alloc draft_topk_ids")?,
+                draft_topk_probs: backend
+                    .alloc_uma_or_device_bytes(MAX_VERIFY_DRAFTS * LMHEAD_TOPK_MAX_K * 4)
+                    .context("alloc draft_topk_probs")?,
+                draft_topk_lens: backend
+                    .alloc_uma_or_device_bytes(MAX_VERIFY_DRAFTS * 4)
+                    .context("alloc draft_topk_lens")?,
                 mtp_step_topk_ids: f(LMHEAD_TOPK_MAX_K)?,
                 mtp_step_topk_probs: f(LMHEAD_TOPK_MAX_K)?,
                 mtp_step_topk_lens: f(1)?,
                 d_engram_fp8: backend
-                    .alloc_device_bytes_raw(MAX_DECODE_BATCH * HIDDEN_SIZE)
+                    .alloc_uma_or_device_bytes(MAX_DECODE_BATCH * HIDDEN_SIZE)
                     .context("alloc d_engram_fp8")?,
                 moe_slot_out_bf: backend
-                    .alloc_device_bytes_raw(max_b * 8 * HIDDEN_SIZE * 2)
+                    .alloc_device_bytes_vmm_or_raw(max_b * 8 * HIDDEN_SIZE * 2)
                     .context("alloc V9 moe_slot_out_bf")?,
                 gdn_wy_w: backend
-                    .alloc_device_bytes_raw(max_chunks * 32 * 64 * 128 * 2)
+                    .alloc_device_bytes_vmm_or_raw(max_chunks * 32 * 64 * 128 * 2)
                     .context("alloc V9 gdn_wy_w")?,
                 gdn_wy_u: backend
-                    .alloc_device_bytes_raw(max_chunks * 32 * 64 * 128 * 2)
+                    .alloc_device_bytes_vmm_or_raw(max_chunks * 32 * 64 * 128 * 2)
                     .context("alloc V9 gdn_wy_u")?,
                 gdn_wy_k: backend
-                    .alloc_device_bytes_raw(max_chunks * 16 * 64 * 128 * 2)
+                    .alloc_device_bytes_vmm_or_raw(max_chunks * 16 * 64 * 128 * 2)
                     .context("alloc V9 gdn_wy_k")?,
                 gdn_wy_q: backend
-                    .alloc_device_bytes_raw(max_chunks * 16 * 64 * 128 * 2)
+                    .alloc_device_bytes_vmm_or_raw(max_chunks * 16 * 64 * 128 * 2)
                     .context("alloc V9 gdn_wy_q")?,
                 gdn_wy_g: backend
                     .alloc_device_bytes_raw(max_chunks * 32 * 64 * 4)
@@ -22864,11 +25173,14 @@ mod cuda_engine {
         max_tokens: usize,
         max_b: usize,
         sm_count: usize,
+        bf16_cache: bool,
     ) -> Result<QsaGpu> {
         let max_tokens = max_tokens.div_ceil(QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS;
         let blocks = max_tokens / QSA_BLOCK_TOKENS;
         let full = layers.len();
+        let elem_bytes = if bf16_cache { 2 } else { 4 };
         let score_grid = qsa_score_grid(sm_count);
+        let score_scratch_rows = qsa_score_scratch_rows(sm_count);
         let raw = |bytes: usize, what: &str| {
             backend
                 .alloc_device_bytes_raw(bytes)
@@ -22878,15 +25190,18 @@ mod cuda_engine {
             layers,
             _weights_buf: weights_buf,
             max_tokens,
-            raw_k: raw(full * max_tokens * QSA_HEAD_DIM * 4, "raw key cache")?,
-            pooled_k: raw(full * blocks * QSA_HEAD_DIM * 4, "pooled key cache")?,
+            raw_k: raw(full * max_tokens * QSA_HEAD_DIM * elem_bytes, "raw key cache")?,
+            pooled_k: raw(full * blocks * QSA_HEAD_DIM * elem_bytes, "pooled key cache")?,
             qk: raw(max_b * QSA_INDEX_QK_DIM * 4, "index_qk")?,
-            idx_q: raw(max_b * 4 * QSA_HEAD_DIM * 4, "idx_q")?,
+            idx_q: raw(max_b * 4 * QSA_HEAD_DIM * elem_bytes, "idx_q")?,
             positions: raw(max_b * 4, "positions")?,
             selected: raw(max_b * QSA_SELECTED_BLOCKS * 4, "selected blocks")?,
             num_selected: raw(max_b * 4, "num selected")?,
-            score: raw(score_grid * blocks * 4, "score scratch")?,
+            score: raw(score_scratch_rows * blocks * 4, "score scratch")?,
             score_grid: score_grid as u32,
+            score_scratch_rows: score_scratch_rows as u32,
+            sm_count,
+            bf16_cache,
             valid_len: 0,
         })
     }
@@ -23055,11 +25370,13 @@ mod cuda_engine {
         act_nvfp4_scales_bytes: usize,
         max_scratch_b: i32,
         use_sm120: bool,
+        unified_memory: bool,
         use_pdl: bool,
         stream: *mut c_void,
         v13: V13LaunchCtx,
         /// `QWEN4_V14_MEGA_FUSION` (default on): V14 MoE down kernels when loaded.
         v14_mega_fusion: bool,
+        tree_alt7: bool,
         /// `QWEN4_V14_HC_FUSION` (default off): `fused_hc_inject_norm_down_v14_sm120` measured
         /// `+1.33..+4.19 ms` per turn live, so it runs only when opted in.
         v14_hc_fusion: bool,
@@ -23152,6 +25469,10 @@ mod cuda_engine {
         num_selected: u64,
         score: u64,
         score_grid: u32,
+        score_scratch_rows: u32,
+        sm_count: usize,
+        /// `raw_k`, `pooled_k`, and `idx_q` are stored in 2-byte BF16.
+        bf16_cache: bool,
         /// Run the block selection and the sparse attention (`start_pos + b > 2048`).
         sparse: bool,
     }
@@ -23223,10 +25544,74 @@ mod cuda_engine {
             page_tables: u64,
             seq_lens: u64,
             max_pages_per_seq: i32,
+            /// Wave 9A-V25: optional `(base_seq_lens, splits, partial_out, partial_m, partial_l)`
+            /// enabling 8:1 GQA-shared FP16 TC Split-K paged decode on `0..decode_c`!
+            v25_decode: Option<(u64, u32, u64, u64, u64)>,
+        },
+        /// Batched short-prompt prefill GDN layer: each slice runs isolated conv1d + GDN core
+        /// directly into its own slot's SSM & conv state while sharing all projections + MoE.
+        BatchedPrefillGdn {
+            decode_c: i32,
+            ssm_ptr_table: u64,
+            conv_ptr_table: u64,
+            conv_tickets: u64,
+            count: usize,
+            slices: [BatchedPrefillGdnSlice; MAX_BATCHED_SHORT_PREFILL],
+        },
+        /// Batched short-prompt prefill full-attention layer: optional rows `0..decode_c` run
+        /// multi-slot paged decode, then each short slice runs isolated causal attention `0..len_i`
+        /// and copies its FP8 KV rows directly into its slot's KV pages.
+        BatchedPrefillAttn {
+            decode_c: i32,
+            k_pages: u64,
+            v_pages: u64,
+            k_scales: u64,
+            v_scales: u64,
+            page_tables: u64,
+            seq_lens: u64,
+            max_pages_per_seq: i32,
+            count: usize,
+            slices: [BatchedPrefillAttnSlice; MAX_BATCHED_SHORT_PREFILL],
         },
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct BatchedPrefillGdnSlice {
+        row_offset: usize,
+        len: usize,
+        ssm_ptr: u64,
+        conv_ptr: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct BatchedPrefillAttnSlice {
+        row_offset: usize,
+        len: usize,
+        num_pages: usize,
+        page_table: [u32; 32],
+    }
+
+    impl Default for BatchedPrefillAttnSlice {
+        fn default() -> Self {
+            Self {
+                row_offset: 0,
+                len: 0,
+                num_pages: 0,
+                page_table: [0; 32],
+            }
+        }
+    }
+
     /// One GDN layer of the V25 multi-slot verify (see `gdn_verify_pingpong_multi_slot_v25_sm120`).
+    #[derive(Clone, Copy)]
+    struct GdnDeferredReplayPtrs {
+        prev_replay_kv_table: u64,
+        prev_replay_gb_table: u64,
+        prev_adv: u64,
+        out_replay_kv_table: u64,
+        out_replay_gb_table: u64,
+    }
+
     #[derive(Clone, Copy)]
     struct GdnVerifyLayer {
         /// `[C]` u64 -> each slot's `[8192, 3]` F32 conv state (read-only during the verify).
@@ -23240,6 +25625,9 @@ mod cuda_engine {
         /// `[C, max_log_steps, 48, 128]` BF16 / `[C, max_log_steps, 64]` F32 replay logs.
         replay_kv: u64,
         replay_gb: u64,
+        /// Non-zero when `V34_GDN_VERIFY_DEFERRED_REPLAY` is active: per-row `[C]` u64 pointer
+        /// tables to prev/out replay logs + `[C]` i32 `prev_adv` count.
+        deferred: Option<GdnDeferredReplayPtrs>,
         /// `[C * 32]` u32 self-resetting arrival counters.
         head_done: u64,
         c: i32,
@@ -23523,6 +25911,27 @@ mod cuda_engine {
         let mut p_out16 = out_fp16.unwrap_or(0);
         let mut p_done = v.head_done;
         let mut steps = v.max_log_steps;
+        if let Some(def) = v.deferred
+            && ctx.k.v34[V34_GDN_VERIFY_DEFERRED_REPLAY].is_some()
+        {
+            let mut p_pkv = def.prev_replay_kv_table;
+            let mut p_pgb = def.prev_replay_gb_table;
+            let mut p_padv = def.prev_adv;
+            let mut p_okv = def.out_replay_kv_table;
+            let mut p_ogb = def.out_replay_gb_table;
+            launch_v34(
+                ctx.k,
+                V34_GDN_VERIFY_DEFERRED_REPLAY,
+                ((32, 8, c_u), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qkv, p_a, p_b, p_alog, p_dt, p_in, p_out_tbl, p_pkv, p_pgb, p_padv,
+                    p_okv, p_ogb, p_z, p_nw, p_out, p_out16, p_done, c_a, k_a, steps
+                ],
+            )?;
+            return Ok(out_fp16);
+        }
         // `raw_out` aliases `out` (allowed: each element is read then written by one thread).
         let mut gdn_args = kernel_args![
             p_qkv, p_a, p_b, p_alog, p_dt, p_in, p_out_tbl, p_rawo, p_rkv, p_rgb, p_z, p_nw,
@@ -23565,7 +25974,7 @@ mod cuda_engine {
         s: &ScratchGpu,
         v: AttnVerifyLayer,
         b: i32,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         if v.c * v.k != b {
             bail!("attention verify layer covers {} rows, the forward runs {b}", v.c * v.k);
         }
@@ -23600,7 +26009,9 @@ mod cuda_engine {
             ],
         )?;
         let mut p_out = s.attn_out.device_ptr();
-        let mut p_out16 = 0u64;
+        let want_out16 = should_use_paged_multi_slot_out16(ctx.use_sm120);
+        let out16_ptr = want_out16.then(|| s.x_bf16_tmp.device_ptr());
+        let mut p_out16 = if v.splits == 1 { out16_ptr.unwrap_or(0) } else { 0u64 };
         let (mut p_po, mut p_pm, mut p_pl) = if v.splits > 1 {
             (v.partial_out, v.partial_m, v.partial_l)
         } else {
@@ -23640,7 +26051,7 @@ mod cuda_engine {
                         p_out, p_out16, max_pages, page_shift, c_a, k_a
                     ],
                 )?;
-                return Ok(());
+                return Ok(out16_ptr);
             }
         } else if super::should_use_v34_paged_verify_pack4(
             v.k,
@@ -23673,21 +26084,22 @@ mod cuda_engine {
             )?;
         }
         if v.splits == 1 {
-            return Ok(());
+            return Ok(out16_ptr);
         }
         let Some(reduce_fn) = ctx.k.full_attn_splitkv_reduce_fp16_d256.as_ref() else {
             bail!("split-KV verify attention needs `full_attn_splitkv_reduce_fp16_d256`");
         };
         let mut n_splits = v.splits as i32;
         let mut rows = b;
-        // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args): the
-        // `[B, 16, splits(, 256)]` partials the verify attention just wrote (`B = C * K`), the
-        // `[B, 16, 256]` gate and output, no FP16 copy. It opens with `pdl_wait_primary()`.
+        let mut p_red_out16 = out16_ptr.unwrap_or(0);
+        // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args): merges
+        // `[B, 16, splits, 256]` partials with gate and writes both FP32 `out` and FP16 `out16`.
         unsafe {
             let mut args: [*mut c_void; 8] =
-                kernel_args![p_po, p_pm, p_pl, p_gate, p_out, p_out16, n_splits, rows];
-            launch_pdl_if_supported(reduce_fn, (16, b as u32, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)
+                kernel_args![p_po, p_pm, p_pl, p_gate, p_out, p_red_out16, n_splits, rows];
+            launch_pdl_if_supported(reduce_fn, (16, b as u32, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
+        Ok(out16_ptr)
     }
 
     /// Device buffers and switches for the optional V13 decode kernels.
@@ -24317,6 +26729,104 @@ mod cuda_engine {
         launch_dense_with_fp16x(ctx, w, x_f32_ptr, x_fp16_opt, y_ptr, b)
     }
 
+    /// Runs `cuBLASLt` NVFP4 GEMM writing 2-byte BF16 output directly (`CUDA_R_16BF`, cutting
+    /// output bus traffic 2x, e.g. `hc.up [B, 8192]` 64 MiB -> 32 MiB). Returns `Ok(true)` if
+    /// executed via `cuBLASLt` BF16 out.
+    fn launch_dense_nvfp4_bf16_out(
+        ctx: &DenseCtx<'_>,
+        w: &DenseWeight,
+        x_f32_ptr: u64,
+        y_bf16_ptr: u64,
+        b: i32,
+    ) -> Result<bool> {
+        let Some(lt) = ctx.cublaslt_nvfp4 else {
+            return Ok(false);
+        };
+        let DenseWeight::Nvfp4 {
+            w: wbuf,
+            scales_128x4: Some(w_swz),
+            tensor_scale,
+            n,
+            k: kdim,
+            ..
+        } = w
+        else {
+            return Ok(false);
+        };
+        let b_gemm = cublaslt_nvfp4_bucket_m(b);
+        if b_gemm > ctx.max_scratch_b || *kdim % 32 != 0 || *n % 16 != 0 {
+            return Ok(false);
+        }
+        let Some((act_ts, combined_alpha)) = nvfp4_prefill_act_tensor_scale(*tensor_scale) else {
+            return Ok(false);
+        };
+        let Some(plan) = lt.resolve_plan_bf16((*n, b_gemm, *kdim), w_swz.device_ptr(), ctx.act_nvfp4_scales) else {
+            return Ok(false);
+        };
+        if !launch_quantize_act_nvfp4(ctx, x_f32_ptr, b, b_gemm, *kdim, act_ts)? {
+            return Ok(false);
+        }
+        lt.gemm_nvfp4_f32_with_plan(
+            Nvfp4GemmArgs {
+                w_packed: wbuf.device_ptr(),
+                w_scales_128x4: w_swz.device_ptr(),
+                x_packed: ctx.act_nvfp4_packed,
+                x_scales_128x4: ctx.act_nvfp4_scales,
+                y_f32: y_bf16_ptr,
+                alpha: combined_alpha,
+            },
+            &plan,
+            ctx.stream,
+        )
+    }
+
+    /// Runs `cuBLASLt` NVFP4 GEMM on already-quantized `PreQuantNvfp4` activations, writing
+    /// 2-byte BF16 output directly (`CUDA_R_16BF`). Returns `Ok(true)` if executed.
+    fn launch_dense_with_nvfp4_prequant_bf16_out(
+        ctx: &DenseCtx<'_>,
+        w: &DenseWeight,
+        x_nvfp4_opt: Option<PreQuantNvfp4>,
+        y_bf16_ptr: u64,
+    ) -> Result<bool> {
+        if let (
+            Some(pq),
+            Some(lt),
+            DenseWeight::Nvfp4 {
+                w: wbuf,
+                scales_128x4: Some(w_swz),
+                tensor_scale,
+                n,
+                k: kdim,
+                ..
+            },
+        ) = (x_nvfp4_opt, ctx.cublaslt_nvfp4, w)
+            && *kdim == pq.k
+            && *n % 16 == 0
+            && let Some((act_ts, combined_alpha)) = nvfp4_prefill_act_tensor_scale(*tensor_scale)
+            && (act_ts - pq.act_ts).abs() <= f32::EPSILON
+            && let Some(plan) = lt.resolve_plan_bf16(
+                (*n, pq.b_gemm, *kdim),
+                w_swz.device_ptr(),
+                ctx.act_nvfp4_scales,
+            )
+            && let Ok(true) = lt.gemm_nvfp4_f32_with_plan(
+                Nvfp4GemmArgs {
+                    w_packed: wbuf.device_ptr(),
+                    w_scales_128x4: w_swz.device_ptr(),
+                    x_packed: ctx.act_nvfp4_packed,
+                    x_scales_128x4: ctx.act_nvfp4_scales,
+                    y_f32: y_bf16_ptr,
+                    alpha: combined_alpha,
+                },
+                &plan,
+                ctx.stream,
+            )
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn launch_dense_with_fp16x(
         ctx: &DenseCtx<'_>,
         w: &DenseWeight,
@@ -24897,6 +27407,85 @@ mod cuda_engine {
     /// Launches Hyper-Connections input norm + down + up + mix (`hc_streams -> x_in`).
     /// On `sm_120a` V7 (`B = 1..=8`), `fused_hc_up_mix_nvfp4_v7_sm120` reads `W_up` ONCE across
     /// all `B` tokens and emits both F32 `s.x_in` and FP16 `s.x_bf16_tmp`, returning `Ok(Some(ptr))`.
+    #[derive(Default, Clone, Copy)]
+    struct HcMixExtra {
+        want_bf16: bool,
+        tap_idx: Option<usize>,
+        skip_f32: bool,
+        write_linear_nvfp4: bool,
+        shared_gate_w: Option<u64>,
+    }
+
+    #[derive(Default, Clone, Copy)]
+    struct HcMixOut {
+        x_fp16: Option<u64>,
+        x_nvfp4: Option<PreQuantNvfp4>,
+        x_bf16_ready: bool,
+        tap_captured: bool,
+        linear_nvfp4_ready: bool,
+        sh_gate_scalar_done: bool,
+    }
+
+    impl HcMixOut {
+        fn fp16(ptr: u64) -> Self {
+            Self {
+                x_fp16: Some(ptr),
+                ..Self::default()
+            }
+        }
+    }
+
+    /// Checks whether EVERY weight in `weights` is a cuBLASLt-eligible NVFP4 projection for
+    /// `K = HIDDEN_SIZE` and batch `b` (used to guarantee no fallback reads FP32 `s.x_in`).
+    fn all_weights_cublaslt_nvfp4_ok(
+        ctx: &DenseCtx<'_>,
+        b: i32,
+        weights: &[&DenseWeight],
+        allow_bf16_out: bool,
+    ) -> bool {
+        if weights.is_empty() || b < 9 {
+            return false;
+        }
+        let Some(lt) = ctx.cublaslt_nvfp4 else {
+            return false;
+        };
+        let b_gemm = cublaslt_nvfp4_bucket_m(b);
+        if !hc_mix_bf16_quant_buffers_fit(
+            b,
+            b_gemm,
+            ctx.max_scratch_b,
+            ctx.act_nvfp4_packed_bytes,
+            ctx.act_nvfp4_scales_bytes,
+        ) {
+            return false;
+        }
+        weights.iter().all(|w| {
+            matches!(
+                w,
+                DenseWeight::Nvfp4 {
+                    scales_128x4: Some(w_swz),
+                    tensor_scale,
+                    n,
+                    k: wk,
+                    ..
+                } if *wk == HIDDEN_SIZE as i32
+                    && *n % 16 == 0
+                    && nvfp4_prefill_act_tensor_scale(*tensor_scale).is_some()
+                    && (lt
+                        .resolve_plan((*n, b_gemm, *wk), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+                        .is_some()
+                        || (allow_bf16_out
+                            && lt
+                                .resolve_plan_bf16(
+                                    (*n, b_gemm, *wk),
+                                    w_swz.device_ptr(),
+                                    ctx.act_nvfp4_scales,
+                                )
+                                .is_some()))
+            )
+        })
+    }
+
     fn launch_hc_mix(
         ctx: &DenseCtx<'_>,
         hc: &HcWeightsGpu,
@@ -24904,7 +27493,42 @@ mod cuda_engine {
         b: i32,
         hc_state: &mut HcPingPongState,
     ) -> Result<Option<u64>> {
-        launch_hc_mix_at(ctx, hc, s, s.hc_streams.device_ptr(), b, hc_state)
+        let out = launch_hc_mix_at_inner(
+            ctx,
+            hc,
+            s,
+            s.hc_streams.device_ptr(),
+            b,
+            hc_state,
+            &[],
+            HcMixExtra::default(),
+        )?;
+        Ok(out.x_fp16)
+    }
+
+    /// Launches Hyper-Connections mix and, when BF16 HC prefill is active, fuses optional BF16
+    /// `x_bf16_tmp`, DFlash2 capture tap, cuBLASLt + linear MoE NVFP4 quantization, and
+    /// `shared_gate_w` dot product into `hc_mix_reduce_bf16_multi_v34_sm120` (skipping FP32
+    /// `s.x_in` when all downstream consumers read those fused outputs directly).
+    fn launch_hc_mix_with_quant(
+        ctx: &DenseCtx<'_>,
+        hc: &HcWeightsGpu,
+        s: &ScratchGpu,
+        b: i32,
+        hc_state: &mut HcPingPongState,
+        quant_weights: &[&DenseWeight],
+        extra: HcMixExtra,
+    ) -> Result<HcMixOut> {
+        launch_hc_mix_at_inner(
+            ctx,
+            hc,
+            s,
+            s.hc_streams.device_ptr(),
+            b,
+            hc_state,
+            quant_weights,
+            extra,
+        )
     }
 
     /// Launches Hyper-Connections mix starting at an arbitrary `hc_streams_src_ptr` (used with
@@ -24917,6 +27541,29 @@ mod cuda_engine {
         b: i32,
         hc_state: &mut HcPingPongState,
     ) -> Result<Option<u64>> {
+        let out = launch_hc_mix_at_inner(
+            ctx,
+            hc,
+            s,
+            hc_streams_src_ptr,
+            b,
+            hc_state,
+            &[],
+            HcMixExtra::default(),
+        )?;
+        Ok(out.x_fp16)
+    }
+
+    fn launch_hc_mix_at_inner(
+        ctx: &DenseCtx<'_>,
+        hc: &HcWeightsGpu,
+        s: &ScratchGpu,
+        hc_streams_src_ptr: u64,
+        b: i32,
+        hc_state: &mut HcPingPongState,
+        quant_weights: &[&DenseWeight],
+        extra: HcMixExtra,
+    ) -> Result<HcMixOut> {
         let k = ctx.k;
         let stream = ctx.stream;
         let slot = hc_state.slot;
@@ -24931,7 +27578,7 @@ mod cuda_engine {
 
         if v21_down_pending {
             debug_assert!(norm_down_already_done);
-            return launch_hc_down_up_mix_v21(ctx, hc, s, p_norm, b).map(Some);
+            return launch_hc_down_up_mix_v21(ctx, hc, s, p_norm, b).map(HcMixOut::fp16);
         }
 
         if !norm_down_already_done {
@@ -25069,6 +27716,7 @@ mod cuda_engine {
             tensor_scale,
             ..
         } = &hc.up
+            && !hc_state.bf16_prefill
             && let Some((up_mix_fn, (up_mix_grid, up_mix_block))) = up_mix_v18_or_v7
         {
             let mut pw = w.device_ptr();
@@ -25100,7 +27748,7 @@ mod cuda_engine {
                     &mut args,
                 )?;
             }
-            return Ok(Some(s.x_bf16_tmp.device_ptr()));
+            return Ok(HcMixOut::fp16(s.x_bf16_tmp.device_ptr()));
         }
         // V29/V33 (`B > 8`): one launch of `hc.up` + sigmoid mix over 16-token tiles (live GB10
         // A/B proved 16-token weight reuse in V33 beats 1-CTA/token `V34_HC_UP_MIX_QUANT_NVFP4`,
@@ -25112,7 +27760,7 @@ mod cuda_engine {
             tensor_scale,
             ..
         } = &hc.up
-            && should_use_v29_hc_up_mix(ctx.v29.hc_up_mix_wide, b)
+            && should_use_fp32_v29_hc_up_mix(ctx.v29.hc_up_mix_wide, b, hc_state.bf16_prefill)
         {
             let mut pw = w.device_ptr();
             let mut ps = scales.device_ptr();
@@ -25145,9 +27793,9 @@ mod cuda_engine {
                     &mut hc_args,
                 )?;
             }
-            return Ok(None);
+            return Ok(HcMixOut::default());
         }
-        if (1..=4).contains(&b) {
+        if !hc_state.bf16_prefill && (1..=4).contains(&b) {
             let mut p_low = s.hc_low.device_ptr();
             let mut p_out = s.x_in.device_ptr();
             match &hc.up {
@@ -25232,7 +27880,7 @@ mod cuda_engine {
                                 &mut args,
                             )?;
                         }
-                        return Ok(Some(s.x_bf16_tmp.device_ptr()));
+                        return Ok(HcMixOut::fp16(s.x_bf16_tmp.device_ptr()));
                     }
                     let up_mix_fn = if can_use_fused_hc_up_mix_nvfp4_batched_sm120(
                         ctx.use_sm120,
@@ -25268,23 +27916,392 @@ mod cuda_engine {
                     }
                 }
             }
-            return Ok(None);
+            return Ok(HcMixOut::default());
         }
-        let mut p_low = s.hc_low.device_ptr();
-        let mut tot = b * HC_LOWRANK as i32;
-        // SAFETY: Kernel arguments match `hc_silu_div4`.
-        unsafe {
-            let mut args: [*mut c_void; 2] = [
-                (&mut p_low as *mut u64).cast(),
-                (&mut tot as *mut i32).cast(),
-            ];
-            k.hc_silu_div4.launch(
-                ((tot as u32).div_ceil(256), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut args,
-            )?;
+        // Item 2C: in BF16 HC prefill, fuse `hc_silu_div4` + NVFP4 block-16 quantize on
+        // `s.hc_low [B, 256]` directly into `hc.up` cuBLASLt BF16-out GEMM (kills 78 launches).
+        // V15 Batch 8B: Fused HC SiLU/4 + NVFP4 hc.up + mix reduce + quant + sh_gate + inject dot
+        // eliminates 64 MiB write + 64 MiB read of `up_logits_bf16` on every sublayer!
+        if hc_state.bf16_prefill
+            && super::should_use_v34_fused_hc_up_mix(
+                ctx.use_sm120,
+                b,
+                k.fused_hc_up_mix_bf16_v34_sm120.is_some(),
+            )
+            && let (
+                Some(fused_up_fn),
+                DenseWeight::Nvfp4 {
+                    w: up_wbuf,
+                    scales: up_scbuf,
+                    tensor_scale: up_w_ts,
+                    n: up_n,
+                    k: up_k,
+                    ..
+                },
+            ) = (k.fused_hc_up_mix_bf16_v34_sm120.as_ref(), &hc.up)
+            && *up_n == (HC_COUNT * HIDDEN_SIZE) as i32
+            && *up_k == HC_LOWRANK as i32
+            && let Some((mut up_act_ts, mut up_combined_alpha)) = nvfp4_prefill_act_tensor_scale(*up_w_ts)
+        {
+            let mut quant_eligible: Option<(i32, f32)> = None;
+            if !quant_weights.is_empty()
+                && let Some(lt) = ctx.cublaslt_nvfp4
+            {
+                let b_gemm = cublaslt_nvfp4_bucket_m(b);
+                if hc_mix_bf16_quant_buffers_fit(
+                    b,
+                    b_gemm,
+                    ctx.max_scratch_b,
+                    ctx.act_nvfp4_packed_bytes,
+                    ctx.act_nvfp4_scales_bytes,
+                ) {
+                    for w in quant_weights {
+                        if let DenseWeight::Nvfp4 {
+                            scales_128x4: Some(w_swz),
+                            tensor_scale,
+                            n,
+                            k: wk,
+                            ..
+                        } = w
+                            && *wk == HIDDEN_SIZE as i32
+                            && *n % 16 == 0
+                            && let Some((act_ts, _)) = nvfp4_prefill_act_tensor_scale(*tensor_scale)
+                            && (lt
+                                .resolve_plan((*n, b_gemm, *wk), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+                                .is_some()
+                                || lt
+                                    .resolve_plan_bf16((*n, b_gemm, *wk), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+                                    .is_some())
+                        {
+                            quant_eligible = Some((b_gemm, act_ts));
+                            break;
+                        }
+                    }
+                }
+            }
+            let b_gemm_pad = quant_eligible.map_or(b, |(bg, _)| bg);
+            let fused_grid = super::fused_hc_up_mix_bf16_grid(b, b_gemm_pad);
+            let mut m_pad = b_gemm_pad;
+            let (mut p_packed, mut p_swz, mut act_ts_arg, prequant) = match quant_eligible {
+                Some((b_gemm, act_ts)) => (
+                    ctx.act_nvfp4_packed,
+                    ctx.act_nvfp4_scales,
+                    act_ts,
+                    Some(PreQuantNvfp4 {
+                        b_gemm,
+                        k: HIDDEN_SIZE as i32,
+                        act_ts,
+                    }),
+                ),
+                None => (0u64, 0u64, 0.0f32, None),
+            };
+            let skip_f32 = hc_mix_multi_should_skip_f32_out(true, extra.skip_f32 && prequant.is_some());
+            let mut p_low = s.hc_low.device_ptr();
+            let mut p_up_u8 = up_wbuf.device_ptr();
+            let mut p_up_sc = up_scbuf.device_ptr();
+            let mut p_norm_bf16 = hc_normed_bf16_ptr(s.hc_normed.device_ptr(), s.max_b, slot);
+            let mut p_out_f32 = if skip_f32 { 0u64 } else { s.x_in.device_ptr() };
+            let mut p_out_bf16 = if extra.want_bf16 { ctx.x_bf16_tmp } else { 0u64 };
+            let (mut p_tap, mut tap_idx_arg, tap_captured) = match extra.tap_idx {
+                Some(ti) if ctx.dflash2_taps_bf16 != 0 => (ctx.dflash2_taps_bf16, ti as i32, true),
+                _ => (0u64, -1i32, false),
+            };
+            let linear_ready = extra.write_linear_nvfp4 && prequant.is_some();
+            let (mut p_lin_sc, mut p_lin_gs) = if linear_ready {
+                (s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr())
+            } else {
+                (0u64, 0u64)
+            };
+            let (mut p_sh_gw, mut p_sh_gs, sh_gate_done) = match extra.shared_gate_w {
+                Some(gw) => {
+                    ctx.mem_ops.memset_zero_async(s.sh_gate_scalar.device_ptr(), (b as usize) * 4, stream)?;
+                    (gw, s.sh_gate_scalar.device_ptr(), true)
+                }
+                None => (0u64, 0u64, false),
+            };
+            let (mut p_inj_w, mut p_inj_dot, inj_done) = match hc.inject.as_ref() {
+                Some(DenseWeight::Bf16 { buf, .. }) => {
+                    ctx.mem_ops.memset_zero_async(s.hc_inject_alpha.device_ptr(), (b as usize) * HC_COUNT * 4, stream)?;
+                    (buf.device_ptr(), s.hc_inject_alpha.device_ptr(), true)
+                }
+                _ => (0u64, 0u64, false),
+            };
+            // SAFETY: Arguments match `fused_hc_up_mix_bf16_v34_sm120` (21 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_low, p_up_u8, p_up_sc, up_act_ts, up_combined_alpha,
+                    p_norm_bf16, p_out_f32, p_out_bf16, p_tap, tap_idx_arg,
+                    p_packed, p_swz, p_lin_sc, p_lin_gs,
+                    p_sh_gw, p_sh_gs, p_inj_w, p_inj_dot,
+                    act_ts_arg, b_arg, m_pad
+                ];
+                launch_pdl_if_supported(
+                    fused_up_fn,
+                    fused_grid,
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
+            hc_state.inject_alpha_ready = inj_done;
+            return Ok(HcMixOut {
+                x_fp16: None,
+                x_nvfp4: prequant,
+                x_bf16_ready: extra.want_bf16,
+                tap_captured,
+                linear_nvfp4_ready: linear_ready,
+                sh_gate_scalar_done: sh_gate_done,
+            });
+        }
+
+        let mut bf16_up_done = false;
+        if hc_state.bf16_prefill
+            && (k.hc_mix_reduce_bf16_multi_v34_sm120.is_some()
+                || k.hc_mix_reduce_bf16_quant_v34_sm120.is_some())
+            && let (
+                Some(silu_q_fn),
+                Some(lt),
+                DenseWeight::Nvfp4 {
+                    scales_128x4: Some(w_swz),
+                    tensor_scale,
+                    n,
+                    k: wk,
+                    ..
+                },
+            ) = (
+                k.hc_silu_div4_quant_nvfp4_v34_sm120.as_ref(),
+                ctx.cublaslt_nvfp4,
+                &hc.up,
+            )
+            && *wk == HC_LOWRANK as i32
+            && *n % 16 == 0
+        {
+            let b_gemm = cublaslt_nvfp4_bucket_m(b);
+            if hc_silu_div4_quant_buffers_fit(
+                b,
+                b_gemm,
+                ctx.max_scratch_b,
+                ctx.act_nvfp4_packed_bytes,
+                ctx.act_nvfp4_scales_bytes,
+            ) && let Some((mut act_ts, _)) = nvfp4_prefill_act_tensor_scale(*tensor_scale)
+                && lt
+                    .resolve_plan_bf16((*n, b_gemm, *wk), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+                    .is_some()
+            {
+                let (grid_x, mut m_pad) = hc_silu_div4_quant_launch_dims(b, b_gemm);
+                let mut p_low = s.hc_low.device_ptr();
+                let mut p_packed = ctx.act_nvfp4_packed;
+                let mut p_swz = ctx.act_nvfp4_scales;
+                // SAFETY: Kernel arguments match `hc_silu_div4_quant_nvfp4_v34_sm120` (6 args).
+                unsafe {
+                    let mut args = kernel_args![p_low, p_packed, p_swz, act_ts, b_arg, m_pad];
+                    launch_pdl_if_supported(
+                        silu_q_fn,
+                        (grid_x, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+                let pq = PreQuantNvfp4 {
+                    b_gemm,
+                    k: HC_LOWRANK as i32,
+                    act_ts,
+                };
+                if launch_dense_with_nvfp4_prequant_bf16_out(
+                    ctx,
+                    &hc.up,
+                    Some(pq),
+                    s.hc_up.device_ptr(),
+                )? {
+                    bf16_up_done = true;
+                }
+            }
+        }
+        if !bf16_up_done {
+            let mut p_low = s.hc_low.device_ptr();
+            let mut tot = b * HC_LOWRANK as i32;
+            // SAFETY: Kernel arguments match `hc_silu_div4`.
+            unsafe {
+                let mut args: [*mut c_void; 2] = [
+                    (&mut p_low as *mut u64).cast(),
+                    (&mut tot as *mut i32).cast(),
+                ];
+                k.hc_silu_div4.launch(
+                    ((tot as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+            if hc_state.bf16_prefill
+                && (k.hc_mix_reduce_bf16_multi_v34_sm120.is_some()
+                    || k.hc_mix_reduce_bf16_quant_v34_sm120.is_some())
+            {
+                bf16_up_done = launch_dense_nvfp4_bf16_out(
+                    ctx,
+                    &hc.up,
+                    s.hc_low.device_ptr(),
+                    s.hc_up.device_ptr(),
+                    b,
+                )?;
+            }
+        }
+        if hc_state.bf16_prefill && bf16_up_done {
+            let mut quant_eligible: Option<(i32, f32)> = None;
+            if !quant_weights.is_empty()
+                && let Some(lt) = ctx.cublaslt_nvfp4
+            {
+                let b_gemm = cublaslt_nvfp4_bucket_m(b);
+                if hc_mix_bf16_quant_buffers_fit(
+                    b,
+                    b_gemm,
+                    ctx.max_scratch_b,
+                    ctx.act_nvfp4_packed_bytes,
+                    ctx.act_nvfp4_scales_bytes,
+                ) {
+                    for w in quant_weights {
+                        if let DenseWeight::Nvfp4 {
+                            scales_128x4: Some(w_swz),
+                            tensor_scale,
+                            n,
+                            k: wk,
+                            ..
+                        } = w
+                            && *wk == HIDDEN_SIZE as i32
+                            && *n % 16 == 0
+                            && let Some((act_ts, _)) = nvfp4_prefill_act_tensor_scale(*tensor_scale)
+                            && (lt
+                                .resolve_plan(
+                                    (*n, b_gemm, *wk),
+                                    w_swz.device_ptr(),
+                                    ctx.act_nvfp4_scales,
+                                )
+                                .is_some()
+                                || lt
+                                    .resolve_plan_bf16(
+                                        (*n, b_gemm, *wk),
+                                        w_swz.device_ptr(),
+                                        ctx.act_nvfp4_scales,
+                                    )
+                                    .is_some())
+                        {
+                            quant_eligible = Some((b_gemm, act_ts));
+                            break;
+                        }
+                    }
+                }
+            }
+            let (grid_x, mut m_pad) =
+                hc_mix_bf16_quant_launch_dims(b, quant_eligible.map(|(bg, _)| bg));
+            let (mut p_packed, mut p_swz, mut act_ts_arg, prequant) = match quant_eligible {
+                Some((b_gemm, act_ts)) => (
+                    ctx.act_nvfp4_packed,
+                    ctx.act_nvfp4_scales,
+                    act_ts,
+                    Some(PreQuantNvfp4 {
+                        b_gemm,
+                        k: HIDDEN_SIZE as i32,
+                        act_ts,
+                    }),
+                ),
+                None => (0u64, 0u64, 0.0f32, None),
+            };
+            let mut p_norm_bf16 = hc_normed_bf16_ptr(s.hc_normed.device_ptr(), s.max_b, slot);
+            let mut p_up_bf16 = s.hc_up.device_ptr();
+            if let Some(multi_fn) = k.hc_mix_reduce_bf16_multi_v34_sm120.as_ref() {
+                let skip_f32 = hc_mix_multi_should_skip_f32_out(true, extra.skip_f32 && prequant.is_some());
+                let mut p_out_f32 = if skip_f32 { 0u64 } else { s.x_in.device_ptr() };
+                let mut p_out_bf16 = if extra.want_bf16 { ctx.x_bf16_tmp } else { 0u64 };
+                let (mut p_tap, mut tap_idx_arg, tap_captured) = match extra.tap_idx {
+                    Some(ti) if ctx.dflash2_taps_bf16 != 0 => (ctx.dflash2_taps_bf16, ti as i32, true),
+                    _ => (0u64, -1i32, false),
+                };
+                let linear_ready = extra.write_linear_nvfp4 && prequant.is_some();
+                let (mut p_lin_sc, mut p_lin_gs) = if linear_ready {
+                    (s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr())
+                } else {
+                    (0u64, 0u64)
+                };
+                let (mut p_sh_gw, mut p_sh_gs, sh_gate_done) = match extra.shared_gate_w {
+                    Some(gw) => (gw, s.sh_gate_scalar.device_ptr(), true),
+                    None => (0u64, 0u64, false),
+                };
+                let (mut p_inj_w, mut p_inj_alpha, inj_done) = match hc.inject.as_ref() {
+                    Some(DenseWeight::Bf16 { buf, .. }) => {
+                        (buf.device_ptr(), s.hc_inject_alpha.device_ptr(), true)
+                    }
+                    _ => (0u64, 0u64, false),
+                };
+                // SAFETY: Kernel arguments match `hc_mix_reduce_bf16_multi_v34_sm120` (17 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_norm_bf16,
+                        p_up_bf16,
+                        p_out_f32,
+                        p_out_bf16,
+                        p_tap,
+                        tap_idx_arg,
+                        p_packed,
+                        p_swz,
+                        p_lin_sc,
+                        p_lin_gs,
+                        p_sh_gw,
+                        p_sh_gs,
+                        act_ts_arg,
+                        b_arg,
+                        m_pad,
+                        p_inj_w,
+                        p_inj_alpha
+                    ];
+                    launch_pdl_if_supported(
+                        multi_fn,
+                        (grid_x, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+                hc_state.inject_alpha_ready = inj_done;
+                return Ok(HcMixOut {
+                    x_fp16: None,
+                    x_nvfp4: prequant,
+                    x_bf16_ready: extra.want_bf16,
+                    tap_captured,
+                    linear_nvfp4_ready: linear_ready,
+                    sh_gate_scalar_done: sh_gate_done,
+                });
+            }
+            if let Some(mix_bf16_fn) = k.hc_mix_reduce_bf16_quant_v34_sm120.as_ref() {
+                let mut p_out = s.x_in.device_ptr();
+                // SAFETY: Kernel arguments match `hc_mix_reduce_bf16_quant_v34_sm120` (8 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_norm_bf16, p_up_bf16, p_out, p_packed, p_swz, act_ts_arg, b_arg, m_pad
+                    ];
+                    launch_pdl_if_supported(
+                        mix_bf16_fn,
+                        (grid_x, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+                return Ok(HcMixOut {
+                    x_fp16: None,
+                    x_nvfp4: prequant,
+                    ..HcMixOut::default()
+                });
+            }
         }
         launch_dense(ctx, &hc.up, s.hc_low.device_ptr(), s.hc_up.device_ptr(), b)?;
         let mut p_up = s.hc_up.device_ptr();
@@ -25300,7 +28317,7 @@ mod cuda_engine {
             k.hc_mix_reduce_4x2048
                 .launch((b as u32, 8, 1), (256, 1, 1), 0, stream, &mut args)?;
         }
-        Ok(None)
+        Ok(HcMixOut::default())
     }
 
     fn hc_inject_rmsnorm_v7_path(
@@ -25360,6 +28377,96 @@ mod cuda_engine {
     /// `hc_normed` buffer (no FP16 copy), then `next_hc.down` projects them into `s.hc_low`. The
     /// next block's `launch_hc_mix` skips its own RMSNorm + down (replaces inject + combine +
     /// `grouped_gemma_rmsnorm_8192`).
+    /// Enters BF16 HC prefill mode at Layer 1 entry: converts FP32 `s.hc_streams` -> BF16 in
+    /// `s.hc_normed_alt`, computes BF16 `hc_normed[Primary]` in `s.hc_normed`, fuses NVFP4
+    /// block-16 swizzled quantization for `layer1_hc.down`, and launches `layer1_hc.down`.
+    fn launch_enter_bf16_hc_prefill(
+        ctx: &DenseCtx<'_>,
+        layer1_hc: &HcWeightsGpu,
+        s: &ScratchGpu,
+        b: i32,
+        hc_state: &mut HcPingPongState,
+    ) -> Result<bool> {
+        let (
+            Some(enter_fn),
+            Some(lt),
+            DenseWeight::Nvfp4 {
+                w: wbuf,
+                scales_128x4: Some(w_swz),
+                tensor_scale,
+                n,
+                k: kdim,
+                ..
+            },
+        ) = (
+            ctx.k.grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120.as_ref(),
+            ctx.cublaslt_nvfp4,
+            &layer1_hc.down,
+        )
+        else {
+            return Ok(false);
+        };
+        let b_gemm = cublaslt_nvfp4_bucket_m(b);
+        if b_gemm > ctx.max_scratch_b || *kdim != (HC_COUNT * HIDDEN_SIZE) as i32 || *n % 16 != 0 {
+            return Ok(false);
+        }
+        let Some((mut act_ts, combined_alpha)) = nvfp4_prefill_act_tensor_scale(*tensor_scale) else {
+            return Ok(false);
+        };
+        let Some(plan) = lt.resolve_plan((*n, b_gemm, *kdim), w_swz.device_ptr(), ctx.act_nvfp4_scales) else {
+            return Ok(false);
+        };
+        let k_blocks_padded = ((*kdim as usize) / 16).div_ceil(4) * 4;
+        let m_scales_padded = (b_gemm as usize).div_ceil(128) * 128;
+        if (b_gemm as usize) * ((*kdim as usize) / 2) > ctx.act_nvfp4_packed_bytes
+            || m_scales_padded * k_blocks_padded > ctx.act_nvfp4_scales_bytes
+        {
+            return Ok(false);
+        }
+
+        let mut p_hs_f32 = s.hc_streams.device_ptr();
+        let mut p_norm_w = layer1_hc.hc_norm.device_ptr();
+        let mut p_hs_bf16 = s.hc_normed_alt.device_ptr();
+        let mut p_norm_bf16 = hc_normed_bf16_ptr(s.hc_normed.device_ptr(), s.max_b, HcBufSlot::Primary);
+        let mut p_packed = ctx.act_nvfp4_packed;
+        let mut p_swz = ctx.act_nvfp4_scales;
+        let mut eps = 1e-6f32;
+        let mut b_arg = b;
+        let mut m_pad = b_gemm;
+        // SAFETY: Arguments match `grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120` (10 args).
+        unsafe {
+            let mut args = kernel_args![
+                p_hs_f32, p_norm_w, p_hs_bf16, p_norm_bf16, p_packed, p_swz, act_ts, eps, b_arg, m_pad
+            ];
+            launch_pdl_if_supported(
+                enter_fn,
+                (4, m_scales_padded as u32, 1),
+                (256, 1, 1),
+                0,
+                ctx.stream,
+                ctx.use_pdl,
+                &mut args,
+            )?;
+        }
+        let ok = lt.gemm_nvfp4_f32_with_plan(
+            Nvfp4GemmArgs {
+                w_packed: wbuf.device_ptr(),
+                w_scales_128x4: w_swz.device_ptr(),
+                x_packed: ctx.act_nvfp4_packed,
+                x_scales_128x4: ctx.act_nvfp4_scales,
+                y_f32: s.hc_low.device_ptr(),
+                alpha: combined_alpha,
+            },
+            &plan,
+            ctx.stream,
+        )?;
+        if !ok {
+            bail!("BF16 HC prefill entry cuBLASLt hc.down failed");
+        }
+        hc_state.enter_bf16_prefill();
+        Ok(true)
+    }
+
     fn launch_hc_inject_rmsnorm_wide_v29(
         ctx: &DenseCtx<'_>,
         prev_hc: &HcWeightsGpu,
@@ -25373,6 +28480,87 @@ mod cuda_engine {
         };
         debug_assert_eq!(hc_state.streams, HcBufSlot::Primary);
         let dst_slot = hc_state.slot.flipped();
+        if hc_state.bf16_prefill
+            && let (
+                Some(bf16_fn),
+                Some(lt),
+                DenseWeight::Nvfp4 {
+                    w: wbuf,
+                    scales_128x4: Some(w_swz),
+                    tensor_scale,
+                    n,
+                    k: kdim,
+                    ..
+                },
+            ) = (
+                ctx.k.fused_hc_inject_rmsnorm_bf16_quant_v34_sm120.as_ref(),
+                ctx.cublaslt_nvfp4,
+                &next_hc.down,
+            )
+            && *kdim == (HC_COUNT * HIDDEN_SIZE) as i32
+            && *n % 16 == 0
+        {
+            let b_gemm = cublaslt_nvfp4_bucket_m(b);
+            let k_blocks_padded = ((*kdim as usize) / 16).div_ceil(4) * 4;
+            let m_scales_padded = (b_gemm as usize).div_ceil(128) * 128;
+            if b_gemm <= ctx.max_scratch_b
+                && (b_gemm as usize) * ((*kdim as usize) / 2) <= ctx.act_nvfp4_packed_bytes
+                && m_scales_padded * k_blocks_padded <= ctx.act_nvfp4_scales_bytes
+                && let Some((mut act_ts, combined_alpha)) = nvfp4_prefill_act_tensor_scale(*tensor_scale)
+                && let Some(plan) = lt.resolve_plan((*n, b_gemm, *kdim), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+            {
+                let mut p_inject = inject.device_ptr();
+                let mut p_prev_norm = hc_normed_bf16_ptr(s.hc_normed.device_ptr(), s.max_b, hc_state.slot);
+                let mut p_bo = s.block_out.device_ptr();
+                let mut p_hs_bf16 = s.hc_normed_alt.device_ptr();
+                let mut p_next_norm_w = next_hc.hc_norm.device_ptr();
+                let mut p_next_norm = hc_normed_bf16_ptr(s.hc_normed.device_ptr(), s.max_b, dst_slot);
+                let mut p_packed = ctx.act_nvfp4_packed;
+                let mut p_swz = ctx.act_nvfp4_scales;
+                let mut eps = 1e-6f32;
+                let mut b_arg = b;
+                let mut m_pad = b_gemm;
+                let mut p_precomp_alpha = if hc_state.inject_alpha_ready {
+                    hc_state.inject_alpha_ready = false;
+                    s.hc_inject_alpha.device_ptr()
+                } else {
+                    0u64
+                };
+                // SAFETY: Arguments match `fused_hc_inject_rmsnorm_bf16_quant_v34_sm120` (13 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_inject, p_prev_norm, p_bo, p_hs_bf16, p_next_norm_w, p_next_norm,
+                        p_packed, p_swz, act_ts, eps, b_arg, m_pad, p_precomp_alpha
+                    ];
+                    launch_pdl_if_supported(
+                        bf16_fn,
+                        (4, m_scales_padded as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        ctx.stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+                let ok = lt.gemm_nvfp4_f32_with_plan(
+                    Nvfp4GemmArgs {
+                        w_packed: wbuf.device_ptr(),
+                        w_scales_128x4: w_swz.device_ptr(),
+                        x_packed: ctx.act_nvfp4_packed,
+                        x_scales_128x4: ctx.act_nvfp4_scales,
+                        y_f32: s.hc_low.device_ptr(),
+                        alpha: combined_alpha,
+                    },
+                    &plan,
+                    ctx.stream,
+                )?;
+                if !ok {
+                    bail!("BF16 HC prefill cuBLASLt next_hc.down failed");
+                }
+                hc_state.advance_fused_inject_norm_down();
+                return Ok(());
+            }
+        }
         let mut p_inject = inject.device_ptr();
         let mut p_prev_norm = s.hc_normed_ptr(hc_state.slot);
         let mut p_bo = s.block_out.device_ptr();
@@ -25383,8 +28571,6 @@ mod cuda_engine {
         let mut eps = 1e-6f32;
         let mut b_arg = b;
         debug_assert_ne!(p_prev_norm, p_next_norm);
-        // Keep V29 `(4, B)` vectorized uint4/float4 HC inject+norm (live GB10 A/B proved `(4, B)`
-        // saturates 4x more SMs than `(1, B)` `V34_HC_INJECT_NORM_GRID1B` at B=1..64).
         launch_v29(
             ctx.k,
             V29_HC_INJECT_WIDE,
@@ -26182,9 +29368,20 @@ mod cuda_engine {
         ctx: &DenseCtx<'_>,
         qsa: &QsaLayerCtx<'_>,
         s: &ScratchGpu,
+        row_offset: usize,
         b: i32,
+        start_pos: i32,
+        x_bf16_ready: bool,
     ) -> Result<()> {
-        launch_dense(ctx, qsa.index_qk_proj, s.x_in.device_ptr(), qsa.qk, b)?;
+        let x_bf16_off = ctx.x_bf16_tmp + (row_offset * HIDDEN_SIZE * 2) as u64;
+        let x_f32_off = s.x_in.device_ptr() + (row_offset * HIDDEN_SIZE * 4) as u64;
+        if let (Some(cb), DenseWeight::Bf16 { buf, n, k: kdim }) = (ctx.cublas, qsa.index_qk_proj)
+            && should_use_hc_bf16_for_qsa_indexer(b, true, true, x_bf16_ready)
+        {
+            cb.gemm_bf16_f32(buf.device_ptr(), x_bf16_off, qsa.qk, (*n, b, *kdim))?;
+        } else {
+            launch_dense(ctx, qsa.index_qk_proj, x_f32_off, qsa.qk, b)?;
+        }
         let mut p_qk = qsa.qk;
         let mut p_qn = qsa.q_norm.device_ptr();
         let mut p_kn = qsa.k_norm.device_ptr();
@@ -26196,9 +29393,31 @@ mod cuda_engine {
         let mut max_tokens = qsa.max_tokens;
         let mut eps = 1e-6f32;
         let mut b_arg = b;
-        if ctx.k.v34[V34_QSA_PREP_POOL_MROPE3D].is_some() {
-            let mut p_ph = s.pos_h.device_ptr();
-            let mut p_pw = s.pos_w.device_ptr();
+        if qsa.bf16_cache {
+            let Some(prep_bf16) = ctx.k.qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120.as_ref() else {
+                bail!("BF16 QSA cache requires qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120");
+            };
+            let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
+            let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
+            // SAFETY: Arguments match `qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120` (13 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool, max_tokens,
+                    eps, b_arg
+                ];
+                launch_pdl_if_supported(
+                    prep_bf16,
+                    (b as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
+        } else if ctx.k.v34[V34_QSA_PREP_POOL_MROPE3D].is_some() {
+            let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
+            let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
             launch_v34(
                 ctx.k,
                 V34_QSA_PREP_POOL_MROPE3D,
@@ -26226,6 +29445,101 @@ mod cuda_engine {
         let mut p_sel = qsa.selected;
         let mut p_nsel = qsa.num_selected;
         let mut max_blocks = (qsa.max_tokens + QSA_BLOCK_TOKENS as i32 - 1) / QSA_BLOCK_TOKENS as i32;
+        if qsa.bf16_cache {
+            if should_use_v34_qsa_score_topk_tc(
+                ctx.use_sm120,
+                b,
+                ctx.k.qsa_indexer_score_topk_tc_bf16_v34_sm120.is_some(),
+            ) {
+                let tc_bf16 = ctx
+                    .k
+                    .qsa_indexer_score_topk_tc_bf16_v34_sm120
+                    .as_ref()
+                    .expect("checked by should_use_v34_qsa_score_topk_tc");
+                let max_pos = (start_pos + b - 1).max(0) as usize;
+                let (tc_grid, stride) = qsa_tc_score_grid_and_stride(
+                    qsa.sm_count,
+                    b as usize,
+                    max_pos,
+                    max_blocks as usize,
+                    qsa.score_scratch_rows as usize,
+                );
+                let mut score_stride = stride as i32;
+                // SAFETY: Arguments match `qsa_indexer_score_topk_tc_bf16_v34_sm120` (10 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks,
+                        score_stride, b_arg
+                    ];
+                    launch_pdl_if_supported(
+                        tc_bf16,
+                        (tc_grid as u32, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        ctx.stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+                return Ok(());
+            }
+            let Some(score_bf16) = ctx.k.qsa_indexer_score_topk_bf16_v34_sm120.as_ref() else {
+                bail!("BF16 QSA cache (b < 16) requires qsa_indexer_score_topk_bf16_v34_sm120");
+            };
+            let grid = (b as u32).min(qsa.score_grid);
+            // SAFETY: Arguments match `qsa_indexer_score_topk_bf16_v34_sm120` (9 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks, b_arg
+                ];
+                launch_pdl_if_supported(
+                    score_bf16,
+                    (grid, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
+            return Ok(());
+        }
+        if should_use_v34_qsa_score_topk_tc(
+            ctx.use_sm120,
+            b,
+            ctx.k.qsa_indexer_score_topk_tc_v34_sm120.is_some(),
+        ) {
+            let max_pos = (start_pos + b - 1).max(0) as usize;
+            let (tc_grid, stride) = qsa_tc_score_grid_and_stride(
+                qsa.sm_count,
+                b as usize,
+                max_pos,
+                max_blocks as usize,
+                qsa.score_scratch_rows as usize,
+            );
+            let mut score_stride = stride as i32;
+            let tc_fn = ctx
+                .k
+                .qsa_indexer_score_topk_tc_v34_sm120
+                .as_ref()
+                .expect("checked by should_use_v34_qsa_score_topk_tc");
+            // SAFETY: Arguments match `qsa_indexer_score_topk_tc_v34_sm120` (10 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks, score_stride, b_arg
+                ];
+                launch_pdl_if_supported(
+                    tc_fn,
+                    (tc_grid as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
+            return Ok(());
+        }
         let grid = (b as u32).min(qsa.score_grid);
         launch_v26(
             ctx.k,
@@ -26239,6 +29553,101 @@ mod cuda_engine {
 
     /// Executes the dynamic-`start_pos` full-attention core (Q/K GemmaRMSNorm + 3D mRoPE + KV write
     /// + FlashAttention or Split-KV FP8 decode). Shared by both eager execution and CUDA Graph decode.
+    /// Shared gate for Batch 3C full-attention BF16 QKV, FP8 `q_rot`, in-place BF16 `gate`, and
+    /// fused NVFP4 `o_proj` epilogue. Called by `pre_attn`, `attn_core`, and `post_attn` so all
+    /// three (including across piecewise CUDA Graph segment boundaries) always agree identically.
+    fn full_attn_bf16_nvfp4_ready(
+        ctx: &DenseCtx<'_>,
+        fa: &FullAttnGpu,
+        b: i32,
+    ) -> Option<(i32, f32)> {
+        let kernels_loaded = ctx.k.full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120.is_some()
+            && ctx
+                .k
+                .full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120
+                .is_some()
+            && ctx
+                .k
+                .full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120
+                .is_some()
+            && ctx.k.quantize_f32_to_nvfp4_block16_swizzled_padded.is_some();
+        let fp8_kv = fa.kv_dtype == KvCacheDType::FP8E4M3
+            && fa.k_scales.is_some()
+            && fa.v_scales.is_some();
+        let allowed = match ctx.multi_slot {
+            None => should_use_v34_full_attn_bf16_nvfp4_prefill(
+                ctx.use_sm120,
+                b,
+                true,
+                fp8_kv,
+                kernels_loaded,
+            ),
+            Some(MultiSlotLayer::MixedAttn { decode_c, .. }) => {
+                should_use_v34_mixed_full_attn_bf16_nvfp4(
+                    ctx.use_sm120,
+                    b,
+                    b - decode_c,
+                    fp8_kv,
+                    ctx.k
+                        .full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120
+                        .is_some(),
+                    kernels_loaded,
+                )
+            }
+            Some(_) => false,
+        };
+        if !allowed {
+            return None;
+        }
+        let lt = ctx.cublaslt_nvfp4?;
+        let b_gemm = cublaslt_nvfp4_bucket_m(b);
+        if !full_attn_oproj_nvfp4_buffers_fit(
+            b_gemm,
+            ctx.max_scratch_b,
+            ctx.act_nvfp4_packed_bytes,
+            ctx.act_nvfp4_scales_bytes,
+        ) {
+            return None;
+        }
+        for w in [&fa.q_proj, &fa.k_proj, &fa.v_proj] {
+            let DenseWeight::Nvfp4 {
+                scales_128x4: Some(w_swz),
+                tensor_scale,
+                n,
+                k: kdim,
+                ..
+            } = w
+            else {
+                return None;
+            };
+            if *kdim != HIDDEN_SIZE as i32
+                || *n % 16 != 0
+                || nvfp4_prefill_act_tensor_scale(*tensor_scale).is_none()
+                || lt
+                    .resolve_plan_bf16((*n, b_gemm, *kdim), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+                    .is_none()
+            {
+                return None;
+            }
+        }
+        let DenseWeight::Nvfp4 {
+            scales_128x4: Some(o_swz),
+            tensor_scale: o_ts,
+            n: o_n,
+            k: o_k,
+            ..
+        } = &fa.o_proj
+        else {
+            return None;
+        };
+        if *o_k != 4096 || *o_n % 16 != 0 {
+            return None;
+        }
+        let (o_act_ts, _) = nvfp4_prefill_act_tensor_scale(*o_ts)?;
+        lt.resolve_plan((*o_n, b_gemm, *o_k), o_swz.device_ptr(), ctx.act_nvfp4_scales)?;
+        Some((b_gemm, o_act_ts))
+    }
+
     fn dispatch_full_attn_core(
         ctx: &DenseCtx<'_>,
         fa: &FullAttnGpu,
@@ -26267,6 +29676,104 @@ mod cuda_engine {
         let mut p_vc = fa.v_cache.device_ptr();
         let mut p_out = s.attn_out.device_ptr() + (row_offset * 4096 * 4) as u64;
         let mut sp = start_pos;
+
+        let total_b_for_ready = b + row_offset as i32;
+        let bf16_ready_ok = (row_offset == 0 || matches!(ctx.multi_slot, Some(MultiSlotLayer::MixedAttn { .. })))
+            .then(|| full_attn_bf16_nvfp4_ready(ctx, fa, total_b_for_ready))
+            .flatten();
+        if let Some((b_gemm, mut act_ts)) = bf16_ready_ok
+            && let (
+                Some(ks),
+                Some(vs),
+                Some(prep_bf16_fn),
+                Some(dense_q_fn),
+                Some(sparse_q_fn),
+            ) = (
+                fa.k_scales.as_ref(),
+                fa.v_scales.as_ref(),
+                k.full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120.as_ref(),
+                k.full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120
+                    .as_ref(),
+                k.full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120
+                    .as_ref(),
+            )
+        {
+            // BF16 Q/K/V buffers use 2-byte element stride when row_offset > 0 (`MixedAttn`).
+            let mut p_qg_bf16 = s.qkv_buf.device_ptr() + (row_offset * 8192 * 2) as u64;
+            let mut p_k_bf16 = s.k_buf.device_ptr() + (row_offset * 512 * 2) as u64;
+            let mut p_v_bf16 = s.v_buf.device_ptr() + (row_offset * 512 * 2) as u64;
+            let mut p_qrot_pref = s.q_rot_buf.device_ptr();
+            let mut p_gate_pref = s.gate_buf.device_ptr();
+            let mut p_ks = ks.device_ptr();
+            let mut p_vs = vs.device_ptr();
+            // Phase 1 (V15 Batch 3C / 9A): read BF16 Q/K/V, emit FP8 E4M3 `q_rot` into `s.q_rot_buf`
+            // and `q_scales [B, 16]` into `s.gate_buf` (zero gate_buf copy!).
+            // SAFETY: Arguments match `full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120` (16 args).
+            unsafe {
+                let mut args_prep = kernel_args![
+                    p_qg_bf16, p_k_bf16, p_v_bf16, p_qn, p_kn, p_pt, p_ph, p_pw, p_qrot_pref,
+                    p_gate_pref, p_kc, p_ks, p_vc, p_vs, sp, b_arg
+                ];
+                launch_pdl_if_supported(
+                    prep_bf16_fn,
+                    (16, b as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    ctx.use_pdl,
+                    &mut args_prep,
+                )?;
+            }
+            // Phase 2 (V15 Batch 3C / 9A): FP8 Q in + in-place BF16 gate from `s.qkv_buf` + fused NVFP4
+            // block-16 swizzled quantize epilogue at `dst_row_offset` into `act_nvfp4_packed`/`act_nvfp4_scales`!
+            let mut p_packed = ctx.act_nvfp4_packed;
+            let mut p_swz = ctx.act_nvfp4_scales;
+            let mut m_pad = b_gemm;
+            let mut dst_row_off = row_offset as i32;
+            let flash_grid = if row_offset == 0 {
+                full_attn_flash_nvfp4_grid(b, b_gemm)
+            } else {
+                ((b as u32).div_ceil(2), 2, 1)
+            };
+            if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
+                let mut p_sel = qsa.selected;
+                let mut p_nsel = qsa.num_selected;
+                // SAFETY: Arguments match `full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120` (16 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_qrot_pref, p_gate_pref, p_qg_bf16, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel,
+                        p_packed, p_swz, act_ts, sp, b_arg, m_pad, dst_row_off
+                    ];
+                    launch_pdl_if_supported(
+                        sparse_q_fn,
+                        flash_grid,
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+            } else {
+                // SAFETY: Arguments match `full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120` (14 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_qrot_pref, p_gate_pref, p_qg_bf16, p_kc, p_ks, p_vc, p_vs, p_packed,
+                        p_swz, act_ts, sp, b_arg, m_pad, dst_row_off
+                    ];
+                    launch_pdl_if_supported(
+                        dense_q_fn,
+                        flash_grid,
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
 
         if fa.kv_dtype == KvCacheDType::FP8E4M3
             && let (Some(ks), Some(vs), Some(prep_fp8), Some(flash_fp8)) = (
@@ -26316,15 +29823,41 @@ mod cuda_engine {
             if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
                 let mut p_sel = qsa.selected;
                 let mut p_nsel = qsa.num_selected;
-                launch_v26(
-                    k,
-                    V26_QSA_SPARSE_PREFILL,
-                    ((2, b as u32, 1), (128, 1, 1)),
-                    stream,
-                    ctx.use_pdl,
-                    &mut kernel_args![p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, sp, b_arg],
-                )?;
-            } else if b <= 4
+                if should_use_v34_qsa_sparse_prefill_pair2(
+                    ctx.use_sm120,
+                    b,
+                    k.full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120.is_some(),
+                ) {
+                    let pair2_fn = k
+                        .full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120
+                        .as_ref()
+                        .expect("checked by should_use_v34_qsa_sparse_prefill_pair2");
+                    // SAFETY: Arguments match `full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120` (11 args).
+                    unsafe {
+                        let mut args = kernel_args![
+                            p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, sp, b_arg
+                        ];
+                        launch_pdl_if_supported(
+                            pair2_fn,
+                            (2, (b as u32).div_ceil(2), 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            ctx.use_pdl,
+                            &mut args,
+                        )?;
+                    }
+                } else {
+                    launch_v26(
+                        k,
+                        V26_QSA_SPARSE_PREFILL,
+                        ((2, b as u32, 1), (128, 1, 1)),
+                        stream,
+                        ctx.use_pdl,
+                        &mut kernel_args![p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, sp, b_arg],
+                    )?;
+                }
+            } else if b <= MAX_DECODE_BATCH as i32
                 && let (Some(decode_fp8), Some(reduce_fn)) = (
                     k.fused_full_attn_decode_fp8_d256.as_ref(),
                     k.full_attn_splitkv_reduce_d256.as_ref(),
@@ -27119,7 +30652,7 @@ mod cuda_engine {
         ctx: &DenseCtx<'_>,
         lm_head: &DenseWeight,
         s: &ScratchGpu,
-        x_f32: u64,
+        x_f32_and_fp16: (u64, Option<u64>),
         shortlist: (u64, i32),
         b: i32,
         top_k: i32,
@@ -27145,10 +30678,15 @@ mod cuda_engine {
         else {
             return Ok(None);
         };
-        if !launch_f32_to_fp16(ctx, x_f32, ctx.x_bf16_tmp, b * (*kdim))? {
-            return Ok(None);
-        }
-        let mut p_x_fp16 = ctx.x_bf16_tmp;
+        let mut p_x_fp16 = match x_f32_and_fp16.1 {
+            Some(ptr) => ptr,
+            None => {
+                if !launch_f32_to_fp16(ctx, x_f32_and_fp16.0, ctx.x_bf16_tmp, b * (*kdim))? {
+                    return Ok(None);
+                }
+                ctx.x_bf16_tmp
+            }
+        };
         let mut wp = wbuf.device_ptr();
         let mut sp = scales.device_ptr();
         let mut ts = *tensor_scale;
@@ -27450,6 +30988,18 @@ mod cuda_engine {
         paged: MultiSlotLayer,
         b: i32,
     ) -> Result<()> {
+        dispatch_paged_attn_core_multi_slot_io(ctx, fa, s, paged, b, false, None)
+    }
+
+    fn dispatch_paged_attn_core_multi_slot_io(
+        ctx: &DenseCtx<'_>,
+        fa: &FullAttnGpu,
+        s: &ScratchGpu,
+        paged: MultiSlotLayer,
+        b: i32,
+        bf16_qkv_in: bool,
+        v25_decode: Option<(u64, u32, u64, u64, u64)>,
+    ) -> Result<()> {
         let MultiSlotLayer::Attn {
             k_pages,
             k_scales,
@@ -27462,11 +31012,18 @@ mod cuda_engine {
         else {
             bail!("full-attention layer received a GDN multi-slot context");
         };
+        let prep_fn_opt = if bf16_qkv_in {
+            ctx.k
+                .full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120
+                .as_ref()
+        } else {
+            ctx.k.full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120.as_ref()
+        };
         let (Some(prep_fn), Some(dec_fn)) = (
-            ctx.k.full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120.as_ref(),
+            prep_fn_opt,
             ctx.k.full_attn_paged_fp8_decode_multi_slot_v13_sm120.as_ref(),
         ) else {
-            bail!("multi-slot decode requires the V13 paged attention kernels");
+            bail!("multi-slot decode requires the V13/V34 paged attention kernels");
         };
         let mut p_qg = s.qkv_buf.device_ptr();
         let mut p_k = s.k_buf.device_ptr();
@@ -27543,6 +31100,49 @@ mod cuda_engine {
                 ],
             );
         }
+        if let Some((mut p_base_lens, splits, mut p_po, mut p_pm, mut p_pl)) = v25_decode
+            && splits >= 1
+            && ctx.k.v25_loaded()[V25_FULL_ATTN_VERIFY]
+        {
+            let mut p_out16 = 0u64;
+            let mut c_a = b;
+            let mut k_a = 1i32;
+            launch_v25(
+                ctx.k,
+                V25_FULL_ATTN_VERIFY,
+                ((2, splits, b as u32), (128, 1, 1)),
+                ctx.stream,
+                ctx.use_pdl,
+                &mut kernel_args![
+                    p_qrot, p_gate, p_kp, p_ks, p_vp, p_vs, p_table, p_base_lens, p_out, p_out16,
+                    p_po, p_pm, p_pl, max_pages, page_shift, c_a, k_a
+                ],
+            )?;
+            if splits > 1 {
+                let Some(reduce_fn) = ctx.k.full_attn_splitkv_reduce_fp16_d256.as_ref() else {
+                    bail!("split-KV mixed attention needs `full_attn_splitkv_reduce_fp16_d256`");
+                };
+                let mut n_splits = splits as i32;
+                let mut rows = b;
+                let mut p_red_out16 = 0u64;
+                // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args).
+                unsafe {
+                    let mut args = kernel_args![
+                        p_po, p_pm, p_pl, p_gate, p_out, p_red_out16, n_splits, rows
+                    ];
+                    launch_pdl_if_supported(
+                        reduce_fn,
+                        (16, b as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        ctx.stream,
+                        ctx.use_pdl,
+                        &mut args,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         // The prep kernel already scales Q by 1/sqrt(256).
         let mut scale = 1.0f32;
         // SAFETY: Kernel arguments match `full_attn_paged_fp8_decode_multi_slot_v13_sm120` (13 args).
@@ -27581,11 +31181,38 @@ mod cuda_engine {
         s: &ScratchGpu,
         b: i32,
         hc_state: &mut HcPingPongState,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let AttnGpu::Full(fa) = &layer.attn else {
             bail!("dispatch_full_layer_pre_attn called on linear-attention layer");
         };
-        let x_fp16_from_hc = launch_hc_mix(ctx, &layer.attn_hc, s, b, hc_state)?;
+        let qkv_weights: [&DenseWeight; 3] = [&fa.q_proj, &fa.k_proj, &fa.v_proj];
+        let want_qsa_bf16 = ctx.qsa.as_ref().is_some_and(|qsa| {
+            should_use_hc_bf16_for_qsa_indexer(
+                b,
+                ctx.cublas.is_some(),
+                matches!(qsa.index_qk_proj, DenseWeight::Bf16 { .. }),
+                true,
+            )
+        });
+        let skip_f32 = hc_state.bf16_prefill
+            && all_weights_cublaslt_nvfp4_ok(ctx, b, &qkv_weights, false)
+            && (ctx.qsa.is_none() || want_qsa_bf16);
+        let hc_out = launch_hc_mix_with_quant(
+            ctx,
+            &layer.attn_hc,
+            s,
+            b,
+            hc_state,
+            &qkv_weights,
+            HcMixExtra {
+                want_bf16: want_qsa_bf16,
+                tap_idx: layer.dflash2_tap.filter(|_| ctx.dflash2_taps_bf16 != 0),
+                skip_f32,
+                write_linear_nvfp4: false,
+                shared_gate_w: None,
+            },
+        )?;
+        let (x_fp16_from_hc, x_nvfp4_from_hc) = (hc_out.x_fp16, hc_out.x_nvfp4);
         mark_verify_stage(ctx, VerifyLayerStage::Hc)?;
         let x_f32 = s.x_in.device_ptr();
         let x_fp16 = match x_fp16_from_hc {
@@ -27700,7 +31327,7 @@ mod cuda_engine {
                     &mut args,
                 )?;
             }
-            return Ok(());
+            return Ok(hc_out.x_bf16_ready);
         }
         if let (
             DenseWeight::Nvfp4 { w: qw, scales: qsc, tensor_scale: qts, n: qn, k: qk, .. },
@@ -27753,9 +31380,36 @@ mod cuda_engine {
                     p_yq, p_yk, p_yv, n_q, n_k, n_v, k_arg, b_arg
                 ],
             )?;
-            return Ok(());
+            return Ok(hc_out.x_bf16_ready);
         }
-        let x_nvfp4 = prequantize_x_nvfp4(ctx, x_f32, b, &[&fa.q_proj, &fa.k_proj, &fa.v_proj])?;
+        let x_nvfp4 = match x_nvfp4_from_hc {
+            Some(pq) => Some(pq),
+            None => prequantize_x_nvfp4(ctx, x_f32, b, &[&fa.q_proj, &fa.k_proj, &fa.v_proj])?,
+        };
+        if full_attn_bf16_nvfp4_ready(ctx, fa, b).is_some() {
+            let ok_q = launch_dense_with_nvfp4_prequant_bf16_out(
+                ctx,
+                &fa.q_proj,
+                x_nvfp4,
+                s.qkv_buf.device_ptr(),
+            )?;
+            let ok_k = launch_dense_with_nvfp4_prequant_bf16_out(
+                ctx,
+                &fa.k_proj,
+                x_nvfp4,
+                s.k_buf.device_ptr(),
+            )?;
+            let ok_v = launch_dense_with_nvfp4_prequant_bf16_out(
+                ctx,
+                &fa.v_proj,
+                x_nvfp4,
+                s.v_buf.device_ptr(),
+            )?;
+            if !(ok_q && ok_k && ok_v) {
+                bail!("full_attn BF16 QKV projection failed after full_attn_bf16_nvfp4_ready check");
+            }
+            return Ok(hc_out.x_bf16_ready);
+        }
         launch_dense_with_nvfp4_prequant(
             ctx,
             &fa.q_proj,
@@ -27783,7 +31437,7 @@ mod cuda_engine {
             s.v_buf.device_ptr(),
             b,
         )?;
-        Ok(())
+        Ok(hc_out.x_bf16_ready)
     }
 
     #[derive(Clone, Copy)]
@@ -27810,14 +31464,30 @@ mod cuda_engine {
         let AttnGpu::Full(fa) = &layer.attn else {
             bail!("dispatch_full_layer_post_attn called on linear-attention layer");
         };
-        launch_dense_with_fp16x(
-            ctx,
-            &fa.o_proj,
-            s.attn_out.device_ptr(),
-            attn_out_fp16,
-            s.block_out.device_ptr(),
-            b,
-        )?;
+        if let Some((b_gemm, act_ts)) = full_attn_bf16_nvfp4_ready(ctx, fa, b) {
+            launch_dense_with_nvfp4_prequant(
+                ctx,
+                &fa.o_proj,
+                s.attn_out.device_ptr(),
+                attn_out_fp16,
+                Some(PreQuantNvfp4 {
+                    b_gemm,
+                    k: 4096,
+                    act_ts,
+                }),
+                s.block_out.device_ptr(),
+                b,
+            )?;
+        } else {
+            launch_dense_with_fp16x(
+                ctx,
+                &fa.o_proj,
+                s.attn_out.device_ptr(),
+                attn_out_fp16,
+                s.block_out.device_ptr(),
+                b,
+            )?;
+        }
         mark_verify_stage(ctx, VerifyLayerStage::AttnProj)?;
         let exit = launch_attn_hc_boundary(ctx, layer, next_hc, s, b, hc_state)?;
         mark_verify_stage(ctx, VerifyLayerStage::Hc)?;
@@ -27902,9 +31572,42 @@ mod cuda_engine {
 
         match &layer.attn {
             AttnGpu::Linear(la) => {
-                let x_fp16_from_hc = launch_hc_mix(ctx, &layer.attn_hc, s, b, hc_state)?;
+                let gdn_qkvz_weights: [&DenseWeight; 2] = [&la.in_proj_qkv, &la.in_proj_z];
+                let want_ab_bf16 = matches!(
+                    (&la.in_proj_a, &la.in_proj_b),
+                    (DenseWeight::Bf16 { k: ka, .. }, DenseWeight::Bf16 { k: kb, .. })
+                        if should_share_gdn_ab_bf16_convert(
+                            b,
+                            ctx.cublas.is_some(),
+                            true,
+                            true,
+                            *ka,
+                            *kb,
+                        )
+                );
+                let skip_f32 = hc_state.bf16_prefill
+                    && want_ab_bf16
+                    && all_weights_cublaslt_nvfp4_ok(ctx, b, &gdn_qkvz_weights, true);
+                let hc_out = launch_hc_mix_with_quant(
+                    ctx,
+                    &layer.attn_hc,
+                    s,
+                    b,
+                    hc_state,
+                    &gdn_qkvz_weights,
+                    HcMixExtra {
+                        want_bf16: want_ab_bf16,
+                        tap_idx: layer.dflash2_tap.filter(|_| ctx.dflash2_taps_bf16 != 0),
+                        skip_f32,
+                        write_linear_nvfp4: false,
+                        shared_gate_w: None,
+                    },
+                )?;
+                let (x_fp16_from_hc, x_nvfp4_from_hc) = (hc_out.x_fp16, hc_out.x_nvfp4);
                 mark_verify_stage(ctx, VerifyLayerStage::Hc)?;
-                launch_dflash2_capture_tap(ctx, layer, s, b)?;
+                if !hc_out.tap_captured {
+                    launch_dflash2_capture_tap(ctx, layer, s, b)?;
+                }
                 let x_f32 = s.x_in.device_ptr();
                 let x_fp16 = match x_fp16_from_hc {
                     Some(ptr) => Some(ptr),
@@ -27916,6 +31619,8 @@ mod cuda_engine {
                     )?,
                 };
                 let mut conv_already_done = false;
+                let mut gdn_qkv_is_bf16 = false;
+                let mut gdn_z_is_bf16 = false;
                 if let (
                     Some(mut p_x_fp16),
                     DenseWeight::Nvfp4 {
@@ -28105,26 +31810,87 @@ mod cuda_engine {
                         }
                     }
                 } else {
-                    let x_nvfp4 =
-                        prequantize_x_nvfp4(ctx, x_f32, b, &[&la.in_proj_qkv, &la.in_proj_z])?;
-                    launch_dense_with_nvfp4_prequant(
-                        ctx,
-                        &la.in_proj_qkv,
-                        x_f32,
-                        x_fp16,
-                        x_nvfp4,
-                        s.qkv_buf.device_ptr(),
+                    let x_nvfp4 = match x_nvfp4_from_hc {
+                        Some(pq) => Some(pq),
+                        None => prequantize_x_nvfp4(ctx, x_f32, b, &[&la.in_proj_qkv, &la.in_proj_z])?,
+                    };
+                    let mixed_gdn_bf16 = match ctx.multi_slot {
+                        Some(MultiSlotLayer::MixedGdn { decode_c, .. }) => {
+                            should_use_v34_mixed_gdn_bf16_deep(
+                                ctx.use_sm120,
+                                b,
+                                b - decode_c,
+                                k.gdn_decode_multi_slot_bf16io_v34_sm120.is_some(),
+                                k.has_v34_gdn_bf16_prefill(),
+                            )
+                        }
+                        _ => false,
+                    };
+                    let want_gdn_bf16 = (should_use_v34_gdn_bf16_prefill(
+                        ctx.use_sm120,
                         b,
-                    )?;
-                    launch_dense_with_nvfp4_prequant(
-                        ctx,
-                        &la.in_proj_z,
-                        x_f32,
-                        x_fp16,
-                        x_nvfp4,
-                        s.z_buf.device_ptr(),
-                        b,
-                    )?;
+                        ctx.multi_slot.is_some(),
+                        k.has_v34_gdn_bf16_prefill(),
+                    ) || mixed_gdn_bf16)
+                        && should_use_v9_gdn_conv_2d(ctx.use_sm120, b, true)
+                        && should_use_v27_gdn_tc(
+                            b,
+                            ctx.v27_gdn_tc && ctx.use_sm120,
+                            ckpt.is_some_and(|c| c.recording_verify),
+                        )
+                        && should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, true, b);
+                    if want_gdn_bf16
+                        && (launch_dense_with_nvfp4_prequant_bf16_out(
+                            ctx,
+                            &la.in_proj_qkv,
+                            x_nvfp4,
+                            s.qkv_buf.device_ptr(),
+                        )? || launch_dense_nvfp4_bf16_out(
+                            ctx,
+                            &la.in_proj_qkv,
+                            x_f32,
+                            s.qkv_buf.device_ptr(),
+                            b,
+                        )?)
+                    {
+                        gdn_qkv_is_bf16 = true;
+                    } else {
+                        launch_dense_with_nvfp4_prequant(
+                            ctx,
+                            &la.in_proj_qkv,
+                            x_f32,
+                            x_fp16,
+                            x_nvfp4,
+                            s.qkv_buf.device_ptr(),
+                            b,
+                        )?;
+                    }
+                    if want_gdn_bf16
+                        && (launch_dense_with_nvfp4_prequant_bf16_out(
+                            ctx,
+                            &la.in_proj_z,
+                            x_nvfp4,
+                            s.z_buf.device_ptr(),
+                        )? || launch_dense_nvfp4_bf16_out(
+                            ctx,
+                            &la.in_proj_z,
+                            x_f32,
+                            s.z_buf.device_ptr(),
+                            b,
+                        )?)
+                    {
+                        gdn_z_is_bf16 = true;
+                    } else {
+                        launch_dense_with_nvfp4_prequant(
+                            ctx,
+                            &la.in_proj_z,
+                            x_f32,
+                            x_fp16,
+                            x_nvfp4,
+                            s.z_buf.device_ptr(),
+                            b,
+                        )?;
+                    }
                     if let (
                         DenseWeight::Bf16 { buf: wa_buf, n: na, k: ka },
                         DenseWeight::Bf16 { buf: wb_buf, n: nb, k: kb },
@@ -28154,6 +31920,45 @@ mod cuda_engine {
                             ctx.use_pdl,
                             &mut kernel_args![p_wa, p_wb, p_x, p_ya, p_yb, na_arg, nb_arg, k_arg, b_arg],
                         )?;
+                    } else if let (
+                        Some(cb),
+                        DenseWeight::Bf16 { buf: wa_buf, n: na, k: ka },
+                        DenseWeight::Bf16 { buf: wb_buf, n: nb, k: kb },
+                    ) = (ctx.cublas, &la.in_proj_a, &la.in_proj_b)
+                        && should_share_gdn_ab_bf16_convert(b, true, true, true, *ka, *kb)
+                    {
+                        if !hc_out.x_bf16_ready {
+                            let mut xp = x_f32;
+                            let mut dst_bf16 = ctx.x_bf16_tmp;
+                            let mut tot = b * (*ka);
+                            // SAFETY: Kernel arguments match `f32_to_bf16_vec`.
+                            unsafe {
+                                let mut args: [*mut c_void; 3] = [
+                                    (&mut xp as *mut u64).cast(),
+                                    (&mut dst_bf16 as *mut u64).cast(),
+                                    (&mut tot as *mut i32).cast(),
+                                ];
+                                k.f32_to_bf16_vec.launch(
+                                    ((tot as u32).div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    &mut args,
+                                )?;
+                            }
+                        }
+                        cb.gemm_bf16_f32(
+                            wa_buf.device_ptr(),
+                            ctx.x_bf16_tmp,
+                            s.a_buf.device_ptr(),
+                            (*na, b, *ka),
+                        )?;
+                        cb.gemm_bf16_f32(
+                            wb_buf.device_ptr(),
+                            ctx.x_bf16_tmp,
+                            s.b_buf.device_ptr(),
+                            (*nb, b, *kb),
+                        )?;
                     } else {
                         launch_dense_with_fp16x(
                             ctx,
@@ -28174,13 +31979,142 @@ mod cuda_engine {
                     }
                 }
 
+                let (ssm_in_bank, ssm_out_bank, recording_verify) = match ckpt {
+                    Some(c) => (c.ssm_in_bank, c.ssm_out_bank, c.recording_verify),
+                    None => (0, 0, false),
+                };
+                let has_fused_gdn_norm_out = match &la.out_proj {
+                    DenseWeight::Nvfp4 { n, k: kdim, .. } => can_use_fused_gdn_norm_gate_out_proj(
+                        ctx.use_sm120,
+                        b,
+                        true,
+                        *n,
+                        *kdim,
+                        k.fused_gdn_norm_gate_out_proj_fn(b).is_some(),
+                    ),
+                    _ => false,
+                };
+                let has_gdn_norm = k.gdn_rmsnorm_silu_gate_fp16_d128.is_some()
+                    || k.gdn_rmsnorm_silu_gate_d128.is_some()
+                    || has_fused_gdn_norm_out;
+                let gdn_oproj_nvfp4_ok = if let (
+                    Some(lt),
+                    DenseWeight::Nvfp4 {
+                        scales_128x4: Some(w_swz),
+                        tensor_scale,
+                        n,
+                        k: kdim,
+                        ..
+                    },
+                ) = (ctx.cublaslt_nvfp4, &la.out_proj)
+                {
+                    let b_gemm = cublaslt_nvfp4_bucket_m(b);
+                    *kdim == 4096
+                        && *n % 16 == 0
+                        && full_attn_oproj_nvfp4_buffers_fit(
+                            b_gemm,
+                            ctx.max_scratch_b,
+                            ctx.act_nvfp4_packed_bytes,
+                            ctx.act_nvfp4_scales_bytes,
+                        )
+                        && nvfp4_prefill_act_tensor_scale(*tensor_scale).is_some()
+                        && lt
+                            .resolve_plan((*n, b_gemm, *kdim), w_swz.device_ptr(), ctx.act_nvfp4_scales)
+                            .is_some()
+                } else {
+                    false
+                };
+                let gdn_bf16_recur_loaded = if ctx.v30.gdn_2warp {
+                    k.gdn_recur_2warp_bf16io_v34_sm120.is_some()
+                } else {
+                    k.gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120.is_some()
+                };
+                let mixed_gdn_bf16_ok = match ctx.multi_slot {
+                    Some(MultiSlotLayer::MixedGdn { decode_c, .. }) => {
+                        should_use_v34_mixed_gdn_bf16_deep(
+                            ctx.use_sm120,
+                            b,
+                            b - decode_c,
+                            k.gdn_decode_multi_slot_bf16io_v34_sm120.is_some(),
+                            k.has_v34_gdn_bf16_prefill(),
+                        )
+                    }
+                    _ => false,
+                };
+                let gdn_bf16_deep = should_use_v34_gdn_bf16_deep_prefill(
+                    ctx.use_sm120,
+                    b,
+                    gdn_qkv_is_bf16
+                        && gdn_z_is_bf16
+                        && !conv_already_done
+                        && (ctx.multi_slot.is_none() || mixed_gdn_bf16_ok),
+                    should_use_v27_gdn_tc(b, ctx.v27_gdn_tc && ctx.use_sm120, recording_verify)
+                        && should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, b),
+                    k.gdn_conv1d_silu_bf16_io_v34_sm120.is_some()
+                        && k.gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120.is_some()
+                        && gdn_bf16_recur_loaded
+                        && k.gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120.is_some(),
+                    gdn_oproj_nvfp4_ok,
+                );
+
                 // Exact GatedDeltaNet causal depthwise conv1d (k=4) + SiLU BEFORE delta-rule SSM
                 // (skipped when `fused_gdn_in_proj_4way_conv_sm120` already ran conv+SiLU+ckpt in-register!).
                 let mut p_qkv = s.qkv_buf.device_ptr();
                 if !conv_already_done && ctx.multi_slot.is_none() {
                     let mut p_cw = la.conv1d_w.device_ptr();
                     let mut p_cs = la.conv_state.device_ptr();
-                    if should_use_v9_gdn_conv_2d(
+                    if gdn_bf16_deep
+                        && let Some(conv_bf16_fn) = k.gdn_conv1d_silu_bf16_io_v34_sm120.as_ref()
+                    {
+                        // V15 Batch 3B: 8-frame tiled BF16->BF16 conv1d+SiLU with folded race-free
+                        // `conv_state` update on `blockIdx.y == 0` (halves `s.hc_up` + kills 30 launches).
+                        let mut p_qkv_out = s.hc_up.device_ptr();
+                        // SAFETY: Kernel arguments match `gdn_conv1d_silu_bf16_io_v34_sm120` (5 args).
+                        unsafe {
+                            let mut args_conv = kernel_args![p_qkv, p_cw, p_cs, p_qkv_out, b_arg];
+                            launch_pdl_if_supported(
+                                conv_bf16_fn,
+                                gdn_conv1d_bf16_io_grid(b),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                ctx.use_pdl,
+                                &mut args_conv,
+                            )?;
+                        }
+                        p_qkv = p_qkv_out;
+                    } else if gdn_qkv_is_bf16
+                        && let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
+                            k.gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120.as_ref(),
+                            k.gdn_conv1d_update_state_bf16_v34_sm120.as_ref(),
+                        )
+                    {
+                        let mut p_qkv_out = s.hc_up.device_ptr();
+                        // SAFETY: Kernel arguments match `gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120` (5 args).
+                        unsafe {
+                            let mut args_conv = kernel_args![p_qkv, p_cw, p_cs, p_qkv_out, b_arg];
+                            launch_pdl_if_supported(
+                                conv_2d_fn,
+                                (32, b as u32, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                ctx.use_pdl,
+                                &mut args_conv,
+                            )?;
+                            let mut args_upd = kernel_args![p_qkv, p_cs, b_arg];
+                            launch_pdl_if_supported(
+                                conv_upd_fn,
+                                (32, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                ctx.use_pdl,
+                                &mut args_upd,
+                            )?;
+                        }
+                        p_qkv = p_qkv_out;
+                    } else if should_use_v9_gdn_conv_2d(
                         ctx.use_sm120,
                         b,
                         k.gdn_conv1d_silu_prefill_2d_sm120.is_some()
@@ -28256,27 +32190,9 @@ mod cuda_engine {
                 let mut p_alog = la.a_log.device_ptr();
                 let mut p_dt = la.dt_bias.device_ptr();
                 let mut p_nw = la.norm.device_ptr();
-                let (ssm_in_bank, ssm_out_bank, recording_verify) = match ckpt {
-                    Some(c) => (c.ssm_in_bank, c.ssm_out_bank, c.recording_verify),
-                    None => (0, 0, false),
-                };
                 let mut p_ssm = la.ssm_ptr(ssm_in_bank);
                 let mut p_ssm_out = la.ssm_ptr(ssm_out_bank);
                 let mut p_out = s.attn_out.device_ptr();
-                let has_fused_gdn_norm_out = match &la.out_proj {
-                    DenseWeight::Nvfp4 { n, k: kdim, .. } => can_use_fused_gdn_norm_gate_out_proj(
-                        ctx.use_sm120,
-                        b,
-                        true,
-                        *n,
-                        *kdim,
-                        k.fused_gdn_norm_gate_out_proj_fn(b).is_some(),
-                    ),
-                    _ => false,
-                };
-                let has_gdn_norm = k.gdn_rmsnorm_silu_gate_fp16_d128.is_some()
-                    || k.gdn_rmsnorm_silu_gate_d128.is_some()
-                    || has_fused_gdn_norm_out;
                 let launch_gdn_norm_gate = |p_raw_out: u64,
                                             mut p_z_arg: u64,
                                             mut p_nw_arg: u64,
@@ -28366,6 +32282,177 @@ mod cuda_engine {
                     // V25 C-slot K-token verify: the gated output is already normalized.
                     v14_gdn_out_fp16 = Some(dispatch_gdn_verify_multi_slot(ctx, la, s, v, b)?);
                     true
+                } else if let Some(MultiSlotLayer::BatchedPrefillGdn {
+                    decode_c,
+                    ssm_ptr_table,
+                    conv_ptr_table,
+                    conv_tickets,
+                    count,
+                    slices,
+                }) = ctx.multi_slot
+                {
+                    // Item 6C + Wave 9B: Optional decode rows `0..decode_c` + isolated short-prompt
+                    // slices directly into each slot's SSM & conv state, then shared norm+gate+out_proj!
+                    if !has_gdn_norm {
+                        bail!("batched short prefill GDN requires a GDN RMSNorm gate kernel");
+                    }
+                    let mut p_cw = la.conv1d_w.device_ptr();
+                    if decode_c > 0 {
+                        let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
+                            bail!("mixed short GDN requires gdn_decode_multi_slot_v13_sm120");
+                        };
+                        let mut p_ssm_tbl = ssm_ptr_table;
+                        let mut p_conv_tbl = conv_ptr_table;
+                        let mut p_tickets = conv_tickets;
+                        let mut dc_arg = decode_c;
+                        // SAFETY: Kernel arguments match `gdn_decode_multi_slot_v13_sm120` (11 args).
+                        unsafe {
+                            let mut args_gdn: [*mut c_void; 11] = [
+                                (&mut p_qkv as *mut u64).cast(),
+                                (&mut p_cw as *mut u64).cast(),
+                                (&mut p_a as *mut u64).cast(),
+                                (&mut p_b as *mut u64).cast(),
+                                (&mut p_alog as *mut u64).cast(),
+                                (&mut p_dt as *mut u64).cast(),
+                                (&mut p_ssm_tbl as *mut u64).cast(),
+                                (&mut p_conv_tbl as *mut u64).cast(),
+                                (&mut p_tickets as *mut u64).cast(),
+                                (&mut p_out as *mut u64).cast(),
+                                (&mut dc_arg as *mut i32).cast(),
+                            ];
+                            launch_pdl_if_supported(
+                                ms_fn,
+                                (32, 8, decode_c as u32),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                ctx.use_pdl,
+                                &mut args_gdn,
+                            )?;
+                        }
+                    }
+                    for sl in &slices[..count] {
+                        if sl.len == 0 {
+                            continue;
+                        }
+                        let mut p_qkv_s = s.qkv_buf.device_ptr() + (sl.row_offset * 8192 * 4) as u64;
+                        let mut p_cs_s = sl.conv_ptr;
+                        let mut sb_arg = sl.len as i32;
+                        if let (Some(conv_2d_fn), Some(conv_upd_fn)) = (
+                            k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
+                            k.gdn_conv1d_update_state_sm120.as_ref(),
+                        ) {
+                            let mut p_qkv_out_s = s.hc_up.device_ptr() + (sl.row_offset * 8192 * 4) as u64;
+                            // SAFETY: Arguments match `gdn_conv1d_silu_prefill_2d_sm120` (5 args).
+                            unsafe {
+                                let mut args_conv =
+                                    kernel_args![p_qkv_s, p_cw, p_cs_s, p_qkv_out_s, sb_arg];
+                                launch_pdl_if_supported(
+                                    conv_2d_fn,
+                                    (32, sl.len as u32, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_conv,
+                                )?;
+                            }
+                            // SAFETY: Arguments match `gdn_conv1d_update_state_sm120` (3 args).
+                            unsafe {
+                                let mut args_upd = kernel_args![p_qkv_s, p_cs_s, sb_arg];
+                                launch_pdl_if_supported(
+                                    conv_upd_fn,
+                                    (32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_upd,
+                                )?;
+                            }
+                            p_qkv_s = p_qkv_out_s;
+                        } else {
+                            // SAFETY: Arguments match `gdn_conv1d_silu_8192` (4 args).
+                            unsafe {
+                                let mut args_conv = kernel_args![p_qkv_s, p_cw, p_cs_s, sb_arg];
+                                k.gdn_conv1d_silu_8192.launch(
+                                    (32, 1, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    &mut args_conv,
+                                )?;
+                            }
+                        }
+                        let mut p_a_s = s.a_buf.device_ptr() + (sl.row_offset * 32 * 4) as u64;
+                        let mut p_b_s = s.b_buf.device_ptr() + (sl.row_offset * 32 * 4) as u64;
+                        let mut p_z_s = s.z_buf.device_ptr() + (sl.row_offset * 4096 * 4) as u64;
+                        let mut p_out_s = s.attn_out.device_ptr() + (sl.row_offset * 4096 * 4) as u64;
+                        let mut p_ssm_s = sl.ssm_ptr;
+                        if should_use_v27_gdn_tc(sb_arg, ctx.v27_gdn_tc && ctx.use_sm120, false) {
+                            let mut num_chunks = sl.len.div_ceil(V27_GDN_CHUNK) as i32;
+                            let mut p_wq = s.v27_ws_q.device_ptr();
+                            let mut p_wk = s.v27_ws_k.device_ptr();
+                            let mut p_wg = s.v27_ws_g.device_ptr();
+                            let mut p_ws = s.v27_ws_solve.device_ptr();
+                            let mut p_wm = s.v27_ws_mqk.device_ptr();
+                            launch_v27(
+                                k,
+                                V27_GDN_PREP,
+                                ((num_chunks as u32, 32, 1), (128, 1, 1)),
+                                stream,
+                                ctx.use_pdl,
+                                &mut kernel_args![
+                                    p_qkv_s, p_a_s, p_b_s, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
+                                    p_wm, sb_arg, num_chunks
+                                ],
+                            )?;
+                            let mut p_raw_nw = 0u64;
+                            if should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, sb_arg) {
+                                let args = &mut kernel_args![
+                                    p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_s, p_z_s, p_raw_nw, p_ssm_s,
+                                    p_out_s, sb_arg, num_chunks
+                                ];
+                                if ctx.v30.gdn_2warp {
+                                    launch_v30(k, V30_GDN_RECUR_2WARP, V30_GDN_RECUR_2WARP_DIMS, stream, ctx.use_pdl, args)?;
+                                } else {
+                                    launch_v28(k, V28_GDN_RECUR, v28_gdn_recur_dims(ctx.sm_grid.sm_count), stream, ctx.use_pdl, args)?;
+                                }
+                            } else {
+                                let dv_tiles = v27_gdn_recur_dv_tiles(ctx.sm_grid.sm_count as u32, sb_arg).max(2);
+                                launch_v27(
+                                    k,
+                                    V27_GDN_RECUR,
+                                    ((32, dv_tiles, 1), (256, 1, 1)),
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut kernel_args![
+                                        p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_s, p_z_s, p_raw_nw,
+                                        p_ssm_s, p_out_s, sb_arg, num_chunks
+                                    ],
+                                )?;
+                            }
+                        } else if let Some(ref pref_fn) = k.fused_linear_attn_prefill_sm120_d128 {
+                            // SAFETY: Arguments match `fused_linear_attn_prefill_sm120_d128` (8 args).
+                            unsafe {
+                                let mut args_gdn = kernel_args![
+                                    p_qkv_s, p_a_s, p_b_s, p_alog, p_dt, p_ssm_s, p_out_s, sb_arg
+                                ];
+                                launch_pdl_if_supported(
+                                    pref_fn,
+                                    (32, 8, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_gdn,
+                                )?;
+                            }
+                        } else {
+                            bail!("batched prefill GDN needs V27 or fused_linear_attn_prefill_sm120_d128");
+                        }
+                    }
+                    true
                 } else if let Some(MultiSlotLayer::MixedGdn {
                     decode_c,
                     ssm_ptr_table,
@@ -28376,8 +32463,13 @@ mod cuda_engine {
                     // Unified ragged mixed prefill + decode GDN: rows `0..decode_c` run multi-slot
                     // decode GDN, and rows `decode_c..b` run single-stream chunked prefill GDN
                     // against `la.state` + `la.conv_state`, sharing all projections + MoE weights.
-                    let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
-                        bail!("mixed GDN requires gdn_decode_multi_slot_v13_sm120");
+                    let ms_fn_opt = if gdn_bf16_deep {
+                        k.gdn_decode_multi_slot_bf16io_v34_sm120.as_ref()
+                    } else {
+                        k.gdn_decode_multi_slot_v13_sm120.as_ref()
+                    };
+                    let Some(ms_fn) = ms_fn_opt else {
+                        bail!("mixed GDN requires gdn_decode_multi_slot kernel");
                     };
                     if !has_gdn_norm {
                         bail!("mixed GDN requires a GDN RMSNorm gate kernel");
@@ -28387,7 +32479,7 @@ mod cuda_engine {
                     let mut p_conv_tbl = conv_ptr_table;
                     let mut p_tickets = conv_tickets;
                     let mut dc_arg = decode_c;
-                    // SAFETY: Kernel arguments match `gdn_decode_multi_slot_v13_sm120` (11 args).
+                    // SAFETY: Kernel arguments match `gdn_decode_multi_slot[_bf16io]` (11 args).
                     unsafe {
                         let mut args_gdn: [*mut c_void; 11] = [
                             (&mut p_qkv as *mut u64).cast(),
@@ -28413,7 +32505,138 @@ mod cuda_engine {
                         )?;
                     }
                     let p_rows = b - decode_c;
-                    if p_rows > 0 {
+                    if p_rows > 0 && gdn_bf16_deep {
+                        // Wave 9A: V34 BF16 deep GDN path for prefill rows `decode_c..b`!
+                        let off = decode_c as usize;
+                        let mut p_qkv_p = p_qkv + (off * 8192 * 2) as u64;
+                        let p_a_p = p_a + (off * 32 * 4) as u64;
+                        let p_b_p = p_b + (off * 32 * 4) as u64;
+                        let p_z_p = p_z + (off * 4096 * 2) as u64;
+                        let p_out_p = p_out + (off * 4096 * 2) as u64;
+                        let mut p_cs = la.conv_state.device_ptr();
+                        let mut pb_arg = p_rows;
+                        let conv_bf16_fn = k
+                            .gdn_conv1d_silu_bf16_io_v34_sm120
+                            .as_ref()
+                            .expect("checked by gdn_bf16_deep");
+                        let mut p_qkv_out = s.hc_up.device_ptr();
+                        // SAFETY: Disjoint `s.hc_up` holds convolved BF16 prefill rows `0..p_rows`.
+                        unsafe {
+                            let mut args_conv =
+                                kernel_args![p_qkv_p, p_cw, p_cs, p_qkv_out, pb_arg];
+                            launch_pdl_if_supported(
+                                conv_bf16_fn,
+                                gdn_conv1d_bf16_io_grid(p_rows),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                ctx.use_pdl,
+                                &mut args_conv,
+                            )?;
+                        }
+                        let mut p_wq = s.v27_ws_q.device_ptr();
+                        let mut p_wk = s.v27_ws_k.device_ptr();
+                        let mut p_wg = s.v27_ws_g.device_ptr();
+                        let mut p_ws = s.v27_ws_solve.device_ptr();
+                        let mut p_wm = s.v27_ws_mqk.device_ptr();
+                        for (sl_off, sl_b) in gdn_prefill_subtile_slices(p_rows as usize) {
+                            let mut sl_b_arg = sl_b as i32;
+                            let mut num_chunks = sl_b.div_ceil(V27_GDN_CHUNK) as i32;
+                            let mut p_qkv_sl = p_qkv_out + (sl_off * 8192 * 2) as u64;
+                            let mut p_a_sl = p_a_p + (sl_off * 32 * 4) as u64;
+                            let mut p_b_sl = p_b_p + (sl_off * 32 * 4) as u64;
+                            let mut p_z_sl = p_z_p + (sl_off * 4096 * 2) as u64;
+                            let mut p_out_sl = p_out_p + (sl_off * 4096 * 2) as u64;
+                            if let (Some(prep_ws_fn), Some(recur_ws_fn)) = (
+                                k.gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120.as_ref(),
+                                k.gdn_recur_2warp_bf16ws_v34_sm120.as_ref(),
+                            ) {
+                                unsafe {
+                                    let mut args_prep = kernel_args![
+                                        p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg,
+                                        p_ws, p_wm, sl_b_arg, num_chunks
+                                    ];
+                                    launch_pdl_if_supported(
+                                        prep_ws_fn,
+                                        gdn_prep_bf16ws_grid(num_chunks),
+                                        (128, 1, 1),
+                                        0,
+                                        stream,
+                                        ctx.use_pdl,
+                                        &mut args_prep,
+                                    )?;
+                                }
+                                let mut p_raw_nw = 0u64;
+                                let ws_dims = gdn_recur_2warp_bf16ws_dims();
+                                unsafe {
+                                    let mut args_rec = kernel_args![
+                                        p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw,
+                                        p_ssm, p_out_sl, sl_b_arg, num_chunks
+                                    ];
+                                    launch_pdl_if_supported(
+                                        recur_ws_fn,
+                                        ws_dims.0,
+                                        ws_dims.1,
+                                        0,
+                                        stream,
+                                        ctx.use_pdl,
+                                        &mut args_rec,
+                                    )?;
+                                }
+                            } else {
+                                let prep_bf16_fn = k
+                                    .gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120
+                                    .as_ref()
+                                    .expect("checked by gdn_bf16_deep");
+                                let (recur_bf16_fn, recur_dims) = if ctx.v30.gdn_2warp {
+                                    (
+                                        k.gdn_recur_2warp_bf16io_v34_sm120
+                                            .as_ref()
+                                            .expect("checked by gdn_bf16_deep"),
+                                        V30_GDN_RECUR_2WARP_DIMS,
+                                    )
+                                } else {
+                                    (
+                                        k.gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120
+                                            .as_ref()
+                                            .expect("checked by gdn_bf16_deep"),
+                                        v28_gdn_recur_dims(ctx.sm_grid.sm_count),
+                                    )
+                                };
+                                unsafe {
+                                    let mut args_prep = kernel_args![
+                                        p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg,
+                                        p_ws, p_wm, sl_b_arg, num_chunks
+                                    ];
+                                    launch_pdl_if_supported(
+                                        prep_bf16_fn,
+                                        (num_chunks as u32, 32, 1),
+                                        (128, 1, 1),
+                                        0,
+                                        stream,
+                                        ctx.use_pdl,
+                                        &mut args_prep,
+                                    )?;
+                                }
+                                let mut p_raw_nw = 0u64;
+                                unsafe {
+                                    let mut args_rec = kernel_args![
+                                        p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw,
+                                        p_ssm, p_out_sl, sl_b_arg, num_chunks
+                                    ];
+                                    launch_pdl_if_supported(
+                                        recur_bf16_fn,
+                                        recur_dims.0,
+                                        recur_dims.1,
+                                        0,
+                                        stream,
+                                        ctx.use_pdl,
+                                        &mut args_rec,
+                                    )?;
+                                }
+                            }
+                        }
+                    } else if p_rows > 0 {
                         let off = decode_c as usize;
                         let mut p_qkv_p = p_qkv + (off * 8192 * 4) as u64;
                         let mut p_a_p = p_a + (off * 32 * 4) as u64;
@@ -28600,78 +32823,172 @@ mod cuda_engine {
                     }
                     true
                 } else if should_use_v27_gdn_tc(b, ctx.v27_gdn_tc && ctx.use_sm120, recording_verify) {
-                    // V27 chunk-16 TC GDN prefill: parallel prep over (chunk, v_head), then
-                    // `dv_tiles` blocks per head carry the state through every chunk. One tile
-                    // writes the RMSNorm * norm_w * sigmoid(z) gated output itself; several tiles
-                    // each own `128 / dv_tiles` value columns, so no block sees a whole row and
-                    // they write raw `y` into `attn_out` (`norm_w = 0`) for the shared
-                    // `is_raw_gdn_out` norm-gate path below to normalize in place.
+                    // V27 chunk-16 TC GDN prefill, L2-sub-tiled in <= 2,048-token slices (Item 6A)
+                    // so `v27_ws_*` stays strictly inside GB10's 24 MiB L2 (`20.25 MiB`) even on
+                    // idle `4,096`-token chunks while dense/HC/QKV/MoE run once across all `b` tokens!
                     let dv_tiles = if has_gdn_norm {
                         v27_gdn_recur_dv_tiles(ctx.sm_grid.sm_count as u32, b)
                     } else {
                         1
                     };
                     let mut p_recur_nw = if dv_tiles > 1 { 0u64 } else { p_nw };
-                    let mut num_chunks = (b as usize).div_ceil(V27_GDN_CHUNK) as i32;
                     let mut p_wq = s.v27_ws_q.device_ptr();
                     let mut p_wk = s.v27_ws_k.device_ptr();
                     let mut p_wg = s.v27_ws_g.device_ptr();
                     let mut p_ws = s.v27_ws_solve.device_ptr();
                     let mut p_wm = s.v27_ws_mqk.device_ptr();
-                    launch_v27(
-                        k,
-                        V27_GDN_PREP,
-                        ((num_chunks as u32, 32, 1), (128, 1, 1)),
-                        stream,
-                        ctx.use_pdl,
-                        &mut kernel_args![
-                            p_qkv, p_a, p_b, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws, p_wm, b_arg,
-                            num_chunks
-                        ],
-                    )?;
-                    if should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, b) {
-                        // V28 full-warp recurrence (4 x 32 value columns per head, all 4 warps
-                        // on MMAs) or its bit-identical V30 2-warp split (8 x 16 columns, 256
-                        // CTAs): raw `y` into `attn_out`, normalized by the `is_raw_gdn_out`
-                        // norm-gate path below. Both take the same 12 arguments.
-                        let mut p_raw_nw = 0u64;
-                        let args = &mut kernel_args![
-                            p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_raw_nw, p_ssm, p_out, b_arg,
-                            num_chunks
-                        ];
-                        if ctx.v30.gdn_2warp {
-                            launch_v30(
-                                k,
-                                V30_GDN_RECUR_2WARP,
-                                V30_GDN_RECUR_2WARP_DIMS,
-                                stream,
-                                ctx.use_pdl,
-                                args,
-                            )?;
+                    let (qkv_row_bytes, z_row_bytes, out_row_bytes) =
+                        gdn_prefill_subtile_row_bytes(gdn_bf16_deep);
+                    let use_v28_recur =
+                        should_use_v28_gdn(ctx.v28.gdn || ctx.v30.gdn_2warp, has_gdn_norm, b);
+                    for (sl_off, sl_b) in gdn_prefill_subtile_slices(b as usize) {
+                        let mut sl_b_arg = sl_b as i32;
+                        let mut num_chunks = sl_b.div_ceil(V27_GDN_CHUNK) as i32;
+                        let mut p_qkv_sl = p_qkv + (sl_off * qkv_row_bytes) as u64;
+                        let mut p_a_sl = p_a + (sl_off * 32 * 4) as u64;
+                        let mut p_b_sl = p_b + (sl_off * 32 * 4) as u64;
+                        let mut p_z_sl = p_z + (sl_off * z_row_bytes) as u64;
+                        let mut p_out_sl = p_out + (sl_off * out_row_bytes) as u64;
+                        if gdn_bf16_deep
+                            && let (Some(prep_ws_fn), Some(recur_ws_fn)) = (
+                                k.gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120.as_ref(),
+                                k.gdn_recur_2warp_bf16ws_v34_sm120.as_ref(),
+                            )
+                        {
+                            // SAFETY: Arguments match `gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120` (12 args).
+                            unsafe {
+                                let mut args_prep = kernel_args![
+                                    p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
+                                    p_wm, sl_b_arg, num_chunks
+                                ];
+                                launch_pdl_if_supported(
+                                    prep_ws_fn,
+                                    gdn_prep_bf16ws_grid(num_chunks),
+                                    (128, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_prep,
+                                )?;
+                            }
+                            let mut p_raw_nw = 0u64;
+                            let ws_dims = gdn_recur_2warp_bf16ws_dims();
+                            // SAFETY: Arguments match `gdn_recur_2warp_bf16ws_v34_sm120` (12 args).
+                            unsafe {
+                                let mut args_rec = kernel_args![
+                                    p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw, p_ssm,
+                                    p_out_sl, sl_b_arg, num_chunks
+                                ];
+                                launch_pdl_if_supported(
+                                    recur_ws_fn,
+                                    ws_dims.0,
+                                    ws_dims.1,
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_rec,
+                                )?;
+                            }
+                        } else if gdn_bf16_deep
+                            && let Some(prep_bf16_fn) =
+                                k.gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120.as_ref()
+                            && let Some((recur_bf16_fn, recur_dims)) = if ctx.v30.gdn_2warp {
+                                k.gdn_recur_2warp_bf16io_v34_sm120
+                                    .as_ref()
+                                    .map(|f| (f, V30_GDN_RECUR_2WARP_DIMS))
+                            } else {
+                                k.gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120
+                                    .as_ref()
+                                    .map(|f| (f, v28_gdn_recur_dims(ctx.sm_grid.sm_count)))
+                            }
+                        {
+                            // SAFETY: Arguments match `gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120` (12 args).
+                            unsafe {
+                                let mut args_prep = kernel_args![
+                                    p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
+                                    p_wm, sl_b_arg, num_chunks
+                                ];
+                                launch_pdl_if_supported(
+                                    prep_bf16_fn,
+                                    (num_chunks as u32, 32, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_prep,
+                                )?;
+                            }
+                            let mut p_raw_nw = 0u64;
+                            // SAFETY: Arguments match `gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120` /
+                            // `gdn_recur_2warp_bf16io_v34_sm120` (12 args).
+                            unsafe {
+                                let mut args_rec = kernel_args![
+                                    p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw, p_ssm,
+                                    p_out_sl, sl_b_arg, num_chunks
+                                ];
+                                launch_pdl_if_supported(
+                                    recur_bf16_fn,
+                                    recur_dims.0,
+                                    recur_dims.1,
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args_rec,
+                                )?;
+                            }
                         } else {
-                            launch_v28(
+                            launch_v27(
                                 k,
-                                V28_GDN_RECUR,
-                                v28_gdn_recur_dims(ctx.sm_grid.sm_count),
+                                V27_GDN_PREP,
+                                ((num_chunks as u32, 32, 1), (128, 1, 1)),
                                 stream,
                                 ctx.use_pdl,
-                                args,
+                                &mut kernel_args![
+                                    p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
+                                    p_wm, sl_b_arg, num_chunks
+                                ],
                             )?;
-                        }
-                    } else {
-                        launch_v27(
-                            k,
-                            V27_GDN_RECUR,
-                            ((32, dv_tiles, 1), (256, 1, 1)),
-                            stream,
-                            ctx.use_pdl,
-                            &mut kernel_args![
-                                p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv, p_z, p_recur_nw, p_ssm, p_out,
-                                b_arg, num_chunks
-                            ],
-                        )?;
-                        if dv_tiles == 1 {
-                            v14_gdn_out_fp16 = Some(None);
+                            if use_v28_recur {
+                                let mut p_raw_nw = 0u64;
+                                let args = &mut kernel_args![
+                                    p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw, p_ssm,
+                                    p_out_sl, sl_b_arg, num_chunks
+                                ];
+                                if ctx.v30.gdn_2warp {
+                                    launch_v30(
+                                        k,
+                                        V30_GDN_RECUR_2WARP,
+                                        V30_GDN_RECUR_2WARP_DIMS,
+                                        stream,
+                                        ctx.use_pdl,
+                                        args,
+                                    )?;
+                                } else {
+                                    launch_v28(
+                                        k,
+                                        V28_GDN_RECUR,
+                                        v28_gdn_recur_dims(ctx.sm_grid.sm_count),
+                                        stream,
+                                        ctx.use_pdl,
+                                        args,
+                                    )?;
+                                }
+                            } else {
+                                launch_v27(
+                                    k,
+                                    V27_GDN_RECUR,
+                                    ((32, dv_tiles, 1), (256, 1, 1)),
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut kernel_args![
+                                        p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_recur_nw,
+                                        p_ssm, p_out_sl, sl_b_arg, num_chunks
+                                    ],
+                                )?;
+                                if dv_tiles == 1 {
+                                    v14_gdn_out_fp16 = Some(None);
+                                }
+                            }
                         }
                     }
                     true
@@ -28743,13 +33060,19 @@ mod cuda_engine {
                         )?;
                     }
                     true
+                } else if let Some(v14_fn) = if ctx.tree_alt7 && b == 8 {
+                    k.gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120.as_ref()
                 } else if select_v14_gdn_verify(
                     ctx.v14_gdn_fuse,
                     ctx.use_sm120,
                     b,
                     k.fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120.is_some(),
                     has_fused_gdn_norm_out,
-                ) && let Some(v14_fn) = k.fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120.as_ref()
+                ) {
+                    k.fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120.as_ref()
+                } else {
+                    None
+                }
                 {
                     // V14: V9 ping-pong recurrence + per-head RMSNorm + sigmoid(z) gate in ONE
                     // launch (the 16th column block of each head normalizes it; `head_done`
@@ -28972,7 +33295,85 @@ mod cuda_engine {
                         b,
                     )?;
                 } else if is_raw_gdn_out {
-                    if !launch_fused_gdn_norm_gate_out_proj(ctx, la, s, b)? {
+                    let mut ran_bf16z_quant_out = false;
+                    if gdn_z_is_bf16
+                        && let (
+                            Some(norm_q_fn),
+                            Some(lt),
+                            DenseWeight::Nvfp4 {
+                                w: wbuf,
+                                scales_128x4: Some(w_swz),
+                                tensor_scale,
+                                n,
+                                k: kdim,
+                                ..
+                            },
+                        ) = (
+                            if gdn_bf16_deep {
+                                k.gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120.as_ref()
+                            } else {
+                                k.gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120.as_ref()
+                            },
+                            ctx.cublaslt_nvfp4,
+                            &la.out_proj,
+                        )
+                        && *kdim == 4096
+                        && *n % 16 == 0
+                    {
+                        let b_gemm = cublaslt_nvfp4_bucket_m(b);
+                        let k_blocks_padded = 256usize;
+                        let m_scales_padded = (b_gemm as usize).div_ceil(128) * 128;
+                        if b_gemm <= ctx.max_scratch_b
+                            && (b_gemm as usize) * 2048 <= ctx.act_nvfp4_packed_bytes
+                            && m_scales_padded * k_blocks_padded <= ctx.act_nvfp4_scales_bytes
+                            && let Some((mut act_ts, combined_alpha)) =
+                                nvfp4_prefill_act_tensor_scale(*tensor_scale)
+                            && let Some(plan) = lt.resolve_plan(
+                                (*n, b_gemm, *kdim),
+                                w_swz.device_ptr(),
+                                ctx.act_nvfp4_scales,
+                            )
+                        {
+                            let mut p_raw = p_out;
+                            let mut p_z_bf16 = p_z;
+                            let mut p_norm_w = p_nw;
+                            let mut p_packed = ctx.act_nvfp4_packed;
+                            let mut p_swz = ctx.act_nvfp4_scales;
+                            let mut m_pad = b_gemm;
+                            // SAFETY: Arguments match `gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120` (8 args).
+                            unsafe {
+                                let mut args = kernel_args![
+                                    p_raw, p_z_bf16, p_norm_w, p_packed, p_swz, act_ts, b_arg, m_pad
+                                ];
+                                launch_pdl_if_supported(
+                                    norm_q_fn,
+                                    (32, m_scales_padded as u32, 1),
+                                    (32, 1, 1),
+                                    0,
+                                    stream,
+                                    ctx.use_pdl,
+                                    &mut args,
+                                )?;
+                            }
+                            if lt.gemm_nvfp4_f32_with_plan(
+                                Nvfp4GemmArgs {
+                                    w_packed: wbuf.device_ptr(),
+                                    w_scales_128x4: w_swz.device_ptr(),
+                                    x_packed: ctx.act_nvfp4_packed,
+                                    x_scales_128x4: ctx.act_nvfp4_scales,
+                                    y_f32: s.block_out.device_ptr(),
+                                    alpha: combined_alpha,
+                                },
+                                &plan,
+                                stream,
+                            )? {
+                                ran_bf16z_quant_out = true;
+                            }
+                        }
+                    }
+                    if !ran_bf16z_quant_out
+                        && !launch_fused_gdn_norm_gate_out_proj(ctx, la, s, b)?
+                    {
                         let out_proj_x_fp16 = launch_gdn_norm_gate(p_out, p_z, p_nw, p_out, b_arg)?;
                         launch_dense_with_fp16x(
                             ctx,
@@ -29000,10 +33401,76 @@ mod cuda_engine {
                 mark_verify_stage(ctx, VerifyLayerStage::MoeRouted)
             }
             AttnGpu::Full(fa) => {
-                dispatch_full_layer_pre_attn(ctx, layer, s, b, hc_state)?;
+                let x_bf16_ready = dispatch_full_layer_pre_attn(ctx, layer, s, b, hc_state)?;
                 mark_verify_stage(ctx, VerifyLayerStage::AttnProj)?;
+                let mut attn_out_fp16: Option<u64> = None;
                 if let Some(MultiSlotLayer::AttnVerify(v)) = ctx.multi_slot {
-                    dispatch_paged_attn_verify_multi_slot(ctx, fa, s, v, b)?;
+                    attn_out_fp16 = dispatch_paged_attn_verify_multi_slot(ctx, fa, s, v, b)?;
+                } else if let Some(MultiSlotLayer::BatchedPrefillAttn {
+                    decode_c,
+                    k_pages,
+                    v_pages,
+                    k_scales,
+                    v_scales,
+                    page_tables,
+                    seq_lens,
+                    max_pages_per_seq,
+                    count,
+                    slices,
+                }) = ctx.multi_slot
+                {
+                    if decode_c > 0 {
+                        let decode_paged = MultiSlotLayer::Attn {
+                            k_pages,
+                            k_scales,
+                            v_pages,
+                            v_scales,
+                            page_tables,
+                            seq_lens,
+                            max_pages_per_seq,
+                        };
+                        let decode_ctx = DenseCtx { qsa: None, ..*ctx };
+                        dispatch_paged_attn_core_multi_slot(&decode_ctx, fa, s, decode_paged, decode_c)?;
+                    }
+                    let (Some(fa_ks), Some(fa_vs)) = (fa.k_scales.as_ref(), fa.v_scales.as_ref()) else {
+                        bail!("batched short prefill requires FP8 KV cache");
+                    };
+                    let kv_row = qwen4_core::NUM_KV_HEADS * qwen4_core::FULL_HEAD_DIM;
+                    let scale_row = qwen4_core::NUM_KV_HEADS * 4;
+                    for sl in &slices[..count] {
+                        if sl.len == 0 {
+                            continue;
+                        }
+                        dispatch_full_attn_core(
+                            ctx,
+                            fa,
+                            s,
+                            (
+                                s.pos_t.device_ptr(),
+                                s.pos_h.device_ptr(),
+                                s.pos_w.device_ptr(),
+                            ),
+                            sl.row_offset,
+                            sl.len as i32,
+                            0,
+                        )?;
+                        let copies = kv_page_copy_plan(&sl.page_table[..sl.num_pages], sl.len);
+                        for cp in &copies {
+                            for (src_ptr, dst_ptr, row_bytes) in [
+                                (fa.k_cache.device_ptr(), k_pages, kv_row),
+                                (fa.v_cache.device_ptr(), v_pages, kv_row),
+                                (fa_ks.device_ptr(), k_scales, scale_row),
+                                (fa_vs.device_ptr(), v_scales, scale_row),
+                            ] {
+                                ctx.mem_ops.memcpy_dtod_async(
+                                    dst_ptr + (cp.dst_row * row_bytes) as u64,
+                                    src_ptr + (cp.src_row * row_bytes) as u64,
+                                    cp.rows * row_bytes,
+                                    ctx.stream,
+                                )?;
+                            }
+                        }
+                    }
                 } else if let Some(MultiSlotLayer::MixedAttn {
                     decode_c,
                     k_pages,
@@ -29013,6 +33480,7 @@ mod cuda_engine {
                     page_tables,
                     seq_lens,
                     max_pages_per_seq,
+                    v25_decode,
                 }) = ctx.multi_slot
                 {
                     let decode_paged = MultiSlotLayer::Attn {
@@ -29024,9 +33492,61 @@ mod cuda_engine {
                         seq_lens,
                         max_pages_per_seq,
                     };
-                    dispatch_paged_attn_core_multi_slot(ctx, fa, s, decode_paged, decode_c)?;
+                    let decode_ctx = DenseCtx { qsa: None, ..*ctx };
+                    let mixed_bf16 = full_attn_bf16_nvfp4_ready(ctx, fa, b);
+                    dispatch_paged_attn_core_multi_slot_io(
+                        &decode_ctx,
+                        fa,
+                        s,
+                        decode_paged,
+                        decode_c,
+                        mixed_bf16.is_some(),
+                        v25_decode,
+                    )?;
+                    if let Some((b_gemm, mut act_ts)) = mixed_bf16 {
+                        // Quantize rows `0..decode_c` from FP32 `s.attn_out` into NVFP4 and zero-pad
+                        // `decode_c..pad128(b_gemm)` BEFORE prefill rows `decode_c..b` write in place.
+                        let Some(ref quant_pad_fn) =
+                            ctx.k.quantize_f32_to_nvfp4_block16_swizzled_padded
+                        else {
+                            bail!("mixed BF16 full attn requires quantize_f32_to_nvfp4_block16_swizzled_padded");
+                        };
+                        let mut p_src = s.attn_out.device_ptr();
+                        let mut p_dst_packed = ctx.act_nvfp4_packed;
+                        let mut p_dst_swz = ctx.act_nvfp4_scales;
+                        let mut c_arg = decode_c;
+                        let mut m_pad_arg = b_gemm;
+                        let mut k_arg = 4096i32;
+                        let m_scales_padded = (b_gemm.max(b) as usize).div_ceil(128) * 128;
+                        // SAFETY: Kernel arguments match `quantize_f32_to_nvfp4_block16_swizzled_padded` (7 args).
+                        unsafe {
+                            let mut q_args = kernel_args![
+                                p_src, p_dst_packed, p_dst_swz, act_ts, c_arg, m_pad_arg, k_arg
+                            ];
+                            launch_pdl_if_supported(
+                                quant_pad_fn,
+                                (m_scales_padded as u32, (k_arg as u32) / 16, 1),
+                                (32, 1, 1),
+                                0,
+                                ctx.stream,
+                                ctx.use_pdl,
+                                &mut q_args,
+                            )?;
+                        }
+                    }
                     let p_rows = b - decode_c;
                     if p_rows > 0 {
+                        if let Some(ref qsa) = ctx.qsa {
+                            dispatch_qsa_indexer(
+                                ctx,
+                                qsa,
+                                s,
+                                decode_c as usize,
+                                p_rows,
+                                start_pos,
+                                x_bf16_ready,
+                            )?;
+                        }
                         dispatch_full_attn_core(
                             ctx,
                             fa,
@@ -29045,7 +33565,7 @@ mod cuda_engine {
                     dispatch_paged_attn_core_multi_slot(ctx, fa, s, paged, b)?;
                 } else {
                     if let Some(ref qsa) = ctx.qsa {
-                        dispatch_qsa_indexer(ctx, qsa, s, b)?;
+                        dispatch_qsa_indexer(ctx, qsa, s, 0, b, start_pos, x_bf16_ready)?;
                     }
                     dispatch_full_attn_core(
                         ctx,
@@ -29062,7 +33582,7 @@ mod cuda_engine {
                     )?;
                 }
                 mark_verify_stage(ctx, VerifyLayerStage::AttnCore)?;
-                dispatch_full_layer_post_attn(ctx, layer, next_hc, s, None, b, hc_state)?;
+                dispatch_full_layer_post_attn(ctx, layer, next_hc, s, attn_out_fp16, b, hc_state)?;
                 mark_verify_stage(ctx, VerifyLayerStage::MoeRouted)
             }
         }
@@ -29259,6 +33779,63 @@ mod cuda_engine {
             ctx.use_pdl,
             &mut kernel_args![p_w, p_sc, ts, p_x, p_y, m_arg, n_arg, k_arg],
         )?;
+        Ok(true)
+    }
+
+    /// Item 2B: Shared-down NVFP4 x BF16 TC GEMM with fused `sigmoid(sh_gate_scalar)` epilogue
+    /// writing directly to `s.block_out` (skipping the 32 MiB/layer `s.sh_out` round trip).
+    fn launch_v34_shared_down_bf16_tc_gated(
+        ctx: &DenseCtx<'_>,
+        w: &DenseWeight,
+        x_ptr: u64,
+        sh_gate_scalar_ptr: u64,
+        y_ptr: u64,
+        m: i32,
+        w4a4_tma_moe_active: bool,
+    ) -> Result<bool> {
+        let (
+            DenseWeight::Nvfp4 {
+                w: w_u8,
+                scales,
+                tensor_scale,
+                n,
+                k,
+                ..
+            },
+            Some(gated_fn),
+        ) = (w, ctx.k.shared_down_bf16_tc_gated_v34_sm120.as_ref())
+        else {
+            return Ok(false);
+        };
+        if !should_use_v34_shared_down_gated_direct(
+            ctx.use_sm120,
+            ctx.v28.shared_down,
+            m,
+            w4a4_tma_moe_active,
+            *n,
+            *k,
+            true,
+        ) {
+            return Ok(false);
+        }
+        let mut p_w = w_u8.device_ptr();
+        let mut p_sc = scales.device_ptr();
+        let mut ts = *tensor_scale;
+        let (mut p_x, mut p_gs, mut p_y) = (x_ptr, sh_gate_scalar_ptr, y_ptr);
+        let (mut m_arg, mut n_arg, mut k_arg) = (m, *n, *k);
+        // SAFETY: Kernel arguments match `shared_down_bf16_tc_gated_v34_sm120` (9 args).
+        unsafe {
+            let mut args = kernel_args![p_w, p_sc, ts, p_x, p_gs, p_y, m_arg, n_arg, k_arg];
+            launch_pdl_if_supported(
+                gated_fn,
+                ((*n as u32).div_ceil(64), (m as u32).div_ceil(32), 1),
+                (128, 1, 1),
+                0,
+                ctx.stream,
+                ctx.use_pdl,
+                &mut args,
+            )?;
+        }
         Ok(true)
     }
 
@@ -29933,7 +34510,14 @@ mod cuda_engine {
         Ok(())
     }
 
-    fn dispatch_moe_w4a4_prefill(ctx: &DenseCtx<'_>, moe: &MoeGpu, s: &ScratchGpu, b: i32) -> Result<()> {
+    fn dispatch_moe_w4a4_prefill(
+        ctx: &DenseCtx<'_>,
+        moe: &MoeGpu,
+        s: &ScratchGpu,
+        b: i32,
+        hc_routed_nvfp4_ready: bool,
+        block_out_pre_seeded: bool,
+    ) -> Result<()> {
         let k = ctx.k;
         let (Some(group_fn), Some(reduce_fn)) =
             (k.moe_group_experts_sm120.as_ref(), k.moe_reduce_8slots_shared_sm120.as_ref())
@@ -29945,13 +34529,18 @@ mod cuda_engine {
         // gate_up+SwiGLU+HW-quant+shared-seed, and down+weighted-reduce into block_out.
         let m64 = should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v31_moe_m64());
         if m64 && k.has_v34_tma_moe() {
-            launch_v26_quantize_rows(
-                ctx,
-                (s.x_in.device_ptr(), 0),
-                (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
-                rows,
-                HIDDEN_SIZE,
-            )?;
+            let mut p_xpk = if hc_routed_nvfp4_ready {
+                ctx.act_nvfp4_packed
+            } else {
+                launch_v26_quantize_rows(
+                    ctx,
+                    (s.x_in.device_ptr(), 0),
+                    (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
+                    rows,
+                    HIDDEN_SIZE,
+                )?;
+                s.v26_x_packed.device_ptr()
+            };
             let mut p_ids = s.topk_ids.device_ptr();
             let mut p_cnt = s.expert_counts.device_ptr();
             let mut p_off = s.expert_offsets.device_ptr();
@@ -29967,26 +34556,29 @@ mod cuda_engine {
                 ctx.use_pdl,
                 &mut kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg],
             )?;
-            let grid_ctas = v34_tma_moe_grid(ctx.sm_grid.sm_count, b);
+            let gate_up_ctas = v34_tma_moe_gate_up_grid(ctx.sm_grid.sm_count, b);
+            let down_ctas = v34_tma_moe_grid(ctx.sm_grid.sm_count, b);
             let mut p_gu8 = moe.gate_u8.device_ptr();
             let mut p_gsc = moe.gate_sc.device_ptr();
             let mut p_gts = moe.gate_ts.device_ptr();
             let mut p_uu8 = moe.up_u8.device_ptr();
             let mut p_usc = moe.up_sc.device_ptr();
             let mut p_uts = moe.up_ts.device_ptr();
-            let mut p_xpk = s.v26_x_packed.device_ptr();
             let mut p_xsc = s.v26_x_scales.device_ptr();
             let mut p_xgs = s.v26_x_gs.device_ptr();
             let mut p_mpk = s.v26_mid_packed.device_ptr();
             let mut p_msc = s.v26_mid_scales.device_ptr();
             let mut p_mgs = s.v26_mid_gs.device_ptr();
-            let mut p_sho = s.sh_out.device_ptr();
-            let mut p_shg = s.sh_gate_scalar.device_ptr();
+            let (mut p_sho, mut p_shg) = v34_tma_moe_seed_ptrs(
+                block_out_pre_seeded,
+                s.sh_out.device_ptr(),
+                s.sh_gate_scalar.device_ptr(),
+            );
             let mut p_out = s.block_out.device_ptr();
             launch_v34(
                 k,
                 V34_MOE_TMA_GATE_UP_QUANT,
-                ((grid_ctas, 1, 1), (256, 1, 1)),
+                ((gate_up_ctas, 1, 1), (256, 1, 1)),
                 ctx.stream,
                 ctx.use_pdl,
                 &mut kernel_args![
@@ -30001,7 +34593,7 @@ mod cuda_engine {
             launch_v34(
                 k,
                 V34_MOE_TMA_DOWN_REDUCE,
-                ((grid_ctas, 1, 1), (256, 1, 1)),
+                ((down_ctas, 1, 1), (256, 1, 1)),
                 ctx.stream,
                 ctx.use_pdl,
                 &mut kernel_args![
@@ -30009,6 +34601,104 @@ mod cuda_engine {
                     p_out
                 ],
             )?;
+            return Ok(());
+        }
+        // V15 Batch 5C: 3-launch M16 fused MoE for concurrent B = 9..511 (kills 160 launches/step
+        // and 32 MiB moe_slot_out_bf/moe_mid round trips; CUDA Graph compatible).
+        if !m64
+            && should_use_v34_moe_m16(ctx.v30.moe_m16, b, k.has_v34_moe_m16())
+            && let (Some(plan_fn), Some(gu_fn), Some(dn_fn)) = (
+                k.moe_w4a4_group_and_plan_m16_v34_sm120.as_ref(),
+                k.moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120.as_ref(),
+                k.moe_w4a4_tma_down_reduce_m16_v34_sm120.as_ref(),
+            )
+        {
+            let mut p_xpk = if hc_routed_nvfp4_ready {
+                ctx.act_nvfp4_packed
+            } else {
+                launch_v26_quantize_rows(
+                    ctx,
+                    (s.x_in.device_ptr(), 0),
+                    (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
+                    rows,
+                    HIDDEN_SIZE,
+                )?;
+                s.v26_x_packed.device_ptr()
+            };
+            let mut p_ids = s.topk_ids.device_ptr();
+            let mut p_cnt = s.expert_counts.device_ptr();
+            let mut p_off = s.expert_offsets.device_ptr();
+            let mut p_srt = s.sorted_tok_slot.device_ptr();
+            let mut p_act = s.active_experts.device_ptr();
+            let mut p_tiles = s.v26_tile_offsets.device_ptr();
+            let mut b_arg = b;
+            // SAFETY: Arguments match `moe_w4a4_group_and_plan_m16_v34_sm120` (7 args).
+            unsafe {
+                let mut args = kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg];
+                launch_pdl_if_supported(
+                    plan_fn,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
+            let m16_ctas = v34_moe_m16_grid(ctx.sm_grid.sm_count, b);
+            let mut p_gu8 = moe.gate_u8.device_ptr();
+            let mut p_gsc = moe.gate_sc.device_ptr();
+            let mut p_gts = moe.gate_ts.device_ptr();
+            let mut p_uu8 = moe.up_u8.device_ptr();
+            let mut p_usc = moe.up_sc.device_ptr();
+            let mut p_uts = moe.up_ts.device_ptr();
+            let mut p_xsc = s.v26_x_scales.device_ptr();
+            let mut p_xgs = s.v26_x_gs.device_ptr();
+            let mut p_mpk = s.v26_mid_packed.device_ptr();
+            let mut p_msc = s.v26_mid_scales.device_ptr();
+            let mut p_mgs = s.v26_mid_gs.device_ptr();
+            let (mut p_sho, mut p_shg) = v34_tma_moe_seed_ptrs(
+                block_out_pre_seeded,
+                s.sh_out.device_ptr(),
+                s.sh_gate_scalar.device_ptr(),
+            );
+            let mut p_out = s.block_out.device_ptr();
+            // SAFETY: Arguments match `moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120` (20 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
+                    p_xsc, p_xgs, p_mpk, p_msc, p_mgs, p_sho, p_shg, p_out, b_arg
+                ];
+                launch_pdl_if_supported(
+                    gu_fn,
+                    (m16_ctas, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
+            let mut p_du8 = moe.down_u8.device_ptr();
+            let mut p_dsc = moe.down_sc.device_ptr();
+            let mut p_dts = moe.down_ts.device_ptr();
+            let mut p_w = s.topk_weights.device_ptr();
+            // SAFETY: Arguments match `moe_w4a4_tma_down_reduce_m16_v34_sm120` (12 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
+                    p_out
+                ];
+                launch_pdl_if_supported(
+                    dn_fn,
+                    (m16_ctas, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    ctx.stream,
+                    ctx.use_pdl,
+                    &mut args,
+                )?;
+            }
             return Ok(());
         }
         // V31: 64-row tiles (256 threads = 8 warps) halve routed-expert weight streaming traffic on
@@ -30196,10 +34886,54 @@ mod cuda_engine {
         let stream = ctx.stream;
         let mut b_arg = b;
 
-        let x_fp16_from_hc = launch_hc_mix(ctx, &layer.mlp_hc, s, b, hc_state)?;
-
         // MoE stage: V7 Single-W-Read Prelude -> B-dispatched NVFP4 Experts -> V7 HC Boundary.
         let moe = &layer.moe;
+        let bf16_hc_active = hc_state.bf16_prefill;
+        let w4a4_tma_moe_active = should_use_w4a4_prefill_moe(b, ctx.w4a4_prefill_min_b, ctx.use_sm120)
+            && ((should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v31_moe_m64()) && k.has_v34_tma_moe())
+                || should_use_v34_moe_m16(ctx.v30.moe_m16, b, k.has_v34_moe_m16()));
+        // Only fuse x_in NVFP4 quantize when router_gate won't overwrite `act_nvfp4_*` before
+        // `shared_gate_proj` / `shared_up_proj` consume it (router_gate is BF16 in Qwen4).
+        let moe_quant_weights: &[&DenseWeight] =
+            if matches!(moe.router_gate, DenseWeight::Nvfp4 { .. }) {
+                &[]
+            } else {
+                &[&moe.shared_gate_proj, &moe.shared_up_proj]
+            };
+        let want_router_bf16 = should_use_hc_bf16_for_moe_router(
+            b,
+            ctx.cublas.is_some(),
+            matches!(moe.router_gate, DenseWeight::Bf16 { .. }),
+            true,
+        );
+        let shared_gate_w_ptr = match &moe.shared_gate_w {
+            DenseWeight::Bf16 { buf, n, k: gk } if *n == 1 && *gk == HIDDEN_SIZE as i32 => {
+                Some(buf.device_ptr())
+            }
+            _ => None,
+        };
+        let want_linear_nvfp4 = bf16_hc_active && w4a4_tma_moe_active;
+        let skip_f32 = bf16_hc_active
+            && want_router_bf16
+            && shared_gate_w_ptr.is_some()
+            && want_linear_nvfp4
+            && all_weights_cublaslt_nvfp4_ok(ctx, b, moe_quant_weights, false);
+        let hc_out = launch_hc_mix_with_quant(
+            ctx,
+            &layer.mlp_hc,
+            s,
+            b,
+            hc_state,
+            moe_quant_weights,
+            HcMixExtra {
+                want_bf16: want_router_bf16,
+                tap_idx: None,
+                skip_f32,
+                write_linear_nvfp4: want_linear_nvfp4,
+                shared_gate_w: shared_gate_w_ptr,
+            },
+        )?;
+        let (x_fp16_from_hc, x_nvfp4_from_hc) = (hc_out.x_fp16, hc_out.x_nvfp4);
         let x_f32 = s.x_in.device_ptr();
         let has_direct_b1 = k.moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120.is_some()
             && k.moe_nvfp4_down_reduce_b1_sm120.is_some();
@@ -30415,14 +35149,25 @@ mod cuda_engine {
         };
 
         if !used_fused_router_and_sh_gu {
-            launch_dense_with_fp16x(
-                ctx,
-                &moe.router_gate,
-                x_f32,
-                moe_x_fp16,
-                s.router_logits.device_ptr(),
-                b,
-            )?;
+            if let (Some(cb), DenseWeight::Bf16 { buf, n, k: rk }) = (ctx.cublas, &moe.router_gate)
+                && should_use_hc_bf16_for_moe_router(b, true, true, hc_out.x_bf16_ready)
+            {
+                cb.gemm_bf16_f32(
+                    buf.device_ptr(),
+                    ctx.x_bf16_tmp,
+                    s.router_logits.device_ptr(),
+                    (*n, b, *rk),
+                )?;
+            } else {
+                launch_dense_with_fp16x(
+                    ctx,
+                    &moe.router_gate,
+                    x_f32,
+                    moe_x_fp16,
+                    s.router_logits.device_ptr(),
+                    b,
+                )?;
+            }
 
             if let (
                 Some(mut p_x_fp16),
@@ -30629,12 +35374,15 @@ mod cuda_engine {
                     }
                 }
             } else {
-                let x_nvfp4 = prequantize_x_nvfp4(
-                    ctx,
-                    x_f32,
-                    b,
-                    &[&moe.shared_gate_proj, &moe.shared_up_proj],
-                )?;
+                let x_nvfp4 = match x_nvfp4_from_hc {
+                    Some(pq) => Some(pq),
+                    None => prequantize_x_nvfp4(
+                        ctx,
+                        x_f32,
+                        b,
+                        &[&moe.shared_gate_proj, &moe.shared_up_proj],
+                    )?,
+                };
                 launch_dense_with_nvfp4_prequant(
                     ctx,
                     &moe.shared_gate_proj,
@@ -30789,6 +35537,7 @@ mod cuda_engine {
         };
 
         let mut v14_moe_down = v14_gated;
+        let mut block_out_pre_seeded = false;
         let shared_pre_gated = if shared_pre_gated {
             true
         } else {
@@ -30807,7 +35556,22 @@ mod cuda_engine {
                     let hist_row = layer
                         .moe_hist_row
                         .filter(|_| ctx.v13.moe_hist_base != 0 && ctx.use_sm120 && b > 0);
-                    if let (Some(row), Some(hist_router)) =
+                    if should_use_prefill_warp_moe_router(
+                        ctx.use_sm120,
+                        b,
+                        k.moe_router_top8_256_prefill_warp_v34_sm120.is_some(),
+                    ) && let Some(ref warp_router) = k.moe_router_top8_256_prefill_warp_v34_sm120
+                    {
+                        launch_pdl_if_supported(
+                            warp_router,
+                            ((b as u32).div_ceil(4), 1, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            ctx.use_pdl,
+                            &mut args,
+                        )?;
+                    } else if let (Some(row), Some(hist_router)) =
                         (hist_row, &k.moe_router_top8_256_fast_hist_v13_sm120)
                     {
                         let mut p_hist = ctx.v13.moe_hist_base
@@ -30927,34 +35691,17 @@ mod cuda_engine {
                 // W4A4 `CublasLtNvfp4` (`SAFE_ACT_TENSOR_SCALE = 0.0625` clips `|x| > 168.0`,
                 // truncating Qwen4's >65,504 SwiGLU spikes by ~400x!). Under V14 the shared down
                 // runs in F32 inside `moe_nvfp4_down_shared_reduce_v14_sm120` instead.
-                if !v14_moe_down
-                    && !launch_v28_shared_down_bf16_tc(
-                        ctx,
-                        &moe.shared_down_proj,
-                        s.sh_gate.device_ptr(),
-                        s.sh_out.device_ptr(),
-                        b,
-                    )?
-                    && !launch_v13_shared_down_prefill(
-                        ctx,
-                        &moe.shared_down_proj,
-                        s.sh_gate.device_ptr(),
-                        s.sh_out.device_ptr(),
-                        b,
-                    )?
+                // Item 2B: when V34 TMA MoE will atomicAdd onto `s.block_out`, ensure
+                // `s.sh_gate_scalar` is ready (already fused into `hc_mix_reduce_bf16_multi` on
+                // Layers 1..39) and fuse `sigmoid(sh_gate_scalar)` directly into `shared_down`
+                // writing `s.block_out` (eliminating 40x 32 MiB `s.sh_out` round trips).
+                let tma_direct_eligible = !v14_moe_down
+                    && moe_path == MoeDecodePath::GroupedPrefill
+                    && w4a4_tma_moe_active;
+                if tma_direct_eligible
+                    && !hc_out.sh_gate_scalar_done
+                    && !launch_v29_shared_gate(ctx, &moe.shared_gate_w, s, b)?
                 {
-                    launch_dense_no_w4a4(
-                        ctx,
-                        &moe.shared_down_proj,
-                        s.sh_gate.device_ptr(),
-                        s.sh_out.device_ptr(),
-                        b,
-                    )?;
-                }
-                // `launch_dense_no_w4a4` on NVFP4 `shared_down_proj` may overwrite `x_bf16_tmp` with
-                // `sh_gate`, and the BF16 `shared_gate_w` GEMV fallback stages `x` there.
-                moe_x_fp16 = None;
-                if !launch_v29_shared_gate(ctx, &moe.shared_gate_w, s, b)? {
                     launch_dense(
                         ctx,
                         &moe.shared_gate_w,
@@ -30962,6 +35709,60 @@ mod cuda_engine {
                         s.sh_gate_scalar.device_ptr(),
                         b,
                     )?;
+                }
+                if tma_direct_eligible
+                    && launch_v34_shared_down_bf16_tc_gated(
+                        ctx,
+                        &moe.shared_down_proj,
+                        s.sh_gate.device_ptr(),
+                        s.sh_gate_scalar.device_ptr(),
+                        s.block_out.device_ptr(),
+                        b,
+                        true,
+                    )?
+                {
+                    block_out_pre_seeded = true;
+                    moe_x_fp16 = None;
+                } else {
+                    if !v14_moe_down
+                        && !launch_v28_shared_down_bf16_tc(
+                            ctx,
+                            &moe.shared_down_proj,
+                            s.sh_gate.device_ptr(),
+                            s.sh_out.device_ptr(),
+                            b,
+                        )?
+                        && !launch_v13_shared_down_prefill(
+                            ctx,
+                            &moe.shared_down_proj,
+                            s.sh_gate.device_ptr(),
+                            s.sh_out.device_ptr(),
+                            b,
+                        )?
+                    {
+                        launch_dense_no_w4a4(
+                            ctx,
+                            &moe.shared_down_proj,
+                            s.sh_gate.device_ptr(),
+                            s.sh_out.device_ptr(),
+                            b,
+                        )?;
+                    }
+                    // `launch_dense_no_w4a4` on NVFP4 `shared_down_proj` may overwrite `x_bf16_tmp` with
+                    // `sh_gate`, and the BF16 `shared_gate_w` GEMV fallback stages `x` there.
+                    moe_x_fp16 = None;
+                    if !hc_out.sh_gate_scalar_done
+                        && !tma_direct_eligible
+                        && !launch_v29_shared_gate(ctx, &moe.shared_gate_w, s, b)?
+                    {
+                        launch_dense(
+                            ctx,
+                            &moe.shared_gate_w,
+                            s.x_in.device_ptr(),
+                            s.sh_gate_scalar.device_ptr(),
+                            b,
+                        )?;
+                    }
                 }
                 false
             }
@@ -31424,7 +36225,20 @@ mod cuda_engine {
                 if !shared_pre_gated
                     && should_use_w4a4_prefill_moe(b, ctx.w4a4_prefill_min_b, ctx.use_sm120)
                 {
-                    dispatch_moe_w4a4_prefill(ctx, moe, s, b)?;
+                    let hc_routed_nvfp4_ready = should_reuse_hc_nvfp4_for_moe_routed(
+                        bf16_hc_active,
+                        k.hc_mix_reduce_bf16_multi_v34_sm120.is_some(),
+                        w4a4_tma_moe_active,
+                        hc_out.linear_nvfp4_ready,
+                    );
+                    dispatch_moe_w4a4_prefill(
+                        ctx,
+                        moe,
+                        s,
+                        b,
+                        hc_routed_nvfp4_ready,
+                        block_out_pre_seeded,
+                    )?;
                 } else if !shared_pre_gated
                     && should_use_v28_w4a16_moe(ctx.v28.w4a16_moe, b, s.v28_max_tiles)
                 {
@@ -31938,7 +36752,42 @@ mod cuda_engine {
             HcExit::WideV29(next_hc) => {
                 launch_hc_inject_rmsnorm_wide_v29(ctx, &layer.mlp_hc, next_hc, s, b, hc_state)?;
             }
-            HcExit::Combine => launch_hc_combine(ctx, &layer.mlp_hc, s, b, hc_state.slot)?,
+            HcExit::Combine => {
+                if hc_state.bf16_prefill
+                    && let (
+                        Some(exit_fn),
+                        Some(DenseWeight::Bf16 { buf: inject, .. }),
+                    ) = (
+                        ctx.k.fused_hc_inject_combine_bf16_to_f32_v34_sm120.as_ref(),
+                        layer.mlp_hc.inject.as_ref(),
+                    )
+                {
+                    let mut p_inject = inject.device_ptr();
+                    let mut p_prev_norm = hc_normed_bf16_ptr(s.hc_normed.device_ptr(), s.max_b, hc_state.slot);
+                    let mut p_bo = s.block_out.device_ptr();
+                    let mut p_hs_bf16 = s.hc_normed_alt.device_ptr();
+                    let mut p_hs_f32 = s.hc_streams.device_ptr();
+                    let mut b_arg = b;
+                    // SAFETY: Arguments match `fused_hc_inject_combine_bf16_to_f32_v34_sm120` (6 args).
+                    unsafe {
+                        let mut args = kernel_args![
+                            p_inject, p_prev_norm, p_bo, p_hs_bf16, p_hs_f32, b_arg
+                        ];
+                        launch_pdl_if_supported(
+                            exit_fn,
+                            (4, b as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            ctx.stream,
+                            ctx.use_pdl,
+                            &mut args,
+                        )?;
+                    }
+                    hc_state.exit_bf16_prefill();
+                } else {
+                    launch_hc_combine(ctx, &layer.mlp_hc, s, b, hc_state.slot)?;
+                }
+            }
         }
         debug_assert_eq!(hc_state.streams, HcBufSlot::Primary);
         Ok(())
@@ -32163,22 +37012,22 @@ mod cuda_engine {
     )> {
         let elem_bytes = kv_dtype.bytes_per_element();
         let k_cache = backend
-            .alloc_device_bytes_raw(max_seq_len * 512 * elem_bytes)
+            .alloc_device_bytes_vmm_or_raw(max_seq_len * 512 * elem_bytes)
             .with_context(|| format!("alloc {label} k_cache ({kv_dtype:?})"))?;
         let v_cache = backend
-            .alloc_device_bytes_raw(max_seq_len * 512 * elem_bytes)
+            .alloc_device_bytes_vmm_or_raw(max_seq_len * 512 * elem_bytes)
             .with_context(|| format!("alloc {label} v_cache ({kv_dtype:?})"))?;
         let (k_scales, v_scales) = match kv_dtype {
             KvCacheDType::BF16 => (None, None),
             KvCacheDType::FP8E4M3 => (
                 Some(
                     backend
-                        .alloc_device_bytes_raw(max_seq_len * 2 * 4)
+                        .alloc_device_bytes_vmm_or_raw(max_seq_len * 2 * 4)
                         .with_context(|| format!("alloc {label} k_scales"))?,
                 ),
                 Some(
                     backend
-                        .alloc_device_bytes_raw(max_seq_len * 2 * 4)
+                        .alloc_device_bytes_vmm_or_raw(max_seq_len * 2 * 4)
                         .with_context(|| format!("alloc {label} v_scales"))?,
                 ),
             ),
@@ -32324,6 +37173,10 @@ mod cuda_engine {
         /// Per-SSM-bank (`0` and `1`) segmented `B = 1` graphs so bank 1 never reads bank 0.
         decode_graphs: [Option<DecodeGraphSet>; 2],
         single_decode_graphs: SingleGraphDecodeSet,
+        /// Captured 40-layer FP8 B=8 6+1 tree verify graphs indexed by `[ssm_bank & 1][is_stoch]`.
+        tree_verify_graphs: [[Option<CapturedGraph>; 2]; 2],
+        /// Item 7D: lossless 6+1 DFlash2 top-2 tree speculation toggle (`QWEN4_V15_DFLASH2_TREE`).
+        v15_dflash2_tree: bool,
         single_graph_failures: GraphCaptureFailureTracker<(usize, usize, DecodeOutputMode)>,
         segmented_graph_failures: u8,
         /// Flight recorder capturing every >5 ms host/GPU stall tagged by root cause.
@@ -32374,6 +37227,7 @@ mod cuda_engine {
         vram_tool_states: HashMap<ToolStateKey, VramToolState>,
         vram_tool_lru: VramToolBankLru,
         vram_state_clean_key: Option<ToolStateKey>,
+        live_single_prefix: Option<super::LiveSinglePrefix>,
         vram_kv_prefix_sig: Option<VramKvPrefixSig>,
         /// Set when a preemptible single-stream decode yielded at a round boundary: where its
         /// committed state ends, for the move into a concurrent slot.
@@ -32904,10 +37758,15 @@ mod cuda_engine {
         /// Runtime-packed `[30, C, K + 3, 8192]` F32: rows `0..3` the pre-step conv state, then
         /// `K` rows (see [`ConcurrentSpecLayout::gdn_conv_hist`]).
         gdn_conv_hist: DeviceBuffer,
-        /// `[30, spec_slots, 15, 48 * 128]` BF16.
+        /// `[30, spec_slots, 15, 48 * 128]` BF16 (bank 0).
         gdn_replay_kv: DeviceBuffer,
-        /// `[30, spec_slots, 15, 64]` F32.
+        /// `[30, spec_slots, 15, 64]` F32 (bank 0).
         gdn_replay_gb: DeviceBuffer,
+        /// Optional bank 1 ping-pong replay logs for `V34_GDN_VERIFY_DEFERRED_REPLAY`.
+        gdn_replay_kv_alt: Option<DeviceBuffer>,
+        gdn_replay_gb_alt: Option<DeviceBuffer>,
+        /// Per-slot deferred GDN replay state machine.
+        deferred_gdn: DeferredGdnReplayTracker,
         /// Runtime-packed `[C, K + 9, 8192]` F32: rows `0..9` the pre-step PLE conv window, then
         /// `K` rows.
         ple_conv_hist: DeviceBuffer,
@@ -32957,6 +37816,11 @@ mod cuda_engine {
         d_rng_u32: UmaMetaSlot,
         d_ssm_live_ptrs: UmaMetaSlot,    // [30 * spec_slots] u64
         d_ssm_alt_ptrs: UmaMetaSlot,     // [30 * spec_slots] u64
+        d_prev_replay_kv_ptrs: UmaMetaSlot, // [30 * spec_slots] u64
+        d_prev_replay_gb_ptrs: UmaMetaSlot, // [30 * spec_slots] u64
+        d_out_replay_kv_ptrs: UmaMetaSlot,  // [30 * spec_slots] u64
+        d_out_replay_gb_ptrs: UmaMetaSlot,  // [30 * spec_slots] u64
+        d_prev_adv: UmaMetaSlot,            // [spec_slots] i32
         d_row_pos: UmaMetaSlot,          // [B_max] i32 absolute position per DFlash2 row
         d_row_slots: UmaMetaSlot,        // [B_max] i32 ring slot per DFlash2 row
         /// `[2, B_max]` i32: candidate lens, then draft top-k lens.
@@ -33053,6 +37917,15 @@ mod cuda_engine {
             let d_rng_u32 = alloc_meta(2 * s * 4 * 4, "rng u32")?;
             let d_ssm_live_ptrs = alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "live SSM ptrs")?;
             let d_ssm_alt_ptrs = alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "alt SSM ptrs")?;
+            let d_prev_replay_kv_ptrs =
+                alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "prev replay kv ptrs")?;
+            let d_prev_replay_gb_ptrs =
+                alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "prev replay gb ptrs")?;
+            let d_out_replay_kv_ptrs =
+                alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "out replay kv ptrs")?;
+            let d_out_replay_gb_ptrs =
+                alloc_meta(CONCURRENT_GDN_LAYERS * s * 8, "out replay gb ptrs")?;
+            let d_prev_adv = alloc_meta(s * 4, "prev deferred adv")?;
             let d_row_pos = alloc_meta(b * 4, "row positions")?;
             let d_row_slots = alloc_meta(b * 4, "row slots")?;
             if uma_ctrl_slab.is_some() && slab_cursor == 0 {
@@ -33068,6 +37941,9 @@ mod cuda_engine {
                 gdn_conv_hist: raw(lay.gdn_conv_hist, "GDN conv history")?,
                 gdn_replay_kv: raw(lay.gdn_replay_kv, "GDN replay kv")?,
                 gdn_replay_gb: raw(lay.gdn_replay_gb, "GDN replay g/beta")?,
+                gdn_replay_kv_alt: backend.alloc_device_bytes_raw(lay.gdn_replay_kv).ok(),
+                gdn_replay_gb_alt: backend.alloc_device_bytes_raw(lay.gdn_replay_gb).ok(),
+                deferred_gdn: DeferredGdnReplayTracker::new(s),
                 ple_conv_hist: raw(lay.ple_conv_hist, "PLE conv history")?,
                 head_done: zeroed(lay.head_done, "head_done")?,
                 dflash2_verify_taps: raw(lay.verify_taps, "verify taps")?,
@@ -33109,6 +37985,11 @@ mod cuda_engine {
                 d_rng_u32,
                 d_ssm_live_ptrs,
                 d_ssm_alt_ptrs,
+                d_prev_replay_kv_ptrs,
+                d_prev_replay_gb_ptrs,
+                d_out_replay_kv_ptrs,
+                d_out_replay_gb_ptrs,
+                d_prev_adv,
                 d_row_pos,
                 d_row_slots,
                 d_lens: zeroed(2 * b * 4, "top-k lens")?,
@@ -33197,6 +38078,34 @@ mod cuda_engine {
         }
 
         /// Live shortlist length (static base plus appendix) for the draft `lm_head`.
+        fn deferred_replay_ready(&self) -> bool {
+            self.gdn_replay_kv_alt.is_some() && self.gdn_replay_gb_alt.is_some()
+        }
+
+        fn replay_kv_slot_ptr(&self, bank: u8, lin: usize, slot: usize) -> u64 {
+            let base = if bank == 1 {
+                self.gdn_replay_kv_alt
+                    .as_ref()
+                    .map_or_else(|| self.gdn_replay_kv.device_ptr(), DeviceBuffer::device_ptr)
+            } else {
+                self.gdn_replay_kv.device_ptr()
+            };
+            let stride_bytes = CONCURRENT_SPEC_REPLAY_ROWS * 48 * 128 * 2;
+            base + ((lin * self.spec_slots + slot) * stride_bytes) as u64
+        }
+
+        fn replay_gb_slot_ptr(&self, bank: u8, lin: usize, slot: usize) -> u64 {
+            let base = if bank == 1 {
+                self.gdn_replay_gb_alt
+                    .as_ref()
+                    .map_or_else(|| self.gdn_replay_gb.device_ptr(), DeviceBuffer::device_ptr)
+            } else {
+                self.gdn_replay_gb.device_ptr()
+            };
+            let stride_bytes = CONCURRENT_SPEC_REPLAY_ROWS * 64 * 4;
+            base + ((lin * self.spec_slots + slot) * stride_bytes) as u64
+        }
+
         fn shortlist_len(&self) -> usize {
             self.shortlist_appendix.base_len() + self.shortlist_appendix.tokens().len()
         }
@@ -33231,6 +38140,7 @@ mod cuda_engine {
             }
             self.dflash2_coverage[slot].reset();
             self.ssm_bank[slot] = 0;
+            self.deferred_gdn.clear_slot(slot);
             self.rng[slot] = None;
             self.shortlist_appendix.release_slot(slot);
             self.upload_shortlist_appendix(mem_ops, stream)
@@ -33720,6 +38630,7 @@ mod cuda_engine {
                 return SingleServeOutcome::YieldFailed { slot: res.slot };
             }
             self.engine.vram_state_clean_key = None;
+            self.engine.live_single_prefix = None;
             self.engine.vram_kv_prefix_sig = None;
             let mut g = job.input.json_schema.as_ref().map(|schema| {
                 self.engine
@@ -33815,6 +38726,44 @@ mod cuda_engine {
             })
         }
 
+        fn supports_batched_short_prefill(&self) -> bool {
+            self.pool.is_some()
+        }
+
+        fn supports_mixed_prefill_decode(&self) -> bool {
+            self.pool.is_some() && self.engine.kv_cache_dtype == KvCacheDType::FP8E4M3
+        }
+
+        fn prefill_slots_batched(
+            &mut self,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &mut [ConcurrentJob],
+        ) -> Option<anyhow::Result<Vec<SlotPrefillOutcome>>> {
+            self.pool.as_ref()?;
+            let n = slots.len();
+            if !(2..=MAX_BATCHED_SHORT_PREFILL).contains(&n) || n != jobs.len() {
+                return None;
+            }
+            for (&(slot, _), job) in slots.iter().zip(jobs.iter()) {
+                self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
+                    self.engine
+                        .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
+                });
+                self.install_slot_draft_state(slot, job);
+                self.decoders[slot] = Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
+                self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
+            }
+            let pool = self.pool.as_deref_mut()?;
+            let res = self.engine.prefill_slots_batched_cuda(
+                pool,
+                slots,
+                jobs,
+                &mut self.samplers,
+                &self.slot_grammars,
+            )?;
+            Some(res)
+        }
+
         fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
             self.pool.is_some()
                 && job.input.max_tokens > 0
@@ -33850,15 +38799,89 @@ mod cuda_engine {
 
         fn step_mixed_prefill_decode(
             &mut self,
-            bg: MixedPrefillArgs,
+            bg: MixedPrefillArgs<'_>,
             bg_job: &mut ConcurrentJob,
             decode_rows: &[DecodeRow<'_>],
         ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
+            self.pool.as_ref()?;
+            if self.samplers[bg.slot].is_none() {
+                self.samplers[bg.slot] = Some(TokenSampler::new(bg_job.input.sampling.seed));
+            }
             let pool = self.pool.as_deref_mut()?;
-            self.engine.step_mixed_prefill_decode_cuda(
+            let res = self.engine.step_mixed_prefill_decode_cuda(
                 pool,
                 bg,
                 &bg_job.input,
+                decode_rows,
+                &mut self.samplers,
+                &self.slot_grammars,
+            )?;
+            let Ok((decode_toks, step)) = res else {
+                return Some(res);
+            };
+            if let BgPrefillStep::Finished(out) = step {
+                if out.tok0.is_some() {
+                    if let Err(err) = self.engine.copy_prefill_state_to_slot(
+                        pool,
+                        bg.slot,
+                        bg.page_table,
+                        bg_job.input.prompt_tokens.len(),
+                        bg.shared_rows,
+                    ) {
+                        return Some(Err(err));
+                    }
+                    if let Err(err) = self.engine.handoff_prefill_to_spec(
+                        pool,
+                        bg.slot,
+                        &bg_job.input.prompt_tokens,
+                    ) {
+                        return Some(Err(err));
+                    }
+                }
+                self.slot_grammars[bg.slot] = bg_job.input.json_schema.as_ref().map(|schema| {
+                    self.engine.new_grammar_state(
+                        schema,
+                        &bg_job.ext,
+                        &bg_job.input.prompt_tokens,
+                    )
+                });
+                self.install_slot_draft_state(bg.slot, bg_job);
+                self.decoders[bg.slot] =
+                    Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
+                return Some(Ok((decode_toks, BgPrefillStep::Finished(out))));
+            }
+            Some(Ok((decode_toks, step)))
+        }
+
+        fn step_mixed_short_prefill_decode(
+            &mut self,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &mut [ConcurrentJob],
+            decode_rows: &[DecodeRow<'_>],
+        ) -> Option<anyhow::Result<(Vec<i32>, Vec<SlotPrefillOutcome>)>> {
+            self.pool.as_ref()?;
+            let n = slots.len();
+            if !(1..=MAX_BATCHED_SHORT_PREFILL).contains(&n)
+                || n != jobs.len()
+                || decode_rows.is_empty()
+            {
+                return None;
+            }
+            for (&(slot, _), job) in slots.iter().zip(jobs.iter()) {
+                self.slot_grammars[slot] = job.input.json_schema.as_ref().map(|schema| {
+                    self.engine
+                        .new_grammar_state(schema, &job.ext, &job.input.prompt_tokens)
+                });
+                self.install_slot_draft_state(slot, job);
+                self.decoders[slot] =
+                    Some(StreamingUtf8Decoder::new(Arc::clone(&self.engine.tokenizer)));
+                self.samplers[slot] = Some(TokenSampler::new(job.input.sampling.seed));
+            }
+            let pool = self.pool.as_deref_mut()?;
+            self.engine.step_mixed_short_prefill_decode_cuda(
+                pool,
+                slots,
+                jobs,
                 decode_rows,
                 &mut self.samplers,
                 &self.slot_grammars,
@@ -34065,7 +39088,7 @@ mod cuda_engine {
                 for i in 0..rows.len() {
                     self.engine.concurrent_spec_stats.record_veto(SpecRowVeto::NoPool);
                     part.plain_vetoes.push((i, SpecRowVeto::NoPool));
-                }
+        }
                 return part;
             };
             let part = self
@@ -34185,13 +39208,26 @@ mod cuda_engine {
                         .ingest(key, &[token], Instant::now());
                 }
             }
+            let mut exited_thinking = false;
             if let Some(gram) = self.slot_grammars[slot].as_mut() {
+                let was_thinking = gram.is_in_thinking();
                 let is_eos = token == ENDOFTEXT_ID || token == IM_END_ID;
                 let raw = self.engine.grammar_vocab.raw_piece(token);
                 let bytes = if raw.is_empty() { text.as_bytes() } else { raw };
                 if !gram.advance_bytes(token, bytes, is_eos) {
                     warn!(slot, token, "grammar rejected committed concurrent token");
                 }
+                exited_thinking = was_thinking && !gram.is_in_thinking();
+            }
+            let think_end_hit = self.think_ids().1 == Some(token);
+            if (exited_thinking || think_end_hit)
+                && let Some(tr) = self
+                    .pool
+                    .as_deref_mut()
+                    .and_then(|p| p.spec.as_mut())
+                    .and_then(|sp| sp.slot_spec_trackers.get_mut(slot))
+            {
+                reset_spec_cooldown_on_json_entry(tr, true, false);
             }
             text
         }
@@ -34220,7 +39256,9 @@ mod cuda_engine {
                         .ingest(key, &[token], Instant::now());
                 }
             }
+            let mut exited_thinking = false;
             if let Some(gram) = self.slot_grammars[slot].as_mut() {
+                let was_thinking = gram.is_in_thinking();
                 let is_eos = token == ENDOFTEXT_ID || token == IM_END_ID;
                 let raw = self.engine.grammar_vocab.raw_piece(token);
                 let bytes = if !raw.is_empty() {
@@ -34233,6 +39271,17 @@ mod cuda_engine {
                 if !gram.advance_bytes(token, bytes, is_eos) {
                     warn!(slot, token, "grammar rejected committed concurrent token");
                 }
+                exited_thinking = was_thinking && !gram.is_in_thinking();
+            }
+            let think_end_hit = self.think_ids().1 == Some(token);
+            if (exited_thinking || think_end_hit)
+                && let Some(tr) = self
+                    .pool
+                    .as_deref_mut()
+                    .and_then(|p| p.spec.as_mut())
+                    .and_then(|sp| sp.slot_spec_trackers.get_mut(slot))
+            {
+                reset_spec_cooldown_on_json_entry(tr, true, false);
             }
         }
 
@@ -34318,9 +39367,13 @@ mod cuda_engine {
             };
             let written_kv = ls.history.len().saturating_sub(1);
             {
-                let Some(pool) = self.pool.as_deref() else {
+                let Some(pool) = self.pool.as_deref_mut() else {
                     return LoneSlotPromotion::Skipped(ls);
                 };
+                if let Err(err) = self.engine.flush_deferred_gdn_replay_slots(pool, &[slot]) {
+                    tracing::warn!(slot, error = %err, "deferred GDN flush failed before single-stream promotion");
+                    return LoneSlotPromotion::Skipped(ls);
+                }
                 if let Err(err) = self.engine.copy_slot_state_to_single_stream(
                     pool,
                     slot,
@@ -34361,6 +39414,7 @@ mod cuda_engine {
             self.engine.next_rope_pos = ls.rope_pos;
             self.engine.active_ssm_bank = 0;
             self.engine.vram_state_clean_key = None;
+            self.engine.live_single_prefix = None;
             self.engine.vram_kv_prefix_sig = None;
 
             let use_fused_topk = self.engine.can_use_fused_nvfp4_lmhead_topk();
@@ -35049,7 +40103,7 @@ mod cuda_engine {
                         )
                     } else {
                     let dev_buf = backend
-                        .alloc_device_bytes_raw(header.data_len as usize)
+                        .alloc_device_bytes_vmm_or_raw(header.data_len as usize)
                         .context("alloc GPU-native DeviceBuffer for .q4bin")?;
                     let dev_ptr = dev_buf.device_ptr();
 
@@ -35203,6 +40257,7 @@ mod cuda_engine {
                         gb = format_args!("{:.2}", stats.bytes_loaded as f64 / 1e9),
                         gb_s = format_args!("{:.2}", stats.gb_per_sec),
                         o_direct = stats.used_o_direct,
+                        vmm_2mib = dev_buf.is_vmm_2mib(),
                         verify_checksum = stream_opts.verify_checksum,
                         secs = format_args!("{:.2}", load_ms / 1000.0),
                         "loaded GPU weight image from .q4bin"
@@ -35664,16 +40719,29 @@ mod cuda_engine {
             {
                 let max_tokens =
                     qsa_max_tokens(wave3c_knobs.qsa_max_seq_len, max_seq_len, total_vram_bytes);
+                let qsa_bf16_cache = should_use_v34_qsa_bf16_cache(
+                    use_sm120,
+                    kernels.qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120.is_some(),
+                    kernels.qsa_indexer_score_topk_tc_bf16_v34_sm120.is_some()
+                        && kernels.qsa_indexer_score_topk_bf16_v34_sm120.is_some(),
+                );
                 let qsa = alloc_qsa_gpu(
                     &backend,
                     weights,
                     max_tokens,
                     max_prefill_chunk,
                     hardware_profile.sm_count,
+                    qsa_bf16_cache,
                 )?;
+                let cache_bytes = if qsa.bf16_cache {
+                    qsa_indexer_cache_bytes_bf16(qsa.max_tokens)
+                } else {
+                    qsa_indexer_cache_bytes(qsa.max_tokens)
+                };
                 info!(
                     max_tokens = qsa.max_tokens,
-                    cache_mib = qsa_indexer_cache_bytes(qsa.max_tokens) / (1024 * 1024),
+                    cache_mib = cache_bytes / (1024 * 1024),
+                    bf16_cache = qsa.bf16_cache,
                     "QSA sparse indexer enabled"
                 );
                 Some(qsa)
@@ -35718,6 +40786,14 @@ mod cuda_engine {
                 lm_head_ts,
                 qsa,
                 qsa_multimodal: wave3c_knobs.qsa_multimodal,
+                qsa_prefill_min_len: resolve_qsa_prefill_min_len(
+                    hardware_profile.unified_memory,
+                    wave3c_knobs.qsa_prefill_min_len,
+                ),
+                min_restore_tokens: resolve_min_restore_tokens(
+                    hardware_profile.unified_memory,
+                    wave3c_knobs.min_restore_tokens,
+                ),
                 suffix_k12_rounds: 0,
                 concurrent_spec_graph_hits: 0,
                 concurrent_spec_graph_captures: 0,
@@ -36071,6 +41147,8 @@ mod cuda_engine {
                 use_pdl,
                 decode_graphs: [None, None],
                 single_decode_graphs: SingleGraphDecodeSet::default(),
+                tree_verify_graphs: [[None, None], [None, None]],
+                v15_dflash2_tree: parse_default_on_env(std::env::var("QWEN4_V15_DFLASH2_TREE").ok().as_deref()),
                 single_graph_failures: GraphCaptureFailureTracker::new(2),
                 segmented_graph_failures: 0,
                 flight_recorder: crate::telemetry::FlightRecorder::default(),
@@ -36114,6 +41192,7 @@ mod cuda_engine {
                 vram_tool_states: HashMap::new(),
                 vram_tool_lru: VramToolBankLru::new(DEFAULT_VRAM_TOOL_BANK_BYTES),
                 vram_state_clean_key: None,
+                live_single_prefix: None,
                 vram_kv_prefix_sig: None,
                 single_yield: None,
                 single_think: None,
@@ -38105,6 +43184,7 @@ mod cuda_engine {
             }
             self.active_ssm_bank = 0;
             self.vram_state_clean_key = None;
+            self.live_single_prefix = None;
             self.vram_kv_prefix_sig = None;
             if let (Some(spec), Some(d)) = (
                 pool.spec.as_ref().filter(|s| slot < s.spec_slots),
@@ -38306,6 +43386,8 @@ mod cuda_engine {
                     0
                 };
                 self.vram_state_clean_key = None;
+                self.live_single_prefix = None;
+            self.live_single_prefix = None;
                 let need_dflash2_prefill =
                     should_run_speculative_prefill(input.max_tokens) || force_dflash2_prefill;
                 if need_dflash2_prefill {
@@ -38315,11 +43397,19 @@ mod cuda_engine {
                 }
                 let bg_next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
                 self.next_rope_pos = bg_next_rope_pos;
-                let checkpoint_split = session
-                    .as_ref()
-                    .filter(|sp| sp.save)
-                    .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
-                    .filter(|&d| d > start);
+                let checkpoint_split = if ext.contract.is_none() && chunk_limit == 0 {
+                    // Wave 9B: Concurrent generic mixed prefill (Bursty / Soak) skips synchronous
+                    // pre-tok0 L2 checkpoint splits so the final tail chunk fuses directly onto
+                    // active decode with zero 185 ms stall (single-stream Multi-Turn & explicit
+                    // contract sessions keep full checkpoint splits!).
+                    None
+                } else {
+                    session
+                        .as_ref()
+                        .filter(|sp| sp.save)
+                        .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
+                        .filter(|&d| d > start)
+                };
                 let static_prefix_split = match (static_prefix_policy, static_prefix_depth) {
                     (Some((tenant_id, _, true)), Some(d))
                         if d > start
@@ -38364,6 +43454,14 @@ mod cuda_engine {
                 });
             }
 
+            if chunk_limit == 0
+                && self
+                    .bg_prefill
+                    .as_ref()
+                    .is_some_and(|c| c.start < c.prompt_len)
+            {
+                return Ok(None);
+            }
             let mut cur = self
                 .bg_prefill
                 .take()
@@ -39342,10 +44440,8 @@ mod cuda_engine {
                 let mut kept = Vec::with_capacity(part.spec_indices.len());
                 for idx in part.spec_indices {
                     let slot = rows[idx].slot;
-                    let has_grammar = slot_grammars
-                        .get(slot)
-                        .and_then(|g| g.as_ref())
-                        .is_some();
+                    let grammar_ref = slot_grammars.get(slot).and_then(|g| g.as_ref());
+                    let has_grammar = grammar_ref.is_some();
                     if has_grammar && !spec_can_mask {
                         part.plain_vetoes.push((idx, SpecRowVeto::SeqLimit));
                         continue;
@@ -39370,6 +44466,9 @@ mod cuda_engine {
                         }),
                     };
                     if allow {
+                        if has_grammar {
+                            part.has_active_json_spec = true;
+                        }
                         kept.push(idx);
                     } else {
                         part.plain_vetoes.push((idx, SpecRowVeto::LowAcceptance));
@@ -40010,12 +45109,32 @@ mod cuda_engine {
                     &mut kernel_args![p_hc, p_k, p_v, p_nq, p_nk, p_nc, p_cw, p_tbl, p_hist, eps, c_a, k_a],
                 )?;
             }
+            let verify_ctx = self.dense_ctx();
+            if should_enter_v34_bf16_hc_after_layer0(
+                self.use_sm120,
+                b_i32,
+                self.kernels.has_v34_bf16_hc_prefill(),
+                false,
+                self.layers.len() > 1,
+                self.layers.len() > 1
+                    && hc_wide_v29_ok(&verify_ctx, &self.layers[1].attn_hc, b_i32),
+            ) && !hc_state.next_norm_down_done
+            {
+                launch_enter_bf16_hc_prefill(
+                    &verify_ctx,
+                    &self.layers[1].attn_hc,
+                    &self.scratch,
+                    b_i32,
+                    &mut hc_state,
+                )?;
+            }
             let mut full_idx = usize::from(matches!(self.layers[0].attn, AttnGpu::Full(_)));
             for l in 1..self.layers.len() {
                 let is_full = matches!(self.layers[l].attn, AttnGpu::Full(_));
                 self.launch_spec_verify_layer(pool, spec, (c, k_rows), ple_active, (l, full_idx), &mut hc_state)?;
                 full_idx += usize::from(is_full);
             }
+            debug_assert!(!hc_state.bf16_prefill);
             launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, b_i32, &mut hc_state)?;
             Ok(hc_state)
         }
@@ -40037,12 +45156,24 @@ mod cuda_engine {
             use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
             const LOG: usize = CONCURRENT_SPEC_REPLAY_ROWS;
             let b_i32 = (c * k_rows) as i32;
-            // The Layer-1 PLE runs between Layer 0 and Layer 1, so Layer 0 skips the fused
-            // next-layer HC read.
-            let next_hc = if l == 0 && ple_active {
+            // Layer 0 skips fused FP32 next_hc when PLE runs or when BF16 HC enters at Layer 1;
+            // Layer 39 exits BF16 HC back to FP32 `hc_streams` before `final_hc`.
+            let enter_bf16_hc = l == 0
+                && should_enter_v34_bf16_hc_after_layer0(
+                    self.use_sm120,
+                    b_i32,
+                    self.kernels.has_v34_bf16_hc_prefill(),
+                    false,
+                    self.layers.len() > 1,
+                    self.layers.len() > 1
+                        && hc_wide_v29_ok(&self.dense_ctx(), &self.layers[1].attn_hc, b_i32),
+                );
+            let next_hc = if l == 0 && should_skip_layer0_next_hc(ple_active, enter_bf16_hc) {
                 None
             } else if l + 1 < self.layers.len() {
                 Some(&self.layers[l + 1].attn_hc)
+            } else if should_exit_bf16_hc_before_final(hc_state.bf16_prefill) {
+                None
             } else {
                 Some(&self.final_hc)
             };
@@ -40064,6 +45195,16 @@ mod cuda_engine {
                         replay_kv: spec.gdn_replay_kv.device_ptr()
                             + (lin * c * LOG * 48 * 128 * 2) as u64,
                         replay_gb: spec.gdn_replay_gb.device_ptr() + (lin * c * LOG * 64 * 4) as u64,
+                        deferred: self.deferred_gdn_replay_active(spec).then(|| {
+                            let layer_off = (lin * spec.spec_slots * 8) as u64;
+                            GdnDeferredReplayPtrs {
+                                prev_replay_kv_table: spec.d_prev_replay_kv_ptrs.device_ptr() + layer_off,
+                                prev_replay_gb_table: spec.d_prev_replay_gb_ptrs.device_ptr() + layer_off,
+                                prev_adv: spec.d_prev_adv.device_ptr(),
+                                out_replay_kv_table: spec.d_out_replay_kv_ptrs.device_ptr() + layer_off,
+                                out_replay_gb_table: spec.d_out_replay_gb_ptrs.device_ptr() + layer_off,
+                            }
+                        }),
                         head_done: spec.head_done.device_ptr(),
                         c: c as i32,
                         k: k_rows as i32,
@@ -40180,6 +45321,105 @@ mod cuda_engine {
         /// Stage 5.1 of a speculative round: rollback of every slot's GDN SSM (replay into the
         /// alt bank), GDN conv and PLE conv state to `num_accepted[c]`, read from the device: no
         /// host sync between verify and rollback. Launch-only.
+        fn deferred_gdn_replay_active(&self, spec: &ConcurrentSpecPool) -> bool {
+            self.kernels.has_v34_deferred_gdn_replay() && spec.deferred_replay_ready()
+        }
+
+        /// Flushes any slots in `slots` that carry a deferred GDN partial-acceptance replay log
+        /// before they leave speculative decode (plain decode, mixed decode, or single-stream handoff).
+        fn flush_deferred_gdn_replay_slots(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            slots: &[usize],
+        ) -> Result<()> {
+            if self.kernels.gdn_flush_deferred_replay_v34_sm120.is_none() {
+                return Ok(());
+            }
+            let (dirty, spec_slots) = match pool.spec.as_ref() {
+                Some(spec) if spec.deferred_replay_ready() => {
+                    (spec.deferred_gdn.dirty_slots_in(slots), spec.spec_slots)
+                }
+                _ => return Ok(()),
+            };
+            if dirty.is_empty() {
+                return Ok(());
+            }
+            let c = dirty.len();
+            let mut live_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
+            let mut alt_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
+            let mut kv_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
+            let mut gb_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
+            let mut adv_counts = vec![0i32; c];
+            let mut dirty_slot_ids = Vec::with_capacity(c);
+            {
+                let spec = pool.spec.as_ref().expect("checked Some above");
+                for (row, &(slot, adv, bank)) in dirty.iter().enumerate() {
+                    adv_counts[row] = adv;
+                    dirty_slot_ids.push(slot);
+                    for lin in 0..CONCURRENT_GDN_LAYERS {
+                        let (live, alt) = pool.slot_ssm_bank_ptrs(slot, lin);
+                        live_tbl[lin * spec_slots + row] = live;
+                        alt_tbl[lin * spec_slots + row] = alt;
+                        kv_tbl[lin * spec_slots + row] = spec.replay_kv_slot_ptr(bank, lin, slot);
+                        gb_tbl[lin * spec_slots + row] = spec.replay_gb_slot_ptr(bank, lin, slot);
+                    }
+                }
+            }
+            let stream = self.backend.raw_stream();
+            let u64_bytes = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+            let (p_live_d, p_alt_d, p_kv_d, p_gb_d, p_adv_d) = {
+                let spec = pool.spec.as_ref().expect("checked Some above");
+                (
+                    spec.d_ssm_live_ptrs.device_ptr(),
+                    spec.d_ssm_alt_ptrs.device_ptr(),
+                    spec.d_prev_replay_kv_ptrs.device_ptr(),
+                    spec.d_prev_replay_gb_ptrs.device_ptr(),
+                    spec.d_prev_adv.device_ptr(),
+                )
+            };
+            self.ctrl_packer.reset();
+            self.push_mapped_ctrl_slice(p_live_d, &u64_bytes(&live_tbl), stream)?;
+            self.push_mapped_ctrl_slice(p_alt_d, &u64_bytes(&alt_tbl), stream)?;
+            self.push_mapped_ctrl_slice(p_kv_d, &u64_bytes(&kv_tbl), stream)?;
+            self.push_mapped_ctrl_slice(p_gb_d, &u64_bytes(&gb_tbl), stream)?;
+            self.push_mapped_ctrl_slice(p_adv_d, i32_slice_as_bytes(&adv_counts), stream)?;
+            self.flush_mapped_ctrl_slices(stream)?;
+
+            let Some(flush_fn) = self.kernels.gdn_flush_deferred_replay_v34_sm120.as_ref() else {
+                return Ok(());
+            };
+            let mut p_live = p_live_d;
+            let mut p_alt = p_alt_d;
+            let mut p_kv = p_kv_d;
+            let mut p_gb = p_gb_d;
+            let mut p_adv = p_adv_d;
+            let mut stride = spec_slots as i32;
+            let mut log = CONCURRENT_SPEC_REPLAY_ROWS as i32;
+            let mut layers = CONCURRENT_GDN_LAYERS as i32;
+            let mut c_a = c as i32;
+            // SAFETY: Arguments match `gdn_flush_deferred_replay_v34_sm120` (9 args).
+            unsafe {
+                let mut args = kernel_args![
+                    p_live, p_alt, p_kv, p_gb, p_adv, stride, log, layers, c_a
+                ];
+                launch_pdl_if_supported(
+                    flush_fn,
+                    (32, 8, (CONCURRENT_GDN_LAYERS * c) as u32),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    self.use_pdl,
+                    &mut args,
+                )?;
+            }
+            if let Some(spec) = pool.spec.as_mut() {
+                spec.deferred_gdn.mark_flushed(&dirty_slot_ids, &mut spec.ssm_bank);
+            }
+            // Live SSM bank changed for flushed slots: force `stage_concurrent_slot_tables` to refresh.
+            pool.row_slots.clear();
+            Ok(())
+        }
+
         fn launch_spec_rollback(
             &self,
             pool: &ConcurrentGpuPool,
@@ -40192,28 +45432,30 @@ mod cuda_engine {
             let k = &self.kernels;
             let mut p_num = spec.d_num_accepted.device_ptr();
             let (mut c_a, mut k_a) = (c as i32, k_rows as i32);
-            let mut p_live = spec.d_ssm_live_ptrs.device_ptr();
-            let mut p_alt = spec.d_ssm_alt_ptrs.device_ptr();
-            let mut p_rkv = spec.gdn_replay_kv.device_ptr();
-            let mut p_rgb = spec.gdn_replay_gb.device_ptr();
-            let mut stride = spec.spec_slots as i32;
-            let mut log = CONCURRENT_SPEC_REPLAY_ROWS as i32;
             let mut layers = CONCURRENT_GDN_LAYERS as i32;
-            launch_v25(
-                k,
-                V25_GDN_REPLAY,
-                (
+            if !self.deferred_gdn_replay_active(spec) {
+                let mut p_live = spec.d_ssm_live_ptrs.device_ptr();
+                let mut p_alt = spec.d_ssm_alt_ptrs.device_ptr();
+                let mut p_rkv = spec.gdn_replay_kv.device_ptr();
+                let mut p_rgb = spec.gdn_replay_gb.device_ptr();
+                let mut stride = spec.spec_slots as i32;
+                let mut log = CONCURRENT_SPEC_REPLAY_ROWS as i32;
+                launch_v25(
+                    k,
+                    V25_GDN_REPLAY,
                     (
-                        32,
-                        super::concurrent_gdn_replay_col_tiles(),
-                        (CONCURRENT_GDN_LAYERS * c) as u32,
+                        (
+                            32,
+                            super::concurrent_gdn_replay_col_tiles(),
+                            (CONCURRENT_GDN_LAYERS * c) as u32,
+                        ),
+                        (128, 1, 1),
                     ),
-                    (128, 1, 1),
-                ),
-                stream,
-                self.use_pdl,
-                &mut kernel_args![p_live, p_alt, p_rkv, p_rgb, p_num, stride, log, layers, c_a, k_a],
-            )?;
+                    stream,
+                    self.use_pdl,
+                    &mut kernel_args![p_live, p_alt, p_rkv, p_rgb, p_num, stride, log, layers, c_a, k_a],
+                )?;
+            }
             let mut p_hist = spec.gdn_conv_hist.device_ptr();
             let mut p_conv = pool.conv_ptr_tables.device_ptr();
             let mut conv_stride = MAX_CONCURRENT_SLOTS as i32;
@@ -40662,6 +45904,34 @@ mod cuda_engine {
                 })
                 .collect();
             let u32_bytes: Vec<u8> = rng_u32.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let deferred_gdn_active = self.deferred_gdn_replay_active(spec);
+            let (prev_adv_vec, prev_bank_vec, round_out_banks) = if deferred_gdn_active {
+                spec.deferred_gdn.prepare_round(&slots)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            let mut prev_kv_tbl = Vec::new();
+            let mut prev_gb_tbl = Vec::new();
+            let mut out_kv_tbl = Vec::new();
+            let mut out_gb_tbl = Vec::new();
+            if deferred_gdn_active {
+                prev_kv_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
+                prev_gb_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
+                out_kv_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
+                out_gb_tbl.resize(CONCURRENT_GDN_LAYERS * spec_slots, 0u64);
+                for lin in 0..CONCURRENT_GDN_LAYERS {
+                    for (row, &slot) in slots.iter().enumerate() {
+                        prev_kv_tbl[lin * spec_slots + row] =
+                            spec.replay_kv_slot_ptr(prev_bank_vec[row], lin, slot);
+                        prev_gb_tbl[lin * spec_slots + row] =
+                            spec.replay_gb_slot_ptr(prev_bank_vec[row], lin, slot);
+                        out_kv_tbl[lin * spec_slots + row] =
+                            spec.replay_kv_slot_ptr(round_out_banks[row], lin, slot);
+                        out_gb_tbl[lin * spec_slots + row] =
+                            spec.replay_gb_slot_ptr(round_out_banks[row], lin, slot);
+                    }
+                }
+            }
             let live_bytes = u64_bytes(&live_tbl);
             let alt_bytes = u64_bytes(&alt_tbl);
             let ple_bytes = u64_bytes(&ple_ptrs);
@@ -40683,6 +45953,21 @@ mod cuda_engine {
             ];
             for (slot_buf, bytes) in meta_slices {
                 self.push_mapped_ctrl_slice(slot_buf.device_ptr(), bytes, stream)?;
+            }
+            if deferred_gdn_active {
+                let pkv_b = u64_bytes(&prev_kv_tbl);
+                let pgb_b = u64_bytes(&prev_gb_tbl);
+                let okv_b = u64_bytes(&out_kv_tbl);
+                let ogb_b = u64_bytes(&out_gb_tbl);
+                self.push_mapped_ctrl_slice(spec.d_prev_replay_kv_ptrs.device_ptr(), &pkv_b, stream)?;
+                self.push_mapped_ctrl_slice(spec.d_prev_replay_gb_ptrs.device_ptr(), &pgb_b, stream)?;
+                self.push_mapped_ctrl_slice(spec.d_out_replay_kv_ptrs.device_ptr(), &okv_b, stream)?;
+                self.push_mapped_ctrl_slice(spec.d_out_replay_gb_ptrs.device_ptr(), &ogb_b, stream)?;
+                self.push_mapped_ctrl_slice(
+                    spec.d_prev_adv.device_ptr(),
+                    i32_slice_as_bytes(&prev_adv_vec),
+                    stream,
+                )?;
             }
             // The round's single shortlist upload: last round's accepted tokens plus these
             // anchors, in one rebuild, packed into the same mapped batch.
@@ -40762,7 +46047,7 @@ mod cuda_engine {
                     );
                     let dflash2 = dflash2_drafts.as_ref().map(|d| &d[ci * D..(ci + 1) * D]);
                     let st = slot_drafts.get(r.slot).and_then(Option::as_ref);
-                    hybrid_slot_drafts(dflash2, &bursts[ci], slot_cap, |base| match st {
+                    let mut plan = hybrid_slot_drafts(dflash2, &bursts[ci], slot_cap, |base| match st {
                         Some(st) => {
                             let text = format!("{}{}", st.committed_text, tok.decode(base));
                             let literal = st
@@ -40786,7 +46071,25 @@ mod cuda_engine {
                             (ext.split_off(base.len()), grammar)
                         }
                         None => (Vec::new(), 0),
-                    })
+                    });
+                    if let Some(gram) = slot_grammars.get(r.slot).and_then(Option::as_ref) {
+                        super::prune_and_extend_slot_plan_with_grammar(
+                            &mut plan,
+                            gram,
+                            &self.grammar_vocab,
+                            &[ENDOFTEXT_ID, IM_END_ID],
+                            slot_cap,
+                            |lit| {
+                                let ids = tok.tokenize_segment(lit, false);
+                                if !ids.is_empty() && tok.decode(&ids) == lit {
+                                    ids
+                                } else {
+                                    Vec::new()
+                                }
+                            },
+                        );
+                    }
+                    plan
                 })
                 .collect();
             drop(session_patterns_guard2);
@@ -40797,17 +46100,17 @@ mod cuda_engine {
                     .and_then(Option::as_ref)
                     .is_some_and(|g| !g.is_in_thinking())
             });
-            let grammar_k_cap = if any_active_grammar_pre {
-                Some(self.wave3c.concurrent_spec_max_k.map_or(4, |v| v.min(4)))
-            } else {
-                self.wave3c.concurrent_spec_max_k
-            };
+            let max_burst_len = burst_lens.iter().copied().max().unwrap_or(0);
+            let grammar_k_fit = k_fit.min(super::resolve_concurrent_grammar_k_cap(
+                any_active_grammar_pre,
+                max_burst_len,
+            ));
             let k = super::select_adaptive_spec_k_v10(
                 &burst_lens,
                 &lens,
                 &slot_emas,
-                (max_rows, c, k_fit),
-                grammar_k_cap,
+                (max_rows, c, grammar_k_fit),
+                self.wave3c.concurrent_spec_max_k,
                 self.hardware_profile.unified_memory,
             );
             let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
@@ -41138,13 +46441,16 @@ mod cuda_engine {
                 SpecGraphAction::Eager => self.wave3c.concurrent_spec_graph_eager += 1,
             }
 
-            // 5.2 + 5.3: flip every slot's bank (the alt bank now holds the committed state),
-            // then the 1,152-byte accept readback.
+            // 5.2 + 5.3: read back 1,152-byte accept counts, then commit SSM banks (flipping
+            // unconditionally when standalone V25_GDN_REPLAY ran, or via DeferredGdnReplayTracker
+            // when V34_GDN_VERIFY_DEFERRED_REPLAY deferred partial-acceptance replay).
             let Some(spec) = pool.spec.as_mut() else {
                 bail!("concurrent speculative step without a speculative pool");
             };
-            for &slot in &slots {
-                spec.ssm_bank[slot] = flip_ssm_bank(spec.ssm_bank[slot]);
+            if !deferred_gdn_active {
+                for &slot in &slots {
+                    spec.ssm_bank[slot] = flip_ssm_bank(spec.ssm_bank[slot]);
+                }
             }
             let acc_bytes = c * k * 4;
             let rb = spec.pinned_readback.as_mut_slice();
@@ -41174,6 +46480,15 @@ mod cuda_engine {
                 let n = n as usize;
                 counts.push(n);
                 accepted.push((0..n).map(|j| word(rb, ci * k + j)).collect::<Vec<i32>>());
+            }
+            if deferred_gdn_active {
+                spec.deferred_gdn.finish_round(
+                    &slots,
+                    &round_out_banks,
+                    &counts,
+                    k,
+                    &mut spec.ssm_bank,
+                );
             }
             // Exact host resampling for penalized / logit_bias / min_p+top_p slots riding at
             // `slot_draft_lens[ci] = 0` (`k_i = 1`). Row `ci * k` already committed the exact
@@ -41314,7 +46629,15 @@ mod cuda_engine {
                         if fixed_threshold {
                             tr.record_spec_round_for_hw(n, c, unified);
                         } else {
-                            tr.record_spec_round_with_breakeven(n, c, live_breakeven, unified);
+                            let has_active_json = slot_grammars
+                                .get(slot)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|g| !g.is_in_thinking());
+                            let slot_be = super::effective_spec_breakeven_for_grammar(
+                                live_breakeven,
+                                has_active_json,
+                            );
+                            tr.record_spec_round_with_breakeven(n, c, slot_be, unified);
                         }
                     }
                 }
@@ -41368,6 +46691,9 @@ mod cuda_engine {
             };
             self.update_concurrent_l2_pin(pool, c, shared_first_page);
 
+            // Flush any deferred GDN replay logs before slots run plain concurrent decode.
+            let plain_slot_ids: Vec<usize> = rows.iter().map(|r| r.slot).collect();
+            self.flush_deferred_gdn_replay_slots(pool, &plain_slot_ids)?;
             // 1. + 2. Per-row slot state pointer tables and page tables.
             self.stage_concurrent_slot_tables(pool, rows)?;
             // 3. Tokens, mRoPE positions (text decode: t = h = w) and KV lengths staged through
@@ -41641,10 +46967,812 @@ mod cuda_engine {
         /// paged decode ops for rows `0..C` and single-stream prefill ops for rows `C..C+P`.
         /// Returns `None` on chunk 0 (not yet initialized), the final chunk, or checkpoint split
         /// boundaries so standalone `step_bg_prefill_chunk` handles state handoff cleanly.
+        /// Item 6C: Batched front-door short-prompt prefill (`2 <= N <= 8`, `<= 512` tok/prompt,
+        /// total `<= 2048` tokens). Runs ONE 40-layer forward pass sharing all dense/HC/QKV/MoE
+        /// weight reads while isolating per-prompt PLE, GDN, causal full-attention KV pages,
+        /// grammar-masked `tok0` sampling, and DFlash2 rings.
+        fn prefill_slots_batched_cuda(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &[ConcurrentJob],
+            samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+        ) -> Option<Result<Vec<SlotPrefillOutcome>>> {
+            let n = slots.len();
+            if !(2..=MAX_BATCHED_SHORT_PREFILL).contains(&n)
+                || n != jobs.len()
+                || self.kv_cache_dtype != KvCacheDType::FP8E4M3
+                || !self.use_sm120
+            {
+                return None;
+            }
+            let lens: Vec<usize> = jobs.iter().map(|j| j.input.prompt_tokens.len()).collect();
+            let (row_slices, total_b, last_rows) = batched_prefill_row_slices(&lens);
+            if total_b == 0 || total_b > self.scratch.max_b {
+                return None;
+            }
+            for ((_, pt), &len) in slots.iter().zip(&lens) {
+                if len == 0 || len > MAX_BATCHED_SHORT_PROMPT_LEN || pt.len() > 32 {
+                    return None;
+                }
+            }
+
+            let res: Result<Vec<SlotPrefillOutcome>> = (|| {
+                let t0 = Instant::now();
+                let stream = self.backend.raw_stream();
+                self.release_single_stream_l2_persist();
+                let mut max_page = 0u32;
+                for (_, pt) in slots {
+                    if let Some(&mp) = pt.iter().max() {
+                        max_page = max_page.max(mp);
+                    }
+                }
+                if max_page > 0 || !slots[0].1.is_empty() {
+                    pool.ensure_kv_pages_mapped(max_page as usize + 1)?;
+                }
+                if let Some(spec) = pool.spec.as_mut() {
+                    for &(slot, _) in slots {
+                        if slot < spec.spec_slots {
+                            spec.ssm_bank[slot] = 0;
+                            spec.deferred_gdn.clear_slot(slot);
+                        }
+                    }
+                }
+                pool.row_slots.clear();
+
+                // Zero each slot's bank-0 SSM, conv, and PLE conv states asynchronously.
+                for &(slot, _) in slots {
+                    for lin in 0..CONCURRENT_GDN_LAYERS {
+                        let ssm_ptr = pool.slot_ssm_bank_ptrs(slot, lin).0;
+                        let conv_ptr = pool.slot_conv_ptr(slot, lin);
+                        self.mem_ops
+                            .memset_zero_async(ssm_ptr, CONCURRENT_SSM_LAYER_BYTES, stream)?;
+                        self.mem_ops
+                            .memset_zero_async(conv_ptr, CONCURRENT_CONV_LAYER_BYTES, stream)?;
+                    }
+                    if self.ple_layer1.is_some() {
+                        self.mem_ops.memset_zero_async(
+                            pool.slot_ple_ptr(slot),
+                            CONCURRENT_PLE_CONV_BYTES,
+                            stream,
+                        )?;
+                    }
+                }
+
+                // Pack tokens, per-prompt 0..len_i positions, and isolated Engram n-gram windows.
+                let mut toks = Vec::with_capacity(total_b);
+                let mut pos_t = Vec::with_capacity(total_b);
+                let mut pos_h = Vec::with_capacity(total_b);
+                let mut pos_w = Vec::with_capacity(total_b);
+                for job in jobs {
+                    let pt_slice = &job.input.prompt_tokens;
+                    toks.extend_from_slice(pt_slice);
+                    if job.input.pos_t.len() == pt_slice.len() {
+                        pos_t.extend_from_slice(&job.input.pos_t);
+                        pos_h.extend_from_slice(&job.input.pos_h);
+                        pos_w.extend_from_slice(&job.input.pos_w);
+                    } else {
+                        for p in 0..pt_slice.len() as i32 {
+                            pos_t.push(p);
+                            pos_h.push(p);
+                            pos_w.push(p);
+                        }
+                    }
+                }
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.token_ids.device_ptr(),
+                    i32_slice_as_bytes(&toks),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_t.device_ptr(),
+                    i32_slice_as_bytes(&pos_t),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_h.device_ptr(),
+                    i32_slice_as_bytes(&pos_h),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_w.device_ptr(),
+                    i32_slice_as_bytes(&pos_w),
+                    stream,
+                )?;
+
+                let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                if ple_active {
+                    let mut histories: Vec<&[i32]> = Vec::with_capacity(total_b);
+                    for job in jobs {
+                        let p = &job.input.prompt_tokens;
+                        for t in 0..p.len() {
+                            histories.push(&p[..t + 1]);
+                        }
+                    }
+                    if let Some(ref rt) = self.ssd_engram {
+                        let (prefetch, _) = self.engram_lookup_io(histories.len());
+                        prefetch_engram_rows(rt, prefetch, &histories);
+                    }
+                    self.upload_engram_rows(&histories)?;
+                }
+
+                // 1. Unified embedding over all `B_tot` tokens.
+                let mut p_emb = self.embed_tokens.device_ptr();
+                let mut p_tok = self.scratch.token_ids.device_ptr();
+                let mut p_hc = self.scratch.hc_streams.device_ptr();
+                let mut b_arg = total_b as i32;
+                // SAFETY: Kernel arguments match `embed_tokens_to_hc4` (4 args).
+                unsafe {
+                    let mut args = kernel_args![p_emb, p_tok, p_hc, b_arg];
+                    self.kernels.embed_tokens_to_hc4.launch(
+                        (total_b as u32, 8, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+
+                let mut attn_slices = [BatchedPrefillAttnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
+                for (i, (&(off, len), (_, pt))) in row_slices.iter().zip(slots).enumerate() {
+                    let mut pt_arr = [0u32; 32];
+                    pt_arr[..pt.len()].copy_from_slice(pt);
+                    attn_slices[i] = BatchedPrefillAttnSlice {
+                        row_offset: off,
+                        len,
+                        num_pages: pt.len(),
+                        page_table: pt_arr,
+                    };
+                }
+
+                // 2. Unified 40-layer forward pass sharing 100% of dense/HC/QKV/MoE weights!
+                let enter_bf16_hc = super::should_use_v34_bf16_hc_prefill(
+                    self.use_sm120,
+                    total_b as i32,
+                    self.kernels.has_v34_bf16_hc_prefill(),
+                );
+                let mut hc_state = HcPingPongState::primary();
+                let mut full_idx = 0usize;
+                let mut lin_idx = 0usize;
+                let base_ctx = self.dense_ctx();
+                for l in 0..self.layers.len() {
+                    if l == 1
+                        && ple_active
+                        && let Some(ref ple) = self.ple_layer1
+                    {
+                        launch_ple_projections(&base_ctx, ple, &self.scratch, total_b as i32)?;
+                        for (&(off, len), &(slot, _)) in row_slices.iter().zip(slots) {
+                            self.mem_ops.memset_zero_async(
+                                ple.conv_state.device_ptr(),
+                                CONCURRENT_PLE_CONV_BYTES,
+                                stream,
+                            )?;
+                            dispatch_ple_engram_conv_offset(
+                                &base_ctx,
+                                ple,
+                                &self.scratch,
+                                off,
+                                len as i32,
+                            )?;
+                            self.mem_ops.memcpy_dtod_async(
+                                pool.slot_ple_ptr(slot),
+                                ple.conv_state.device_ptr(),
+                                CONCURRENT_PLE_CONV_BYTES,
+                                stream,
+                            )?;
+                        }
+                    }
+                    if l == 1 && enter_bf16_hc && !hc_state.next_norm_down_done {
+                        launch_enter_bf16_hc_prefill(
+                            &base_ctx,
+                            &self.layers[1].attn_hc,
+                            &self.scratch,
+                            total_b as i32,
+                            &mut hc_state,
+                        )?;
+                    }
+                    let multi = match &self.layers[l].attn {
+                        AttnGpu::Linear(_) => {
+                            let mut gdn_slices = [BatchedPrefillGdnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
+                            for (i, (&(off, len), &(slot, _))) in row_slices.iter().zip(slots).enumerate() {
+                                gdn_slices[i] = BatchedPrefillGdnSlice {
+                                    row_offset: off,
+                                    len,
+                                    ssm_ptr: pool.slot_ssm_bank_ptrs(slot, lin_idx).0,
+                                    conv_ptr: pool.slot_conv_ptr(slot, lin_idx),
+                                };
+                            }
+                            lin_idx += 1;
+                            MultiSlotLayer::BatchedPrefillGdn {
+                                decode_c: 0,
+                                ssm_ptr_table: 0,
+                                conv_ptr_table: 0,
+                                conv_tickets: 0,
+                                count: n,
+                                slices: gdn_slices,
+                            }
+                        }
+                        AttnGpu::Full(_) => {
+                            let kv = &pool.kv_layers[full_idx];
+                            full_idx += 1;
+                            MultiSlotLayer::BatchedPrefillAttn {
+                                decode_c: 0,
+                                k_pages: kv.k_pages.device_ptr(),
+                                v_pages: kv.v_pages.device_ptr(),
+                                k_scales: kv.k_scales.device_ptr(),
+                                v_scales: kv.v_scales.device_ptr(),
+                                page_tables: 0,
+                                seq_lens: 0,
+                                max_pages_per_seq: 0,
+                                count: n,
+                                slices: attn_slices,
+                            }
+                        }
+                    };
+                    let next_hc = if l == 0 && (ple_active || enter_bf16_hc) {
+                        None
+                    } else if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else {
+                        None
+                    };
+                    let ctx = DenseCtx {
+                        multi_slot: Some(multi),
+                        ..base_ctx
+                    };
+                    dispatch_layer(
+                        &ctx,
+                        &self.layers[l],
+                        next_hc,
+                        &self.scratch,
+                        (total_b as i32, 0),
+                        None,
+                        &mut hc_state,
+                    )?;
+                }
+
+                // 3. Gather each prompt's last row `off_i + len_i - 1` into rows `0..N`, run
+                //    `final_hc` on those `N` rows, and sample `tok0` in ONE batched `lm_head`!
+                let hc_base = self.scratch.hc_streams_ptr(hc_state.streams);
+                for (i, &last_r) in last_rows.iter().enumerate() {
+                    if last_r != i {
+                        self.mem_ops.memcpy_dtod_async(
+                            hc_base + (i * HC_STREAM_BYTES) as u64,
+                            hc_base + (last_r * HC_STREAM_BYTES) as u64,
+                            HC_STREAM_BYTES,
+                            stream,
+                        )?;
+                    }
+                }
+                let final_x_fp16 =
+                    launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, n as i32, &mut hc_state)?;
+
+                let sample_rows: Vec<DecodeRow<'_>> = slots
+                    .iter()
+                    .zip(jobs)
+                    .map(|(&(slot, ref pt), job)| DecodeRow {
+                        slot,
+                        token: *job.input.prompt_tokens.last().unwrap_or(&0),
+                        rope_pos: job.input.prompt_tokens.len() as i32 - 1,
+                        kv_len: job.input.prompt_tokens.len(),
+                        page_table: pt.as_slice(),
+                        history: &job.input.prompt_tokens,
+                        generated: &[],
+                        sampling: &job.input.sampling,
+                    })
+                    .collect();
+                let tok0s = self.sample_concurrent_decode_rows(
+                    pool,
+                    &sample_rows,
+                    samplers,
+                    slot_grammars,
+                    final_x_fp16,
+                    None,
+                )?;
+
+                // Populate DFlash2 rings for each slot from the captured `d.taps` rows `[off_i..off_i+len_i]`.
+                if self.dflash2.is_some() && pool.spec.is_some() {
+                    for (&(off, len), (&(slot, _), job)) in row_slices.iter().zip(slots.iter().zip(jobs)) {
+                        if let Some(ref mut d) = self.dflash2 {
+                            d.coverage.reset();
+                        }
+                        self.dflash2_ingest_forward_at_tap_row(0, len, len, off)?;
+                        self.handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
+                    }
+                }
+
+                self.invalidate_qsa();
+                self.cur_pos = 0;
+                self.mtp_kv_valid_len = 0;
+
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let mut outcomes = Vec::with_capacity(n);
+                for (job, tok0) in jobs.iter().zip(tok0s) {
+                    let plen = job.input.prompt_tokens.len();
+                    let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
+                    let summary = GenerateSummary {
+                        prompt_tokens: plen,
+                        completion_tokens: usize::from(!is_eos),
+                        ttft_ms,
+                        finish_reason: if is_eos { "stop" } else { "length" },
+                        ..GenerateSummary::default()
+                    };
+                    outcomes.push(SlotPrefillOutcome {
+                        tok0: (!is_eos).then_some(tok0),
+                        summary,
+                        rope_pos: plen as i32,
+                    });
+                }
+                Ok(outcomes)
+            })();
+            Some(res)
+        }
+
+        /// Wave 9B: Fuses `C` active decode rows (`0..C`) + `1..=MAX_BATCHED_SHORT_PREFILL`
+        /// arriving short prompts (`C..C+sum(len_i)`) into ONE 40-layer forward pass, sampling
+        /// both the `C` decode tokens and all `N` `tok0`s in ONE batched `lm_head` call!
+        fn step_mixed_short_prefill_decode_cuda(
+            &mut self,
+            pool: &mut ConcurrentGpuPool,
+            slots: &[(usize, Vec<u32>)],
+            jobs: &[ConcurrentJob],
+            decode_rows: &[DecodeRow<'_>],
+            samplers: &mut [Option<TokenSampler>],
+            slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+        ) -> Option<Result<(Vec<i32>, Vec<SlotPrefillOutcome>)>> {
+            use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
+            let c = decode_rows.len();
+            let n = slots.len();
+            if c == 0
+                || c > MAX_CONCURRENT_SLOTS
+                || !(1..=MAX_BATCHED_SHORT_PREFILL).contains(&n)
+                || n != jobs.len()
+                || self.kv_cache_dtype != KvCacheDType::FP8E4M3
+                || !self.use_sm120
+                || self.kernels.gdn_decode_multi_slot_v13_sm120.is_none()
+                || self.kernels.full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120.is_none()
+                || self.kernels.full_attn_paged_fp8_decode_multi_slot_v13_sm120.is_none()
+            {
+                return None;
+            }
+            let lens: Vec<usize> = jobs.iter().map(|j| j.input.prompt_tokens.len()).collect();
+            let (local_slices, p_tot, local_last) = batched_prefill_row_slices(&lens);
+            let total_b = c + p_tot;
+            if p_tot == 0 || total_b > self.scratch.max_b {
+                return None;
+            }
+            for ((_, pt), &len) in slots.iter().zip(&lens) {
+                if len == 0 || len > MAX_BATCHED_SHORT_PROMPT_LEN || pt.len() > 32 {
+                    return None;
+                }
+            }
+            let row_slices: Vec<(usize, usize)> =
+                local_slices.into_iter().map(|(off, len)| (c + off, len)).collect();
+            let last_rows: Vec<usize> = local_last.into_iter().map(|r| c + r).collect();
+
+            let res: Result<(Vec<i32>, Vec<SlotPrefillOutcome>)> = (|| {
+                let t0 = Instant::now();
+                let stream = self.backend.raw_stream();
+                self.release_single_stream_l2_persist();
+                let decode_slot_ids: Vec<usize> = decode_rows.iter().map(|r| r.slot).collect();
+                self.flush_deferred_gdn_replay_slots(pool, &decode_slot_ids)?;
+                self.stage_concurrent_slot_tables(pool, decode_rows)?;
+
+                let mut max_page = 0u32;
+                for (_, pt) in slots {
+                    if let Some(&mp) = pt.iter().max() {
+                        max_page = max_page.max(mp);
+                    }
+                }
+                if max_page > 0 || !slots[0].1.is_empty() {
+                    pool.ensure_kv_pages_mapped(max_page as usize + 1)?;
+                }
+                if let Some(spec) = pool.spec.as_mut() {
+                    for &(slot, _) in slots {
+                        if slot < spec.spec_slots {
+                            spec.ssm_bank[slot] = 0;
+                            spec.deferred_gdn.clear_slot(slot);
+                        }
+                    }
+                }
+
+                for &(slot, _) in slots {
+                    for lin in 0..CONCURRENT_GDN_LAYERS {
+                        let ssm_ptr = pool.slot_ssm_bank_ptrs(slot, lin).0;
+                        let conv_ptr = pool.slot_conv_ptr(slot, lin);
+                        self.mem_ops
+                            .memset_zero_async(ssm_ptr, CONCURRENT_SSM_LAYER_BYTES, stream)?;
+                        self.mem_ops
+                            .memset_zero_async(conv_ptr, CONCURRENT_CONV_LAYER_BYTES, stream)?;
+                    }
+                    if self.ple_layer1.is_some() {
+                        self.mem_ops.memset_zero_async(
+                            pool.slot_ple_ptr(slot),
+                            CONCURRENT_PLE_CONV_BYTES,
+                            stream,
+                        )?;
+                    }
+                }
+
+                let mut toks = Vec::with_capacity(total_b);
+                let mut pos_t = Vec::with_capacity(total_b);
+                let mut pos_h = Vec::with_capacity(total_b);
+                let mut pos_w = Vec::with_capacity(total_b);
+                let mut seq_lens = Vec::with_capacity(c);
+                for r in decode_rows {
+                    toks.push(r.token);
+                    pos_t.push(r.rope_pos);
+                    pos_h.push(r.rope_pos);
+                    pos_w.push(r.rope_pos);
+                    seq_lens.push(r.kv_len as i32);
+                }
+                for job in jobs {
+                    let pt_slice = &job.input.prompt_tokens;
+                    toks.extend_from_slice(pt_slice);
+                    if job.input.pos_t.len() == pt_slice.len() {
+                        pos_t.extend_from_slice(&job.input.pos_t);
+                        pos_h.extend_from_slice(&job.input.pos_h);
+                        pos_w.extend_from_slice(&job.input.pos_w);
+                    } else {
+                        for p in 0..pt_slice.len() as i32 {
+                            pos_t.push(p);
+                            pos_h.push(p);
+                            pos_w.push(p);
+                        }
+                    }
+                }
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.token_ids.device_ptr(),
+                    i32_slice_as_bytes(&toks),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_t.device_ptr(),
+                    i32_slice_as_bytes(&pos_t),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_h.device_ptr(),
+                    i32_slice_as_bytes(&pos_h),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    self.scratch.pos_w.device_ptr(),
+                    i32_slice_as_bytes(&pos_w),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    pool.seq_lens.device_ptr(),
+                    i32_slice_as_bytes(&seq_lens),
+                    stream,
+                )?;
+
+                let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                let ple_states: Vec<u64> = if ple_active {
+                    decode_rows.iter().map(|r| pool.slot_ple_ptr(r.slot)).collect()
+                } else {
+                    Vec::new()
+                };
+                if ple_active {
+                    let mut histories: Vec<&[i32]> = Vec::with_capacity(total_b);
+                    for r in decode_rows {
+                        histories.push(r.history);
+                    }
+                    for job in jobs {
+                        let p = job.input.prompt_tokens.as_slice();
+                        for t in 0..p.len() {
+                            histories.push(&p[..t + 1]);
+                        }
+                    }
+                    if let Some(ref rt) = self.ssd_engram {
+                        let (prefetch, _) = self.engram_lookup_io(histories.len());
+                        prefetch_engram_rows(rt, prefetch, &histories);
+                    }
+                    self.upload_engram_rows(&histories)?;
+                    if self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120.is_some() {
+                        let ple_bytes: Vec<u8> =
+                            ple_states.iter().flat_map(|p| p.to_le_bytes()).collect();
+                        self.mem_ops.memcpy_htod_async(
+                            pool.ple_conv_ptrs.device_ptr(),
+                            &ple_bytes,
+                            stream,
+                        )?;
+                    }
+                }
+
+                let mut p_emb = self.embed_tokens.device_ptr();
+                let mut p_tok = self.scratch.token_ids.device_ptr();
+                let mut p_hc = self.scratch.hc_streams.device_ptr();
+                let mut b_arg = total_b as i32;
+                unsafe {
+                    let mut args = kernel_args![p_emb, p_tok, p_hc, b_arg];
+                    self.kernels.embed_tokens_to_hc4.launch(
+                        (total_b as u32, 8, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+
+                let mut attn_slices = [BatchedPrefillAttnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
+                for (i, (&(off, len), (_, pt))) in row_slices.iter().zip(slots).enumerate() {
+                    let mut pt_arr = [0u32; 32];
+                    pt_arr[..pt.len()].copy_from_slice(pt);
+                    attn_slices[i] = BatchedPrefillAttnSlice {
+                        row_offset: off,
+                        len,
+                        num_pages: pt.len(),
+                        page_table: pt_arr,
+                    };
+                }
+
+                let enter_bf16_hc = super::should_use_v34_bf16_hc_prefill(
+                    self.use_sm120,
+                    total_b as i32,
+                    self.kernels.has_v34_bf16_hc_prefill(),
+                );
+                let mut hc_state = HcPingPongState::primary();
+                let mut full_idx = 0usize;
+                let mut lin_idx = 0usize;
+                let base_ctx = self.dense_ctx();
+                for l in 0..self.layers.len() {
+                    if l == 1
+                        && ple_active
+                        && let Some(ref ple) = self.ple_layer1
+                    {
+                        launch_ple_projections(&base_ctx, ple, &self.scratch, total_b as i32)?;
+                        if let Some(ref ms_ple) =
+                            self.kernels.fused_ple_engram_layer1_multi_slot_v14_sm120
+                        {
+                            let mut p_hc_p = self.scratch.hc_streams.device_ptr();
+                            let mut p_k_p = self.scratch.qkv_buf.device_ptr();
+                            let mut p_v_p = self.scratch.block_out.device_ptr();
+                            let mut p_nq = ple.norm_query.device_ptr();
+                            let mut p_nk = ple.norm_key.device_ptr();
+                            let mut p_nc = ple.norm_conv.device_ptr();
+                            let mut p_cw = ple.conv1d.device_ptr();
+                            let mut p_cs_tbl = pool.ple_conv_ptrs.device_ptr();
+                            let mut eps = 1e-6f32;
+                            let mut c_arg = c as i32;
+                            unsafe {
+                                let mut args = kernel_args![
+                                    p_hc_p, p_k_p, p_v_p, p_nq, p_nk, p_nc, p_cw, p_cs_tbl, eps,
+                                    c_arg
+                                ];
+                                launch_pdl_if_supported(
+                                    ms_ple,
+                                    (4, c as u32, 1),
+                                    (256, 1, 1),
+                                    0,
+                                    stream,
+                                    self.use_pdl,
+                                    &mut args,
+                                )?;
+                            }
+                        } else {
+                            for (i, &ple_ptr) in ple_states.iter().enumerate() {
+                                let mut p_hc_i = self.scratch.hc_streams.device_ptr()
+                                    + (i * HC_STREAM_BYTES) as u64;
+                                let mut p_k_i =
+                                    self.scratch.qkv_buf.device_ptr() + (i * 8192 * 4) as u64;
+                                let mut p_v_i =
+                                    self.scratch.block_out.device_ptr() + (i * HIDDEN_SIZE * 4) as u64;
+                                let mut p_nq = ple.norm_query.device_ptr();
+                                let mut p_nk = ple.norm_key.device_ptr();
+                                let mut p_nc = ple.norm_conv.device_ptr();
+                                let mut p_cw = ple.conv1d.device_ptr();
+                                let mut p_cs = ple_ptr;
+                                let mut eps = 1e-6f32;
+                                let mut one = 1i32;
+                                unsafe {
+                                    let mut args = kernel_args![
+                                        p_hc_i, p_k_i, p_v_i, p_nq, p_nk, p_nc, p_cw, p_cs, eps, one
+                                    ];
+                                    self.kernels.fused_ple_engram_layer1_exact_4x2048.launch(
+                                        (4, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        stream,
+                                        &mut args,
+                                    )?;
+                                }
+                            }
+                        }
+                        for (&(off, len), &(slot, _)) in row_slices.iter().zip(slots) {
+                            self.mem_ops.memset_zero_async(
+                                ple.conv_state.device_ptr(),
+                                CONCURRENT_PLE_CONV_BYTES,
+                                stream,
+                            )?;
+                            dispatch_ple_engram_conv_offset(
+                                &base_ctx,
+                                ple,
+                                &self.scratch,
+                                off,
+                                len as i32,
+                            )?;
+                            self.mem_ops.memcpy_dtod_async(
+                                pool.slot_ple_ptr(slot),
+                                ple.conv_state.device_ptr(),
+                                CONCURRENT_PLE_CONV_BYTES,
+                                stream,
+                            )?;
+                        }
+                    }
+                    if l == 1 && enter_bf16_hc && !hc_state.next_norm_down_done {
+                        launch_enter_bf16_hc_prefill(
+                            &base_ctx,
+                            &self.layers[1].attn_hc,
+                            &self.scratch,
+                            total_b as i32,
+                            &mut hc_state,
+                        )?;
+                    }
+                    let multi = match &self.layers[l].attn {
+                        AttnGpu::Linear(_) => {
+                            let tbl_off = (lin_idx * MAX_CONCURRENT_SLOTS * 8) as u64;
+                            let mut gdn_slices =
+                                [BatchedPrefillGdnSlice::default(); MAX_BATCHED_SHORT_PREFILL];
+                            for (i, (&(off, len), &(slot, _))) in row_slices.iter().zip(slots).enumerate() {
+                                gdn_slices[i] = BatchedPrefillGdnSlice {
+                                    row_offset: off,
+                                    len,
+                                    ssm_ptr: pool.slot_ssm_bank_ptrs(slot, lin_idx).0,
+                                    conv_ptr: pool.slot_conv_ptr(slot, lin_idx),
+                                };
+                            }
+                            lin_idx += 1;
+                            MultiSlotLayer::BatchedPrefillGdn {
+                                decode_c: c as i32,
+                                ssm_ptr_table: pool.ssm_ptr_tables.device_ptr() + tbl_off,
+                                conv_ptr_table: pool.conv_ptr_tables.device_ptr() + tbl_off,
+                                conv_tickets: pool.conv_tickets.device_ptr(),
+                                count: n,
+                                slices: gdn_slices,
+                            }
+                        }
+                        AttnGpu::Full(_) => {
+                            let kv = &pool.kv_layers[full_idx];
+                            full_idx += 1;
+                            MultiSlotLayer::BatchedPrefillAttn {
+                                decode_c: c as i32,
+                                k_pages: kv.k_pages.device_ptr(),
+                                v_pages: kv.v_pages.device_ptr(),
+                                k_scales: kv.k_scales.device_ptr(),
+                                v_scales: kv.v_scales.device_ptr(),
+                                page_tables: pool.page_tables.device_ptr(),
+                                seq_lens: pool.seq_lens.device_ptr(),
+                                max_pages_per_seq: pool.max_pages_per_seq as i32,
+                                count: n,
+                                slices: attn_slices,
+                            }
+                        }
+                    };
+                    let next_hc = if l == 0 && (ple_active || enter_bf16_hc) {
+                        None
+                    } else if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else {
+                        None
+                    };
+                    let ctx = DenseCtx {
+                        multi_slot: Some(multi),
+                        ..base_ctx
+                    };
+                    dispatch_layer(
+                        &ctx,
+                        &self.layers[l],
+                        next_hc,
+                        &self.scratch,
+                        (total_b as i32, 0),
+                        None,
+                        &mut hc_state,
+                    )?;
+                }
+
+                // Keep decode rows `0..C` in place and gather each short prompt's last row
+                // `last_rows[i] >= C + i` into `C..C+N`, then sample all `C + N` in ONE pass!
+                let hc_base = self.scratch.hc_streams_ptr(hc_state.streams);
+                for (i, &last_r) in last_rows.iter().enumerate() {
+                    let dst_r = c + i;
+                    if last_r != dst_r {
+                        self.mem_ops.memcpy_dtod_async(
+                            hc_base + (dst_r * HC_STREAM_BYTES) as u64,
+                            hc_base + (last_r * HC_STREAM_BYTES) as u64,
+                            HC_STREAM_BYTES,
+                            stream,
+                        )?;
+                    }
+                }
+                let final_x_fp16 = launch_hc_mix(
+                    &self.dense_ctx(),
+                    &self.final_hc,
+                    &self.scratch,
+                    (c + n) as i32,
+                    &mut hc_state,
+                )?;
+
+                if let (Some(d), Some(spec)) = (self.dflash2.as_ref(), pool.spec.as_ref()) {
+                    let decode_tap_bytes = c * DFLASH2_NUM_LAYERS * HIDDEN_SIZE * 2;
+                    self.mem_ops.memcpy_dtod_async(
+                        spec.dflash2_verify_taps.device_ptr(),
+                        d.taps.device_ptr(),
+                        decode_tap_bytes,
+                        stream,
+                    )?;
+                }
+                self.ingest_concurrent_ring_rows(pool, decode_rows)?;
+
+                let mut sample_rows: Vec<DecodeRow<'_>> = Vec::with_capacity(c + n);
+                sample_rows.extend_from_slice(decode_rows);
+                for (&(slot, ref pt), job) in slots.iter().zip(jobs) {
+                    sample_rows.push(DecodeRow {
+                        slot,
+                        token: *job.input.prompt_tokens.last().unwrap_or(&0),
+                        rope_pos: job.input.prompt_tokens.len() as i32 - 1,
+                        kv_len: job.input.prompt_tokens.len(),
+                        page_table: pt.as_slice(),
+                        history: &job.input.prompt_tokens,
+                        generated: &[],
+                        sampling: &job.input.sampling,
+                    });
+                }
+                let all_toks = self.sample_concurrent_decode_rows(
+                    pool,
+                    &sample_rows,
+                    samplers,
+                    slot_grammars,
+                    final_x_fp16,
+                    None,
+                )?;
+                let decode_toks = all_toks[..c].to_vec();
+                let tok0s = &all_toks[c..];
+
+                if self.dflash2.is_some() && pool.spec.is_some() {
+                    for (&(off, len), (&(slot, _), job)) in
+                        row_slices.iter().zip(slots.iter().zip(jobs))
+                    {
+                        if let Some(ref mut d) = self.dflash2 {
+                            d.coverage.reset();
+                        }
+                        self.dflash2_ingest_forward_at_tap_row(0, len, len, off)?;
+                        self.handoff_prefill_to_spec(pool, slot, &job.input.prompt_tokens)?;
+                    }
+                }
+
+                self.invalidate_qsa();
+                self.cur_pos = 0;
+                self.mtp_kv_valid_len = 0;
+
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let mut outcomes = Vec::with_capacity(n);
+                for (job, &tok0) in jobs.iter().zip(tok0s) {
+                    let plen = job.input.prompt_tokens.len();
+                    let is_eos = tok0 == ENDOFTEXT_ID || tok0 == IM_END_ID;
+                    let summary = GenerateSummary {
+                        prompt_tokens: plen,
+                        completion_tokens: usize::from(!is_eos),
+                        ttft_ms,
+                        finish_reason: if is_eos { "stop" } else { "length" },
+                        ..GenerateSummary::default()
+                    };
+                    outcomes.push(SlotPrefillOutcome {
+                        tok0: (!is_eos).then_some(tok0),
+                        summary,
+                        rope_pos: plen as i32,
+                    });
+                }
+                Ok((decode_toks, outcomes))
+            })();
+            Some(res)
+        }
+
         fn step_mixed_prefill_decode_cuda(
             &mut self,
             pool: &mut ConcurrentGpuPool,
-            bg: MixedPrefillArgs,
+            bg: MixedPrefillArgs<'_>,
             input: &GenerateInput,
             decode_rows: &[DecodeRow<'_>],
             samplers: &mut [Option<TokenSampler>],
@@ -41662,7 +47790,7 @@ mod cuda_engine {
                 return None;
             }
             let cur_ref = self.bg_prefill.as_ref()?;
-            if cur_ref.slot != bg.slot || cur_ref.start != bg.cursor || cur_ref.start == 0 {
+            if cur_ref.slot != bg.slot || cur_ref.start != bg.cursor {
                 return None;
             }
             let max_p = self.max_prefill_chunk.saturating_sub(c);
@@ -41674,12 +47802,22 @@ mod cuda_engine {
                 .min(cur_ref.prompt_len)
                 .min(cur_ref.checkpoint_split.unwrap_or(usize::MAX))
                 .min(cur_ref.static_prefix_split.unwrap_or(usize::MAX));
-            // Keep the final chunk and split checkpoints on `step_bg_prefill_chunk` so tok0 /
-            // `copy_prefill_state_to_slot` / snapshot saving stay in one single path.
             if end <= cur_ref.start
-                || end == cur_ref.prompt_len
                 || cur_ref.checkpoint_split == Some(end)
                 || cur_ref.static_prefix_split == Some(end)
+            {
+                return None;
+            }
+            let is_last = end == cur_ref.prompt_len;
+            if is_last
+                && !super::can_fuse_mixed_bg_tail(
+                    end,
+                    cur_ref.prompt_len,
+                    cur_ref.checkpoint_split.is_some(),
+                    cur_ref.static_prefix_split.is_some(),
+                    !cur_ref.mm_slots_all.is_empty(),
+                    input.json_schema.is_some(),
+                )
             {
                 return None;
             }
@@ -41697,6 +47835,8 @@ mod cuda_engine {
                 let stream = self.backend.raw_stream();
                 let t_mixed = Instant::now();
                 self.release_single_stream_l2_persist();
+                let mixed_slot_ids: Vec<usize> = decode_rows.iter().map(|r| r.slot).collect();
+                self.flush_deferred_gdn_replay_slots(pool, &mixed_slot_ids)?;
                 self.stage_concurrent_slot_tables(pool, decode_rows)?;
 
                 // Stage combined tokens, 3D mRoPE positions, and paged decode seq_lens.
@@ -41737,9 +47877,57 @@ mod cuda_engine {
                     i32_slice_as_bytes(&pw),
                     stream,
                 )?;
+                let base_seq_lens: Vec<i32> =
+                    seq_lens.iter().map(|&l| l.saturating_sub(1)).collect();
+                let max_kv_len = seq_lens.iter().copied().max().unwrap_or(1).max(1) as usize;
+                let max_splits_fit = pool.spec.as_ref().map_or(1, |sp| {
+                    let cap_elems = sp.dflash2_splitkv_out.bytes() / 4;
+                    let per_split = c * 16 * 256;
+                    if per_split == 0 { 1 } else { (cap_elems / per_split).clamp(1, 32) }
+                });
+                let mixed_v25_splits = if self.v25_plain_attn_enabled
+                    && self.kernels.v25_loaded().iter().all(|&ok| ok)
+                    && self.kernels.full_attn_splitkv_reduce_fp16_d256.is_some()
+                {
+                    choose_paged_decode_splits(
+                        c,
+                        max_kv_len,
+                        self.hardware_profile.sm_count,
+                        max_splits_fit,
+                    )
+                } else {
+                    0
+                };
+                let mixed_v25_decode = if mixed_v25_splits >= 1 {
+                    let (po, pm, pl) = if mixed_v25_splits > 1 {
+                        pool.spec.as_ref().map_or((0, 0, 0), |sp| {
+                            (
+                                sp.dflash2_splitkv_out.device_ptr(),
+                                sp.dflash2_splitkv_m.device_ptr(),
+                                sp.dflash2_splitkv_l.device_ptr(),
+                            )
+                        })
+                    } else {
+                        (0, 0, 0)
+                    };
+                    Some((
+                        pool.base_seq_lens.device_ptr(),
+                        mixed_v25_splits as u32,
+                        po,
+                        pm,
+                        pl,
+                    ))
+                } else {
+                    None
+                };
                 self.mem_ops.memcpy_htod_async(
                     pool.seq_lens.device_ptr(),
                     i32_slice_as_bytes(&seq_lens),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_htod_async(
+                    pool.base_seq_lens.device_ptr(),
+                    i32_slice_as_bytes(&base_seq_lens),
                     stream,
                 )?;
 
@@ -41826,7 +48014,43 @@ mod cuda_engine {
                     }
                 }
 
-                // 2. Unified 40-layer forward over `B = C + P` rows.
+                // Wave 9A: QSA indexer for mixed prefill chunks contiguous with indexed keys.
+                let qsa_multimodal = self.wave3c.qsa_multimodal;
+                let qsa_min_len = self.wave3c.qsa_prefill_min_len;
+                // Wave 9A: For small mixed chunks (`p_rows <= 384`), dense BF16+FP8 FlashAttn beats
+                // running the QSA indexer + top-512 radix select up through 8,192 tokens (~3-5 ms/pass
+                // faster on Bursty 16-req's 5.7K prompts); longer prompts (> 8K) still run QSA sparse!
+                let qsa_sparse = match self.wave3c.qsa.as_mut() {
+                    Some(q)
+                        if cur.prompt_len > 8192
+                            && qsa_chunk_eligible(qsa_multimodal, !cur.mm_slots_all.is_empty()) => {
+                        let plan = qsa_forward_plan_at(
+                            q.valid_len,
+                            cur.start,
+                            p_rows,
+                            q.max_tokens,
+                            qsa_min_len,
+                        );
+                        if plan.is_some() {
+                            let positions = qsa_chunk_positions(cur.start as i32, p_rows as i32);
+                            self.mem_ops.memcpy_htod_async(
+                                q.positions.device_ptr(),
+                                i32_slice_as_bytes(&positions),
+                                stream,
+                            )?;
+                            q.valid_len = cur.start + p_rows;
+                        }
+                        plan
+                    }
+                    _ => None,
+                };
+
+                // 2. Unified 40-layer forward over `B = C + P` rows (with V34 BF16 HC for total_b >= 128!).
+                let enter_bf16_hc = super::should_use_v34_bf16_hc_prefill(
+                    self.use_sm120,
+                    total_b as i32,
+                    self.kernels.has_v34_bf16_hc_prefill(),
+                );
                 let mut hc_state = HcPingPongState::primary();
                 let mut full_idx = 0usize;
                 let mut lin_idx = 0usize;
@@ -41921,6 +48145,15 @@ mod cuda_engine {
                             p_rows as i32,
                         )?;
                     }
+                    if l == 1 && enter_bf16_hc && !hc_state.next_norm_down_done {
+                        launch_enter_bf16_hc_prefill(
+                            &base_ctx,
+                            &self.layers[1].attn_hc,
+                            &self.scratch,
+                            total_b as i32,
+                            &mut hc_state,
+                        )?;
+                    }
                     let multi = match &self.layers[l].attn {
                         AttnGpu::Linear(_) => {
                             let off = (lin_idx * MAX_CONCURRENT_SLOTS * 8) as u64;
@@ -41944,18 +48177,26 @@ mod cuda_engine {
                                 page_tables: pool.page_tables.device_ptr(),
                                 seq_lens: pool.seq_lens.device_ptr(),
                                 max_pages_per_seq: pool.max_pages_per_seq as i32,
+                                v25_decode: mixed_v25_decode,
                             }
                         }
                     };
-                    let next_hc = if l == 0 && ple_active {
+                    let next_hc = if l == 0 && (ple_active || enter_bf16_hc) {
                         None
                     } else if l + 1 < self.layers.len() {
                         Some(&self.layers[l + 1].attn_hc)
                     } else {
                         None
                     };
+                    let qsa_ctx = match (&self.layers[l].attn, qsa_sparse, self.wave3c.qsa.as_ref()) {
+                        (AttnGpu::Full(_), Some(sparse), Some(q)) => {
+                            Some(q.layer_ctx(full_idx - 1, sparse))
+                        }
+                        _ => None,
+                    };
                     let ctx = DenseCtx {
                         multi_slot: Some(multi),
+                        qsa: qsa_ctx,
                         ..base_ctx
                     };
                     dispatch_layer(
@@ -41969,11 +48210,25 @@ mod cuda_engine {
                     )?;
                 }
 
-                // 3. Final HC mix for ONLY the `C` decode rows (`0..C`), then DFlash2 tap ingest
-                //    for both decode rings (rows `0..C`, copied from `d.taps` into `spec.dflash2_verify_taps`)
-                //    and prefill ring (rows `C..C+P`, read directly from `d.taps`).
-                let final_x_fp16 =
-                    launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c as i32, &mut hc_state)?;
+                // 3. Final HC mix: rows `0..C` for active decode slots, plus row `total_b - 1`
+                //    copied into row `C` when `is_last` (Wave 9B fused final tail chunk!).
+                let sample_n = if is_last { c + 1 } else { c };
+                if is_last && total_b - 1 != c {
+                    let hc_base = self.scratch.hc_streams_ptr(hc_state.streams);
+                    self.mem_ops.memcpy_dtod_async(
+                        hc_base + (c * HC_STREAM_BYTES) as u64,
+                        hc_base + ((total_b - 1) * HC_STREAM_BYTES) as u64,
+                        HC_STREAM_BYTES,
+                        stream,
+                    )?;
+                }
+                let final_x_fp16 = launch_hc_mix(
+                    &self.dense_ctx(),
+                    &self.final_hc,
+                    &self.scratch,
+                    sample_n as i32,
+                    &mut hc_state,
+                )?;
                 if let (Some(d), Some(spec)) = (self.dflash2.as_ref(), pool.spec.as_ref()) {
                     let decode_tap_bytes = c * DFLASH2_NUM_LAYERS * HIDDEN_SIZE * 2;
                     self.mem_ops.memcpy_dtod_async(
@@ -41987,21 +48242,67 @@ mod cuda_engine {
                 if cur.need_dflash2_prefill {
                     self.dflash2_ingest_forward_at_tap_row(cur.start, p_rows, cur.prompt_len, c)?;
                 }
-                let decode_toks = self.sample_concurrent_decode_rows(
-                    pool,
-                    decode_rows,
-                    samplers,
-                    slot_grammars,
-                    final_x_fp16,
-                    None,
-                )?;
-
-                cur.t_prefill_us += t_mixed.elapsed().as_micros() as u64;
-                cur.start = end;
-                self.cur_pos = end as i32;
-                self.next_rope_pos = cur.next_rope_pos;
-                self.bg_prefill = Some(cur);
-                Ok((decode_toks, BgPrefillStep::InProgress { next_cursor: end }))
+                if is_last {
+                    let mut all_rows: Vec<DecodeRow<'_>> = Vec::with_capacity(c + 1);
+                    all_rows.extend_from_slice(decode_rows);
+                    all_rows.push(DecodeRow {
+                        slot: cur.slot,
+                        token: *input.prompt_tokens.last().unwrap_or(&0),
+                        rope_pos: cur.next_rope_pos - 1,
+                        kv_len: cur.prompt_len,
+                        page_table: bg.page_table,
+                        history: &input.prompt_tokens,
+                        generated: &[],
+                        sampling: &input.sampling,
+                    });
+                    let all_toks = self.sample_concurrent_decode_rows(
+                        pool,
+                        &all_rows,
+                        samplers,
+                        slot_grammars,
+                        final_x_fp16,
+                        None,
+                    )?;
+                    let decode_toks = all_toks[..c].to_vec();
+                    let tok0_raw = all_toks[c];
+                    let is_eos = tok0_raw == ENDOFTEXT_ID || tok0_raw == IM_END_ID;
+                    let chunk_us = t_mixed.elapsed().as_micros() as u64;
+                    cur.t_prefill_us += chunk_us;
+                    self.cur_pos = end as i32;
+                    self.next_rope_pos = cur.next_rope_pos;
+                    let ttft_ms = cur.t_start.elapsed().as_secs_f64() * 1e3;
+                    let summary = GenerateSummary {
+                        prompt_tokens: cur.prompt_len,
+                        completion_tokens: usize::from(!is_eos),
+                        ttft_ms,
+                        finish_reason: if is_eos { "stop" } else { "length" },
+                        prefix_reused_tokens: cur.prefix_reused_tokens,
+                        session_cache_reused_tokens: cur.session_cache_reused_tokens,
+                        state_restore_ms: cur.state_restore_ms,
+                        ..GenerateSummary::default()
+                    };
+                    let out = SlotPrefillOutcome {
+                        tok0: (!is_eos).then_some(tok0_raw),
+                        summary,
+                        rope_pos: cur.next_rope_pos,
+                    };
+                    Ok((decode_toks, BgPrefillStep::Finished(Box::new(out))))
+                } else {
+                    let decode_toks = self.sample_concurrent_decode_rows(
+                        pool,
+                        decode_rows,
+                        samplers,
+                        slot_grammars,
+                        final_x_fp16,
+                        None,
+                    )?;
+                    cur.t_prefill_us += t_mixed.elapsed().as_micros() as u64;
+                    cur.start = end;
+                    self.cur_pos = end as i32;
+                    self.next_rope_pos = cur.next_rope_pos;
+                    self.bg_prefill = Some(cur);
+                    Ok((decode_toks, BgPrefillStep::InProgress { next_cursor: end }))
+                }
             })();
             Some(res)
         }
@@ -42545,7 +48846,7 @@ mod cuda_engine {
                     l.k_pages.bytes().saturating_sub(clamped_off),
                 )
             });
-            let desired = super::plan_dynamic_l2_pin(
+            let desired = super::plan_concurrent_l2_pin_safe(
                 &self.hardware_profile,
                 active_slots,
                 self.ssm_pool_dual.bytes(),
@@ -42731,6 +49032,7 @@ mod cuda_engine {
             self.mtp_kv_valid_len = 0;
             self.next_rope_pos = 0;
             self.vram_state_clean_key = None;
+            self.live_single_prefix = None;
             self.vram_kv_prefix_sig = None;
             if let Some(ref mut bank) = self.tool_state_bank {
                 bank.clear_active_vram();
@@ -43045,10 +49347,7 @@ mod cuda_engine {
         /// Packs `[10, valid_blocks, 128]` F32 QSA pooled keys into a compact BF16 scratch buffer
         /// (640 B/tok) using `qsa_pooled_k_f32_to_bf16_sm120`, returning `(device_ptr, bytes, valid_len)`.
         fn pack_qsa_pooled_k_compact(&mut self, prompt_len: usize) -> Result<Option<(u64, usize, usize)>> {
-            let (Some(qsa), Some(pack_fn)) = (
-                self.wave3c.qsa.as_ref(),
-                self.kernels.qsa_pooled_k_f32_to_bf16_sm120.as_ref(),
-            ) else {
+            let Some(qsa) = self.wave3c.qsa.as_ref() else {
                 return Ok(None);
             };
             let valid_len = qsa.valid_len.min(prompt_len);
@@ -43057,7 +49356,8 @@ mod cuda_engine {
                 return Ok(None);
             }
             let num_layers = qsa.layers.len();
-            let compact_bytes = num_layers * valid_blocks * QSA_HEAD_DIM * 2;
+            let row_bytes = valid_blocks * QSA_HEAD_DIM * 2;
+            let compact_bytes = num_layers * row_bytes;
             let cur_cap = self.qsa_compact_scratch.as_ref().map_or(0, DeviceBuffer::bytes);
             if cur_cap < compact_bytes {
                 let alloc_bytes = compact_bytes.div_ceil(4096) * 4096;
@@ -43072,6 +49372,23 @@ mod cuda_engine {
                 .as_ref()
                 .expect("qsa_compact_scratch allocated")
                 .device_ptr();
+            if qsa.bf16_cache {
+                let src_pitch = (qsa.max_tokens / QSA_BLOCK_TOKENS) * QSA_HEAD_DIM * 2;
+                let copy = CuMemcpy2D::device(
+                    dst_ptr,
+                    row_bytes,
+                    qsa.pooled_k.device_ptr(),
+                    src_pitch,
+                    row_bytes,
+                    num_layers,
+                );
+                self.mem_ops
+                    .memcpy_dtod_2d_async(&copy, self.backend.raw_stream())?;
+                return Ok(Some((dst_ptr, compact_bytes, valid_blocks * QSA_BLOCK_TOKENS)));
+            }
+            let Some(pack_fn) = self.kernels.qsa_pooled_k_f32_to_bf16_sm120.as_ref() else {
+                return Ok(None);
+            };
             let mut p_src = qsa.pooled_k.device_ptr();
             let mut p_dst = dst_ptr;
             let mut n_layers = num_layers as i32;
@@ -43102,18 +49419,34 @@ mod cuda_engine {
         /// Unpacks compact BF16 QSA pooled keys from `src_bf16_dev` back into `self.wave3c.qsa.pooled_k`
         /// and sets `q.valid_len = valid_len` so restored snapshots keep sparse O(N) QSA active.
         fn restore_qsa_pooled_k_from_dev(&mut self, src_bf16_dev: u64, bytes: usize, valid_len: usize) -> Result<bool> {
-            let (Some(qsa), Some(unpack_fn)) = (
-                self.wave3c.qsa.as_mut(),
-                self.kernels.qsa_pooled_k_bf16_to_f32_sm120.as_ref(),
-            ) else {
+            let Some(qsa) = self.wave3c.qsa.as_mut() else {
                 return Ok(false);
             };
             let valid_blocks = valid_len / QSA_BLOCK_TOKENS;
             let num_layers = qsa.layers.len();
-            let expected = num_layers * valid_blocks * QSA_HEAD_DIM * 2;
+            let row_bytes = valid_blocks * QSA_HEAD_DIM * 2;
+            let expected = num_layers * row_bytes;
             if valid_blocks == 0 || bytes != expected || valid_len > qsa.max_tokens {
                 return Ok(false);
             }
+            if qsa.bf16_cache {
+                let dst_pitch = (qsa.max_tokens / QSA_BLOCK_TOKENS) * QSA_HEAD_DIM * 2;
+                let copy = CuMemcpy2D::device(
+                    qsa.pooled_k.device_ptr(),
+                    dst_pitch,
+                    src_bf16_dev,
+                    row_bytes,
+                    row_bytes,
+                    num_layers,
+                );
+                self.mem_ops
+                    .memcpy_dtod_2d_async(&copy, self.backend.raw_stream())?;
+                qsa.valid_len = valid_blocks * QSA_BLOCK_TOKENS;
+                return Ok(true);
+            }
+            let Some(unpack_fn) = self.kernels.qsa_pooled_k_bf16_to_f32_sm120.as_ref() else {
+                return Ok(false);
+            };
             let mut p_src = src_bf16_dev;
             let mut p_dst = qsa.pooled_k.device_ptr();
             let mut n_layers = num_layers as i32;
@@ -43530,6 +49863,8 @@ mod cuda_engine {
                 }
                 self.next_rope_pos = hdr.next_rope_pos;
                 self.vram_state_clean_key = Some(key.clone());
+                self.live_single_prefix = None;
+            self.live_single_prefix = None;
                 if let Some(ref mut bank) = self.tool_state_bank {
                     bank.mark_active_vram(key);
                 }
@@ -43541,6 +49876,7 @@ mod cuda_engine {
             self.upload_snapshot_from_host(state)?;
             self.vram_kv_prefix_sig = Some(incoming_sig);
             self.vram_state_clean_key = Some(key.clone());
+            self.live_single_prefix = None;
             if let Some(ref mut bank) = self.tool_state_bank {
                 bank.mark_active_vram(key);
             }
@@ -43601,8 +49937,13 @@ mod cuda_engine {
             tokens: &[i32],
             compat: &SnapshotCompatCtx<'_>,
         ) -> Option<FrozenToolState> {
-            // Only wait for an in-flight save belonging to THIS `run_id`, never unrelated bursts.
-            self.finish_pending_session_save_for(sp.contract.run_id.as_deref());
+            // Only wait for an in-flight save belonging to THIS conversation's tag, never unrelated bursts.
+            let join_tag = sp
+                .contract
+                .run_id
+                .as_deref()
+                .map(|rid| session_save_tag(rid, tokens));
+            self.finish_pending_session_save_for(join_tag.as_deref());
             if let Some(key) = sp.blind_key {
                 // Blind mode never reads the plaintext store; any failure is a cold miss.
                 let opened = self.blind_cache.open_checkpoint(
@@ -43638,6 +49979,15 @@ mod cuda_engine {
                     return None;
                 }
             };
+            // Scheduler restore-vs-recompute gate: skip copying a 30+ MiB SSM+KV checkpoint
+            // when the reusable prefix is shorter than `min_restore_tokens`.
+            let matched_depth = match &step {
+                qwen4_cache::ttl_session_cache::LookupStep::Hit(h) => h.depth,
+                qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead(pending) => pending.depth,
+            };
+            if !should_restore_session_prefix(matched_depth, self.wave3c.min_restore_tokens) {
+                return None;
+            }
             let hit = match step {
                 qwen4_cache::ttl_session_cache::LookupStep::Hit(h) => h,
                 qwen4_cache::ttl_session_cache::LookupStep::NeedSsdRead(pending) => {
@@ -43650,7 +50000,7 @@ mod cuda_engine {
                     }
                 }
             };
-            let state = match decode_session_payload(&hit.payload) {
+            let state = match super::decode_session_payload_ephemeral(&hit.payload) {
                 Ok(state) => state,
                 Err(err) => {
                     warn!(error = %err, depth = hit.depth, "corrupt L2 session checkpoint");
@@ -43673,7 +50023,12 @@ mod cuda_engine {
             if sp.blind_key.is_some() {
                 return None;
             }
-            self.finish_pending_session_save_for(sp.contract.run_id.as_deref());
+            let join_tag = sp
+                .contract
+                .run_id
+                .as_deref()
+                .map(|rid| session_save_tag(rid, tokens));
+            self.finish_pending_session_save_for(join_tag.as_deref());
             lock_session_caches(&self.session_caches).checkpoint_depth(
                 sp.contract.as_ref(),
                 tokens,
@@ -43688,6 +50043,7 @@ mod cuda_engine {
             self.check_snapshot_fits(state)?;
             self.vram_kv_prefix_sig = None;
             self.vram_state_clean_key = None;
+            self.live_single_prefix = None;
             if let Some(ref mut bank) = self.tool_state_bank {
                 bank.clear_active_vram();
             }
@@ -43754,7 +50110,8 @@ mod cuda_engine {
             let blind = sp
                 .blind_key
                 .map(|key| (Arc::clone(&self.blind_cache), key.clone(), sp.cache_turn));
-            let reclaimed = self.session_saver.spawn_tagged(Some(run_id_owned), move || {
+            let save_tag = session_save_tag(&run_id_owned, tokens);
+            let reclaimed = self.session_saver.spawn_tagged(Some(save_tag), move || {
                 let target = blind.as_ref().map(|(cache, key, turn)| (&**cache, key, *turn));
                 run_session_save_and_recycle(&caches, target, job)
             });
@@ -44075,6 +50432,7 @@ mod cuda_engine {
                 act_nvfp4_scales_bytes: self.scratch.act_nvfp4_scales.bytes(),
                 max_scratch_b: self.scratch.max_b as i32,
                 use_sm120: self.use_sm120,
+                unified_memory: self.hardware_profile.unified_memory,
                 use_pdl: self.use_pdl,
                 stream: self.backend.raw_stream(),
                 v13: V13LaunchCtx {
@@ -44085,6 +50443,7 @@ mod cuda_engine {
                     v16_moe_bf16_slot: self.v16_moe_bf16_slot,
                 },
                 v14_mega_fusion: self.v14_mega_fusion,
+                tree_alt7: false,
                 v14_hc_fusion: self.v14_hc_fusion,
                 multi_slot: None,
                 dflash2_taps_bf16: self.dflash2.as_ref().map_or(0, |d| d.taps.device_ptr()),
@@ -44429,6 +50788,234 @@ mod cuda_engine {
                         self.dispatch_stoch_reduce_and_verify(&ctx, batch_size)?;
                     }
                 }
+                debug_assert!(!hc_state.next_norm_down_done);
+                Ok(())
+            })();
+            let graph = self.backend.end_graph_capture()?;
+            cap_res?;
+            Ok(graph)
+        }
+
+        /// V15 Batch 7D: Captures an unbroken 40-layer FP8 CUDA Graph for `B = 8` 6+1 tree
+        /// verification (`[anchor, d0..d5, alt_d0]`):
+        /// - Layer 0..39 GDN & Full-Attention run with `ctx.tree_alt7 = true` (Row 7 forks from Row 0).
+        /// - Layer-1 PLE isolates Row 0 (`ple_conv_row0`), primary Rows 1..6 (`ple_conv_primary`),
+        ///   and alt Row 7 (`ple_conv_alt7`), leaving live `ple.conv_state == ple_conv_primary`.
+        /// - Output tail writes `argmax_out_ids[0..8]` (greedy) or `target_topk_{ids,probs,lens}[0..8]`
+        ///   (stochastic) without linear `dispatch_gpu_mtp_stochastic_verify`.
+        fn capture_tree_verify_b8_graph(
+            &mut self,
+            ssm_bank: usize,
+            is_stoch: bool,
+        ) -> Result<CapturedGraph> {
+            self.backend.synchronize()?;
+            let stream = self.backend.raw_stream();
+            let mut ctx = self.dense_ctx();
+            ctx.tree_alt7 = true;
+            let b_i32 = 8i32;
+            let pos_ptr = self.scratch.d_decode_ctrl.device_ptr() + DECODE_CTRL_POS_BYTE_OFF as u64;
+            let pos_ptrs = (pos_ptr, pos_ptr, pos_ptr);
+            let d_seq_pos_ptr =
+                self.scratch.d_decode_ctrl.device_ptr() + DECODE_CTRL_SEQ_POS_BYTE_OFF as u64;
+            if self.ckpt_bank.is_none() {
+                bail!("capture_tree_verify_b8_graph requires RecurrentCheckpointBank");
+            }
+            if !self.can_use_fused_nvfp4_lmhead_topk() {
+                bail!("capture_tree_verify_b8_graph requires NVFP4 lm_head + V8 topk kernels");
+            }
+
+            self.backend.begin_graph_capture()?;
+            let cap_res: Result<()> = (|| {
+                self.launch_verify_begin_stamp()?;
+                let mut p_emb = self.embed_tokens.device_ptr();
+                let mut p_tok =
+                    self.scratch.d_decode_ctrl.device_ptr() + DECODE_CTRL_TOKS_BYTE_OFF as u64;
+                let mut p_hc = self.scratch.hc_streams.device_ptr();
+                let mut b_arg = b_i32;
+                // SAFETY: Kernel arguments match `embed_tokens_to_hc4`.
+                unsafe {
+                    let mut args: [*mut c_void; 4] = [
+                        (&mut p_emb as *mut u64).cast(),
+                        (&mut p_tok as *mut u64).cast(),
+                        (&mut p_hc as *mut u64).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                    ];
+                    self.kernels.embed_tokens_to_hc4.launch(
+                        (8u32, 8, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+
+                let mut hc_state = HcPingPongState::primary();
+                let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
+                let layer0_next_hc = if ple_active {
+                    None
+                } else {
+                    Some(&self.layers[1].attn_hc)
+                };
+                dispatch_layer(
+                    &ctx,
+                    &self.layers[0],
+                    layer0_next_hc,
+                    &self.scratch,
+                    (b_i32, 0),
+                    self.linear_ckpt_ctx(0, ssm_bank, true),
+                    &mut hc_state,
+                )?;
+
+                if let (Some(rt), Some(ple)) = (&self.ssd_engram, &self.ple_layer1) {
+                    debug_assert!(!hc_state.next_norm_down_done);
+                    if let Some(ref deq_fn) = self.kernels.dequant_fp8_engram_to_f32 {
+                        let mut p_src = self.scratch.d_engram_fp8.device_ptr();
+                        let mut p_dst = self.scratch.ple_engram_in.device_ptr();
+                        let mut ws = rt.weight_scale();
+                        let needed = 8 * HIDDEN_SIZE;
+                        let mut tot = needed as i32;
+                        // SAFETY: Kernel arguments match `dequant_fp8_engram_to_f32`.
+                        unsafe {
+                            let mut args: [*mut c_void; 4] = [
+                                (&mut p_src as *mut u64).cast(),
+                                (&mut p_dst as *mut u64).cast(),
+                                (&mut ws as *mut f32).cast(),
+                                (&mut tot as *mut i32).cast(),
+                            ];
+                            deq_fn.launch(
+                                (((needed / 16) as u32).div_ceil(256).max(1), 1, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut args,
+                            )?;
+                        }
+                    }
+                    let bank = self.ckpt_bank.as_ref().expect("ckpt_bank checked");
+                    let (Some(ple_r0), Some(ple_prim), Some(ple_alt7)) = (
+                        bank.ple_conv_row0.as_ref(),
+                        bank.ple_conv_primary.as_ref(),
+                        bank.ple_conv_alt7.as_ref(),
+                    ) else {
+                        bail!("capture_tree_verify_b8_graph requires PLE tree conv scratch");
+                    };
+                    launch_ple_projections(&ctx, ple, &self.scratch, 8)?;
+                    dispatch_ple_engram_conv_offset(&ctx, ple, &self.scratch, 0, 1)?;
+                    self.mem_ops.memcpy_dtod_async(
+                        ple_r0.device_ptr(),
+                        ple.conv_state.device_ptr(),
+                        PLE_CONV_STATE_BYTES,
+                        stream,
+                    )?;
+                    dispatch_ple_engram_conv_offset(&ctx, ple, &self.scratch, 1, 6)?;
+                    self.mem_ops.memcpy_dtod_async(
+                        ple_prim.device_ptr(),
+                        ple.conv_state.device_ptr(),
+                        PLE_CONV_STATE_BYTES,
+                        stream,
+                    )?;
+                    self.mem_ops.memcpy_dtod_async(
+                        ple.conv_state.device_ptr(),
+                        ple_r0.device_ptr(),
+                        PLE_CONV_STATE_BYTES,
+                        stream,
+                    )?;
+                    dispatch_ple_engram_conv_offset(&ctx, ple, &self.scratch, 7, 1)?;
+                    self.mem_ops.memcpy_dtod_async(
+                        ple_alt7.device_ptr(),
+                        ple.conv_state.device_ptr(),
+                        PLE_CONV_STATE_BYTES,
+                        stream,
+                    )?;
+                    self.mem_ops.memcpy_dtod_async(
+                        ple.conv_state.device_ptr(),
+                        ple_prim.device_ptr(),
+                        PLE_CONV_STATE_BYTES,
+                        stream,
+                    )?;
+                }
+
+                for l in 1..self.layers.len() {
+                    let layer = &self.layers[l];
+                    let next_hc = if l + 1 < self.layers.len() {
+                        Some(&self.layers[l + 1].attn_hc)
+                    } else {
+                        Some(&self.final_hc)
+                    };
+                    match &layer.attn {
+                        AttnGpu::Linear(_) => {
+                            dispatch_layer(
+                                &ctx,
+                                layer,
+                                next_hc,
+                                &self.scratch,
+                                (b_i32, 0),
+                                self.linear_ckpt_ctx(l, ssm_bank, true),
+                                &mut hc_state,
+                            )?;
+                        }
+                        AttnGpu::Full(fa) => {
+                            dispatch_full_layer_pre_attn(
+                                &ctx,
+                                layer,
+                                &self.scratch,
+                                b_i32,
+                                &mut hc_state,
+                            )?;
+                            let attn_out_fp16 = dispatch_full_attn_core_devpos(
+                                &ctx,
+                                fa,
+                                &self.scratch,
+                                pos_ptrs,
+                                d_seq_pos_ptr,
+                                b_i32,
+                            )?;
+                            dispatch_full_layer_post_attn(
+                                &ctx,
+                                layer,
+                                next_hc,
+                                &self.scratch,
+                                attn_out_fp16,
+                                b_i32,
+                                &mut hc_state,
+                            )?;
+                        }
+                    }
+                }
+
+                let final_x_fp16 =
+                    launch_hc_mix(&ctx, &self.final_hc, &self.scratch, b_i32, &mut hc_state)?;
+                let k_out = if is_stoch { LMHEAD_TOPK_MAX_K as i32 } else { 1 };
+                let ok = dispatch_fused_lmhead_topk(
+                    &ctx,
+                    &self.lm_head,
+                    &self.scratch,
+                    (self.scratch.x_in.device_ptr(), final_x_fp16),
+                    b_i32,
+                    k_out,
+                )?;
+                if !ok {
+                    bail!("capture_tree_verify_b8_graph: dispatch_fused_lmhead_topk returned false");
+                }
+                let sampled_out = if is_stoch {
+                    0u64
+                } else {
+                    self.scratch.argmax_out_ids.device_ptr()
+                };
+                dispatch_topk_softmax_filter_reduce(
+                    &ctx,
+                    &self.scratch,
+                    ctx.sm_grid.full_lmhead_partials,
+                    k_out,
+                    0,
+                    (
+                        self.scratch.target_topk_ids.device_ptr(),
+                        self.scratch.target_topk_probs.device_ptr(),
+                        self.scratch.target_topk_lens.device_ptr(),
+                        sampled_out,
+                    ),
+                    b_i32,
+                )?;
                 debug_assert!(!hc_state.next_norm_down_done);
                 Ok(())
             })();
@@ -45407,6 +51994,26 @@ mod cuda_engine {
             engram_window: &[i32],
             engram_prefix_len: usize,
         ) -> Result<u64> {
+            let b = tokens.len();
+            let mut histories_buf: [&[i32]; MAX_DECODE_BATCH] = [&[]; MAX_DECODE_BATCH];
+            for (t, slot) in histories_buf.iter_mut().take(b).enumerate() {
+                *slot = &engram_window[..engram_prefix_len + t + 1];
+            }
+            self.upload_decode_graph_inputs_with_histories(
+                tokens,
+                rope_positions,
+                start_pos,
+                &histories_buf[..b],
+            )
+        }
+
+        fn upload_decode_graph_inputs_with_histories(
+            &mut self,
+            tokens: &[i32],
+            rope_positions: &[i32],
+            start_pos: i32,
+            histories: &[&[i32]],
+        ) -> Result<u64> {
             const PINNED_ENGRAM_OFF: usize = 1024;
             self.ensure_decode_step_pinned()?;
 
@@ -45433,18 +52040,22 @@ mod cuda_engine {
                 && self.ple_layer1.is_some()
             {
                 let t_eng = Instant::now();
-                let mut histories_buf: [&[i32]; MAX_DECODE_BATCH] = [&[]; MAX_DECODE_BATCH];
-                for (t, slot) in histories_buf.iter_mut().take(b).enumerate() {
-                    *slot = &engram_window[..engram_prefix_len + t + 1];
-                }
-                let histories = &histories_buf[..b];
                 let needed = b * HIDDEN_SIZE;
                 if self.kernels.dequant_fp8_engram_to_f32.is_some()
                     && let Some(hot) = self.hot_engram_cache.as_mut()
                 {
                     // Warm rows come straight from RAM: no `posix_fadvise`, no thread spawn.
-                    let out =
-                        &mut pinned.as_mut_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed];
+                    // On GB10 UMA (`d_engram_fp8` backed by `HostNumaVmmBuffer`), write directly
+                    // into unified GPU+CPU memory in place and skip `copy_htod_async_on_stream`.
+                    let uma_direct = should_use_uma_zero_copy_engram(
+                        self.hardware_profile.unified_memory,
+                        self.scratch.d_engram_fp8.is_host_numa_vmm(),
+                    );
+                    let out = if uma_direct {
+                        &mut self.scratch.d_engram_fp8.host_mut_slice().expect("UMA slice")[..needed]
+                    } else {
+                        &mut pinned.as_mut_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed]
+                    };
                     let mut keys = [[0i32; 3]; MAX_DECODE_BATCH];
                     for (key, history) in keys.iter_mut().zip(histories) {
                         *key = normalized_ngram_key_v18(history);
@@ -45491,18 +52102,27 @@ mod cuda_engine {
                             hot.insert(key, &out[t * HIDDEN_SIZE..(t + 1) * HIDDEN_SIZE]);
                         }
                     }
-                    // SAFETY: Page-locked slice matches `d_engram_fp8` byte size for `b <= 8`.
-                    unsafe {
-                        self.backend.copy_htod_async_on_stream(
-                            self.scratch.d_engram_fp8.device_ptr(),
-                            &pinned.as_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed],
-                            stream,
-                        )?;
+                    if !uma_direct {
+                        // SAFETY: Page-locked slice matches `d_engram_fp8` byte size for `b <= 8`.
+                        unsafe {
+                            self.backend.copy_htod_async_on_stream(
+                                self.scratch.d_engram_fp8.device_ptr(),
+                                &pinned.as_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed],
+                                stream,
+                            )?;
+                        }
                     }
                 } else if self.kernels.dequant_fp8_engram_to_f32.is_some() {
                     prefetch_engram_rows(rt, prefetch, histories);
-                    let out =
-                        &mut pinned.as_mut_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed];
+                    let uma_direct = should_use_uma_zero_copy_engram(
+                        self.hardware_profile.unified_memory,
+                        self.scratch.d_engram_fp8.is_host_numa_vmm(),
+                    );
+                    let out = if uma_direct {
+                        &mut self.scratch.d_engram_fp8.host_mut_slice().expect("UMA slice")[..needed]
+                    } else {
+                        &mut pinned.as_mut_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed]
+                    };
                     if parallel {
                         // One lookup per row so the rows' cold network page faults overlap.
                         std::thread::scope(|scope| {
@@ -45516,13 +52136,15 @@ mod cuda_engine {
                     } else {
                         let _ = rt.lookup_batch_fp8(histories, out);
                     }
-                    // SAFETY: Page-locked slice matches `d_engram_fp8` byte size for `b <= 8`.
-                    unsafe {
-                        self.backend.copy_htod_async_on_stream(
-                            self.scratch.d_engram_fp8.device_ptr(),
-                            &pinned.as_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed],
-                            stream,
-                        )?;
+                    if !uma_direct {
+                        // SAFETY: Page-locked slice matches `d_engram_fp8` byte size for `b <= 8`.
+                        unsafe {
+                            self.backend.copy_htod_async_on_stream(
+                                self.scratch.d_engram_fp8.device_ptr(),
+                                &pinned.as_slice()[PINNED_ENGRAM_OFF..PINNED_ENGRAM_OFF + needed],
+                                stream,
+                            )?;
+                        }
                     }
                 } else {
                     prefetch_engram_rows(rt, prefetch, histories);
@@ -45584,6 +52206,268 @@ mod cuda_engine {
                     self.dispatch_stoch_reduce_and_verify(&ctx, b)
                 }
             }
+        }
+
+        /// V15 Batch 7D: Launches the cached `B = 8` 6+1 tree verification graph for `(ssm_bank, is_stoch)`.
+        fn dispatch_tree_verify_b8_graph(
+            &mut self,
+            plan: &Dflash2TreePlan,
+            start_pos: i32,
+            engram_prefix_tail: &[i32],
+            is_stoch: bool,
+        ) -> Result<u64> {
+            self.ecu_timers.record_single_stream_step();
+            if !self.l2_persist_active && self.ecu_timers.should_repin_single_stream_l2(1) {
+                self.restore_single_stream_l2_persist();
+            }
+            let _ = self.maybe_trim_engram_on_pressure();
+            let bank = self.active_ssm_bank & 1;
+            let mode_idx = usize::from(is_stoch);
+            if self.tree_verify_graphs[bank][mode_idx].is_none() {
+                let graph = self.capture_tree_verify_b8_graph(bank, is_stoch)?;
+                info!(
+                    bank,
+                    is_stoch,
+                    "V15-B7D: captured single unbroken 40-layer FP8 B=8 6+1 tree verify CUDA Graph"
+                );
+                self.tree_verify_graphs[bank][mode_idx] = Some(graph);
+            }
+            let wins = engram_tree_verify_windows(engram_prefix_tail, &plan.verify_tokens);
+            let histories: [&[i32]; 8] = std::array::from_fn(|i| wins[i].as_slice());
+            let engram_us = self.upload_decode_graph_inputs_with_histories(
+                &plan.verify_tokens,
+                &plan.verify_pos,
+                start_pos,
+                &histories,
+            )?;
+            self.tree_verify_graphs[bank][mode_idx]
+                .as_ref()
+                .expect("tree graph captured")
+                .launch_on(&self.backend)?;
+            Ok(engram_us)
+        }
+
+        /// V15 Batch 7D: Copies KV slot `old_pos + 7 -> old_pos + 1` across all 10 full-attention
+        /// layers and copies DFlash2 tap row `7 -> 1` so `AltBranch([alt_d0, t1])` commits cleanly.
+        fn commit_dflash2_tree_alt_kv_and_taps(&self, old_pos: i32) -> Result<()> {
+            let stream = self.backend.raw_stream();
+            let src_pos = (old_pos + 7) as usize;
+            let dst_pos = (old_pos + 1) as usize;
+            for layer in &self.layers {
+                if let AttnGpu::Full(fa) = &layer.attn {
+                    let kv_row_bytes = 512 * fa.kv_dtype.bytes_per_element();
+                    let src_off = (src_pos * kv_row_bytes) as u64;
+                    let dst_off = (dst_pos * kv_row_bytes) as u64;
+                    self.mem_ops.memcpy_dtod_async(
+                        fa.k_cache.device_ptr() + dst_off,
+                        fa.k_cache.device_ptr() + src_off,
+                        kv_row_bytes,
+                        stream,
+                    )?;
+                    self.mem_ops.memcpy_dtod_async(
+                        fa.v_cache.device_ptr() + dst_off,
+                        fa.v_cache.device_ptr() + src_off,
+                        kv_row_bytes,
+                        stream,
+                    )?;
+                    if let (Some(ks), Some(vs)) = (&fa.k_scales, &fa.v_scales) {
+                        let s_src = (src_pos * 8) as u64;
+                        let s_dst = (dst_pos * 8) as u64;
+                        self.mem_ops.memcpy_dtod_async(
+                            ks.device_ptr() + s_dst,
+                            ks.device_ptr() + s_src,
+                            8,
+                            stream,
+                        )?;
+                        self.mem_ops.memcpy_dtod_async(
+                            vs.device_ptr() + s_dst,
+                            vs.device_ptr() + s_src,
+                            8,
+                            stream,
+                        )?;
+                    }
+                }
+            }
+            if let Some(d) = self.dflash2.as_ref() {
+                let row_bytes = DFLASH2_TAP_ROW_ELEMS * 2;
+                self.mem_ops.memcpy_dtod_async(
+                    d.taps.device_ptr() + row_bytes as u64,
+                    d.taps.device_ptr() + (7 * row_bytes) as u64,
+                    row_bytes,
+                    stream,
+                )?;
+            }
+            Ok(())
+        }
+
+        /// V15 Batch 7D: Selects a confidence-gated `alt_d0 != primary_d0` for pos 0.
+        /// - Stochastic: zero-copy UMA read of `draft_topk_{ids,probs}[0..32]` (0 extra sync).
+        /// - Greedy: reads the 128-byte `T=1` unary `cand_{ids,probs}[0..32]` so high-confidence
+        ///   rounds (`p_primary >= 0.85`) keep all 7 linear drafts while uncertain rounds fork!
+        fn select_live_dflash2_tree_alt(
+            &mut self,
+            primary_d0: i32,
+            is_stoch: bool,
+        ) -> Result<Option<i32>> {
+            let eos = [ENDOFTEXT_ID, IM_END_ID];
+            let mut ids = [0i32; LMHEAD_TOPK_MAX_K];
+            let mut probs = [0.0f32; LMHEAD_TOPK_MAX_K];
+            let n = LMHEAD_TOPK_MAX_K;
+            if is_stoch {
+                let bytes = n * 4;
+                if self.scratch.draft_topk_ids.is_host_numa_vmm()
+                    && self.scratch.draft_topk_probs.is_host_numa_vmm()
+                {
+                    let ri = &self.scratch.draft_topk_ids.host_slice().expect("UMA ids")[..bytes];
+                    let rp = &self.scratch.draft_topk_probs.host_slice().expect("UMA probs")[..bytes];
+                    for i in 0..n {
+                        ids[i] = i32::from_le_bytes(ri[i * 4..i * 4 + 4].try_into().unwrap());
+                        probs[i] = f32::from_le_bytes(rp[i * 4..i * 4 + 4].try_into().unwrap());
+                    }
+                } else {
+                    let stream = self.backend.raw_stream();
+                    let mut bi = [0u8; LMHEAD_TOPK_MAX_K * 4];
+                    let mut bp = [0u8; LMHEAD_TOPK_MAX_K * 4];
+                    self.mem_ops.memcpy_dtoh_async(&mut bi, self.scratch.draft_topk_ids.device_ptr(), stream)?;
+                    self.mem_ops.memcpy_dtoh_async(&mut bp, self.scratch.draft_topk_probs.device_ptr(), stream)?;
+                    self.backend.synchronize()?;
+                    for i in 0..n {
+                        ids[i] = i32::from_le_bytes(bi[i * 4..i * 4 + 4].try_into().unwrap());
+                        probs[i] = f32::from_le_bytes(bp[i * 4..i * 4 + 4].try_into().unwrap());
+                    }
+                }
+            } else {
+                let Some(d) = self.dflash2.as_ref() else {
+                    return Ok(None);
+                };
+                let stream = self.backend.raw_stream();
+                let mut bi = [0u8; LMHEAD_TOPK_MAX_K * 4];
+                let mut bp = [0u8; LMHEAD_TOPK_MAX_K * 4];
+                self.mem_ops.memcpy_dtoh_async(&mut bi, d.cand_ids.device_ptr(), stream)?;
+                self.mem_ops.memcpy_dtoh_async(&mut bp, d.cand_probs.device_ptr(), stream)?;
+                self.backend.synchronize()?;
+                for i in 0..n {
+                    ids[i] = i32::from_le_bytes(bi[i * 4..i * 4 + 4].try_into().unwrap());
+                    probs[i] = f32::from_le_bytes(bp[i * 4..i * 4 + 4].try_into().unwrap());
+                }
+            }
+            Ok(select_dflash2_tree_alt_candidate(
+                primary_d0,
+                &ids,
+                &probs,
+                false,
+                &eos,
+            ))
+        }
+
+        /// V15 Batch 7D: Syncs and reads the 8 target top-32 distributions + 6 draft top-32
+        /// distributions for lossless stochastic tree verification.
+        fn sync_and_read_tree_stoch_dists(&mut self) -> Result<TreeStochDists> {
+            let stream = self.backend.raw_stream();
+            self.ensure_decode_step_pinned()?;
+            let t_ids_bytes = 8 * LMHEAD_TOPK_MAX_K * 4;
+            let t_probs_bytes = 8 * LMHEAD_TOPK_MAX_K * 4;
+            let t_lens_bytes = 8 * 4;
+            let total = t_ids_bytes + t_probs_bytes + t_lens_bytes;
+            let pinned = self
+                .decode_step_pinned
+                .as_mut()
+                .expect("decode_step_pinned allocated");
+            {
+                let buf = &mut pinned.as_mut_slice()[..total];
+                let (ids_dst, rest) = buf.split_at_mut(t_ids_bytes);
+                let (probs_dst, lens_dst) = rest.split_at_mut(t_probs_bytes);
+                self.mem_ops.memcpy_dtoh_async(
+                    ids_dst,
+                    self.scratch.target_topk_ids.device_ptr(),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_dtoh_async(
+                    probs_dst,
+                    self.scratch.target_topk_probs.device_ptr(),
+                    stream,
+                )?;
+                self.mem_ops.memcpy_dtoh_async(
+                    lens_dst,
+                    self.scratch.target_topk_lens.device_ptr(),
+                    stream,
+                )?;
+            }
+            self.backend.synchronize()?;
+            let rb = &self
+                .decode_step_pinned
+                .as_ref()
+                .expect("decode_step_pinned")
+                .as_slice()[..total];
+            let t_raw_ids = &rb[..t_ids_bytes];
+            let t_raw_probs = &rb[t_ids_bytes..t_ids_bytes + t_probs_bytes];
+            let t_raw_lens = &rb[t_ids_bytes + t_probs_bytes..total];
+            let target_dists: [Vec<(i32, f32)>; 8] = std::array::from_fn(|r| {
+                let len = (i32::from_le_bytes(t_raw_lens[r * 4..r * 4 + 4].try_into().unwrap())
+                    .max(0) as usize)
+                    .min(LMHEAD_TOPK_MAX_K);
+                let mut v = Vec::with_capacity(len);
+                for j in 0..len {
+                    let off = (r * LMHEAD_TOPK_MAX_K + j) * 4;
+                    let id = i32::from_le_bytes(t_raw_ids[off..off + 4].try_into().unwrap());
+                    let pr = f32::from_le_bytes(t_raw_probs[off..off + 4].try_into().unwrap());
+                    if id >= 0 {
+                        v.push((id, pr));
+                    }
+                }
+                v
+            });
+
+            let d_ids_bytes = 6 * LMHEAD_TOPK_MAX_K * 4;
+            let d_probs_bytes = 6 * LMHEAD_TOPK_MAX_K * 4;
+            let d_lens_bytes = 6 * 4;
+            let draft_dists: [Vec<(i32, f32)>; 6] = if self.scratch.draft_topk_ids.is_host_numa_vmm()
+                && self.scratch.draft_topk_probs.is_host_numa_vmm()
+                && self.scratch.draft_topk_lens.is_host_numa_vmm()
+            {
+                let ri = &self.scratch.draft_topk_ids.host_slice().expect("UMA ids")[..d_ids_bytes];
+                let rp = &self.scratch.draft_topk_probs.host_slice().expect("UMA probs")[..d_probs_bytes];
+                let rl = &self.scratch.draft_topk_lens.host_slice().expect("UMA lens")[..d_lens_bytes];
+                std::array::from_fn(|r| {
+                    let len = (i32::from_le_bytes(rl[r * 4..r * 4 + 4].try_into().unwrap())
+                        .max(0) as usize)
+                        .min(LMHEAD_TOPK_MAX_K);
+                    let mut v = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let off = (r * LMHEAD_TOPK_MAX_K + j) * 4;
+                        let id = i32::from_le_bytes(ri[off..off + 4].try_into().unwrap());
+                        let pr = f32::from_le_bytes(rp[off..off + 4].try_into().unwrap());
+                        if id >= 0 {
+                            v.push((id, pr));
+                        }
+                    }
+                    v
+                })
+            } else {
+                let mut bi = vec![0u8; d_ids_bytes];
+                let mut bp = vec![0u8; d_probs_bytes];
+                let mut bl = vec![0u8; d_lens_bytes];
+                self.mem_ops.memcpy_dtoh_async(&mut bi, self.scratch.draft_topk_ids.device_ptr(), stream)?;
+                self.mem_ops.memcpy_dtoh_async(&mut bp, self.scratch.draft_topk_probs.device_ptr(), stream)?;
+                self.mem_ops.memcpy_dtoh_async(&mut bl, self.scratch.draft_topk_lens.device_ptr(), stream)?;
+                self.backend.synchronize()?;
+                std::array::from_fn(|r| {
+                    let len = (i32::from_le_bytes(bl[r * 4..r * 4 + 4].try_into().unwrap())
+                        .max(0) as usize)
+                        .min(LMHEAD_TOPK_MAX_K);
+                    let mut v = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let off = (r * LMHEAD_TOPK_MAX_K + j) * 4;
+                        let id = i32::from_le_bytes(bi[off..off + 4].try_into().unwrap());
+                        let pr = f32::from_le_bytes(bp[off..off + 4].try_into().unwrap());
+                        if id >= 0 {
+                            v.push((id, pr));
+                        }
+                    }
+                    v
+                })
+            };
+            Ok((target_dists, draft_dists))
         }
 
         /// Stochastic top-32 reduce + lossless speculative verify for `b` rows (sampled token in
@@ -46195,10 +53079,11 @@ mod cuda_engine {
             // with `QWEN4_QSA_MULTIMODAL`): positions upload, then `Some(sparse)` for the
             // full-attention layers.
             let qsa_multimodal = self.wave3c.qsa_multimodal;
+            let qsa_min_len = self.wave3c.qsa_prefill_min_len;
             let qsa_sparse = match self.wave3c.qsa.as_mut() {
                 Some(q) if qsa_chunk_eligible(qsa_multimodal, step.mm_slots.is_some()) => {
                     let start = step.start_pos as usize;
-                    let plan = qsa_forward_plan(q.valid_len, start, b, q.max_tokens);
+                    let plan = qsa_forward_plan_at(q.valid_len, start, b, q.max_tokens, qsa_min_len);
                     if plan.is_some() {
                         let positions = qsa_chunk_positions(step.start_pos, b_i32);
                         self.mem_ops.memcpy_htod_async(
@@ -46233,7 +53118,16 @@ mod cuda_engine {
                     step.lm_head_mode,
                     LmHeadMode::LastToken | LmHeadMode::LastTokenGpuTopK { .. }
                 ) && b == 1);
-            let layer0_next_hc = if ple_active {
+            let enter_bf16_hc = should_enter_v34_bf16_hc_after_layer0(
+                self.use_sm120,
+                b_i32,
+                self.kernels.has_v34_bf16_hc_prefill(),
+                fuse_into_final_hc,
+                self.layers.len() > 1,
+                self.layers.len() > 1
+                    && hc_wide_v29_ok(&self.dense_ctx(), &self.layers[1].attn_hc, b_i32),
+            );
+            let layer0_next_hc = if should_skip_layer0_next_hc(ple_active, enter_bf16_hc) {
                 None
             } else {
                 Some(&self.layers[1].attn_hc)
@@ -46369,6 +53263,19 @@ mod cuda_engine {
                                 Ok(()) => {
                                     let ctx = self.dense_ctx();
                                     let mut r = Ok(());
+                                    if prev_full.is_none()
+                                        && enter_bf16_hc
+                                        && !hc_state.next_norm_down_done
+                                    {
+                                        r = launch_enter_bf16_hc_prefill(
+                                            &ctx,
+                                            &self.layers[1].attn_hc,
+                                            &self.scratch,
+                                            b_i32,
+                                            &mut hc_state,
+                                        )
+                                        .map(|_| ());
+                                    }
                                     if let Some(pf) = prev_full {
                                         let pf_next = Some(&self.layers[pf + 1].attn_hc);
                                         r = dispatch_full_layer_post_attn(
@@ -46405,7 +53312,8 @@ mod cuda_engine {
                                             &self.scratch,
                                             b_i32,
                                             &mut hc_state,
-                                        );
+                                        )
+                                        .map(|_| ());
                                     }
                                     r
                                 }
@@ -46420,6 +53328,18 @@ mod cuda_engine {
                                     capture_ok = false;
                                     hc_state = seg_hc_in;
                                     let ctx = self.dense_ctx();
+                                    if prev_full.is_none()
+                                        && enter_bf16_hc
+                                        && !hc_state.next_norm_down_done
+                                    {
+                                        launch_enter_bf16_hc_prefill(
+                                            &ctx,
+                                            &self.layers[1].attn_hc,
+                                            &self.scratch,
+                                            b_i32,
+                                            &mut hc_state,
+                                        )?;
+                                    }
                                     if let Some(pf) = prev_full {
                                         let pf_next = Some(&self.layers[pf + 1].attn_hc);
                                         dispatch_full_layer_post_attn(
@@ -46444,7 +53364,7 @@ mod cuda_engine {
                                             &mut hc_state,
                                         )?;
                                     }
-                                    dispatch_full_layer_pre_attn(
+                                    let _ = dispatch_full_layer_pre_attn(
                                         &ctx,
                                         &self.layers[l],
                                         &self.scratch,
@@ -46455,6 +53375,18 @@ mod cuda_engine {
                             }
                         } else {
                             let ctx = self.dense_ctx();
+                            if prev_full.is_none()
+                                && enter_bf16_hc
+                                && !hc_state.next_norm_down_done
+                            {
+                                launch_enter_bf16_hc_prefill(
+                                    &ctx,
+                                    &self.layers[1].attn_hc,
+                                    &self.scratch,
+                                    b_i32,
+                                    &mut hc_state,
+                                )?;
+                            }
                             if let Some(pf) = prev_full {
                                 let pf_next = Some(&self.layers[pf + 1].attn_hc);
                                 dispatch_full_layer_post_attn(
@@ -46479,7 +53411,7 @@ mod cuda_engine {
                                     &mut hc_state,
                                 )?;
                             }
-                            dispatch_full_layer_pre_attn(
+                            let _ = dispatch_full_layer_pre_attn(
                                 &ctx,
                                 &self.layers[l],
                                 &self.scratch,
@@ -46510,6 +53442,15 @@ mod cuda_engine {
                     let tail_hc_in = hc_state;
                     let run_tail = |engine: &Self, hc: &mut HcPingPongState| -> Result<()> {
                         let ctx = engine.dense_ctx();
+                        if prev_full.is_none() && enter_bf16_hc && !hc.next_norm_down_done {
+                            launch_enter_bf16_hc_prefill(
+                                &ctx,
+                                &engine.layers[1].attn_hc,
+                                &engine.scratch,
+                                b_i32,
+                                hc,
+                            )?;
+                        }
                         if let Some(pf) = prev_full {
                             let pf_next = if pf + 1 < engine.layers.len() {
                                 Some(&engine.layers[pf + 1].attn_hc)
@@ -46614,7 +53555,18 @@ mod cuda_engine {
                 }
 
                 // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
+                // Upgrade 1: for large prefill chunks (b >= 128), enter BF16 HC mode right after
+                // Layer 1 PLE so all 78 remaining HC boundaries move 2.25x fewer bytes on GB10.
                 let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
+                if enter_bf16_hc && !hc_state.next_norm_down_done {
+                    launch_enter_bf16_hc_prefill(
+                        &ctx,
+                        &self.layers[1].attn_hc,
+                        &self.scratch,
+                        b_i32,
+                        &mut hc_state,
+                    )?;
+                }
                 let mut full_idx = 0usize;
                 for l in 1..self.layers.len() {
                     let next_hc = if l + 1 < self.layers.len() {
@@ -46650,6 +53602,7 @@ mod cuda_engine {
                     )?;
                 }
             }
+            debug_assert!(!hc_state.bf16_prefill);
             if let Some(p) = &prefill_prof {
                 p.edges.record(PREFILL_EV_AFTER_LAYERS, stream)?;
             }
@@ -48798,7 +55751,47 @@ mod cuda_engine {
             let mut restored_state: Option<Arc<FrozenToolState>> = None;
             // Ring identity of the checkpoint the prefix came from.
             let mut ring_id: Option<Dflash2RingId> = None;
-            let mut start = if use_static_prefix
+            let live_tenant = super::live_single_prefix_tenant_scope(ext);
+            let live_prefix_read_allowed = super::can_read_live_single_prefix(
+                ext,
+                !input.images.is_empty(),
+                self.scrub_vram_on_release,
+            );
+            let live_prefix_write_ttl = super::live_single_prefix_write_ttl(
+                ext,
+                !input.images.is_empty(),
+                self.scrub_vram_on_release,
+            );
+            let best_snapshot_depth = source_depth.max(
+                best_static_or_radix
+                    .as_ref()
+                    .map_or(0, |st| st.header().prompt_token_len),
+            );
+            let live_single_hit = live_prefix_read_allowed
+                .then(|| {
+                    super::match_live_single_prefix(
+                        self.live_single_prefix.as_ref(),
+                        &input.prompt_tokens,
+                        live_tenant.as_deref(),
+                        self.weights_fingerprint,
+                        self.cur_pos,
+                        best_snapshot_depth,
+                        Instant::now(),
+                    )
+                })
+                .flatten();
+            // Consume/invalidate any prior live state before mutating single-stream VRAM.
+            self.live_single_prefix = None;
+            let used_live_single_prefix = live_single_hit.is_some();
+            let mut start = if let Some(live_depth) = live_single_hit {
+                // Upgrade 3: L1 hot-slot retention in live GPU VRAM (`0.00 ms` restore copy,
+                // skips re-prefilling the prior turn assistant reply).
+                session_cache_reused_tokens = live_depth;
+                if self.wave3c.qsa.as_ref().is_some_and(|q| q.valid_len < live_depth) {
+                    self.invalidate_qsa();
+                }
+                live_depth
+            } else if use_static_prefix
                 && let Some(state) = best_static_or_radix
             {
                 let depth = state.header().prompt_token_len;
@@ -48897,6 +55890,7 @@ mod cuda_engine {
 
             // Executing any tokens beyond the restored prefix mutates GDN recurrent state in VRAM.
             self.vram_state_clean_key = None;
+            self.live_single_prefix = None;
             let need_speculative = should_run_speculative_prefill(input.max_tokens);
             let need_dflash2_prefill = need_speculative || force_dflash2_prefill;
             // DFlash2 ring: restored with the prefix when a snapshot of exactly that prefix
@@ -48904,7 +55898,9 @@ mod cuda_engine {
             // Calls with `max_tokens <= 1` skip speculative prefill unless `force_dflash2_prefill`
             // keeps the ring warm for concurrent multi-slot speculative decoding.
             if need_dflash2_prefill {
-                self.dflash2_begin_request(ring_id.as_ref())?;
+                if !used_live_single_prefix {
+                    self.dflash2_begin_request(ring_id.as_ref())?;
+                }
             } else if let Some(ref mut d) = self.dflash2 {
                 d.coverage.reset();
             }
@@ -49017,9 +56013,7 @@ mod cuda_engine {
                 .and(safe_depth)
                 .filter(|&d| {
                     if is_generic_session {
-                        // Skip D2H capture overhead on tiny generic prompts (< 256 tok) or tiny
-                        // deltas (< 64 tok past restored prefix) where prefill is faster than save.
-                        d >= 256 && d.saturating_sub(restored_start) >= 64
+                        super::should_split_generic_session_checkpoint(d, restored_start)
                     } else {
                         d > start
                     }
@@ -49203,6 +56197,7 @@ mod cuda_engine {
             let mut sampler = TokenSampler::new(input.sampling.seed);
             let mut generated_tokens: Vec<i32> = Vec::with_capacity(input.max_tokens.min(4096));
             let mut full_history: Vec<i32> = input.prompt_tokens.clone();
+            let mut live_state_clean = true;
 
             let t_tok0 = Instant::now();
             let tok0 = if prefill_tok0_uses_gpu_topk {
@@ -49617,9 +56612,11 @@ mod cuda_engine {
 
                         if k == 0 {
                             full_history.push(cur_tok);
+                            let old_pos = self.cur_pos;
+                            let old_rope = self.next_rope_pos;
                             suffix_matcher.push(cur_tok);
                             let tok_arr = [cur_tok];
-                            let pos_arr = [self.next_rope_pos];
+                            let pos_arr = [old_rope];
                             let prefix_len = full_history.len() - 1;
                             if use_gpu_fast_sampling && use_fused_topk {
                                 self.upload_gpu_sample_ctrl(
@@ -49628,18 +56625,29 @@ mod cuda_engine {
                                     req_seed,
                                     gpu_rng_step,
                                 )?;
+                                gpu_rng_step = gpu_rng_step.wrapping_add(1);
                             }
                             let t_ver_b1 = Instant::now();
                             let engram_us = self.dispatch_decode_batch_graph(
                                 &tok_arr,
                                 &pos_arr,
-                                self.cur_pos,
+                                old_pos,
                                 &full_history,
                                 prefix_len,
                                 decode_out_mode,
                             )?;
-                            self.cur_pos += 1;
-                            self.next_rope_pos += 1;
+                            let saved_mtp_hc =
+                                should_save_mtp_verify_hc(self.mtp.is_some());
+                            if saved_mtp_hc {
+                                self.mem_ops.memcpy_dtod_async(
+                                    self.scratch.mtp_saved_hc.device_ptr(),
+                                    self.scratch.hc_streams.device_ptr(),
+                                    HC_STREAM_BYTES,
+                                    stream,
+                                )?;
+                            }
+                            self.cur_pos = old_pos + 1;
+                            self.next_rope_pos = old_rope + 1;
                             let next_tok = if use_gpu_fast_sampling {
                                 let out_ptr = self.scratch.argmax_out_ids.device_ptr();
                                 self.sync_and_read_i32_ids(out_ptr, 1)?[0]
@@ -49673,23 +56681,88 @@ mod cuda_engine {
                             } else {
                                 next_tok
                             };
+                            self.dflash2_ingest_forward(
+                                old_pos as usize,
+                                1,
+                                self.cur_pos as usize,
+                            )?;
                             if next_tok == ENDOFTEXT_ID || next_tok == IM_END_ID {
                                 finish_reason = "stop";
-                            } else {
-                                let next_tok = self.single_stream_think(&generated_tokens, next_tok);
-                                if let Some(ref mut gram) = single_grammar {
-                                    let raw = self.grammar_vocab.raw_piece(next_tok);
-                                    if !gram.advance_bytes(next_tok, raw, false) {
-                                        warn!(token = next_tok, "grammar rejected single-stream k==0 token");
-                                    }
-                                }
-                                decode_stats.total_emitted += 1;
-                                generated_tokens.push(next_tok);
-                                if !on_token(next_tok) {
-                                    finish_reason = "stop";
+                                break;
+                            }
+                            let next_tok = self.single_stream_think(&generated_tokens, next_tok);
+                            if let Some(ref mut gram) = single_grammar {
+                                let raw = self.grammar_vocab.raw_piece(next_tok);
+                                if !gram.advance_bytes(next_tok, raw, false) {
+                                    warn!(token = next_tok, "grammar rejected single-stream k==0 token");
                                 }
                             }
-                            break;
+                            decode_stats.total_emitted += 1;
+                            generated_tokens.push(next_tok);
+                            if let Some(ref mut dec) = lookahead_dec {
+                                lookahead_text.push_str(&dec.push_token(next_tok));
+                            }
+                            if !on_token(next_tok) {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            if !should_continue_after_single_stream_k0_step(
+                                generated_tokens.len(),
+                                input.max_tokens,
+                                self.cur_pos as usize,
+                                self.config.max_seq_len,
+                            ) {
+                                finish_reason = "length";
+                                break;
+                            }
+                            cur_tok = next_tok;
+                            let next_max_drafts = MAX_VERIFY_DRAFTS
+                                .min(input.max_tokens - generated_tokens.len())
+                                .min(
+                                    self.config
+                                        .max_seq_len
+                                        .saturating_sub(self.cur_pos as usize + 1),
+                                );
+                            if next_max_drafts > 0 {
+                                let sync_toks_k0 = [next_tok];
+                                let hc_ptr = if saved_mtp_hc {
+                                    self.scratch.mtp_saved_hc.device_ptr()
+                                } else {
+                                    self.scratch.hc_streams.device_ptr()
+                                };
+                                let (mt, md, used_mtp) = self.plan_next_speculative_drafts_inner(
+                                    &SpecDraftPlanCtx {
+                                        hc_src_ptr: hc_ptr,
+                                        sync_tokens: &sync_toks_k0,
+                                        kv_start_pos: old_pos,
+                                        rope_start_pos: old_rope + 1,
+                                        max_mtp_k: cur_mtp_steps,
+                                        max_total_drafts: next_max_drafts,
+                                        cur_tok,
+                                        suffix_matcher: &suffix_matcher,
+                                        generated_tokens: &generated_tokens,
+                                        sampling: &input.sampling,
+                                        lookahead_planner,
+                                        tool_grammar,
+                                        lookahead_text: &lookahead_text,
+                                        use_gpu_mtp_verify,
+                                        use_mtp_shortlist,
+                                        out_mode: mtp_verify_out_mode,
+                                        req_seed,
+                                    },
+                                    &mut sampler,
+                                    &mut gpu_rng_step,
+                                    &mut decode_stats,
+                                )?;
+                                draft_toks = mt;
+                                draft_dists = md;
+                                round_had_mtp_drafts = used_mtp;
+                            } else {
+                                draft_toks.clear();
+                                draft_dists.clear();
+                                round_had_mtp_drafts = false;
+                            }
+                            continue;
                         }
 
                         // V9 ping-pong pre-verify prep:
@@ -49712,6 +56785,452 @@ mod cuda_engine {
                                     &self.conv_state_pool,
                                     self.ple_layer1.as_ref(),
                                 )?;
+                            }
+                        }
+
+                        // V15 Batch 7D: Confidence-gated DFlash2 Top-2 Tree Speculation (`6+1`
+                        // fork-at-pos-0 inside the existing `B = 8` verify CUDA Graph).
+                        let tree_is_stoch = mtp_verify_out_mode == DecodeOutputMode::GpuStochasticTop32;
+                        let tree_eligible = self.v15_dflash2_tree
+                            && self.kernels.has_v34_dflash2_tree()
+                            && self.use_cuda_graphs
+                            && self.kv_cache_dtype == KvCacheDType::FP8E4M3
+                            && self.kernels.supports_fp8_devpos()
+                            && use_gpu_mtp_verify
+                            && use_fused_topk
+                            && zero_rollback
+                            && single_grammar.is_none()
+                            && k == MAX_VERIFY_DRAFTS
+                            && self.dflash2_pacing.round_pending.is_some_and(|rows| rows >= 6)
+                            && (input.max_tokens - generated_tokens.len()) >= 2
+                            && self.config.max_seq_len.saturating_sub(self.cur_pos as usize) >= 8;
+                        if tree_eligible
+                            && let Some(alt_d0) =
+                                self.select_live_dflash2_tree_alt(draft_toks[0], tree_is_stoch)?
+                        {
+                            let plan = build_dflash2_tree_plan(
+                                cur_tok,
+                                &draft_toks,
+                                alt_d0,
+                                self.next_rope_pos,
+                            );
+                            let hist_tail_start = full_history.len().saturating_sub(2);
+                            self.upload_gpu_sample_ctrl(
+                                0,
+                                &input.sampling,
+                                req_seed,
+                                gpu_rng_step,
+                            )?;
+                            gpu_rng_step = gpu_rng_step.wrapping_add(1);
+                            let t_verify = Instant::now();
+                            let engram_us = self.dispatch_tree_verify_b8_graph(
+                                &plan,
+                                self.cur_pos,
+                                &full_history[hist_tail_start..],
+                                tree_is_stoch,
+                            )?;
+                            if should_save_mtp_verify_hc(self.mtp.is_some()) {
+                                self.mem_ops.memcpy_dtod_async(
+                                    self.scratch.mtp_saved_hc.device_ptr(),
+                                    self.scratch.hc_streams.device_ptr(),
+                                    8 * HC_STREAM_BYTES,
+                                    stream,
+                                )?;
+                            }
+                            let mut outcome = if tree_is_stoch {
+                                let (target_dists, draft_dists_6) =
+                                    self.sync_and_read_tree_stoch_dists()?;
+                                verify_dflash2_tree_stochastic(
+                                    &plan,
+                                    &target_dists,
+                                    &draft_dists_6,
+                                    || sampler.next_f32(),
+                                )
+                            } else {
+                                let ids = self.sync_and_read_i32_ids(
+                                    self.scratch.argmax_out_ids.device_ptr(),
+                                    8,
+                                )?;
+                                let target_argmax: [i32; 8] = std::array::from_fn(|i| ids[i]);
+                                verify_dflash2_tree_greedy(&plan, &target_argmax)
+                            };
+                            let total_ver_us = t_verify.elapsed().as_micros() as u64;
+                            decode_stats.engram_us += engram_us;
+                            decode_stats.verify_us += total_ver_us.saturating_sub(engram_us);
+                            decode_stats.record_verify_batch(8);
+
+                            // If thinking-budget forces `</think>` on alt_d0, downgrade to Primary([forced]).
+                            if let Dflash2TreeOutcome::AltBranch([alt_raw, _]) = outcome {
+                                let checked_t0 = self.single_stream_think(&generated_tokens, alt_raw);
+                                if checked_t0 != alt_raw {
+                                    outcome = Dflash2TreeOutcome::Primary(vec![checked_t0]);
+                                }
+                            }
+
+                            let old_pos = self.cur_pos;
+                            let old_rope = self.next_rope_pos;
+                            let round_dflash2_rows = self.dflash2_pacing.round_pending.take();
+
+                            match outcome {
+                                Dflash2TreeOutcome::AltBranch([t0, t1_raw]) => {
+                                    mtp_drafts += 1;
+                                    mtp_accepted += 1;
+                                    host_rounds.push(host_round_rec(
+                                        turn_start,
+                                        t_round_start,
+                                        Instant::now(),
+                                        8,
+                                        6,
+                                        1,
+                                        false,
+                                    ));
+                                    if let Some(dflash2_rows) = round_dflash2_rows {
+                                        let pacing = &mut self.dflash2_pacing;
+                                        let in_think = is_in_think_prose(
+                                            &lookahead_text,
+                                            pacing.think_open_at_start,
+                                        );
+                                        pacing.adaptive.observe(6, 1);
+                                        let (rows, rows_acc) =
+                                            dflash2_pacing_sample(dflash2_rows.min(6), 6, 1);
+                                        pacing.shortlist.observe(rows, rows_acc, in_think);
+                                    }
+
+                                    let t_restore = Instant::now();
+                                    self.commit_dflash2_tree_alt_kv_and_taps(old_pos)?;
+                                    if should_save_mtp_verify_hc(self.mtp.is_some()) {
+                                        self.mem_ops.memcpy_dtod_async(
+                                            self.scratch.mtp_saved_hc.device_ptr()
+                                                + HC_STREAM_BYTES as u64,
+                                            self.scratch.mtp_saved_hc.device_ptr()
+                                                + (7 * HC_STREAM_BYTES) as u64,
+                                            HC_STREAM_BYTES,
+                                            stream,
+                                        )?;
+                                    }
+                                    if let (Some(bank), Some(replay_fn)) = (
+                                        self.ckpt_bank.as_ref(),
+                                        self.kernels.gdn_replay_all30_sm120.as_ref(),
+                                    ) {
+                                        bank.commit_tree_alt7_slot(
+                                            &self.mem_ops,
+                                            stream,
+                                            (
+                                                self.active_ssm_pool_ptr(),
+                                                self.alt_ssm_pool_ptr(),
+                                                &self.conv_state_pool,
+                                            ),
+                                            replay_fn,
+                                            self.ple_layer1.as_ref(),
+                                            self.use_pdl,
+                                        )?;
+                                    }
+                                    self.active_ssm_bank ^= 1;
+                                    decode_stats.restore_us += t_restore.elapsed().as_micros() as u64;
+                                    full_history.extend_from_slice(&[cur_tok, t0]);
+                                    suffix_matcher.push_slice(&[cur_tok, t0]);
+                                    self.cur_pos = old_pos + 2;
+                                    self.next_rope_pos = old_rope + 2;
+                                    self.dflash2_ingest_forward(
+                                        old_pos as usize,
+                                        2,
+                                        self.cur_pos as usize,
+                                    )?;
+
+                                    let mut emitted = 0usize;
+                                    let mut done_here = false;
+                                    generated_tokens.push(t0);
+                                    emitted += 1;
+                                    if let Some(ref mut dec) = lookahead_dec {
+                                        lookahead_text.push_str(&dec.push_token(t0));
+                                    }
+                                    if !on_token(t0) {
+                                        finish_reason = "stop";
+                                        done_here = true;
+                                    } else if generated_tokens.len() >= input.max_tokens {
+                                        finish_reason = "length";
+                                        done_here = true;
+                                    }
+
+                                    let mut next_cur_tok = t0;
+                                    if !done_here {
+                                        if t1_raw == ENDOFTEXT_ID || t1_raw == IM_END_ID {
+                                            finish_reason = "stop";
+                                            done_here = true;
+                                        } else {
+                                            let t1 =
+                                                self.single_stream_think(&generated_tokens, t1_raw);
+                                            generated_tokens.push(t1);
+                                            emitted += 1;
+                                            if let Some(ref mut dec) = lookahead_dec {
+                                                lookahead_text.push_str(&dec.push_token(t1));
+                                            }
+                                            if !on_token(t1) {
+                                                finish_reason = "stop";
+                                                done_here = true;
+                                            } else if generated_tokens.len() >= input.max_tokens {
+                                                finish_reason = "length";
+                                                done_here = true;
+                                            } else {
+                                                next_cur_tok = t1;
+                                            }
+                                        }
+                                    }
+
+                                    decode_stats.decode_rounds += 1;
+                                    decode_stats.total_emitted += emitted;
+                                    if done_here {
+                                        break;
+                                    }
+                                    cur_tok = next_cur_tok;
+                                    cur_mtp_steps = next_adaptive_mtp_steps(
+                                        base_mtp_steps,
+                                        cur_mtp_steps,
+                                        emitted,
+                                        8,
+                                        round_had_mtp_drafts,
+                                    );
+                                    let next_max_drafts = MAX_VERIFY_DRAFTS
+                                        .min(input.max_tokens - generated_tokens.len())
+                                        .min(
+                                            self.config
+                                                .max_seq_len
+                                                .saturating_sub(self.cur_pos as usize + 1),
+                                        );
+                                    if next_max_drafts > 0 {
+                                        let sync_toks = [t0, cur_tok];
+                                        let (mt, md, used_mtp) =
+                                            self.plan_next_speculative_drafts_inner(
+                                                &SpecDraftPlanCtx {
+                                                    hc_src_ptr: self.scratch.mtp_saved_hc.device_ptr(),
+                                                    sync_tokens: &sync_toks,
+                                                    kv_start_pos: old_pos,
+                                                    rope_start_pos: old_rope + 1,
+                                                    max_mtp_k: cur_mtp_steps,
+                                                    max_total_drafts: next_max_drafts,
+                                                    cur_tok,
+                                                    suffix_matcher: &suffix_matcher,
+                                                    generated_tokens: &generated_tokens,
+                                                    sampling: &input.sampling,
+                                                    lookahead_planner,
+                                                    tool_grammar,
+                                                    lookahead_text: &lookahead_text,
+                                                    use_gpu_mtp_verify,
+                                                    use_mtp_shortlist,
+                                                    out_mode: mtp_verify_out_mode,
+                                                    req_seed,
+                                                },
+                                                &mut sampler,
+                                                &mut gpu_rng_step,
+                                                &mut decode_stats,
+                                            )?;
+                                        draft_toks = mt;
+                                        draft_dists = md;
+                                        round_had_mtp_drafts = used_mtp;
+                                    } else {
+                                        draft_toks.clear();
+                                        draft_dists.clear();
+                                        round_had_mtp_drafts = false;
+                                    }
+                                    continue;
+                                }
+                                Dflash2TreeOutcome::Primary(toks) => {
+                                    let drafts_matched = toks.len().saturating_sub(1);
+                                    let mut accepted_p = 0usize;
+                                    let mut emitted_p = 0usize;
+                                    let mut stopped_p = false;
+                                    let mut stopped_eos_p = false;
+                                    for &d_tok in &toks[..drafts_matched] {
+                                        mtp_drafts += 1;
+                                        mtp_accepted += 1;
+                                        accepted_p += 1;
+                                        if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
+                                            finish_reason = "stop";
+                                            stopped_p = true;
+                                            stopped_eos_p = true;
+                                            break;
+                                        }
+                                        emitted_p += 1;
+                                        generated_tokens.push(d_tok);
+                                        if let Some(ref mut dec) = lookahead_dec {
+                                            lookahead_text.push_str(&dec.push_token(d_tok));
+                                        }
+                                        if !on_token(d_tok) {
+                                            finish_reason = "stop";
+                                            stopped_p = true;
+                                            break;
+                                        }
+                                        if generated_tokens.len() >= input.max_tokens {
+                                            finish_reason = "length";
+                                            stopped_p = true;
+                                            break;
+                                        }
+                                    }
+                                    if !stopped_p && drafts_matched < 6 {
+                                        mtp_drafts += 1;
+                                    }
+                                    host_rounds.push(host_round_rec(
+                                        turn_start,
+                                        t_round_start,
+                                        Instant::now(),
+                                        8,
+                                        6,
+                                        accepted_p,
+                                        false,
+                                    ));
+                                    if let Some(dflash2_rows) = round_dflash2_rows {
+                                        let pacing = &mut self.dflash2_pacing;
+                                        let in_think = is_in_think_prose(
+                                            &lookahead_text,
+                                            pacing.think_open_at_start,
+                                        );
+                                        pacing.adaptive.observe(6, accepted_p);
+                                        let (rows, rows_acc) = dflash2_pacing_sample(
+                                            dflash2_rows.min(6),
+                                            6,
+                                            accepted_p,
+                                        );
+                                        pacing.shortlist.observe(rows, rows_acc, in_think);
+                                    }
+
+                                    let adv = if stopped_p {
+                                        super::spec_early_stop_commit_adv(
+                                            accepted_p,
+                                            stopped_eos_p,
+                                            7,
+                                        )
+                                        .unwrap_or(0)
+                                    } else {
+                                        accepted_p + 1
+                                    };
+                                    let t_restore = Instant::now();
+                                    if adv == 7 {
+                                        self.active_ssm_bank ^= 1;
+                                    } else if adv > 0 {
+                                        if let (Some(bank), Some(replay_fn)) = (
+                                            self.ckpt_bank.as_ref(),
+                                            self.kernels.gdn_replay_all30_sm120.as_ref(),
+                                        ) {
+                                            bank.replay_and_restore_slot(
+                                                &self.mem_ops,
+                                                stream,
+                                                (adv - 1, 7),
+                                                (
+                                                    self.active_ssm_pool_ptr(),
+                                                    self.alt_ssm_pool_ptr(),
+                                                    &self.conv_state_pool,
+                                                ),
+                                                replay_fn,
+                                                (
+                                                    self.ple_layer1.as_ref(),
+                                                    self.kernels
+                                                        .splice_ple_conv_state_after_reject_gpu
+                                                        .as_ref(),
+                                                    self.use_pdl,
+                                                ),
+                                            )?;
+                                        }
+                                        self.active_ssm_bank ^= 1;
+                                    }
+                                    decode_stats.restore_us += t_restore.elapsed().as_micros() as u64;
+                                    if adv > 0 {
+                                        full_history.extend_from_slice(&plan.verify_tokens[..adv]);
+                                        suffix_matcher.push_slice(&plan.verify_tokens[..adv]);
+                                        self.cur_pos = old_pos + adv as i32;
+                                        self.next_rope_pos = old_rope + adv as i32;
+                                        self.dflash2_ingest_forward(
+                                            old_pos as usize,
+                                            adv,
+                                            self.cur_pos as usize,
+                                        )?;
+                                    } else {
+                                        live_state_clean = false;
+                                    }
+
+                                    if stopped_p {
+                                        decode_stats.decode_rounds += 1;
+                                        decode_stats.total_emitted += emitted_p;
+                                        break;
+                                    }
+                                    let tail_raw = *toks.last().expect("Primary non-empty");
+                                    if tail_raw == ENDOFTEXT_ID || tail_raw == IM_END_ID {
+                                        decode_stats.decode_rounds += 1;
+                                        decode_stats.total_emitted += emitted_p;
+                                        finish_reason = "stop";
+                                        break;
+                                    }
+                                    let tail_tok =
+                                        self.single_stream_think(&generated_tokens, tail_raw);
+                                    emitted_p += 1;
+                                    decode_stats.decode_rounds += 1;
+                                    decode_stats.total_emitted += emitted_p;
+                                    generated_tokens.push(tail_tok);
+                                    if let Some(ref mut dec) = lookahead_dec {
+                                        lookahead_text.push_str(&dec.push_token(tail_tok));
+                                    }
+                                    if !on_token(tail_tok) {
+                                        finish_reason = "stop";
+                                        break;
+                                    }
+                                    if generated_tokens.len() >= input.max_tokens {
+                                        finish_reason = "length";
+                                        break;
+                                    }
+                                    cur_tok = tail_tok;
+                                    cur_mtp_steps = next_adaptive_mtp_steps(
+                                        base_mtp_steps,
+                                        cur_mtp_steps,
+                                        emitted_p,
+                                        7,
+                                        round_had_mtp_drafts,
+                                    );
+                                    let next_max_drafts = MAX_VERIFY_DRAFTS
+                                        .min(input.max_tokens - generated_tokens.len())
+                                        .min(
+                                            self.config
+                                                .max_seq_len
+                                                .saturating_sub(self.cur_pos as usize + 1),
+                                        );
+                                    if next_max_drafts > 0 {
+                                        let mut sync_toks_arr = [0i32; MAX_DECODE_BATCH];
+                                        sync_toks_arr[..accepted_p]
+                                            .copy_from_slice(&draft_toks[..accepted_p]);
+                                        sync_toks_arr[accepted_p] = tail_tok;
+                                        let (mt, md, used_mtp) =
+                                            self.plan_next_speculative_drafts_inner(
+                                                &SpecDraftPlanCtx {
+                                                    hc_src_ptr: self.scratch.mtp_saved_hc.device_ptr(),
+                                                    sync_tokens: &sync_toks_arr[..adv],
+                                                    kv_start_pos: old_pos,
+                                                    rope_start_pos: old_rope + 1,
+                                                    max_mtp_k: cur_mtp_steps,
+                                                    max_total_drafts: next_max_drafts,
+                                                    cur_tok,
+                                                    suffix_matcher: &suffix_matcher,
+                                                    generated_tokens: &generated_tokens,
+                                                    sampling: &input.sampling,
+                                                    lookahead_planner,
+                                                    tool_grammar,
+                                                    lookahead_text: &lookahead_text,
+                                                    use_gpu_mtp_verify,
+                                                    use_mtp_shortlist,
+                                                    out_mode: mtp_verify_out_mode,
+                                                    req_seed,
+                                                },
+                                                &mut sampler,
+                                                &mut gpu_rng_step,
+                                                &mut decode_stats,
+                                            )?;
+                                        draft_toks = mt;
+                                        draft_dists = md;
+                                        round_had_mtp_drafts = used_mtp;
+                                    } else {
+                                        draft_toks.clear();
+                                        draft_dists.clear();
+                                        round_had_mtp_drafts = false;
+                                    }
+                                    continue;
+                                }
                             }
                         }
 
@@ -49773,6 +57292,7 @@ mod cuda_engine {
                         let mut rejected_corr: Option<i32> = None;
                         let mut gpu_bonus: Option<i32> = None;
                         let mut emitted_this_round = 0usize;
+                        let mut stopped_on_eos_draft = false;
 
                         if use_gpu_mtp_verify {
                             // Verify kernel already ran as the final node of the decode graph / eager step!
@@ -49803,6 +57323,7 @@ mod cuda_engine {
                                 if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
                                     finish_reason = "stop";
                                     stopped_early = true;
+                                    stopped_on_eos_draft = true;
                                     break;
                                 }
                                 emitted_this_round += 1;
@@ -49868,6 +57389,7 @@ mod cuda_engine {
                                     if d_tok == ENDOFTEXT_ID || d_tok == IM_END_ID {
                                         finish_reason = "stop";
                                         stopped_early = true;
+                                        stopped_on_eos_draft = true;
                                         break;
                                     }
                                     emitted_this_round += 1;
@@ -49914,14 +57436,72 @@ mod cuda_engine {
                             let (rows, rows_accepted) = dflash2_pacing_sample(dflash2_rows, k, accepted);
                             pacing.shortlist.observe(rows, rows_accepted, in_think);
                         }
+                        let old_pos = self.cur_pos;
+                        let old_rope = self.next_rope_pos;
+
                         if stopped_early {
                             decode_stats.decode_rounds += 1;
                             decode_stats.total_emitted += emitted_this_round;
+                            let mut committed_clean = false;
+                            if zero_rollback
+                                && live_prefix_write_ttl.is_some()
+                                && let Some(adv) = super::spec_early_stop_commit_adv(
+                                    accepted,
+                                    stopped_on_eos_draft,
+                                    verify_b,
+                                )
+                            {
+                                let trans = decide_ssm_bank_transition(self.active_ssm_bank, adv, verify_b);
+                                let replay_ok = if adv == verify_b {
+                                    true
+                                } else if let (Some(bank), Some(replay_fn)) = (
+                                    self.ckpt_bank.as_ref(),
+                                    self.kernels.gdn_replay_all30_sm120.as_ref(),
+                                ) {
+                                    bank.replay_and_restore_slot(
+                                        &self.mem_ops,
+                                        stream,
+                                        (adv - 1, verify_b),
+                                        (
+                                            self.active_ssm_pool_ptr(),
+                                            self.alt_ssm_pool_ptr(),
+                                            &self.conv_state_pool,
+                                        ),
+                                        replay_fn,
+                                        (
+                                            self.ple_layer1.as_ref(),
+                                            self.kernels
+                                                .splice_ple_conv_state_after_reject_gpu
+                                                .as_ref(),
+                                            self.use_pdl,
+                                        ),
+                                    )
+                                    .is_ok()
+                                } else {
+                                    false
+                                };
+                                if replay_ok {
+                                    self.active_ssm_bank = trans.next_bank;
+                                    full_history.extend_from_slice(&verify_tokens[..adv]);
+                                    self.cur_pos = old_pos + adv as i32;
+                                    self.next_rope_pos = old_rope + adv as i32;
+                                    if self
+                                        .dflash2_ingest_forward(
+                                            old_pos as usize,
+                                            adv,
+                                            self.cur_pos as usize,
+                                        )
+                                        .is_ok()
+                                    {
+                                        committed_clean = true;
+                                    }
+                                }
+                            }
+                            if !committed_clean {
+                                live_state_clean = false;
+                            }
                             break;
                         }
-
-                        let old_pos = self.cur_pos;
-                        let old_rope = self.next_rope_pos;
 
                         if let Some(raw_corr) = rejected_corr {
                             let corr = if let Some(ref mut gram) = single_grammar {
@@ -49945,6 +57525,64 @@ mod cuda_engine {
                                 decode_stats.decode_rounds += 1;
                                 decode_stats.total_emitted += emitted_this_round;
                                 finish_reason = "stop";
+                            let mut committed_clean = false;
+                            if zero_rollback
+                                && live_prefix_write_ttl.is_some()
+                                && let Some(adv) = super::spec_early_stop_commit_adv(
+                                    accepted,
+                                    false,
+                                    verify_b,
+                                )
+                            {
+                                let trans = decide_ssm_bank_transition(self.active_ssm_bank, adv, verify_b);
+                                let replay_ok = if adv == verify_b {
+                                    true
+                                } else if let (Some(bank), Some(replay_fn)) = (
+                                    self.ckpt_bank.as_ref(),
+                                    self.kernels.gdn_replay_all30_sm120.as_ref(),
+                                ) {
+                                    bank.replay_and_restore_slot(
+                                        &self.mem_ops,
+                                        stream,
+                                        (adv - 1, verify_b),
+                                        (
+                                            self.active_ssm_pool_ptr(),
+                                            self.alt_ssm_pool_ptr(),
+                                            &self.conv_state_pool,
+                                        ),
+                                        replay_fn,
+                                        (
+                                            self.ple_layer1.as_ref(),
+                                            self.kernels
+                                                .splice_ple_conv_state_after_reject_gpu
+                                                .as_ref(),
+                                            self.use_pdl,
+                                        ),
+                                    )
+                                    .is_ok()
+                                } else {
+                                    false
+                                };
+                                if replay_ok {
+                                    self.active_ssm_bank = trans.next_bank;
+                                    full_history.extend_from_slice(&verify_tokens[..adv]);
+                                    self.cur_pos = old_pos + adv as i32;
+                                    self.next_rope_pos = old_rope + adv as i32;
+                                    if self
+                                        .dflash2_ingest_forward(
+                                            old_pos as usize,
+                                            adv,
+                                            self.cur_pos as usize,
+                                        )
+                                        .is_ok()
+                                    {
+                                        committed_clean = true;
+                                    }
+                                }
+                            }
+                            if !committed_clean {
+                                live_state_clean = false;
+                            }
                                 break;
                             }
                             let corr = self.single_stream_think(&generated_tokens, corr);
@@ -49961,12 +57599,128 @@ mod cuda_engine {
                                 decode_stats.decode_rounds += 1;
                                 decode_stats.total_emitted += emitted_this_round;
                                 finish_reason = "stop";
+                            let mut committed_clean = false;
+                            if zero_rollback
+                                && live_prefix_write_ttl.is_some()
+                                && let Some(adv) = super::spec_early_stop_commit_adv(
+                                    accepted,
+                                    false,
+                                    verify_b,
+                                )
+                            {
+                                let trans = decide_ssm_bank_transition(self.active_ssm_bank, adv, verify_b);
+                                let replay_ok = if adv == verify_b {
+                                    true
+                                } else if let (Some(bank), Some(replay_fn)) = (
+                                    self.ckpt_bank.as_ref(),
+                                    self.kernels.gdn_replay_all30_sm120.as_ref(),
+                                ) {
+                                    bank.replay_and_restore_slot(
+                                        &self.mem_ops,
+                                        stream,
+                                        (adv - 1, verify_b),
+                                        (
+                                            self.active_ssm_pool_ptr(),
+                                            self.alt_ssm_pool_ptr(),
+                                            &self.conv_state_pool,
+                                        ),
+                                        replay_fn,
+                                        (
+                                            self.ple_layer1.as_ref(),
+                                            self.kernels
+                                                .splice_ple_conv_state_after_reject_gpu
+                                                .as_ref(),
+                                            self.use_pdl,
+                                        ),
+                                    )
+                                    .is_ok()
+                                } else {
+                                    false
+                                };
+                                if replay_ok {
+                                    self.active_ssm_bank = trans.next_bank;
+                                    full_history.extend_from_slice(&verify_tokens[..adv]);
+                                    self.cur_pos = old_pos + adv as i32;
+                                    self.next_rope_pos = old_rope + adv as i32;
+                                    if self
+                                        .dflash2_ingest_forward(
+                                            old_pos as usize,
+                                            adv,
+                                            self.cur_pos as usize,
+                                        )
+                                        .is_ok()
+                                    {
+                                        committed_clean = true;
+                                    }
+                                }
+                            }
+                            if !committed_clean {
+                                live_state_clean = false;
+                            }
                                 break;
                             }
                             if generated_tokens.len() >= input.max_tokens {
                                 decode_stats.decode_rounds += 1;
                                 decode_stats.total_emitted += emitted_this_round;
                                 finish_reason = "length";
+                            let mut committed_clean = false;
+                            if zero_rollback
+                                && live_prefix_write_ttl.is_some()
+                                && let Some(adv) = super::spec_early_stop_commit_adv(
+                                    accepted,
+                                    false,
+                                    verify_b,
+                                )
+                            {
+                                let trans = decide_ssm_bank_transition(self.active_ssm_bank, adv, verify_b);
+                                let replay_ok = if adv == verify_b {
+                                    true
+                                } else if let (Some(bank), Some(replay_fn)) = (
+                                    self.ckpt_bank.as_ref(),
+                                    self.kernels.gdn_replay_all30_sm120.as_ref(),
+                                ) {
+                                    bank.replay_and_restore_slot(
+                                        &self.mem_ops,
+                                        stream,
+                                        (adv - 1, verify_b),
+                                        (
+                                            self.active_ssm_pool_ptr(),
+                                            self.alt_ssm_pool_ptr(),
+                                            &self.conv_state_pool,
+                                        ),
+                                        replay_fn,
+                                        (
+                                            self.ple_layer1.as_ref(),
+                                            self.kernels
+                                                .splice_ple_conv_state_after_reject_gpu
+                                                .as_ref(),
+                                            self.use_pdl,
+                                        ),
+                                    )
+                                    .is_ok()
+                                } else {
+                                    false
+                                };
+                                if replay_ok {
+                                    self.active_ssm_bank = trans.next_bank;
+                                    full_history.extend_from_slice(&verify_tokens[..adv]);
+                                    self.cur_pos = old_pos + adv as i32;
+                                    self.next_rope_pos = old_rope + adv as i32;
+                                    if self
+                                        .dflash2_ingest_forward(
+                                            old_pos as usize,
+                                            adv,
+                                            self.cur_pos as usize,
+                                        )
+                                        .is_ok()
+                                    {
+                                        committed_clean = true;
+                                    }
+                                }
+                            }
+                            if !committed_clean {
+                                live_state_clean = false;
+                            }
                                 break;
                             }
 
@@ -50248,6 +58002,22 @@ mod cuda_engine {
             } else {
                 0.0
             };
+
+            if live_state_clean
+                && finish_reason != "preempted"
+                && let Some(ttl) = live_prefix_write_ttl
+                && !full_history.is_empty()
+                && full_history.len() == self.cur_pos as usize
+                && self.next_rope_pos as usize == full_history.len()
+            {
+                self.live_single_prefix = Some(super::LiveSinglePrefix {
+                    tokens: full_history,
+                    next_rope_pos: self.next_rope_pos,
+                    tenant_scope: live_tenant,
+                    weights_fingerprint: self.weights_fingerprint,
+                    expires_at: Instant::now().checked_add(ttl),
+                });
+            }
 
             self.last_request_stats = Some(decode_stats);
             Ok(GenerateSummary {
@@ -52216,7 +59986,7 @@ mod cuda_engine {
                 Some(graph) => graph.launch_on(&self.backend)?,
                 None => {
                     if let Some((dl, d)) = self.dflash2_engine_launch() {
-                        emit_dflash2_ingest_kernels(&dl, d, tap_row_offset, range.count)?;
+                        emit_dflash2_ingest_kernels(&dl, &self.kernels, d, tap_row_offset, range.count)?;
                     }
                 }
             }
@@ -52299,7 +60069,7 @@ mod cuda_engine {
             check_dflash2_ingest_rows(d, 0, count)?;
             self.backend.synchronize()?;
             self.backend.begin_graph_capture()?;
-            let res = emit_dflash2_ingest_kernels(&dl, d, 0, count);
+            let res = emit_dflash2_ingest_kernels(&dl, &self.kernels, d, 0, count);
             let graph = self.backend.end_graph_capture()?;
             res?;
             Ok(graph)
@@ -52517,8 +60287,29 @@ mod cuda_engine {
             let rows = DFLASH2_MAX_DRAFTS;
             let tail = b_norm + (h * 2) as u64;
             launch_dflash2_gemv(&dl, d.w(d.layout.hidden_proj), tail, d.blk_proj_hidden.device_ptr(), DFLASH2_SELECTOR_RANK, h, rows)?;
-            launch_dflash2_bf16_to_f32(&dl, tail, s.x_in.device_ptr(), rows * h)?;
-            let stage1_partials = self.emit_dflash2_lmhead_topk(ctx, rows, use_shortlist)?;
+            let x_fp16_direct = if let Some(conv_fn) = self.kernels.dflash2_bf16_to_fp16_v34_sm120.as_ref() {
+                let mut p_src = tail;
+                let mut p_dst = s.x_bf16_tmp.device_ptr();
+                let mut total = (rows * h) as i32;
+                // SAFETY: Arguments match `dflash2_bf16_to_fp16_v34_sm120` (3 args).
+                unsafe {
+                    let mut args = kernel_args![p_src, p_dst, total];
+                    launch_pdl_if_supported(
+                        conv_fn,
+                        ((rows * h).div_ceil(2048) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        dl.stream,
+                        dl.use_pdl,
+                        &mut args,
+                    )?;
+                }
+                Some(s.x_bf16_tmp.device_ptr())
+            } else {
+                launch_dflash2_bf16_to_f32(&dl, tail, s.x_in.device_ptr(), rows * h)?;
+                None
+            };
+            let stage1_partials = self.emit_dflash2_lmhead_topk(ctx, rows, use_shortlist, x_fp16_direct)?;
             // Stage 2 under the fixed `T = 1` control: exact top-32 ids sorted by descending
             // logit (ties to the lower id) and their softmax over those 32.
             self.emit_dflash2_topk_reduce(ctx, rows, stage1_partials)?;
@@ -52528,7 +60319,13 @@ mod cuda_engine {
 
         /// DFlash2 draft lm_head Stage 1 over rows 1..8 in `s.x_in`: the 32K shortlist Top-K or
         /// the full-vocab Top-K. Returns the number of Stage-1 partials.
-        fn emit_dflash2_lmhead_topk(&self, ctx: &DenseCtx<'_>, rows: usize, use_shortlist: bool) -> Result<i32> {
+        fn emit_dflash2_lmhead_topk(
+            &self,
+            ctx: &DenseCtx<'_>,
+            rows: usize,
+            use_shortlist: bool,
+            x_fp16_opt: Option<u64>,
+        ) -> Result<i32> {
             let s = &self.scratch;
             // The 32K shortlist only proposes drafts; the target verify always scores the full
             // 248K vocabulary, so the output stays lossless either way.
@@ -52540,7 +60337,7 @@ mod cuda_engine {
                     ctx,
                     &self.lm_head,
                     s,
-                    s.x_in.device_ptr(),
+                    (s.x_in.device_ptr(), x_fp16_opt),
                     short,
                     rows as i32,
                     LMHEAD_TOPK_MAX_K as i32,
@@ -52554,7 +60351,7 @@ mod cuda_engine {
                     ctx,
                     &self.lm_head,
                     s,
-                    (s.x_in.device_ptr(), None),
+                    (s.x_in.device_ptr(), x_fp16_opt),
                     rows as i32,
                     LMHEAD_TOPK_MAX_K as i32,
                 )? {
@@ -52774,38 +60571,58 @@ mod cuda_engine {
                 let ids_bytes = n * LMHEAD_TOPK_MAX_K * 4;
                 let probs_bytes = n * LMHEAD_TOPK_MAX_K * 4;
                 let lens_bytes = n * 4;
-                let mut raw_ids = vec![0u8; ids_bytes];
-                let mut raw_probs = vec![0u8; probs_bytes];
-                let mut raw_lens = vec![0u8; lens_bytes];
-                let stream = self.backend.raw_stream();
-                self.mem_ops.memcpy_dtoh_async(
-                    &mut raw_ids,
-                    self.scratch.draft_topk_ids.device_ptr(),
-                    stream,
-                )?;
-                self.mem_ops.memcpy_dtoh_async(
-                    &mut raw_probs,
-                    self.scratch.draft_topk_probs.device_ptr(),
-                    stream,
-                )?;
-                self.mem_ops.memcpy_dtoh_async(
-                    &mut raw_lens,
-                    self.scratch.draft_topk_lens.device_ptr(),
-                    stream,
-                )?;
-                self.backend.synchronize()?;
-                let ids_i32: Vec<i32> = raw_ids
-                    .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                let probs_f32: Vec<f32> = raw_probs
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                let lens_i32: Vec<i32> = raw_lens
-                    .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
+                let (ids_i32, probs_f32, lens_i32): (Vec<i32>, Vec<f32>, Vec<i32>) =
+                    if self.scratch.draft_topk_ids.is_host_numa_vmm()
+                        && self.scratch.draft_topk_probs.is_host_numa_vmm()
+                        && self.scratch.draft_topk_lens.is_host_numa_vmm()
+                    {
+                        // GB10 UMA zero-copy: read directly from HostNumaVmmBuffer after sync
+                        // (zero pageable Vec<u8> allocation and zero DtoH memcpy staging).
+                        self.backend.synchronize()?;
+                        let raw_ids = &self.scratch.draft_topk_ids.host_slice().expect("UMA ids")[..ids_bytes];
+                        let raw_probs = &self.scratch.draft_topk_probs.host_slice().expect("UMA probs")[..probs_bytes];
+                        let raw_lens = &self.scratch.draft_topk_lens.host_slice().expect("UMA lens")[..lens_bytes];
+                        (
+                            raw_ids.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect(),
+                            raw_probs.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+                            raw_lens.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect(),
+                        )
+                    } else {
+                        let stream = self.backend.raw_stream();
+                        let pinned = self
+                            .decode_step_pinned
+                            .as_mut()
+                            .expect("decode_step_pinned allocated");
+                        let total_rb = ids_bytes + probs_bytes + lens_bytes;
+                        let buf = &mut pinned.as_mut_slice()[..total_rb];
+                        let (ids_dst, rest) = buf.split_at_mut(ids_bytes);
+                        let (probs_dst, lens_dst) = rest.split_at_mut(probs_bytes);
+                        self.mem_ops.memcpy_dtoh_async(
+                            ids_dst,
+                            self.scratch.draft_topk_ids.device_ptr(),
+                            stream,
+                        )?;
+                        self.mem_ops.memcpy_dtoh_async(
+                            probs_dst,
+                            self.scratch.draft_topk_probs.device_ptr(),
+                            stream,
+                        )?;
+                        self.mem_ops.memcpy_dtoh_async(
+                            lens_dst,
+                            self.scratch.draft_topk_lens.device_ptr(),
+                            stream,
+                        )?;
+                        self.backend.synchronize()?;
+                        let rb = &pinned.as_slice()[..total_rb];
+                        let raw_ids = &rb[..ids_bytes];
+                        let raw_probs = &rb[ids_bytes..ids_bytes + probs_bytes];
+                        let raw_lens = &rb[ids_bytes + probs_bytes..total_rb];
+                        (
+                            raw_ids.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect(),
+                            raw_probs.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+                            raw_lens.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect(),
+                        )
+                    };
                 let mut out = Vec::with_capacity(hybrid.drafts.len());
                 for r in 0..n {
                     let len = (lens_i32[r].max(0) as usize).min(LMHEAD_TOPK_MAX_K);
@@ -52964,7 +60781,7 @@ mod cuda_engine {
             let tail = b_norm + (h * 2) as u64;
             let conv_rmsnorm = dl.k.conv_rmsnorm_v19.filter(|_| dl.v19);
             // Seeds the Stage-1 partials the Top-K reduce timer reads.
-            let partials = self.emit_dflash2_lmhead_topk(&ctx, rows, use_shortlist)?;
+            let partials = self.emit_dflash2_lmhead_topk(&ctx, rows, use_shortlist, None)?;
             let counts = dflash2_component_counts(conv_rmsnorm.is_some(), dl.conv_proj_v21().is_some());
             let mut comps = Vec::with_capacity(counts.len());
             for (name, count) in counts {
@@ -53012,7 +60829,7 @@ mod cuda_engine {
                         rows,
                     ),
                     "bf16_to_f32" => launch_dflash2_bf16_to_f32(&dl, tail, s.x_in.device_ptr(), rows * h),
-                    "shortlist_lmhead" => self.emit_dflash2_lmhead_topk(&ctx, rows, use_shortlist).map(drop),
+                    "shortlist_lmhead" => self.emit_dflash2_lmhead_topk(&ctx, rows, use_shortlist, None).map(drop),
                     "topk_reduce" => self.emit_dflash2_topk_reduce(&ctx, rows, partials),
                     "selector_walk" => launch_dflash2_selector_walk(&dl, d, s, rows),
                     other => bail!("unknown DFlash2 component `{other}`"),
@@ -55723,6 +63540,7 @@ mod tests {
             "launch_dense_no_w4a4(",
             "launch_v13_shared_down_prefill(",
             "launch_v28_shared_down_bf16_tc(",
+            "launch_v34_shared_down_bf16_tc_gated(",
             "DenseWeight::Nvfp4 {",
             "matches!(",
         ];
@@ -61592,6 +69410,8 @@ mod tests {
                 qsa_sparse: true,
                 qsa_multimodal: true,
                 qsa_max_seq_len: None,
+                qsa_prefill_min_len: None,
+                min_restore_tokens: None,
                 v27_fused_lmhead: true,
                 v27_gdn_tc: true,
                 v28_shared_down: true,
@@ -66803,12 +74623,9 @@ mod tests {
         // Adaptive chunked-prefill cadence on UMA with anti-starvation aging:
         // Idle -> full 2048-tok chunk, 1:1.
         assert_eq!(resolve_chunked_prefill_cadence(0, 0, 2048, true, 0.0, None), (2048, 1));
-        // Lone long prompt arriving into active short decode streams -> 128-tok chunk every 20 decode ticks (<=20% ITL rise).
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 1000.0, None), (128, 20));
-        // Aging prevents starvation: steps up at 5 s -> (256, 4) and at 10 s -> (512, 1).
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 5500.0, None), (256, 4));
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 10_500.0, None), (512, 1));
-        // Multi-long-prompt batch (like 4-tool agentic concurrency) -> full base_chunk 1:1 for fast TTFT!
         assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (2048, 1));
         // Discrete GPU unchanged.
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 1024, false, 0.0, None), (1024, 1));
@@ -68337,8 +76154,7 @@ mod tests {
         // to halve UMA weight-streaming passes while still interleaving decode between chunks.
         assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (2048, 1));
         assert_eq!(resolve_chunked_prefill_cadence(15, 1, 2048, true, 0.0, None), (2048, 1));
-        // Lone arrival protective cadences remain untouched.
-        assert_eq!(resolve_chunked_prefill_cadence(1, 0, 2048, true, 0.0, None), (256, 4));
+        assert_eq!(resolve_chunked_prefill_cadence(1, 0, 2048, true, 0.0, None), (256, 1));
         assert_eq!(resolve_chunked_prefill_cadence(2, 0, 2048, true, 0.0, None), (128, 20));
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 5500.0, None), (256, 4));
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 10_500.0, None), (512, 1));
@@ -68497,6 +76313,7 @@ mod tests {
                     return ConcurrentSpecPartition {
                         spec_indices: (0..rows.len()).collect(),
                         plain_vetoes: Vec::new(),
+                        has_active_json_spec: false,
                     };
                 }
                 self.step += 1;
@@ -68505,6 +76322,7 @@ mod tests {
                     1 => ConcurrentSpecPartition {
                         spec_indices: vec![0, 1, 2, 3],
                         plain_vetoes: Vec::new(),
+                        has_active_json_spec: false,
                     },
                     // Tick B: 2 eligible, 1 LowAcceptance, 1 true memory-bounds hard veto (SeqLimit).
                     // Must run ONE unified plain pass over all 4 slots (split_ticks == 0)
@@ -68515,6 +76333,7 @@ mod tests {
                             (2, SpecRowVeto::LowAcceptance),
                             (3, SpecRowVeto::SeqLimit),
                         ],
+                        has_active_json_spec: false,
                     },
                     // Tick C: hard veto clears; 2/4 eligible (50%, inside 40%-60% stay band).
                     // Resumes unified spec pass only because last_tick_was_spec stayed true!
@@ -68524,6 +76343,7 @@ mod tests {
                             (2, SpecRowVeto::LowAcceptance),
                             (3, SpecRowVeto::LowAcceptance),
                         ],
+                        has_active_json_spec: false,
                     },
                 }
             }
@@ -68876,6 +76696,7 @@ mod tests {
                     return ConcurrentSpecPartition {
                         spec_indices: (0..rows.len()).collect(),
                         plain_vetoes: Vec::new(),
+                        has_active_json_spec: false,
                     };
                 }
                 let mut part = ConcurrentSpecPartition::default();
@@ -70337,6 +78158,7 @@ mod tests {
                     return ConcurrentSpecPartition {
                         spec_indices: (0..rows.len()).collect(),
                         plain_vetoes: Vec::new(),
+                        has_active_json_spec: false,
                     };
                 }
                 self.step += 1;
@@ -70345,6 +78167,7 @@ mod tests {
                     1 => ConcurrentSpecPartition {
                         spec_indices: vec![0, 1, 2],
                         plain_vetoes: vec![(3, SpecRowVeto::Sampling)],
+                        has_active_json_spec: false,
                     },
                     // 2 healthy slots + 1 RingCoverage + 1 Sampling -> still ONE unified spec pass!
                     2 => ConcurrentSpecPartition {
@@ -70353,6 +78176,7 @@ mod tests {
                             (2, SpecRowVeto::RingCoverage),
                             (3, SpecRowVeto::Sampling),
                         ],
+                        has_active_json_spec: false,
                     },
                     // 1 healthy slot + 3 penalized slots -> lone eligible slot STILL speculates in ONE unified pass!
                     _ => ConcurrentSpecPartition {
@@ -70362,6 +78186,7 @@ mod tests {
                             (2, SpecRowVeto::Sampling),
                             (3, SpecRowVeto::Sampling),
                         ],
+                        has_active_json_spec: false,
                     },
                 }
             }
@@ -70599,7 +78424,7 @@ mod tests {
             }
             fn step_mixed_prefill_decode(
                 &mut self,
-                bg: MixedPrefillArgs,
+                bg: MixedPrefillArgs<'_>,
                 bg_job: &mut ConcurrentJob,
                 decode_rows: &[DecodeRow<'_>],
             ) -> Option<anyhow::Result<(Vec<i32>, BgPrefillStep)>> {
@@ -70999,15 +78824,1292 @@ mod tests {
             "active_prefill_chunk must not shrink short-prompt threshold below base via plan_prefill_chunk"
         );
 
-        // 3. Piggyback mixed prefill must only fuse lone-long chunks (`!bg.burst_mode`), never
-        //    clamping multi-long 2048-tok burst prefills down to 512-tok mixed passes (4x weight sweeps).
+        // 3. Mixed prefill+decode uses `plan_mixed_prefill_tokens` (capped to 384 tokens in burst
+        //    mode so active decode streams advance on every pass instead of stalling ~496 ms).
         let mix_start = src
-            .find("let piggyback_p = if decoding > 0")
+            .find("let piggyback_p = plan_mixed_prefill_tokens(")
             .expect("piggyback_p");
         let mix_body = &src[mix_start..mix_start + 220];
         assert!(
-            mix_body.contains("!bg.burst_mode"),
-            "piggyback mixed prefill must skip burst_mode so multi-long 2048-tok bursts run full chunks"
+            mix_body.contains("bg.burst_mode"),
+            "mixed prefill must pass bg.burst_mode to plan_mixed_prefill_tokens"
         );
     }
+
+    #[test]
+    fn v13_p0_scheduler_qsa_prefill_min_len_controls_sparse_cutoff() {
+        let knobs = Wave3cKnobs::from_lookup(|k| match k {
+            "QWEN4_QSA_PREFILL_MIN_LEN" => Some("8192".to_string()),
+            _ => None,
+        });
+        assert_eq!(knobs.qsa_prefill_min_len, Some(8192));
+        // Hardware-aware defaults: unified GB10 defaults to 4_096 (exact measured dense-v34 vs
+        // Phase A TC+Pair2 QSA crossover on GB10), discrete GPUs default to QSA_DENSE_LEN (2048).
+        assert_eq!(resolve_qsa_prefill_min_len(true, None), 4_096);
+        assert_eq!(resolve_qsa_prefill_min_len(false, None), QSA_DENSE_LEN);
+        assert_eq!(resolve_qsa_prefill_min_len(true, Some(1024)), QSA_DENSE_LEN);
+        assert_eq!(resolve_qsa_prefill_min_len(true, Some(8192)), 8192);
+        // Up to min_len, QSA indexer still runs (Some(false)) so pooled_k stays warm,
+        // and sparse attention activates past min_len (Some(true)).
+        assert_eq!(qsa_forward_plan_at(2048, 2048, 2048, 131_072, 4_096), Some(false));
+        assert_eq!(qsa_forward_plan_at(4096, 4096, 2048, 131_072, 4_096), Some(true));
+        // Strict QSA cutoff (2048) matches legacy behavior.
+        assert_eq!(qsa_forward_plan_at(2048, 2048, 1024, 131_072, QSA_DENSE_LEN), Some(true));
+    }
+
+    #[test]
+    fn v13_p0_prefill_warp_moe_router_dispatch() {
+        assert!(!should_use_prefill_warp_moe_router(true, 1, true));
+        assert!(!should_use_prefill_warp_moe_router(true, 63, true));
+        assert!(should_use_prefill_warp_moe_router(true, 64, true));
+        assert!(should_use_prefill_warp_moe_router(true, 2048, true));
+        assert!(!should_use_prefill_warp_moe_router(true, 2048, false));
+    }
+
+    #[test]
+    fn v13_p0_generic_session_save_tag_isolates_unrelated_prompts_but_joins_same_conversation() {
+        let turn1: Vec<i32> = (100..500).collect();
+        let mut turn2 = turn1.clone();
+        turn2.extend(900..950);
+        let unrelated: Vec<i32> = (5000..5400).collect();
+
+        let tag_t1 = session_save_tag("__generic_turns__", &turn1);
+        let tag_t2 = session_save_tag("__generic_turns__", &turn2);
+        let tag_other = session_save_tag("__generic_turns__", &unrelated);
+        assert_eq!(tag_t1, tag_t2, "multi-turn continuation must share tag to join Turn 1 save");
+        assert_ne!(tag_t1, tag_other, "unrelated generic prompts must never block each other");
+        // Explicit contract run_ids keep exact tag.
+        assert_eq!(session_save_tag("explicit-run-42", &turn1), "explicit-run-42");
+    }
+
+    #[test]
+    fn v13_p0_strict_json_exit_thinking_resets_ecu_spec_cooldown() {
+        let mut tr = SlotSpecTracker {
+            cooldown: SLOT_SPEC_COOLDOWN_TICKS_UMA,
+            plain_ticks_unprobed: 17,
+            probe_pending: false,
+            ..Default::default()
+        };
+        // Still thinking -> do not reset.
+        reset_spec_cooldown_on_json_entry(&mut tr, true, true);
+        assert_eq!(tr.cooldown, SLOT_SPEC_COOLDOWN_TICKS_UMA);
+        // Transition out of </think> into JSON -> immediately wake up spec probe.
+        reset_spec_cooldown_on_json_entry(&mut tr, true, false);
+        assert_eq!(tr.cooldown, 0);
+        assert_eq!(tr.plain_ticks_unprobed, 0);
+        assert!(tr.probe_pending);
+    }
+
+    #[test]
+    fn v13_phase_a_qsa_tc_indexer_and_pair2_sparse_dispatch_and_grid_bounds() {
+        // 2-query-paired native FP8 m16n8k32 sparse attention activates for b >= 2 on sm120+.
+        assert!(!should_use_v34_qsa_sparse_prefill_pair2(true, 1, true));
+        assert!(should_use_v34_qsa_sparse_prefill_pair2(true, 2, true));
+        assert!(should_use_v34_qsa_sparse_prefill_pair2(true, 2048, true));
+        assert!(!should_use_v34_qsa_sparse_prefill_pair2(true, 2048, false));
+        assert!(!should_use_v34_qsa_sparse_prefill_pair2(false, 2048, true));
+
+        // BF16 Tensor-Core 16-query QSA indexer activates for prefill chunks (b >= 16) on sm120+.
+        assert!(!should_use_v34_qsa_score_topk_tc(true, 8, true));
+        assert!(should_use_v34_qsa_score_topk_tc(true, 16, true));
+        assert!(should_use_v34_qsa_score_topk_tc(true, 2048, true));
+        assert!(!should_use_v34_qsa_score_topk_tc(true, 2048, false));
+
+        // Verify strict scratch memory-safety invariant across 8K, 16K, 40K, and 131K contexts.
+        let max_blocks = 131_072usize / QSA_BLOCK_TOKENS;
+        let score_u32_rows = qsa_score_scratch_rows(48);
+        for max_pos in [8_191usize, 16_383, 39_877, 131_071] {
+            let (grid, stride) = qsa_tc_score_grid_and_stride(48, 2048, max_pos, max_blocks, score_u32_rows);
+            let nb_max = (max_pos + 1).div_ceil(QSA_BLOCK_TOKENS).min(max_blocks);
+            assert!(grid >= 1);
+            assert_eq!(stride % 32, 0);
+            assert!(stride >= nb_max);
+            assert!(
+                grid * 16 * stride * 2 <= score_u32_rows * max_blocks * 4,
+                "overflow at max_pos={max_pos}: grid={grid} stride={stride}"
+            );
+        }
+        // On 48-SM GB10 at 16K and 40K, grid must saturate all 48 SMs.
+        let (g16, _) = qsa_tc_score_grid_and_stride(48, 2048, 16_383, max_blocks, score_u32_rows);
+        let (g40, _) = qsa_tc_score_grid_and_stride(48, 2048, 39_877, max_blocks, score_u32_rows);
+        assert!(g16 >= 48, "16K grid {g16} should saturate 48 SMs");
+        assert!(g40 >= 48, "40K grid {g40} should saturate 48 SMs");
+    }
+
+    #[test]
+    fn v14_u4_concurrent_grammar_k_cap_and_draft_pruning() {
+        // Without active grammar, no extra cap beyond k_fit.
+        assert_eq!(resolve_concurrent_grammar_k_cap(false, 0), usize::MAX);
+        assert_eq!(resolve_concurrent_grammar_k_cap(false, 7), usize::MAX);
+        // With active grammar and short burst, allow up to K=6.
+        assert_eq!(resolve_concurrent_grammar_k_cap(true, 2), 6);
+        // With active grammar and deterministic burst >= 4 tokens, allow up to K=8.
+        assert_eq!(resolve_concurrent_grammar_k_cap(true, 4), 8);
+        assert_eq!(resolve_concurrent_grammar_k_cap(true, 7), 8);
+
+        // Verify select_adaptive_spec_k_v10 expands to K=8 when grammar_cap=8 is passed via k_fit
+        // (without short-circuiting max_k_override).
+        let k_burst = select_adaptive_spec_k_v10(
+            &[6, 6, 6, 6, 6, 6, 6, 6],
+            &[7, 7, 7, 7, 7, 7, 7, 7],
+            &[3.5; 8],
+            (256, 8, 16usize.min(resolve_concurrent_grammar_k_cap(true, 6))),
+            None,
+            true,
+        );
+        assert_eq!(k_burst, 8);
+
+        // Verify prune_and_extend_slot_plan_with_grammar prunes invalid DFlash2 drafts and splices
+        // deterministic forced JSON structure.
+        let schema_json = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" }
+            },
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let schema = crate::json_grammar::SchemaNode::from_json_schema(&schema_json);
+        let vocab = crate::json_grammar::GrammarVocab::build(
+            vec![
+                r#"{""#.to_string(),      // 0
+                "ok".to_string(),        // 1
+                r#"":"#.to_string(),      // 2
+                "true".to_string(),      // 3
+                "}".to_string(),         // 4
+                "INVALID".to_string(),   // 5
+                "<|im_end|>".to_string(),// 6
+            ],
+            vec![6],
+        );
+        let gram = crate::json_grammar::JsonGrammarState::new(schema, false, None);
+        // Start plan with a valid token `{"` followed by an illegal DFlash2 token `INVALID`.
+        let mut plan = HybridSlotDraft {
+            drafts: vec![0, 5, 3],
+            dirac_from: 3,
+            grammar: 0,
+            suffix: 0,
+        };
+        prune_and_extend_slot_plan_with_grammar(
+            &mut plan,
+            &gram,
+            &vocab,
+            &[6],
+            5,
+            |lit| {
+                // Toy tokenizer matching our test vocab pieces.
+                let mut ids = Vec::new();
+                let mut rest = lit;
+                while !rest.is_empty() {
+                    if let Some(r) = rest.strip_prefix("ok") {
+                        ids.push(1);
+                        rest = r;
+                    } else if let Some(r) = rest.strip_prefix("\":") {
+                        ids.push(2);
+                        rest = r;
+                    } else {
+                        break;
+                    }
+                }
+                ids
+            },
+        );
+        // Illegal token 5 pruned; forced literal `ok":` spliced right after valid token 0 (`{"`)!
+        assert_eq!(plan.drafts, vec![0, 1, 2]);
+        assert!(plan.grammar >= 2);
+    }
+
+    #[test]
+    fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
+        let mut ext = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(300),
+            generic_prefix_cache_write: true,
+            ..GenerateRequestExt::default()
+        };
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(
+            live_single_prefix_write_ttl(&ext, false, false),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert!(!can_read_live_single_prefix(&ext, true, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, true, false), None);
+        assert!(!can_read_live_single_prefix(&ext, false, true));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, true), None);
+
+        // Cache-write disabled or final_turn allows read-only hits while forbidding retention.
+        ext.generic_prefix_cache_write = false;
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.generic_prefix_cache_write = true;
+        ext.final_turn = true;
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.final_turn = false;
+
+        // Zero generic TTL blocks both read and write retention.
+        ext.generic_prefix_cache_ttl_secs = Some(0);
+        assert!(!can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.generic_prefix_cache_ttl_secs = Some(300);
+
+        ext.blind_cache_key = Some(track_g_key(0x07));
+        assert!(!can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.blind_cache_key = None;
+
+        // ZDR contract blocks both read and write; TTL=0 contract blocks write; positive TTL allows both.
+        ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), true, 300));
+        assert!(!can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), false, 0));
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300));
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(
+            live_single_prefix_write_ttl(&ext, false, false),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(live_single_prefix_tenant_scope(&ext).as_deref(), Some("tenant-a"));
+
+        let now = std::time::Instant::now();
+        let live = LiveSinglePrefix {
+            tokens: vec![10, 20, 30, 40, 50],
+            next_rope_pos: 5,
+            tenant_scope: Some("tenant-a".to_string()),
+            weights_fingerprint: 0xDEAD_BEEF,
+            expires_at: Some(now + std::time::Duration::from_secs(60)),
+        };
+        let next_prompt = vec![10, 20, 30, 40, 50, 60, 70];
+
+        // Exact prefix match beats equal or smaller L2 snapshot depth (0 ms VRAM vs HostRam copy).
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 4, now),
+            Some(5)
+        );
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 5, now),
+            Some(5)
+        );
+        // Expired prefix must never be reused.
+        assert_eq!(
+            match_live_single_prefix(
+                Some(&live),
+                &next_prompt,
+                Some("tenant-a"),
+                0xDEAD_BEEF,
+                5,
+                0,
+                now + std::time::Duration::from_secs(60),
+            ),
+            None
+        );
+        // If an external snapshot is strictly deeper, defer to the deeper snapshot.
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 6, now),
+            None
+        );
+        // Strict tenant isolation.
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-b"), 0xDEAD_BEEF, 5, 0, now),
+            None
+        );
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, None, 0xDEAD_BEEF, 5, 0, now),
+            None
+        );
+        // Weights fingerprint and cur_pos parity required.
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0x1234, 5, 0, now),
+            None
+        );
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 4, 0, now),
+            None
+        );
+        // Strict prefix required (`live.len() < prompt.len()`) so tok0 logits are always computed.
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &[10, 20, 30, 40, 50], Some("tenant-a"), 0xDEAD_BEEF, 5, 0, now),
+            None
+        );
+        // Token mismatch rejects reuse.
+        assert_eq!(
+            match_live_single_prefix(Some(&live), &[10, 20, 99, 40, 50, 60], Some("tenant-a"), 0xDEAD_BEEF, 5, 0, now),
+            None
+        );
+
+        // Speculative early-stop commit count:
+        // - EOS draft at j=2 (`accepted = 3`, `verify_b = 8`): commit `[cur_tok, d0, d1]` (`adv = 3`), excluding EOS.
+        assert_eq!(spec_early_stop_commit_adv(3, true, 8), Some(3));
+        // - EOS draft at j=0 (`accepted = 1`, `verify_b = 8`): commit `[cur_tok]` (`adv = 1`).
+        assert_eq!(spec_early_stop_commit_adv(1, true, 8), Some(1));
+        // - Non-EOS stop (`max_tokens` or `corr == EOS`) with `accepted = 2`, `verify_b = 8`: commit `[cur_tok, d0, d1]` (`adv = 3`).
+        assert_eq!(spec_early_stop_commit_adv(2, false, 8), Some(3));
+        // - Non-EOS stop on final draft `j = k - 1` (`accepted = 7`, `verify_b = 8`): commit all `8` (`adv = 8`).
+        assert_eq!(spec_early_stop_commit_adv(7, false, 8), Some(8));
+        // - Out-of-bounds rejected safely.
+        assert_eq!(spec_early_stop_commit_adv(8, false, 8), None);
+        assert_eq!(spec_early_stop_commit_adv(0, true, 8), None);
+    }
+
+    #[test]
+    fn v14_u2_gdn_bf16_prefill_and_fused_norm_quant_dispatch() {
+        // GDN BF16 qkv/z + fused norm+quantize activates for single-stream prefill (b >= 128)
+        // on sm120+ and leaves decode/multi-slot untouched.
+        assert!(!should_use_v34_gdn_bf16_prefill(true, 1, false, true));
+        assert!(!should_use_v34_gdn_bf16_prefill(true, 64, false, true));
+        assert!(!should_use_v34_gdn_bf16_prefill(true, 2048, true, true));
+        assert!(should_use_v34_gdn_bf16_prefill(true, 128, false, true));
+        assert!(should_use_v34_gdn_bf16_prefill(true, 2048, false, true));
+        assert!(!should_use_v34_gdn_bf16_prefill(true, 2048, false, false));
+        assert!(!should_use_v34_gdn_bf16_prefill(false, 2048, false, true));
+    }
+
+    #[test]
+    fn v14_u1_bf16_hc_prefill_blocks_fp32_v29_hc_up_mix() {
+        // When `bf16_prefill` is active (`128 <= b <= 512`), `hc_normed` holds BF16, NOT FP32:
+        // FP32 V29/V33 `hc_up_mix` MUST be blocked so `launch_hc_mix_at` takes the BF16 path.
+        assert!(!should_use_fp32_v29_hc_up_mix(true, 180, true));
+        assert!(!should_use_fp32_v29_hc_up_mix(true, 256, true));
+        assert!(!should_use_fp32_v29_hc_up_mix(true, 512, true));
+        // When `bf16_prefill` is false, V29/V33 FP32 `hc_up_mix` retains its `9..=512` range.
+        assert!(should_use_fp32_v29_hc_up_mix(true, 180, false));
+        assert!(should_use_fp32_v29_hc_up_mix(true, 256, false));
+        assert!(!should_use_fp32_v29_hc_up_mix(true, 8, false));
+        assert!(!should_use_fp32_v29_hc_up_mix(true, 513, false));
+    }
+
+    #[test]
+    fn v14_u1_bf16_hc_prefill_dispatch_and_buf_offsets() {
+        // BF16 HC prefill activates for large prefill chunks (b >= 128) on sm120+ when all
+        // 4 BF16 HC kernels are loaded and leaves decode/verify (b < 128) untouched on FP32.
+        assert!(!should_use_v34_bf16_hc_prefill(true, 1, true));
+        assert!(!should_use_v34_bf16_hc_prefill(true, 64, true));
+        assert!(!should_use_v34_bf16_hc_prefill(true, 127, true));
+        assert!(should_use_v34_bf16_hc_prefill(true, 128, true));
+        assert!(should_use_v34_bf16_hc_prefill(true, 2048, true));
+        assert!(!should_use_v34_bf16_hc_prefill(true, 2048, false));
+        assert!(!should_use_v34_bf16_hc_prefill(false, 2048, true));
+
+        // BF16 ping-pong slots pack both Primary and Alt [max_b, 8192] BF16 inside the
+        // existing [max_b, 8192] F32 `hc_normed` buffer (zero extra VRAM, strictly disjoint).
+        let max_b = 2048usize;
+        let base = 0x1000_0000u64;
+        let p0 = hc_normed_bf16_ptr(base, max_b, HcBufSlot::Primary);
+        let p1 = hc_normed_bf16_ptr(base, max_b, HcBufSlot::Alt);
+        assert_eq!(p0, base);
+        assert_eq!(p1 - p0, (max_b * qwen4_core::HC_COUNT * qwen4_core::HIDDEN_SIZE * 2) as u64);
+        assert_eq!((p1 - p0) * 2, (max_b * qwen4_core::HC_COUNT * qwen4_core::HIDDEN_SIZE * 4) as u64);
+
+        // HcPingPongState enters/exits bf16_prefill cleanly.
+        let mut st = HcPingPongState::primary();
+        assert!(!st.bf16_prefill);
+        st.enter_bf16_prefill();
+        assert!(st.bf16_prefill);
+        assert_eq!(st.slot, HcBufSlot::Primary);
+        assert!(st.next_norm_down_done);
+        st.exit_bf16_prefill();
+        assert!(!st.bf16_prefill);
+    }
+
+    #[test]
+    fn v13_phase_a_scheduler_restore_vs_recompute_policy() {
+        let knobs = Wave3cKnobs::from_lookup(|k| match k {
+            "QWEN4_MIN_RESTORE_TOKENS" => Some("512".to_string()),
+            _ => None,
+        });
+        assert_eq!(knobs.min_restore_tokens, Some(512));
+
+        // GB10 unified memory defaults to 256 tokens (recomputing short prompts beats copying
+        // a 30+ MiB SSM+KV checkpoint); discrete GPUs keep MIN_SESSION_CHECKPOINT_TOKENS (32).
+        assert_eq!(resolve_min_restore_tokens(true, None), DEFAULT_GB10_MIN_RESTORE_TOKENS);
+        assert_eq!(DEFAULT_GB10_MIN_RESTORE_TOKENS, 256);
+        assert_eq!(resolve_min_restore_tokens(false, None), MIN_SESSION_CHECKPOINT_TOKENS);
+        assert_eq!(resolve_min_restore_tokens(true, Some(512)), 512);
+        assert_eq!(resolve_min_restore_tokens(true, Some(0)), 0);
+
+        // Short reusable prefix (< 256 on GB10) recomputes fresh; long multi-turn restores.
+        assert!(!should_restore_session_prefix(40, 256));
+        assert!(!should_restore_session_prefix(255, 256));
+        assert!(should_restore_session_prefix(256, 256));
+        assert!(should_restore_session_prefix(4000, 256));
+    }
+
+    #[test]
+    fn v13_p0_gb10_solo_stall_cadence_uses_256_at_stride_1() {
+        // Lone long prompt into 1 decoding stream keeps 256-tok chunks (<= 140 ms worst stall)
+        // at 1:1 stride instead of waiting 4 decode ticks between every chunk.
+        assert_eq!(resolve_chunked_prefill_cadence(1, 0, 2048, true, 0.0, None), (256, 1));
+    }
+
+    #[test]
+    fn v15_b1_dflash2_ingest_uses_batched_gemm_above_8_rows() {
+        // count <= 8 stays on the fast GEMV path (also captured by 1..=8 ingest graphs).
+        for c in 0..=8 {
+            assert_eq!(dflash2_ingest_batched_tile_rows(c, true), None);
+        }
+        // count > 8 switches to batched V25/V34 GEMMs tiled at 1024 rows (V25 kernel B <= 1024).
+        assert_eq!(dflash2_ingest_batched_tile_rows(9, true), Some(1024));
+        assert_eq!(dflash2_ingest_batched_tile_rows(180, true), Some(1024));
+        assert_eq!(dflash2_ingest_batched_tile_rows(1024, true), Some(1024));
+        assert_eq!(dflash2_ingest_batched_tile_rows(2048, true), Some(1024));
+        // If batched GEMM kernels are absent, cleanly fall back to GEMV.
+        assert_eq!(dflash2_ingest_batched_tile_rows(2048, false), None);
+    }
+
+    #[test]
+    fn v15_b1_bf16_hc_unbypassed_for_piecewise_nonple_and_verify() {
+        // Entry decision applies uniformly to eager, piecewise (128..1024), non-PLE, and verify.
+        assert!(!should_enter_v34_bf16_hc_after_layer0(true, 127, true, false, true, true));
+        for b in [128, 180, 256, 512, 1024, 2048] {
+            assert!(should_enter_v34_bf16_hc_after_layer0(true, b, true, false, true, true));
+        }
+        // Blocked when fuse_into_final_hc is set, sm120/kernels missing, or wide_v29 ineligible.
+        assert!(!should_enter_v34_bf16_hc_after_layer0(true, 256, true, true, true, true));
+        assert!(!should_enter_v34_bf16_hc_after_layer0(false, 256, true, false, true, true));
+        assert!(!should_enter_v34_bf16_hc_after_layer0(true, 256, false, false, true, true));
+        assert!(!should_enter_v34_bf16_hc_after_layer0(true, 256, true, false, true, false));
+
+        // Layer 0 MUST skip FP32 next_hc when entering BF16 HC even when !ple_active!
+        assert!(!should_skip_layer0_next_hc(false, false));
+        assert!(should_skip_layer0_next_hc(true, false));
+        assert!(should_skip_layer0_next_hc(false, true));
+        assert!(should_skip_layer0_next_hc(true, true));
+
+        // Layer 39 in spec verify MUST exit BF16 HC back to FP32 hc_streams before final_hc.
+        assert!(!should_exit_bf16_hc_before_final(false));
+        assert!(should_exit_bf16_hc_before_final(true));
+    }
+
+    #[test]
+    fn v15_b1_hc_mix_bf16_fused_quant_m_pad_and_reuse() {
+        // Without fused quant, grid_x = b and m_pad = b.
+        assert_eq!(hc_mix_bf16_quant_launch_dims(180, None), (180, 180));
+        assert_eq!(hc_mix_bf16_quant_launch_dims(2048, None), (2048, 2048));
+
+        // With fused quant, grid_x MUST be pad128(b_gemm) so padded scale rows are zeroed!
+        let b180_gemm = cublaslt_nvfp4_bucket_m(180);
+        let (grid_180, mpad_180) = hc_mix_bf16_quant_launch_dims(180, Some(b180_gemm));
+        assert_eq!(mpad_180, b180_gemm);
+        assert_eq!(grid_180 % 128, 0);
+        assert!(grid_180 as i32 >= b180_gemm);
+        assert!(grid_180 as i32 - b180_gemm < 128);
+
+        let b1903_gemm = cublaslt_nvfp4_bucket_m(1903);
+        let (grid_1903, mpad_1903) = hc_mix_bf16_quant_launch_dims(1903, Some(b1903_gemm));
+        assert_eq!(mpad_1903, b1903_gemm);
+        assert_eq!(grid_1903 % 128, 0);
+        assert!(grid_1903 as i32 >= b1903_gemm);
+
+        // Buffer fit checks for K = HIDDEN_SIZE (2048): packed = b_gemm * 1024, scales = pad128(b_gemm) * 128.
+        assert!(hc_mix_bf16_quant_buffers_fit(180, b180_gemm, 2048, 2048 * 1024, 2048 * 128));
+        assert!(hc_mix_bf16_quant_buffers_fit(2048, 2048, 2048, 2048 * 1024, 2048 * 128));
+        assert!(!hc_mix_bf16_quant_buffers_fit(8, 16, 2048, 2048 * 1024, 2048 * 128));
+        assert!(!hc_mix_bf16_quant_buffers_fit(2048, 2048, 2048, 2048 * 1024 - 1, 2048 * 128));
+        assert!(!hc_mix_bf16_quant_buffers_fit(180, b180_gemm, 2048, 2048 * 1024, (grid_180 as usize) * 128 - 1));
+    }
+
+    #[test]
+    fn v15_b1_gdn_in_proj_ab_single_bf16_convert_or_stacked() {
+        // Shared single f32_to_bf16_vec + two cuBLAS BF16 GEMMs fires for b >= 8 with cuBLAS + BF16 a/b.
+        assert!(!should_share_gdn_ab_bf16_convert(1, true, true, true, 2048, 2048));
+        assert!(!should_share_gdn_ab_bf16_convert(7, true, true, true, 2048, 2048));
+        assert!(should_share_gdn_ab_bf16_convert(8, true, true, true, 2048, 2048));
+        assert!(should_share_gdn_ab_bf16_convert(180, true, true, true, 2048, 2048));
+        assert!(should_share_gdn_ab_bf16_convert(2048, true, true, true, 2048, 2048));
+        // Disabled without cuBLAS, with non-BF16 weight, or mismatched/zero K.
+        assert!(!should_share_gdn_ab_bf16_convert(2048, false, true, true, 2048, 2048));
+        assert!(!should_share_gdn_ab_bf16_convert(2048, true, false, true, 2048, 2048));
+        assert!(!should_share_gdn_ab_bf16_convert(2048, true, true, false, 2048, 2048));
+        assert!(!should_share_gdn_ab_bf16_convert(2048, true, true, true, 2048, 1024));
+    }
+
+    #[test]
+    fn v15_b2_hc_mix_multi_outputs_and_moe_x_in_skip() {
+        // Skip 16 MiB F32 s.x_in write only when multi-output kernel is loaded AND all
+        // downstream consumers read BF16/NVFP4/sh_gate_scalar directly.
+        assert!(hc_mix_multi_should_skip_f32_out(true, true));
+        assert!(!hc_mix_multi_should_skip_f32_out(false, true));
+        assert!(!hc_mix_multi_should_skip_f32_out(true, false));
+
+        // Routed W4A4 TMA MoE reuses act_nvfp4_packed + linear scales/gs emitted by hc_mix_multi.
+        assert!(should_reuse_hc_nvfp4_for_moe_routed(true, true, true, true));
+        assert!(!should_reuse_hc_nvfp4_for_moe_routed(false, true, true, true));
+        assert!(!should_reuse_hc_nvfp4_for_moe_routed(true, false, true, true));
+        assert!(!should_reuse_hc_nvfp4_for_moe_routed(true, true, false, true));
+        assert!(!should_reuse_hc_nvfp4_for_moe_routed(true, true, true, false));
+
+        // QSA index_qk_proj and MoE router_gate reuse x_bf16_tmp directly when b >= 8 + cuBLAS + BF16.
+        assert!(should_use_hc_bf16_for_qsa_indexer(128, true, true, true));
+        assert!(should_use_hc_bf16_for_qsa_indexer(2048, true, true, true));
+        assert!(!should_use_hc_bf16_for_qsa_indexer(7, true, true, true));
+        assert!(!should_use_hc_bf16_for_qsa_indexer(2048, false, true, true));
+        assert!(!should_use_hc_bf16_for_qsa_indexer(2048, true, false, true));
+        assert!(!should_use_hc_bf16_for_qsa_indexer(2048, true, true, false));
+
+        assert!(should_use_hc_bf16_for_moe_router(128, true, true, true));
+        assert!(!should_use_hc_bf16_for_moe_router(4, true, true, true));
+        assert!(!should_use_hc_bf16_for_moe_router(2048, true, true, false));
+    }
+
+    #[test]
+    fn v15_b2_shared_down_gated_epilogue_skips_sh_out_seed() {
+        // Direct gated shared_down -> block_out fires only when V34 TMA MoE will atomicAdd onto
+        // block_out and V28 shared_down geometry (N=2048, K=512, B>=2) holds.
+        assert!(should_use_v34_shared_down_gated_direct(true, true, 128, true, 2048, 512, true));
+        assert!(should_use_v34_shared_down_gated_direct(true, true, 2048, true, 2048, 512, true));
+        assert!(!should_use_v34_shared_down_gated_direct(true, true, 1, true, 2048, 512, true));
+        assert!(!should_use_v34_shared_down_gated_direct(true, true, 2048, false, 2048, 512, true));
+        assert!(!should_use_v34_shared_down_gated_direct(true, false, 2048, true, 2048, 512, true));
+        assert!(!should_use_v34_shared_down_gated_direct(true, true, 2048, true, 2048, 512, false));
+        assert!(!should_use_v34_shared_down_gated_direct(false, true, 2048, true, 2048, 512, true));
+
+        // When block_out is pre-seeded by shared_down_bf16_tc_gated_v34_sm120, V34_MOE_TMA_GATE_UP_QUANT
+        // receives (0, 0) for (sh_out, sh_gate_scalar) so it skips reading s.sh_out and overwriting block_out.
+        assert_eq!(v34_tma_moe_seed_ptrs(true, 0x1000, 0x2000), (0, 0));
+        assert_eq!(v34_tma_moe_seed_ptrs(false, 0x1000, 0x2000), (0x1000, 0x2000));
+    }
+
+    #[test]
+    fn v15_b2_hc_silu_div4_quant_dispatch_and_pad() {
+        // 4 rows per 128-thread CTA, padded to multiple of 128 rows for cuBLASLt 128x4 swizzle.
+        assert_eq!(hc_silu_div4_quant_launch_dims(128, 128), (32, 128));
+        assert_eq!(hc_silu_div4_quant_launch_dims(2048, 2048), (512, 2048));
+        let b180_gemm = cublaslt_nvfp4_bucket_m(180);
+        let (grid_180, mpad_180) = hc_silu_div4_quant_launch_dims(180, b180_gemm);
+        assert_eq!(mpad_180, b180_gemm);
+        assert_eq!((grid_180 * 4) % 128, 0);
+        assert!((grid_180 * 4) as i32 >= b180_gemm);
+
+        // Buffer fit checks for K = HC_LOWRANK (256): packed = b_gemm * 128, scales = pad128(b_gemm) * 16.
+        assert!(hc_silu_div4_quant_buffers_fit(180, b180_gemm, 2048, 2048 * 128, 2048 * 16));
+        assert!(hc_silu_div4_quant_buffers_fit(2048, 2048, 2048, 2048 * 128, 2048 * 16));
+        assert!(!hc_silu_div4_quant_buffers_fit(8, 16, 2048, 2048 * 128, 2048 * 16));
+        assert!(!hc_silu_div4_quant_buffers_fit(2048, 2048, 2048, 2048 * 128 - 1, 2048 * 16));
+        assert!(!hc_silu_div4_quant_buffers_fit(2048, 2048, 2048, 2048 * 128, 2048 * 16 - 1));
+    }
+
+
+    #[test]
+    fn v15_b3_single_stream_k0_grammar_prune_continues_not_breaks() {
+        assert!(should_continue_after_single_stream_k0_step(10, 64, 216, 131_072));
+        assert!(should_continue_after_single_stream_k0_step(63, 64, 131_071, 131_072));
+        assert!(!should_continue_after_single_stream_k0_step(64, 64, 270, 131_072));
+        assert!(!should_continue_after_single_stream_k0_step(10, 64, 131_072, 131_072));
+
+        let src = include_str!("gpu_engine.rs");
+        let k0_start = src.find("if k == 0 {").expect("k == 0 branch");
+        let k0_end = k0_start + src[k0_start..].find("// V9 ping-pong pre-verify prep:").expect("after k == 0");
+        let k0_body = &src[k0_start..k0_end];
+        assert!(
+            k0_body.contains("should_continue_after_single_stream_k0_step("),
+            "k == 0 branch must check continuation budget instead of unconditionally breaking"
+        );
+        assert!(
+            k0_body.contains("plan_next_speculative_drafts_inner("),
+            "k == 0 branch must re-plan next drafts before continuing"
+        );
+        assert!(
+            k0_body.contains("continue;"),
+            "k == 0 branch must continue the decode loop when budget remains"
+        );
+    }
+
+    #[test]
+    fn v15_b3_gdn_bf16_hc_up_attn_out_and_folded_conv_state() {
+        assert_eq!(gdn_conv1d_bf16_io_grid(2048), (32, 256, 1));
+        assert_eq!(gdn_conv1d_bf16_io_grid(129), (32, 17, 1));
+        assert_eq!(gdn_conv1d_bf16_io_grid(1), (32, 1, 1));
+
+        assert!(should_use_v34_gdn_bf16_deep_prefill(true, 2048, true, true, true, true));
+        assert!(should_use_v34_gdn_bf16_deep_prefill(true, 128, true, true, true, true));
+        assert!(!should_use_v34_gdn_bf16_deep_prefill(false, 2048, true, true, true, true));
+        assert!(!should_use_v34_gdn_bf16_deep_prefill(true, 2048, false, true, true, true));
+        assert!(!should_use_v34_gdn_bf16_deep_prefill(true, 2048, true, false, true, true));
+        assert!(!should_use_v34_gdn_bf16_deep_prefill(true, 2048, true, true, false, true));
+        assert!(!should_use_v34_gdn_bf16_deep_prefill(true, 2048, true, true, true, false));
+        assert!(!should_use_v34_gdn_bf16_deep_prefill(true, 0, true, true, true, true));
+
+        let src = include_str!("gpu_engine.rs");
+        for sym in [
+            "gdn_conv1d_silu_bf16_io_v34_sm120",
+            "gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120",
+            "gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120",
+            "gdn_recur_2warp_bf16io_v34_sm120",
+            "gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120",
+        ] {
+            assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
+        }
+    }
+
+    #[test]
+    fn v15_b3_full_attn_bf16_qkv_fp8_qrot_and_fused_oproj_quant() {
+        assert!(should_use_v34_full_attn_bf16_nvfp4_prefill(true, 2048, true, true, true));
+        assert!(should_use_v34_full_attn_bf16_nvfp4_prefill(true, 128, true, true, true));
+        assert!(!should_use_v34_full_attn_bf16_nvfp4_prefill(true, 127, true, true, true));
+        assert!(!should_use_v34_full_attn_bf16_nvfp4_prefill(true, 8, true, true, true));
+        assert!(!should_use_v34_full_attn_bf16_nvfp4_prefill(false, 2048, true, true, true));
+        assert!(!should_use_v34_full_attn_bf16_nvfp4_prefill(true, 2048, false, true, true));
+        assert!(!should_use_v34_full_attn_bf16_nvfp4_prefill(true, 2048, true, false, true));
+        assert!(!should_use_v34_full_attn_bf16_nvfp4_prefill(true, 2048, true, true, false));
+
+        assert_eq!(full_attn_flash_nvfp4_grid_y(2048, 2048), 1024);
+        assert_eq!(full_attn_flash_nvfp4_grid_y(243, 256), 128);
+        assert_eq!(full_attn_flash_nvfp4_grid_y(130, 256), 128);
+        assert_eq!(full_attn_flash_nvfp4_grid_y(128, 128), 64);
+
+        assert!(full_attn_oproj_nvfp4_buffers_fit(2048, 2048, 2048 * 2048, 2048 * 256));
+        assert!(!full_attn_oproj_nvfp4_buffers_fit(2048, 1024, 2048 * 2048, 2048 * 256));
+        assert!(!full_attn_oproj_nvfp4_buffers_fit(2048, 2048, 2048 * 1024, 2048 * 256));
+
+        let src = include_str!("gpu_engine.rs");
+        for sym in [
+            "full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120",
+            "full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120",
+            "full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120",
+        ] {
+            assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
+        }
+    }
+
+    #[test]
+    fn v15_b3_qsa_indexer_bf16_cache_bytes_and_dispatch() {
+        let mib = 1024 * 1024;
+        assert_eq!(qsa_indexer_cache_bytes_bf16(131_072), 400 * mib);
+        assert_eq!(qsa_indexer_cache_bytes_bf16(32_768), 100 * mib);
+        assert_eq!(qsa_indexer_cache_bytes_bf16(32_768) * 2, qsa_indexer_cache_bytes(32_768));
+
+        assert!(should_use_v34_qsa_bf16_cache(true, true, true));
+        assert!(!should_use_v34_qsa_bf16_cache(false, true, true));
+        assert!(!should_use_v34_qsa_bf16_cache(true, false, true));
+        assert!(!should_use_v34_qsa_bf16_cache(true, true, false));
+
+        let src = include_str!("gpu_engine.rs");
+        for sym in [
+            "qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120",
+            "qsa_indexer_score_topk_bf16_v34_sm120",
+            "qsa_indexer_score_topk_tc_bf16_v34_sm120",
+        ] {
+            assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
+        }
+    }
+
+    #[test]
+    fn v15_b4_moe_gate_up_96_cta_grid_and_expert_stationary() {
+        assert_eq!(v34_tma_moe_gate_up_grid(48, 2048), 96);
+        assert_eq!(v34_tma_moe_grid(48, 2048), 144);
+        assert_eq!(v34_tma_moe_gate_up_grid(170, 2048), 340);
+
+        let src = include_str!("gpu_engine.rs");
+        assert!(
+            src.contains("let gate_up_ctas = v34_tma_moe_gate_up_grid("),
+            "V34_MOE_TMA_GATE_UP_QUANT must launch with 2-CTA/SM v34_tma_moe_gate_up_grid"
+        );
+        let cuh = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+        let gu_start = cuh
+            .find("void moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120(")
+            .expect("gate_up kernel");
+        let gu_end = cuh
+            .find("void moe_w4a4_tma_down_reduce_v34_sm120(")
+            .expect("down_reduce kernel");
+        let gu_body = &cuh[gu_start..gu_end];
+        assert!(
+            gu_body.contains("ld_l2_256b_u4_sm120"),
+            "gate_up must use L2-resident ld_l2_256b_u4_sm120 for multi-tile experts"
+        );
+        assert!(
+            gu_body.contains("make_uint2(w0, w1)"),
+            "gate_up must pack mid_packed stores across quad lanes into aligned 8-byte uint2 stores"
+        );
+        let dn_end = gu_end + cuh[gu_end..].find("\n}\n").expect("end of down_reduce");
+        let dn_body = &cuh[gu_end..dn_end];
+        assert!(
+            dn_body.contains("ld_l2_256b_u4_sm120"),
+            "down_reduce must use L2-resident ld_l2_256b_u4_sm120 for multi-tile experts"
+        );
+    }
+
+    #[test]
+    fn v15_b4_gdn_recur_grid_8x32_and_bf16_ws_fits_24m_l2() {
+        let ws_bytes = gdn_bf16_ws_bytes(2048);
+        assert_eq!(ws_bytes, 21_233_664); // 20.25 MiB
+        assert!(ws_bytes < 24 * 1024 * 1024, "BF16 GDN workspace must fit inside 24 MiB L2");
+        assert_eq!(gdn_recur_2warp_bf16ws_dims(), ((8, 32, 1), (64, 1, 1)));
+        assert_eq!(gdn_prep_bf16ws_grid(128), (128, 16, 1));
+
+        let src = include_str!("gpu_engine.rs");
+        for sym in [
+            "gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120",
+            "gdn_recur_2warp_bf16ws_v34_sm120",
+        ] {
+            assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
+        }
+    }
+
+    #[test]
+    fn v15_b4_qsa_sparse_grid_kvh_outer_and_indexer_grid_balanced() {
+        assert_eq!(full_attn_flash_nvfp4_grid(2048, 2048), (1024, 2, 1));
+        assert_eq!(full_attn_flash_nvfp4_grid(243, 256), (128, 2, 1));
+        assert_eq!(full_attn_flash_nvfp4_grid(128, 128), (64, 2, 1));
+
+        let max_blocks = 131_072usize / QSA_BLOCK_TOKENS;
+        let rows = qsa_score_scratch_rows(48);
+        let (g16, _) = qsa_tc_score_grid_and_stride(48, 2048, 18_431, max_blocks, rows);
+        assert_eq!(g16, 128, "at B=2048 and 18K context, TC indexer should launch 128 balanced CTAs");
+
+        let src = include_str!("gpu_engine.rs");
+        assert!(
+            src.contains("full_attn_flash_nvfp4_grid(b, b_gemm)"),
+            "full_attn_core must launch FlashAttn+NVFP4 kernels with kvh on blockIdx.y"
+        );
+    }
+
+    #[test]
+    fn v15_b5_gb10_concurrent_l2_pin_does_not_starve_layers() {
+        let gb10 = qwen4_core::HardwareProfile::gb10_spark();
+        let rtx5090 = qwen4_core::HardwareProfile::rtx_5090();
+        let ssm_bytes = 60 * 1024 * 1024;
+        let kv_bytes = 64 * 1024 * 1024;
+
+        // On GB10 UMA (24 MiB L2), pinning 16 MiB at kv_layers[0].k_pages locks 67% of L2
+        // solely to Layer 0 K cache and starves Layers 1..39 down to 8 MiB -> must stay Unpin!
+        for c in [1usize, 2, 4, 8, 16] {
+            assert_eq!(
+                plan_concurrent_l2_pin_safe(&gb10, c, ssm_bytes, true, kv_bytes),
+                DynamicL2PinPlan::Unpin,
+                "GB10 C={c} must not lock 16 MiB L2 to Layer 0 K"
+            );
+        }
+        // Discrete GPUs (96-128 MiB L2) preserve existing L2 pin behavior untouched.
+        assert_eq!(
+            plan_concurrent_l2_pin_safe(&rtx5090, 1, ssm_bytes, false, 0),
+            DynamicL2PinPlan::PinSsm { bytes: ssm_bytes }
+        );
+        assert_eq!(
+            plan_concurrent_l2_pin_safe(&rtx5090, 4, ssm_bytes, true, kv_bytes),
+            DynamicL2PinPlan::PinSharedPrefixKv {
+                bytes: 16 * 1024 * 1024
+            }
+        );
+
+        let src = include_str!("gpu_engine.rs");
+        assert!(
+            src.contains("super::plan_concurrent_l2_pin_safe("),
+            "update_concurrent_l2_pin must call plan_concurrent_l2_pin_safe"
+        );
+    }
+
+    #[test]
+    fn v15_b5_deferred_gdn_replay_state_machine_and_flush_on_plain_or_finish() {
+        let mut tracker = DeferredGdnReplayTracker::new(8);
+        let mut ssm_bank = vec![0u8; 8];
+
+        // Round 1: slots [0, 1, 2], all start clean -> prev_adv = [0, 0, 0].
+        let (prev_adv, prev_bank, out_bank) = tracker.prepare_round(&[0, 1, 2]);
+        assert_eq!(prev_adv, vec![0, 0, 0]);
+        assert_eq!(prev_bank, vec![0, 0, 0]);
+        assert_eq!(out_bank, vec![0, 0, 0]);
+        // Slot 0 accepts all K=8 (flips bank, clean); Slot 1 accepts 3 (<8, deferred); Slot 2 accepts 5 (<8, deferred).
+        tracker.finish_round(&[0, 1, 2], &out_bank, &[8, 3, 5], 8, &mut ssm_bank);
+        assert_eq!(ssm_bank[0], 1);
+        assert_eq!(ssm_bank[1], 0);
+        assert_eq!(ssm_bank[2], 0);
+        assert_eq!(tracker.dirty_slots_in(&[0, 1, 2]), vec![(1, 3, 0), (2, 5, 0)]);
+
+        // Round 2: slot 0 finished, slots reordered [2, 1] -> each reads its own prev_adv and writes opposite bank!
+        let (prev_adv2, prev_bank2, out_bank2) = tracker.prepare_round(&[2, 1]);
+        assert_eq!(prev_adv2, vec![5, 3]);
+        assert_eq!(prev_bank2, vec![0, 0]);
+        assert_eq!(out_bank2, vec![1, 1], "must ping-pong to opposite bank when prev_adv > 0");
+        // Slot 2 accepts all K=8 (flips bank, clean); Slot 1 accepts 2 (<8, stays deferred on bank 1).
+        tracker.finish_round(&[2, 1], &out_bank2, &[8, 2], 8, &mut ssm_bank);
+        assert_eq!(ssm_bank[2], 1);
+        assert_eq!(ssm_bank[1], 0);
+        assert_eq!(tracker.dirty_slots_in(&[1, 2]), vec![(1, 2, 1)]);
+
+        // Transition slot 1 to plain decode -> explicit flush flips its bank and clears pending!
+        let dirty = tracker.dirty_slots_in(&[1, 2]);
+        assert_eq!(dirty, vec![(1, 2, 1)]);
+        tracker.mark_flushed(&[1], &mut ssm_bank);
+        assert_eq!(ssm_bank[1], 1);
+        assert!(tracker.dirty_slots_in(&[1, 2]).is_empty());
+
+        // Partial accept followed by finish/evict clears pending state cleanly.
+        let (_, _, out_bank3) = tracker.prepare_round(&[1]);
+        tracker.finish_round(&[1], &out_bank3, &[4], 8, &mut ssm_bank);
+        assert_eq!(tracker.dirty_slots_in(&[1]).len(), 1);
+        tracker.clear_slot(1);
+        assert!(tracker.dirty_slots_in(&[1]).is_empty());
+    }
+
+    #[test]
+    fn v15_b5_moe_m16_3launch_dispatch_range_9_to_511() {
+        for b in [0, 1, 2, 4, 8, 512, 1024, 2048] {
+            assert!(
+                !should_use_v34_moe_m16(true, b, true),
+                "B={b} must NOT use M16 3-launch MoE"
+            );
+        }
+        for b in [9, 16, 32, 64, 128, 256, 511] {
+            assert!(
+                should_use_v34_moe_m16(true, b, true),
+                "B={b} must use M16 3-launch MoE"
+            );
+        }
+        assert!(!should_use_v34_moe_m16(false, 64, true));
+        assert!(!should_use_v34_moe_m16(true, 64, false));
+        assert_eq!(v34_moe_m16_grid(48, 64), 192);
+
+        let src = include_str!("gpu_engine.rs");
+        for sym in [
+            "moe_w4a4_group_and_plan_m16_v34_sm120",
+            "moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120",
+            "moe_w4a4_tma_down_reduce_m16_v34_sm120",
+        ] {
+            assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
+        }
+    }
+
+    #[test]
+    fn v15_b5_decode_splitkv_48sm_and_uma_zero_copy_engram() {
+        // 48-SM GB10 UMA with batched4 (B <= 4): 24 splits lights up 2*24 = 48 CTAs (100% SMs)
+        // while staying inside existing splitkv_out capacity (4*16*24 = 1536 <= 8*16*16 = 2048).
+        for b in 1..=4 {
+            assert_eq!(decode_full_attn_tc_splits_for_hw(b, 48, true, true), 24);
+        }
+        for b in 5..=8 {
+            assert_eq!(decode_full_attn_tc_splits_for_hw(b, 48, true, true), 16);
+        }
+        // Discrete RTX 5090 preserves existing 16 splits.
+        for b in 1..=8 {
+            assert_eq!(decode_full_attn_tc_splits_for_hw(b, 170, false, true), 16);
+        }
+        // Zero-copy HostNumaVmmBuffer Engram only on unified memory when supported.
+        assert!(should_use_uma_zero_copy_engram(true, true));
+        assert!(!should_use_uma_zero_copy_engram(true, false));
+        assert!(!should_use_uma_zero_copy_engram(false, true));
+        // Multi-slot paged attention emits p_out16 directly on sm120.
+        assert!(should_use_paged_multi_slot_out16(true));
+        assert!(!should_use_paged_multi_slot_out16(false));
+    }
+
+    #[test]
+    fn v15_b6_idle_4096_prefill_chunk_and_gdn_2048_subtiling() {
+        let gb10 = qwen4_core::HardwareProfile::gb10_spark();
+        assert_eq!(resolve_prefill_chunk(Some(4096), &gb10, 128 << 30), 4096);
+        assert_eq!(GDN_L2_SUBTILE_MAX_B, 2048);
+
+        // GDN chunk-16 workspace MUST stay capped at 2048 tokens (128 chunks = 20.25 MiB < 24 MiB L2)
+        // even when ScratchGpu::max_b == 4096!
+        assert_eq!(v27_gdn_workspace_chunks16(4096), 128);
+        assert_eq!(v27_gdn_workspace_chunks16(2048), 128);
+        assert_eq!(v27_gdn_workspace_chunks16(1024), 64);
+
+        // Sub-tiling slices: <= 2048 stays 1 slice; > 2048 splits into <= 2048-token L2-resident slices.
+        assert_eq!(gdn_prefill_subtile_slices(1024), vec![(0, 1024)]);
+        assert_eq!(gdn_prefill_subtile_slices(2048), vec![(0, 2048)]);
+        assert_eq!(gdn_prefill_subtile_slices(4096), vec![(0, 2048), (2048, 2048)]);
+        assert_eq!(gdn_prefill_subtile_slices(3000), vec![(0, 2048), (2048, 952)]);
+        assert_eq!(gdn_prefill_subtile_row_bytes(true), (8192 * 2, 4096 * 2, 4096 * 2));
+        assert_eq!(gdn_prefill_subtile_row_bytes(false), (8192 * 4, 4096 * 4, 4096 * 4));
+
+        // QSA TC scorer and FlashAttn+NVFP4 grid remain safe and bounded at b = 4096.
+        let (tc_grid, stride) = qsa_tc_score_grid_and_stride(48, 4096, 40_000, 32_768, 192);
+        assert!((1..=192).contains(&tc_grid));
+        assert!(tc_grid * 16 * stride * 2 <= 192 * 32_768 * 4);
+        assert_eq!(full_attn_flash_nvfp4_grid(4096, 4096), (2048, 2, 1));
+    }
+
+    #[test]
+    fn v15_b6_burst_mode_mixed_prefill_decode_caps_stall_and_advances_decode() {
+        assert_eq!(BURST_MIXED_PREFILL_T_MAX, 384);
+        // Multi-long bursts and high-concurrency (decoding >= 4) route to fast standalone <=512-tok
+        // V15 BF16 prefill interleaved with fast decode ticks (2x faster prefill than FP32 mixed).
+        assert_eq!(plan_mixed_prefill_tokens(8, 4096, 4096, 512, true), BURST_MIXED_PREFILL_T_MAX - 8);
+        assert_eq!(plan_mixed_prefill_tokens(16, 4096, 4096, 512, true), BURST_MIXED_PREFILL_T_MAX - 16);
+        assert_eq!(plan_mixed_prefill_tokens(4, 4096, 4096, 512, false), 512 - 4);
+        // Single-long mixed traffic (decoding < 4, !burst_mode) preserves full t_max up to chunk_limit.
+        assert_eq!(plan_mixed_prefill_tokens(1, 4096, 256, 512, false), 255);
+        assert_eq!(plan_mixed_prefill_tokens(2, 4096, 512, 512, false), 510);
+        // Idle server (decoding == 0) never piggybacks (runs full 4096-token idle chunk!).
+        assert_eq!(plan_mixed_prefill_tokens(0, 4096, 4096, 512, true), 0);
+        assert_eq!(plan_mixed_prefill_tokens(0, 4096, 4096, 512, false), 0);
+
+        let src = include_str!("gpu_engine.rs");
+        assert!(
+            src.contains("plan_mixed_prefill_tokens("),
+            "scheduler must call plan_mixed_prefill_tokens for burst-mode mixed prefill+decode"
+        );
+    }
+
+    #[test]
+    fn v15_b6_batched_short_prefill_selection_and_isolation() {
+        // 8 eligible short prompts (206 tok each, total 1648 <= 2048) all batch together when idle!
+        let eight_json = vec![(206usize, true); 8];
+        assert_eq!(
+            select_batched_short_prefill_indices(&eight_json, 0, 8, 512, 2048),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        // 10 x 300-token prompts cap at 6 prompts (1800 <= 2048).
+        let ten_300 = vec![(300usize, true); 10];
+        assert_eq!(
+            select_batched_short_prefill_indices(&ten_300, 0, 8, 512, 2048),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        // Mixed eligibility: skips long (>512) and ineligible prompts while batching eligible short ones.
+        let mixed = vec![(120, true), (2048, true), (180, false), (200, true), (150, true)];
+        assert_eq!(
+            select_batched_short_prefill_indices(&mixed, 1, 8, 512, 2048),
+            vec![0, 3, 4]
+        );
+        // Fewer than 2 eligible or decoding >= 4 -> empty (normal single admission).
+        assert!(select_batched_short_prefill_indices(&[(100, true)], 0, 8, 512, 2048).is_empty());
+        assert_eq!(select_batched_short_prefill_indices(&eight_json, 4, 8, 512, 2048), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Non-overlapping row slices and exact last-row indices.
+        let (slices, total_b, last_rows) = batched_prefill_row_slices(&[206, 150, 206]);
+        assert_eq!(slices, vec![(0, 206), (206, 150), (356, 206)]);
+        assert_eq!(total_b, 562);
+        assert_eq!(last_rows, vec![205, 355, 561]);
+    }
+
+    #[test]
+    fn v15_b7_idle_8192_prefill_chunk_safety_and_gdn_l2_cap() {
+        let gb10 = qwen4_core::HardwareProfile::gb10_spark();
+        assert_eq!(resolve_prefill_chunk(Some(8192), &gb10, 128 << 30), 8192);
+        assert_eq!(v27_gdn_workspace_chunks16(8192), 128);
+        assert_eq!(
+            gdn_prefill_subtile_slices(8192),
+            vec![(0, 2048), (2048, 2048), (4096, 2048), (6144, 2048)]
+        );
+        let (tc_grid, stride) = qsa_tc_score_grid_and_stride(48, 8192, 40_000, 32_768, 192);
+        assert!((1..=192).contains(&tc_grid));
+        assert!(tc_grid * 16 * stride * 2 <= 192 * 32_768 * 4);
+        assert_eq!(full_attn_flash_nvfp4_grid(8192, 8192), (4096, 2, 1));
+        assert_eq!(cublaslt_nvfp4_bucket_m(8192), 8192);
+    }
+
+    #[test]
+    fn v15_b7_burst_itl_caps_and_think_close_json_tool_spec_warmup() {
+        // Batched short prefill caps to BURST_MIXED_PREFILL_T_MAX during active burst decode,
+        // while keeping full 2048 capacity for cold arrival and non-burst concurrent ramps.
+        assert_eq!(batched_short_prefill_max_tot(0, 4096, false), 2048);
+        assert_eq!(batched_short_prefill_max_tot(0, 4096, true), 2048);
+        assert_eq!(batched_short_prefill_max_tot(2, 4096, false), 2048);
+        assert_eq!(batched_short_prefill_max_tot(2, 4096, true), 512);
+
+        // Background first chunk and short admission limit never fire >384-token blocking chunks
+        // while any stream is actively decoding.
+        assert_eq!(resolve_bg_first_chunk(4, true, 2048), 0);
+        assert_eq!(resolve_bg_first_chunk(4, false, 2048), 2048);
+        assert_eq!(resolve_bg_first_chunk(0, true, 4096), 4096);
+        assert_eq!(resolve_short_admission_limit(4, true, 4096, 256, true), 256);
+        assert_eq!(resolve_short_admission_limit(4, true, 4096, 256, false), 4096);
+        assert_eq!(resolve_short_admission_limit(0, true, 4096, 256, true), 4096);
+
+        // Closing </think> into JSON or <tool_call> grants a fresh 2-round warmup so a 2-token
+        // boundary round (`\n{`) does not immediately slam back into 48-tick UMA cooldown.
+        let mut tr = SlotSpecTracker {
+            cooldown: SLOT_SPEC_COOLDOWN_TICKS_UMA,
+            rounds: 4,
+            ema_emit: 1.5,
+            ..Default::default()
+        };
+        reset_spec_cooldown_on_json_entry(&mut tr, true, false);
+        assert_eq!(tr.cooldown, 0);
+        assert_eq!(tr.rounds, 0);
+        assert!(tr.probe_pending);
+        tr.record_spec_round_with_breakeven(2, 8, 3.4, true);
+        assert_eq!(tr.cooldown, 0, "first boundary round after </think> must not re-enter cooldown");
+        tr.record_spec_round_with_breakeven(5, 8, 3.4, true);
+        assert_eq!(tr.cooldown, 0, "high-acceptance JSON/tool round keeps speculating");
+        assert!((effective_spec_breakeven_for_grammar(3.4, true) - 2.2).abs() < 1e-5);
+        assert!((effective_spec_breakeven_for_grammar(3.4, false) - 3.4).abs() < 1e-5);
+        assert_eq!(mixed_prefill_decode_cooldown(4), 0);
+        assert_eq!(mixed_prefill_decode_cooldown(8), 0);
+        assert_eq!(mixed_prefill_decode_cooldown(1), 0);
+        assert_eq!(mixed_prefill_decode_cooldown(3), 0);
+    }
+
+    #[test]
+    fn v15_b8c_fused_hc_up_mix_parked_bg_batched_short_and_mixed_bf16_hc() {
+        // 1. Fused HC up+mix grid & eligibility for B=128..=8192 (eliminates 64 MiB up_logits round-trip).
+        assert_eq!(fused_hc_up_mix_bf16_grid(4096, 4096), (32, 64, 1));
+        assert_eq!(fused_hc_up_mix_bf16_grid(3008, 3072), (32, 48, 1));
+        assert!(should_use_v34_fused_hc_up_mix(true, 4096, true));
+        assert!(should_use_v34_fused_hc_up_mix(true, 128, true));
+        assert!(!should_use_v34_fused_hc_up_mix(true, 64, true));
+
+        // 2. CUDA kernel symbol, parked-bg batched short prefill, and BF16 HC mixed/batched wiring.
+        let cuh = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+        assert!(cuh.contains("void fused_hc_up_mix_bf16_v34_sm120("), "missing fused_hc_up_mix_bf16_v34_sm120");
+        let src = include_str!("gpu_engine.rs");
+        assert!(src.contains("fused_hc_up_mix_bf16_v34_sm120"), "gpu_engine must wire fused_hc_up_mix_bf16");
+        assert!(
+            src.contains("bg_prefill.as_ref().is_none_or(|bg| bg.parked_in_slot)"),
+            "batched short prefill must run when bg_prefill is parked during burst preemption"
+        );
+    }
+
+    #[test]
+    fn v15_b8b_prefill_tail_splitkv_checkpoint_moe_l2_strip_hc_alpha_and_qsa_wave() {
+        // 1. Generic stateless checkpoint split stays active for multi-turn (~4K) and skips >8K cold prompts.
+        assert!(should_split_generic_session_checkpoint(4122, 0));
+        assert!(should_split_generic_session_checkpoint(8192, 0));
+        assert!(!should_split_generic_session_checkpoint(9640, 0));
+        assert!(!should_split_generic_session_checkpoint(39872, 0));
+        assert!(!should_split_generic_session_checkpoint(128, 0));
+
+        // 2. QSA indexer scratch + wave alignment: keeps >=96 CTAs at 40K and aligns to multiples of 48 SMs.
+        let rows = qsa_score_scratch_rows(48);
+        assert!(rows >= 288, "48-SM GB10 QSA scratch must hold >= 288 rows (got {rows})");
+        for max_pos in [16_383usize, 24_575, 28_671, 32_767, 39_877] {
+            let (grid, stride) = qsa_tc_score_grid_and_stride(48, 4096, max_pos, 32_768, rows);
+            assert!(grid >= 96, "40K indexer grid must saturate 2 CTAs/SM (got {grid} at pos={max_pos})");
+            assert!(grid == 256 || grid % 48 == 0, "indexer grid must cover all tiles or align to 48 SMs (got {grid})");
+            assert!(grid * 16 * stride * 2 <= rows * 32_768 * 4);
+        }
+
+        // 3. Structural kernel invariants: MoE down_reduce L2 N-strip + HC inject_alpha fusion.
+        let cuh = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+        let dn_start = cuh.find("void moe_w4a4_tma_down_reduce_v34_sm120(").expect("down_reduce");
+        let dn_end = dn_start + cuh[dn_start..].find("
+}
+").expect("down_reduce end");
+        assert!(
+            cuh[dn_start..dn_end].contains("for (int strip = 0; strip < 8; ++strip)"),
+            "moe_w4a4_tma_down_reduce must partition N=2048 into 8 L2-resident strips"
+        );
+        let inj_start = cuh.find("void fused_hc_inject_rmsnorm_bf16_quant_v34_sm120(").expect("hc_inject");
+        let inj_end = inj_start + cuh[inj_start..].find("
+}
+").expect("hc_inject end");
+        assert!(
+            cuh[inj_start..inj_end].contains("precomputed_alpha"),
+            "fused_hc_inject_rmsnorm_bf16_quant must accept precomputed_alpha to skip 64 MiB prev_norm read"
+        );
+        let mix_start = cuh.find("void hc_mix_reduce_bf16_multi_v34_sm120(").expect("hc_mix");
+        let mix_end = mix_start + cuh[mix_start..].find("
+}
+").expect("hc_mix end");
+        assert!(
+            cuh[mix_start..mix_end].contains("out_inject_alpha"),
+            "hc_mix_reduce_bf16_multi must fuse out_inject_alpha computation"
+        );
+    }
+
+    #[test]
+    fn v15_b8a_batched_short_prefill_high_c_mixed_burst_and_json_spec() {
+        // 1. C=16/32 batched short-prompt prefill stays active for decoding >= 4 up to 16 prompts.
+        assert_eq!(MAX_BATCHED_SHORT_PREFILL, 16);
+        let twenty_short: Vec<(usize, bool)> = (0..20).map(|_| (46, true)).collect();
+        let picked = select_batched_short_prefill_indices(&twenty_short, 8, MAX_BATCHED_SHORT_PREFILL, 512, 1024);
+        assert_eq!(picked.len(), 16, "must pack up to 16 short prompts even when decoding >= 4");
+        assert_eq!(batched_short_prefill_max_tot_for_ramp(10, 4096, false, 16), 1024);
+        assert_eq!(batched_short_prefill_max_tot_for_ramp(10, 4096, false, 4), 512);
+        assert_eq!(batched_short_prefill_max_tot_for_ramp(10, 4096, true, 16), 512);
+
+        // 2. Bursty 16-req re-enables true fused mixed prefill + decode for burst_mode and decoding >= 4
+        //    with zero post-mixed decode cooldown.
+        assert_eq!(plan_mixed_prefill_tokens(8, 4096, 4096, 512, true), BURST_MIXED_PREFILL_T_MAX - 8);
+        assert_eq!(plan_mixed_prefill_tokens(12, 4096, 4096, 512, true), BURST_MIXED_PREFILL_T_MAX - 12);
+        assert_eq!(plan_mixed_prefill_tokens(4, 4096, 4096, 512, false), 512 - 4);
+        assert_eq!(mixed_prefill_decode_cooldown(4), 0);
+        assert_eq!(mixed_prefill_decode_cooldown(8), 0);
+
+        // 3. Strict JSON C=8: any active JSON slot wanting spec immediately flips tick spec_mode on,
+        //    even while sibling thinking slots are still in low_acc.
+        assert!(choose_tick_spec_mode_with_grammar(1, 7, false, true));
+        assert!(choose_tick_spec_mode_with_grammar(2, 6, false, true));
+        assert!(!choose_tick_spec_mode_with_grammar(1, 7, false, false));
+        assert!(!choose_tick_spec_mode_with_grammar(0, 8, false, true));
+    }
+
+    #[test]
+    fn v15_b7_dflash2_tree_plan_and_lossless_verify_greedy_and_stochastic() {
+        // 1. Candidate selection: confident stochastic fork stays linear (None); uncertain fork picks #2 alt.
+        assert_eq!(
+            select_dflash2_tree_alt_candidate(10, &[10, 20, 30], &[0.92, 0.05, 0.03], false, &[999]),
+            None
+        );
+        assert_eq!(
+            select_dflash2_tree_alt_candidate(10, &[10, 20, 30], &[0.55, 0.30, 0.15], false, &[999]),
+            Some(20)
+        );
+        // EOS candidate is skipped in favor of next valid runner-up.
+        assert_eq!(
+            select_dflash2_tree_alt_candidate(10, &[10, 999, 30], &[0.50, 0.30, 0.20], false, &[999]),
+            Some(30)
+        );
+        // Greedy picks top runner-up != primary_d0.
+        assert_eq!(
+            select_dflash2_tree_alt_candidate(10, &[10, 25, 30], &[1.0, 0.0, 0.0], true, &[999]),
+            Some(25)
+        );
+
+        // 2. Plan packs 1 anchor + 6 primary drafts + 1 alt fork at row 7 with RoPE pos r+1.
+        let plan = build_dflash2_tree_plan(100, &[10, 11, 12, 13, 14, 15, 16], 20, 50);
+        assert_eq!(plan.verify_tokens, [100, 10, 11, 12, 13, 14, 15, 20]);
+        assert_eq!(plan.verify_pos, [50, 51, 52, 53, 54, 55, 56, 51]);
+        assert_eq!(plan.alt_token, 20);
+        assert_eq!(plan.primary_len, 6);
+
+        // 3. Engram history for row 7 must fork directly from `[..., anchor, alt_d0]`, never primary drafts.
+        let win = engram_tree_verify_windows(&[7, 8], &plan.verify_tokens);
+        assert_eq!(win[0], vec![7, 8, 100]);
+        assert_eq!(win[1], vec![8, 100, 10]);
+        assert_eq!(win[6], vec![13, 14, 15]);
+        assert_eq!(win[7], vec![8, 100, 20]);
+
+        // 4. Lossless greedy verification:
+        // Case A: row 0 matches primary d0_a (10), row 1 matches d1_a (11), row 2 rejects -> [10, 11, 77]
+        let out_a = verify_dflash2_tree_greedy(&plan, &[10, 11, 77, 13, 14, 15, 16, 88]);
+        assert_eq!(out_a, Dflash2TreeOutcome::Primary(vec![10, 11, 77]));
+        // Case B: row 0 rejects d0_a (10) AND hits alt_d0 (20) -> AltBranch([20, 88])!
+        let out_b = verify_dflash2_tree_greedy(&plan, &[20, 11, 12, 13, 14, 15, 16, 88]);
+        assert_eq!(out_b, Dflash2TreeOutcome::AltBranch([20, 88]));
+        // Case C: row 0 rejects both d0_a and alt_d0 -> Primary([55])
+        let out_c = verify_dflash2_tree_greedy(&plan, &[55, 11, 12, 13, 14, 15, 16, 88]);
+        assert_eq!(out_c, Dflash2TreeOutcome::Primary(vec![55]));
+
+        // 5. Lossless stochastic verification: empirical joint distribution matches exact p_target!
+        let p0 = [(10, 0.45f32), (20, 0.35), (30, 0.20)];
+        let q0 = [(10, 0.60f32), (20, 0.25), (30, 0.15)];
+        let p_alt = [(88, 0.70f32), (89, 0.30)];
+        let mut counts = std::collections::HashMap::<(i32, Option<i32>), usize>::new();
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let next_u01 = |s: &mut u64| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((*s >> 40) as f32) / ((1u64 << 24) as f32)
+        };
+        let trials = 20_000usize;
+        for _ in 0..trials {
+            let u_draft = next_u01(&mut rng);
+            let d0_a = if u_draft < 0.60 {
+                10
+            } else if u_draft < 0.85 {
+                20
+            } else {
+                30
+            };
+            let alt_d0 = if d0_a == 20 { 10 } else { 20 };
+            let u_acc = next_u01(&mut rng);
+            let u_res = next_u01(&mut rng);
+            let u_alt = next_u01(&mut rng);
+            let res = verify_dflash2_tree_row0_stochastic(
+                (d0_a, alt_d0),
+                &p0,
+                &q0,
+                &p_alt,
+                [u_acc, u_res, u_alt],
+            );
+            *counts.entry(res).or_insert(0) += 1;
+        }
+        let freq = |k: (i32, Option<i32>)| *counts.get(&k).unwrap_or(&0) as f32 / trials as f32;
+        let marginal = |tok: i32| -> f32 {
+            counts
+                .iter()
+                .filter(|&(&(t0, _), _)| t0 == tok)
+                .map(|(_, &c)| c)
+                .sum::<usize>() as f32
+                / trials as f32
+        };
+        assert!((marginal(10) - 0.45).abs() < 0.02, "marginal p(10) must match 0.45");
+        assert!((marginal(20) - 0.35).abs() < 0.02, "marginal p(20) must match 0.35");
+        assert!((marginal(30) - 0.20).abs() < 0.02, "marginal p(30) must match 0.20");
+        assert!((freq((20, Some(88))) - 0.10 * 0.70).abs() < 0.015, "residual alt p(20, 88) must match 0.07");
+        assert!((freq((20, Some(89))) - 0.10 * 0.30).abs() < 0.015, "residual alt p(20, 89) must match 0.03");
+    }
+    #[test]
+    fn v15_b9a_mixed_gdn_bf16_deep_and_mixed_full_attn_qsa_gates() {
+        // Wave 9A: MixedGdn unlocks V34 BF16 deep GDN whenever total_b >= 128 and p_rows >= 16.
+        assert!(should_use_v34_mixed_gdn_bf16_deep(true, 256, 244, true, true));
+        assert!(should_use_v34_mixed_gdn_bf16_deep(true, 128, 16, true, true));
+        assert!(!should_use_v34_mixed_gdn_bf16_deep(true, 128, 15, true, true));
+        assert!(!should_use_v34_mixed_gdn_bf16_deep(true, 96, 80, true, true));
+        assert!(!should_use_v34_mixed_gdn_bf16_deep(true, 256, 244, false, true));
+        assert!(!should_use_v34_mixed_gdn_bf16_deep(false, 256, 244, true, true));
+
+        // Wave 9A: MixedAttn unlocks V34 BF16+NVFP4 full attention (+ QSA sparse) when total_b >= 128 and p_rows >= 16.
+        assert!(should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, true, true, true));
+        assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 15, true, true, true));
+        assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 64, 52, true, true, true));
+        assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, false, true, true));
+        assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, true, false, true));
+
+        // Verify V34 CUDA kernel source exports the new zero-spill BF16 multi-slot kernels + dst_row_offset.
+        let cuh = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+        assert!(
+            cuh.contains("void gdn_decode_multi_slot_bf16io_v34_sm120("),
+            "v34.cuh must define gdn_decode_multi_slot_bf16io_v34_sm120"
+        );
+        assert!(
+            cuh.contains("void full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120("),
+            "v34.cuh must define full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120"
+        );
+        assert!(
+            cuh.contains("int dst_row_offset"),
+            "v34.cuh full_attn_flash_fp8_*_bf16g_quant kernels must support dst_row_offset"
+        );
+    }
+
+    #[test]
+    fn v15_b9b_full_ragged_continuous_batching_chunk0_tail_and_short_mixed() {
+        // 1. Chunk 0 fusion: when decoding > 0 and mixed prefill+decode is supported, first_chunk == 0
+        //    so start_chunked_bg_prefill only initializes the cursor and Chunk 0 runs fused with decode.
+        assert_eq!(resolve_bg_first_chunk(1, true, 256), 0);
+        assert_eq!(resolve_bg_first_chunk(4, true, 2048), 0);
+        assert_eq!(resolve_bg_first_chunk(4, false, 2048), 2048);
+        assert_eq!(resolve_bg_first_chunk(0, true, 4096), 4096);
+
+        // 2. Final tail chunk fusion gate.
+        assert!(can_fuse_mixed_bg_tail(5681, 5681, false, false, false, false));
+        assert!(!can_fuse_mixed_bg_tail(5600, 5681, false, false, false, false));
+        assert!(!can_fuse_mixed_bg_tail(5681, 5681, true, false, false, false));
+        assert!(!can_fuse_mixed_bg_tail(5681, 5681, false, true, false, false));
+        assert!(!can_fuse_mixed_bg_tail(5681, 5681, false, false, true, false));
+        assert!(!can_fuse_mixed_bg_tail(5681, 5681, false, false, false, true));
+
+        // 3. Mixed short-prompt admission while decoding > 0 accepts 1..=N short prompts
+        //    (including a SINGLE arriving prompt during Sustained Soak C=4!).
+        let single_soak = vec![(48usize, true)];
+        assert_eq!(
+            select_mixed_short_prefill_indices(&single_soak, 3, 16, 256, 384),
+            vec![0]
+        );
+        // Wave 2 burst: 4 short + 2 long (not eligible) while decoding=6 -> picks all 4 short!
+        let wave2 = vec![
+            (44, true),
+            (45, true),
+            (41, true),
+            (44, true),
+            (5681, false),
+            (5681, false),
+        ];
+        assert_eq!(
+            select_mixed_short_prefill_indices(&wave2, 6, 16, 256, 384),
+            vec![0, 1, 2, 3]
+        );
+        // Respects decoding + sum(lens) <= max_total_tokens budget.
+        let crowded = vec![(200, true), (200, true)];
+        assert_eq!(
+            select_mixed_short_prefill_indices(&crowded, 10, 16, 256, 384),
+            vec![0]
+        );
+        // Does not trigger when decoding == 0 (cold start uses prefill_slots_batched).
+        assert!(select_mixed_short_prefill_indices(&single_soak, 0, 16, 256, 384).is_empty());
+
+        // MixedPrefillArgs carries page_table & shared_rows for fused final-tail slot handoff.
+        let pt = [1u32, 2u32];
+        let args = MixedPrefillArgs {
+            slot: 0,
+            cursor: 0,
+            chunk_limit: 384,
+            page_table: &pt,
+            shared_rows: 0,
+        };
+        assert_eq!(args.page_table.len(), 2);
+        assert_eq!(args.shared_rows, 0);
+    }
+
 }

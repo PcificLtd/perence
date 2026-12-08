@@ -7,3 +7,5 @@
 *.ptx
 .DS_Store
 *.log
+web/PerenceUI/node_modules/
+web/PerenceUI/dist/

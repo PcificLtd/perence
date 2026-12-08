@@ -1,0 +1,484 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.emptyCard {
+  padding: 40px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.headerCard {
+  padding: 20px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.chipIdentity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chipTitle {
+  font-size: 24px;
+  line-height: 1.15;
+}
+
+.chipMeta {
+  color: var(--muted);
+  font-size: 13px;
+  font-family: var(--fontFamilyCode);
+}
+
+.vitalsRow {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.vitalTile {
+  padding: 10px 16px;
+  min-width: 112px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vitalLabel {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.vitalValue {
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.vitalSub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.toneOkText {
+  color: var(--ok);
+}
+
+.toneWarnText {
+  color: var(--warn);
+}
+
+.toneBadText {
+  color: var(--bad);
+}
+
+/* Silicon Architecture Schematic Card */
+.schematicCard {
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.sectionHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sectionTitle {
+  font-size: 17px;
+}
+
+.sectionSubtitle {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.diagramGrid {
+  display: grid;
+  grid-template-columns: 1.05fr 1.25fr;
+  gap: 18px;
+}
+
+@media (max-width: 1024px) {
+  .diagramGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.leftStack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.archBlock {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.blockHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.blockTitle {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.blockStat {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Stacked Memory Slab Bar */
+.slabBar {
+  height: 28px;
+  border-radius: var(--radius-small);
+  background: var(--surface-strong);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  display: flex;
+}
+
+.slabUsed {
+  height: 100%;
+  background: var(--ink);
+  transition: width 0.2s var(--ease);
+}
+
+.slabUsedWarn {
+  background: var(--warn);
+}
+
+.slabUsedBad {
+  background: var(--bad);
+}
+
+.slabCache {
+  height: 100%;
+  background: var(--line-strong);
+  transition: width 0.2s var(--ease);
+}
+
+.slabLegend {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.legendItem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.legendKey {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.swatch {
+  width: 12px;
+  height: 3px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.swatchUsed {
+  background: var(--ink);
+}
+
+.swatchCache {
+  background: var(--line-strong);
+}
+
+.swatchFree {
+  background: var(--bg-base);
+  border: 1px solid var(--line-strong);
+}
+
+.legendVal {
+  font-size: 13px;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* Bus & L2 bars */
+.meterTrack {
+  height: 14px;
+  border-radius: var(--radius-small);
+  background: var(--surface-strong);
+  border: 1px solid var(--line);
+  overflow: hidden;
+  display: flex;
+}
+
+.meterFill {
+  height: 100%;
+  background: var(--ink);
+  transition: width 0.2s var(--ease);
+}
+
+.meterFillOk {
+  background: var(--ok);
+}
+
+.meterFillWarn {
+  background: var(--warn);
+}
+
+.meterFillBad {
+  background: var(--bad);
+}
+
+.busRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--body);
+}
+
+/* Compute SM Grid */
+.smPanel {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.smGrid {
+  display: grid;
+  gap: 5px;
+}
+
+.smCell {
+  aspect-ratio: 1.45;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: var(--muted);
+  transition: background-color 0.2s var(--ease), border-color 0.2s var(--ease);
+}
+
+.smCellActive {
+  color: var(--text-on-accent);
+  border-color: transparent;
+}
+
+.smFooter {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.miniMetric {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.miniLabel {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.miniVal {
+  font-size: 14px;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+/* Lower Host & Interconnect Grid */
+.lowerGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 20px;
+}
+
+@media (max-width: 1024px) {
+  .lowerGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.cardBox {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.portList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.portRow {
+  padding: 10px 14px;
+  display: grid;
+  grid-template-columns: 1.1fr 0.9fr 1fr 0.7fr;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.portName {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.portStateOk {
+  color: var(--ok);
+}
+
+.portStateMuted {
+  color: var(--muted);
+}
+
+.cpuBars {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(22px, 1fr));
+  gap: 5px;
+  align-items: end;
+  height: 76px;
+  padding: 8px 10px;
+}
+
+.coreCol {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  justify-content: flex-end;
+}
+
+.coreTrack {
+  width: 100%;
+  flex: 1;
+  border-radius: 4px;
+  background: var(--surface-strong);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.coreFillP {
+  width: 100%;
+  background: var(--ink);
+  transition: height 0.2s var(--ease);
+}
+
+.coreFillE {
+  width: 100%;
+  background: var(--muted);
+  transition: height 0.2s var(--ease);
+}
+
+.coreIdx {
+  font-size: 9.5px;
+  color: var(--muted);
+}
+
+.diskStrip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  font-size: 12.5px;
+}
+
+/* Table */
+.tableWrap {
+  overflow-x: auto;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--muted);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.table tr:last-child td {
+  border-bottom: none;
+}
+
+.table th.numCell,
+.table td.numCell,
+.numCell {
+  text-align: right;
+}
+
+/* Engine Internals (SHM) */
+.shmGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 820px) {
+  .shmGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.layerBars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 60px;
+  padding: 8px 10px;
+}
+
+.layerBar {
+  flex: 1;
+  border-radius: 2px 2px 0 0;
+  background: var(--ink);
+  min-height: 3px;
+}
+
+.layerBarAttn {
+  background: var(--warn);
+}

@@ -225,9 +225,36 @@ fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
     assert!(v26.contains("#define V26_MOE_SMEM_ROW 64"));
     assert!(v26.contains("v26_swz64("));
 
-    // All 4 lm_head kernels use streaming L2 evict_first (without L2::256B overfetch) for weights.
+    // All 4 lm_head kernels use streaming L2 evict_first (without L2::256B overfetch) for weights:
+    // V27/V29 via cp.async, V30/V31 via direct 128-bit ld_cs_u4_sm120 / ld_l2_normal_u4_sm120 (Batch 5D, 2 CTAs/SM).
     assert!(v27.contains("v9p_cp_async_cg_16_zfill_evict_first("));
     assert!(v29.contains("v9p_cp_async_cg_16_zfill_evict_first("));
-    assert!(v30.contains("v9p_cp_async_cg_16_zfill_evict_first("));
-    assert!(v31.contains("v9p_cp_async_cg_16_zfill_evict_first("));
+    assert!(v30.contains("ld_cs_u4_sm120(") && v30.contains("ld_l2_normal_u4_sm120("));
+    assert!(v31.contains("ld_cs_u4_sm120(") && v31.contains("ld_l2_normal_u4_sm120("));
+}
+
+#[test]
+fn v34_gdn_verify_deferred_replay_uses_bf16_a_log_abi() {
+    let v34 = std::fs::read_to_string(kernels_dir().join("qwen4_sm120_v34.cuh")).unwrap();
+    let start = v34
+        .find("void gdn_verify_deferred_replay_v34_sm120(")
+        .expect("gdn_verify_deferred_replay_v34_sm120 must exist");
+    let body = &v34[start..];
+    let end = body[1..]
+        .find("\nextern \"C\" __global__")
+        .map(|i| i + 1)
+        .unwrap_or(body.len());
+    let kernel = &body[..end];
+    assert!(
+        kernel.contains("const __nv_bfloat16* __restrict__ a_log"),
+        "deferred GDN verify kernel must accept BF16 A_log weights"
+    );
+    assert!(
+        !kernel.contains("const float* __restrict__ a_log"),
+        "deferred GDN verify kernel must not read BF16 A_log as float*"
+    );
+    assert!(
+        kernel.contains("__bfloat162float(a_log[vh])"),
+        "deferred GDN verify kernel must convert BF16 A_log to float before exp"
+    );
 }

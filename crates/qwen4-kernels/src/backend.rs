@@ -359,6 +359,24 @@ impl ComputeBackend for CpuBackend {
 /// Platform-independent 2 MiB VMM chunk planner for [`ElasticVmmKvPool`]: tracks a fixed virtual
 /// address reservation (preserving permanent pointers for CUDA graphs) and decides which 2 MiB
 /// physical chunks must be mapped on demand or unmapped to reclaim idle memory.
+/// Minimum 2 MiB page granularity for CUDA VMM huge-page TLB backing on Blackwell / GB10.
+pub const VMM_2MIB_GRANULARITY: usize = 2 * 1024 * 1024;
+
+/// Rounds `bytes` up to a multiple of `granularity.max(VMM_2MIB_GRANULARITY)` for 2 MiB VMM
+/// allocations (`cuMemCreate` + `cuMemAddressReserve`). Returns `None` on overflow.
+pub fn vmm_2mib_align_bytes(bytes: usize, granularity: usize) -> Option<usize> {
+    let gran = granularity.max(VMM_2MIB_GRANULARITY);
+    let rounded = bytes.max(1).checked_add(gran - 1)? / gran;
+    rounded.checked_mul(gran)
+}
+
+/// Returns `true` when an allocation should use 2 MiB CUDA VMM backing to reduce GPU TLB pressure
+/// (requires driver VMM support and an allocation of at least 2 MiB so tiny control/flag buffers
+/// do not waste 2 MiB padding).
+pub fn should_use_2mib_vmm_backing(bytes: usize, vmm_supported: bool) -> bool {
+    vmm_supported && bytes >= VMM_2MIB_GRANULARITY
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElasticVmmChunkPlan {
     pub granularity: usize,
@@ -1724,6 +1742,7 @@ mod cuda_impl {
         context: CuContext,
         ptr: CuDevicePtr,
         bytes: usize,
+        vmm_backing: Option<VmmDeviceBuffer>,
     }
 
     // SAFETY: `DeviceBuffer` owns a unique GPU allocation freed once on drop.
@@ -1737,6 +1756,10 @@ mod cuda_impl {
 
         pub fn bytes(&self) -> usize {
             self.bytes
+        }
+
+        pub fn is_vmm_2mib(&self) -> bool {
+            self.vmm_backing.is_some()
         }
 
         pub fn copy_from_host(&mut self, src: &[u8]) -> Result<()> {
@@ -1812,6 +1835,10 @@ mod cuda_impl {
 
     impl Drop for DeviceBuffer {
         fn drop(&mut self) {
+            if self.vmm_backing.is_some() {
+                // Physical handles and VA reservation are released cleanly by `VmmDeviceBuffer::drop`.
+                return;
+            }
             if self.ptr != 0 {
                 // SAFETY: Best-effort bind context and free `self.ptr` allocated by `cuMemAlloc_v2`.
                 unsafe {
@@ -2659,6 +2686,7 @@ mod cuda_impl {
                     context: self.context,
                     ptr: 0,
                     bytes: 0,
+                    vmm_backing: None,
                 });
             }
             let mut ptr: CuDevicePtr = 0;
@@ -2671,7 +2699,27 @@ mod cuda_impl {
                 context: self.context,
                 ptr,
                 bytes,
+                vmm_backing: None,
             })
+        }
+
+        /// Allocates GPU device memory backed by 2 MiB CUDA VMM huge pages whenever VMM is
+        /// supported and `bytes >= 2 MiB` (dramatically reducing GPU TLB misses on large weights,
+        /// KV slabs, and scratch buffers), falling back cleanly to `cuMemAlloc_v2` otherwise.
+        pub fn alloc_device_bytes_vmm_or_raw(&self, bytes: usize) -> Result<DeviceBuffer> {
+            if super::should_use_2mib_vmm_backing(bytes, self.props.vmm_supported)
+                && let Ok(vmm) = self.alloc_vmm_device_bytes(bytes, false)
+            {
+                let ptr = vmm.device_ptr();
+                return Ok(DeviceBuffer {
+                    driver: Arc::clone(&self.driver),
+                    context: self.context,
+                    ptr,
+                    bytes,
+                    vmm_backing: Some(vmm),
+                });
+            }
+            self.alloc_device_bytes_raw(bytes)
         }
 
         /// `true` when this device and loaded CUDA driver support zero-copy `HOST_NUMA` VMM
@@ -2821,10 +2869,10 @@ mod cuda_impl {
         /// Allocates a zero-copy `HOST_NUMA` VMM buffer on UMA devices that support it (GB10),
         /// falling back cleanly to a zeroed `DeviceBuffer` on discrete GPUs.
         pub fn alloc_uma_or_device_bytes(&self, bytes: usize) -> Result<UmaDeviceOrVmmBuffer> {
-            if self.supports_host_numa_vmm() {
-                if let Ok(vmm) = self.alloc_host_numa_vmm(bytes) {
-                    return Ok(UmaDeviceOrVmmBuffer::HostNumaVmm(vmm));
-                }
+            if self.supports_host_numa_vmm()
+                && let Ok(vmm) = self.alloc_host_numa_vmm(bytes)
+            {
+                return Ok(UmaDeviceOrVmmBuffer::HostNumaVmm(vmm));
             }
             let dev = self.alloc_device_bytes(bytes)?;
             Ok(UmaDeviceOrVmmBuffer::Device(dev))
@@ -2885,11 +2933,8 @@ mod cuda_impl {
             check_cu("cuMemGetAllocationGranularity", unsafe {
                 gran_fn(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM)
             })?;
-            let gran = gran.max(2 * 1024 * 1024);
-            let mapped_bytes = bytes
-                .max(1)
-                .div_ceil(gran)
-                .checked_mul(gran)
+            let gran = gran.max(super::VMM_2MIB_GRANULARITY);
+            let mapped_bytes = super::vmm_2mib_align_bytes(bytes, gran)
                 .ok_or_else(|| KernelError::InvalidArgument("VMM device size overflow".into()))?;
 
             let mut handle: CuMemGenericAllocationHandle = 0;
@@ -3590,6 +3635,7 @@ mod cuda_impl {
                     context: self.context,
                     ptr: 0,
                     bytes: 0,
+                    vmm_backing: None,
                 });
             }
             let mut ptr: CuDevicePtr = 0;
@@ -3610,6 +3656,7 @@ mod cuda_impl {
                 context: self.context,
                 ptr,
                 bytes,
+                vmm_backing: None,
             })
         }
 
@@ -4402,5 +4449,21 @@ mod tests {
         assert!(!should_enable_green_context_overlap(true, 48, false, true));
         // Only enabled when explicitly opted in, spinlock removed, and compute+BW (not BW+BW).
         assert!(should_enable_green_context_overlap(true, 48, false, false));
+    }
+
+    #[test]
+    fn v15_b7_vmm_2mib_alignment_granularity_and_fallback_policy() {
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        assert_eq!(vmm_2mib_align_bytes(0, TWO_MIB), Some(TWO_MIB));
+        assert_eq!(vmm_2mib_align_bytes(1, TWO_MIB), Some(TWO_MIB));
+        assert_eq!(vmm_2mib_align_bytes(TWO_MIB, TWO_MIB), Some(TWO_MIB));
+        assert_eq!(vmm_2mib_align_bytes(TWO_MIB + 1, TWO_MIB), Some(2 * TWO_MIB));
+        assert_eq!(vmm_2mib_align_bytes(3 * 1024 * 1024, 4 * 1024 * 1024), Some(4 * 1024 * 1024));
+        assert_eq!(vmm_2mib_align_bytes(usize::MAX, TWO_MIB), None);
+
+        assert!(!should_use_2mib_vmm_backing(TWO_MIB, false));
+        assert!(!should_use_2mib_vmm_backing(TWO_MIB - 1, true));
+        assert!(should_use_2mib_vmm_backing(TWO_MIB, true));
+        assert!(should_use_2mib_vmm_backing(21 * 1024 * 1024 * 1024, true));
     }
 }

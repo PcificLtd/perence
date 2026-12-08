@@ -62,11 +62,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
     const float dts = down_ts[e];
     pdl_launch_dependents();
 
-    // Bank-conflict-free shared-memory tile for up to 8 entries of `mid_in_bf[ent][0..511]`.
-    // Layout `[k][j * 16 + hl]` maps `hl = 0..15` onto contiguous 16B chunks (zero conflicts).
-    __shared__ __align__(16) uint4 s_mid[8][64];
-    __shared__ int32_t s_ent[8];
-    __shared__ float s_wscale[8];
+    // Bank-conflict-free shared-memory tile for up to 4 entries of `mid_in_bf[ent][0..511]`.
+    // Shrinking s_mid[8][64] -> s_mid[4][64] drops SMEM 25,664 -> ~21,536 B (< 25,344 B cliff),
+    // unlocking 4 CTAs/SM (192 CTAs/wave on 48-SM GB10) with single-pass loading (m_r = 0..3).
+    __shared__ __align__(16) uint4 s_mid[4][64];
+    __shared__ int32_t s_ent[4];
+    __shared__ float s_wscale[4];
 
     const int m_r = tid >> 6; // 0..3
     const int m_c = tid & 63; // 0..63 (each uint4 = 8 BF16)
@@ -74,17 +75,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
     const int m_hl = m_c >> 2;
     const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1)); // zero-conflict XOR swizzle
 
-    for (int base = beg; base < end; base += 8) {
-        const int chunk_n = min(8, end - base);
+    for (int base = beg; base < end; base += 4) {
+        const int chunk_n = min(4, end - base);
         if (tid < chunk_n) {
             const int ent = group_entries[base + tid];
             s_ent[tid] = ent;
             s_wscale[tid] = topk_weights[ent] * dts;
         }
-        #pragma unroll 2
-        for (int k = m_r; k < chunk_n; k += 4) {
-            const int ent = group_entries[base + k];
-            s_mid[k][sm_idx] = reinterpret_cast<const uint4*>(mid_in_bf + (size_t)ent * 512)[m_c];
+        if (m_r < chunk_n) {
+            const int ent = group_entries[base + m_r];
+            s_mid[m_r][sm_idx] = reinterpret_cast<const uint4*>(mid_in_bf + (size_t)ent * 512)[m_c];
         }
         __syncthreads();
 

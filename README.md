@@ -41,7 +41,16 @@ More build options, server flags and supported hardware: [docs/BUILDING.md](docs
 
 ## Benchmarks
 
-Perence V12 vs Basalt v0.7.1 on two matched DGX Sparks: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for where each engine is ahead.
+Perence V15 vs Basalt v0.7.1 back-to-back on the same DGX Spark GB10: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full 9-section head-to-head scoreboard, charts, and where each engine is ahead.
+
+## PerenceUI (live silicon dashboard)
+
+`PerenceUI` (`web/PerenceUI` + `crates/perence-probe` + `crates/perence-hub`) is a lightweight, hardware-agnostic live telemetry UI that runs the hub on your workstation and deploys a minimal read-only probe (`0 MiB` GPU memory, `< 0.15%` CPU) to target GPU nodes over SSH:
+
+```bash
+# Optional: set PERENCE_SPARK_HOST (and PERENCE_SPARK_USER / PERENCE_SSH_KEY) to auto-connect a remote GPU node
+./scripts/start-perence-ui.sh
+```
 
 ## Docs
 

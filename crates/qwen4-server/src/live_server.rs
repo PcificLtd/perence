@@ -1355,6 +1355,50 @@ mod protocol {
         }
     }
 
+    /// Clamps an effort-default thinking budget for strict JSON Schema requests under small
+    /// `max_tokens` caps (when no explicit `thinking_budget` body/header override was passed),
+    /// reserving at least `62.5%` of `max_tokens` for the JSON payload so the model closes
+    /// `</think>` in time to produce a complete, schema-valid JSON document instead of truncating
+    /// with `finish_reason="length"`.
+    pub fn clamp_default_thinking_budget_for_json_schema(
+        budget: Option<ThinkingBudget>,
+        max_tokens: usize,
+        has_json_schema: bool,
+        has_explicit_budget_override: bool,
+    ) -> Option<ThinkingBudget> {
+        if !has_json_schema || has_explicit_budget_override {
+            return budget;
+        }
+        let b = budget?;
+        if max_tokens < 128 {
+            return Some(b);
+        }
+        let max_think_hard = (max_tokens * 3 / 8).max(32);
+        if b.hard_tokens <= max_think_hard {
+            return Some(b);
+        }
+        ThinkingBudget::from_hard_cap(max_think_hard)
+    }
+
+    /// Clamps an effort-default thinking budget for structured outputs (strict JSON Schema OR tool
+    /// calling) under small `max_tokens` caps when no explicit `thinking_budget` override was
+    /// passed, reserving at least `62.5%` of `max_tokens` so `</think>` closes in time for the
+    /// complete JSON payload or `<tool_call>` block.
+    pub fn clamp_default_thinking_budget_for_structured_output(
+        budget: Option<ThinkingBudget>,
+        max_tokens: usize,
+        has_json_schema: bool,
+        has_tools: bool,
+        has_explicit_budget_override: bool,
+    ) -> Option<ThinkingBudget> {
+        clamp_default_thinking_budget_for_json_schema(
+            budget,
+            max_tokens,
+            has_json_schema || has_tools,
+            has_explicit_budget_override,
+        )
+    }
+
     /// A cached image's `(grid_t, grid_h, grid_w)` patch grid.
     pub type VisionGrid = (usize, usize, usize);
 
@@ -3681,16 +3725,35 @@ mod server_impl {
                 GpuJob::Generate(first) if concurrent_enabled => {
                     let mut initial = Vec::with_capacity(max_concurrent_slots);
                     initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *first));
-                    while initial.len() < max_concurrent_slots {
-                        let maybe_more = worker_queue.borrow_mut().1.pop_batch_admission(
-                            gpu_job_cancelled,
-                            is_control_job,
-                            is_drain_control_job,
-                        );
-                        let Some(GpuJob::Generate(more)) = maybe_more else {
-                            break;
-                        };
-                        initial.push(into_concurrent_job(take_job_id(&mut next_job_id), *more));
+                    let drain_initial = |initial: &mut Vec<ConcurrentJob>, next_job_id: &mut u64| {
+                        let mut q = worker_queue.borrow_mut();
+                        let (ref mut rx, ref mut queued) = *q;
+                        drain_ready_jobs(rx, queued);
+                        while initial.len() < max_concurrent_slots {
+                            let maybe_more = queued.pop_batch_admission(
+                                gpu_job_cancelled,
+                                is_control_job,
+                                is_drain_control_job,
+                            );
+                            let Some(GpuJob::Generate(more)) = maybe_more else {
+                                break;
+                            };
+                            initial.push(into_concurrent_job(take_job_id(next_job_id), *more));
+                        }
+                    };
+                    drain_initial(&mut initial, &mut next_job_id);
+                    // Micro-coalesce concurrent structured JSON schema arrivals (up to 2 ms) so
+                    // C=8 JSON bursts batch all 8 prompts in one pass instead of a 1+7 split.
+                    if initial.len() == 1 && initial[0].input.json_schema.is_some() {
+                        for _ in 0..8 {
+                            std::thread::sleep(Duration::from_micros(250));
+                            drain_initial(&mut initial, &mut next_job_id);
+                            if initial.len() >= 2 {
+                                std::thread::sleep(Duration::from_micros(1000));
+                                drain_initial(&mut initial, &mut next_job_id);
+                                break;
+                            }
+                        }
                     }
                     engine.run_concurrent_batch_with_control(
                         initial,
@@ -4588,8 +4651,13 @@ mod server_impl {
             }
         };
 
-        let resolved_thinking_budget =
-            resolve_thinking_budget(effective_effort, req.thinking_budget, header_thinking_budget);
+        let resolved_thinking_budget = super::protocol::clamp_default_thinking_budget_for_structured_output(
+            resolve_thinking_budget(effective_effort, req.thinking_budget, header_thinking_budget),
+            gen_input.max_tokens,
+            gen_input.json_schema.is_some(),
+            tools_json.is_some(),
+            req.thinking_budget.is_some() || header_thinking_budget.is_some(),
+        );
         let req_num = state.next_req_id.fetch_add(1, Ordering::Relaxed);
         let completion_id = format!("chatcmpl-{req_num}");
         let created = unix_timestamp();
@@ -8965,6 +9033,40 @@ mod tests {
     }
 
     #[test]
+    fn v14_u4_json_schema_clamps_default_thinking_budget_under_small_max_tokens() {
+        use super::protocol::clamp_default_thinking_budget_for_json_schema;
+        use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
+
+        let low = ReasoningEffort::Low.default_thinking_budget();
+        // Strict JSON + small max_tokens=384 without explicit override reserves >=62.5% (240 tok) for JSON.
+        assert_eq!(
+            clamp_default_thinking_budget_for_json_schema(low, 384, true, false),
+            ThinkingBudget::from_hard_cap(144)
+        );
+        // Non-JSON requests keep the full effort default untouched.
+        assert_eq!(
+            clamp_default_thinking_budget_for_json_schema(low, 384, false, false),
+            low
+        );
+        // Explicit user thinking_budget override is never clamped.
+        let explicit = ThinkingBudget::from_hard_cap(300);
+        assert_eq!(
+            clamp_default_thinking_budget_for_json_schema(explicit, 384, true, true),
+            explicit
+        );
+        // Large max_tokens (e.g. 4096) does not shrink Low default (1024 <= 1536).
+        assert_eq!(
+            clamp_default_thinking_budget_for_json_schema(low, 4096, true, false),
+            low
+        );
+        // Unbounded (None) remains None.
+        assert_eq!(
+            clamp_default_thinking_budget_for_json_schema(None, 384, true, false),
+            None
+        );
+    }
+
+    #[test]
     fn w7_resolve_thinking_budget_body_over_header_over_effort_default() {
         use super::protocol::{parse_thinking_budget_header, resolve_thinking_budget};
         use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
@@ -9752,6 +9854,30 @@ mod tests {
             fence.admits("__generic__", "__generic_turns__", adm.run_generation),
             "generic request must receive a live fence generation >= floor so L2 saves never hit SkippedDeletedRun (got {:?})",
             adm.run_generation
+        );
+    }
+
+    #[test]
+    fn v15_b7_tool_calls_clamp_default_thinking_budget_under_small_max_tokens() {
+        use super::protocol::clamp_default_thinking_budget_for_structured_output;
+        use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
+
+        let low = ReasoningEffort::Low.default_thinking_budget();
+        // Tool calls under max_tokens=256 reserve >=62.5% (160 tok) for <tool_call> JSON.
+        assert_eq!(
+            clamp_default_thinking_budget_for_structured_output(low, 256, false, true, false),
+            ThinkingBudget::from_hard_cap(96)
+        );
+        // Plain non-tool, non-JSON requests keep full effort default.
+        assert_eq!(
+            clamp_default_thinking_budget_for_structured_output(low, 256, false, false, false),
+            low
+        );
+        // Explicit thinking_budget override is never clamped.
+        let explicit = ThinkingBudget::from_hard_cap(200);
+        assert_eq!(
+            clamp_default_thinking_budget_for_structured_output(explicit, 256, false, true, true),
+            explicit
         );
     }
 }

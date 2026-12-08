@@ -381,7 +381,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v2
         if (tid < V27_LM_BM) {
             cp_async_8_zfill_v26(&s_sa[stage][tid][0], act_scales + (size_t)sa_row * 128 + kt * 8, sa_bytes);
         }
-        const uint64_t w_policy = v9p_make_evict_first_policy();
+        // Keep 286 MiB vocab shared in L2 across sibling M-slabs whenever gridDim.y > 1.
+        const uint64_t w_policy = (gridDim.y > 1u)
+            ? createpolicy_l2_evict_normal_sm120()
+            : v9p_make_evict_first_policy();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int idx = tid + pass * 128;

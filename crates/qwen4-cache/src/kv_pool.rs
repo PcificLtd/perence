@@ -327,36 +327,36 @@ mod tests {
         let bf16_cfg = Qwen4Config::qwen4_35b_a3b();
         let bf16_pool = KvPagePool::from_qwen4_config(&bf16_cfg).unwrap();
 
-        // 300,000 tokens / 64 tokens per page = 4,688 pages (ceil)
-        assert_eq!(bf16_pool.total_pages(), 4_688);
-        assert_eq!(bf16_pool.page_size(), 64);
+        // 300,000 tokens / 16 tokens per page = 18,750 pages
+        assert_eq!(bf16_pool.total_pages(), 18_750);
+        assert_eq!(bf16_pool.page_size(), 16);
         assert_eq!(bf16_pool.kv_dtype(), KvCacheDType::BF16);
         assert_eq!(
             bf16_pool.full_attention_layers(),
             &[3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
         );
-        // 2 (K+V) * 2 kv_heads * 256 head_dim * 2 bytes * 64 tokens = 131,072 bytes/page/layer
-        assert_eq!(bf16_pool.config().bytes_per_page_per_layer(), 131_072);
-        // Across 10 full-attention layers = 1,310,720 bytes/page
-        assert_eq!(bf16_pool.config().bytes_per_page_total(), 1_310_720);
-        // 4,688 * 1,310,720 = 6,144,655,360 bytes (~5.72 GiB)
-        assert_eq!(bf16_pool.total_memory_bytes(), 6_144_655_360);
-        assert_eq!(bf16_pool.free_memory_bytes(), 6_144_655_360);
+        // 2 (K+V) * 2 kv_heads * 256 head_dim * 2 bytes * 16 tokens = 32,768 bytes/page/layer
+        assert_eq!(bf16_pool.config().bytes_per_page_per_layer(), 32_768);
+        // Across 10 full-attention layers = 327,680 bytes/page
+        assert_eq!(bf16_pool.config().bytes_per_page_total(), 327_680);
+        // 18,750 * 327,680 = 6,144,000,000 bytes (~5.72 GiB)
+        assert_eq!(bf16_pool.total_memory_bytes(), 6_144_000_000);
+        assert_eq!(bf16_pool.free_memory_bytes(), 6_144_000_000);
         assert_eq!(bf16_pool.used_memory_bytes(), 0);
 
         // FP8 opt-in is exactly half the BF16 KV budget
         let mut fp8_cfg = Qwen4Config::qwen4_35b_a3b();
         fp8_cfg.kv_cache_dtype = KvCacheDType::FP8E4M3;
         let fp8_pool = KvPagePool::from_qwen4_config(&fp8_cfg).unwrap();
-        assert_eq!(fp8_pool.total_pages(), 4_688);
-        assert_eq!(fp8_pool.config().bytes_per_page_per_layer(), 65_536);
-        assert_eq!(fp8_pool.total_memory_bytes(), 3_072_327_680);
+        assert_eq!(fp8_pool.total_pages(), 18_750);
+        assert_eq!(fp8_pool.config().bytes_per_page_per_layer(), 16_384);
+        assert_eq!(fp8_pool.total_memory_bytes(), 3_072_000_000);
     }
 
     #[test]
     fn allocation_refcount_sharing_and_oom_rejection() {
         let mut cfg = Qwen4Config::qwen4_35b_a3b();
-        cfg.max_context_tokens = 256; // 4 pages of 64 tokens
+        cfg.max_context_tokens = 64; // 4 pages of 16 tokens
         let mut pool = KvPagePool::from_qwen4_config(&cfg).unwrap();
         assert_eq!(pool.total_pages(), 4);
 

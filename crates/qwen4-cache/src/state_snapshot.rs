@@ -84,10 +84,22 @@ pub struct StateSnapshotHeader {
     pub ple_conv_bytes: SectionSpan,
     pub prompt_tokens_bytes: SectionSpan,
     pub payload_checksum_fnv1a64: u64,
+    /// Optional hardware-accelerated parallel CRC32C checksum over the payload bytes. When
+    /// present, [`FrozenToolState::load_from_file`] verifies it across the P-core pool instead of
+    /// running serial single-core FNV-1a; `None` falls back to `payload_checksum_fnv1a64`.
+    #[serde(default)]
+    pub payload_checksum_crc32c: Option<u32>,
     /// Fingerprint of the weights + kernels that produced this state. `0` means unfingerprinted
     /// (legacy files written before this field existed), and is omitted from the JSON header.
     #[serde(default)]
     pub weights_fingerprint: u64,
+    /// Optional compact BF16 QSA indexer pooled K cache (`[num_full_layers, blocks, 128]` BF16,
+    /// 640 B/tok) so restoring a snapshot preserves sparse attention without dense O(N^2) fallback.
+    #[serde(default)]
+    pub qsa_pooled_k_bytes: SectionSpan,
+    /// Valid token prefix length covered by `qsa_pooled_k_bytes` (0 when absent).
+    #[serde(default)]
+    pub qsa_valid_len: usize,
 }
 
 impl StateSnapshotHeader {
@@ -95,6 +107,18 @@ impl StateSnapshotHeader {
     /// fingerprint of `0` means "not fingerprinted" and is accepted, so legacy files keep loading.
     pub fn validate_fingerprint(&self, expected: u64) -> Result<(), StateSnapshotError> {
         if self.weights_fingerprint == 0 || expected == 0 || self.weights_fingerprint == expected {
+            return Ok(());
+        }
+        Err(StateSnapshotError::FingerprintMismatch {
+            stored: self.weights_fingerprint,
+            expected,
+        })
+    }
+
+    /// Strict fingerprint check for live serving: when `expected != 0`, rejects unfingerprinted
+    /// (`0`) snapshots as well as mismatched fingerprints so stale `.q4state` files cannot load.
+    pub fn validate_fingerprint_strict(&self, expected: u64) -> Result<(), StateSnapshotError> {
+        if expected == 0 || self.weights_fingerprint == expected {
             return Ok(());
         }
         Err(StateSnapshotError::FingerprintMismatch {
@@ -164,6 +188,9 @@ impl StateSnapshotHeader {
             self.payload_checksum_fnv1a64,
             false,
         );
+        if let Some(crc) = self.payload_checksum_crc32c {
+            push_kv_u64(&mut out, "payload_checksum_crc32c", u64::from(crc), false);
+        }
         if self.weights_fingerprint != 0 {
             push_kv_u64(
                 &mut out,
@@ -171,6 +198,12 @@ impl StateSnapshotHeader {
                 self.weights_fingerprint,
                 false,
             );
+        }
+        if self.qsa_pooled_k_bytes.len > 0 {
+            push_kv_span(&mut out, "qsa_pooled_k_bytes", self.qsa_pooled_k_bytes);
+        }
+        if self.qsa_valid_len > 0 {
+            push_kv_u64(&mut out, "qsa_valid_len", self.qsa_valid_len as u64, false);
         }
         out.push('}');
         out
@@ -187,7 +220,7 @@ impl StateSnapshotHeader {
         Ok(header)
     }
 
-    fn all_spans(&self) -> [(&'static str, SectionSpan); 9] {
+    fn all_spans(&self) -> [(&'static str, SectionSpan); 10] {
         [
             ("full_k_bytes", self.full_k_bytes),
             ("full_v_bytes", self.full_v_bytes),
@@ -198,6 +231,7 @@ impl StateSnapshotHeader {
             ("conv_bytes", self.conv_bytes),
             ("ple_conv_bytes", self.ple_conv_bytes),
             ("prompt_tokens_bytes", self.prompt_tokens_bytes),
+            ("qsa_pooled_k_bytes", self.qsa_pooled_k_bytes),
         ]
     }
 }
@@ -210,6 +244,186 @@ pub fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(FNV1A64_PRIME);
     }
     hash
+}
+
+/// Reflected Castagnoli CRC32C polynomial (`0x82F6_3B78`).
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+/// Software Castagnoli CRC32C over `bytes` starting from an uninverted `init_crc` (pass `0` for
+/// a fresh checksum).
+pub fn crc32c_sw(init_crc: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !init_crc;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (CRC32C_POLY & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_aarch64_hw(init_crc: u32, bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+    let mut crc = !init_crc;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        crc = __crc32cd(crc, v);
+    }
+    let mut rem = chunks.remainder();
+    if rem.len() >= 4 {
+        let v = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        crc = __crc32cw(crc, v);
+        rem = &rem[4..];
+    }
+    if rem.len() >= 2 {
+        let v = u16::from_le_bytes([rem[0], rem[1]]);
+        crc = __crc32ch(crc, v);
+        rem = &rem[2..];
+    }
+    if let Some(&b) = rem.first() {
+        crc = __crc32cb(crc, b);
+    }
+    !crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_x86_hw(init_crc: u32, bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u32, _mm_crc32_u64};
+    let mut crc = u64::from(!init_crc);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        crc = _mm_crc32_u64(crc, v);
+    }
+    let mut crc32 = crc as u32;
+    let mut rem = chunks.remainder();
+    if rem.len() >= 4 {
+        let v = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+        crc32 = _mm_crc32_u32(crc32, v);
+        rem = &rem[4..];
+    }
+    for &b in rem {
+        crc32 = _mm_crc32_u8(crc32, b);
+    }
+    !crc32
+}
+
+/// Hardware-accelerated Castagnoli CRC32C (`__crc32cd` on ARMv8/Grace, `_mm_crc32_u64` on
+/// x86_64 SSE4.2, exact software fallback elsewhere).
+pub fn crc32c_hw(init_crc: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: Runtime feature check confirmed ARMv8 CRC32 instructions are available.
+            return unsafe { crc32c_aarch64_hw(init_crc, bytes) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: Runtime feature check confirmed SSE4.2 CRC32 instructions are available.
+            return unsafe { crc32c_x86_hw(init_crc, bytes) };
+        }
+    }
+    crc32c_sw(init_crc, bytes)
+}
+
+fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+    for n in 0..32 {
+        square[n] = gf2_matrix_times(mat, mat[n]);
+    }
+}
+
+/// Combines two Castagnoli CRC32C checksums `crc1 = crc32c(A)` and `crc2 = crc32c(B)` where
+/// `len2 = B.len()`, returning `crc32c(A || B)` in O(log(len2)) GF(2) matrix squarings.
+pub fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = CRC32C_POLY;
+    let mut row = 1u32;
+    for item in odd.iter_mut().skip(1) {
+        *item = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
+/// Minimum payload size (1 MiB) before splitting CRC32C across the P-core worker pool.
+const PARALLEL_CRC32C_MIN_BYTES: usize = 1024 * 1024;
+
+/// Computes exact hardware-accelerated CRC32C over `bytes`, parallelized across the dedicated
+/// P-core pool for payloads `>= 1 MiB` using GF(2) [`crc32c_combine`].
+pub fn crc32c_parallel(bytes: &[u8]) -> u32 {
+    if bytes.len() < PARALLEL_CRC32C_MIN_BYTES {
+        return crc32c_hw(0, bytes);
+    }
+    let pool = qwen4_core::thread_affinity::p_core_pool();
+    let chunks = pool
+        .worker_count()
+        .clamp(1, 8)
+        .min(bytes.len() / (256 * 1024))
+        .max(1);
+    if chunks <= 1 {
+        return crc32c_hw(0, bytes);
+    }
+    let chunk_size = bytes.len().div_ceil(chunks);
+    let slices: Vec<&[u8]> = bytes.chunks(chunk_size).collect();
+    let partials: Vec<std::sync::atomic::AtomicU32> = slices
+        .iter()
+        .map(|_| std::sync::atomic::AtomicU32::new(0))
+        .collect();
+    pool.parallel_for(slices.len(), |idx| {
+        let crc = crc32c_hw(0, slices[idx]);
+        partials[idx].store(crc, std::sync::atomic::Ordering::Relaxed);
+    });
+    let mut combined = partials[0].load(std::sync::atomic::Ordering::Relaxed);
+    for idx in 1..slices.len() {
+        let next = partials[idx].load(std::sync::atomic::Ordering::Relaxed);
+        combined = crc32c_combine(combined, next, slices[idx].len());
+    }
+    combined
 }
 
 /// Exact FNV-1a 64-bit hash over frozen system prompt token IDs (little-endian `i32` bytes).
@@ -345,6 +559,7 @@ impl FrozenToolState {
         let prompt_tokens_bytes = append_aligned_section(&mut payload, &prompt_raw);
 
         let prompt_hash_fnv1a64 = fnv1a64_tokens(input.prompt_tokens);
+        let payload_checksum_crc32c = Some(crc32c_parallel(&payload));
         let payload_checksum_fnv1a64 = fnv1a64_bytes(&payload);
 
         let header = StateSnapshotHeader {
@@ -369,7 +584,10 @@ impl FrozenToolState {
             ple_conv_bytes,
             prompt_tokens_bytes,
             payload_checksum_fnv1a64,
+            payload_checksum_crc32c,
             weights_fingerprint: 0,
+            qsa_pooled_k_bytes: SectionSpan::default(),
+            qsa_valid_len: 0,
         };
 
         let header_json_len = header.to_json().len();
@@ -411,6 +629,39 @@ impl FrozenToolState {
     pub fn with_weights_fingerprint(mut self, fingerprint: u64) -> Self {
         self.header.weights_fingerprint = fingerprint;
         self
+    }
+
+    /// Appends a compact BF16 QSA indexer pooled-K cache section (`[num_full_layers, blocks, 128]`)
+    /// at 256-byte alignment and updates `qsa_valid_len` and `payload_checksum_fnv1a64`.
+    pub fn with_qsa_pooled_k(
+        mut self,
+        qsa_pooled_k: &[u8],
+        qsa_valid_len: usize,
+    ) -> Result<Self, StateSnapshotError> {
+        if qsa_pooled_k.is_empty() || qsa_valid_len == 0 {
+            return Ok(self);
+        }
+        let span = append_aligned_section(&mut self.payload, qsa_pooled_k);
+        self.header.qsa_pooled_k_bytes = span;
+        self.header.qsa_valid_len = qsa_valid_len;
+        self.header.payload_checksum_crc32c = Some(crc32c_parallel(&self.payload));
+        self.header.payload_checksum_fnv1a64 = fnv1a64_bytes(&self.payload);
+        let total_header = HEADER_PREFIX_BYTES + self.header.to_json().len();
+        if total_header > HEADER_BOUNDARY_BYTES {
+            return Err(StateSnapshotError::HeaderTooLarge {
+                actual: total_header,
+                limit: HEADER_BOUNDARY_BYTES,
+            });
+        }
+        Ok(self)
+    }
+
+    pub fn qsa_pooled_k(&self) -> &[u8] {
+        self.section(self.header.qsa_pooled_k_bytes)
+    }
+
+    pub fn qsa_valid_len(&self) -> usize {
+        self.header.qsa_valid_len
     }
 
     pub fn header(&self) -> &StateSnapshotHeader {
@@ -614,13 +865,24 @@ impl FrozenToolState {
         })?;
 
         if verify_checksum {
-            let computed = fnv1a64_bytes(&payload);
-            if computed != header.payload_checksum_fnv1a64 {
-                return Err(StateSnapshotError::ChecksumMismatch {
-                    path: path.to_path_buf(),
-                    stored: header.payload_checksum_fnv1a64,
-                    computed,
-                });
+            if let Some(expected_crc) = header.payload_checksum_crc32c {
+                let computed = crc32c_parallel(&payload);
+                if computed != expected_crc {
+                    return Err(StateSnapshotError::ChecksumMismatch {
+                        path: path.to_path_buf(),
+                        stored: u64::from(expected_crc),
+                        computed: u64::from(computed),
+                    });
+                }
+            } else {
+                let computed = fnv1a64_bytes(&payload);
+                if computed != header.payload_checksum_fnv1a64 {
+                    return Err(StateSnapshotError::ChecksumMismatch {
+                        path: path.to_path_buf(),
+                        stored: header.payload_checksum_fnv1a64,
+                        computed,
+                    });
+                }
             }
         }
 
@@ -1610,7 +1872,10 @@ impl<'a> JsonParser<'a> {
         let mut ple_conv_bytes = None;
         let mut prompt_tokens_bytes = None;
         let mut payload_checksum_fnv1a64 = None;
+        let mut payload_checksum_crc32c = None;
         let mut weights_fingerprint = None;
+        let mut qsa_pooled_k_bytes = None;
+        let mut qsa_valid_len = None;
 
         self.skip_ws();
         if self.peek() != Some(b'}') {
@@ -1653,7 +1918,15 @@ impl<'a> JsonParser<'a> {
                     "payload_checksum_fnv1a64" => {
                         payload_checksum_fnv1a64 = Some(self.parse_u64()?)
                     }
+                    "payload_checksum_crc32c" => {
+                        let v = self.parse_u64()?;
+                        let crc = u32::try_from(v)
+                            .map_err(|_| format!("payload_checksum_crc32c {v} overflows u32"))?;
+                        payload_checksum_crc32c = Some(crc);
+                    }
                     "weights_fingerprint" => weights_fingerprint = Some(self.parse_u64()?),
+                    "qsa_pooled_k_bytes" => qsa_pooled_k_bytes = Some(self.parse_span()?),
+                    "qsa_valid_len" => qsa_valid_len = Some(self.parse_usize()?),
                     other => return Err(format!("unknown header field '{other}'")),
                 }
 
@@ -1697,7 +1970,10 @@ impl<'a> JsonParser<'a> {
                 .ok_or_else(|| "missing field 'prompt_tokens_bytes'".to_string())?,
             payload_checksum_fnv1a64: payload_checksum_fnv1a64
                 .ok_or_else(|| "missing field 'payload_checksum_fnv1a64'".to_string())?,
+            payload_checksum_crc32c,
             weights_fingerprint: weights_fingerprint.unwrap_or_default(),
+            qsa_pooled_k_bytes: qsa_pooled_k_bytes.unwrap_or_default(),
+            qsa_valid_len: qsa_valid_len.unwrap_or_default(),
         })
     }
 }
@@ -2189,6 +2465,40 @@ mod tests {
         let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
         assert!(loaded.header().validate_fingerprint(fingerprint_b).is_err());
         assert!(loaded.header().validate_fingerprint(fingerprint_a).is_ok());
+
+        // Strict validation rejects unfingerprinted (0) snapshots when engine has a fingerprint.
+        let unfingerprinted = make_sample_state("planner", "2.0.0", 12, 4000);
+        assert!(
+            unfingerprinted
+                .header()
+                .validate_fingerprint_strict(fingerprint_a)
+                .is_err()
+        );
+        assert!(
+            loaded
+                .header()
+                .validate_fingerprint_strict(fingerprint_a)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn qsa_pooled_k_roundtrips_through_disk_and_bytes_with_checksum() {
+        let dir = TempDir::new("qsa_pooled_k");
+        let path = dir.path().join("qsa_test.q4state");
+        let qsa_bytes: Vec<u8> = (0..2560usize).map(|i| (i * 13 + 7) as u8).collect();
+        let built = make_sample_state("planner", "2.0.0", 16, 5000)
+            .with_weights_fingerprint(0xCAFE_BABE)
+            .with_qsa_pooled_k(&qsa_bytes, 16)
+            .unwrap();
+        assert_eq!(built.qsa_valid_len(), 16);
+        assert_eq!(built.qsa_pooled_k(), qsa_bytes.as_slice());
+
+        built.save_atomic(&path).unwrap();
+        let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
+        assert_eq!(loaded.qsa_valid_len(), 16);
+        assert_eq!(loaded.qsa_pooled_k(), qsa_bytes.as_slice());
+        assert_eq!(loaded.header().weights_fingerprint, 0xCAFE_BABE);
     }
 
     #[test]
@@ -2234,5 +2544,38 @@ mod tests {
         assert!(protected.zeroizes_on_drop());
         assert!(protected.clone().zeroizes_on_drop(), "clones of blind data also wipe");
         assert_eq!(protected, plain, "equality compares contents only");
+    }
+
+    #[test]
+    fn hw_and_parallel_crc32c_match_castagnoli_vector_and_verify_q4state() {
+        // Standard RFC 3720 Castagnoli CRC32C check value for "123456789".
+        assert_eq!(crc32c_sw(0, b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_hw(0, b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_parallel(b"123456789"), 0xE306_9283);
+
+        // Multi-megabyte payload exercises parallel P-core CRC32C + GF(2) combine.
+        let mut big = vec![0u8; 3 * 1024 * 1024 + 137];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31)) ^ (i >> 7)) as u8;
+        }
+        let sw = crc32c_sw(0, &big);
+        let hw = crc32c_hw(0, &big);
+        let par = crc32c_parallel(&big);
+        assert_eq!(hw, sw, "HW CRC32C must match SW Castagnoli");
+        assert_eq!(par, sw, "Parallel CRC32C combine must match SW Castagnoli");
+
+        // Verify split combine across odd boundaries.
+        let a = &big[..1_000_003];
+        let b = &big[1_000_003..];
+        assert_eq!(crc32c_combine(crc32c_hw(0, a), crc32c_hw(0, b), b.len()), sw);
+
+        // Newly built FrozenToolState carries payload_checksum_crc32c and validates on load.
+        let state = make_sample_state("crc32c-test", "1.0.0", 0x55, 64);
+        assert!(state.header().payload_checksum_crc32c.is_some());
+        let dir = TempDir::new("crc32c_roundtrip");
+        let path = dir.path().join("state.q4state");
+        state.save_atomic(&path).unwrap();
+        let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
+        assert_eq!(loaded, state);
     }
 }

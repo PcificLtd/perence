@@ -161,7 +161,7 @@ fn qwen4_35b_a3b_40_layer_geometry_and_cuda_graph_plan_under_1gb() {
         summary.full_attention_layer_ids,
         vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39]
     );
-    assert_eq!(summary.ple_layer_ids, vec![2]);
+    assert_eq!(summary.ple_layer_ids, vec![1]);
     assert_eq!(summary.hc_count, 4);
     assert_eq!(summary.hc_lowrank, 256);
     assert_eq!(summary.num_experts, 256);

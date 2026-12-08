@@ -1,0 +1,35 @@
+=== Stage 3 H2H Suite: competitor-v0.7.1 (http://127.0.0.1:18600, model=Qwen4-35B-A3B-NVFP4) ===
+--- [1/9] TTFT Ladder (128, 1024, 4096, 16384 tok x 3 reps) ---
+  TTFT ~  128 tok (actual [300, 300, 300]): median=  273.1 ms [242.37..301.52]
+  TTFT ~ 1024 tok (actual [2322, 2322, 2322]): median=  448.8 ms [446.17..469.64]
+  TTFT ~ 4096 tok (actual [9390, 9390, 9390]): median= 1461.7 ms [1445.77..1464.66]
+  TTFT ~16384 tok (actual [39878, 39878, 39878]): median= 6042.7 ms [6038.96..6050.6]
+--- [2/9] Single-Stream Decode (256 tok x 3 reps) ---
+  Single (t02): dec=95.6 tok/s [94.03..100.94] | e2e=88.0 | ITL p50=0.0ms p95=26.5ms
+  Single (t00): dec=103.0 tok/s [89.6..105.27] | e2e=94.3 | ITL p50=0.0ms p95=26.4ms
+--- [3/9] Concurrency Ladder C=1, 4, 8, 16, 32 (128 tok x 3 reps) ---
+  C= 1: agg=  82.3 tok/s [81.01..83.06] ( 82.3/req) | TTFT p50/p95=228/228ms | ITL p50/p95=0.0/26.5ms | {'temp_c': 61.0, 'sm_mhz': 2190.0, 'power_w': 25.34}
+  C= 4: agg= 156.5 tok/s [146.34..156.79] ( 39.1/req) | TTFT p50/p95=859/859ms | ITL p50/p95=0.4/47.3ms | {'temp_c': 62.0, 'sm_mhz': 2190.0, 'power_w': 26.92}
+  C= 8: agg= 197.7 tok/s [195.17..200.54] ( 24.7/req) | TTFT p50/p95=1638/1639ms | ITL p50/p95=0.7/63.7ms | {'temp_c': 63.0, 'sm_mhz': 2190.0, 'power_w': 27.72}
+  C=16: agg= 261.1 tok/s [238.03..262.19] ( 16.3/req) | TTFT p50/p95=3272/3275ms | ITL p50/p95=1.7/85.7ms | {'temp_c': 64.0, 'sm_mhz': 2190.0, 'power_w': 28.31}
+  C=32: agg= 302.6 tok/s [295.93..306.05] (  9.5/req) | TTFT p50/p95=6532/6537ms | ITL p50/p95=2.3/131.7ms | {'temp_c': 67.0, 'sm_mhz': 2184.0, 'power_w': 30.19}
+--- [4/9] Mixed (Short + 4K Prefill) & Bursty Traffic (x 3 reps) ---
+  Mixed short+4K: ITL p50=20.4 p95=27.6 max=1360.1ms | long TTFT=1389ms
+  Bursty 16-req: agg=164.7 tok/s | TTFT p95=5136ms | ITL p95=89.9ms
+--- [5/9] Long Multi-Turn Chat (4 turns x 3 reps) ---
+  Turn 1: TTFT= 672.1ms [669.59..686.88] | dec= 94.6 tok/s | cached=0
+  Turn 2: TTFT= 178.4ms [172.29..180.07] | dec=125.8 tok/s | cached=4105
+  Turn 3: TTFT= 194.2ms [192.91..196.96] | dec=203.4 tok/s | cached=4220
+  Turn 4: TTFT= 174.3ms [174.13..174.99] | dec=107.0 tok/s | cached=4296
+--- [6/9] Strict JSON Schema & Tool Calls (C=1, C=8 x 3 reps) ---
+  Strict JSON C=1: median=105.2 tok/s [102.39..107.29] valid=3/3
+  Strict JSON C=8: median=267.9 tok/s [263.66..286.07] valid=24/24
+  Tool Calls  C=1: median=83.5 tok/s [82.95..92.27] valid=3/3
+  Tool Calls  C=8: median=161.7 tok/s [146.51..183.97] valid=24/24
+--- [7/9] Cancellations (Mid-Prefill 8K & Mid-Decode x 3 reps) ---
+  Cancel recovery TTFT: post-8K-prefill=2190.9ms | post-decode=230.1ms
+--- [8/9] WebSocket /v1/realtime Probe (x 3 reps) ---
+  WS /v1/realtime: supported=False status=HTTP/1.0 501 Not Implemented hs=0.81ms
+--- [9/9] Sustained Soak (180s, C=4 continuous) ---
+  Soak (180s): win_tps=[135.1, 135.8, 141.7] reqs=277 errs=0 | TTFT p50/p95=321.0/947.6ms | ITL p50/p95=0.3/51.6ms | {'temp_c': 64.0, 'sm_mhz': 2190.0, 'power_w': 29.84}
+Saved /home/maximillan/stage3_comp/h2h_suite.json

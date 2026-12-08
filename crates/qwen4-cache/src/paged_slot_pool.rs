@@ -21,16 +21,20 @@ pub const MAX_CONCURRENT_SLOTS: usize = 64;
 pub const RTX5090_DEFAULT_CONCURRENT_SLOTS: usize = 16;
 /// Active-slot count the autoscaler aims for: the top of the `SpecMode::Light` band.
 pub const DEFAULT_AUTOSCALE_TARGET: usize = 8;
-/// Tokens per KV page. Note `qwen4_core::DEFAULT_PAGE_SIZE` (64) is used by `kv_pool`; this pool
-/// uses 16-token pages so a short request wastes at most 15 token rows.
+/// Tokens per KV page, matching `qwen4_core::DEFAULT_PAGE_SIZE` (16).
 pub const KV_PAGE_TOKENS: usize = 16;
-/// Layers holding KV per page: the 10 full-attention layers plus the MTP layer.
-pub const KV_PAGE_LAYERS: usize = NUM_FULL_ATTENTION_LAYERS + 1;
+/// Layers holding KV per page: the 10 full-attention layers (MTP is never paged into the slot pool).
+pub const KV_PAGE_LAYERS: usize = NUM_FULL_ATTENTION_LAYERS;
 
-/// Bytes of one KV page (K + V) across all `KV_PAGE_LAYERS` layers.
-/// FP8: 11 * 2 * 2 heads * 256 dim * 16 tokens * 1 byte = 180,224 bytes (176 KiB).
+/// Bytes of one KV page (K + V, plus per-head F32 scales for FP8) across all `KV_PAGE_LAYERS` layers.
+/// - FP8: 10 * 16 * 2 * (2 * 256 + 2 * 4) = 166,400 bytes (matches GPU paged layout exactly).
+/// - BF16: 10 * 16 * 2 * (2 * 256 * 2) = 327,680 bytes (320 KiB).
 pub fn kv_page_bytes(dtype: KvCacheDType) -> usize {
-    KV_PAGE_LAYERS * 2 * NUM_KV_HEADS * FULL_HEAD_DIM * KV_PAGE_TOKENS * dtype.bytes_per_element()
+    let per_vec_bytes = match dtype {
+        KvCacheDType::FP8E4M3 => NUM_KV_HEADS * FULL_HEAD_DIM + NUM_KV_HEADS * 4,
+        KvCacheDType::BF16 => NUM_KV_HEADS * FULL_HEAD_DIM * 2,
+    };
+    KV_PAGE_LAYERS * KV_PAGE_TOKENS * 2 * per_vec_bytes
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -440,10 +444,10 @@ mod tests {
         assert_eq!(RTX5090_DEFAULT_CONCURRENT_SLOTS, 16);
         assert_eq!(DEFAULT_AUTOSCALE_TARGET, 8);
         assert_eq!(KV_PAGE_TOKENS, 16);
-        assert_eq!(KV_PAGE_LAYERS, 11);
-        // 11 layers * (K + V) * 2 KV heads * 256 head dim * 16 tokens * 1 byte.
-        assert_eq!(kv_page_bytes(KvCacheDType::FP8E4M3), 180_224);
-        assert_eq!(kv_page_bytes(KvCacheDType::BF16), 360_448);
+        assert_eq!(KV_PAGE_LAYERS, 10);
+        // 10 layers * 16 tokens * (K + V) * (2 KV heads * 256 head dim + 2 F32 scales).
+        assert_eq!(kv_page_bytes(KvCacheDType::FP8E4M3), 166_400);
+        assert_eq!(kv_page_bytes(KvCacheDType::BF16), 327_680);
     }
 
     #[test]
@@ -489,7 +493,7 @@ mod tests {
         assert_eq!(t.kv_pages_total, 64);
         assert_eq!(t.ssm_slots_used, 2);
         assert_eq!(t.ssm_slots_total, 16);
-        assert_eq!(t.kv_bytes_used, 5 * 180_224);
+        assert_eq!(t.kv_bytes_used, 5 * 166_400);
         assert_eq!(pool.spec_mode(), SpecMode::Full);
 
         // Physical page ids never alias between slots.
@@ -691,7 +695,7 @@ mod tests {
         assert_eq!(pool.shared_pages_saved(), 4_836);
         assert_eq!(
             pool.shared_pages_saved() * kv_page_bytes(KvCacheDType::FP8E4M3),
-            871_563_264
+            4_836 * 166_400
         );
 
         let mut tails = vec![prefix[L1_FULL_PAGES]];

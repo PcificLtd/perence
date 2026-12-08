@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 PCIFIC Ltd
+// Copyright (c) 2026 Pcific Marketplaces Ltd
 
 //! Selective safetensors loader, horizontal weight fusion, NVFP4 packing, and SSD-backed Engram mmap.
 
@@ -45,9 +45,9 @@ pub use safetensors::{
     LoadFilter, LoadReport, SafetensorsIndex, TensorCategory, TensorMeta, write_safetensors_file,
 };
 pub use ssd_engram_runtime::{
-    EngramBatchStats, EngramCachePolicy, EngramShardDesc, PLE_EMBED_DIM, PLE_HEAD_DIM,
-    PLE_HEADS_PER_NGRAM, PLE_NGRAM_SIZE, PLE_NUM_HEADS, PLE_SPLIT_NGRAM_PARTS, SsdEngramRuntime,
-    SyntheticEngramConfig,
+    EngramAtsTableLayout, EngramBatchStats, EngramCachePolicy, EngramShardDesc, PLE_EMBED_DIM,
+    PLE_HEAD_DIM, PLE_HEADS_PER_NGRAM, PLE_NGRAM_SIZE, PLE_NUM_HEADS, PLE_SPLIT_NGRAM_PARTS,
+    SsdEngramRuntime, SyntheticEngramConfig,
 };
 
 /// Errors produced by `qwen4-weights` loading, fusion, quantization, and mmap operations.

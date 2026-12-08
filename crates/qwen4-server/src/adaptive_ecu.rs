@@ -436,7 +436,7 @@ pub fn cliff_aware_graph_bucket(c: usize, b_cliff: usize, max_slots: usize) -> O
     if c == 0 || c > max_slots {
         return None;
     }
-    const CANDIDATES: [usize; 11] = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32];
+    const CANDIDATES: [usize; 13] = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64];
     for &b in &CANDIDATES {
         if b < c || b > max_slots {
             continue;
@@ -762,6 +762,10 @@ impl EcuSupervisor {
         let handle = std::thread::Builder::new()
             .name("perence-ecu-slow".into())
             .spawn(move || {
+                // Keep the background ECU monitor off the pinned GPU worker P-core.
+                qwen4_cache::thread_affinity::pin_current_thread_to_pool(
+                    &qwen4_cache::thread_affinity::host_topology().e_core_pool,
+                );
                 let mut state = EcuPressureState::Green;
                 let mut last_change = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
@@ -815,6 +819,74 @@ impl EcuSupervisor {
     pub fn pressure_transitions(&self) -> u64 {
         self.pressure_transitions.load(Ordering::Relaxed)
     }
+
+    /// Creates a lock-free, clonable telemetry reader sharing this supervisor's atomic snapshot
+    /// state and `telemetry` counters so `GET /debug/ecu` never blocks on the GPU worker queue.
+    pub fn telemetry_reader(&self, telemetry: Arc<EcuTelemetryAtomics>) -> EcuTelemetryReader {
+        EcuTelemetryReader {
+            telemetry,
+            packed: Arc::clone(&self.packed),
+            pressure_transitions: Arc::clone(&self.pressure_transitions),
+        }
+    }
+}
+
+/// Lock-free, clonable handle for `GET /debug/ecu` that reads atomic counters and the slow
+/// supervisor's packed snapshot directly from `AppState` (~10 ns, zero GPU worker queue wait).
+#[derive(Debug, Clone)]
+pub struct EcuTelemetryReader {
+    telemetry: Arc<EcuTelemetryAtomics>,
+    packed: Arc<AtomicU64>,
+    pressure_transitions: Arc<AtomicU64>,
+}
+
+impl EcuTelemetryReader {
+    /// Constructs a static lock-free reader (Green pressure, zero background thread) for tests
+    /// or non-CUDA states.
+    pub fn static_for_mode(sched_mode: SchedMode) -> Self {
+        let initial = EcuSnapshot {
+            pressure: EcuPressureState::Green,
+            storage_mode: EcuStorageMode::ServeHot,
+            avail_mib: 0,
+            temp_c: 0,
+            allow_bg_io: true,
+            request_page_cache_trim: false,
+        };
+        Self {
+            telemetry: Arc::new(EcuTelemetryAtomics::new(sched_mode)),
+            packed: Arc::new(AtomicU64::new(initial.pack())),
+            pressure_transitions: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn snapshot(&self) -> EcuTelemetrySnapshot {
+        let sup = EcuSnapshot::unpack(self.packed.load(Ordering::Relaxed));
+        self.telemetry
+            .snapshot_from_parts(sup, self.pressure_transitions.load(Ordering::Relaxed))
+    }
+
+    pub fn snapshot_json(&self) -> serde_json::Value {
+        serde_json::to_value(self.snapshot()).expect("serialize EcuTelemetrySnapshot")
+    }
+}
+
+/// Identifies max-frequency performance CPU IDs (`P-cores`) on hybrid big.LITTLE / P+E CPUs
+/// (such as GB10 Spark's 10x Cortex-X925 @ 3.90 GHz + 10x Cortex-A725 @ 2.81 GHz), ranked by
+/// L3 cache size descending (so GB10 Cluster 1 `cpu15..19` with 16 MiB L3 rank ahead of Cluster 0
+/// `cpu5..9` with 8 MiB L3).
+pub fn detect_performance_cpu_ids_with_l3(
+    cores: &[qwen4_cache::thread_affinity::CpuCoreInfo],
+) -> Vec<usize> {
+    let topo = qwen4_cache::thread_affinity::CpuTopology::from_core_info(cores, None);
+    if !topo.is_hybrid {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(topo.p_core_pool.len() + 1);
+    if let Some(gpu_cpu) = topo.gpu_worker_cpu {
+        out.push(gpu_cpu);
+    }
+    out.extend(topo.p_core_pool);
+    out
 }
 
 /// Identifies max-frequency performance CPU IDs (`P-cores`) on hybrid big.LITTLE / P+E CPUs
@@ -822,44 +894,28 @@ impl EcuSupervisor {
 /// Returns an empty list on homogeneous CPUs where every core has the same max frequency so no
 /// artificial pinning override is applied.
 pub fn detect_performance_cpu_ids(max_khz_per_cpu: &[(usize, u64)]) -> Vec<usize> {
-    let Some(max_khz) = max_khz_per_cpu.iter().map(|&(_, f)| f).max() else {
-        return Vec::new();
-    };
-    let Some(min_khz) = max_khz_per_cpu.iter().map(|&(_, f)| f).min() else {
-        return Vec::new();
-    };
-    if max_khz == 0 || max_khz.saturating_sub(min_khz) * 10 < max_khz {
-        return Vec::new();
-    }
-    let threshold = max_khz.saturating_mul(95) / 100;
-    let mut p_cores: Vec<usize> = max_khz_per_cpu
+    let cores: Vec<qwen4_cache::thread_affinity::CpuCoreInfo> = max_khz_per_cpu
         .iter()
-        .filter(|&&(_, f)| f >= threshold)
-        .map(|&(cpu, _)| cpu)
+        .map(|&(cpu, max_khz)| qwen4_cache::thread_affinity::CpuCoreInfo {
+            cpu,
+            max_khz,
+            l3_bytes: 0,
+        })
         .collect();
-    p_cores.sort_unstable();
-    p_cores
+    detect_performance_cpu_ids_with_l3(&cores)
 }
 
-/// Reads Linux `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq` and pins the calling
-/// thread to the first detected max-frequency performance core on hybrid CPUs (e.g. GB10 X925
-/// P-core), recording the service's CPU set for helper threads (see
-/// [`qwen4_cache::thread_affinity`]). Returns `Some(cpu_id)` when pinned, or `None` on
-/// homogeneous/non-Linux hosts.
+/// Reads Linux `/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq` and
+/// `/sys/devices/system/cpu/cpu*/cache/index3/size` (intersected with the container cpuset) and
+/// pins the calling thread to the highest-L3 performance core on hybrid CPUs (Cluster 1 `cpu15`
+/// with 16 MiB L3 on GB10 Spark), recording `SERVICE_CPUS` with that core excluded so Tokio,
+/// vision, ECU, and helper threads never preempt GPU dispatch. Returns `Some(cpu_id)` when pinned,
+/// or `None` on homogeneous/non-Linux hosts.
 pub fn pin_current_thread_to_p_core() -> Option<usize> {
     #[cfg(target_os = "linux")]
     {
-        let mut freqs = Vec::new();
-        for cpu in 0..256usize {
-            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
-            if let Ok(raw) = std::fs::read_to_string(&path)
-                && let Ok(khz) = raw.trim().parse::<u64>()
-            {
-                freqs.push((cpu, khz));
-            }
-        }
-        let p_cores = detect_performance_cpu_ids(&freqs);
-        let &target_cpu = p_cores.first()?;
+        let topo = qwen4_cache::thread_affinity::host_topology();
+        let target_cpu = topo.gpu_worker_cpu?;
         qwen4_cache::thread_affinity::pin_current_thread_to_cpu(target_cpu).then_some(target_cpu)
     }
     #[cfg(not(target_os = "linux"))]
@@ -976,11 +1032,18 @@ impl EcuTelemetryAtomics {
     }
 
     pub fn snapshot(&self, supervisor: &EcuSupervisor) -> EcuTelemetrySnapshot {
-        let sup = supervisor.snapshot();
+        self.snapshot_from_parts(supervisor.snapshot(), supervisor.pressure_transitions())
+    }
+
+    pub fn snapshot_from_parts(
+        &self,
+        sup: EcuSnapshot,
+        pressure_transitions: u64,
+    ) -> EcuTelemetrySnapshot {
         EcuTelemetrySnapshot {
             sched_mode: self.sched_mode.as_str(),
             pressure_state: sup.pressure.as_str(),
-            pressure_transitions: supervisor.pressure_transitions(),
+            pressure_transitions,
             avail_mib: sup.avail_mib,
             temp_c: sup.temp_c,
             plain_steps: self.plain_steps.load(Ordering::Relaxed),
@@ -1300,5 +1363,38 @@ mod tests {
         let snap = tel.snapshot(&sup);
         assert_eq!(snap.split_spec_ticks, 2);
         assert!(snap.ecu_plan_ns_ema >= 400 && snap.ecu_plan_ns_ema <= 800, "got {}", snap.ecu_plan_ns_ema);
+
+        // Lock-free EcuTelemetryReader mirrors live atomic counters without channel sends.
+        let tel_arc = Arc::new(EcuTelemetryAtomics::new(SchedMode::EcuAdaptive));
+        tel_arc.record_concurrent_step(true, 0, 4);
+        let reader = sup.telemetry_reader(Arc::clone(&tel_arc));
+        let rsnap = reader.snapshot();
+        assert_eq!(rsnap.spec_rounds, 1);
+        assert_eq!(rsnap.active_spec_k, 4);
+        assert_eq!(reader.snapshot_json()["sched_mode"], "ecu-adaptive");
+    }
+
+    #[test]
+    fn l3_aware_p_core_ranking_prefers_cluster1_cpu15_over_cluster0_cpu5() {
+        let mut cores = Vec::new();
+        for cpu in 0..20usize {
+            let max_khz = if (5..10).contains(&cpu) || (15..20).contains(&cpu) {
+                3_900_000
+            } else {
+                2_808_000
+            };
+            let l3_bytes = if cpu < 10 {
+                8 * 1024 * 1024
+            } else {
+                16 * 1024 * 1024
+            };
+            cores.push(qwen4_cache::thread_affinity::CpuCoreInfo {
+                cpu,
+                max_khz,
+                l3_bytes,
+            });
+        }
+        let ranked = detect_performance_cpu_ids_with_l3(&cores);
+        assert_eq!(ranked, vec![15, 16, 17, 18, 19, 5, 6, 7, 8, 9]);
     }
 }

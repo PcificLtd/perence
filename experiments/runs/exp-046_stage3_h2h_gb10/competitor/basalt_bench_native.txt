@@ -1,0 +1,25 @@
+basalt-bench: starting /home/maximillan/competitor-engine/basalt-v0.7.1-linux-arm64/bin/basalt (log: /tmp/basalt-bench-2586812/engine.log)
+basalt-bench: loading 19.6 GiB
+basalt-bench: loading weights 19.6 / 19.6 GiB done (2 s)
+basalt-bench: engine: warning: the device-planned MoE tail is off: every expert is resident
+basalt-bench: engine ready in 13 s
+  run 1 conv    98.2 tok/s, 946 tokens
+  run 1 struct  231.3 tok/s, 7230 tokens
+  run 1 prose   84.6 tok/s, 951 tokens
+  run 1 pp16384 16676 tokens, 6555 t/s engine, 6484 t/s wall
+  run 2 conv    112.9 tok/s, 1200 tokens
+  run 2 struct  231.5 tok/s, 7230 tokens
+  run 2 prose   84.4 tok/s, 952 tokens
+  run 2 pp16384 16676 tokens, 6578 t/s engine, 6509 t/s wall
+  run 3 conv    104.1 tok/s, 1023 tokens
+  run 3 struct  231.6 tok/s, 7230 tokens
+  run 3 prose   88.8 tok/s, 1200 tokens
+  run 3 pp16384 16676 tokens, 6571 t/s engine, 6500 t/s wall
+basalt-bench  build 7f065b409b  power limit unknown
+
+| test      |       t/s | accept % | draft len |
+| --------- | --------: | -------: | --------: |
+| pp16384   | 6568 ± 12 |        - |         - |
+| tg conv   |   105 ± 7 |     66.3 |      2.34 |
+| tg struct |   231 ± 0 |     94.4 |      6.81 |
+| tg prose  |    86 ± 3 |     59.9 |      1.58 |

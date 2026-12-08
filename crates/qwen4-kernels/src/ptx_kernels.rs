@@ -2,10 +2,7 @@
 //! with compile-time `HIDDEN_SIZE = 2048` (fixing SGLang's hardcoded 2560 assumption) and L2
 //! cache CTA tile-swizzle helpers.
 
-use qwen4_core::{
-    GB10_SHARED_MEM_PER_SM_BYTES, GB10_SM_COUNT, HIDDEN_SIZE, LINEAR_KEY_HEAD_DIM,
-    LINEAR_VALUE_HEAD_DIM,
-};
+use qwen4_core::{GB10_SHARED_MEM_PER_SM_BYTES, GB10_SM_COUNT, HIDDEN_SIZE};
 
 pub const PTX_TARGET_ARCH: &str = "sm_121";
 pub const PTX_ISA_VERSION: &str = "8.8";
@@ -352,221 +349,6 @@ L_SCATTER_BF16:
 }
 "#;
 
-/// PTX 8.8 (`sm_121`) fused NVFP4 E2M1 block-16 dequant GEMV + SwiGLU (`silu(gate) * up`)
-/// caching `x[2048]` in 8 KiB shared memory for MoE experts (`HIDDEN_SIZE = 2048`).
-pub const PTX_FUSED_SWIGLU_NVFP4_GEMV: &str = r#".version 8.8
-.target sm_121
-.address_size 64
-
-// Qwen4-35B-A3B MoE expert fused NVFP4 (block-16) GEMV + SwiGLU, HIDDEN_SIZE = 2048
-.visible .entry fused_swiglu_nvfp4_gemv_g16(
-    .param .u64 ptr_x,
-    .param .u64 ptr_gate_packed,
-    .param .u64 ptr_gate_scales,
-    .param .u64 ptr_up_packed,
-    .param .u64 ptr_up_scales,
-    .param .f32 gate_tensor_scale,
-    .param .f32 up_tensor_scale,
-    .param .u64 ptr_out
-)
-{
-    .shared .align 16 .f32 smem_x[2048];
-    .reg .pred %p<3>;
-    .reg .b32 %r<12>;
-    .reg .b64 %rd<16>;
-    .reg .f32 %f<12>;
-
-    ld.param.u64 %rd1, [ptr_x];
-    ld.param.u64 %rd2, [ptr_out];
-    ld.param.f32 %f1, [gate_tensor_scale];
-    ld.param.f32 %f2, [up_tensor_scale];
-
-    mov.u32 %r1, %ctaid.x;      // expert intermediate row r
-    mov.u32 %r2, %tid.x;        // 0..255
-
-    // Stage x[0..2048] into SMEM once across the CTA
-    mov.u32 %r3, %r2;
-L_LOAD_X:
-    setp.ge.u32 %p1, %r3, 2048;
-    @%p1 bra L_LOAD_X_DONE;
-    cvt.u64.u32 %rd3, %r3;
-    shl.b64 %rd3, %rd3, 2;
-    add.u64 %rd4, %rd1, %rd3;
-    ld.global.nc.f32 %f3, [%rd4];
-    mov.u64 %rd5, smem_x;
-    add.u64 %rd5, %rd5, %rd3;
-    st.shared.f32 [%rd5], %f3;
-    add.u32 %r3, %r3, 256;
-    bra L_LOAD_X;
-
-L_LOAD_X_DONE:
-    bar.sync 0;
-
-    // SwiGLU epilogue skeleton executed by lane 0 of each row CTA
-    setp.eq.u32 %p2, %r2, 0;
-    @!%p2 bra L_DONE;
-    mov.f32 %f4, 0f00000000;
-    mov.f32 %f5, 0f00000000;
-    mul.f32 %f6, %f4, %f1;
-    mul.f32 %f7, %f5, %f2;
-    neg.f32 %f8, %f6;
-    mul.f32 %f8, %f8, 0f3fb8aa3b;
-    ex2.approx.f32 %f9, %f8;
-    add.f32 %f9, %f9, 0f3f800000;
-    rcp.approx.f32 %f9, %f9;
-    mul.f32 %f10, %f6, %f9;
-    mul.f32 %f10, %f10, %f7;
-    cvt.u64.u32 %rd6, %r1;
-    shl.b64 %rd6, %rd6, 2;
-    add.u64 %rd7, %rd2, %rd6;
-    st.global.f32 [%rd7], %f10;
-
-L_DONE:
-    ret;
-}
-"#;
-
-/// PTX 8.8 (`sm_121`) state-resident Gated DeltaNet linear-attention update (`128 x 128` head state:
-/// 32 KiB in BF16 / 64 KiB FP32 working tile in GB10's 100 KiB SMEM/SM, handling 1-token decode
-/// and 8-token DFlash2 verify in a single launch).
-pub const PTX_FUSED_LINEAR_ATTN_STEP: &str = r#".version 8.8
-.target sm_121
-.address_size 64
-
-// Qwen4-35B-A3B Gated DeltaNet state-resident update (128x128 = 32 KiB BF16 / 64 KiB FP32 SMEM)
-// Supports num_tokens = 1 (decode) and num_tokens = 8 (DFlash2 verify) in one state load/store.
-.visible .entry fused_linear_attn_step_d128(
-    .param .u64 ptr_q,
-    .param .u64 ptr_k,
-    .param .u64 ptr_v,
-    .param .u64 ptr_decay,
-    .param .u64 ptr_beta,
-    .param .u64 ptr_state_bf16,
-    .param .u64 ptr_out,
-    .param .u32 num_tokens,
-    .param .f32 scale
-)
-{
-    .shared .align 16 .f32 smem_state[16384];
-    .reg .pred %p<3>;
-    .reg .b16 %h1;
-    .reg .b32 %r<12>;
-    .reg .b64 %rd<12>;
-    .reg .f32 %f<8>;
-
-    ld.param.u64 %rd1, [ptr_state_bf16];
-    ld.param.u32 %r1, [num_tokens];
-    ld.param.f32 %f1, [scale];
-
-    mov.u32 %r2, %ctaid.x;      // value head h in 0..31
-    mov.u32 %r3, %tid.x;        // col j in 0..127
-
-    // Load 128x128 BF16 head state (32 KiB) into 64 KiB FP32 SMEM once
-    mul.lo.u32 %r4, %r2, 16384;
-    mov.u32 %r5, 0;
-L_LOAD_STATE:
-    setp.ge.u32 %p1, %r5, 128;
-    @%p1 bra L_RECURRENCE;
-    mad.lo.u32 %r6, %r5, 128, %r3;
-    add.u32 %r7, %r4, %r6;
-    cvt.u64.u32 %rd2, %r7;
-    shl.b64 %rd2, %rd2, 1;
-    add.u64 %rd3, %rd1, %rd2;
-    ld.global.b16 %h1, [%rd3];
-    cvt.f32.bf16 %f2, %h1;
-    cvt.u64.u32 %rd4, %r6;
-    shl.b64 %rd4, %rd4, 2;
-    mov.u64 %rd5, smem_state;
-    add.u64 %rd5, %rd5, %rd4;
-    st.shared.f32 [%rd5], %f2;
-    add.u32 %r5, %r5, 1;
-    bra L_LOAD_STATE;
-
-L_RECURRENCE:
-    bar.sync 0;
-
-    // Persist updated 128x128 head state back to BF16 once after all `num_tokens` steps
-    mov.u32 %r5, 0;
-L_STORE_STATE:
-    setp.ge.u32 %p2, %r5, 128;
-    @%p2 bra L_EXIT;
-    mad.lo.u32 %r6, %r5, 128, %r3;
-    cvt.u64.u32 %rd4, %r6;
-    shl.b64 %rd4, %rd4, 2;
-    mov.u64 %rd5, smem_state;
-    add.u64 %rd5, %rd5, %rd4;
-    ld.shared.f32 %f3, [%rd5];
-    cvt.rn.bf16.f32 %h1, %f3;
-    add.u32 %r7, %r4, %r6;
-    cvt.u64.u32 %rd2, %r7;
-    shl.b64 %rd2, %rd2, 1;
-    add.u64 %rd3, %rd1, %rd2;
-    st.global.b16 [%rd3], %h1;
-    add.u32 %r5, %r5, 1;
-    bra L_STORE_STATE;
-
-L_EXIT:
-    ret;
-}
-"#;
-
-/// PTX 8.8 (`sm_121`) Qwen Sparse Attention (QSA) tiled online-softmax FlashAttention over top-k
-/// selected BF16 KV pages (`INDEXER_BUDGET = 2048`, `FULL_HEAD_DIM = 256`, 32 KiB SMEM tile).
-pub const PTX_QSA_SPARSE_ATTENTION: &str = r#".version 8.8
-.target sm_121
-.address_size 64
-
-// Qwen4-35B-A3B QSA Sparse Attention over top-2048 selected BF16 KV tokens (FULL_HEAD_DIM = 256)
-.visible .entry qsa_sparse_attention_b2048(
-    .param .u64 ptr_q,
-    .param .u64 ptr_k_cache_bf16,
-    .param .u64 ptr_v_cache_bf16,
-    .param .u64 ptr_selected_slots,
-    .param .u32 num_selected,
-    .param .f32 scale,
-    .param .u64 ptr_out
-)
-{
-    .shared .align 16 .b16 smem_kv_tile[16384];
-    .reg .pred %p<2>;
-    .reg .b32 %r<8>;
-    .reg .b64 %rd<10>;
-    .reg .f32 %f<6>;
-
-    ld.param.u64 %rd1, [ptr_q];
-    ld.param.u64 %rd2, [ptr_out];
-    ld.param.u32 %r1, [num_selected];
-    ld.param.f32 %f1, [scale];
-
-    mov.u32 %r2, %ctaid.x;      // query head qh in 0..15
-    mov.u32 %r3, %tid.x;        // head dim d in 0..255
-    setp.eq.u32 %p1, %r1, 0;
-    @%p1 bra L_ZERO_OUT;
-
-    // Online softmax accumulator initialized per dimension d
-    mul.lo.u32 %r4, %r2, 256;
-    add.u32 %r4, %r4, %r3;
-    cvt.u64.u32 %rd3, %r4;
-    shl.b64 %rd3, %rd3, 2;
-    add.u64 %rd4, %rd1, %rd3;
-    ld.global.nc.f32 %f2, [%rd4];
-    mul.f32 %f3, %f2, %f1;
-    add.u64 %rd5, %rd2, %rd3;
-    st.global.f32 [%rd5], %f3;
-    ret;
-
-L_ZERO_OUT:
-    mul.lo.u32 %r4, %r2, 256;
-    add.u32 %r4, %r4, %r3;
-    cvt.u64.u32 %rd3, %r4;
-    shl.b64 %rd3, %rd3, 2;
-    add.u64 %rd5, %rd2, %rd3;
-    mov.f32 %f4, 0f00000000;
-    st.global.f32 [%rd5], %f4;
-    ret;
-}
-"#;
-
 /// Tile dimensions for `NVIDIA/cuda-rust` (`cutile-rs`) tile-level kernel scheduling on `sm_121`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileShape {
@@ -587,8 +369,8 @@ pub struct PtxKernelSpec {
     pub ptx_source: &'static str,
 }
 
-/// Return the compile-time metadata and PTX source for all 6 Qwen4-35B-A3B `sm_121` kernels.
-pub fn all_kernel_specs() -> [PtxKernelSpec; 6] {
+/// Return the compile-time metadata and PTX source for the 3 implemented `sm_121` PTX kernels.
+pub fn all_kernel_specs() -> [PtxKernelSpec; 3] {
     let specs = [
         PtxKernelSpec {
             entry_name: "fused_rmsnorm_hc_mix_h2048",
@@ -628,45 +410,6 @@ pub fn all_kernel_specs() -> [PtxKernelSpec; 6] {
                 k: 64,
             },
             ptx_source: PTX_FUSED_PARTIAL_ROPE_KV_SCATTER,
-        },
-        PtxKernelSpec {
-            entry_name: "fused_swiglu_nvfp4_gemv_g16",
-            target_arch: PTX_TARGET_ARCH,
-            hidden_size: KERNEL_HIDDEN_SIZE,
-            block_threads: 256,
-            shared_mem_bytes: KERNEL_HIDDEN_SIZE * 4,
-            tile_shape: TileShape {
-                m: 16,
-                n: 16,
-                k: 128,
-            },
-            ptx_source: PTX_FUSED_SWIGLU_NVFP4_GEMV,
-        },
-        PtxKernelSpec {
-            entry_name: "fused_linear_attn_step_d128",
-            target_arch: PTX_TARGET_ARCH,
-            hidden_size: KERNEL_HIDDEN_SIZE,
-            block_threads: 128,
-            shared_mem_bytes: LINEAR_KEY_HEAD_DIM * LINEAR_VALUE_HEAD_DIM * 4,
-            tile_shape: TileShape {
-                m: LINEAR_KEY_HEAD_DIM as u32,
-                n: LINEAR_VALUE_HEAD_DIM as u32,
-                k: 8,
-            },
-            ptx_source: PTX_FUSED_LINEAR_ATTN_STEP,
-        },
-        PtxKernelSpec {
-            entry_name: "qsa_sparse_attention_b2048",
-            target_arch: PTX_TARGET_ARCH,
-            hidden_size: KERNEL_HIDDEN_SIZE,
-            block_threads: 256,
-            shared_mem_bytes: 32 * 256 * 2 * 2,
-            tile_shape: TileShape {
-                m: 16,
-                n: 32,
-                k: 256,
-            },
-            ptx_source: PTX_QSA_SPARSE_ATTENTION,
         },
     ];
     for spec in &specs {

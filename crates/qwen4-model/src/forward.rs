@@ -873,13 +873,16 @@ impl Qwen4Model {
             * self.config.linear_value_head_dim;
         let qkv_dim = self.config.linear_num_key_heads * self.config.linear_key_head_dim * 2
             + self.config.linear_num_value_heads * self.config.linear_value_head_dim;
-        let conv_elems_per_layer = qkv_dim * self.config.linear_conv_kernel_dim;
+        let conv_k = self.config.linear_conv_kernel_dim;
+        let conv_taps = conv_k.saturating_sub(1);
+        let conv_elems_per_layer = qkv_dim * conv_k;
+        let conv_stored_per_layer = qkv_dim * conv_taps;
 
         let mut ssm_all = vec![bf16::from_f32(0.0); num_linear * ssm_elems_per_layer];
         let mut conv_all = vec![bf16::from_f32(0.0); num_linear * conv_elems_per_layer];
         if let Some(slot_bytes) = ssm_pool.read_slot_bytes(seq.ssm_slot_id)? {
             let expected_ssm_bytes = ssm_all.len() * 2;
-            let expected_conv_bytes = conv_all.len() * 2;
+            let expected_conv_bytes = num_linear * conv_stored_per_layer * 4;
             if slot_bytes.ssm_state.len() != expected_ssm_bytes
                 || slot_bytes.conv_state.len() != expected_conv_bytes
             {
@@ -895,11 +898,22 @@ impl Qwen4Model {
                     slot_bytes.ssm_state[i * 2 + 1],
                 ]);
             }
-            for (i, dst) in conv_all.iter_mut().enumerate() {
-                *dst = bf16::from_le_bytes([
-                    slot_bytes.conv_state[i * 2],
-                    slot_bytes.conv_state[i * 2 + 1],
-                ]);
+            // Stored conv state matches live GPU layout: `[num_linear, qkv_dim, conv_k - 1]` F32.
+            for lin_idx in 0..num_linear {
+                let stored_layer_off = lin_idx * conv_stored_per_layer;
+                let mem_layer_off = lin_idx * conv_elems_per_layer;
+                for ch in 0..qkv_dim {
+                    for tap in 0..conv_taps {
+                        let byte_off = (stored_layer_off + ch * conv_taps + tap) * 4;
+                        let val = f32::from_le_bytes([
+                            slot_bytes.conv_state[byte_off],
+                            slot_bytes.conv_state[byte_off + 1],
+                            slot_bytes.conv_state[byte_off + 2],
+                            slot_bytes.conv_state[byte_off + 3],
+                        ]);
+                        conv_all[mem_layer_off + ch * conv_k + tap + 1] = bf16::from_f32(val);
+                    }
+                }
             }
         }
 
@@ -1007,9 +1021,17 @@ impl Qwen4Model {
         for (i, &val) in ssm_all.iter().enumerate() {
             ssm_bytes[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
         }
-        let mut conv_bytes = vec![0u8; conv_all.len() * 2];
-        for (i, &val) in conv_all.iter().enumerate() {
-            conv_bytes[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
+        let mut conv_bytes = vec![0u8; num_linear * conv_stored_per_layer * 4];
+        for lin_idx in 0..num_linear {
+            let stored_layer_off = lin_idx * conv_stored_per_layer;
+            let mem_layer_off = lin_idx * conv_elems_per_layer;
+            for ch in 0..qkv_dim {
+                for tap in 0..conv_taps {
+                    let val = conv_all[mem_layer_off + ch * conv_k + tap + 1].to_f32();
+                    let byte_off = (stored_layer_off + ch * conv_taps + tap) * 4;
+                    conv_bytes[byte_off..byte_off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
         }
         ssm_pool.write_slot_bytes(seq.ssm_slot_id, &ssm_bytes, &conv_bytes)?;
 

@@ -14,14 +14,12 @@
 #define V31_MOE_BM 64
 
 // ============================================================================
-// V31-1: Pre-top-32 grammar-masked W4A4 NVFP4 lm_head
+// V31-1: Pre-top-32 grammar-masked W4A4 NVFP4 lm_head (V30 64-row slab + 96/48 V-block splits)
 // ============================================================================
-// Identical geometry and numerics to lmhead_nvfp4_w4a4_topk32_v29_sm120, plus an optional packed
-// 32-bit vocabulary bitmask `d_vocab_mask[B, mask_words]`. Each warp reads one 32-bit mask word
-// per 32-column sweep (uniform __ldg broadcast) and masks illegal columns to -inf BEFORE top-32
-// insertion. When `d_vocab_mask == nullptr`, bit-identical to V29.
-// Static SMEM: 45,696 B (2 CTAs/SM).
-// Grid: (nvb, ceil(B / 32), 1), Block: (128, 1, 1).
+// Ports V30's 64-row slab (`V30_LM_BM = 64`, `M_TILES = 4`, `WARP_ROWS = 4`, `V30_LM_MAX_SPLITS = 96`)
+// with pre-top-32 packed 32-bit vocabulary bitmasking `d_vocab_mask[B, mask_words]`, halving
+// 286 MiB vocab weight streaming traffic when `B > 32` and supporting 96/48 V-block splits on GB10.
+// Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_masked_v31_sm120(
     const uint8_t* __restrict__ act_packed,  // [B, 1024] e2m1
     const uint8_t* __restrict__ act_scales,  // [B, 128] ue4m3
@@ -37,19 +35,21 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
     const uint32_t* __restrict__ d_vocab_mask, // [B, mask_words] u32, nullable
     int mask_words
 ) {
-    __shared__ __align__(16) uint8_t s_a[2][V27_LM_BM][V26_SMEM_ROW];
+    constexpr int M_TILES = V30_LM_BM / 16;
+    constexpr int WARP_ROWS = 16 / 4;
+    __shared__ __align__(16) uint8_t s_a[2][V30_LM_BM][V26_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_w[2][V27_LM_BN][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_sa[2][V27_LM_BM][8];
+    __shared__ __align__(16) uint8_t s_sa[2][V30_LM_BM][8];
     __shared__ __align__(16) uint8_t s_sw[2][V27_LM_BN][8];
-    __shared__ __align__(16) float s_tile[V27_LM_BM][V27_LM_TILE_LD];
-    __shared__ float s_rs[V27_LM_BM];
+    __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
+    __shared__ float s_rs[V30_LM_BM];
 
     pdl_wait_primary();
 
     const int nvb = (num_v_blocks > 0) ? num_v_blocks : V29_LM_VBLOCKS;
     const int vb = blockIdx.x;
-    const int row0 = blockIdx.y * V27_LM_BM;
-    if (nvb > V29_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
+    const int row0 = blockIdx.y * V30_LM_BM;
+    if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
 
     const int chunk = (V + nvb - 1) / nvb;
     const int v_beg = min(vb * chunk, V);
@@ -63,26 +63,37 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
     const int tq = lane & 3;
     const float neg_inf = -__int_as_float(0x7f800000);
 
-    if (tid < V27_LM_BM) {
+    if (tid < V30_LM_BM) {
         const int r = row0 + tid;
         s_rs[tid] = (r < B) ? act_gs[r] * w_ts[0] : 0.0f;
     }
 
-    const int a_r = tid >> 2;
-    const int a_c = (tid & 3) << 4;
-    const int a_row = min(row0 + a_r, B - 1);
-    const uint32_t a_bytes = (row0 + a_r < B) ? 16u : 0u;
-    const int sa_row = min(row0 + (tid & 31), B - 1);
-    const uint32_t sa_bytes = (row0 + (tid & 31) < B) ? 8u : 0u;
-
     auto issue_stage = [&](int stage, int it) {
         const int kt = it & 15;
         const int vt = v_beg + (it >> 4) * V27_LM_BN;
-        v9p_cp_async_ca_16(&s_a[stage][a_r][a_c], act_packed + (size_t)a_row * 1024 + kt * 64 + a_c, a_bytes);
-        if (tid < V27_LM_BM) {
-            cp_async_8_zfill_v26(&s_sa[stage][tid][0], act_scales + (size_t)sa_row * 128 + kt * 8, sa_bytes);
+        const int col = (tid & 3) << 4;
+        #pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int r = (tid >> 2) + pass * 32;
+            const int row = row0 + r;
+            v9p_cp_async_ca_16(
+                &s_a[stage][r][col],
+                act_packed + (size_t)min(row, B - 1) * 1024 + kt * 64 + col,
+                (row < B) ? 16u : 0u
+            );
         }
-        const uint64_t w_policy = v9p_make_evict_first_policy();
+        if (tid < V30_LM_BM) {
+            const int row = row0 + tid;
+            cp_async_8_zfill_v26(
+                &s_sa[stage][tid][0],
+                act_scales + (size_t)min(row, B - 1) * 128 + kt * 8,
+                (row < B) ? 8u : 0u
+            );
+        }
+        // Keep 286 MiB vocab shared in L2 across sibling M-slabs whenever gridDim.y > 1.
+        const uint64_t w_policy = (gridDim.y > 1u)
+            ? createpolicy_l2_evict_normal_sm120()
+            : v9p_make_evict_first_policy();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int idx = tid + pass * 128;
@@ -99,21 +110,24 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         );
     };
 
-    float tk_v[8];
-    int32_t tk_i[8];
-    float cur_min[8];
-    int fill_cnt[8];
+    float tk_v[M_TILES][WARP_ROWS];
+    int32_t tk_i[M_TILES][WARP_ROWS];
+    float cur_min[M_TILES][WARP_ROWS];
+    int fill_cnt[M_TILES][WARP_ROWS];
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        tk_v[r] = neg_inf;
-        tk_i[r] = 0x7fffffff;
-        cur_min[r] = neg_inf;
-        fill_cnt[r] = 0;
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        #pragma unroll
+        for (int r = 0; r < WARP_ROWS; ++r) {
+            tk_v[mt][r] = neg_inf;
+            tk_i[mt][r] = 0x7fffffff;
+            cur_min[mt][r] = neg_inf;
+            fill_cnt[mt][r] = 0;
+        }
     }
 
-    float acc[2][4][4];
+    float acc[M_TILES][4][4];
     #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < M_TILES; ++mt) {
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             #pragma unroll
@@ -142,10 +156,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int bo = (kk << 5) + (tq << 2);
-            uint32_t af[2][4];
-            uint32_t sfa[2];
+            uint32_t af[M_TILES][4];
+            uint32_t sfa[M_TILES];
             #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
+            for (int mt = 0; mt < M_TILES; ++mt) {
                 const int r = mt * 16 + g;
                 af[mt][0] = lds_b32_v26(&s_a[cur][r][bo]);
                 af[mt][1] = lds_b32_v26(&s_a[cur][r + 8][bo]);
@@ -160,8 +174,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
                 const uint32_t b1 = lds_b32_v26(&s_w[cur][n][bo + 16]);
                 const uint32_t sb = lds_b32_v26(&s_sw[cur][n][kk << 2]);
                 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    mma_nvfp4_m16n8k64_v26(af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sb, acc[mt][nt]);
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    if (row0 + mt * 16 < B) {
+                        mma_nvfp4_m16n8k64_v26(af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sb, acc[mt][nt]);
+                    }
                 }
             }
         }
@@ -170,72 +186,76 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         if ((it & 15) == 15) {
             const int vt0 = v_beg + (it >> 4) * V27_LM_BN;
             #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int r_lo = mt * 16 + g;
-                const int r_hi = r_lo + 8;
-                const float rs_lo = s_rs[r_lo];
-                const float rs_hi = s_rs[r_hi];
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const int slab_row = row0 + mt * 16;
+                if (slab_row >= B) break;
+                const float rs_lo = s_rs[mt * 16 + g];
+                const float rs_hi = s_rs[mt * 16 + g + 8];
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int col = warp * 32 + nt * 8 + (tq << 1);
                     const bool ok0 = vt0 + col < v_end;
                     const bool ok1 = vt0 + col + 1 < v_end;
-                    *reinterpret_cast<float2*>(&s_tile[r_lo][col]) = make_float2(
+                    *reinterpret_cast<float2*>(&s_tile[g][col]) = make_float2(
                         ok0 ? acc[mt][nt][0] * rs_lo : neg_inf, ok1 ? acc[mt][nt][1] * rs_lo : neg_inf
                     );
-                    *reinterpret_cast<float2*>(&s_tile[r_hi][col]) = make_float2(
+                    *reinterpret_cast<float2*>(&s_tile[g + 8][col]) = make_float2(
                         ok0 ? acc[mt][nt][2] * rs_hi : neg_inf, ok1 ? acc[mt][nt][3] * rs_hi : neg_inf
                     );
                     #pragma unroll
                     for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.0f;
                 }
-            }
-            __syncthreads();
+                __syncthreads();
 
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                const int lr = warp * 8 + r;
-                const int grow = row0 + lr;
-                if (grow < B) {
-                    const uint32_t* row_mask = (d_vocab_mask != nullptr && mask_words > 0)
-                        ? (d_vocab_mask + (size_t)grow * (size_t)mask_words)
-                        : nullptr;
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int col = j * 32 + lane;
-                        const int32_t vid = vt0 + col;
-                        bool allowed = (vid < v_end);
-                        if (allowed && row_mask != nullptr) {
-                            const int widx = vid >> 5;
-                            allowed = (widx < mask_words) && (((__ldg(&row_mask[widx]) >> (vid & 31)) & 1u) != 0u);
-                        }
-                        const float val = allowed ? s_tile[lr][col] : neg_inf;
-                        const bool cand = allowed && (val == val) &&
-                                          (fill_cnt[r] < V27_TOPK || val > cur_min[r]);
-                        unsigned mask = __ballot_sync(0xffffffffu, cand);
-                        while (mask != 0u) {
-                            const int src = __ffs(mask) - 1;
-                            mask &= mask - 1u;
-                            const float cv = __shfl_sync(0xffffffffu, val, src);
-                            const int32_t ci = __shfl_sync(0xffffffffu, vid, src);
-                            warp_topk_insert_sm120(cv, ci, V27_TOPK, lane, tk_v[r], tk_i[r], cur_min[r], fill_cnt[r]);
+                #pragma unroll
+                for (int r = 0; r < WARP_ROWS; ++r) {
+                    const int lr = warp * WARP_ROWS + r;
+                    const int grow = slab_row + lr;
+                    if (grow < B) {
+                        const uint32_t* row_mask = (d_vocab_mask != nullptr && mask_words > 0)
+                            ? (d_vocab_mask + (size_t)grow * (size_t)mask_words)
+                            : nullptr;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int col = j * 32 + lane;
+                            const int32_t vid = vt0 + col;
+                            bool allowed = (vid < v_end);
+                            if (allowed && row_mask != nullptr) {
+                                const int widx = vid >> 5;
+                                allowed = (widx < mask_words) && (((__ldg(&row_mask[widx]) >> (vid & 31)) & 1u) != 0u);
+                            }
+                            const float val = allowed ? s_tile[lr][col] : neg_inf;
+                            const bool cand = allowed && (val == val) &&
+                                              (fill_cnt[mt][r] < V27_TOPK || val > cur_min[mt][r]);
+                            unsigned mask = __ballot_sync(0xffffffffu, cand);
+                            while (mask != 0u) {
+                                const int src = __ffs(mask) - 1;
+                                mask &= mask - 1u;
+                                const float cv = __shfl_sync(0xffffffffu, val, src);
+                                const int32_t ci = __shfl_sync(0xffffffffu, vid, src);
+                                warp_topk_insert_sm120(cv, ci, V27_TOPK, lane, tk_v[mt][r], tk_i[mt][r], cur_min[mt][r], fill_cnt[mt][r]);
+                            }
                         }
                     }
                 }
+                __syncthreads();
             }
         }
     }
 
     #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int row = row0 + warp * 8 + r;
-        if (row < B) {
-            float v = (lane < fill_cnt[r]) ? tk_v[r] : neg_inf;
-            int32_t id = (lane < fill_cnt[r]) ? tk_i[r] : 0x7fffffff;
-            warp_sort32_desc_v27(v, id, lane);
-            const size_t base = ((size_t)row * nvb + vb) * V27_TOPK + lane;
-            out_vals[base] = v;
-            out_ids[base] = (id == 0x7fffffff) ? -1 : id;
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        #pragma unroll
+        for (int r = 0; r < WARP_ROWS; ++r) {
+            const int row = row0 + mt * 16 + warp * WARP_ROWS + r;
+            if (row < B) {
+                float v = (lane < fill_cnt[mt][r]) ? tk_v[mt][r] : neg_inf;
+                int32_t id = (lane < fill_cnt[mt][r]) ? tk_i[mt][r] : 0x7fffffff;
+                warp_sort32_desc_v27(v, id, lane);
+                const size_t base = ((size_t)row * nvb + vb) * V27_TOPK + lane;
+                out_vals[base] = v;
+                out_ids[base] = (id == 0x7fffffff) ? -1 : id;
+            }
         }
     }
 
@@ -752,8 +772,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int g = lane >> 2;
     const int t = lane & 3;
     const float scale = rsqrtf(128.0f);
-    if (kvh > 1 || block_size < 2 || (block_size & 1) != 0) return;
-    const int pairs_per_slot = block_size >> 1;
+    if (kvh > 1 || block_size < 1) return;
+    const int pairs_per_slot = (block_size + 1) >> 1;
     const int slot_idx = blockIdx.z / pairs_per_slot;
     const int tok_pair = blockIdx.z - slot_idx * pairs_per_slot;
 
@@ -766,6 +786,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int ctx_lo = (d_ctx_from != nullptr) ? max(0, min(prefix, d_ctx_from[slot_idx])) : 0;
     const int qb0 = tok_pair * 2;
     const int qb1 = qb0 + 1;
+    const bool has_qb1 = (qb1 < block_size);
     const int min_ctx_start = max(ctx_lo, prefix + qb0 - 2047);
     const int ctx_count = max(0, prefix - min_ctx_start);
     const int per = (ctx_count + num_splits - 1) / num_splits;
@@ -774,17 +795,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int n_ctx = max(0, k_end - k_beg);
     const int total = n_ctx + ((split == 0) ? block_size : 0);
     const int start0 = max(ctx_lo, prefix + qb0 - 2047);
-    const int start1 = max(ctx_lo, prefix + qb1 - 2047);
+    const int start1 = max(ctx_lo, prefix + (has_qb1 ? qb1 : qb0) - 2047);
 
     const __nv_bfloat16* q0 = qkv_slot + (size_t)qb0 * 2560 + (kvh * 8 + g) * 128 + 2 * t;
-    const __nv_bfloat16* q1 = q0 + 2560;
+    const __nv_bfloat16* q1 = has_qb1 ? (q0 + 2560) : q0;
     uint32_t qf[8][4];
     #pragma unroll
     for (int ks = 0; ks < 8; ++ks) {
         qf[ks][0] = lds_u32_bf16_v21_sm120(q0 + ks * 16);
-        qf[ks][1] = lds_u32_bf16_v21_sm120(q1 + ks * 16);
+        qf[ks][1] = has_qb1 ? lds_u32_bf16_v21_sm120(q1 + ks * 16) : 0u;
         qf[ks][2] = lds_u32_bf16_v21_sm120(q0 + ks * 16 + 8);
-        qf[ks][3] = lds_u32_bf16_v21_sm120(q1 + ks * 16 + 8);
+        qf[ks][3] = has_qb1 ? lds_u32_bf16_v21_sm120(q1 + ks * 16 + 8) : 0u;
     }
 
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
@@ -898,13 +919,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
         for (int nt = 0; nt < 4; ++nt) {
             const int d = warp * 32 + nt * 8 + 2 * t;
             *reinterpret_cast<float2*>(&partial_out[idx0 * 128 + d]) = make_float2(o[nt][0], o[nt][1]);
-            *reinterpret_cast<float2*>(&partial_out[idx1 * 128 + d]) = make_float2(o[nt][2], o[nt][3]);
+            if (has_qb1) {
+                *reinterpret_cast<float2*>(&partial_out[idx1 * 128 + d]) = make_float2(o[nt][2], o[nt][3]);
+            }
         }
         if (warp == 0 && t == 0) {
             partial_m[idx0] = m0;
             partial_l[idx0] = l0;
-            partial_m[idx1] = m1;
-            partial_l[idx1] = l1;
+            if (has_qb1) {
+                partial_m[idx1] = m1;
+                partial_l[idx1] = l1;
+            }
         }
     }
     if (num_splits == 1 && out != nullptr) {
@@ -914,7 +939,9 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
         for (int nt = 0; nt < 4; ++nt) {
             const int d = warp * 32 + nt * 8 + 2 * t;
             *reinterpret_cast<__nv_bfloat162*>(&out[r0 * 128 + d]) = __floats2bfloat162_rn(o[nt][0] * inv0, o[nt][1] * inv0);
-            *reinterpret_cast<__nv_bfloat162*>(&out[r1 * 128 + d]) = __floats2bfloat162_rn(o[nt][2] * inv1, o[nt][3] * inv1);
+            if (has_qb1) {
+                *reinterpret_cast<__nv_bfloat162*>(&out[r1 * 128 + d]) = __floats2bfloat162_rn(o[nt][2] * inv1, o[nt][3] * inv1);
+            }
         }
     }
     pdl_launch_dependents();

@@ -38,6 +38,12 @@
 #define V27_CK 16
 #define V27_GDN_LD 136
 #define V27_GDN_TLD 24
+
+// Zero-extra-SMEM XOR swizzle for transposed key tile s_kth/s_ktl[128][V27_GDN_TLD]:
+// eliminates 16-way bank conflicts on stride-4 row writes while preserving 4-byte bf16x2 alignment.
+__device__ __forceinline__ int kt_swz_v27(int d, int t) {
+    return t ^ (((d >> 3) & 7) << 1);
+}
 #define V27_GDN_YLD 132
 
 // ============================================================================
@@ -169,7 +175,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v2
         if (tid < V27_LM_BM) {
             cp_async_8_zfill_v26(&s_sa[stage][tid][0], act_scales + (size_t)sa_row * 128 + kt * 8, sa_bytes);
         }
-        const uint64_t w_policy = v9p_make_evict_first_policy();
+        // Keep 286 MiB vocab shared in L2 across sibling M-slabs whenever gridDim.y > 1.
+        const uint64_t w_policy = (gridDim.y > 1u)
+            ? createpolicy_l2_evict_normal_sm120()
+            : v9p_make_evict_first_policy();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int idx = tid + pass * 128;
@@ -600,10 +609,10 @@ extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recu
             split_pack_bf16x2_v27(qv.z, qv.w, h1, l1);
             *reinterpret_cast<uint2*>(&s_qh[t][d]) = make_uint2(h0, h1);
             *reinterpret_cast<uint2*>(&s_ql[t][d]) = make_uint2(l0, l1);
-            split_bf16_v27(kv.x, s_kth[d][t], s_ktl[d][t]);
-            split_bf16_v27(kv.y, s_kth[d + 1][t], s_ktl[d + 1][t]);
-            split_bf16_v27(kv.z, s_kth[d + 2][t], s_ktl[d + 2][t]);
-            split_bf16_v27(kv.w, s_kth[d + 3][t], s_ktl[d + 3][t]);
+            split_bf16_v27(kv.x, s_kth[d][kt_swz_v27(d, t)], s_ktl[d][kt_swz_v27(d, t)]);
+            split_bf16_v27(kv.y, s_kth[d + 1][kt_swz_v27(d + 1, t)], s_ktl[d + 1][kt_swz_v27(d + 1, t)]);
+            split_bf16_v27(kv.z, s_kth[d + 2][kt_swz_v27(d + 2, t)], s_ktl[d + 2][kt_swz_v27(d + 2, t)]);
+            split_bf16_v27(kv.w, s_kth[d + 3][kt_swz_v27(d + 3, t)], s_ktl[d + 3][kt_swz_v27(d + 3, t)]);
         }
         {
             const int i = tid >> 4;
@@ -719,9 +728,11 @@ extern "C" __global__ __launch_bounds__(256, 1) void gdn_prefill_tc_chunk16_recu
                 const int kr = n * 8 + g;
                 #pragma unroll
                 for (int e = 0; e < 4; ++e) s_acc[n][e] *= dec_last;
+                const int k0c = kt_swz_v27(kr, tq << 1);
+                const int k1c = kt_swz_v27(kr, (tq << 1) + 8);
                 mma_bf16x3_v27(ah, al,
-                               ld_bf16x2_v27(&s_kth[kr][tq << 1]), ld_bf16x2_v27(&s_kth[kr][(tq << 1) + 8]),
-                               ld_bf16x2_v27(&s_ktl[kr][tq << 1]), ld_bf16x2_v27(&s_ktl[kr][(tq << 1) + 8]), s_acc[n]);
+                               ld_bf16x2_v27(&s_kth[kr][k0c]), ld_bf16x2_v27(&s_kth[kr][k1c]),
+                               ld_bf16x2_v27(&s_ktl[kr][k0c]), ld_bf16x2_v27(&s_ktl[kr][k1c]), s_acc[n]);
             }
         }
         __syncthreads();

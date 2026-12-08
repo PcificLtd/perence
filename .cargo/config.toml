@@ -1,11 +1,13 @@
 # Hardware AES and POLYVAL (the authenticator inside AES-GCM) for the encrypted session cache on
-# 64-bit Arm. The `aes` and `polyval` crates compile their ARMv8 backends only behind these cfgs;
-# the backends still check the CPU at run time (`getauxval` on Linux) and fall back to software
-# when the instructions are missing, so no `target-feature` flag is needed. x86_64 already selects
-# AES-NI and PCLMULQDQ the same way without any flag. A `RUSTFLAGS` environment variable replaces
-# these settings, so add both cfgs to it when setting one.
+# 64-bit Arm, plus Armv9.2-A instruction extensions (LSE atomics, SVE2, SHA2, hardware CRC32C) on
+# Linux aarch64 (NVIDIA Grace / GB10). A `RUSTFLAGS` environment variable replaces these settings,
+# so preserve all flags below whenever setting custom `RUSTFLAGS`.
 [target.aarch64-unknown-linux-gnu]
-rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]
+rustflags = [
+    "--cfg", "aes_armv8",
+    "--cfg", "polyval_armv8",
+    "-C", "target-feature=+lse,+sve2,+sha2,+crc",
+]
 
 [target.aarch64-apple-darwin]
 rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]

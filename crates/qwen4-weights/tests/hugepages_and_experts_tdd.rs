@@ -190,3 +190,78 @@ fn reorder_nvfp4_experts_preserves_bit_exact_values_through_logical_to_physical(
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_aligned_huge_buffer_maps_real_2mib_anon_hugepages_unlike_alloc_zeroed_first() {
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+    fn smaps_anon_hugepages_kb(addr: usize, len: usize) -> Option<usize> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").ok()?;
+        let end = addr.saturating_add(len);
+        let mut in_range = false;
+        let mut total_kb = 0usize;
+        for line in smaps.lines() {
+            if let Some(range) = line.split_whitespace().next()
+                && let Some((lo_s, hi_s)) = range.split_once('-')
+                && let (Ok(lo), Ok(hi)) = (
+                    usize::from_str_radix(lo_s, 16),
+                    usize::from_str_radix(hi_s, 16),
+                )
+            {
+                in_range = hi > addr && lo < end;
+                continue;
+            }
+            if in_range && let Some(rest) = line.strip_prefix("AnonHugePages:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    total_kb += kb;
+                }
+            }
+        }
+        Some(total_kb)
+    }
+
+    let size = 16 * 1024 * 1024usize;
+    let layout = Layout::from_size_align(size, HUGE_PAGE_SIZE).unwrap();
+    // Pre-fix pattern: alloc_zeroed faults 4 KiB base pages before madvise(MADV_HUGEPAGE).
+    // SAFETY: valid 2 MiB-aligned 16 MiB layout.
+    let pre_ptr = unsafe { alloc_zeroed(layout) };
+    assert!(!pre_ptr.is_null());
+    // Touch every 4 KiB page as pre-fix alloc_zeroed + write would before madvise.
+    // SAFETY: pre_ptr is valid for `size` bytes.
+    unsafe {
+        for off in (0..size).step_by(4096) {
+            std::ptr::write_volatile(pre_ptr.add(off), 0);
+        }
+    }
+    let _ = advise_hugepages(pre_ptr, size).unwrap();
+    let pre_thp_kb = smaps_anon_hugepages_kb(pre_ptr as usize, size).unwrap_or(0);
+    // SAFETY: allocated with `layout`.
+    unsafe { dealloc(pre_ptr, layout) };
+
+    // Post-fix pattern: AlignedHugeBuffer issues MADV_HUGEPAGE before zero-fill page faults.
+    let fixed = AlignedHugeBuffer::new_zeroed(size).expect("AlignedHugeBuffer::new_zeroed(16 MiB)");
+    let post_thp_kb = smaps_anon_hugepages_kb(fixed.as_ptr() as usize, size).unwrap_or(0);
+    let thp_mode = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .unwrap_or_default();
+    eprintln!(
+        "[BENCH_ITEM_G_HUGEPAGES] THP mode={} | pre-fix(alloc_zeroed->madvise) AnonHugePages={} KiB | post-fix(madvise->zero) AnonHugePages={} KiB",
+        thp_mode.trim(),
+        pre_thp_kb,
+        post_thp_kb
+    );
+    if thp_mode.contains("[madvise]") {
+        assert_eq!(
+            pre_thp_kb, 0,
+            "pre-fix alloc_zeroed-before-madvise should fault 4 KiB pages under [madvise] THP"
+        );
+        assert!(
+            post_thp_kb >= 14 * 1024,
+            "post-fix AlignedHugeBuffer must map 2 MiB hugepages under [madvise] THP, got {post_thp_kb} KiB"
+        );
+    }
+}

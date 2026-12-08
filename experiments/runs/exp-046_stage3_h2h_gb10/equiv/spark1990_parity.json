@@ -1,0 +1,244 @@
+{
+  "host": {
+    "schema_version": "2.0.0",
+    "captured_at_unix_ms": 1796683955965,
+    "host_label": "node-a",
+    "kernel_version": {
+      "state": "present",
+      "value": "7.0.0-1025-nvidia"
+    },
+    "nvidia_driver_version": {
+      "state": "present",
+      "value": "580.196.07"
+    },
+    "cuda_driver_version": {
+      "state": "present",
+      "value": "13.0"
+    },
+    "cuda_toolkit_version": {
+      "state": "present",
+      "value": "13.0"
+    },
+    "gpu_name": {
+      "state": "present",
+      "value": "NVIDIA GB10"
+    },
+    "vbios_version": {
+      "state": "present",
+      "value": "9A.0B.34.00.00"
+    },
+    "gpu_clocks_max_sm_mhz": {
+      "state": "present",
+      "value": 3003
+    },
+    "gpu_clocks_max_mem_mhz": {
+      "state": "not_supported_by_hardware"
+    },
+    "gpu_app_clocks_sm_mhz": {
+      "state": "present",
+      "value": 2418
+    },
+    "gpu_app_clocks_mem_mhz": {
+      "state": "not_supported_by_hardware"
+    },
+    "power_limit_w": {
+      "state": "not_supported_by_hardware"
+    },
+    "power_default_limit_w": {
+      "state": "not_supported_by_hardware"
+    },
+    "power_min_limit_w": {
+      "state": "not_supported_by_hardware"
+    },
+    "power_max_limit_w": {
+      "state": "not_supported_by_hardware"
+    },
+    "persistence_mode": {
+      "state": "present",
+      "value": "Enabled"
+    },
+    "ecc_mode_current": {
+      "state": "not_supported_by_hardware"
+    },
+    "ecc_mode_pending": {
+      "state": "not_supported_by_hardware"
+    },
+    "cpu_governors": {
+      "state": "present",
+      "value": [
+        "performance"
+      ]
+    },
+    "thp_enabled": {
+      "state": "present",
+      "value": "madvise"
+    },
+    "thp_defrag": {
+      "state": "present",
+      "value": "madvise"
+    },
+    "hugepages_total": {
+      "state": "present",
+      "value": 0
+    },
+    "hugepages_size_kb": {
+      "state": "present",
+      "value": 2048
+    },
+    "mem_total_mib": {
+      "state": "present",
+      "value": 124608.04296875
+    },
+    "mem_available_mib": {
+      "state": "present",
+      "value": 118001.2265625
+    },
+    "swap_total_mib": {
+      "state": "present",
+      "value": 16383.99609375
+    },
+    "swap_used_mib": {
+      "state": "present",
+      "value": 0.0
+    },
+    "room_temp_c": null
+  },
+  "workload": {
+    "weights_sha256": "22d3934f88ef9600a183ed3f0e4246192e29188ce0d147eeba94772721fe7397",
+    "quantization": "NVFP4",
+    "tokenizer_sha256": "39c3c247bfcaa124e6f5a8a1b17ab81df4b6f3fef462d415064288d8187721af",
+    "context_lengths": [
+      256,
+      1024,
+      2048,
+      8192,
+      131072
+    ],
+    "concurrency_levels": [
+      1,
+      4,
+      8,
+      16
+    ],
+    "sampling_settings": {
+      "per_category": {
+        "cat01_business_chat": {
+          "temperature": 0.2,
+          "top_p": 0.95,
+          "top_k": null
+        },
+        "cat02_multiturn_support": {
+          "temperature": 0.2,
+          "top_p": 0.95,
+          "top_k": null
+        },
+        "cat03_long_rag": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "cat04_executive_summary": {
+          "temperature": 0.2,
+          "top_p": 0.95,
+          "top_k": null
+        },
+        "cat05_strict_json": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "cat06_multiturn_tools": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "cat07_long_report": {
+          "temperature": 0.2,
+          "top_p": 0.95,
+          "top_k": null
+        },
+        "cat08_business_reasoning": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "cat09_code_sql": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "cat10_adversarial_refusal": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "cat11_png_chart_vision": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        },
+        "n128k_needle": {
+          "temperature": 0.0,
+          "top_p": 1.0,
+          "top_k": null
+        }
+      },
+      "seed": 20270419,
+      "seed_formula": "(seed ^ item_id) & 0x7FFF_FFFF"
+    },
+    "reasoning_effort_override": null,
+    "reasoning_effort_by_category": {
+      "cat01_business_chat": "low",
+      "cat02_multiturn_support": "low",
+      "cat03_long_rag": "medium",
+      "cat04_executive_summary": "low",
+      "cat05_strict_json": "low",
+      "cat06_multiturn_tools": "medium",
+      "cat07_long_report": "low",
+      "cat08_business_reasoning": "medium",
+      "cat09_code_sql": "medium",
+      "cat10_adversarial_refusal": "medium",
+      "cat11_png_chart_vision": "low",
+      "n128k_needle": "medium"
+    },
+    "max_tokens": {
+      "cat01_business_chat": 1024,
+      "cat02_multiturn_support": 1024,
+      "cat03_long_rag": 1280,
+      "cat04_executive_summary": 1280,
+      "cat05_strict_json": 1024,
+      "cat06_multiturn_tools": 1280,
+      "cat07_long_report": 3072,
+      "cat08_business_reasoning": 2048,
+      "cat09_code_sql": 1536,
+      "cat10_adversarial_refusal": 1536,
+      "cat11_png_chart_vision": 1024,
+      "n128k_needle": 1280
+    },
+    "workload_manifest_sha256": "275d382b6ef8251e9ce6081a32ffdcde6d98a9013a6975fa7b8526c11e03d4d3",
+    "warmup_procedure": {
+      "request_count": 3,
+      "prompt_tokens": 256,
+      "max_tokens": 64
+    }
+  },
+  "idle_baseline": {
+    "duration_secs": 5,
+    "sample_count": 5,
+    "idle_temp_start_c": {
+      "state": "present",
+      "value": 45.0
+    },
+    "idle_temp_mean_c": {
+      "state": "present",
+      "value": 45.0
+    },
+    "idle_temp_peak_c": {
+      "state": "present",
+      "value": 45.0
+    },
+    "compute_apps_probe_ok": true,
+    "compute_apps_probe_error": null,
+    "background_gpu_processes": []
+  }
+}

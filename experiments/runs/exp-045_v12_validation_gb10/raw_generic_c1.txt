@@ -1,0 +1,9 @@
+
+PCIFIC raw bench: v12-7199776-generic-c1 | http://127.0.0.1:18550 | model Qwen4-35B-A3B-NVFP4 | profile Generic | seed 20261206
+
+== C=1 (wall 19.3s, 0 aborted on purpose) ==
+tool             pass/jobs jobs/min out tok/s  job wall p50/p95    ttft p50/p95   itl p50/p95 dec tok/s min/p50 burst p95    prompt  complete    cached schema   cite advers  len loop
+ALL                0/1         0.00       0.0    19340/19340        529/3330        23/28        103.4/109.4           28     40590      1538     31923      -      -      -    0    0
+orbit              0/1         0.00       0.0    19340/19340        529/3330        23/28        103.4/109.4           28     40590      1538     31923      -      -      -    0    0
+top failures: orbit_no_terminal_tool x1
+saved /home/maximillan/stage2_v12_7199776/raw_generic_c1.json

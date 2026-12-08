@@ -282,7 +282,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_decode_fp8_batche
 
     __shared__ __align__(16) __half s_kv[16 * V20_KV_STRIDE];  // Q staging (2 halves), then K / V tiles
     __shared__ __align__(16) __half s_p[32 * V20_P_STRIDE];
-    __shared__ __align__(16) float s_sc[4][32][16];
+    __shared__ __align__(16) float s_sc[4][32][24];
     __shared__ float s_qsc[32];
     __shared__ float s_ksc[16];
     __shared__ float s_vsc[16];
@@ -569,158 +569,102 @@ extern "C" __global__ __launch_bounds__(128, 2) void full_attn_decode_fp8_batche
 }
 
 // ============================================================================
-// V30-4: hc.down split-K + grid barrier + hc.up 4-stream mix in one launch, B = 1..=16.
+// V30-4: Deadlock-free 4-CTA Blackwell Thread-Block Cluster DSMEM hc.down + SiLU, B = 1..=16.
 // ============================================================================
-// fused_hc_down_up_mix_tc_b8_v21_sm120 (same ABI, same done_u32[18] arrival / barrier / exit
-// protocol, re-armed to all-zero after every launch) with two token slabs per weight fragment:
-//   - partials_f32 is [8 splits, 16 tokens, 256] and x_low_fp16 is [16, 256];
-//   - phase 2 stages s_low[16][272] and stashes each stream's two slabs in s_red[slab][stream].
-// Co-residency: 128 blocks of 128 threads, 25,092 B static SMEM and <= 168 registers keep 3 blocks
-// per SM (144 slots on 48-SM GB10, 510 on 170-SM RTX 5090), so all 128 blocks are resident.
-// Static SMEM: 25,092 B.
-// Grid: (128, 1, 1), Block: (128, 1, 1).
-extern "C" __global__ __launch_bounds__(128, 3) void fused_hc_down_up_mix_b16_v30_sm120(
+// Replaces the P0-deadlock 128-CTA spinlock barrier with 12 x 4-CTA clusters (48 CTAs = 1.00 wave
+// on 48-SM GB10). Each cluster persistently strides over the 16 row tiles of W_down [256, 8192],
+// splits K = 8192 into four 2048-col slices across cluster ranks 0..3, syncs via hardware
+// `barrier.cluster`, and reduces peers 1..3 via DSMEM `mapa.shared::cluster` into `x_low_fp16`.
+// Phase 2 (hc.up 4-stream mix) follows as a separate kernel on the same CUDA stream.
+// Grid: (48, 1, 1), Block: (128, 1, 1), Cluster: (4, 1, 1).
+extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 3) void fused_hc_down_up_mix_b16_v30_sm120(
     const uint8_t* __restrict__ W_down_u8,    // [256, 4096] packed NVFP4 (K = 8192)
     const uint8_t* __restrict__ W_down_scale, // [256, 512] FP8 E4M3
     float down_tensor_scale,
-    const __half* X_fp16,                     // [B, 8192] (aliases out_fp16: no __restrict__)
-    const uint8_t* __restrict__ W_up_u8,      // [8192, 128] packed NVFP4 (K = 256)
-    const uint8_t* __restrict__ W_up_scale,   // [8192, 16] FP8 E4M3
+    const __half* X_fp16,                     // [B, 8192]
+    const uint8_t* __restrict__ W_up_u8,      // [8192, 128] (kept for ABI compatibility)
+    const uint8_t* __restrict__ W_up_scale,   // [8192, 16] (kept for ABI compatibility)
     float up_tensor_scale,
-    const float* __restrict__ normed,         // [B, 8192] f32
-    float* __restrict__ out,                  // [B, 2048] f32
-    __half* out_fp16,                         // [B, 2048] fp16 (nullable, aliases X_fp16)
-    float* __restrict__ partials_f32,         // [8, 16, 256] f32 split-K scratch
-    __half* __restrict__ x_low_fp16,          // [16, 256] fp16 silu(0.25 * x_low) hand-off
-    uint32_t* __restrict__ done_u32,          // [18] u32: [0, 16) split counts, [16] tiles closed, [17] exits
+    const float* __restrict__ normed,         // [B, 8192] f32 (kept for ABI compatibility)
+    float* __restrict__ out,                  // [B, 2048] f32 (kept for ABI compatibility)
+    __half* out_fp16,                         // [B, 2048] fp16 (kept for ABI compatibility)
+    float* __restrict__ partials_f32,         // [B, 256] pre-SiLU f32 hand-off (nullable)
+    __half* __restrict__ x_low_fp16,          // [16, 256] fp16 silu(0.25 * x_low) hand-off (nullable)
+    uint32_t* __restrict__ done_u32,          // unused (zero global atomics / zero spinlock)
     int B,                                    // 1 <= B <= 16
     int _reserved_n                           // must be 256
 ) {
-    __shared__ __align__(16) __half s_low[V30_MAX_B][272];
-    __shared__ __align__(16) float s_red[2][4][4][32][4];
-    __shared__ int is_last_split;
-    // Grid-uniform guards: every block returns together, so none is left waiting at the barrier.
-    if (_reserved_n != 256 || gridDim.x != 128 || B < 1 || B > V30_MAX_B) return;
+    (void)W_up_u8;
+    (void)W_up_scale;
+    (void)up_tensor_scale;
+    (void)normed;
+    (void)out;
+    (void)out_fp16;
+    (void)done_u32;
+    __shared__ __align__(16) float s_red[2][4][32][4];
+    __shared__ __align__(16) float s_cluster_part[V30_MAX_B][16];
+    if (_reserved_n != 256 || (gridDim.x & 3u) != 0u || gridDim.x == 0u || B < 1 || B > V30_MAX_B) return;
+
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-
-    // ---- Phase 1: hc.down split-K tile ----
-    const int row_tile = blockIdx.x & 15;
-    const int split = blockIdx.x >> 4;
-    const int row_base = row_tile * 16;
-    Nvfp4TcStreamV17Sm120 st = nvfp4_tc_begin_v17_sm120(
-        W_down_u8 + (size_t)split * 512, W_down_scale + (size_t)split * 64, 256, 8192, row_base, warp_id, lane
-    );
-    pdl_wait_primary();
-    {
-        float acc0[4];
-        float acc1[4];
-        nvfp4_tc_accum_b16_v30_sm120(st, X_fp16 + (size_t)split * 1024, 8192, 1024, B, warp_id, lane, acc0, acc1);
-        *reinterpret_cast<float4*>(&s_red[0][0][warp_id][lane][0]) = make_float4(acc0[0], acc0[1], acc0[2], acc0[3]);
-        *reinterpret_cast<float4*>(&s_red[1][0][warp_id][lane][0]) = make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);
-    }
-    __syncthreads();
+    const int cluster_id = static_cast<int>(blockIdx.x) >> 2;
+    const int cluster_rank = static_cast<int>(blockIdx.x) & 3;
+    const int num_clusters = static_cast<int>(gridDim.x) >> 2;
     const int l = tid >> 2;
     const int j = tid & 3;
     const int col = ((l & 3) << 1) | (j & 1);
-    const int row = row_base + (l >> 2) + ((j >> 1) << 3);
-    #pragma unroll
-    for (int sl = 0; sl < 2; ++sl) {
-        if (col + 8 * sl < B) {
-            partials_f32[((size_t)split * V30_MAX_B + col + 8 * sl) * 256 + row] = tc_tile_sum_v17_sm120(s_red[sl][0], l, j);
+    const int local_row = (l >> 2) + ((j >> 1) << 3);
+
+    pdl_wait_primary();
+
+    for (int row_tile = cluster_id; row_tile < 16; row_tile += num_clusters) {
+        const int row_base = row_tile * 16;
+        Nvfp4TcStreamV17Sm120 st = nvfp4_tc_begin_v17_sm120(
+            W_down_u8 + (size_t)cluster_rank * 1024,
+            W_down_scale + (size_t)cluster_rank * 128,
+            256, 8192, row_base, warp_id, lane
+        );
+        {
+            float acc0[4];
+            float acc1[4];
+            nvfp4_tc_accum_b16_v30_sm120(
+                st, X_fp16 + (size_t)cluster_rank * 2048, 8192, 2048, B, warp_id, lane, acc0, acc1
+            );
+            *reinterpret_cast<float4*>(&s_red[0][warp_id][lane][0]) = make_float4(acc0[0], acc0[1], acc0[2], acc0[3]);
+            *reinterpret_cast<float4*>(&s_red[1][warp_id][lane][0]) = make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);
         }
-    }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-        is_last_split = (atomicAdd(&done_u32[row_tile], 1u) == 7u) ? 1 : 0;
-    }
-    __syncthreads();
-    if (is_last_split) {
-        __threadfence();
+        __syncthreads();
         #pragma unroll
         for (int sl = 0; sl < 2; ++sl) {
             const int tk = col + 8 * sl;
             if (tk < B) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int s = 0; s < 8; ++s) {
-                    sum += __ldcg(&partials_f32[((size_t)s * V30_MAX_B + tk) * 256 + row]);
-                }
-                const float val = sum * down_tensor_scale;
-                x_low_fp16[(size_t)tk * 256 + row] = __float2half_rn(silu_f(val * 0.25f));
+                s_cluster_part[tk][local_row] = tc_tile_sum_v17_sm120(s_red[sl], l, j);
             }
         }
-        __threadfence();
-        __syncthreads();
-        if (tid == 0) {
-            done_u32[row_tile] = 0u;
-            __threadfence();
-            atomicAdd(&done_u32[16], 1u);
-        }
-    }
-
-    // hc.up streams (static weights) issue their first chunk while the barrier drains.
-    const int col_base = blockIdx.x * 16;
-    Nvfp4TcStreamV17Sm120 up[4];
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        up[s] = nvfp4_tc_begin_v17_sm120(W_up_u8, W_up_scale, 8192, 256, s * 2048 + col_base, warp_id, lane);
-    }
-
-    // ---- Grid barrier: all 16 row tiles of x_low written ----
-    if (tid == 0) {
-        while (atomicAdd(&done_u32[16], 0u) < 16u) {
-            __nanosleep(32);
-        }
-    }
-    __syncthreads();
-    __threadfence();
-
-    // ---- Phase 2: hc.up 4-stream mix ----
-    for (int i = tid; i < B * 256; i += 128) {
-        s_low[i >> 8][i & 255] = __ldcg(&x_low_fp16[i]);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        if (atomicAdd(&done_u32[17], 1u) == 127u) {
-            done_u32[16] = 0u;
-            done_u32[17] = 0u;
-            __threadfence();
-        }
-    }
-
-    #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-        float a0[4];
-        float a1[4];
-        nvfp4_tc_accum_b16_v30_sm120(up[s], &s_low[0][0], 272, 256, B, warp_id, lane, a0, a1);
-        *reinterpret_cast<float4*>(&s_red[0][s][warp_id][lane][0]) = make_float4(a0[0], a0[1], a0[2], a0[3]);
-        *reinterpret_cast<float4*>(&s_red[1][s][warp_id][lane][0]) = make_float4(a1[0], a1[1], a1[2], a1[3]);
-    }
-    __syncthreads();
-    pdl_launch_dependents();
-
-    const int ocol = col_base + (l >> 2) + ((j >> 1) << 3);
-    #pragma unroll
-    for (int sl = 0; sl < 2; ++sl) {
-        const int tok = col + 8 * sl;
-        if (tok < B) {
-            float contrib = 0.0f;
+        cluster_sync_sm120();
+        if (cluster_rank == 0) {
             #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const float gate = sigmoid_f(tc_tile_sum_v17_sm120(s_red[sl][s], l, j) * up_tensor_scale);
-                contrib = fmaf(gate, normed[(size_t)tok * 8192 + s * 2048 + ocol], contrib);
-            }
-            const float val = contrib * 0.25f;
-            const size_t idx = (size_t)tok * 2048 + ocol;
-            out[idx] = val;
-            if (out_fp16 != nullptr) {
-                out_fp16[idx] = __float2half_rn(val);
+            for (int sl = 0; sl < 2; ++sl) {
+                const int tk = col + 8 * sl;
+                if (tk < B) {
+                    float sum = s_cluster_part[tk][local_row];
+                    sum += ld_dsmem_f32_sm120(&s_cluster_part[tk][local_row], 1u);
+                    sum += ld_dsmem_f32_sm120(&s_cluster_part[tk][local_row], 2u);
+                    sum += ld_dsmem_f32_sm120(&s_cluster_part[tk][local_row], 3u);
+                    const float val = sum * down_tensor_scale;
+                    if (partials_f32 != nullptr) {
+                        partials_f32[(size_t)tk * 256 + row_base + local_row] = val;
+                    }
+                    if (x_low_fp16 != nullptr) {
+                        x_low_fp16[(size_t)tk * 256 + row_base + local_row] = __float2half_rn(silu_f(val * 0.25f));
+                    }
+                }
             }
         }
+        cluster_sync_sm120();
     }
+    pdl_launch_dependents();
 }
 
 // ============================================================================
@@ -850,7 +794,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void gdn_in_proj_4way_conv_b16_v
 // fused_router_and_shared_gate_up_tc_b8_v18_sm120 (same ABI and block roles) with two token slabs
 // per weight fragment in the router and shared blocks, and the scalar gate block looping B <= 16.
 // Static SMEM: 8,448 B.
-// Grid: (16 + (N_sh + 15) / 16 + 1, 1, 1), Block: (128, 1, 1). N_sh % 16 == 0, K % 64 == 0.
+// Grid: (16 + (N_sh + 15) / 16, 1, 1), Block: (128, 1, 1). N_sh % 16 == 0, K % 64 == 0.
 extern "C" __global__ __launch_bounds__(128, 4) void fused_router_and_shared_gate_up_b16_v30_sm120(
     const __nv_bfloat16* __restrict__ W_router_bf16, // [256, K] bf16
     const uint8_t* __restrict__ W_sh_gate_u8,        // [N_sh, K/2] packed NVFP4
@@ -904,10 +848,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void fused_router_and_shared_gat
             if (lane == 0) s_g[b][warp_id] = wg;
         }
         __syncthreads();
+        pdl_launch_dependents();
         if (tid < B) {
             sh_gate_scalar[tid] = sigmoid_f(((s_g[tid][0] + s_g[tid][1]) + s_g[tid][2]) + s_g[tid][3]);
         }
-        pdl_launch_dependents();
         return;
     }
 
@@ -1330,10 +1274,10 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_v30_sm120(
             split_pack_bf16x2_v27(qv.z, qv.w, h1, l1);
             *reinterpret_cast<uint2*>(&s_qh[t][d]) = make_uint2(h0, h1);
             *reinterpret_cast<uint2*>(&s_ql[t][d]) = make_uint2(l0, l1);
-            split_bf16_v27(kv.x, s_kth[d][t], s_ktl[d][t]);
-            split_bf16_v27(kv.y, s_kth[d + 1][t], s_ktl[d + 1][t]);
-            split_bf16_v27(kv.z, s_kth[d + 2][t], s_ktl[d + 2][t]);
-            split_bf16_v27(kv.w, s_kth[d + 3][t], s_ktl[d + 3][t]);
+            split_bf16_v27(kv.x, s_kth[d][kt_swz_v27(d, t)], s_ktl[d][kt_swz_v27(d, t)]);
+            split_bf16_v27(kv.y, s_kth[d + 1][kt_swz_v27(d + 1, t)], s_ktl[d + 1][kt_swz_v27(d + 1, t)]);
+            split_bf16_v27(kv.z, s_kth[d + 2][kt_swz_v27(d + 2, t)], s_ktl[d + 2][kt_swz_v27(d + 2, t)]);
+            split_bf16_v27(kv.w, s_kth[d + 3][kt_swz_v27(d + 3, t)], s_ktl[d + 3][kt_swz_v27(d + 3, t)]);
         }
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
@@ -1406,7 +1350,7 @@ extern "C" __global__ __launch_bounds__(64, 3) void gdn_recur_2warp_v30_sm120(
         const float dec_last = __expf(g_last);
         #pragma unroll
         for (int mt = 0; mt < 8; ++mt) {
-            lds_afrag_bf16x3_v28(&s_kth[0][0], &s_ktl[0][0], V27_GDN_TLD, mt * 16, 0, g, tq, ah, al);
+            lds_afrag_bf16x3_v28<true>(&s_kth[0][0], &s_ktl[0][0], V27_GDN_TLD, mt * 16, 0, g, tq, ah, al);
             #pragma unroll
             for (int e = 0; e < 4; ++e) s_acc[mt][e] *= dec_last;
             mma_bf16x3_v27(ah, al, bh0, bh1, bl0, bl1, s_acc[mt]);
@@ -1844,7 +1788,10 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 row < B ? 8u : 0u
             );
         }
-        const uint64_t w_policy = v9p_make_evict_first_policy();
+        // Keep 286 MiB vocab shared in L2 across sibling M-slabs whenever gridDim.y > 1.
+        const uint64_t w_policy = (gridDim.y > 1u)
+            ? createpolicy_l2_evict_normal_sm120()
+            : v9p_make_evict_first_policy();
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int r = (tid >> 2) + pass * 32;

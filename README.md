@@ -241,4 +241,4 @@ See [`AGENTS.md`](AGENTS.md) for crate ownership and build targets.
 
 ## License
 
-Perence and the PCIFIC benchmark suite are licensed under the **MIT License**. See [`LICENSE`](LICENSE) for full text (`Copyright (c) 2026 PCIFIC Ltd`).
+Perence and the PCIFIC benchmark suite are licensed under the **MIT License**. See [`LICENSE`](LICENSE) for full text (`Copyright (c) 2026 Pcific Marketplaces Ltd`).

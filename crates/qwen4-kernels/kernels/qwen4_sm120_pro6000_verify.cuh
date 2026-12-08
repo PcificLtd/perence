@@ -189,7 +189,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_pingpong_multi_s
 
     for (int t = 0; t < K; ++t) {
         const size_t row = row0 + t;
-        const float* qkv_t = qkv + row * 8192;
+        const float* qkv_t = qkv + (size_t)row * 8192;
         const float q_raw = qkv_t[kh * 128 + tid];
         const float k_raw = qkv_t[2048 + kh * 128 + tid];
         s_q[tid] = q_raw;
@@ -257,7 +257,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_pingpong_multi_s
         __syncthreads();
 
         if (tid < 8) {
-            raw_out[row * 4096 + vh * 128 + dv_base + tid] =
+            raw_out[(size_t)row * 4096 + vh * 128 + dv_base + tid] =
                 s_red_y[0][tid] + s_red_y[1][tid] + s_red_y[2][tid] + s_red_y[3][tid];
         }
         if (t + 1 < K) {
@@ -334,7 +334,9 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_multi_slot
     const int c = blockIdx.z - layer * C;
     if (layer >= num_layers) return;
 
-    const int dv_base = col_tile << 3;
+    const bool full_sector = (gridDim.y == 8u);
+    const int n_passes = full_sector ? 2 : 1;
+    const int dv_tile_base = full_sector ? (col_tile << 4) : (col_tile << 3);
     const int kh = vh >> 1;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -342,14 +344,17 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_multi_slot
     const int k_grp = tid >> 3;
     const int col = tid & 7;
 
-    __shared__ __align__(16) __nv_bfloat16 s_state[128][8];
+    __shared__ __align__(16) __nv_bfloat16 s_state[128][16];
     __shared__ float s_k[128];
     __shared__ float s_red_v[4][8];
 
     pdl_wait_primary();
 
     const int adv = num_accepted[c];
-    if (adv >= K) return;
+    if (adv >= K) {
+        pdl_launch_dependents();
+        return;
+    }
 
     const size_t ptr_idx = (size_t)layer * max_slots_stride + c;
     const __nv_bfloat16* in_head = ssm_in_ptrs_all30[ptr_idx] + (size_t)vh * 128 * 128;
@@ -358,58 +363,82 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_replay_all30_multi_slot
     const __nv_bfloat16* kv_log = replay_kv_pool + lc * max_log_steps * (48 * 128);
     const float* gb_log = replay_gb_pool + lc * max_log_steps * 64;
 
-    *reinterpret_cast<uint4*>(&s_state[tid][0]) =
-        *reinterpret_cast<const uint4*>(in_head + (size_t)tid * 128 + dv_base);
-    __syncthreads();
-
-    float s_reg[8];
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        s_reg[r] = __bfloat162float(s_state[k_grp + (r << 4)][col]);
+    // 32B full-sector coalesced load when gridDim.y == 8 (eliminates 50% partial-sector waste).
+    if (full_sector) {
+        const int r0 = tid >> 1;
+        const int h0 = (tid & 1) << 3;
+        *reinterpret_cast<uint4*>(&s_state[r0][h0]) =
+            *reinterpret_cast<const uint4*>(in_head + (size_t)r0 * 128 + dv_tile_base + h0);
+        *reinterpret_cast<uint4*>(&s_state[r0 + 64][h0]) =
+            *reinterpret_cast<const uint4*>(in_head + (size_t)(r0 + 64) * 128 + dv_tile_base + h0);
+    } else {
+        *reinterpret_cast<uint4*>(&s_state[tid][0]) =
+            *reinterpret_cast<const uint4*>(in_head + (size_t)tid * 128 + dv_tile_base);
     }
+    __syncthreads();
 
     const int steps = min(max(adv, 0), max_log_steps);
-    for (int t = 0; t < steps; ++t) {
-        const size_t kv_t_base = (size_t)t * (48 * 128);
-        s_k[tid] = __bfloat162float(kv_log[kv_t_base + (size_t)kh * 128 + tid]);
-        const float decay = gb_log[(size_t)t * 64 + vh];
-        const float beta = gb_log[(size_t)t * 64 + 32 + vh];
-        __syncthreads();
-
-        float pred_v = 0.0f;
+    for (int sub = 0; sub < n_passes; ++sub) {
+        const int dv_base = dv_tile_base + (sub << 3);
+        const int s_col = (sub << 3) + col;
+        float s_reg[8];
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            const int ki = k_grp + (r << 4);
-            s_reg[r] *= decay;
-            pred_v = fmaf(s_reg[r], s_k[ki], pred_v);
+            s_reg[r] = __bfloat162float(s_state[k_grp + (r << 4)][s_col]);
         }
-        pred_v += __shfl_xor_sync(0xffffffffu, pred_v, 16);
-        pred_v += __shfl_xor_sync(0xffffffffu, pred_v, 8);
-        if (lane < 8) s_red_v[warp_id][col] = pred_v;
-        __syncthreads();
 
-        const float full_pred_v =
-            s_red_v[0][col] + s_red_v[1][col] + s_red_v[2][col] + s_red_v[3][col];
-        const float v_val = __bfloat162float(kv_log[kv_t_base + (size_t)(16 + vh) * 128 + dv_base + col]);
-        const float delta = beta * (v_val - full_pred_v);
-
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int ki = k_grp + (r << 4);
-            s_reg[r] = fmaf(s_k[ki], delta, s_reg[r]);
-        }
-        if (t + 1 < steps) {
+        for (int t = 0; t < steps; ++t) {
+            const size_t kv_t_base = (size_t)t * (48 * 128);
+            s_k[tid] = __bfloat162float(kv_log[kv_t_base + (size_t)kh * 128 + tid]);
+            const float decay = gb_log[(size_t)t * 64 + vh];
+            const float beta = gb_log[(size_t)t * 64 + 32 + vh];
             __syncthreads();
+
+            float pred_v = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int ki = k_grp + (r << 4);
+                s_reg[r] *= decay;
+                pred_v = fmaf(s_reg[r], s_k[ki], pred_v);
+            }
+            pred_v += __shfl_xor_sync(0xffffffffu, pred_v, 16);
+            pred_v += __shfl_xor_sync(0xffffffffu, pred_v, 8);
+            if (lane < 8) s_red_v[warp_id][col] = pred_v;
+            __syncthreads();
+
+            const float full_pred_v =
+                s_red_v[0][col] + s_red_v[1][col] + s_red_v[2][col] + s_red_v[3][col];
+            const float v_val = __bfloat162float(kv_log[kv_t_base + (size_t)(16 + vh) * 128 + dv_base + col]);
+            const float delta = beta * (v_val - full_pred_v);
+
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int ki = k_grp + (r << 4);
+                s_reg[r] = fmaf(s_k[ki], delta, s_reg[r]);
+            }
+            if (t + 1 < steps) {
+                __syncthreads();
+            }
         }
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_state[k_grp + (r << 4)][s_col] = __float2bfloat16(s_reg[r]);
+        }
+        __syncthreads();
     }
 
-    #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        s_state[k_grp + (r << 4)][col] = __float2bfloat16(s_reg[r]);
+    if (full_sector) {
+        const int r0 = tid >> 1;
+        const int h0 = (tid & 1) << 3;
+        *reinterpret_cast<uint4*>(out_head + (size_t)r0 * 128 + dv_tile_base + h0) =
+            *reinterpret_cast<const uint4*>(&s_state[r0][h0]);
+        *reinterpret_cast<uint4*>(out_head + (size_t)(r0 + 64) * 128 + dv_tile_base + h0) =
+            *reinterpret_cast<const uint4*>(&s_state[r0 + 64][h0]);
+    } else {
+        *reinterpret_cast<uint4*>(out_head + (size_t)tid * 128 + dv_tile_base) =
+            *reinterpret_cast<const uint4*>(&s_state[tid][0]);
     }
-    __syncthreads();
-    *reinterpret_cast<uint4*>(out_head + (size_t)tid * 128 + dv_base) =
-        *reinterpret_cast<const uint4*>(&s_state[tid][0]);
 
     pdl_launch_dependents();
 }
@@ -641,7 +670,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void full_attn_paged_fp8_verify_
 
     __shared__ __align__(16) __half s_kv[16 * V20_KV_STRIDE];
     __shared__ __align__(16) __half s_p[16 * V20_P_STRIDE];
-    __shared__ __align__(16) float s_sc[4][16][16];
+    __shared__ __align__(16) float s_sc[4][16][24];
     __shared__ float s_qsc[16];
     __shared__ float s_ksc[16];
     __shared__ float s_vsc[16];
@@ -935,9 +964,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_verify_mu
 
     for (int k = 0; k < K; ++k) {
         const size_t row = (size_t)c * K + k;
-        float* hc = hc_streams + row * 8192 + s_base;
-        const float* kp = k_proj + row * 8192 + s_base;
-        const float* vp = v_proj + row * 2048;
+        float* hc = hc_streams + (size_t)row * 8192 + s_base;
+        const float* kp = k_proj + (size_t)row * 8192 + s_base;
+        const float* vp = v_proj + (size_t)row * 2048;
 
         float q[8], kv[8];
         float q_sq = 0.0f;

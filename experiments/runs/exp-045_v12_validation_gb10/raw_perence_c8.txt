@@ -1,0 +1,12 @@
+
+PCIFIC raw bench: v12-7199776-perence-c8 | http://127.0.0.1:18550 | model Qwen4-35B-A3B-NVFP4 | profile Perence | seed 20261206
+
+== C=8 (wall 108.7s, 0 aborted on purpose) ==
+tool             pass/jobs jobs/min out tok/s  job wall p50/p95    ttft p50/p95   itl p50/p95 dec tok/s min/p50 burst p95    prompt  complete    cached schema   cite advers  len loop
+ALL                6/8         3.31     101.8    61627/108654      1644/17647       24/110         3.2/29.1           110    183281     12862    136431   100%   100%   100%    0    0
+ask-pcific         2/2         1.10       3.2    28760/28760       2345/3280        73/770         3.2/18.3           770     17227       349      8301      -      -      -    0    0
+dispute-pack       2/2         1.10      31.9    77595/77595       4366/4366        33/111        23.5/32.0           111     33998      3463     33988   100%   100%      -    0    0
+orbit              0/2         0.00       0.0    61627/61627       1450/17647       53/402         5.2/36.8           402     81301      1799     63935      -      -      -    0    0
+safeguard          2/2         1.10      66.7   108654/108654      6144/18236       23/95         11.6/36.1            95     50755      7251     30207   100%      -   100%    0    0
+top failures: orbit_no_terminal_tool x2
+saved /home/maximillan/stage2_v12_7199776/raw_perence_c8.json

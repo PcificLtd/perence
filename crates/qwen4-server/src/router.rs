@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -72,11 +72,17 @@ pub struct RoutedStream {
     pub rx: mpsc::Receiver<Result<TokenDelta, RouterError>>,
 }
 
+const MAX_PREFIX_INDEX_BLOCKS: usize = 65_536;
+const MAX_METRIC_SAMPLES: usize = 4_096;
+const MAX_RETAINED_HANDOFFS: usize = 4_096;
+
 /// Prefix-aware page-block hash index mapping cached prompt prefixes to Prefill workers.
 #[derive(Debug, Clone)]
 pub struct PrefixCacheIndex {
     page_size: usize,
+    max_blocks: usize,
     blocks: HashMap<u64, Vec<String>>,
+    insertion_order: VecDeque<u64>,
     lookups: u64,
     hits: u64,
 }
@@ -89,9 +95,15 @@ impl Default for PrefixCacheIndex {
 
 impl PrefixCacheIndex {
     pub fn new(page_size: usize) -> Self {
+        Self::with_capacity(page_size, MAX_PREFIX_INDEX_BLOCKS)
+    }
+
+    pub fn with_capacity(page_size: usize, max_blocks: usize) -> Self {
         Self {
             page_size: page_size.max(1),
+            max_blocks: max_blocks.max(1),
             blocks: HashMap::new(),
+            insertion_order: VecDeque::new(),
             lookups: 0,
             hits: 0,
         }
@@ -123,6 +135,17 @@ impl PrefixCacheIndex {
         let mut hash = FNV_OFFSET_BASIS;
         for chunk in tokens.chunks_exact(self.page_size) {
             hash = chain_block_hash(hash, chunk);
+            let is_new = !self.blocks.contains_key(&hash);
+            if is_new {
+                while self.blocks.len() >= self.max_blocks {
+                    if let Some(oldest) = self.insertion_order.pop_front() {
+                        self.blocks.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                self.insertion_order.push_back(hash);
+            }
             let entry = self.blocks.entry(hash).or_default();
             if !entry.iter().any(|w| w == worker_id) {
                 entry.push(worker_id.to_string());
@@ -247,15 +270,35 @@ struct MetricsState {
     total_requests: u64,
     completed_requests: u64,
     failed_requests: u64,
-    ttft_samples_ms: Vec<f64>,
+    ttft_count: u64,
+    ttft_samples_ms: VecDeque<f64>,
     ttft_sum_ms: f64,
-    itl_samples_ms: Vec<f64>,
+    itl_count: u64,
+    itl_samples_ms: VecDeque<f64>,
     itl_sum_ms: f64,
     total_generated_tokens: u64,
     total_generation_secs: f64,
 }
 
 impl MetricsState {
+    fn push_ttft(&mut self, ms: f64) {
+        self.ttft_count += 1;
+        self.ttft_sum_ms += ms;
+        if self.ttft_samples_ms.len() >= MAX_METRIC_SAMPLES {
+            self.ttft_samples_ms.pop_front();
+        }
+        self.ttft_samples_ms.push_back(ms);
+    }
+
+    fn push_itl(&mut self, ms: f64) {
+        self.itl_count += 1;
+        self.itl_sum_ms += ms;
+        if self.itl_samples_ms.len() >= MAX_METRIC_SAMPLES {
+            self.itl_samples_ms.pop_front();
+        }
+        self.itl_samples_ms.push_back(ms);
+    }
+
     fn snapshot(&self, prefix_lookups: u64, prefix_hits: u64, hit_rate: f64) -> MetricsSnapshot {
         let tokens_per_second = if self.total_generated_tokens > 0 {
             self.total_generated_tokens as f64 / self.total_generation_secs.max(1e-6)
@@ -267,11 +310,11 @@ impl MetricsState {
             total_requests: self.total_requests,
             completed_requests: self.completed_requests,
             failed_requests: self.failed_requests,
-            ttft_count: self.ttft_samples_ms.len() as u64,
+            ttft_count: self.ttft_count,
             ttft_sum_ms: self.ttft_sum_ms,
             ttft_p50_ms: percentile(&self.ttft_samples_ms, 0.50),
             ttft_p99_ms: percentile(&self.ttft_samples_ms, 0.99),
-            itl_count: self.itl_samples_ms.len() as u64,
+            itl_count: self.itl_count,
             itl_sum_ms: self.itl_sum_ms,
             itl_p50_ms: percentile(&self.itl_samples_ms, 0.50),
             itl_p99_ms: percentile(&self.itl_samples_ms, 0.99),
@@ -284,11 +327,11 @@ impl MetricsState {
     }
 }
 
-fn percentile(samples: &[f64], p: f64) -> f64 {
+fn percentile(samples: &VecDeque<f64>, p: f64) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    let mut sorted = samples.to_vec();
+    let mut sorted: Vec<f64> = samples.iter().copied().collect();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let rank = ((p * sorted.len() as f64).ceil() as usize)
         .saturating_sub(1)
@@ -300,6 +343,7 @@ struct RouterState {
     workers: Vec<WorkerEndpoint>,
     prefix_index: PrefixCacheIndex,
     handoffs: HashMap<RequestId, HandoffRecord>,
+    handoff_order: VecDeque<RequestId>,
     metrics: MetricsState,
 }
 
@@ -349,6 +393,7 @@ impl Router {
                 workers: default_workers,
                 prefix_index: PrefixCacheIndex::new(page_size),
                 handoffs: HashMap::new(),
+                handoff_order: VecDeque::new(),
                 metrics: MetricsState::default(),
             })),
         }
@@ -440,6 +485,14 @@ impl Router {
 
             guard.metrics.active_requests += 1;
             guard.metrics.total_requests += 1;
+            while guard.handoffs.len() >= MAX_RETAINED_HANDOFFS {
+                if let Some(old_id) = guard.handoff_order.pop_front() {
+                    guard.handoffs.remove(&old_id);
+                } else {
+                    break;
+                }
+            }
+            guard.handoff_order.push_back(request_id);
             guard.handoffs.insert(
                 request_id,
                 HandoffRecord {
@@ -647,13 +700,11 @@ async fn run_1p1d_request_inner(
                     let mut guard = state.lock().expect("router state lock");
                     if first_token_time.is_none() {
                         let ttft_ms = now.duration_since(request_start).as_secs_f64() * 1000.0;
-                        guard.metrics.ttft_samples_ms.push(ttft_ms);
-                        guard.metrics.ttft_sum_ms += ttft_ms;
+                        guard.metrics.push_ttft(ttft_ms);
                         first_token_time = Some(now);
                     } else if let Some(prev) = prev_token_time {
                         let itl_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
-                        guard.metrics.itl_samples_ms.push(itl_ms);
-                        guard.metrics.itl_sum_ms += itl_ms;
+                        guard.metrics.push_itl(itl_ms);
                     }
                     guard.metrics.total_generated_tokens += 1;
                 }
@@ -874,5 +925,25 @@ mod tests {
         );
         assert_eq!(received[0].finish_reason, None);
         assert_eq!(received[1].finish_reason, Some(FinishReason::Length));
+    }
+
+    #[test]
+    fn router_bounds_prefix_index_and_metrics_samples() {
+        let mut index = PrefixCacheIndex::new(16);
+        for i in 0..(MAX_PREFIX_INDEX_BLOCKS + 32) {
+            index.record_prefix("w0", &[i as u32; 16]);
+        }
+        assert!(
+            index.blocks.len() <= MAX_PREFIX_INDEX_BLOCKS,
+            "PrefixCacheIndex must stay bounded at MAX_PREFIX_INDEX_BLOCKS"
+        );
+
+        let mut metrics = MetricsState::default();
+        for i in 0..(MAX_METRIC_SAMPLES + 50) {
+            metrics.push_ttft(i as f64);
+            metrics.push_itl(i as f64);
+        }
+        assert_eq!(metrics.ttft_samples_ms.len(), MAX_METRIC_SAMPLES);
+        assert_eq!(metrics.itl_samples_ms.len(), MAX_METRIC_SAMPLES);
     }
 }

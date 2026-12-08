@@ -494,7 +494,7 @@ fn constant_node_from_value(val: &Value) -> Option<JsonSchemaNode> {
     Some(JsonSchemaNode::Constant { kind, literal })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct CachedPrefixScan {
     prefix: String,
     cursor: JsonLookaheadCursor,
@@ -545,7 +545,7 @@ impl std::fmt::Debug for ScanCache {
 
 impl Clone for ScanCache {
     fn clone(&self) -> Self {
-        Self::default()
+        Self(std::sync::Mutex::new(self.lock_inner().clone()))
     }
 }
 
@@ -3142,7 +3142,10 @@ const HEADER_CACHE_TURN_SUFFIX: &str = "cache-turn";
 const BODY_SCHEMA_HINTS: &str = "perence_schema_hints";
 
 /// Longest any ephemeral prefix-cache entry may live, whatever the request asks for.
+/// Hard ceiling on two-factor blind ephemeral cache lifetimes (5 minutes).
 pub const MAX_EPHEMERAL_CACHE_TTL_SECS: u64 = 300;
+/// Maximum cache lifetime honored for non-blind server-managed prefix/session caches (24 hours).
+pub const MAX_NON_BLIND_CACHE_TTL_SECS: u64 = 86_400;
 /// Length of a canonical padded standard base64 encoding of 32 bytes.
 const BLIND_CACHE_KEY_B64_LEN: usize = 44;
 
@@ -3435,13 +3438,18 @@ impl PrivacyPolicy {
         let raw_key = fields.header_suffix(HEADER_CACHE_KEY_SUFFIX);
         let cache_key = raw_key.as_deref().and_then(BlindCacheKey::parse);
         let cache_key_rejected = raw_key.is_some() && cache_key.is_none();
+        let max_ttl = if cache_key.is_some() {
+            MAX_EPHEMERAL_CACHE_TTL_SECS
+        } else {
+            MAX_NON_BLIND_CACHE_TTL_SECS
+        };
         let cache_ttl_secs = if zdr || cache_key_rejected {
             0
         } else {
             fields
                 .requested_cache_ttl_secs()
                 .unwrap_or(MAX_EPHEMERAL_CACHE_TTL_SECS)
-                .min(MAX_EPHEMERAL_CACHE_TTL_SECS)
+                .min(max_ttl)
         };
         let final_turn = fields.header_flag(HEADER_FINAL_TURN_SUFFIX) == Some(true);
         let cache_write = cache_ttl_secs > 0
@@ -3732,6 +3740,25 @@ mod tests {
         );
         assert!(zdr_policy.zdr);
         assert!(!zdr_policy.allows_cache_read());
+
+        // Non-blind caches honor 3600s and 24h TTLs; blind caches still clamp to 300s.
+        let non_blind_24h = PrivacyPolicy::parse([("x-perence-cache-ttl-sec", "86400")], None);
+        assert_eq!(non_blind_24h.cache_ttl_secs, 86_400);
+        assert!(non_blind_24h.allows_cache_read());
+        assert!(non_blind_24h.allows_cache_write());
+        let non_blind_1h = PrivacyPolicy::parse(
+            [],
+            Some(&json!({"prompt_cache_retention": "3600s"})),
+        );
+        assert_eq!(non_blind_1h.cache_ttl_secs, 3600);
+        let blind_capped = PrivacyPolicy::parse(
+            [
+                ("x-perence-cache-key", valid_b64),
+                ("x-perence-cache-ttl-sec", "86400"),
+            ],
+            None,
+        );
+        assert_eq!(blind_capped.cache_ttl_secs, MAX_EPHEMERAL_CACHE_TTL_SECS);
     }
 
     #[test]

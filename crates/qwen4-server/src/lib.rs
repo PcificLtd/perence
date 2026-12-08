@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 PCIFIC Ltd
+// Copyright (c) 2026 Pcific Marketplaces Ltd
 
 //! Async overlap scheduler and OpenAI-compatible 1P1D server (`--role prefill|decode|router|hybrid`).
 
@@ -21,6 +21,7 @@ pub mod router;
 pub mod scheduler;
 pub mod telemetry;
 pub mod tool_routing;
+pub mod weight_keeper;
 
 pub use backend::{
     BackendError, BackendStepOutput, BoxFuture, FinishReason, InferenceBackend, MockBackend,

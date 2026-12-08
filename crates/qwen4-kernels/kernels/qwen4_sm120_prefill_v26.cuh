@@ -179,9 +179,15 @@ extern "C" __global__ __launch_bounds__(128, 8) void nvfp4_quantize_rows_v26_sm1
             uint32_t lo = 0u;
             uint32_t hi = 0u;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                lo |= (encode_e2m1_reg_sm120(__fmul_rn(v[i], inv_eff)) & 0xFu) << (4 * i);
-                hi |= (encode_e2m1_reg_sm120(__fmul_rn(v[8 + i], inv_eff)) & 0xFu) << (4 * i);
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t b_lo = static_cast<uint32_t>(
+                    encode_e2m1x2_hw_sm120(__fmul_rn(v[2 * i], inv_eff), __fmul_rn(v[2 * i + 1], inv_eff))
+                );
+                const uint32_t b_hi = static_cast<uint32_t>(
+                    encode_e2m1x2_hw_sm120(__fmul_rn(v[8 + 2 * i], inv_eff), __fmul_rn(v[8 + 2 * i + 1], inv_eff))
+                );
+                lo |= b_lo << (8 * i);
+                hi |= b_hi << (8 * i);
             }
             *reinterpret_cast<uint2*>(dst_packed + (size_t)row * (K >> 1) + ((size_t)blk << 3)) = make_uint2(lo, hi);
             dst_scales[(size_t)row * nblk + blk] = sc;
@@ -446,7 +452,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_
     __shared__ __align__(16) uint8_t s_a[2][V26_MOE_BM][V26_MOE_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_w[2][64][V26_MOE_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_sa[2][V26_MOE_BM][8];
-    __shared__ __align__(16) uint8_t s_sw_all[64][32];
+    __shared__ __align__(16) uint8_t s_sw_all[64][48];
     __shared__ int32_t s_ts[V26_MOE_BM];
     __shared__ float s_rw[V26_MOE_BM];
 
@@ -594,10 +600,11 @@ extern "C" __global__ __launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_
 // ============================================================================
 // One warp normalizes one 128-wide head held lane-strided (x_j = head[lane + 32 j]):
 // x * rsqrt(mean(x^2) + eps) * (1 + w), then rotates pairs (i, i + 16), i < 16 (rot_dim = 32 =
-// 0.25 * 128) by pos * theta^(-2i / 32) = pos * kMropeInvFreq64[2i] (theta = 1e7, text positions
-// so the interleaved t / h / w sections share one position).
+// 0.25 * 128) by rp * theta^(-2i / 32) = rp * kMropeInvFreq64[2i] (theta = 1e7) using interleaved
+// 3D mRoPE positions (pos_t, pos_h, pos_w) across pairs i = 0..15.
 __device__ __forceinline__ void idx_head_norm_rope_v26(
-    const float* __restrict__ src, const __nv_bfloat16* __restrict__ w, int pos, float eps, int lane,
+    const float* __restrict__ src, const __nv_bfloat16* __restrict__ w,
+    int pos_t, int pos_h, int pos_w, float eps, int lane,
     float& x0, float& x1, float& x2, float& x3
 ) {
     x0 = src[lane];
@@ -610,9 +617,12 @@ __device__ __forceinline__ void idx_head_norm_rope_v26(
     x1 = x1 * inv * (1.0f + __bfloat162float(w[lane + 32]));
     x2 = x2 * inv * (1.0f + __bfloat162float(w[lane + 64]));
     x3 = x3 * inv * (1.0f + __bfloat162float(w[lane + 96]));
+    const int pair = lane & 15;
+    const int rem3 = pair % 3;
+    const int rp = (rem3 == 1) ? pos_h : ((rem3 == 2 && pair < 15) ? pos_w : pos_t);
     float c;
     float s;
-    mrope_sincos_d64(pos, (lane & 15) << 1, c, s);
+    mrope_sincos_d64(rp, pair << 1, c, s);
     const float partner = __shfl_xor_sync(0xffffffffu, x0, 16);
     x0 = (lane < 16) ? (x0 * c - partner * s) : (partner * s + x0 * c);
 }
@@ -655,7 +665,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void qsa_indexer_prep_pool_v26_s
         float x1;
         float x2;
         float x3;
-        idx_head_norm_rope_v26(index_qk + (size_t)b * 640 + warp * 128, q_norm_w, p, eps, lane, x0, x1, x2, x3);
+        idx_head_norm_rope_v26(index_qk + (size_t)b * 640 + warp * 128, q_norm_w, p, p, p, eps, lane, x0, x1, x2, x3);
         float* q_dst = idx_q_out + ((size_t)b * 4 + warp) * 128;
         q_dst[lane] = x0;
         q_dst[lane + 32] = x1;
@@ -668,7 +678,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void qsa_indexer_prep_pool_v26_s
         const bool in_batch = in_block && bd >= 0 && positions[bd] == p - d &&
             ((row_slot != nullptr) ? row_slot[bd] : 0) == slot;
         if (in_batch) {
-            idx_head_norm_rope_v26(index_qk + (size_t)bd * 640 + 512, k_norm_w, p - d, eps, lane, x0, x1, x2, x3);
+            idx_head_norm_rope_v26(index_qk + (size_t)bd * 640 + 512, k_norm_w, p - d, p - d, p - d, eps, lane, x0, x1, x2, x3);
             s_k[d][lane] = x0;
             s_k[d][lane + 32] = x1;
             s_k[d][lane + 64] = x2;
@@ -691,7 +701,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void qsa_indexer_prep_pool_v26_s
                         : ((src == 0) ? k_slot[(size_t)(p - dd) * 128 + tid] : 0.0f);
                     sum += v;
                 }
-                const size_t max_blocks = (size_t)(max_tokens >> 2);
+                const size_t max_blocks = (size_t)((max_tokens + 3) >> 2);
                 pooled_k_cache[((size_t)slot * max_blocks + (size_t)(p >> 2)) * 128 + tid] =
                     __fdiv_rn(sum, (float)((p & 3) + 1));
             }
@@ -727,9 +737,10 @@ __device__ __forceinline__ void block_count_scan_v26(bool flag, int32_t* s_w, in
 
 // Query row qi (causal length L = positions[qi] + 1, nb = ceil(L / 4) blocks):
 //   L <= 2048: selected_blocks[qi] = 0 .. nb-1 then -1 padding, num_selected = nb.
-//   L >  2048: score(blk) = sum_h relu(q_h . pooled_k[blk]) (tail block nb-1 forced to 1e9), the
-//   non-negative FP32 bits are order-preserving u32 keys in score_scratch[blockIdx.x]. Four 8-bit
-//   MSB-first radix passes find the exact 512th largest key T; the output is every block with
+//   L >  2048: score(blk) = sum_h relu(q_h . pooled_k[blk]) (tail block nb-1 forced to +INFINITY
+//   0x7f800000u and non-finite scores clamped to 0.0f so NaN/Inf keys never corrupt radix select),
+//   the non-negative FP32 bits are order-preserving u32 keys in score_scratch[blockIdx.x]. Four
+//   8-bit MSB-first radix passes find the exact 512th largest key T; the output is every block with
 //   key > T plus the lowest-index blocks with key == T, written in ascending block order.
 // Grid: (min(B, 2 * num_SMs), 1, 1) grid-striding over rows, Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 2) void qsa_indexer_score_topk_v26_sm120(
@@ -789,10 +800,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsa_indexer_score_topk_v26_
             d1 = warp_reduce_sum_all_sm120(d1);
             d2 = warp_reduce_sum_all_sm120(d2);
             d3 = warp_reduce_sum_all_sm120(d3);
-            const float score = (blk == nb - 1)
-                ? 1e9f
-                : (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f));
-            if (lane == 0) keys[blk] = __float_as_uint(score);
+            if (lane == 0) {
+                if (blk == nb - 1) {
+                    keys[blk] = 0x7f800000u; // +INFINITY: unconditionally selected over any finite score
+                } else {
+                    const float raw = fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f);
+                    const float score = isfinite(raw) ? raw : 0.0f;
+                    keys[blk] = __float_as_uint(score);
+                }
+            }
         }
         __syncthreads();
 
@@ -923,7 +939,7 @@ __device__ __forceinline__ void qsa_sparse_attn_core_v26(
 ) {
     __shared__ __align__(16) __half s_kv[16 * V20_KV_STRIDE];
     __shared__ __align__(16) __half s_p[16 * V20_P_STRIDE];
-    __shared__ __align__(16) float s_sc[4][16][16];
+    __shared__ __align__(16) float s_sc[4][16][24];
     __shared__ float s_qsc[16];
     __shared__ float s_ksc[16];
     __shared__ float s_vsc[16];

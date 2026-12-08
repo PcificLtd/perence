@@ -275,13 +275,7 @@ mod cuda_numerical {
             ));
             let nvcc = std::env::var("NVCC").unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".into());
             let status = Command::new(&nvcc)
-                .args([
-                    "-O3",
-                    &format!("-arch={arch}"),
-                    "--use_fast_math",
-                    "-DQWEN4_ENABLE_PDL",
-                    "-cubin",
-                ])
+                .args(qwen4_kernels::nvcc_cubin_args(props.sm_major, props.sm_minor))
                 .arg(&cu_path)
                 .arg("-o")
                 .arg(&out_path)

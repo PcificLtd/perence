@@ -70,7 +70,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
 
     const int m_r = tid >> 6; // 0..3
     const int m_c = tid & 63; // 0..63 (each uint4 = 8 BF16)
-    const int sm_idx = ((m_c & 3) << 4) | (m_c >> 2); // j * 16 + hl
+    const int m_j = m_c & 3;
+    const int m_hl = m_c >> 2;
+    const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1)); // zero-conflict XOR swizzle
 
     for (int base = beg; base < end; base += 8) {
         const int chunk_n = min(8, end - base);
@@ -101,8 +103,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
             const int row = row_base + r;
 
             for (int k = 0; k < chunk_n; ++k) {
-                const uint4 mr0 = s_mid[k][hl];
-                const uint4 mr1 = s_mid[k][16 + hl];
+                const uint4 mr0 = s_mid[k][hl ^ (0 << 1)];
+                const uint4 mr1 = s_mid[k][16 + (hl ^ (1 << 1))];
                 const __nv_bfloat162* m0 = reinterpret_cast<const __nv_bfloat162*>(&mr0);
                 const __nv_bfloat162* m1 = reinterpret_cast<const __nv_bfloat162*>(&mr1);
                 __nv_bfloat162 a0 = __hmul2(decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(w0)), m0[0]);
@@ -115,8 +117,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_reduce_bf16s
                 a0 = __hfma2(decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(w1 >> 24)), m1[3], a0);
                 const float2 f0 = __bfloat1622float2(a0);
 
-                const uint4 mr2 = s_mid[k][32 + hl];
-                const uint4 mr3 = s_mid[k][48 + hl];
+                const uint4 mr2 = s_mid[k][32 + (hl ^ (2 << 1))];
+                const uint4 mr3 = s_mid[k][48 + (hl ^ (3 << 1))];
                 const __nv_bfloat162* m2 = reinterpret_cast<const __nv_bfloat162*>(&mr2);
                 const __nv_bfloat162* m3 = reinterpret_cast<const __nv_bfloat162*>(&mr3);
                 __nv_bfloat162 a1 = __hmul2(decode_fp4x2_to_bf16x2_sm120(static_cast<uint8_t>(w2)), m2[0]);

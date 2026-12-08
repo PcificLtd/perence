@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 PCIFIC Ltd
+// Copyright (c) 2026 Pcific Marketplaces Ltd
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub mod thread_affinity;
 
 /// Compile-time architecture constants for `RadixArk--Qwen4-35B-A3B-NVFP4`.
 pub const HIDDEN_SIZE: usize = 2048;
@@ -31,7 +33,9 @@ pub const NUM_EXPERTS_PER_TOK: usize = 8;
 pub const MOE_INTERMEDIATE_SIZE: usize = 512;
 pub const SHARED_EXPERT_INTERMEDIATE_SIZE: usize = 512;
 pub const VOCAB_SIZE: usize = 248_320;
-pub const PLE_LAYER_ID: usize = 2;
+/// Zero-indexed layer containing Layer-1 PLE/Engram (`model.language_model.layers.1.ple`).
+/// Note: upstream HuggingFace `config.json` records this 1-indexed as `"ple_layer_ids": [2]`.
+pub const PLE_LAYER_ID: usize = 1;
 pub const PLE_EMBED_DIM: usize = 2048;
 pub const PLE_CONV_KERNEL_SIZE: usize = 4;
 pub const NGRAM_SIZE: usize = 3;
@@ -64,7 +68,8 @@ pub const RTX_PRO_6000_VRAM_BYTES: usize = 96 * 1024 * 1024 * 1024;
 
 /// Default serving budget for 1P1D Spark deployment.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 300_000;
-pub const DEFAULT_PAGE_SIZE: usize = 64;
+/// Live GPU paged KV block size (16 tokens per page).
+pub const DEFAULT_PAGE_SIZE: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -156,7 +161,7 @@ impl HardwareProfile {
             max_persisting_l2_bytes: GB10_MAX_PERSISTING_L2_BYTES,
             unified_memory: true,
             default_prefill_chunk: 2048,
-            default_kv_dtype: KvCacheDType::BF16,
+            default_kv_dtype: KvCacheDType::FP8E4M3,
             trim_engram_page_cache: true,
             default_mtp_steps: 1,
             use_cuda_graphs: true,
@@ -227,10 +232,10 @@ impl HardwareProfile {
             } else {
                 256
             },
-            default_kv_dtype: if unified_memory {
-                KvCacheDType::BF16
-            } else {
+            default_kv_dtype: if sm_major >= 12 || !unified_memory {
                 KvCacheDType::FP8E4M3
+            } else {
+                KvCacheDType::BF16
             },
             trim_engram_page_cache: unified_memory,
             default_mtp_steps: if high_throughput_discrete { 3 } else { 1 },
@@ -358,11 +363,12 @@ impl Qwen4Config {
             * 2
     }
 
-    /// Bytes for one linear-attention conv window slot across all linear layers (BF16).
+    /// Bytes for one linear-attention conv window slot across all linear layers (`[8192, 3]` F32).
     pub fn conv_state_bytes_per_slot(&self) -> usize {
         let qkv_dim = self.linear_num_key_heads * self.linear_key_head_dim * 2
             + self.linear_num_value_heads * self.linear_value_head_dim;
-        self.num_linear_attention_layers() * qkv_dim * self.linear_conv_kernel_dim * 2
+        let conv_history = self.linear_conv_kernel_dim.saturating_sub(1).max(1);
+        self.num_linear_attention_layers() * qkv_dim * conv_history * 4
     }
 
     pub fn rotary_dim(&self) -> usize {
@@ -438,6 +444,11 @@ mod tests {
 
         // 30 layers * 32 value_heads * 128 * 128 * 2 bytes = 31,457,280 bytes (30 MiB)
         assert_eq!(cfg.ssm_state_bytes_per_slot(), 30 * 1024 * 1024);
+        // 30 layers * 8192 channels * (kernel_dim - 1 = 3) * 4 bytes (F32) = 2,949,120 bytes (2.8125 MiB)
+        assert_eq!(cfg.conv_state_bytes_per_slot(), 2_949_120);
+        assert_eq!(DEFAULT_PAGE_SIZE, 16);
+        assert_eq!(PLE_LAYER_ID, 1);
+        assert_eq!(cfg.ple_layer_ids, vec![1]);
     }
 
     #[test]
@@ -509,10 +520,11 @@ mod tests {
         assert_eq!(gb10.max_persisting_l2_bytes, GB10_MAX_PERSISTING_L2_BYTES);
         assert!(gb10.unified_memory);
         assert_eq!(gb10.default_prefill_chunk, 2048);
-        assert_eq!(gb10.default_kv_dtype, KvCacheDType::BF16);
+        assert_eq!(gb10.default_kv_dtype, KvCacheDType::FP8E4M3);
         assert!(gb10.trim_engram_page_cache);
         assert_eq!(gb10.default_mtp_steps, 1);
         assert!(!gb10.pin_ssm_in_l2);
+        assert_eq!(PLE_LAYER_ID, 1);
 
         let rtx = HardwareProfile::rtx_5090();
         assert_eq!(rtx.target_arch, "sm_120a");

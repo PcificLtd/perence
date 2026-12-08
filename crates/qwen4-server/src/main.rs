@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 PCIFIC Ltd
+// Copyright (c) 2026 Pcific Marketplaces Ltd
 
 use std::sync::Arc;
 

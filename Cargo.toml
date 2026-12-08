@@ -8,6 +8,8 @@ members = [
     "crates/qwen4-rdma",
     "crates/qwen4-model",
     "crates/qwen4-server",
+    "crates/perence-probe",
+    "crates/perence-hub",
 ]
 exclude = ["benchmarks/pcific-bench"]
 

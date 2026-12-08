@@ -439,6 +439,7 @@ pub fn fnv1a64_tokens(tokens: &[i32]) -> u64 {
 }
 
 /// Borrowed tensor slices used to construct a [`FrozenToolState`].
+#[derive(Clone)]
 pub struct FrozenToolStateInput<'a> {
     pub tool_id: String,
     pub release: String,
@@ -626,6 +627,119 @@ impl FrozenToolState {
     }
 
     /// Stamps the weights + kernels fingerprint that produced this state into its header.
+    /// Fast in-RAM builder for ephemeral L2 session restores (`decode_session_payload`):
+    /// packs all sections plus optional `qsa_pooled_k` in a single allocation and skips the
+    /// two redundant byte-by-byte serial FNV-1a64 + CRC32C passes over 100+ MiB of host RAM
+    /// (on-disk SSD reads already verified hardware CRC32C before calling this).
+    pub fn build_ephemeral(
+        input: FrozenToolStateInput<'_>,
+        qsa: Option<(&[u8], usize)>,
+    ) -> Result<Self, StateSnapshotError> {
+        if input.tool_id.trim().is_empty() {
+            return Err(StateSnapshotError::InvalidInput(
+                "tool_id must not be empty".into(),
+            ));
+        }
+        if input.release.trim().is_empty() {
+            return Err(StateSnapshotError::InvalidInput(
+                "release must not be empty".into(),
+            ));
+        }
+        if input.prompt_tokens.is_empty() {
+            return Err(StateSnapshotError::InvalidInput(
+                "prompt_tokens must not be empty".into(),
+            ));
+        }
+        let mtp_k = input.mtp_k.unwrap_or(&[]);
+        let mtp_v = input.mtp_v.unwrap_or(&[]);
+        let mtp_last_hc = input.mtp_last_hc.unwrap_or(&[]);
+        let has_mtp_kv = !mtp_k.is_empty() || !mtp_v.is_empty();
+        if has_mtp_kv && (mtp_k.is_empty() || mtp_v.is_empty()) {
+            return Err(StateSnapshotError::InvalidInput(
+                "mtp_k and mtp_v must either both be populated or both be empty".into(),
+            ));
+        }
+        let ple_conv = input.ple_conv.unwrap_or(&[]);
+        let has_ple_conv = !ple_conv.is_empty();
+        let (qsa_slice, qsa_valid_len) = match qsa {
+            Some((bytes, vlen)) if !bytes.is_empty() && vlen > 0 => (bytes, vlen),
+            _ => (&[][..], 0usize),
+        };
+        let prompt_bytes_len = input
+            .prompt_tokens
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| StateSnapshotError::InvalidInput("prompt_tokens size overflow".into()))?;
+        let mut prompt_raw = Zeroizing::new(Vec::with_capacity(prompt_bytes_len));
+        for &tok in input.prompt_tokens {
+            prompt_raw.extend_from_slice(&tok.to_le_bytes());
+        }
+        let estimated = input.full_k.len()
+            + input.full_v.len()
+            + mtp_k.len()
+            + mtp_v.len()
+            + mtp_last_hc.len()
+            + input.ssm.len()
+            + input.conv.len()
+            + ple_conv.len()
+            + prompt_raw.len()
+            + qsa_slice.len()
+            + 10 * PAYLOAD_SECTION_ALIGN;
+        let mut payload = Vec::with_capacity(estimated);
+        let full_k_bytes = append_aligned_section(&mut payload, input.full_k);
+        let full_v_bytes = append_aligned_section(&mut payload, input.full_v);
+        let mtp_k_bytes = append_aligned_section(&mut payload, mtp_k);
+        let mtp_v_bytes = append_aligned_section(&mut payload, mtp_v);
+        let mtp_last_hc_bytes = if mtp_last_hc.is_empty() {
+            SectionSpan::default()
+        } else {
+            append_aligned_section(&mut payload, mtp_last_hc)
+        };
+        let ssm_bytes = append_aligned_section(&mut payload, input.ssm);
+        let conv_bytes = append_aligned_section(&mut payload, input.conv);
+        let ple_conv_bytes = append_aligned_section(&mut payload, ple_conv);
+        let prompt_tokens_bytes = append_aligned_section(&mut payload, &prompt_raw);
+        let qsa_pooled_k_bytes = if qsa_valid_len > 0 {
+            append_aligned_section(&mut payload, qsa_slice)
+        } else {
+            SectionSpan::default()
+        };
+        let prompt_hash_fnv1a64 = fnv1a64_tokens(input.prompt_tokens);
+        let header = StateSnapshotHeader {
+            version: STATE_SNAPSHOT_VERSION,
+            tool_id: input.tool_id,
+            release: input.release,
+            prompt_hash_fnv1a64,
+            prompt_token_len: input.prompt_tokens.len(),
+            next_rope_pos: input.next_rope_pos,
+            kv_dtype: input.kv_dtype,
+            num_full_layers: input.num_full_layers,
+            num_linear_layers: input.num_linear_layers,
+            has_mtp_kv,
+            has_ple_conv,
+            weights_fingerprint: 0,
+            full_k_bytes,
+            full_v_bytes,
+            mtp_k_bytes,
+            mtp_v_bytes,
+            mtp_last_hc_bytes,
+            ssm_bytes,
+            conv_bytes,
+            ple_conv_bytes,
+            prompt_tokens_bytes,
+            qsa_pooled_k_bytes,
+            qsa_valid_len,
+            payload_checksum_fnv1a64: 0,
+            payload_checksum_crc32c: None,
+        };
+        Ok(Self {
+            header,
+            prompt_tokens: input.prompt_tokens.to_vec(),
+            payload,
+            zeroize_on_drop: false,
+        })
+    }
+
     pub fn with_weights_fingerprint(mut self, fingerprint: u64) -> Self {
         self.header.weights_fingerprint = fingerprint;
         self
@@ -2578,4 +2692,49 @@ mod tests {
         let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
         assert_eq!(loaded, state);
     }
+
+    #[test]
+    fn ephemeral_build_with_qsa_skips_redundant_checksums_and_preserves_sections() {
+        let prompt = vec![10i32, 20, 30, 40];
+        let full_k = vec![1u8; 256];
+        let full_v = vec![2u8; 256];
+        let ssm = vec![3u8; 512];
+        let conv = vec![4u8; 128];
+        let ple_conv = vec![5u8; 64];
+        let qsa = vec![6u8; 512];
+        let input = FrozenToolStateInput {
+            tool_id: "session".to_string(),
+            release: "run-1".to_string(),
+            prompt_tokens: &prompt,
+            next_rope_pos: 4,
+            kv_dtype: KvCacheDType::FP8E4M3,
+            num_full_layers: 10,
+            num_linear_layers: 30,
+            full_k: &full_k,
+            full_v: &full_v,
+            mtp_k: None,
+            mtp_v: None,
+            mtp_last_hc: None,
+            ssm: &ssm,
+            conv: &conv,
+            ple_conv: Some(&ple_conv),
+        };
+        let full = FrozenToolState::build(input.clone())
+            .expect("full build")
+            .with_qsa_pooled_k(&qsa, 4)
+            .expect("with_qsa");
+        let eph = FrozenToolState::build_ephemeral(input, Some((&qsa, 4)))
+            .expect("ephemeral build");
+        assert_eq!(eph.full_k(), full.full_k());
+        assert_eq!(eph.full_v(), full.full_v());
+        assert_eq!(eph.ssm(), full.ssm());
+        assert_eq!(eph.conv(), full.conv());
+        assert_eq!(eph.ple_conv(), full.ple_conv());
+        assert_eq!(eph.qsa_pooled_k(), full.qsa_pooled_k());
+        assert_eq!(eph.qsa_valid_len(), 4);
+        assert_eq!(eph.prompt_tokens(), full.prompt_tokens());
+        assert_eq!(eph.header().payload_checksum_crc32c, None);
+        assert_eq!(eph.header().payload_checksum_fnv1a64, 0);
+    }
+
 }

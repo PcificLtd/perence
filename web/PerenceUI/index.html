@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PerenceUI</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23141412'/%3E%3Cg fill='%23f4f3ef'%3E%3Cpath d='M80 135H322Q331 135 329 144L319 184Q317 190 311 190H108Q94 192 97 207L124 330Q129 352 152 352H293Q312 352 317 333L370 100Q376 73 405 73H465Q474 73 472 82L464 120Q462 128 453 128H433Q418 128 414 143L361 372Q352 408 318 408H115Q85 408 78 378L40 192C33 160 50 135 80 135Z'/%3E%3Crect x='200' y='404' width='36' height='28' rx='3'/%3E%3Crect x='168' y='428' width='105' height='11' rx='5.5'/%3E%3C/g%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        var saved = localStorage.getItem("perence-theme-mode") || "auto";
+        var dark =
+          saved === "dark" ||
+          (saved === "auto" &&
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

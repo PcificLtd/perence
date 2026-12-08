@@ -40,7 +40,47 @@ cargo run --release --bin pcific-bench -- report \
   --out ./reports/latest
 ```
 
-## Perence V12 vs Basalt v0.7.1 head to head (exp-046)
+## Perence V15 vs Basalt v0.7.1 head to head (same DGX Spark GB10, back-to-back)
+
+Both engines were benchmarked back-to-back on the exact same NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2, 128 GiB unified LPDDR5X, driver `580.196.07`, CUDA `13.0`) using the same 9-section Stage 3 HTTP client suite, same `Qwen4-35B-A3B-NVFP4` model checkpoint and tokenizer, `131,072` context, `64` slots, and DFlash2 speculative decoding. All values below are medians of 3 runs.
+
+![Test rig](../assets/benchmarks/v15-01-test-rig.png)
+![Throughput by concurrency](../assets/benchmarks/v15-02-concurrency.png)
+![Time to first token](../assets/benchmarks/v15-03-ttft.png)
+![Other tests](../assets/benchmarks/v15-04-other-tests.png)
+
+### Where Perence V15 is ahead
+
+| Test | Perence V15 | Basalt v0.7.1 |
+|---|---|---|
+| TTFT, 308-token prompt (ms, lower is better) | **118.1** | 273.7 |
+| TTFT, 2,386-token prompt (ms, lower is better) | **357.6** | 457.2 |
+| TTFT, 9,646-token prompt (ms, lower is better) | **1,358.0** (`7,103 tok/s`) | 1,468.1 (`6,570 tok/s`) |
+| TTFT, 39,878-token prompt (ms, lower is better) | **5,819.5** (`6,852 tok/s`) | 6,015.9 (`6,629 tok/s`) |
+| Single stream decode, 256 tokens, T=0.2 / T=0.0 e2e (tok/s) | **103.4 / 99.4** (`106.3 / 101.9` dec) | 88.4 / 85.7 (`96.1 / 92.8` dec) |
+| Throughput, 128-token replies, C=1 (tok/s) | **91.4** (`65 ms` TTFT) | 82.7 (`226 ms` TTFT) |
+| Throughput, 128-token replies, C=4 (tok/s) | **202.1** (`206 ms` TTFT) | 155.7 (`845 ms` TTFT) |
+| Throughput, 128-token replies, C=8 (tok/s) | **268.3** (`190 ms` TTFT p95) | 194.6 (`1,636 ms` TTFT p95) |
+| Throughput, 128-token replies, C=16 (tok/s) | **402.5** (`328 ms` TTFT p95) | 258.8 (`3,315 ms` TTFT p95) |
+| Throughput, 128-token replies, C=32 (tok/s) | **520.4** (`547 ms` TTFT p95) | 300.5 (`6,532 ms` TTFT p95) |
+| Long multi-turn chat TTFT, turns 1 / 2 / 3 / 4 (ms, lower is better) | **576.5 / 85.7 / 89.2 / 88.8** | 671.0 / 176.0 / 191.9 / 173.9 |
+| Bursty 16-request traffic, throughput / TTFT p95 | **185.0 tok/s / 4,445 ms** | 168.7 tok/s / 5,047 ms |
+| Worst stall on a short stream while a 4K prompt prefills (ms, lower is better) | **89.4** | 1,115.4 |
+| Tool calls, C=1 / C=8 (tok/s, 100% valid on both) | **126.2 / 232.1** | 84.0 / 161.7 |
+| Strict JSON, C=1 / C=8 validity | **3/3 / 24/24** (`109.4 / 252.5 tok/s`) | 3/3 / 23/24 (`104.0 / 260.7 tok/s`) |
+| Cancel recovery, post-8K-prefill / post-decode (ms, lower is better) | **1,930.4 / 62.3** | 2,208.7 / 231.2 |
+| Sustained 15 s soak at C=4, requests / TTFT p50 / TTFT p95 (0 errors on both) | **30 reqs / 115.8 ms / 528.5 ms** | 24 reqs / 488.3 ms / 848.1 ms |
+
+### Where Basalt v0.7.1 is ahead
+
+| Test | Perence V15 | Basalt v0.7.1 |
+|---|---|---|
+| TTFT of the 4K prompt inside the mixed short+4K stall test (ms, lower is better) | 2,196 | **1,154** (unchunked, `1,115 ms` short stall) |
+| Bursty 16-request ITL p95 (ms, lower is better) | 110.7 (max `~113 ms`, zero freezes) | **87.8** (unchunked stalls outside p95) |
+| Strict JSON, C=8 throughput (tok/s, Perence 24/24 valid vs Basalt 23/24) | 252.5 (peak 268.9) | **260.7** |
+| GPU power under sustained soak (W, lower is better) | 31.3 | **26.9** |
+
+## Perence V12 vs Basalt v0.7.1 head to head (exp-046, historical baseline)
 
 Source: [`experiments/runs/exp-046_stage3_h2h_gb10/`](../experiments/runs/exp-046_stage3_h2h_gb10/) and the `exp-046` row in [`experiments/INDEX.md`](../experiments/INDEX.md). All values below are medians of 3 runs.
 

@@ -1,0 +1,235 @@
+use perence_hub::alerts::{detect_frame_alerts, detect_log_alert};
+use perence_hub::store::HubStore;
+use perence_hub::types::{NodeSpec, NodeTransport};
+use perence_probe::protocol::{
+    CpuMetrics, DiskMetrics, GpuMetrics, GpuProcessInfo, InterconnectMetrics,
+    InterconnectPortMetrics, LogEntry, MemoryMetrics, TelemetryFrame,
+};
+use std::collections::BTreeMap;
+use tempfile::tempdir;
+
+fn make_frame(node_id: &str, seq: u64, temp_c: f64, power_w: f64, reasons: Vec<&str>) -> TelemetryFrame {
+    TelemetryFrame {
+        node_id: node_id.into(),
+        ts_ms: 1_700_000_000_000 + (seq as i64) * 200,
+        seq,
+        gpu: GpuMetrics {
+            available: true,
+            sm_util_pct: 82.0,
+            mem_ctrl_util_pct: 64.0,
+            clock_mhz: 2650,
+            max_clock_mhz: 3003,
+            power_w,
+            power_limit_w: None,
+            temp_c,
+            throttle_mask: if reasons == vec!["None"] { 0 } else { 4 },
+            throttle_reasons: reasons.into_iter().map(String::from).collect(),
+            vram_used_bytes: None,
+            vram_total_bytes: None,
+            processes: vec![GpuProcessInfo {
+                pid: 42,
+                name: "qwen4_live_server".into(),
+                gpu_mem_mib: 22000.0,
+                voluntary_ctxt_switches: 100,
+                nonvoluntary_ctxt_switches: 5,
+                minor_faults: 500,
+                major_faults: 2,
+                delta_major_faults: if seq == 2 { 2 } else { 0 },
+            }],
+        },
+        memory: MemoryMetrics {
+            total_bytes: 121 * 1024 * 1024 * 1024,
+            used_bytes: 50 * 1024 * 1024 * 1024,
+            cached_bytes: 40 * 1024 * 1024 * 1024,
+            available_bytes: 71 * 1024 * 1024 * 1024,
+            swap_used_bytes: 0,
+        },
+        cpu: CpuMetrics {
+            total_util_pct: 25.0,
+            per_core_util_pct: vec![25.0; 20],
+            core_is_p_core: vec![true; 10].into_iter().chain(vec![false; 10]).collect(),
+        },
+        disk: DiskMetrics {
+            device: "nvme0n1".into(),
+            read_mb_s: 12.0,
+            write_mb_s: 1.5,
+        },
+        interconnect: InterconnectMetrics {
+            ports: vec![InterconnectPortMetrics {
+                name: "rocep1s0f1".into(),
+                state: "4: ACTIVE".into(),
+                rate: "200 Gb/sec (2X NDR)".into(),
+                tx_gbps: 14.2,
+                rx_gbps: 12.1,
+                xmit_wait_delta: 0,
+                errors_delta: if seq == 3 { 1 } else { 0 },
+                errors_total: if seq >= 3 { 1 } else { 0 },
+            }],
+            total_tx_gbps: 14.2,
+            total_rx_gbps: 12.1,
+        },
+        shm: None,
+    }
+}
+
+#[test]
+fn alert_detector_flags_throttle_temp_faults_roce_and_error_logs() {
+    let mut next_id = 1u64;
+    let healthy = make_frame("spark-node-1", 1, 55.0, 45.0, vec!["None"]);
+    assert!(detect_frame_alerts(&healthy, &mut next_id).is_empty());
+
+    let hot_throttled = make_frame("spark-node-1", 2, 84.0, 95.0, vec!["SwPowerCap"]);
+    let alerts = detect_frame_alerts(&hot_throttled, &mut next_id);
+    assert!(alerts.iter().any(|a| a.category == "throttle"));
+    assert!(alerts.iter().any(|a| a.category == "thermal"));
+    assert!(alerts.iter().any(|a| a.category == "page_fault"));
+
+    let roce_err = make_frame("spark-node-1", 3, 60.0, 50.0, vec!["None"]);
+    let alerts2 = detect_frame_alerts(&roce_err, &mut next_id);
+    assert!(alerts2.iter().any(|a| a.category == "interconnect"));
+
+    let log = LogEntry {
+        id: 1,
+        node_id: "spark-node-1".into(),
+        ts_ms: 1000,
+        level: "ERROR".into(),
+        source: "engine".into(),
+        component: "decode".into(),
+        message: "kv cache exhausted".into(),
+        fields: BTreeMap::new(),
+        raw: "ERROR decode kv cache exhausted".into(),
+    };
+    let log_alert = detect_log_alert(&log, &mut next_id).expect("error log emits alert");
+    assert_eq!(log_alert.severity, "critical");
+}
+
+#[test]
+fn run_lifecycle_persistence_replay_and_ab_compare() {
+    let dir = tempdir().unwrap();
+    let mut store = HubStore::new(dir.path().to_path_buf()).unwrap();
+    store.upsert_node(NodeSpec {
+        id: "spark-node-1".into(),
+        label: "Spark 0799".into(),
+        transport: NodeTransport::Direct {
+            url: "ws://127.0.0.1:7788/ws".into(),
+        },
+    });
+
+    // Run A (baseline)
+    let run_a = store.start_run(
+        "baseline".into(),
+        "perence".into(),
+        "Qwen4-35B".into(),
+        "spark-node-1".into(),
+        vec!["batch7".into()],
+    );
+    store.add_phase(&run_a.id, "TTFT 40K".into(), None).unwrap();
+    store.ingest_frame(make_frame("spark-node-1", 1, 60.0, 65.0, vec!["None"]));
+    store.ingest_frame(make_frame("spark-node-1", 2, 62.0, 70.0, vec!["SwPowerCap"]));
+    let mut ma = BTreeMap::new();
+    ma.insert("decode_tps".into(), 78.5);
+    ma.insert("ttft_ms".into(), 640.0);
+    let done_a = store
+        .complete_run(&run_a.id, "completed".into(), ma, None)
+        .unwrap();
+    assert_eq!(done_a.hardware.samples, 2);
+    assert_eq!(done_a.hardware.throttle_frames, 1);
+
+    // Run B (candidate)
+    let run_b = store.start_run(
+        "candidate".into(),
+        "perence".into(),
+        "Qwen4-35B".into(),
+        "spark-node-1".into(),
+        vec!["batch7".into()],
+    );
+    store.ingest_frame(make_frame("spark-node-1", 3, 58.0, 60.0, vec!["None"]));
+    let mut mb = BTreeMap::new();
+    mb.insert("decode_tps".into(), 94.2);
+    mb.insert("ttft_ms".into(), 512.0);
+    store
+        .complete_run(&run_b.id, "completed".into(), mb, None)
+        .unwrap();
+
+    // Reload from disk in a brand-new HubStore instance to verify DVR replay persistence
+    let reloaded = HubStore::new(dir.path().to_path_buf()).unwrap();
+    let replay_a = reloaded.load_replay(&run_a.id).unwrap();
+    assert_eq!(replay_a.frames.len(), 2);
+    assert_eq!(replay_a.run.phases.len(), 1);
+
+    let cmp = reloaded.compare_runs(&run_a.id, &run_b.id).unwrap();
+    let tps_diff = cmp
+        .metric_diffs
+        .iter()
+        .find(|d| d.name == "decode_tps")
+        .expect("decode_tps diff");
+    assert!((tps_diff.delta.unwrap() - 15.7).abs() < 0.01);
+    assert!((tps_diff.pct_change.unwrap() - 20.0).abs() < 0.1);
+}
+
+#[tokio::test]
+async fn live_ws_and_benchmark_runner_end_to_end() {
+    use futures_util::StreamExt;
+    use perence_hub::api::{HubState, build_hub_router};
+    use perence_hub::collector::NodeManager;
+    use perence_hub::runner::{RunnerConfig, run_benchmark_command};
+    use perence_hub::types::HubEvent;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, RwLock, broadcast};
+    use tokio_tungstenite::connect_async;
+
+    let dir = tempdir().unwrap();
+    let store = Arc::new(RwLock::new(HubStore::new(dir.path().to_path_buf()).unwrap()));
+    let (tx, _) = broadcast::channel::<HubEvent>(128);
+    let nodes = Arc::new(Mutex::new(NodeManager::new(store.clone(), tx.clone())));
+    let state = HubState {
+        store: store.clone(),
+        nodes,
+        tx,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_hub_router(state, None);
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Connect a WS client to /ws/live and verify Bootstrap message arrives
+    let (mut ws, _) = connect_async(format!("ws://{addr}/ws/live")).await.unwrap();
+    let first = ws.next().await.unwrap().unwrap();
+    let boot: HubEvent = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert!(matches!(boot, HubEvent::Bootstrap { .. }));
+
+    // Run a shell command via run_benchmark_command that emits phases, logs, and JSON metrics
+    let exit_code = run_benchmark_command(RunnerConfig {
+        hub_url: format!("http://{addr}"),
+        name: "e2e-cli-check".into(),
+        engine: "perence".into(),
+        model: "Qwen4-35B".into(),
+        node_id: "spark-node-1".into(),
+        tags: vec!["test".into()],
+        command: vec![
+            "sh".into(),
+            "-c".into(),
+            "echo '=== TTFT 40K ==='; echo 'INFO decode ttft_ms=540.5 decode_tps=91.2'; echo 'PERENCE_METRICS_JSON:{\"ttft_ms\":540.5,\"decode_tps\":91.2}'".into(),
+        ],
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit_code, 0);
+
+    let runs = store.read().await.list_runs();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.name, "e2e-cli-check");
+    assert_eq!(run.status, "completed");
+    assert_eq!(run.phases.len(), 1);
+    assert_eq!(run.phases[0].name, "TTFT 40K");
+    assert_eq!(run.metrics.get("decode_tps"), Some(&91.2));
+
+    let replay = store.read().await.load_replay(&run.id).unwrap();
+    assert!(replay.logs.len() >= 3);
+
+    server_task.abort();
+}

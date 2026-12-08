@@ -16893,6 +16893,7 @@ pub struct LiveSinglePrefix {
     pub next_rope_pos: i32,
     pub tenant_scope: Option<String>,
     pub weights_fingerprint: u64,
+    pub expires_at: Option<std::time::Instant>,
 }
 
 /// Resolves the tenant isolation scope for [`LiveSinglePrefix`] so cross-tenant reuse is
@@ -16904,19 +16905,34 @@ pub fn live_single_prefix_tenant_scope(ext: &GenerateRequestExt) -> Option<Strin
         .or_else(|| ext.generic_prefix_cache_tenant.clone())
 }
 
-/// `true` when this single-stream request may read or retain hot single-stream GPU VRAM state
-/// (text-only, non-ZDR, non-blind-key, and release scrubbing disabled).
-pub fn can_use_live_single_prefix(
+/// `true` when this single-stream request may read hot single-stream GPU VRAM state
+/// (text-only, release scrubbing disabled, and prefix cache reads permitted by request policy).
+pub fn can_read_live_single_prefix(
     ext: &GenerateRequestExt,
     has_images: bool,
     scrub_vram_on_release: bool,
 ) -> bool {
-    let zdr = ext.contract.as_ref().is_some_and(|c| c.zdr);
-    !has_images && !zdr && ext.blind_cache_key.is_none() && !scrub_vram_on_release
+    !has_images && !scrub_vram_on_release && auto_prefix_read_allowed(ext)
 }
 
-/// Returns `Some(depth)` when the live GPU single-stream state is a strict, exact, tenant-matched
-/// prefix of `prompt` that is at least as deep as `best_snapshot_depth`.
+/// Returns the retention TTL when this single-stream request is permitted to retain hot
+/// single-stream GPU VRAM state after completion. Enforces non-ZDR, non-blind-key, positive
+/// cache TTL, cache writes enabled, and `!final_turn` consistently with
+/// [`auto_prefix_pin_allowed`] and [`resolve_static_prefix_policy`].
+pub fn live_single_prefix_write_ttl(
+    ext: &GenerateRequestExt,
+    has_images: bool,
+    scrub_vram_on_release: bool,
+) -> Option<std::time::Duration> {
+    if has_images || scrub_vram_on_release || !auto_prefix_pin_allowed(ext) {
+        return None;
+    }
+    let (_, ttl_secs, save_allowed) = resolve_static_prefix_policy(ext)?;
+    (save_allowed && ttl_secs > 0).then(|| std::time::Duration::from_secs(ttl_secs))
+}
+
+/// Returns `Some(depth)` when the live GPU single-stream state is an unexpired, strict, exact,
+/// tenant-matched prefix of `prompt` that is at least as deep as `best_snapshot_depth`.
 pub fn match_live_single_prefix(
     live: Option<&LiveSinglePrefix>,
     prompt: &[i32],
@@ -16924,8 +16940,12 @@ pub fn match_live_single_prefix(
     weights_fingerprint: u64,
     cur_pos: i32,
     best_snapshot_depth: usize,
+    now: std::time::Instant,
 ) -> Option<usize> {
     let live = live?;
+    if live.expires_at.is_some_and(|exp| now >= exp) {
+        return None;
+    }
     let depth = live.tokens.len();
     if depth == 0
         || cur_pos < 0
@@ -55732,7 +55752,12 @@ mod cuda_engine {
             // Ring identity of the checkpoint the prefix came from.
             let mut ring_id: Option<Dflash2RingId> = None;
             let live_tenant = super::live_single_prefix_tenant_scope(ext);
-            let live_prefix_allowed = super::can_use_live_single_prefix(
+            let live_prefix_read_allowed = super::can_read_live_single_prefix(
+                ext,
+                !input.images.is_empty(),
+                self.scrub_vram_on_release,
+            );
+            let live_prefix_write_ttl = super::live_single_prefix_write_ttl(
                 ext,
                 !input.images.is_empty(),
                 self.scrub_vram_on_release,
@@ -55742,7 +55767,7 @@ mod cuda_engine {
                     .as_ref()
                     .map_or(0, |st| st.header().prompt_token_len),
             );
-            let live_single_hit = live_prefix_allowed
+            let live_single_hit = live_prefix_read_allowed
                 .then(|| {
                     super::match_live_single_prefix(
                         self.live_single_prefix.as_ref(),
@@ -55751,6 +55776,7 @@ mod cuda_engine {
                         self.weights_fingerprint,
                         self.cur_pos,
                         best_snapshot_depth,
+                        Instant::now(),
                     )
                 })
                 .flatten();
@@ -57418,7 +57444,7 @@ mod cuda_engine {
                             decode_stats.total_emitted += emitted_this_round;
                             let mut committed_clean = false;
                             if zero_rollback
-                                && live_prefix_allowed
+                                && live_prefix_write_ttl.is_some()
                                 && let Some(adv) = super::spec_early_stop_commit_adv(
                                     accepted,
                                     stopped_on_eos_draft,
@@ -57501,7 +57527,7 @@ mod cuda_engine {
                                 finish_reason = "stop";
                             let mut committed_clean = false;
                             if zero_rollback
-                                && live_prefix_allowed
+                                && live_prefix_write_ttl.is_some()
                                 && let Some(adv) = super::spec_early_stop_commit_adv(
                                     accepted,
                                     false,
@@ -57575,7 +57601,7 @@ mod cuda_engine {
                                 finish_reason = "stop";
                             let mut committed_clean = false;
                             if zero_rollback
-                                && live_prefix_allowed
+                                && live_prefix_write_ttl.is_some()
                                 && let Some(adv) = super::spec_early_stop_commit_adv(
                                     accepted,
                                     false,
@@ -57639,7 +57665,7 @@ mod cuda_engine {
                                 finish_reason = "length";
                             let mut committed_clean = false;
                             if zero_rollback
-                                && live_prefix_allowed
+                                && live_prefix_write_ttl.is_some()
                                 && let Some(adv) = super::spec_early_stop_commit_adv(
                                     accepted,
                                     false,
@@ -57979,7 +58005,7 @@ mod cuda_engine {
 
             if live_state_clean
                 && finish_reason != "preempted"
-                && live_prefix_allowed
+                && let Some(ttl) = live_prefix_write_ttl
                 && !full_history.is_empty()
                 && full_history.len() == self.cur_pos as usize
                 && self.next_rope_pos as usize == full_history.len()
@@ -57989,6 +58015,7 @@ mod cuda_engine {
                     next_rope_pos: self.next_rope_pos,
                     tenant_scope: live_tenant,
                     weights_fingerprint: self.weights_fingerprint,
+                    expires_at: Instant::now().checked_add(ttl),
                 });
             }
 
@@ -78994,69 +79021,120 @@ mod tests {
 
     #[test]
     fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
-        let mut ext = GenerateRequestExt::default();
-        assert!(can_use_live_single_prefix(&ext, false, false));
-        assert!(!can_use_live_single_prefix(&ext, true, false));
-        assert!(!can_use_live_single_prefix(&ext, false, true));
+        let mut ext = GenerateRequestExt {
+            generic_prefix_cache_ttl_secs: Some(300),
+            generic_prefix_cache_write: true,
+            ..GenerateRequestExt::default()
+        };
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(
+            live_single_prefix_write_ttl(&ext, false, false),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert!(!can_read_live_single_prefix(&ext, true, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, true, false), None);
+        assert!(!can_read_live_single_prefix(&ext, false, true));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, true), None);
+
+        // Cache-write disabled or final_turn allows read-only hits while forbidding retention.
+        ext.generic_prefix_cache_write = false;
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.generic_prefix_cache_write = true;
+        ext.final_turn = true;
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.final_turn = false;
+
+        // Zero generic TTL blocks both read and write retention.
+        ext.generic_prefix_cache_ttl_secs = Some(0);
+        assert!(!can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.generic_prefix_cache_ttl_secs = Some(300);
 
         ext.blind_cache_key = Some(track_g_key(0x07));
-        assert!(!can_use_live_single_prefix(&ext, false, false));
+        assert!(!can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
         ext.blind_cache_key = None;
 
+        // ZDR contract blocks both read and write; TTL=0 contract blocks write; positive TTL allows both.
         ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), true, 300));
-        assert!(!can_use_live_single_prefix(&ext, false, false));
+        assert!(!can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
+        ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), false, 0));
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(live_single_prefix_write_ttl(&ext, false, false), None);
         ext.contract = Some(wave2a_contract(Some("tenant-a"), Some("run-1"), false, 300));
-        assert!(can_use_live_single_prefix(&ext, false, false));
+        assert!(can_read_live_single_prefix(&ext, false, false));
+        assert_eq!(
+            live_single_prefix_write_ttl(&ext, false, false),
+            Some(std::time::Duration::from_secs(300))
+        );
         assert_eq!(live_single_prefix_tenant_scope(&ext).as_deref(), Some("tenant-a"));
 
+        let now = std::time::Instant::now();
         let live = LiveSinglePrefix {
             tokens: vec![10, 20, 30, 40, 50],
             next_rope_pos: 5,
             tenant_scope: Some("tenant-a".to_string()),
             weights_fingerprint: 0xDEAD_BEEF,
+            expires_at: Some(now + std::time::Duration::from_secs(60)),
         };
         let next_prompt = vec![10, 20, 30, 40, 50, 60, 70];
 
         // Exact prefix match beats equal or smaller L2 snapshot depth (0 ms VRAM vs HostRam copy).
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 4),
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 4, now),
             Some(5)
         );
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 5),
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 5, now),
             Some(5)
+        );
+        // Expired prefix must never be reused.
+        assert_eq!(
+            match_live_single_prefix(
+                Some(&live),
+                &next_prompt,
+                Some("tenant-a"),
+                0xDEAD_BEEF,
+                5,
+                0,
+                now + std::time::Duration::from_secs(60),
+            ),
+            None
         );
         // If an external snapshot is strictly deeper, defer to the deeper snapshot.
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 6),
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 5, 6, now),
             None
         );
         // Strict tenant isolation.
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-b"), 0xDEAD_BEEF, 5, 0),
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-b"), 0xDEAD_BEEF, 5, 0, now),
             None
         );
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, None, 0xDEAD_BEEF, 5, 0),
+            match_live_single_prefix(Some(&live), &next_prompt, None, 0xDEAD_BEEF, 5, 0, now),
             None
         );
         // Weights fingerprint and cur_pos parity required.
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0x1234, 5, 0),
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0x1234, 5, 0, now),
             None
         );
         assert_eq!(
-            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 4, 0),
+            match_live_single_prefix(Some(&live), &next_prompt, Some("tenant-a"), 0xDEAD_BEEF, 4, 0, now),
             None
         );
         // Strict prefix required (`live.len() < prompt.len()`) so tok0 logits are always computed.
         assert_eq!(
-            match_live_single_prefix(Some(&live), &[10, 20, 30, 40, 50], Some("tenant-a"), 0xDEAD_BEEF, 5, 0),
+            match_live_single_prefix(Some(&live), &[10, 20, 30, 40, 50], Some("tenant-a"), 0xDEAD_BEEF, 5, 0, now),
             None
         );
         // Token mismatch rejects reuse.
         assert_eq!(
-            match_live_single_prefix(Some(&live), &[10, 20, 99, 40, 50, 60], Some("tenant-a"), 0xDEAD_BEEF, 5, 0),
+            match_live_single_prefix(Some(&live), &[10, 20, 99, 40, 50, 60], Some("tenant-a"), 0xDEAD_BEEF, 5, 0, now),
             None
         );
 

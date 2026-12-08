@@ -2484,7 +2484,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
     const float* __restrict__ qkv_post_conv,                        // [C * K, 8192]
     const float* __restrict__ a_proj,                               // [C * K, 32]
     const float* __restrict__ b_proj,                               // [C * K, 32]
-    const float* __restrict__ a_log,                                // [32]
+    const __nv_bfloat16* __restrict__ a_log,                        // [32] bf16
     const __nv_bfloat16* __restrict__ dt_bias,                      // [32]
     __nv_bfloat16* const* __restrict__ ssm_in_ptrs,                 // [C] (live bank; Phase A writes committed S_commit)
     __nv_bfloat16* const* __restrict__ ssm_out_ptrs,                // [C] (alt bank; Phase B writes post-K state)
@@ -2603,7 +2603,7 @@ extern "C" __global__ __launch_bounds__(128, 8) void gdn_verify_deferred_replay_
 
     __nv_bfloat16* log_kv = replay_kv_out_ptrs[c];
     float* log_gb = replay_gb_out_ptrs[c];
-    const float a_exp = -expf(a_log[vh]);
+    const float a_exp = -__expf(__bfloat162float(a_log[vh]));
     const float dt_b = __bfloat162float(dt_bias[vh]);
     const float q_scale = rsqrtf(128.0f);
 

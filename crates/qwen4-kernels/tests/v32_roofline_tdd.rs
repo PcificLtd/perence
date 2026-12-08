@@ -232,3 +232,29 @@ fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
     assert!(v30.contains("ld_cs_u4_sm120(") && v30.contains("ld_l2_normal_u4_sm120("));
     assert!(v31.contains("ld_cs_u4_sm120(") && v31.contains("ld_l2_normal_u4_sm120("));
 }
+
+#[test]
+fn v34_gdn_verify_deferred_replay_uses_bf16_a_log_abi() {
+    let v34 = std::fs::read_to_string(kernels_dir().join("qwen4_sm120_v34.cuh")).unwrap();
+    let start = v34
+        .find("void gdn_verify_deferred_replay_v34_sm120(")
+        .expect("gdn_verify_deferred_replay_v34_sm120 must exist");
+    let body = &v34[start..];
+    let end = body[1..]
+        .find("\nextern \"C\" __global__")
+        .map(|i| i + 1)
+        .unwrap_or(body.len());
+    let kernel = &body[..end];
+    assert!(
+        kernel.contains("const __nv_bfloat16* __restrict__ a_log"),
+        "deferred GDN verify kernel must accept BF16 A_log weights"
+    );
+    assert!(
+        !kernel.contains("const float* __restrict__ a_log"),
+        "deferred GDN verify kernel must not read BF16 A_log as float*"
+    );
+    assert!(
+        kernel.contains("__bfloat162float(a_log[vh])"),
+        "deferred GDN verify kernel must convert BF16 A_log to float before exp"
+    );
+}

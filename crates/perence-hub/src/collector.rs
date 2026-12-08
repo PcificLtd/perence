@@ -323,8 +323,8 @@ async fn handle_probe_message(
         }
         ProbeMessage::Log { mut entry } => {
             entry.node_id = node_id.to_string();
-            let alert = store.write().await.ingest_log(entry.clone());
-            let _ = tx.send(HubEvent::Log { entry });
+            let (stored, alert) = store.write().await.ingest_log(entry);
+            let _ = tx.send(HubEvent::Log { entry: stored });
             if let Some(alert) = alert {
                 let _ = tx.send(HubEvent::Alert { alert });
             }

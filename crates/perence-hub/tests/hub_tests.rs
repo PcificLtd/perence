@@ -233,3 +233,42 @@ async fn live_ws_and_benchmark_runner_end_to_end() {
 
     server_task.abort();
 }
+
+#[test]
+fn ingest_log_returns_globally_unique_hub_assigned_ids() {
+    use perence_probe::protocol::LogEntry;
+    use std::collections::BTreeMap;
+
+    let dir = tempdir().unwrap();
+    let mut store = HubStore::new(dir.path().to_path_buf()).unwrap();
+    let probe_entry_a = LogEntry {
+        id: 1,
+        ts_ms: 1000,
+        node_id: "spark-node-1".into(),
+        source: "engine".into(),
+        level: "INFO".into(),
+        component: "server".into(),
+        message: "first".into(),
+        fields: BTreeMap::new(),
+        raw: "INFO server first".into(),
+    };
+    let probe_entry_b = LogEntry {
+        id: 1, // Simulates probe restart or second probe reusing local ID 1
+        ts_ms: 2000,
+        node_id: "spark-node-1".into(),
+        source: "engine".into(),
+        level: "WARN".into(),
+        component: "scheduler".into(),
+        message: "tail spike".into(),
+        fields: BTreeMap::new(),
+        raw: "WARN scheduler tail spike".into(),
+    };
+
+    let (stored_a, alert_a) = store.ingest_log(probe_entry_a);
+    let (stored_b, alert_b) = store.ingest_log(probe_entry_b);
+    assert_eq!(stored_a.id, 1);
+    assert!(alert_a.is_none());
+    assert_eq!(stored_b.id, 2);
+    assert!(alert_b.is_some());
+    assert_eq!(store.recent_logs(10).iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 2]);
+}

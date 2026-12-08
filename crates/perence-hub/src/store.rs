@@ -179,7 +179,7 @@ impl HubStore {
         alerts
     }
 
-    pub fn ingest_log(&mut self, mut entry: LogEntry) -> Option<AlertEvent> {
+    pub fn ingest_log(&mut self, mut entry: LogEntry) -> (LogEntry, Option<AlertEvent>) {
         entry.id = self.next_log_id();
         if self.logs.len() >= MAX_LOGS_TOTAL {
             self.logs.pop_front();
@@ -202,7 +202,7 @@ impl HubStore {
                 }
             }
         }
-        alert
+        (entry, alert)
     }
 
     pub fn start_run(

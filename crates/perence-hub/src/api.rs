@@ -283,15 +283,23 @@ async fn ws_live_handler(ws: WebSocketUpgrade, State(state): State<HubState>) ->
 async fn handle_live_ws(socket: WebSocket, state: HubState) {
     let (mut sender, mut receiver) = socket.split();
 
-    let bootstrap = {
+    // Subscribe BEFORE taking the bootstrap snapshot so RunUpdate / Log / Alert
+    // events emitted while capturing or sending Bootstrap can never be lost.
+    let mut rx = state.tx.subscribe();
+    let (bootstrap, max_boot_log_id, max_boot_alert_id) = {
         let store = state.store.read().await;
-        HubEvent::Bootstrap {
+        let logs = store.recent_logs(600);
+        let alerts = store.recent_alerts(200);
+        let max_log_id = logs.iter().map(|l| l.id).max().unwrap_or(0);
+        let max_alert_id = alerts.iter().map(|a| a.id).max().unwrap_or(0);
+        let evt = HubEvent::Bootstrap {
             nodes: store.list_nodes(),
             history: store.history_by_node(600),
-            logs: store.recent_logs(600),
-            alerts: store.recent_alerts(200),
+            logs,
+            alerts,
             runs: store.list_runs(),
-        }
+        };
+        (evt, max_log_id, max_alert_id)
     };
     if let Ok(json) = serde_json::to_string(&bootstrap)
         && sender.send(Message::Text(json.into())).await.is_err()
@@ -299,11 +307,18 @@ async fn handle_live_ws(socket: WebSocket, state: HubState) {
         return;
     }
 
-    let mut rx = state.tx.subscribe();
     let send_task = tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(evt) => {
+                    let already_in_bootstrap = match &evt {
+                        HubEvent::Log { entry } => entry.id <= max_boot_log_id,
+                        HubEvent::Alert { alert } => alert.id <= max_boot_alert_id,
+                        _ => false,
+                    };
+                    if already_in_bootstrap {
+                        continue;
+                    }
                     if let Ok(json) = serde_json::to_string(&evt)
                         && sender.send(Message::Text(json.into())).await.is_err()
                     {

@@ -351,7 +351,7 @@ impl NvmlBackend {
             }
         }
 
-        if refresh_procs && let Some(f) = self.fn_procs {
+        let processes = if refresh_procs && let Some(f) = self.fn_procs {
             let mut processes = Vec::new();
             let mut cap: c_uint = 32;
             let mut buf = vec![NvmlProcessInfoV2::default(); cap as usize];
@@ -387,9 +387,11 @@ impl NvmlBackend {
                     });
                 }
             }
-            *cached_procs = processes;
-        }
-        let processes = cached_procs.clone();
+            *cached_procs = processes.clone();
+            processes
+        } else {
+            clone_cached_processes_zero_deltas(cached_procs)
+        };
 
         GpuMetrics {
             available: true,
@@ -407,6 +409,19 @@ impl NvmlBackend {
             processes,
         }
     }
+}
+
+/// Clones cached GPU process metrics while zeroing interval fault deltas so
+/// non-refresh frames do not replay stale major-fault alerts.
+pub fn clone_cached_processes_zero_deltas(cached: &[GpuProcessInfo]) -> Vec<GpuProcessInfo> {
+    cached
+        .iter()
+        .map(|p| {
+            let mut c = p.clone();
+            c.delta_major_faults = 0;
+            c
+        })
+        .collect()
 }
 
 /// Optional fallback if NVML shared library cannot be loaded but `nvidia-smi` exists.

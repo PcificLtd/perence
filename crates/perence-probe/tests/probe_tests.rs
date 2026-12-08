@@ -213,3 +213,25 @@ fn structured_log_parser_and_rotation_tailer() {
     assert_eq!(third.len(), 1);
     assert_eq!(third[0].fields.get("ttft_ms").and_then(|v| v.as_f64()), Some(120.0));
 }
+
+#[test]
+fn cached_process_clone_clears_interval_major_fault_deltas() {
+    use perence_probe::nvml::clone_cached_processes_zero_deltas;
+    use perence_probe::protocol::GpuProcessInfo;
+
+    let cached = vec![GpuProcessInfo {
+        pid: 4242,
+        name: "qwen4_live_server".into(),
+        gpu_mem_mib: 21500.0,
+        voluntary_ctxt_switches: 120,
+        nonvoluntary_ctxt_switches: 3,
+        minor_faults: 900,
+        major_faults: 7,
+        delta_major_faults: 2,
+    }];
+    let reused = clone_cached_processes_zero_deltas(&cached);
+    assert_eq!(reused.len(), 1);
+    assert_eq!(reused[0].major_faults, 7);
+    assert_eq!(reused[0].gpu_mem_mib, 21500.0);
+    assert_eq!(reused[0].delta_major_faults, 0);
+}

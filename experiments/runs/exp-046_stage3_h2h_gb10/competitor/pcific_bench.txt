@@ -1,1 +1,1 @@
-Run completed: /home/maximillan/stage3_comp/pcific_bench/1796685019_competitor-v0.7.1_default-neutral_506c18b9
+Run completed: <base_dir>/stage3_comp/pcific_bench/1796685019_competitor-v0.7.1_default-neutral_506c18b9

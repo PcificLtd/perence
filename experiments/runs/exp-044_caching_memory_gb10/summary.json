@@ -1,7 +1,7 @@
 {
   "run_id": "exp-044",
   "date_utc": "2026-12-07",
-  "box": "spark-1990",
+  "box": "spark-b",
   "gpu": "NVIDIA GB10 (sm_121a, 48 SMs, 24 MiB L2, 128 GiB LPDDR5X UMA)",
   "base_commit": "f3fa55b",
   "branch": "fix/arch-caching-memory",

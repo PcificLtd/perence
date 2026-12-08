@@ -1,4 +1,4 @@
-basalt-bench: starting /home/maximillan/competitor-engine/basalt-v0.7.1-linux-arm64/bin/basalt (log: /tmp/basalt-bench-2586812/engine.log)
+basalt-bench: starting <base_dir>/competitor-engine/basalt-v0.7.1-linux-arm64/bin/basalt (log: /tmp/basalt-bench-2586812/engine.log)
 basalt-bench: loading 19.6 GiB
 basalt-bench: loading weights 19.6 / 19.6 GiB done (2 s)
 basalt-bench: engine: warning: the device-planned MoE tail is off: every expert is resident

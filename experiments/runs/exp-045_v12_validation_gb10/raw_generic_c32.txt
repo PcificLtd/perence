@@ -9,4 +9,4 @@ dispute-pack       3/8         0.60      18.1   240003/240003     13836/25002   
 orbit              2/8         0.40      23.0   181275/299217      3568/76226      129/616         3.6/14.1           616    201970     11209    164261   100%      -     0%    0    0
 safeguard          1/8         0.20      15.1   257387/298069     48852/80229      128/536        10.3/15.2           536    168457     26571    105990    71%      -   100%    2    0
 top failures: timeout x8, ask_no_doc_tool x3, orbit_no_terminal_tool x3, stream_error x3, safeguard_schema_refused x2
-saved /home/maximillan/stage2_v12_7199776/raw_generic_c32.json
+saved <base_dir>/stage2_v12_7199776/raw_generic_c32.json

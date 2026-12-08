@@ -25,7 +25,7 @@
       "host": {
         "schema_version": "1.0.0",
         "captured_at_unix_ms": 1796685345771,
-        "host_label": "spark-0799-perence",
+        "host_label": "spark-a-perence",
         "kernel_version": "7.0.0-1025-nvidia",
         "nvidia_driver_version": "580.196.07",
         "cuda_driver_version": "13.0",

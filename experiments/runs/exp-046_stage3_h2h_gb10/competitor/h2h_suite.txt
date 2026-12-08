@@ -32,4 +32,4 @@
   WS /v1/realtime: supported=False status=HTTP/1.0 501 Not Implemented hs=0.81ms
 --- [9/9] Sustained Soak (180s, C=4 continuous) ---
   Soak (180s): win_tps=[135.1, 135.8, 141.7] reqs=277 errs=0 | TTFT p50/p95=321.0/947.6ms | ITL p50/p95=0.3/51.6ms | {'temp_c': 64.0, 'sm_mhz': 2190.0, 'power_w': 29.84}
-Saved /home/maximillan/stage3_comp/h2h_suite.json
+Saved <base_dir>/stage3_comp/h2h_suite.json

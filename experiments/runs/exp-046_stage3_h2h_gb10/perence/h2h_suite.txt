@@ -32,4 +32,4 @@
   WS /v1/realtime: supported=False status=HTTP/1.1 404 Not Found hs=0.38ms
 --- [9/9] Sustained Soak (180s, C=4 continuous) ---
   Soak (180s): win_tps=[139.2, 140.6, 148.5] reqs=284 errs=0 | TTFT p50/p95=110.4/1450.4ms | ITL p50/p95=18.7/79.8ms | {'temp_c': 66.0, 'sm_mhz': 2171.0, 'power_w': 33.3}
-Saved /home/maximillan/stage3_perence/h2h_suite.json
+Saved <base_dir>/stage3_perence/h2h_suite.json

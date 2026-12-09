@@ -1,0 +1,31 @@
+[package]
+name = "perence-5090"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dedicated NVIDIA GeForce RTX 5090 (sm_120a, 170 SMs, 96 MiB L2, 32 GiB GDDR7) runtime and scheduler for Perence."
+
+[[bin]]
+name = "perence-5090"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["qwen4-kernels/cuda", "qwen4-server/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+qwen4-cache.workspace = true
+qwen4-core.workspace = true
+qwen4-kernels.workspace = true
+qwen4-server = { path = "../qwen4-server" }
+perence-probe = { path = "../perence-probe" }
+qwen4-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

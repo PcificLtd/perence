@@ -4,14 +4,31 @@
 
 #[cfg(feature = "cuda")]
 pub async fn run() -> anyhow::Result<()> {
-    run_with_extension(std::sync::Arc::new(crate::extension::DefaultRequestExtension)).await
+    run_with_args(std::env::args().skip(1).collect()).await
+}
+
+#[cfg(feature = "cuda")]
+pub async fn run_with_args(raw_args: Vec<String>) -> anyhow::Result<()> {
+    run_with_extension_and_args(
+        std::sync::Arc::new(crate::extension::DefaultRequestExtension),
+        raw_args,
+    )
+    .await
 }
 
 #[cfg(feature = "cuda")]
 pub async fn run_with_extension(
     ext: std::sync::Arc<dyn crate::extension::RequestExtension>,
 ) -> anyhow::Result<()> {
-    server_impl::run_with_extension(ext).await
+    run_with_extension_and_args(ext, std::env::args().skip(1).collect()).await
+}
+
+#[cfg(feature = "cuda")]
+pub async fn run_with_extension_and_args(
+    ext: std::sync::Arc<dyn crate::extension::RequestExtension>,
+    raw_args: Vec<String>,
+) -> anyhow::Result<()> {
+    server_impl::run_with_extension_and_args(ext, raw_args).await
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -3291,8 +3308,9 @@ mod server_impl {
         }
     }
 
-    pub async fn run_with_extension(
+    pub async fn run_with_extension_and_args(
         extension: Arc<dyn crate::extension::RequestExtension>,
+        raw_args: Vec<String>,
     ) -> Result<()> {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -3301,7 +3319,6 @@ mod server_impl {
             )
             .init();
 
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
         let cli = match parse_cli(&raw_args) {
             Ok(Some(c)) => c,
             Ok(None) => {

@@ -1,0 +1,8 @@
+{
+  "prompt_tokens": 125908,
+  "wall_ms": 12699.8,
+  "tps": 9914.1,
+  "vram_mib": 30660,
+  "pass": true,
+  "reply": "BLACKWELL-5090-128K-32SLOTS-OK"
+}

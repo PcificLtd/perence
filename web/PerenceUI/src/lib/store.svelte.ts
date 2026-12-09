@@ -19,6 +19,7 @@ const MAX_ALERTS_CLIENT = 250;
 class PerenceStore {
   wsStatus = $state<"connecting" | "connected" | "disconnected">("connecting");
   activeTab = $state<ViewTab>("silicon");
+  timelineMode = $state<"hardware" | "sm_waste">("hardware");
   selectedNodeId = $state<string | null>(null);
   themeMode = $state<ThemeMode>("auto");
   resolvedTheme = $state<"light" | "dark">("light");
@@ -31,6 +32,11 @@ class PerenceStore {
 
   // Focused timestamp window from clicking timeline chart or alert
   focusedTsMs = $state<number | null>(null);
+
+  openSmTimeline() {
+    this.timelineMode = "sm_waste";
+    this.activeTab = "timeline";
+  }
 
   private ws: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;

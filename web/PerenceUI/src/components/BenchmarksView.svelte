@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     classifyThrottle,
+    formatBenchmarkMarkdown,
     formatDurationMs,
     formatGiB,
     formatTimeShort,
@@ -20,6 +21,53 @@
   let compareA = $state<string>("");
   let compareB = $state<string>("");
   let comparison = $state<RunComparison | null>(null);
+  let copiedMd = $state(false);
+
+  async function copyComparisonMarkdown() {
+    if (!comparison) return;
+    const md = formatBenchmarkMarkdown(comparison);
+    try {
+      await navigator.clipboard.writeText(md);
+      copiedMd = true;
+      setTimeout(() => (copiedMd = false), 1800);
+    } catch {
+      copiedMd = false;
+    }
+  }
+
+  const derivedEfficiencyRows = $derived.by(() => {
+    if (!comparison) return [];
+    const pickTps = (metrics: Record<string, number>): number | null => {
+      for (const k of ["c1_tps", "decode_tps", "soak_tps", "c4_tps", "c8_tps"]) {
+        if (typeof metrics[k] === "number" && metrics[k] > 0) return metrics[k];
+      }
+      return null;
+    };
+    const a = comparison.run_a;
+    const b = comparison.run_b;
+    const tpsA = pickTps(a.metrics);
+    const tpsB = pickTps(b.metrics);
+    const tokWA = tpsA !== null && a.hardware.avg_power_w > 0 ? tpsA / a.hardware.avg_power_w : null;
+    const tokWB = tpsB !== null && b.hardware.avg_power_w > 0 ? tpsB / b.hardware.avg_power_w : null;
+    const wasteA = Math.max(0, 100 - a.hardware.avg_sm_util_pct);
+    const wasteB = Math.max(0, 100 - b.hardware.avg_sm_util_pct);
+    return [
+      {
+        name: "efficiency_tok_per_w",
+        a: tokWA,
+        b: tokWB,
+        delta: tokWA !== null && tokWB !== null ? tokWB - tokWA : null,
+        pct_change: tokWA !== null && tokWB !== null && tokWA > 0 ? ((tokWB - tokWA) / tokWA) * 100 : null,
+      },
+      {
+        name: "avg_wasted_sms_pct",
+        a: wasteA,
+        b: wasteB,
+        delta: wasteB - wasteA,
+        pct_change: wasteA > 0 ? ((wasteB - wasteA) / wasteA) * 100 : null,
+      },
+    ];
+  });
 
   // Auto-select most recent run and default A/B pair when runs load
   $effect(() => {
@@ -374,7 +422,18 @@
       <section class={`card-surface ${styles.cardBox}`}>
         <div class={styles.sectionHeader}>
           <h2 class={styles.sectionTitle}>Side-by-side A/B diff</h2>
-          <span class={`mono ${styles.meta}`}>Baseline vs Candidate</span>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span class={`mono ${styles.meta}`}>Baseline vs Candidate</span>
+            {#if comparison}
+              <button
+                type="button"
+                class={styles.btnQuiet}
+                onclick={copyComparisonMarkdown}
+              >
+                {copiedMd ? "Copied Markdown" : "Copy Markdown"}
+              </button>
+            {/if}
+          </div>
         </div>
 
         {#if store.runs.length < 1}
@@ -414,7 +473,7 @@
                   </tr>
                 </thead>
                 <tbody>
-                  {#each [...comparison.metric_diffs, ...comparison.hardware_diffs] as row}
+                  {#each [...comparison.metric_diffs, ...derivedEfficiencyRows, ...comparison.hardware_diffs] as row}
                     <tr>
                       <td class="mono">{row.name}</td>
                       <td class={`mono ${styles.numCell}`}>

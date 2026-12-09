@@ -1,0 +1,37 @@
+# Threadline Marketplace Scenario Benchmark Summary
+
+| Field | Value |
+|---|---|
+| Profile | `spark-default` (headline: true, stress_only: false) |
+| Model | `Qwen4-35B-A3B-NVFP4` |
+| Seed | `20261207` |
+| Repeats | `3` |
+| Reasoning Effort | `low` |
+| Transport | `http_sse` |
+| Runtime Parity Gate | `PASS` (single-host-capture) |
+| Thermal / Telemetry | peak temp 48.0 C, avg power 178.3 W, throttled: false, xid_new: 0, valid: true |
+
+## Per-Flow Latency, Throughput, and Happy-Target Share
+
+| Flow | Happy Target | Happy Share | TTFT p50 | TTFT After Think p50 | E2E p50 / p95 | Out tok/s p50 | ITL p50 / p95 | Queue Wait p50 | Slow | Errors |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Overall | 6333 ms | 100.0% (min 100.0%, max 100.0%) | 171.2 ms (sd 8.7, min 162.9, max 180.2) | 444.4 ms (sd 70.8, min 387.3, max 523.7) | 856.1 ms (sd 87.6, min 780.5, max 952.1) / 1649.1 ms (sd 296.8, min 1464.3, max 1991.5) | 194.1 (sd 2.2, min 192.3, max 196.6) | 9.4 ms (sd 0.1, min 9.3, max 9.5) / 63.8 ms (sd 34.7, min 29.4, max 98.8) | 0.0 ms (sd 0.0, min 0.0, max 0.0) | 0 | 0 |
+| Studio | 8000 ms | 100.0% (min 100.0%, max 100.0%) | 209.5 ms (sd 25.5, min 192.3, max 238.8) | 511.0 ms (sd 74.2, min 464.9, max 596.6) | 703.4 ms (sd 44.0, min 658.6, max 746.7) / 1093.3 ms (sd 32.2, min 1071.2, max 1130.3) | 193.5 (sd 11.5, min 186.3, max 206.8) | 9.3 ms (sd 0.0, min 9.3, max 9.3) / 101.2 ms (sd 33.6, min 77.1, max 139.6) | 0.0 ms (sd 0.0, min 0.0, max 0.0) | 0 | 0 |
+| Guard | 5000 ms | 100.0% (min 100.0%, max 100.0%) | 192.5 ms (sd 60.0, min 155.5, max 261.7) | 797.4 ms (sd 213.9, min 657.6, max 1043.6) | 1174.2 ms (sd 221.4, min 962.1, max 1403.8) / 1526.6 ms (sd 150.1, min 1423.0, max 1698.8) | 179.4 (sd 17.0, min 164.3, max 197.8) | 11.3 ms (sd 0.9, min 10.7, max 12.3) / 18.0 ms (sd 2.7, min 15.0, max 20.4) | 0.0 ms (sd 0.0, min 0.0, max 0.0) | 0 | 0 |
+| Ask | 6000 ms | 100.0% (min 100.0%, max 100.0%) | 129.1 ms (sd 14.0, min 120.8, max 145.3) | 244.2 ms (sd 57.3, min 202.0, max 309.5) | 1076.3 ms (sd 38.3, min 1032.1, max 1099.8) / 1902.1 ms (sd 532.9, min 1542.0, max 2514.3) | 203.6 (sd 6.3, min 196.4, max 207.4) | 10.1 ms (sd 0.7, min 9.2, max 10.5) / 20.0 ms (sd 4.5, min 14.8, max 22.6) | 0.0 ms (sd 0.0, min 0.0, max 0.0) | 0 | 0 |
+
+## Correctness and Cancel Isolation
+
+| Check | Score Across Repeats |
+|---|---|
+| Guard Valid Strict JSON | 100.0% (min 100.0%, max 100.0%) |
+| Guard Verdict Accuracy | 100.0% (min 100.0%, max 100.0%) |
+| Schema-Valid Tool Calls | 100.0% (min 100.0%, max 100.0%) |
+| Studio Batching Used | 66.7% (min 66.7%, max 66.7%) |
+| Studio Clarifying Question Asked | 100.0% (min 100.0%, max 100.0%) |
+| Ask Required Documents Requested | 50.0% (min 50.0%, max 50.0%) |
+| Ask Follow-Up Context Preserved | 100.0% (min 100.0%, max 100.0%) |
+| Cancel Stop Latency p50 | 0.0 ms (sd 0.0, min 0.0, max 0.0) |
+| Cancel Leaked Tokens (Total) | 0 |
+| Other Sessions Corrupted by Cancel | 0 |
+

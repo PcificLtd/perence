@@ -648,6 +648,36 @@ def main():
         json.dump(out, f, indent=2)
     print(f"Saved {out_path}", flush=True)
 
+    # Emit compact single-line summary for first-party `perence-hub bench` ingestion
+    summary_metrics = extract_summary_metrics(out)
+    if summary_metrics:
+        print(f"PERENCE_METRICS_JSON:{json.dumps(summary_metrics)}", flush=True)
+
+
+def extract_summary_metrics(out: dict) -> dict:
+    summary_metrics = {}
+    try:
+        conc = out.get("concurrency_ladder", {})
+        for c_key in ("1", "4", "8", "16", "32"):
+            if c_key in conc and "agg_tps" in conc[c_key]:
+                summary_metrics[f"c{c_key}_tps"] = conc[c_key]["agg_tps"]["median"]
+        ttft = out.get("ttft_ladder_ms", {})
+        if "16384" in ttft and "median" in ttft["16384"]:
+            summary_metrics["ttft_16k_ms"] = ttft["16384"]["median"]
+        if "4096" in ttft and "median" in ttft["4096"]:
+            summary_metrics["ttft_4k_ms"] = ttft["4096"]["median"]
+        single = out.get("single_stream_256", {})
+        if "t00" in single and "e2e_tps" in single["t00"]:
+            summary_metrics["single_t0_tps"] = single["t00"]["e2e_tps"]["median"]
+        mixed = out.get("mixed_short_plus_4k", {})
+        if "short_itl_max_ms" in mixed:
+            summary_metrics["mixed_short_max_itl_ms"] = mixed["short_itl_max_ms"]["median"]
+        if out.get("soak", {}).get("window_tps"):
+            summary_metrics["soak_tps"] = round(statistics.median(out["soak"]["window_tps"]), 2)
+    except Exception:
+        pass
+    return summary_metrics
+
 
 if __name__ == "__main__":
     main()

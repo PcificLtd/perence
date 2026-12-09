@@ -272,3 +272,126 @@ fn ingest_log_returns_globally_unique_hub_assigned_ids() {
     assert!(alert_b.is_some());
     assert_eq!(store.recent_logs(10).iter().map(|l| l.id).collect::<Vec<_>>(), vec![1, 2]);
 }
+
+#[test]
+fn parse_ssh_node_arg_and_tunnel_args_support_custom_ssh_port() {
+    use perence_hub::collector::build_ssh_tunnel_args;
+    use perence_hub::types::parse_node_arg;
+
+    let with_colon = parse_node_arg(
+        "rtx5090=ssh://root@198.51.100.10:39717?key=/tmp/runpod-key&remote_port=7788",
+    )
+    .unwrap();
+    assert_eq!(with_colon.id, "rtx5090");
+    assert_eq!(
+        with_colon.transport,
+        NodeTransport::SshTunnel {
+            user: "root".into(),
+            host: "198.51.100.10".into(),
+            ssh_port: Some(39717),
+            ssh_key: Some("/tmp/runpod-key".into()),
+            remote_port: 7788,
+        }
+    );
+
+    let with_query = parse_node_arg(
+        "rtx5090=ssh://root@198.51.100.10?ssh_port=39717&key=/tmp/runpod-key&remote_port=7788",
+    )
+    .unwrap();
+    assert_eq!(with_query.transport, with_colon.transport);
+
+    let default_port = parse_node_arg("spark=ssh://ubuntu@198.51.100.20?remote_port=7788").unwrap();
+    assert_eq!(
+        default_port.transport,
+        NodeTransport::SshTunnel {
+            user: "ubuntu".into(),
+            host: "198.51.100.20".into(),
+            ssh_port: None,
+            ssh_key: None,
+            remote_port: 7788,
+        }
+    );
+
+    let args = build_ssh_tunnel_args(
+        "root",
+        "198.51.100.10",
+        Some(39717),
+        Some("/tmp/runpod-key"),
+        17788,
+        7788,
+    );
+    let p_idx = args.iter().position(|a| a == "-p").expect("-p flag present");
+    assert_eq!(args[p_idx + 1], "39717");
+    let i_idx = args.iter().position(|a| a == "-i").expect("-i flag present");
+    assert_eq!(args[i_idx + 1], "/tmp/runpod-key");
+
+    let args_default =
+        build_ssh_tunnel_args("ubuntu", "198.51.100.20", None, None, 17788, 7788);
+    assert!(!args_default.iter().any(|a| a == "-p"));
+}
+
+#[tokio::test]
+async fn discover_endpoint_and_first_party_benchmark_parsers_work() {
+    use perence_hub::api::{HubState, build_hub_router};
+    use perence_hub::collector::NodeManager;
+    use perence_hub::runner::{detect_phase_marker, extract_metrics_from_line, http_get_json};
+    use perence_hub::types::HubEvent;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, RwLock, broadcast};
+
+    // First-party benchmark phase & metric parsers
+    assert_eq!(
+        detect_phase_marker("[1/9] TTFT ladder (300..40K)"),
+        Some("1/9 TTFT ladder (300..40K)".to_string())
+    );
+    assert_eq!(
+        detect_phase_marker("--- [7/9] Cancellations (Mid-Prefill 8K) ---"),
+        Some("7/9 Cancellations (Mid-Prefill 8K)".to_string())
+    );
+    assert_eq!(
+        detect_phase_marker("=== C=16 Concurrency ==="),
+        Some("C=16 Concurrency".to_string())
+    );
+
+    let basalt_pp = extract_metrics_from_line("| pp16384   | 32009 ± 12 |        - |         - |")
+        .expect("basalt pp16384");
+    assert_eq!(basalt_pp.get("pp16384_tps"), Some(&32009.0));
+
+    let basalt_tg = extract_metrics_from_line("| tg conv   |   558 ± 7 |     66.3 |      2.34 |")
+        .expect("basalt tg conv");
+    assert_eq!(basalt_tg.get("tg_conv_tps"), Some(&558.0));
+
+    let stage3_c = extract_metrics_from_line("  C=16: median 1307.6 tok/s (p95 TTFT 420.5 ms)")
+        .expect("stage3 concurrency line");
+    assert_eq!(stage3_c.get("c16_tps"), Some(&1307.6));
+
+    // /api/discover returns default GPU node and ready-to-run hookup hints
+    let dir = tempdir().unwrap();
+    let mut store_inner = HubStore::new(dir.path().to_path_buf()).unwrap();
+    store_inner.upsert_node(NodeSpec {
+        id: "rtx-5090".into(),
+        label: "RTX 5090".into(),
+        transport: NodeTransport::Direct {
+            url: "ws://127.0.0.1:7788/ws".into(),
+        },
+    });
+    store_inner.set_node_connection("rtx-5090", true, None);
+    let store = Arc::new(RwLock::new(store_inner));
+    let (tx, _) = broadcast::channel::<HubEvent>(32);
+    let nodes = Arc::new(Mutex::new(NodeManager::new(store.clone(), tx.clone())));
+    let app = build_hub_router(HubState { store, nodes, tx }, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let disc = http_get_json(&format!("http://{addr}"), "/api/discover")
+        .await
+        .unwrap();
+    assert_eq!(disc["default_node_id"], "rtx-5090");
+    assert_eq!(disc["shm_path"], "/dev/shm/perence_telemetry.shm");
+    assert!(disc["nodes"].as_array().unwrap().len() == 1);
+
+    server.abort();
+}

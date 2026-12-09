@@ -1,0 +1,3 @@
+131K needle: prompt_tokens=143723 wall_ms=17103.2 tps=8403 peak_vram_mib=29940 pass=True reply='BLACKWELL-5090-131K-ELASTIC-OK'
+=== [3/4] 192K Needle-in-a-Haystack Verification ===
+192K needle: prompt_tokens=210635 wall_ms=43903.6 tps=4798 peak_vram_mib=30030 pass=True reply='BLACKWELL-5090-192K-ELASTIC-OK'

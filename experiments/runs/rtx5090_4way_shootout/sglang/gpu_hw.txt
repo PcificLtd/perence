@@ -1,0 +1,4 @@
+name, driver_version, memory.total [MiB], power.limit [W], clocks.max.sm [MHz], clocks.max.memory [MHz]
+NVIDIA GeForce RTX 5090, 595.112.07, 32607 MiB, 600.00 W, 3150 MHz, 14001 MHz
+Cuda compilation tools, release 13.3, V13.3.73
+Build cuda_13.3.r13.3/compiler.38244171_0

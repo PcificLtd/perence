@@ -121,6 +121,24 @@ pub struct ShmEngineMetrics {
     pub active_batch: u32,
     pub layer_timings_ms: Vec<f32>,
     pub dflash_accept_hist: Vec<u32>,
+    #[serde(default)]
+    pub decode_sms: u32,
+    #[serde(default)]
+    pub prefill_sms: u32,
+    #[serde(default)]
+    pub host_kv_swap_mib: f64,
+    #[serde(default)]
+    pub decode_step_ms: f32,
+    #[serde(default)]
+    pub prefill_step_ms: f32,
+    #[serde(default)]
+    pub prefill_tok_per_s: f32,
+    #[serde(default)]
+    pub decode_tok_per_s: f32,
+    #[serde(default)]
+    pub prefill_tokens_in_flight: u32,
+    #[serde(default)]
+    pub active_kernel: String,
 }
 
 /// Single telemetry frame emitted at 1..10 Hz.
@@ -156,6 +174,6 @@ pub struct LogEntry {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProbeMessage {
     Handshake { topology: NodeTopology },
-    Telemetry { frame: TelemetryFrame },
+    Telemetry { frame: Box<TelemetryFrame> },
     Log { entry: LogEntry },
 }

@@ -1,3 +1,4 @@
+use anyhow::{Result, bail};
 use perence_probe::protocol::{LogEntry, NodeTopology, TelemetryFrame};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -11,10 +12,78 @@ pub enum NodeTransport {
     SshTunnel {
         user: String,
         host: String,
+        #[serde(default)]
+        ssh_port: Option<u16>,
         ssh_key: Option<String>,
         remote_port: u16,
     },
     Local,
+}
+
+/// Parses a `--node` CLI specification into a [`NodeSpec`].
+///
+/// Supported schemes:
+/// - `ID=ws://host:port/ws` or `ID=wss://...`
+/// - `ID=ssh://user@host[:ssh_port][?key=...&ssh_port=...&remote_port=7788]`
+pub fn parse_node_arg(arg: &str) -> Result<NodeSpec> {
+    let Some((id, target)) = arg.split_once('=') else {
+        bail!(
+            "--node expects ID=ws://... or ID=ssh://user@host[:ssh_port]?key=...&remote_port=7788"
+        );
+    };
+    if target.starts_with("ws://") || target.starts_with("wss://") {
+        return Ok(NodeSpec {
+            id: id.to_string(),
+            label: id.to_string(),
+            transport: NodeTransport::Direct {
+                url: target.to_string(),
+            },
+        });
+    }
+    if let Some(rest) = target.strip_prefix("ssh://") {
+        let (user_host_port, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let Some((user, host_part)) = user_host_port.split_once('@') else {
+            bail!("ssh target must be ssh://user@host[:ssh_port]");
+        };
+        let (host, mut ssh_port) = if let Some(bracketed) = host_part.strip_prefix('[') {
+            let Some((h, tail)) = bracketed.split_once(']') else {
+                bail!("malformed IPv6 host in ssh target: {host_part}");
+            };
+            let port = tail
+                .strip_prefix(':')
+                .map(|p| p.parse::<u16>())
+                .transpose()?;
+            (h, port)
+        } else if let Some((h, p)) = host_part.rsplit_once(':') {
+            (h, Some(p.parse::<u16>()?))
+        } else {
+            (host_part, None)
+        };
+        let mut ssh_key = None;
+        let mut remote_port = 7788u16;
+        for pair in query.split('&').filter(|s| !s.is_empty()) {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "key" => ssh_key = Some(v.to_string()),
+                    "ssh_port" => ssh_port = Some(v.parse()?),
+                    "remote_port" | "port" => remote_port = v.parse()?,
+                    _ => {}
+                }
+            }
+        }
+        return Ok(NodeSpec {
+            id: id.to_string(),
+            label: id.to_string(),
+            transport: NodeTransport::SshTunnel {
+                user: user.to_string(),
+                host: host.to_string(),
+                ssh_port,
+                ssh_key,
+                remote_port,
+            },
+        });
+    }
+    bail!("unsupported node target scheme: {target}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

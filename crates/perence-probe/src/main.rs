@@ -84,6 +84,15 @@ fn main() -> Result<()> {
                 .map(|l| if (l + 1) % 4 == 0 { 0.62 } else { 0.24 })
                 .collect(),
             dflash_accept_hist: vec![4, 18, 42, 76, 51, 19],
+            decode_sms: 0,
+            prefill_sms: 0,
+            host_kv_swap_mib: 0.0,
+            decode_step_ms: 0.0,
+            prefill_step_ms: 0.0,
+            prefill_tok_per_s: 0.0,
+            decode_tok_per_s: 0.0,
+            prefill_tokens_in_flight: 0,
+            active_kernel: String::new(),
         };
         writer.write(&sample)?;
         println!("wrote 4 KiB demo SHM frame to {}", path.display());

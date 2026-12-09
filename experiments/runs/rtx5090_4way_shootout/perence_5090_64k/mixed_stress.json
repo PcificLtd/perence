@@ -1,0 +1,9 @@
+{
+  "dec_ttft_median_ms": 103.7,
+  "dec_itl_p50_ms": 4.62,
+  "dec_itl_p95_ms": 11.19,
+  "dec_itl_p99_ms": 27.81,
+  "dec_itl_max_ms": 41.31,
+  "pf8k_ttft_median_ms": 1830.2,
+  "pf8k_ttft_max_ms": 2546.9
+}

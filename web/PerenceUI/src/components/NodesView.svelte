@@ -9,6 +9,7 @@
   let wsUrl = $state("ws://127.0.0.1:7788/ws");
   let sshUser = $state("");
   let sshHost = $state("");
+  let sshPort = $state(22);
   let sshKey = $state("");
   let remotePort = $state(7788);
   let submitting = $state(false);
@@ -35,10 +36,12 @@
         formError = "SSH user and host are required.";
         return;
       }
+      const parsedSshPort = Number(sshPort);
       transport = {
         kind: "ssh_tunnel",
         user: sshUser.trim(),
         host: sshHost.trim(),
+        ssh_port: parsedSshPort && parsedSshPort !== 22 ? parsedSshPort : null,
         ssh_key: sshKey.trim() || null,
         remote_port: Number(remotePort) || 7788,
       };
@@ -173,6 +176,10 @@
         <label class={styles.field}>
           <span>Host / IP</span>
           <input class={styles.input} bind:value={sshHost} placeholder="192.0.2.10" />
+        </label>
+        <label class={styles.field}>
+          <span>SSH port</span>
+          <input class={styles.input} type="number" bind:value={sshPort} placeholder="22" />
         </label>
         <label class={styles.field}>
           <span>SSH key path (optional)</span>

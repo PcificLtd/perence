@@ -1,0 +1,30 @@
+[2026-12-09 04:47:41 PID38575] Using FP8 KV cache but no scaling factors provided. Defaulting to scaling factors of 1.0.
+[2026-12-09 04:47:41 PID38575] Load weight end. elapsed=0.36 s, type=DFlash2DraftModel, avail mem=5.69 GB, mem usage=1.13 GB.
+[2026-12-09 04:47:41 PID38575] Initialized DFLASH draft runner. attention_backend=flashinfer, model=DFlash2DraftModel, block_size=8, draft_window_size=None, compact_cache=False
+[2026-12-09 04:47:41 PID38575] DFLASH draft runner ready. mask_token=<|MASK|>, mask_token_id=248077, mask_token_id_override=248077, noise_embed_scale=1.0
+[2026-12-09 04:47:41 PID38575] DFLASH fused KV materialization enabled. n_layers=5, num_kv_heads=2, head_dim=128
+[2026-12-09 04:47:41 PID38575] max_total_tokens=65536 is larger than the profiled value 60544. Use the profiled value instead.
+[2026-12-09 04:47:41 PID38575] Mamba Cache is allocated. max_mamba_cache_size: 16, conv_state size: 0.02GB, ssm_state size: 0.50GB intermediate_ssm_state_cache size: 0.00GB intermediate_conv_window_cache size: 0.08GB 
+[2026-12-09 04:47:42 PID38575] Warmed fused Mamba slot copy kernel in 483.632 ms
+[2026-12-09 04:47:42 PID38575] KV Cache is allocated. dtype: torch.float8_e4m3fn, #tokens: 60544, K size: 0.29 GB, V size: 0.29 GB
+[2026-12-09 04:47:42 PID38575] Memory pool end. avail mem=4.34 GB
+[2026-12-09 04:47:42 PID38575] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 60544, K size: 0.14 GB, V size: 0.14 GB
+[2026-12-09 04:47:42 PID38575] Memory pool end. avail mem=4.05 GB
+[2026-12-09 04:47:42 PID38575] FlashInfer GDN kernels loaded successfully
+[2026-12-09 04:48:00 PID38575] Disable prefill CUDA graph because cuda_graph_config resolved prefill.backend='disabled' (e.g. via --cuda-graph-backend-prefill=disabled or auto-disable rules).
+[2026-12-09 04:48:00 PID38575] Capture target verify CUDA graph begin. backend=full, num_tokens_per_req=8, avail mem=3.64 GB
+[2026-12-09 04:48:06 PID38575] Capture target verify CUDA graph end. bs=[1, 2, 4, 8, 16], elapsed=5.53 s, mem usage=1.01 GB, avail mem=2.64 GB.
+[2026-12-09 04:48:06 PID38575] DFLASH selector decode folded into the draft cuda graph (sampling_enabled=True).
+[2026-12-09 04:48:06 PID38575] Disable prefill CUDA graph because cuda_graph_config resolved prefill.backend='disabled' (e.g. via --cuda-graph-backend-prefill=disabled or auto-disable rules).
+[2026-12-09 04:48:06 PID38575] Capture draft verify CUDA graph begin. backend=full, num_tokens_per_req=8, avail mem=2.64 GB
+[2026-12-09 04:48:06 PID38575] Draft metadata glue graph off: the attention backend declares no host-free draft prep.
+[2026-12-09 04:48:09 PID38575] Capture draft verify CUDA graph end. bs=[1, 2, 4, 8, 16], elapsed=2.76 s, mem usage=0.14 GB, avail mem=2.50 GB.
+[2026-12-09 04:48:09 PID38575] DFLASH sampling pre-warm: borrowing=False bs=16 peak=264554496 B headroom=391694336 B
+[2026-12-09 04:48:09 PID38575] KV pool holds 60544 tokens, fewer than --context-length 65536. One full-length request cannot fit, so long requests will be refused or truncated at serving time. Lower --context-length, raise --mem-fraction-static, or free memory taken before the pool is sized.
+[2026-12-09 04:48:09 PID38575] max_total_num_tokens=60544, chunked_prefill_size=4096, max_prefill_tokens=16384, max_running_requests=16, context_len=65536, available_gpu_mem=2.01 GB
+[2026-12-09 04:48:09 PID38575] Init Unified Radix Cache. Components: (<ComponentType.FULL: 0>, <ComponentType.MAMBA: 2>). Tree Core: UnifiedTreeCore
+[2026-12-09 04:48:09] Engine startup timings (s): load_weight=51.69, kv_cache_allocation=1.00, scheduler_e2e=83.04, cuda_graph={prefill=0.00, decode=0.00, target_verify=5.53, draft_prefill=0.00, draft_decode=2.76, draft_extend=0.00}, tokenizer_e2e=91.57
+[2026-12-09 04:48:09] INFO:     Application startup complete.
+[04:48:10] : Warning: Data race detected: `Logits(row_base + qi, column)`is written by multiple threads in loop (n,), Example:
+[2026-12-09 04:48:24 PID38575] Prefill batch, #new-seq: 1, #new-token: 25, #cached-token: 0, full token usage: 0.00, mamba usage: 0.06, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: False, input throughput (token/s): 1.59
+[2026-12-09 04:48:24] INFO:     127.0.0.1:56240 - "POST /v1/chat/completions HTTP/1.1" 200 OK

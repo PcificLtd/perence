@@ -72,7 +72,9 @@ async fn handle_ws(socket: WebSocket, state: ProbeState) {
     }
 
     if let Some(frame) = state.latest.read().await.clone()
-        && let Ok(json) = serde_json::to_string(&ProbeMessage::Telemetry { frame })
+        && let Ok(json) = serde_json::to_string(&ProbeMessage::Telemetry {
+            frame: Box::new(frame),
+        })
         && sender.send(Message::Text(json.into())).await.is_err()
     {
         return;
@@ -127,7 +129,9 @@ pub async fn run_probe_server(cfg: ProbeConfig) -> anyhow::Result<()> {
             ticker.tick().await;
             let frame = sampler.sample_frame();
             *sampler_latest.write().await = Some(frame.clone());
-            let _ = sampler_tx.send(ProbeMessage::Telemetry { frame });
+            let _ = sampler_tx.send(ProbeMessage::Telemetry {
+                frame: Box::new(frame),
+            });
 
             for entry in sampler.poll_logs() {
                 let _ = sampler_tx.send(ProbeMessage::Log { entry });

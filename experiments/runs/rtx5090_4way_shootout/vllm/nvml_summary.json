@@ -1,0 +1,9 @@
+{
+  "samples": 1141,
+  "avg_power_w": 323.08,
+  "active_avg_power_w": 383.49,
+  "peak_power_w": 600.34,
+  "avg_temp_c": 46.0,
+  "peak_temp_c": 60.0,
+  "peak_vram_mib": 30009
+}

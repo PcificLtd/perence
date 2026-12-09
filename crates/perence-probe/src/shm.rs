@@ -31,8 +31,19 @@ struct ShmRawHeader {
     engine: [u8; 32],
     model: [u8; 64],
     l2_owner: [u8; 64],
+    decode_sms: u32,
+    prefill_sms: u32,
+    host_kv_swap_mib: f64,
+    decode_step_ms: f32,
+    prefill_step_ms: f32,
+    prefill_tok_per_s: f32,
+    decode_tok_per_s: f32,
+    prefill_tokens_in_flight: u32,
+    active_kernel: [u8; 48],
+    _pad_tail: [u8; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<ShmRawHeader>() == 552);
 const _: () = assert!(std::mem::size_of::<ShmRawHeader>() <= SHM_SIZE);
 
 pub struct ShmTelemetryWriter {
@@ -86,6 +97,16 @@ impl ShmTelemetryWriter {
             engine: [0; 32],
             model: [0; 64],
             l2_owner: [0; 64],
+            decode_sms: metrics.decode_sms,
+            prefill_sms: metrics.prefill_sms,
+            host_kv_swap_mib: metrics.host_kv_swap_mib,
+            decode_step_ms: metrics.decode_step_ms,
+            prefill_step_ms: metrics.prefill_step_ms,
+            prefill_tok_per_s: metrics.prefill_tok_per_s,
+            decode_tok_per_s: metrics.decode_tok_per_s,
+            prefill_tokens_in_flight: metrics.prefill_tokens_in_flight,
+            active_kernel: [0; 48],
+            _pad_tail: [0; 4],
         };
         for (i, &v) in metrics.layer_timings_ms.iter().take(MAX_LAYERS).enumerate() {
             hdr.layer_timings_ms[i] = v;
@@ -96,6 +117,7 @@ impl ShmTelemetryWriter {
         copy_cstr(&mut hdr.engine, &metrics.engine);
         copy_cstr(&mut hdr.model, &metrics.model);
         copy_cstr(&mut hdr.l2_owner, &metrics.l2_owner);
+        copy_cstr(&mut hdr.active_kernel, &metrics.active_kernel);
 
         // SAFETY: ShmRawHeader is #[repr(C)], plain bytes, <= SHM_SIZE.
         let raw_bytes = unsafe {
@@ -171,6 +193,15 @@ pub fn read_shm_telemetry(path: &Path) -> Result<Option<ShmEngineMetrics>> {
             active_batch: hdr.active_batch,
             layer_timings_ms: hdr.layer_timings_ms[..n_layers].to_vec(),
             dflash_accept_hist: hdr.dflash_accept_hist[..n_hist].to_vec(),
+            decode_sms: hdr.decode_sms,
+            prefill_sms: hdr.prefill_sms,
+            host_kv_swap_mib: hdr.host_kv_swap_mib,
+            decode_step_ms: hdr.decode_step_ms,
+            prefill_step_ms: hdr.prefill_step_ms,
+            prefill_tok_per_s: hdr.prefill_tok_per_s,
+            decode_tok_per_s: hdr.decode_tok_per_s,
+            prefill_tokens_in_flight: hdr.prefill_tokens_in_flight,
+            active_kernel: read_cstr(&hdr.active_kernel),
         }));
     }
 
@@ -187,4 +218,45 @@ fn copy_cstr(dst: &mut [u8], src: &str) {
 fn read_cstr(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shm_raw_header_has_zero_implicit_padding() {
+        // Every byte from offset 0 through size_of::<ShmRawHeader>() must belong to an
+        // explicitly initialized field so casting to &[u8] cannot read uninitialized padding.
+        let sum_of_fields = std::mem::size_of::<u64>() // magic
+            + std::mem::size_of::<u32>() // version
+            + std::mem::size_of::<u32>() // active_batch
+            + std::mem::size_of::<AtomicU64>() // seqlock
+            + std::mem::size_of::<u64>() // timestamp_ns
+            + std::mem::size_of::<u64>() // l2_pinned_bytes
+            + std::mem::size_of::<u32>() // kv_used_pages
+            + std::mem::size_of::<u32>() // kv_total_pages
+            + std::mem::size_of::<f64>() // prefix_hit_pct
+            + std::mem::size_of::<f64>() // gdn_slab_mib
+            + std::mem::size_of::<f64>() // spec_slab_mib
+            + std::mem::size_of::<u32>() // num_layers
+            + std::mem::size_of::<u32>() // num_hist
+            + std::mem::size_of::<[f32; MAX_LAYERS]>()
+            + std::mem::size_of::<[u32; MAX_HIST]>()
+            + 32 // engine
+            + 64 // model
+            + 64 // l2_owner
+            + std::mem::size_of::<u32>() // decode_sms
+            + std::mem::size_of::<u32>() // prefill_sms
+            + std::mem::size_of::<f64>() // host_kv_swap_mib
+            + std::mem::size_of::<f32>() * 4 // decode/prefill step_ms & tok_per_s
+            + std::mem::size_of::<u32>() // prefill_tokens_in_flight
+            + 48 // active_kernel
+            + std::mem::size_of::<[u8; 4]>(); // explicit _pad_tail
+        assert_eq!(std::mem::size_of::<ShmRawHeader>(), sum_of_fields);
+        assert_eq!(
+            std::mem::offset_of!(ShmRawHeader, _pad_tail) + 4,
+            std::mem::size_of::<ShmRawHeader>()
+        );
+    }
 }

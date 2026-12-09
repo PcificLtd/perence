@@ -76,6 +76,8 @@
   --ok: #3f7a4e;
   --warn: #8a6a22;
   --bad: #a8463c;
+  --sm-decode: #3a6ea5;
+  --sm-prefill: #b86f2c;
 
   --chart-grid: rgba(20, 20, 18, 0.09);
   --chart-axis: #5f5e59;
@@ -135,6 +137,8 @@
   --ok: #7fb08a;
   --warn: #d2ae6a;
   --bad: #d27a70;
+  --sm-decode: #7aa6d6;
+  --sm-prefill: #d99352;
 
   --chart-grid: rgba(242, 241, 237, 0.09);
   --chart-axis: #9a9993;

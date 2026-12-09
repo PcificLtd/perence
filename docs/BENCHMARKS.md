@@ -40,6 +40,16 @@ cargo run --release --bin pcific-bench -- report \
   --out ./reports/latest
 ```
 
+To stream live phase markers, logs, DVR frames, and telemetry into PerenceUI during any benchmark run, wrap the benchmark command with `perence-hub bench` from the repository root (see [docs/BUILDING.md](BUILDING.md) for current server build and launch commands):
+
+```bash
+./target/release/perence-hub bench \
+  --name <run-name> \
+  --engine perence \
+  --model Qwen4-35B-A3B-NVFP4 \
+  -- <benchmark-command>
+```
+
 ## Perence V15 vs Basalt v0.7.1 head to head (same DGX Spark GB10, back-to-back)
 
 Both engines were benchmarked back-to-back on the exact same NVIDIA DGX Spark GB10 (`sm_121a`, 48 SMs, 24 MiB L2, 128 GiB unified LPDDR5X, driver `580.196.07`, CUDA `13.0`) using the same 9-section Stage 3 HTTP client suite, same `Qwen4-35B-A3B-NVFP4` model checkpoint and tokenizer, `131,072` context, `64` slots, and DFlash2 speculative decoding. All values below are medians of 3 runs.

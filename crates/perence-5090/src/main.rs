@@ -102,7 +102,15 @@ where
                     };
                 }
             }
-            _ => {}
+            other => {
+                if let Some(val) = other.strip_prefix("--context-profile=") {
+                    max_seq_len = match val.to_ascii_lowercase().as_str() {
+                        "256k" => 262_144,
+                        "128k" => 131_072,
+                        _ => 65_536,
+                    };
+                }
+            }
         }
     }
     Rtx5090BootOverrides {
@@ -114,6 +122,32 @@ where
         shm_bridge_engine_name,
         shm_bridge_log_file,
     }
+}
+
+/// Removes `perence-5090`-only wrapper flags before forwarding CLI arguments to the shared
+/// `qwen4_server::live_server` parser so wrapper options never fail with exit code 2.
+fn strip_wrapper_only_args<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        match s {
+            "--enable-host-swap" => {}
+            "--context-profile" | "--shm-bridge-only" | "--engine-name" | "--log-file" => {
+                let _ = iter.next();
+            }
+            _ if s.starts_with("--context-profile=")
+                || s.starts_with("--shm-bridge-only=")
+                || s.starts_with("--engine-name=")
+                || s.starts_with("--log-file=") => {}
+            _ => out.push(s.to_string()),
+        }
+    }
+    out
 }
 
 /// Computes the RTX 5090 environment defaults applied before the serving runtime boots.
@@ -194,6 +228,7 @@ fn main() -> anyhow::Result<()> {
             opts.shm_bridge_only_port,
             &opts.shm_bridge_engine_name,
             &opts.shm_bridge_log_file,
+            strip_wrapper_only_args(std::env::args().skip(1)),
         );
         eprintln!(
             "Planned RTX 5090 profile: ctx={} slots={} kv_pages={} ({} defaults, {} SMs, ECU {:.0}W)",
@@ -359,7 +394,8 @@ fn main() -> anyhow::Result<()> {
             service_cpus.apply_to_current_thread();
         })
         .build()?;
-    rt.block_on(qwen4_server::live_server::run())
+    let forwarded_args = strip_wrapper_only_args(std::env::args().skip(1));
+    rt.block_on(qwen4_server::live_server::run_with_args(forwarded_args))
 }
 
 #[cfg(test)]
@@ -391,5 +427,30 @@ mod tests {
         assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_CONCURRENT_SLOTS" && v == "32"));
         assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_PREFILL_CHUNK" && v == "8192"));
         assert!(!defs.iter().any(|(k, _)| *k == "QWEN4_CONCURRENT_SPEC_MAX_K"));
+    }
+
+    #[test]
+    fn strip_wrapper_only_args_consumes_5090_flags_and_preserves_server_flags() {
+        let forwarded = strip_wrapper_only_args([
+            "--port",
+            "18600",
+            "--context-profile",
+            "128k",
+            "--enable-host-swap",
+            "--model-dir",
+            "/models/qwen4",
+            "--context-profile=256k",
+            "--swizzle-nvfp4-scales",
+        ]);
+        assert_eq!(
+            forwarded,
+            vec![
+                "--port",
+                "18600",
+                "--model-dir",
+                "/models/qwen4",
+                "--swizzle-nvfp4-scales",
+            ]
+        );
     }
 }

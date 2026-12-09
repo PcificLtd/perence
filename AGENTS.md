@@ -41,4 +41,4 @@ When asked to hook up to PerenceUI or run benchmarks with live UI logging:
 
 - Strict TDD: write failing tests first, verify failure, then implement until green.
 - Never disable or suppress clippy/rustc lints.
-- Keep KV cache in BF16 (default) or FP8 (opt-in); never quantize KV cache to 4-bit.
+- Keep KV cache in FP8 E4M3 (default on Blackwell for continuous batching) or BF16 (opt-in); never quantize KV cache to 4-bit.

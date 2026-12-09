@@ -1,0 +1,2 @@
+memory.used [MiB], memory.total [MiB], temperature.gpu, power.draw [W]
+23078 MiB, 32607 MiB, 24, 78.39 W

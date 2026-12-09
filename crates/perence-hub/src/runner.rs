@@ -46,19 +46,77 @@ pub fn detect_phase_marker(line: &str) -> Option<String> {
             return Some(name.to_string());
         }
     }
+    // Stage 3 / benchmark section headers like `[1/9] TTFT ladder` or `--- [7/9] Cancellations ---`
+    let stripped_dashes = t
+        .strip_prefix("---")
+        .and_then(|s| s.strip_suffix("---"))
+        .map(str::trim)
+        .unwrap_or(t);
+    if let Some(after_open) = stripped_dashes.strip_prefix('[')
+        && let Some((badge, tail)) = after_open.split_once(']')
+        && badge.contains('/')
+        && badge.chars().all(|c| c.is_ascii_digit() || c == '/')
+    {
+        let title = tail.trim().trim_end_matches("...").trim();
+        if !title.is_empty() {
+            return Some(format!("{badge} {title}"));
+        }
+    }
     None
 }
 
-/// Extract numeric metrics from a line containing `PERENCE_METRICS_JSON:{...}` or a standalone JSON object.
+/// Extract numeric metrics from:
+/// - `PERENCE_METRICS_JSON:{...}` or a standalone JSON object
+/// - `basalt-bench` summary table rows (`| pp16384 | 32009 ± 12 | ...`, `| tg conv | 558 ± 7 | ...`)
+/// - `stage3_h2h_suite.py` concurrency lines (`C=16: median 1307.6 tok/s ...`)
 pub fn extract_metrics_from_line(line: &str) -> Option<BTreeMap<String, f64>> {
     let t = line.trim();
-    let json_str = if let Some(rest) = t.strip_prefix("PERENCE_METRICS_JSON:") {
-        rest.trim()
-    } else if t.starts_with('{') && t.ends_with('}') {
-        t
-    } else {
-        return None;
-    };
+    if let Some(rest) = t.strip_prefix("PERENCE_METRICS_JSON:") {
+        return parse_json_metrics(rest.trim());
+    }
+    if t.starts_with('{') && t.ends_with('}') {
+        return parse_json_metrics(t);
+    }
+    if t.starts_with('|') && t.ends_with('|') {
+        let cols: Vec<&str> = t.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if cols.len() >= 2 {
+            let key = match cols[0] {
+                "pp16384" => Some("pp16384_tps"),
+                "tg conv" => Some("tg_conv_tps"),
+                "tg struct" => Some("tg_struct_tps"),
+                "tg prose" => Some("tg_prose_tps"),
+                _ => None,
+            };
+            if let Some(metric_key) = key
+                && let Some(val) = cols[1]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<f64>().ok())
+            {
+                let mut m = BTreeMap::new();
+                m.insert(metric_key.to_string(), val);
+                return Some(m);
+            }
+        }
+    }
+    if let Some(after_c) = t.strip_prefix("C=")
+        && let Some((c_str, rest)) = after_c.split_once(':')
+        && c_str.chars().all(|c| c.is_ascii_digit())
+        && !c_str.is_empty()
+        && let Some(before_tps) = rest.split("tok/s").next()
+        && let Some(val) = before_tps
+            .split_whitespace()
+            .rev()
+            .find_map(|tok| tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.').parse::<f64>().ok())
+    {
+        let mut m = BTreeMap::new();
+        m.insert(format!("c{c_str}_tps"), val);
+        return Some(m);
+    }
+    None
+}
+
+fn parse_json_metrics(json_str: &str) -> Option<BTreeMap<String, f64>> {
     let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
     let obj = val.as_object()?;
     let mut metrics = BTreeMap::new();
@@ -74,9 +132,19 @@ pub fn extract_metrics_from_line(line: &str) -> Option<BTreeMap<String, f64>> {
     }
 }
 
-pub async fn run_benchmark_command(cfg: RunnerConfig) -> Result<i32> {
+pub async fn run_benchmark_command(mut cfg: RunnerConfig) -> Result<i32> {
     if cfg.command.is_empty() {
         bail!("no command provided after `--`");
+    }
+
+    if cfg.node_id.is_empty() || cfg.node_id.eq_ignore_ascii_case("auto") {
+        if let Ok(disc) = http_get_json(&cfg.hub_url, "/api/discover").await
+            && let Some(id) = disc.get("default_node_id").and_then(|v| v.as_str())
+        {
+            cfg.node_id = id.to_string();
+        } else {
+            cfg.node_id = "local-node".to_string();
+        }
     }
 
     let start_resp: serde_json::Value = http_post_json(
@@ -178,6 +246,46 @@ pub async fn run_benchmark_command(cfg: RunnerConfig) -> Result<i32> {
     .await;
 
     Ok(code)
+}
+
+pub async fn http_get_json(base_url: &str, path: &str) -> Result<serde_json::Value> {
+    let stripped = base_url
+        .strip_prefix("http://")
+        .unwrap_or(base_url)
+        .trim_end_matches('/');
+    let host_port = if stripped.contains(':') {
+        stripped.to_string()
+    } else {
+        format!("{stripped}:80")
+    };
+
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    let mut stream = TcpStream::connect(&host_port)
+        .await
+        .with_context(|| format!("connect to hub {host_port}"))?;
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await?;
+    let resp_str = String::from_utf8_lossy(&resp);
+    let Some((headers, resp_body)) = resp_str.split_once("\r\n\r\n") else {
+        bail!("invalid HTTP response from hub");
+    };
+    let status_line = headers.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    if status_code >= 400 {
+        bail!("hub returned HTTP {status_code}: {resp_body}");
+    }
+    if resp_body.trim().is_empty() {
+        Ok(serde_json::Value::Null)
+    } else {
+        Ok(serde_json::from_str(resp_body).unwrap_or(serde_json::Value::Null))
+    }
 }
 
 pub async fn http_post_json(

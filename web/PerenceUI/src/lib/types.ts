@@ -100,6 +100,15 @@ export interface ShmEngineMetrics {
   active_batch: number;
   layer_timings_ms: number[];
   dflash_accept_hist: number[];
+  decode_sms?: number;
+  prefill_sms?: number;
+  host_kv_swap_mib?: number;
+  decode_step_ms?: number;
+  prefill_step_ms?: number;
+  prefill_tok_per_s?: number;
+  decode_tok_per_s?: number;
+  prefill_tokens_in_flight?: number;
+  active_kernel?: string;
 }
 
 export interface TelemetryFrame {
@@ -138,13 +147,14 @@ export interface AlertEvent {
 
 export type NodeTransport =
   | { kind: "direct"; url: string }
-  | {
-      kind: "ssh_tunnel";
-      user: string;
-      host: string;
-      ssh_key: string | null;
-      remote_port: number;
-    }
+    | {
+        kind: "ssh_tunnel";
+        user: string;
+        host: string;
+        ssh_port?: number | null;
+        ssh_key: string | null;
+        remote_port: number;
+      }
   | { kind: "local" };
 
 export interface NodeSnapshot {

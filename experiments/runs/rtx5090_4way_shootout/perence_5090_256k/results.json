@@ -1,0 +1,20 @@
+{
+  "n131k": {
+    "label": "131K needle",
+    "prompt_tokens": 143723,
+    "wall_ms": 17103.2,
+    "tps": 8403.3,
+    "vram_mib": 29940,
+    "pass": true,
+    "reply": "BLACKWELL-5090-131K-ELASTIC-OK"
+  },
+  "n192k": {
+    "label": "192K needle",
+    "prompt_tokens": 210635,
+    "wall_ms": 43903.6,
+    "tps": 4797.7,
+    "vram_mib": 30030,
+    "pass": true,
+    "reply": "BLACKWELL-5090-192K-ELASTIC-OK"
+  }
+}

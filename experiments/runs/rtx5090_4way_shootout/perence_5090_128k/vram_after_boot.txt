@@ -1,0 +1,2 @@
+memory.used [MiB], memory.total [MiB], temperature.gpu, power.draw [W], clocks.current.sm [MHz]
+30240 MiB, 32607 MiB, 34, 57.21 W, 2437 MHz

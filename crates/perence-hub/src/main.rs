@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use perence_hub::api::{HubState, build_hub_router};
 use perence_hub::collector::NodeManager;
-use perence_hub::runner::{RunnerConfig, run_benchmark_command};
+use perence_hub::runner::{RunnerConfig, http_get_json, run_benchmark_command};
 use perence_hub::store::HubStore;
-use perence_hub::types::{HubEvent, NodeSpec, NodeTransport};
+use perence_hub::types::{HubEvent, NodeSpec, NodeTransport, parse_node_arg};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,10 +25,11 @@ async fn main() -> Result<()> {
 
     match args[1].as_str() {
         "serve" => run_serve(&args[2..]).await,
-        "run" => {
+        "run" | "bench" => {
             let code = run_cli_benchmark(&args[2..]).await?;
             std::process::exit(code);
         }
+        "discover" => run_cli_discover(&args[2..]).await,
         "--help" | "-h" => {
             print_help();
             Ok(())
@@ -39,11 +40,29 @@ async fn main() -> Result<()> {
 
 fn print_help() {
     println!(
-        "perence-hub serve [--bind 127.0.0.1:7777] [--ui-dir web/PerenceUI/dist] [--runs-dir ~/.perence-ui/runs] [--local-probe] [--node ID=ws://host:port/ws | ID=ssh://user@host?key=...&remote_port=7788]..."
+        "perence-hub serve [--bind 127.0.0.1:7777] [--ui-dir web/PerenceUI/dist] [--runs-dir ~/.perence-ui/runs] [--local-probe] [--node ID=ws://host:port/ws | ID=ssh://user@host[:ssh_port]?key=...&remote_port=7788]..."
     );
     println!(
-        "perence-hub run --hub http://127.0.0.1:7777 --name RUN --node NODE [--engine perence] [--model MODEL] [--tag TAG]... -- <command...>"
+        "perence-hub bench|run [--hub http://127.0.0.1:7777] --name RUN [--node auto|NODE] [--engine perence] [--model MODEL] [--tag TAG]... -- <command...>"
     );
+    println!("perence-hub discover [--hub http://127.0.0.1:7777]");
+}
+
+async fn run_cli_discover(args: &[String]) -> Result<()> {
+    let mut hub_url = "http://127.0.0.1:7777".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hub" if i + 1 < args.len() => {
+                hub_url = args[i + 1].clone();
+                i += 2;
+            }
+            other => bail!("unknown discover argument: {other}"),
+        }
+    }
+    let val = http_get_json(&hub_url, "/api/discover").await?;
+    println!("{}", serde_json::to_string_pretty(&val)?);
+    Ok(())
 }
 
 async fn run_serve(args: &[String]) -> Result<()> {
@@ -125,7 +144,7 @@ async fn run_cli_benchmark(args: &[String]) -> Result<i32> {
     let mut name = "benchmark-run".to_string();
     let mut engine = "perence".to_string();
     let mut model = "Qwen4-35B-A3B-NVFP4".to_string();
-    let mut node_id = "spark-node-1".to_string();
+    let mut node_id = "auto".to_string();
     let mut tags = Vec::new();
     let mut command = Vec::new();
 
@@ -174,49 +193,6 @@ async fn run_cli_benchmark(args: &[String]) -> Result<i32> {
         command,
     })
     .await
-}
-
-fn parse_node_arg(arg: &str) -> Result<NodeSpec> {
-    let Some((id, target)) = arg.split_once('=') else {
-        bail!("--node expects ID=ws://... or ID=ssh://user@host?key=...&remote_port=7788");
-    };
-    if target.starts_with("ws://") || target.starts_with("wss://") {
-        return Ok(NodeSpec {
-            id: id.to_string(),
-            label: id.to_string(),
-            transport: NodeTransport::Direct {
-                url: target.to_string(),
-            },
-        });
-    }
-    if let Some(rest) = target.strip_prefix("ssh://") {
-        let (user_host, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let Some((user, host)) = user_host.split_once('@') else {
-            bail!("ssh target must be ssh://user@host");
-        };
-        let mut ssh_key = None;
-        let mut remote_port = 7788u16;
-        for pair in query.split('&').filter(|s| !s.is_empty()) {
-            if let Some((k, v)) = pair.split_once('=') {
-                match k {
-                    "key" => ssh_key = Some(v.to_string()),
-                    "remote_port" | "port" => remote_port = v.parse()?,
-                    _ => {}
-                }
-            }
-        }
-        return Ok(NodeSpec {
-            id: id.to_string(),
-            label: id.to_string(),
-            transport: NodeTransport::SshTunnel {
-                user: user.to_string(),
-                host: host.to_string(),
-                ssh_key,
-                remote_port,
-            },
-        });
-    }
-    bail!("unsupported node target scheme: {target}")
 }
 
 fn default_runs_dir() -> PathBuf {

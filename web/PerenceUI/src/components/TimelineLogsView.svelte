@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { formatTimeShort, matchesLogQuery } from "../lib/format";
+  import {
+    computeSmTimelinePoint,
+    formatTimeShort,
+    matchesLogQuery,
+    summarizeSmWaste,
+    type SmTimelinePoint,
+  } from "../lib/format";
   import { store } from "../lib/store.svelte";
   import type { AlertEvent, RunPhase, TelemetryFrame } from "../lib/types";
   import styles from "./TimelineLogsView.module.css";
@@ -22,6 +28,12 @@
 
   const frames = $derived(store.selectedHistory);
   const nodeId = $derived(store.selectedNode?.id ?? null);
+  const totalSms = $derived(store.selectedNode?.topology?.sm_count ?? 170);
+  const smPoints = $derived(frames.map((f) => computeSmTimelinePoint(f, totalSms)));
+  const wasteSummary = $derived(summarizeSmWaste(smPoints, totalSms));
+  const latestJobLabel = $derived(
+    smPoints.length > 0 ? smPoints[smPoints.length - 1].jobLabel : "Idle",
+  );
 
   const nodePhases = $derived.by(() => {
     const out: RunPhase[] = [];
@@ -88,15 +100,225 @@
   });
 
   $effect(() => {
-    // Redraw canvas whenever frames, theme, phases, alerts, or height changes
+    // Redraw canvas whenever frames, theme, mode, phases, alerts, or height changes
     const _theme = store.resolvedTheme;
+    const _mode = store.timelineMode;
     const _h = chartHeightPx;
     const _focus = store.focusedTsMs;
+    const _sms = totalSms;
     void _theme;
+    void _mode;
     void _h;
     void _focus;
-    drawCharts(canvasEl, frames, nodePhases, nodeAlerts, store.focusedTsMs);
+    void _sms;
+    if (store.timelineMode === "sm_waste") {
+      drawSmWasteChart(canvasEl, smPoints, totalSms, nodePhases, nodeAlerts, store.focusedTsMs);
+    } else {
+      drawCharts(canvasEl, frames, nodePhases, nodeAlerts, store.focusedTsMs);
+    }
   });
+
+  function drawSmWasteChart(
+    canvas: HTMLCanvasElement | null,
+    points: SmTimelinePoint[],
+    smsTotal: number,
+    phases: RunPhase[],
+    alerts: AlertEvent[],
+    focusedTs: number | null,
+  ) {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.floor(rect.width * dpr);
+    const height = Math.floor(rect.height * dpr);
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const w = rect.width;
+    const h = rect.height;
+    const cs = getComputedStyle(document.documentElement);
+    const cInk = cs.getPropertyValue("--ink").trim() || "#141412";
+    const cMuted = cs.getPropertyValue("--muted").trim() || "#5f5e59";
+    const cGrid = cs.getPropertyValue("--chart-grid").trim() || "rgba(20,20,18,0.09)";
+    const cOk = cs.getPropertyValue("--ok").trim() || "#3f7a4e";
+    const cDecode = cs.getPropertyValue("--sm-decode").trim() || "#3a6ea5";
+    const cPrefill = cs.getPropertyValue("--sm-prefill").trim() || "#b86f2c";
+    const cWarn = cs.getPropertyValue("--warn").trim() || "#8a6a22";
+    const cBad = cs.getPropertyValue("--bad").trim() || "#a8463c";
+    const cLine = cs.getPropertyValue("--line").trim() || "#d6d4ce";
+
+    ctx.clearRect(0, 0, w, h);
+
+    const padLeft = 56;
+    const padRight = 16;
+    const padTop = 20;
+    const padBottom = 20;
+    const plotW = Math.max(10, w - padLeft - padRight);
+    const plotH = Math.max(40, h - padTop - padBottom);
+    const bottom = padTop + plotH;
+
+    if (points.length < 2) {
+      ctx.fillStyle = cMuted;
+      ctx.font = '12px "Hanken Grotesk Variable", system-ui, sans-serif';
+      ctx.fillText("Collecting live 5 Hz SM allocation frames...", padLeft, h / 2);
+      return;
+    }
+
+    const tMin = points[0].tsMs;
+    const tMax = Math.max(tMin + 1000, points[points.length - 1].tsMs);
+    const xOf = (ts: number) => padLeft + ((ts - tMin) / (tMax - tMin)) * plotW;
+    const yOfSm = (sm: number) => bottom - (Math.max(0, Math.min(smsTotal, sm)) / smsTotal) * plotH;
+
+    // Horizontal SM grid lines (0%, 25%, 50%, 75%, 100% of total SMs)
+    ctx.strokeStyle = cGrid;
+    ctx.lineWidth = 1;
+    ctx.fillStyle = cMuted;
+    ctx.font = '10.5px "Hanken Grotesk Variable", system-ui, sans-serif';
+    for (const frac of [0, 0.25, 0.5, 0.75, 1]) {
+      const smVal = Math.round(smsTotal * frac);
+      const y = yOfSm(smVal);
+      ctx.beginPath();
+      ctx.moveTo(padLeft, y);
+      ctx.lineTo(padLeft + plotW, y);
+      ctx.stroke();
+      if (frac === 0 || frac === 0.5 || frac === 1) {
+        ctx.fillText(`${smVal} SM`, 6, y + 3);
+      }
+    }
+
+    // Draw stacked area helper between two SM curves
+    const fillBand = (
+      lowFn: (p: SmTimelinePoint) => number,
+      highFn: (p: SmTimelinePoint) => number,
+      color: string,
+      alpha: number,
+    ) => {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      points.forEach((p, i) => {
+        const x = xOf(p.tsMs);
+        const y = yOfSm(highFn(p));
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      for (let i = points.length - 1; i >= 0; i--) {
+        ctx.lineTo(xOf(points[i].tsMs), yOfSm(lowFn(points[i])));
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    };
+
+    // 1. Decode SMs (blue), 2. Prefill SMs (amber), 3. Standard SMs (green)
+    fillBand(() => 0, (p) => p.decodeSms, cDecode, 0.78);
+    fillBand((p) => p.decodeSms, (p) => p.decodeSms + p.prefillSms, cPrefill, 0.78);
+    fillBand(
+      (p) => p.decodeSms + p.prefillSms,
+      (p) => p.activeSms,
+      cOk,
+      0.72,
+    );
+
+    // 4. Wasted / Idle SMs during active jobs (red-tinted upper headroom band)
+    fillBand(
+      (p) => (p.jobActive ? p.activeSms : smsTotal),
+      () => smsTotal,
+      cBad,
+      0.22,
+    );
+
+    // Top active SM crisp stroke
+    ctx.strokeStyle = cInk;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    points.forEach((p, i) => {
+      const x = xOf(p.tsMs);
+      const y = yOfSm(p.activeSms);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    // Dashed Memory Bus % overlay (scaled to 0..totalSms so BW-bound vs underfilled is obvious)
+    ctx.save();
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = cMuted;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    points.forEach((p, i) => {
+      const x = xOf(p.tsMs);
+      const y = yOfSm((p.memUtilPct / 100) * smsTotal);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Vertical job/benchmark phase lines
+    ctx.save();
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = cLine;
+    ctx.fillStyle = cInk;
+    ctx.font = '11px "Hanken Grotesk Variable", system-ui, sans-serif';
+    let lastLabelRight = -Infinity;
+    for (const p of phases) {
+      if (p.ts_ms < tMin || p.ts_ms > tMax) continue;
+      const x = xOf(p.ts_ms);
+      ctx.beginPath();
+      ctx.moveTo(x, padTop);
+      ctx.lineTo(x, bottom);
+      ctx.stroke();
+      const label = p.name.length > 18 ? `${p.name.slice(0, 17)}…` : p.name;
+      const labelW = ctx.measureText(label).width;
+      if (x + 4 >= lastLabelRight + 10 && x + 4 + labelW <= w - padRight) {
+        ctx.fillText(label, x + 4, padTop - 5);
+        lastLabelRight = x + 4 + labelW;
+      }
+    }
+    ctx.restore();
+
+    // Alert tick marks
+    for (const a of alerts) {
+      if (a.ts_ms < tMin || a.ts_ms > tMax) continue;
+      const x = xOf(a.ts_ms);
+      ctx.strokeStyle = a.severity === "critical" ? cBad : cWarn;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x, 3);
+      ctx.lineTo(x, 13);
+      ctx.stroke();
+    }
+
+    // Focused timestamp cursor
+    if (focusedTs !== null && focusedTs >= tMin && focusedTs <= tMax) {
+      const x = xOf(focusedTs);
+      ctx.strokeStyle = cWarn;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, padTop);
+      ctx.lineTo(x, bottom);
+      ctx.stroke();
+    }
+
+    // Bottom time ticks
+    ctx.fillStyle = cMuted;
+    ctx.font = '10.5px "Hanken Grotesk Variable", system-ui, sans-serif';
+    ctx.fillText(formatTimeShort(tMin).slice(0, 8), padLeft, h - 4);
+    const midLabel = formatTimeShort((tMin + tMax) / 2).slice(0, 8);
+    ctx.fillText(midLabel, padLeft + plotW / 2 - 24, h - 4);
+    const endLabel = formatTimeShort(tMax).slice(0, 8);
+    ctx.fillText(endLabel, padLeft + plotW - 52, h - 4);
+  }
 
   function drawCharts(
     canvas: HTMLCanvasElement | null,
@@ -309,7 +531,12 @@
     const ratio = Math.max(0, Math.min(1, (x - padLeft) / plotW));
     const idx = Math.min(frames.length - 1, Math.round(ratio * (frames.length - 1)));
     const f = frames[idx];
-    hoverInfo = `${formatTimeShort(f.ts_ms).slice(0, 8)} · SM ${f.gpu.sm_util_pct.toFixed(0)}% · ${f.gpu.clock_mhz} MHz · ${f.gpu.power_w.toFixed(1)} W · ${f.gpu.temp_c.toFixed(0)} C`;
+    if (store.timelineMode === "sm_waste" && smPoints[idx]) {
+      const p = smPoints[idx];
+      hoverInfo = `${formatTimeShort(p.tsMs).slice(0, 8)} · Dec ${p.decodeSms} · Pf ${p.prefillSms} · Std ${p.standardSms} · Wasted ${p.wastedSms}/${p.totalSms} SM · Mem ${p.memUtilPct.toFixed(0)}% · ${p.jobLabel}`;
+    } else {
+      hoverInfo = `${formatTimeShort(f.ts_ms).slice(0, 8)} · SM ${f.gpu.sm_util_pct.toFixed(0)}% · ${f.gpu.clock_mhz} MHz · ${f.gpu.power_w.toFixed(1)} W · ${f.gpu.temp_c.toFixed(0)} C`;
+    }
   }
 
   function startSplitDrag(ev: MouseEvent) {
@@ -350,23 +577,96 @@
     <div class={styles.toolbar}>
       <div class={styles.titleRow}>
         <h2 class={styles.title}>Live hardware timeline</h2>
+        <div class={styles.modeGroup} role="group" aria-label="Timeline mode">
+          <button
+            type="button"
+            class={`${styles.modeBtn} ${store.timelineMode === "hardware" ? styles.modeBtnActive : ""}`}
+            onclick={() => (store.timelineMode = "hardware")}
+          >
+            Hardware vitals
+          </button>
+          <button
+            type="button"
+            class={`${styles.modeBtn} ${store.timelineMode === "sm_waste" ? styles.modeBtnActive : ""}`}
+            onclick={() => (store.timelineMode = "sm_waste")}
+          >
+            SM allocation & waste
+          </button>
+        </div>
         <span class={`mono ${styles.meta}`}>
           {hoverInfo || `${frames.length} samples · click chart to jump logs`}
         </span>
       </div>
 
       <div class={styles.legend}>
-        <span class={styles.legendItem}>
-          <span class={styles.swatch} style="background: var(--ok)"></span>SM util & RoCE
-        </span>
-        <span class={styles.legendItem}>
-          <span class={styles.swatch} style="background: var(--ink)"></span>Power / Clock / RAM
-        </span>
-        <span class={styles.legendItem}>
-          <span class={styles.swatch} style="background: var(--warn)"></span>Temp C
-        </span>
+        {#if store.timelineMode === "sm_waste"}
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--sm-decode)"></span>Decode SMs
+          </span>
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--sm-prefill)"></span>Prefill SMs
+          </span>
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--ok)"></span>Standard SMs
+          </span>
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--bad)"></span>Wasted (job active)
+          </span>
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--muted)"></span>Mem bus %
+          </span>
+        {:else}
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--ok)"></span>SM util & RoCE
+          </span>
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--ink)"></span>Power / Clock / RAM
+          </span>
+          <span class={styles.legendItem}>
+            <span class={styles.swatch} style="background: var(--warn)"></span>Temp C
+          </span>
+        {/if}
       </div>
     </div>
+
+    {#if store.timelineMode === "sm_waste"}
+      <div class={styles.wasteStrip}>
+        <div class={`inner-tile ${styles.wasteTile}`}>
+          <span class={styles.wasteKey}>Current job</span>
+          <span class={`mono ${styles.wasteVal}`}>{latestJobLabel}</span>
+        </div>
+        <div class={`inner-tile ${styles.wasteTile}`}>
+          <span class={styles.wasteKey}>Avg active SMs</span>
+          <span class={`mono ${styles.wasteVal} ${styles.wasteOk}`}>
+            {wasteSummary.activeSamples > 0
+              ? `${wasteSummary.avgActiveSms.toFixed(0)} / ${totalSms}`
+              : `-- / ${totalSms}`}
+          </span>
+        </div>
+        <div class={`inner-tile ${styles.wasteTile}`}>
+          <span class={styles.wasteKey}>Avg wasted (active jobs)</span>
+          <span
+            class={`mono ${styles.wasteVal} ${
+              wasteSummary.wastedPct >= 40
+                ? styles.wasteBad
+                : wasteSummary.wastedPct >= 20
+                  ? styles.wasteWarn
+                  : styles.wasteOk
+            }`}
+          >
+            {wasteSummary.activeSamples > 0
+              ? `${wasteSummary.avgWastedSms.toFixed(0)} SM (${wasteSummary.wastedPct.toFixed(0)}%)`
+              : "0 SM (idle)"}
+          </span>
+        </div>
+        <div class={`inner-tile ${styles.wasteTile}`}>
+          <span class={styles.wasteKey}>Peak active SMs</span>
+          <span class={`mono ${styles.wasteVal}`}>
+            {wasteSummary.peakActiveSms} / {totalSms}
+          </span>
+        </div>
+      </div>
+    {/if}
 
     {#if nodeAlerts.length > 0}
       <div class={styles.alertStrip}>

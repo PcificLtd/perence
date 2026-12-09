@@ -31,6 +31,15 @@ struct ShmRawHeader {
     engine: [u8; 32],
     model: [u8; 64],
     l2_owner: [u8; 64],
+    decode_sms: u32,
+    prefill_sms: u32,
+    host_kv_swap_mib: f64,
+    decode_step_ms: f32,
+    prefill_step_ms: f32,
+    prefill_tok_per_s: f32,
+    decode_tok_per_s: f32,
+    prefill_tokens_in_flight: u32,
+    active_kernel: [u8; 48],
 }
 
 const _: () = assert!(std::mem::size_of::<ShmRawHeader>() <= SHM_SIZE);
@@ -86,6 +95,15 @@ impl ShmTelemetryWriter {
             engine: [0; 32],
             model: [0; 64],
             l2_owner: [0; 64],
+            decode_sms: metrics.decode_sms,
+            prefill_sms: metrics.prefill_sms,
+            host_kv_swap_mib: metrics.host_kv_swap_mib,
+            decode_step_ms: metrics.decode_step_ms,
+            prefill_step_ms: metrics.prefill_step_ms,
+            prefill_tok_per_s: metrics.prefill_tok_per_s,
+            decode_tok_per_s: metrics.decode_tok_per_s,
+            prefill_tokens_in_flight: metrics.prefill_tokens_in_flight,
+            active_kernel: [0; 48],
         };
         for (i, &v) in metrics.layer_timings_ms.iter().take(MAX_LAYERS).enumerate() {
             hdr.layer_timings_ms[i] = v;
@@ -96,6 +114,7 @@ impl ShmTelemetryWriter {
         copy_cstr(&mut hdr.engine, &metrics.engine);
         copy_cstr(&mut hdr.model, &metrics.model);
         copy_cstr(&mut hdr.l2_owner, &metrics.l2_owner);
+        copy_cstr(&mut hdr.active_kernel, &metrics.active_kernel);
 
         // SAFETY: ShmRawHeader is #[repr(C)], plain bytes, <= SHM_SIZE.
         let raw_bytes = unsafe {
@@ -171,6 +190,15 @@ pub fn read_shm_telemetry(path: &Path) -> Result<Option<ShmEngineMetrics>> {
             active_batch: hdr.active_batch,
             layer_timings_ms: hdr.layer_timings_ms[..n_layers].to_vec(),
             dflash_accept_hist: hdr.dflash_accept_hist[..n_hist].to_vec(),
+            decode_sms: hdr.decode_sms,
+            prefill_sms: hdr.prefill_sms,
+            host_kv_swap_mib: hdr.host_kv_swap_mib,
+            decode_step_ms: hdr.decode_step_ms,
+            prefill_step_ms: hdr.prefill_step_ms,
+            prefill_tok_per_s: hdr.prefill_tok_per_s,
+            decode_tok_per_s: hdr.decode_tok_per_s,
+            prefill_tokens_in_flight: hdr.prefill_tokens_in_flight,
+            active_kernel: read_cstr(&hdr.active_kernel),
         }));
     }
 

@@ -159,6 +159,15 @@ fn shm_seqlock_roundtrip_is_exact_4kib() {
         active_batch: 16,
         layer_timings_ms: (0..40).map(|i| 0.25 + (i as f32) * 0.01).collect(),
         dflash_accept_hist: vec![12, 34, 58, 90, 44, 10],
+        decode_sms: 40,
+        prefill_sms: 128,
+        host_kv_swap_mib: 650.5,
+        decode_step_ms: 1.85,
+        prefill_step_ms: 12.4,
+        prefill_tok_per_s: 28400.0,
+        decode_tok_per_s: 482.5,
+        prefill_tokens_in_flight: 2048,
+        active_kernel: "moe_w4a4_tma_gate_up_v34".into(),
     };
     writer.write(&sample).unwrap();
 
@@ -172,6 +181,20 @@ fn shm_seqlock_roundtrip_is_exact_4kib() {
     assert_eq!(loaded.layer_timings_ms.len(), 40);
     assert!((loaded.layer_timings_ms[0] - 0.25).abs() < 1e-5);
     assert_eq!(&loaded.dflash_accept_hist[..6], &[12, 34, 58, 90, 44, 10]);
+    assert_eq!(loaded.decode_sms, 40);
+    assert_eq!(loaded.prefill_sms, 128);
+    assert!((loaded.host_kv_swap_mib - 650.5).abs() < 1e-6);
+    assert!((loaded.decode_step_ms - 1.85).abs() < 1e-5);
+    assert!((loaded.prefill_step_ms - 12.4).abs() < 1e-5);
+    assert!((loaded.prefill_tok_per_s - 28400.0).abs() < 1e-2);
+    assert!((loaded.decode_tok_per_s - 482.5).abs() < 1e-3);
+    assert_eq!(loaded.prefill_tokens_in_flight, 2048);
+    assert_eq!(loaded.active_kernel, "moe_w4a4_tma_gate_up_v34");
+
+    let rtx5090 = lookup_chip_spec("NVIDIA GeForce RTX 5090");
+    assert_eq!(rtx5090.sm_count, 170);
+    assert_eq!(rtx5090.l2_cache_bytes, 96 * 1024 * 1024);
+    assert!(!rtx5090.unified_memory);
 }
 
 #[test]

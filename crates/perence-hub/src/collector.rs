@@ -51,15 +51,19 @@ impl NodeManager {
                 NodeTransport::SshTunnel {
                     user,
                     host,
+                    ssh_port,
                     ssh_key,
                     remote_port,
                 } => {
                     run_ssh_tunnel_collector(
                         task_node_id,
-                        user,
-                        host,
-                        ssh_key,
-                        remote_port,
+                        SshTunnelTarget {
+                            user,
+                            host,
+                            ssh_port,
+                            ssh_key,
+                            remote_port,
+                        },
                         store,
                         tx,
                     )
@@ -175,15 +179,70 @@ async fn run_ws_collector(
     }
 }
 
-async fn run_ssh_tunnel_collector(
-    node_id: String,
+/// Builds the `ssh` CLI argument list for a managed local-to-remote probe port forward.
+pub fn build_ssh_tunnel_args(
+    user: &str,
+    host: &str,
+    ssh_port: Option<u16>,
+    ssh_key: Option<&str>,
+    local_port: u16,
+    remote_port: u16,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-N",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if let Some(port) = ssh_port
+        && port > 0
+    {
+        args.push("-p".to_string());
+        args.push(port.to_string());
+    }
+    if let Some(key) = ssh_key
+        && !key.is_empty()
+    {
+        args.push("-i".to_string());
+        args.push(key.to_string());
+    }
+    args.push("-L".to_string());
+    args.push(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"));
+    args.push(format!("{user}@{host}"));
+    args
+}
+
+struct SshTunnelTarget {
     user: String,
     host: String,
+    ssh_port: Option<u16>,
     ssh_key: Option<String>,
     remote_port: u16,
+}
+
+async fn run_ssh_tunnel_collector(
+    node_id: String,
+    target: SshTunnelTarget,
     store: Arc<RwLock<HubStore>>,
     tx: broadcast::Sender<HubEvent>,
 ) {
+    let SshTunnelTarget {
+        user,
+        host,
+        ssh_port,
+        ssh_key,
+        remote_port,
+    } = target;
     loop {
         let local_port = match pick_ephemeral_port() {
             Some(p) => p,
@@ -193,28 +252,16 @@ async fn run_ssh_tunnel_collector(
             }
         };
 
+        let args = build_ssh_tunnel_args(
+            &user,
+            &host,
+            ssh_port,
+            ssh_key.as_deref(),
+            local_port,
+            remote_port,
+        );
         let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-N",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=3",
-        ]);
-        if let Some(key) = &ssh_key
-            && !key.is_empty()
-        {
-            cmd.arg("-i").arg(key);
-        }
-        cmd.arg("-L")
-            .arg(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"))
-            .arg(format!("{user}@{host}"))
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -313,10 +360,8 @@ async fn handle_probe_message(
         }
         ProbeMessage::Telemetry { mut frame } => {
             frame.node_id = node_id.to_string();
-            let alerts = store.write().await.ingest_frame(frame.clone());
-            let _ = tx.send(HubEvent::Telemetry {
-            frame: Box::new(frame),
-        });
+            let alerts = store.write().await.ingest_frame((*frame).clone());
+            let _ = tx.send(HubEvent::Telemetry { frame });
             for alert in alerts {
                 let _ = tx.send(HubEvent::Alert { alert });
             }

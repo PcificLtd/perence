@@ -1,0 +1,36 @@
+=== Stage 3 H2H Suite: vllm-nightly-rtx5090 (http://127.0.0.1:18700, model=Qwen4-35B-A3B-NVFP4) ===
+--- [1/9] TTFT Ladder (128, 1024, 4096, 16384 tok x 3 reps) ---
+  TTFT ~  128 tok (actual [300, 300, 300]): median=   76.0 ms [75.99..182.87]
+  TTFT ~ 1024 tok (actual [2322, 2322, 2322]): median=  156.6 ms [155.37..168.34]
+  TTFT ~ 4096 tok (actual [9390, 9390, 9390]): median=  426.3 ms [425.62..426.93]
+  TTFT ~16384 tok (actual [38854, 38854, 38854]): median= 1696.9 ms [1694.95..1706.58]
+--- [2/9] Single-Stream Decode (256 tok x 3 reps) ---
+  Single (t02): dec=190.3 tok/s [190.08..190.44] | e2e=185.8 | ITL p50=5.3ms p95=5.4ms
+  Single (t00): dec=191.2 tok/s [191.18..191.42] | e2e=187.6 | ITL p50=5.2ms p95=5.4ms
+--- [3/9] Concurrency Ladder C=1, 4, 8, 16, 32 (128 tok x 3 reps) ---
+  C= 1: agg= 182.6 tok/s [181.19..182.65] (182.6/req) | TTFT p50/p95=31/31ms | ITL p50/p95=5.3/5.4ms | {'temp_c': 39.0, 'sm_mhz': 3000.0, 'power_w': 345.83}
+  C= 4: agg= 540.7 tok/s [537.94..542.18] (135.2/req) | TTFT p50/p95=118/118ms | ITL p50/p95=6.5/6.8ms | {'temp_c': 42.0, 'sm_mhz': 2992.0, 'power_w': 395.9}
+  C= 8: agg= 854.2 tok/s [854.13..925.2] (106.8/req) | TTFT p50/p95=205/208ms | ITL p50/p95=7.8/8.1ms | {'temp_c': 43.0, 'sm_mhz': 2992.0, 'power_w': 428.35}
+  C=16: agg=1358.2 tok/s [1354.66..1367.45] ( 84.9/req) | TTFT p50/p95=225/227ms | ITL p50/p95=10.0/10.6ms | {'temp_c': 40.0, 'sm_mhz': 2962.0, 'power_w': 476.45}
+  C=32: agg=1662.9 tok/s [1660.86..1677.45] ( 52.0/req) | TTFT p50/p95=221/225ms | ITL p50/p95=11.8/12.8ms | {'temp_c': 43.0, 'sm_mhz': 2992.0, 'power_w': 457.51}
+--- [4/9] Mixed (Short + 4K Prefill) & Bursty Traffic (x 3 reps) ---
+  Mixed short+4K: ITL p50=5.2 p95=5.8 max=73.9ms | long TTFT=530ms
+  Bursty 16-req: agg=728.7 tok/s | TTFT p95=665ms | ITL p95=73.2ms
+--- [5/9] Long Multi-Turn Chat (4 turns x 3 reps) ---
+  Turn 1: TTFT= 172.8ms [172.25..173.93] | dec=190.8 tok/s | cached=0
+  Turn 2: TTFT=  95.9ms [94.83..96.97] | dec=191.1 tok/s | cached=0
+  Turn 3: TTFT= 116.2ms [109.86..118.95] | dec=193.0 tok/s | cached=0
+  Turn 4: TTFT=  85.0ms [84.43..85.6] | dec=190.5 tok/s | cached=0
+--- [6/9] Strict JSON Schema & Tool Calls (C=1, C=8 x 3 reps) ---
+  Strict JSON C=1: median=182.6 tok/s [142.03..185.8] valid=3/3
+  Strict JSON C=8: median=825.5 tok/s [764.29..830.08] valid=23/24
+  Tool Calls  C=1: median=161.2 tok/s [159.21..163.31] valid=3/3
+  Tool Calls  C=8: median=547.3 tok/s [513.78..665.9] valid=24/24
+--- [7/9] Cancellations (Mid-Prefill 8K & Mid-Decode x 3 reps) ---
+  Cancel recovery TTFT: post-8K-prefill=49.7ms | post-decode=28.1ms
+--- [8/9] WebSocket /v1/realtime Probe (x 3 reps) ---
+  WS /v1/realtime: supported=False status=HTTP/1.1 403 Forbidden hs=1.23ms
+--- [9/9] Sustained Soak (180s, C=4 continuous) ---
+  Soak (180s): win_tps=[503.6, 505.4, 510.6] reqs=1012 errs=0 | TTFT p50/p95=43.1/120.8ms | ITL p50/p95=6.6/8.0ms | {'temp_c': 52.0, 'sm_mhz': 2977.0, 'power_w': 414.7}
+Saved /root/shootout/vllm_nightly/h2h_suite.json
+PERENCE_METRICS_JSON:{"c1_tps": 182.56, "c4_tps": 540.7, "c8_tps": 854.18, "c16_tps": 1358.2, "c32_tps": 1662.93, "soak_tps": 505.4}

@@ -29,6 +29,7 @@ pub fn build_hub_router(state: HubState, ui_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/ws/live", get(ws_live_handler))
         .route("/api/health", get(health_handler))
+        .route("/api/discover", get(discover_handler))
         .route("/api/nodes", get(list_nodes_handler).post(add_node_handler))
         .route("/api/nodes/{id}", delete(delete_node_handler))
         .route("/api/nodes/{id}/snapshot", get(node_snapshot_handler))
@@ -54,6 +55,57 @@ pub fn build_hub_router(state: HubState, ui_dir: Option<PathBuf>) -> Router {
 
 async fn health_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok", "service": "perence-hub" }))
+}
+
+async fn discover_handler(State(state): State<HubState>) -> Json<serde_json::Value> {
+    let store = state.store.read().await;
+    let nodes = store.list_nodes();
+    let default_node = nodes
+        .iter()
+        .find(|n| {
+            n.connected
+                && n.topology
+                    .as_ref()
+                    .is_some_and(|t| t.vendor.eq_ignore_ascii_case("NVIDIA"))
+        })
+        .or_else(|| nodes.iter().find(|n| n.connected))
+        .or_else(|| nodes.first())
+        .map(|n| n.id.clone());
+    let active_runs: Vec<serde_json::Value> = store
+        .list_runs()
+        .into_iter()
+        .filter(|r| r.status == "running")
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "engine": r.engine,
+                "node_id": r.node_id,
+            })
+        })
+        .collect();
+    let node_summaries: Vec<serde_json::Value> = nodes
+        .iter()
+        .map(|n| {
+            serde_json::json!({
+                "id": n.id,
+                "connected": n.connected,
+                "chip": n.topology.as_ref().map(|t| t.chip_name.clone()),
+                "sm_count": n.topology.as_ref().map(|t| t.sm_count),
+            })
+        })
+        .collect();
+    let default_id_str = default_node.as_deref().unwrap_or("auto");
+    Json(serde_json::json!({
+        "service": "perence-hub",
+        "default_node_id": default_node,
+        "shm_path": "/dev/shm/perence_telemetry.shm",
+        "nodes": node_summaries,
+        "active_runs": active_runs,
+        "run_template": format!(
+            "perence-hub bench --name <run-name> --engine <perence|basalt> --node {default_id_str} -- <benchmark-command>"
+        ),
+    }))
 }
 
 async fn list_nodes_handler(State(state): State<HubState>) -> Json<Vec<NodeSnapshot>> {

@@ -108,7 +108,7 @@ class WatchdogStaticTests(unittest.TestCase):
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         res = watchdog_static.audit_repo(repo_root, repo_root / "scripts/watchdog_allowlist.toml")
         self.assertEqual(res.errors, [], f"Repo watchdog failed: {res.errors}")
-        self.assertGreaterEqual(res.total_kernels, 330)
+        self.assertGreaterEqual(res.total_kernels, 340)
 
 
 if __name__ == "__main__":

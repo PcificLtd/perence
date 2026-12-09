@@ -1123,12 +1123,33 @@ impl PowerSupervisorState {
     }
 }
 
+/// Selects the temperature fed into GPU clock derating and ECU telemetry.
+/// Always prefers the selected GPU's NVML temperature when available; on unified-memory SoCs
+/// (GB10) falls back to the system thermal-zone peak, while on discrete hosts avoids letting
+/// unrelated hot CPU thermal zones trigger false GPU `ThermalGuard` throttling.
+pub(crate) fn select_gpu_clock_temp_c(
+    unified_memory: bool,
+    nvml_gpu_temp_c: Option<u16>,
+    sysfs_peak_temp_c: u16,
+) -> u16 {
+    if let Some(gpu_temp_c) = nvml_gpu_temp_c {
+        return gpu_temp_c;
+    }
+    if unified_memory {
+        sysfs_peak_temp_c
+    } else {
+        0
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct NvmlClockActuator {
     handle: *mut libc::c_void,
     device: *mut libc::c_void,
     fn_shutdown: Option<unsafe extern "C" fn() -> libc::c_int>,
     fn_get_power: Option<unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int>,
+    fn_get_temperature:
+        Option<unsafe extern "C" fn(*mut libc::c_void, u32, *mut u32) -> libc::c_int>,
     fn_set_locked_clocks:
         Option<unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int>,
     fn_reset_locked_clocks: Option<unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int>,
@@ -1139,6 +1160,7 @@ struct NvmlClockActuator {
 #[cfg(target_os = "linux")]
 impl NvmlClockActuator {
     const NVML_SUCCESS: libc::c_int = 0;
+    const NVML_TEMPERATURE_GPU: u32 = 0;
 
     fn try_open(allow_clock_control: bool) -> Option<Self> {
         unsafe {
@@ -1191,6 +1213,12 @@ impl NvmlClockActuator {
                 let p = sym(c"nvmlDeviceGetPowerUsage");
                 (!p.is_null()).then(|| std::mem::transmute(p))
             };
+            let fn_get_temperature: Option<
+                unsafe extern "C" fn(*mut libc::c_void, u32, *mut u32) -> libc::c_int,
+            > = {
+                let p = sym(c"nvmlDeviceGetTemperature");
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            };
             let fn_set_locked_clocks: Option<
                 unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int,
             > = {
@@ -1214,6 +1242,7 @@ impl NvmlClockActuator {
                 device,
                 fn_shutdown,
                 fn_get_power,
+                fn_get_temperature,
                 fn_set_locked_clocks,
                 fn_reset_locked_clocks,
                 clock_control_supported,
@@ -1232,6 +1261,19 @@ impl NvmlClockActuator {
             mw
         } else {
             0
+        }
+    }
+
+    fn read_temperature_c(&self) -> Option<u16> {
+        let get_temp = self.fn_get_temperature?;
+        let mut temp_c = 0u32;
+        // SAFETY: `self.device` is a valid NVML device handle initialized in `try_open`.
+        if unsafe { get_temp(self.device, Self::NVML_TEMPERATURE_GPU, &mut temp_c) }
+            == Self::NVML_SUCCESS
+        {
+            Some(temp_c.min(u16::MAX as u32) as u16)
+        } else {
+            None
         }
     }
 
@@ -1372,7 +1414,12 @@ impl EcuSupervisor {
                         .store(act.clock_control_supported, Ordering::Relaxed);
                 }
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let temp_c = read_peak_thermal_c();
+                    let sysfs_temp_c = read_peak_thermal_c();
+                    #[cfg(target_os = "linux")]
+                    let nvml_gpu_temp_c = nvml.as_ref().and_then(NvmlClockActuator::read_temperature_c);
+                    #[cfg(not(target_os = "linux"))]
+                    let nvml_gpu_temp_c: Option<u16> = None;
+                    let temp_c = select_gpu_clock_temp_c(unified_memory, nvml_gpu_temp_c, sysfs_temp_c);
                     if unified_memory {
                         let (avail_bytes, mem_some, mem_full, io_some) = sample_linux_pressure();
                         let dwell_ok =
@@ -2289,5 +2336,17 @@ mod tests {
         assert_eq!(json["gpu_sm_clock_cap_mhz"], 0);
         assert_eq!(json["clock_control_active"], false);
         assert_eq!(json["clock_cap_transitions"], 0);
+    }
+
+    #[test]
+    fn pr2_codex_discrete_gpu_clock_policy_uses_nvml_gpu_temp_not_hot_cpu_sysfs() {
+        // Discrete GPU with NVML temp uses NVML GPU temp (62 C), ignoring hot 95 C CPU thermal zone.
+        assert_eq!(select_gpu_clock_temp_c(false, Some(62), 95), 62);
+        // Discrete GPU without NVML temp never lets CPU thermal zone falsely throttle the GPU.
+        assert_eq!(select_gpu_clock_temp_c(false, None, 95), 0);
+        // Unified-memory SoC (GB10) falls back to SoC thermal zone when NVML temp is absent,
+        // and still prefers NVML GPU temp when present.
+        assert_eq!(select_gpu_clock_temp_c(true, None, 86), 86);
+        assert_eq!(select_gpu_clock_temp_c(true, Some(74), 86), 74);
     }
 }

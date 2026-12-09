@@ -7558,6 +7558,13 @@ pub(crate) fn run_concurrent_batch_with<B, F>(
                     }
                     sched.record_chunked_prefill_chunk(true);
                     bg_decode_cooldown = 0;
+                    if interactive_can_preempt
+                        && bg_prefill.as_ref().is_some_and(|bg| !bg.parked_in_slot)
+                    {
+                        // Defer admission until the next tick can park the completed background
+                        // chunk cleanly before reusing the single-stream KV/SSM buffers.
+                        ran_bg_chunk_this_tick = true;
+                    }
                 }
                 Ok(None) => {
                     ran_bg_chunk_this_tick = true;
@@ -11337,37 +11344,59 @@ pub fn plan_dual_stream_green_ctx_dispatch(
         };
     }
 
-    if active_decode <= 4 {
-        let prefill_sms = 40u32.min(total_sms.saturating_sub(96));
-        let decode_sms = total_sms.saturating_sub(prefill_sms);
-        let chunk = prefill_remaining
-            .min(max_chunk.max(DUAL_STREAM_COMPUTE_BW_MIN_TOKENS))
-            .clamp(DUAL_STREAM_COMPUTE_BW_MIN_TOKENS, 1024);
-        DualStreamDispatchPlan {
-            mode: DualStreamSmMode::LightMixed,
-            use_dual_stream: true,
-            prefill_sms,
-            decode_sms,
-            prefill_chunk_tokens: chunk,
-            prefill_l2_streaming: true,
-            decode_l2_persist: true,
-        }
+    let (mode, prefill_sms, min_dual, max_dual) = if active_decode <= 4 {
+        (
+            DualStreamSmMode::LightMixed,
+            40u32.min(total_sms.saturating_sub(96)),
+            DUAL_STREAM_COMPUTE_BW_MIN_TOKENS,
+            1024usize,
+        )
     } else {
-        let prefill_sms = 72u32.min(total_sms.saturating_sub(96));
-        let decode_sms = total_sms.saturating_sub(prefill_sms);
-        let chunk = prefill_remaining
-            .min(max_chunk.max(1024))
-            .clamp(1024, 2048);
-        DualStreamDispatchPlan {
-            mode: DualStreamSmMode::HeavyMixed,
-            use_dual_stream: true,
-            prefill_sms,
-            decode_sms,
-            prefill_chunk_tokens: chunk,
-            prefill_l2_streaming: true,
+        (
+            DualStreamSmMode::HeavyMixed,
+            72u32.min(total_sms.saturating_sub(96)),
+            1024usize,
+            2048usize,
+        )
+    };
+    if max_chunk < min_dual || prefill_remaining < min_dual {
+        return DualStreamDispatchPlan {
+            mode: DualStreamSmMode::FullGpu,
+            use_dual_stream: false,
+            prefill_sms: 0,
+            decode_sms: total_sms,
+            prefill_chunk_tokens: prefill_remaining.min(max_chunk.max(1)),
+            prefill_l2_streaming: false,
             decode_l2_persist: true,
-        }
+        };
     }
+    let decode_sms = total_sms.saturating_sub(prefill_sms);
+    let chunk = prefill_remaining.min(max_chunk).min(max_dual);
+    DualStreamDispatchPlan {
+        mode,
+        use_dual_stream: true,
+        prefill_sms,
+        decode_sms,
+        prefill_chunk_tokens: chunk,
+        prefill_l2_streaming: true,
+        decode_l2_persist: true,
+    }
+}
+
+/// Returns `true` only when `dispatch_full_layer_post_attn` is guaranteed to consume the FP16
+/// `out16` buffer (never falling back to FP32 `s.attn_out` via `cuBLASLt` `lt_first` or missing
+/// FP16x GEMV kernels), allowing `full_attn_splitkv_reduce_fp16_d256` to skip its FP32 store.
+pub fn should_omit_splitkv_fp32_out(
+    use_sm120: bool,
+    b: i32,
+    cublaslt_min_b: i32,
+    has_cublaslt_nvfp4: bool,
+    has_out16: bool,
+    bf16_nvfp4_ready: bool,
+    fp16x_kernel_ready: bool,
+) -> bool {
+    let lt_first = b < 16 && b >= cublaslt_min_b && has_cublaslt_nvfp4;
+    has_out16 && use_sm120 && b <= 8 && !bf16_nvfp4_ready && !lt_first && fp16x_kernel_ready
 }
 
 /// Launch `(grid, block)` dimensions for `f32_to_fp16_vec`.
@@ -27172,12 +27201,20 @@ mod cuda_engine {
         let mut n_splits = v.splits as i32;
         let mut rows = b;
         let mut p_red_out16 = out16_ptr.unwrap_or(0);
-        let mut p_red_out = if p_red_out16 != 0
-            && ctx.use_sm120
-            && b <= 8
-            && matches!(fa.o_proj, DenseWeight::Nvfp4 { .. })
-            && full_attn_bf16_nvfp4_ready(ctx, fa, b).is_none()
-        {
+        let fp16x_o_proj_ready = matches!(
+            fa.o_proj,
+            DenseWeight::Nvfp4 { n, k, .. }
+                if select_nvfp4_fp16x_gemv_kernel(ctx.use_sm120, b, n, k, ctx.k.fp16x_caps()).is_some()
+        );
+        let mut p_red_out = if super::should_omit_splitkv_fp32_out(
+            ctx.use_sm120,
+            b,
+            ctx.cublaslt_min_b,
+            ctx.cublaslt_nvfp4.is_some(),
+            p_red_out16 != 0,
+            full_attn_bf16_nvfp4_ready(ctx, fa, b).is_some(),
+            fp16x_o_proj_ready,
+        ) {
             0u64
         } else {
             p_out
@@ -31307,12 +31344,20 @@ mod cuda_engine {
                     &mut args_dec,
                 )?;
             }
-            let mut p_red_out = if p_out_fp16 != 0
-                && ctx.use_sm120
-                && b <= 8
-                && matches!(fa.o_proj, DenseWeight::Nvfp4 { .. })
-                && full_attn_bf16_nvfp4_ready(ctx, fa, b).is_none()
-            {
+            let fp16x_o_proj_ready = matches!(
+                fa.o_proj,
+                DenseWeight::Nvfp4 { n, k, .. }
+                    if select_nvfp4_fp16x_gemv_kernel(ctx.use_sm120, b, n, k, ctx.k.fp16x_caps()).is_some()
+            );
+            let mut p_red_out = if super::should_omit_splitkv_fp32_out(
+                ctx.use_sm120,
+                b,
+                ctx.cublaslt_min_b,
+                ctx.cublaslt_nvfp4.is_some(),
+                p_out_fp16 != 0,
+                full_attn_bf16_nvfp4_ready(ctx, fa, b).is_some(),
+                fp16x_o_proj_ready,
+            ) {
                 0u64
             } else {
                 p_out
@@ -82567,5 +82612,209 @@ mod tests {
         // 6. GDN bf16ws recurrence keeps optimal 256 2-warp CTAs (4 warps/SM scheduler occupancy).
         assert_eq!(gdn_recur_bf16ws_dims_for_sm(170), ((8, 32, 1), (64, 1, 1)));
         assert_eq!(gdn_recur_bf16ws_dims_for_sm(48), ((8, 32, 1), (64, 1, 1)));
+    }
+
+    #[test]
+    fn pr2_codex_dual_stream_dispatch_honors_max_chunk_limit() {
+        // LightMixed requires >= 512 tokens; if max_chunk < 512, must fall back to FullGpu
+        // without exceeding max_chunk.
+        let light = plan_dual_stream_green_ctx_dispatch(170, false, 2, 4096, 256);
+        assert!(!light.use_dual_stream);
+        assert_eq!(light.mode, DualStreamSmMode::FullGpu);
+        assert!(light.prefill_chunk_tokens <= 256);
+
+        // HeavyMixed requires >= 1024 tokens; if max_chunk < 1024, must fall back to FullGpu
+        // without exceeding max_chunk.
+        let heavy = plan_dual_stream_green_ctx_dispatch(170, false, 8, 4096, 768);
+        assert!(!heavy.use_dual_stream);
+        assert_eq!(heavy.mode, DualStreamSmMode::FullGpu);
+        assert!(heavy.prefill_chunk_tokens <= 768);
+
+        // Valid max_chunk >= min_dual stays dual-stream and <= max_chunk.
+        let ok = plan_dual_stream_green_ctx_dispatch(170, false, 8, 4096, 1536);
+        assert!(ok.use_dual_stream);
+        assert_eq!(ok.mode, DualStreamSmMode::HeavyMixed);
+        assert_eq!(ok.prefill_chunk_tokens, 1536);
+    }
+
+    #[test]
+    fn pr2_codex_splitkv_preserves_fp32_out_when_cublaslt_or_fallback_consumes_it() {
+        // When cuBLASLt is preferred (lt_first: b < 16 && b >= cublaslt_min_b && has_cublaslt),
+        // launch_dense_with_fp16x skips FP16 and reads FP32 s.attn_out -> MUST NOT omit FP32 out.
+        assert!(!should_omit_splitkv_fp32_out(true, 4, 4, true, true, false, true));
+        assert!(!should_omit_splitkv_fp32_out(true, 8, 4, true, true, false, true));
+        // When FP16x GEMV kernel is unavailable, launch_dense falls back to FP32 -> MUST NOT omit.
+        assert!(!should_omit_splitkv_fp32_out(true, 4, 16, true, true, false, false));
+        // When BF16 NVFP4 o_proj path is active, MUST NOT omit.
+        assert!(!should_omit_splitkv_fp32_out(true, 4, 16, true, true, true, true));
+        // When FP16x GEMV is guaranteed to consume out16, omitting FP32 out is safe.
+        assert!(should_omit_splitkv_fp32_out(true, 4, 16, true, true, false, true));
+        assert!(should_omit_splitkv_fp32_out(true, 1, 4, true, true, false, true));
+    }
+
+    #[test]
+    fn pr2_codex_async_prefill_completion_parks_before_preemptor_admission() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct AsyncDualStreamPreemptBackend {
+            inner: Wave2cBackend,
+            bg_in_flight: bool,
+            bg_unparked: bool,
+            parked_before_interactive_admit: bool,
+            interactive_admitted_while_unparked: bool,
+            bg_job_id: u64,
+            interactive_job_id: u64,
+            enqueue_interactive: Rc<Cell<bool>>,
+        }
+
+        impl ConcurrentSlotBackend for AsyncDualStreamPreemptBackend {
+            fn max_seq_len(&self) -> usize {
+                self.inner.max_seq_len()
+            }
+            fn serve_single(&mut self, job: ConcurrentJob) {
+                self.inner.serve_single(job);
+            }
+            fn prefill_slot(
+                &mut self,
+                slot: usize,
+                page_table: &[u32],
+                shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+            ) -> anyhow::Result<SlotPrefillOutcome> {
+                if job.job_id == self.interactive_job_id {
+                    if self.bg_unparked {
+                        self.interactive_admitted_while_unparked = true;
+                    } else {
+                        self.parked_before_interactive_admit = true;
+                    }
+                }
+                self.inner.prefill_slot(slot, page_table, shared_prefix_rows, job)
+            }
+            fn decode_step(&mut self, rows: &[DecodeRow<'_>]) -> anyhow::Result<Vec<i32>> {
+                self.inner.decode_step(rows)
+            }
+            fn token_text(&mut self, slot: usize, token: i32) -> String {
+                self.inner.token_text(slot, token)
+            }
+            fn release_slot(&mut self, slot: usize) {
+                self.inner.release_slot(slot);
+            }
+            fn supports_chunked_bg_prefill(&self, job: &ConcurrentJob) -> bool {
+                job.job_id == self.bg_job_id
+            }
+            fn chunk_interactive_prompts(&self) -> bool {
+                true
+            }
+            fn dual_stream_prefill_in_flight(&self) -> bool {
+                self.bg_in_flight
+            }
+            fn try_launch_dual_stream_bg_prefill(
+                &mut self,
+                _slot: usize,
+                _page_table: &[u32],
+                _shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+                cursor: usize,
+                _active_decode: usize,
+            ) -> Option<anyhow::Result<usize>> {
+                if cursor + 16 < job.input.prompt_tokens.len() && !self.enqueue_interactive.get() {
+                    self.bg_in_flight = true;
+                    self.bg_unparked = true;
+                    self.enqueue_interactive.set(true);
+                    return Some(Ok(cursor));
+                }
+                None
+            }
+            fn poll_dual_stream_bg_prefill(
+                &mut self,
+                _force_wait: bool,
+            ) -> anyhow::Result<Option<usize>> {
+                if self.bg_in_flight {
+                    self.bg_in_flight = false;
+                    return Ok(Some(64));
+                }
+                Ok(None)
+            }
+            fn step_bg_prefill_chunk(
+                &mut self,
+                slot: usize,
+                page_table: &[u32],
+                shared_prefix_rows: usize,
+                job: &mut ConcurrentJob,
+                cursor: usize,
+                _chunk_limit: usize,
+            ) -> anyhow::Result<BgPrefillStep> {
+                if cursor == 0 {
+                    self.bg_unparked = true;
+                    return Ok(BgPrefillStep::InProgress { next_cursor: 1024 });
+                }
+                self.bg_unparked = false;
+                self.inner
+                    .prefill_slot(slot, page_table, shared_prefix_rows, job)
+                    .map(|o| BgPrefillStep::Finished(Box::new(o)))
+            }
+            fn park_bg_prefill_to_slot(
+                &mut self,
+                _slot: usize,
+                _page_table: &[u32],
+                _prefilled_rows: usize,
+                _shared_prefix_rows: usize,
+            ) -> anyhow::Result<()> {
+                self.bg_unparked = false;
+                Ok(())
+            }
+            fn resume_bg_prefill_from_slot(
+                &mut self,
+                _slot: usize,
+                _page_table: &[u32],
+                _prefilled_rows: usize,
+            ) -> anyhow::Result<()> {
+                self.bg_unparked = true;
+                Ok(())
+            }
+            fn think_ids(&self) -> (Option<i32>, Option<i32>) {
+                self.inner.think_ids()
+            }
+            fn record_turn_trace(&mut self, trace: Arc<crate::telemetry::TurnTrace>, zdr: bool) {
+                self.inner.record_turn_trace(trace, zdr);
+            }
+        }
+
+        let log = Wave2cLogRef::default();
+        let enqueue_interactive = Rc::new(Cell::new(false));
+        let mut inter_job = Some(wave2c_job(3, 32, 2, None, None, &log));
+        let mut inner = Wave2cBackend::new();
+        inner.max_seq_len = 16_384;
+        let mut backend = AsyncDualStreamPreemptBackend {
+            inner,
+            bg_in_flight: false,
+            bg_unparked: false,
+            parked_before_interactive_admit: false,
+            interactive_admitted_while_unparked: false,
+            bg_job_id: 2,
+            interactive_job_id: 3,
+            enqueue_interactive: Rc::clone(&enqueue_interactive),
+        };
+        let mut sched = wave2c_scheduler(4, 4096);
+        let jobs = vec![
+            wave2c_job(1, 32, 12, None, None, &log),
+            wave2c_job(2, 10_000, 2, None, None, &log),
+        ];
+        run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || {
+            if enqueue_interactive.get() {
+                inter_job.take()
+            } else {
+                None
+            }
+        });
+        assert!(
+            !backend.interactive_admitted_while_unparked,
+            "Interactive preemptor was admitted onto global single-stream buffers before completed async bg prefill was parked!"
+        );
+        assert!(
+            backend.parked_before_interactive_admit,
+            "expected completed async bg prefill to park cleanly before Interactive preemptor admission"
+        );
     }
 }

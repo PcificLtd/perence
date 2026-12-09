@@ -147,35 +147,27 @@ fn extract_kernel_body(src: &str, kernel_name: &str) -> String {
 #[test]
 fn item_e_no_128_cta_spinlock_and_uses_4cta_cluster_dsmem() {
     let sm120 = kernel_file("qwen4_sm120.cu");
-    let v30 = kernel_file("qwen4_sm120_v30.cuh");
 
     let v21_body = extract_kernel_body(&sm120, "fused_hc_down_up_mix_tc_b8_v21_sm120");
-    let v30_body = extract_kernel_body(&v30, "fused_hc_down_up_mix_b16_v30_sm120");
 
     assert!(
         sm120.contains("barrier.cluster.arrive") && sm120.contains("mapa.shared::cluster"),
         "qwen4_sm120.cu must define Blackwell 4-CTA cluster DSMEM sync + load helpers"
     );
-    for (name, body) in [
-        ("fused_hc_down_up_mix_tc_b8_v21_sm120", &v21_body),
-        ("fused_hc_down_up_mix_b16_v30_sm120", &v30_body),
-    ] {
-        assert!(
-            !body.contains("while (atomicAdd(&done_u32[16]"),
-            "{name} must not spin-wait on global done_u32[16] across 128 CTAs (deadlock risk)"
-        );
-        assert!(
-            body.contains("cluster_sync_sm120()") && body.contains("ld_dsmem_f32_sm120("),
-            "{name} must use Blackwell 4-CTA Thread-Block Cluster DSMEM sync + load"
-        );
-    }
+    assert!(
+        !v21_body.contains("while (atomicAdd(&done_u32[16]"),
+        "fused_hc_down_up_mix_tc_b8_v21_sm120 must not spin-wait on global done_u32[16] across 128 CTAs (deadlock risk)"
+    );
+    assert!(
+        v21_body.contains("cluster_sync_sm120()") && v21_body.contains("ld_dsmem_f32_sm120("),
+        "fused_hc_down_up_mix_tc_b8_v21_sm120 must use Blackwell 4-CTA Thread-Block Cluster DSMEM sync + load"
+    );
 }
 
 #[test]
 fn item_d_wave_quantisation_smem_limit_and_unspilled_kernels() {
     let sm120 = kernel_file("qwen4_sm120.cu");
     let v28p = kernel_file("qwen4_sm120_v28_prefill.cuh");
-    let v30 = kernel_file("qwen4_sm120_v30.cuh");
 
     // 1. Router + shared gate/up keeps parallel 49th CTA (GB10 A/B proved 49 <= 192 slots is
     //    already 1.00 wave at 12.1 us vs 14.6 us when serialized onto CTA 0).
@@ -183,11 +175,6 @@ fn item_d_wave_quantisation_smem_limit_and_unspilled_kernels() {
     assert!(
         r18.contains("if (blk == 16 + sh_blocks)"),
         "v18 router+shared_gate_up keeps parallel 49-CTA shared-gate block (12.1 us on GB10)"
-    );
-    let r30 = extract_kernel_body(&v30, "fused_router_and_shared_gate_up_b16_v30_sm120");
-    assert!(
-        r30.contains("if (blk == 16 + sh_blocks)"),
-        "v30 router+shared_gate_up keeps parallel 49-CTA shared-gate block"
     );
 
     // 2. GDN prefill v28 supports 96-CTA (32, 3, 1) exact wave on 48-SM GB10.
@@ -539,19 +526,6 @@ fn item_h_fused_chain_and_fp8_m16n8k32_gqa8_prefill_fa() {
     )
     .expect("read gpu_engine.rs");
 
-    // 1. Grid(1, B) HC Inject + Grouped GemmaRMSNorm.
-    assert!(
-        v34.contains("void fused_hc_inject_norm_grid1b_v34_sm120("),
-        "V34 must implement Grid(1,B) fused HC Inject + Grouped GemmaRMSNorm"
-    );
-
-    // 2. TC HC Up + Mix + Direct HW NVFP4 Quantization (eliminating standalone quant launch).
-    let up_q = extract_kernel_body(&v34, "fused_hc_up_mix_quant_nvfp4_v34_sm120");
-    assert!(
-        up_q.contains("encode_e2m1x2_hw_sm120(") && up_q.contains("mma_m16n8k16"),
-        "fused_hc_up_mix_quant_nvfp4_v34_sm120 must fuse TC up+mix with HW E2M1 quantization"
-    );
-
     // 3. Fused 3-way QKV W4A4 projection (concatenated Q/K/V reading quantized X once).
     let qkv3 = extract_kernel_body(&v34, "fused_qkv_3way_w4a4_tc_v34_sm120");
     assert!(
@@ -567,13 +541,11 @@ fn item_h_fused_chain_and_fp8_m16n8k32_gqa8_prefill_fa() {
         "V34 prefill FlashAttention must use native FP8 m16n8k32 TC + vectorized uint4 K/V loads with GQA-8 sharing"
     );
 
-    // 5. Engine wires V34 FP8 m16n8k32 GQA-8 prefill FA and fused HC/QKV kernels.
+    // 5. Engine wires V34 FP8 m16n8k32 GQA-8 prefill FA and fused QKV kernels.
     assert!(
-        engine.contains("V34_HC_INJECT_NORM_GRID1B")
-            && engine.contains("V34_HC_UP_MIX_QUANT_NVFP4")
-            && engine.contains("V34_FUSED_QKV_3WAY_W4A4")
+        engine.contains("V34_FUSED_QKV_3WAY_W4A4")
             && engine.contains("V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL"),
-        "gpu_engine.rs must register and wire all V34 Item H fused kernels"
+        "gpu_engine.rs must register and wire V34 Item H fused kernels"
     );
 }
 
@@ -598,9 +570,8 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
         "gdn_replay_all30_multi_slot_v25_sm120 must support 32B full-sector coalesced loads (gridDim.y == 8)"
     );
     assert!(
-        v34.contains("void gdn_verify_deferred_replay_v34_sm120(")
-            && v34.contains("void gdn_conv1d_norm_gate_v34_sm120("),
-        "V34 must provide deferred-replay GDN verify and fused Conv1D/Norm+Gate kernels"
+        v34.contains("void gdn_verify_deferred_replay_v34_sm120("),
+        "V34 must provide deferred-replay GDN verify kernel"
     );
 
     // 2. Negative cid < 0 guarded in both selector walks.
@@ -686,7 +657,6 @@ fn item_masked_lmhead_penalties_edge_cases_and_comments() {
     let v25_ver = kernel_file("qwen4_sm120_pro6000_verify.cuh");
     let v31 = kernel_file("qwen4_sm120_v31.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
-    let v34 = kernel_file("qwen4_sm120_v34.cuh");
     let engine = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../qwen4-server/src/gpu_engine.rs"),
@@ -706,22 +676,6 @@ fn item_masked_lmhead_penalties_edge_cases_and_comments() {
     assert!(
         !lm_body.contains("self.wave3c.v30.lmhead && vocab_mask.is_none()"),
         "gpu_engine.rs must enable v33_lmhead_v_blocks (96/48) and 64-row slab for masked V31 LM-head too"
-    );
-
-    // 2. V34 GPU sparse penalties/bias + 4-CTA Blackwell cluster DSMEM full-vocab sampler.
-    assert!(
-        v34.contains("void apply_sparse_penalties_bias_v34_sm120("),
-        "V34 must implement sparse GPU penalty/bias kernel"
-    );
-    assert!(
-        v34.contains("__cluster_dims__(4, 1, 1)")
-            && v34.contains("void dsmem_cluster_vocab_sample_v34_sm120("),
-        "V34 must implement 4-CTA Blackwell cluster DSMEM full-vocab sampler"
-    );
-    assert!(
-        engine.contains("V34_APPLY_SPARSE_PENALTIES_BIAS")
-            && engine.contains("V34_DSMEM_CLUSTER_VOCAB_SAMPLE"),
-        "gpu_engine.rs must register V34 sparse penalties and DSMEM cluster sampler"
     );
 
     // 3. Odd block_size support in V25/V31 sliding attention + safe odd-B check in V21.
@@ -815,8 +769,8 @@ fn v34_cuh_all_21_kernels_have_balanced_syntax_and_exact_param_counts() {
     assert_eq!(paren_depth, 0, "unbalanced parens in qwen4_sm120_v34.cuh");
     assert_eq!(if_depth, 0, "unbalanced #if/#endif in qwen4_sm120_v34.cuh");
 
-    // 2. Every V34 kernel exists with the exact parameter count registered in V34_KERNEL_ABI.
-    let expected: [(&str, usize); 21] = [
+    // 2. Every live V34 kernel (15 in V34_KERNEL_ABI + live Vision FP8 TC kernel) exists with exact parameter counts.
+    let expected: [(&str, usize); 16] = [
         ("qsa_indexer_prep_pool_mrope3d_v34_sm120", 13),
         ("full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120", 20),
         ("full_attn_paged_fp8_verify_tc_pack4_v34_sm120", 17),
@@ -826,18 +780,13 @@ fn v34_cuh_all_21_kernels_have_balanced_syntax_and_exact_param_counts() {
         ("gemm_bf16_f32_tc_sm121_v34_sm120", 6),
         ("fused_gdn_in_proj_ab_bf16_tc_v34_sm120", 9),
         ("vit_gemm_fp8_tc_v34_sm120", 8),
-        ("fused_hc_inject_norm_grid1b_v34_sm120", 9),
-        ("fused_hc_up_mix_quant_nvfp4_v34_sm120", 11),
         ("fused_qkv_3way_w4a4_tc_v34_sm120", 20),
         ("full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120", 9),
         ("gdn_verify_deferred_replay_v34_sm120", 20),
-        ("gdn_conv1d_norm_gate_v34_sm120", 7),
         ("dflash2_gemm_fp8_m16n8k32_v34_sm120", 8),
         ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 10),
         ("dflash2_gate_up_swiglu_fp8_v34_sm120", 7),
         ("dflash2_attn_sliding_1x_qkt_v34_sm120", 14),
-        ("apply_sparse_penalties_bias_v34_sm120", 12),
-        ("dsmem_cluster_vocab_sample_v34_sm120", 6),
     ];
     for (name, expected_args) in expected {
         let needle = format!("void {name}(");

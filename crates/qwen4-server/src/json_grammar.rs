@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use serde_json::Value;
 
@@ -858,7 +858,7 @@ impl JsonGrammarState {
     /// Number of grammar-state masks currently cached for this request.
     #[cfg(test)]
     fn cached_mask_count(&self) -> usize {
-        self.mask_cache.lock().len
+        self.mask_cache.read().len
     }
 
     pub fn is_in_thinking(&self) -> bool {
@@ -1053,7 +1053,52 @@ impl JsonGrammarState {
         if is_eos {
             return self.is_complete();
         }
-        !bytes.is_empty() && self.step_bytes(bytes).is_some()
+        if bytes.is_empty() {
+            return false;
+        }
+        // Zero-allocation fast path for the common single-branch JSON states (free string,
+        // enum/key string, literal) so `build_token_mask` avoids cloning `Vec<Vec<Frame>>` per
+        // byte across thousands of candidate tokens.
+        if self.branches.len() == 1 {
+            match self.branches[0].last() {
+                Some(Frame::String {
+                    escaped: false,
+                    unicode_left: 0,
+                    high_surrogate: None,
+                    allowed: None,
+                    ..
+                }) => {
+                    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                        return true;
+                    }
+                }
+                Some(Frame::String {
+                    escaped: false,
+                    unicode_left: 0,
+                    high_surrogate: None,
+                    allowed: Some(allowed),
+                    buf,
+                    ..
+                }) => {
+                    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                        return allowed.iter().any(|cand| {
+                            let cb = cand.as_bytes();
+                            cb.len() >= buf.len() + bytes.len()
+                                && cb.starts_with(buf.as_slice())
+                                && cb[buf.len()..].starts_with(bytes)
+                        });
+                    }
+                }
+                Some(Frame::Literal { expected, pos }) => {
+                    let rem = &expected[*pos..];
+                    if bytes.len() < rem.len() {
+                        return rem.starts_with(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.step_bytes(bytes).is_some()
     }
 
     /// Packed 32-bit allowed-token bitmask over `vocab`. A state seen before within this request
@@ -1798,21 +1843,25 @@ impl JsonGrammarState {
 /// state that produced it (every branch's full frame stack plus the trailing-whitespace count),
 /// and a lookup compares that state exactly, so two states sharing a 64-bit hash can never share
 /// a mask. Bounded to [`MAX_CACHED_MASKS`] entries; the least recently used entry is evicted.
+/// Uses an `RwLock` + atomic LRU clock so concurrent worker threads on identical schemas never
+/// serialize on cache hits.
 #[derive(Default)]
-pub struct MaskCache(Mutex<MaskCacheEntries>);
+pub struct MaskCache {
+    entries: std::sync::RwLock<MaskCacheEntries>,
+    clock: std::sync::atomic::AtomicU64,
+}
 
 #[derive(Default)]
 struct MaskCacheEntries {
     by_hash: HashMap<u64, Vec<CachedMask>>,
     len: usize,
-    clock: u64,
 }
 
 struct CachedMask {
     trailing_ws_bytes: usize,
     branches: Vec<Vec<Frame>>,
     mask: Arc<[u32]>,
-    last_used: u64,
+    last_used: std::sync::atomic::AtomicU64,
 }
 
 /// A clone is a different vocabulary instance, so it starts with an empty cache.
@@ -1824,14 +1873,21 @@ impl Clone for MaskCache {
 
 impl std::fmt::Debug for MaskCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MaskCache").field("len", &self.lock().len).finish()
+        f.debug_struct("MaskCache").field("len", &self.read().len).finish()
     }
 }
 
 impl MaskCache {
-    /// Every entry is complete between operations, so a panic elsewhere cannot leave it torn.
-    fn lock(&self) -> std::sync::MutexGuard<'_, MaskCacheEntries> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, MaskCacheEntries> {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, MaskCacheEntries> {
+        self.entries.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn next_clock(&self) -> u64 {
+        self.clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
 
     /// Returns the cached mask for this exact state, or computes it outside the lock and keeps it.
@@ -1842,25 +1898,27 @@ impl MaskCache {
         compute: impl FnOnce() -> Vec<u32>,
     ) -> Arc<[u32]> {
         let hash = state_hash(trailing_ws_bytes, branches);
-        if let Some(mask) = self.lock().touch(hash, trailing_ws_bytes, branches) {
-            return mask;
+        {
+            let guard = self.read();
+            if let Some(mask) = guard.touch_shared(hash, trailing_ws_bytes, branches, &self.clock) {
+                return mask;
+            }
         }
         let mask: Arc<[u32]> = compute().into();
-        let mut entries = self.lock();
+        let mut entries = self.write();
         // Another thread may have built the same state meanwhile; keep the first copy.
-        if let Some(existing) = entries.touch(hash, trailing_ws_bytes, branches) {
+        if let Some(existing) = entries.touch_shared(hash, trailing_ws_bytes, branches, &self.clock) {
             return existing;
         }
         if entries.len == MAX_CACHED_MASKS {
             entries.evict_least_recently_used();
         }
-        entries.clock += 1;
-        let last_used = entries.clock;
+        let last_used = self.next_clock();
         entries.by_hash.entry(hash).or_default().push(CachedMask {
             trailing_ws_bytes,
             branches: branches.to_vec(),
             mask: Arc::clone(&mask),
-            last_used,
+            last_used: std::sync::atomic::AtomicU64::new(last_used),
         });
         entries.len += 1;
         mask
@@ -1868,15 +1926,20 @@ impl MaskCache {
 }
 
 impl MaskCacheEntries {
-    fn touch(&mut self, hash: u64, trailing_ws_bytes: usize, branches: &[Vec<Frame>]) -> Option<Arc<[u32]>> {
-        self.clock += 1;
-        let clock = self.clock;
+    fn touch_shared(
+        &self,
+        hash: u64,
+        trailing_ws_bytes: usize,
+        branches: &[Vec<Frame>],
+        clock: &std::sync::atomic::AtomicU64,
+    ) -> Option<Arc<[u32]>> {
         let entry = self
             .by_hash
-            .get_mut(&hash)?
-            .iter_mut()
+            .get(&hash)?
+            .iter()
             .find(|e| same_state((e.trailing_ws_bytes, &e.branches), (trailing_ws_bytes, branches)))?;
-        entry.last_used = clock;
+        let tick = clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        entry.last_used.store(tick, std::sync::atomic::Ordering::Relaxed);
         Some(Arc::clone(&entry.mask))
     }
 
@@ -1884,7 +1947,11 @@ impl MaskCacheEntries {
         let Some((hash, index)) = self
             .by_hash
             .iter()
-            .flat_map(|(&h, bucket)| bucket.iter().enumerate().map(move |(i, e)| (e.last_used, h, i)))
+            .flat_map(|(&h, bucket)| {
+                bucket.iter().enumerate().map(move |(i, e)| {
+                    (e.last_used.load(std::sync::atomic::Ordering::Relaxed), h, i)
+                })
+            })
             .min()
             .map(|(_, h, i)| (h, i))
         else {
@@ -2194,7 +2261,7 @@ pub fn build_verify_grammar_masks_parallel(
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8)
+        .min(16)
         .min(work.len());
     if workers <= 1 {
         for (row_idx, st) in work {
@@ -2202,31 +2269,146 @@ pub fn build_verify_grammar_masks_parallel(
         }
         return row_masks;
     }
-    let chunk_size = work.len().div_ceil(workers);
-    let computed: Vec<(usize, Arc<[u32]>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in work.chunks(chunk_size) {
-            let vocab_ref = Arc::clone(vocab);
-            handles.push(s.spawn(move || {
-                chunk
-                    .iter()
-                    .map(|(idx, st)| (*idx, st.build_token_mask(&vocab_ref)))
-                    .collect::<Vec<_>>()
-            }));
-        }
-        let mut out = Vec::with_capacity(work.len());
-        for h in handles {
-            let part = h
-                .join()
-                .unwrap_or_else(|p| std::panic::resume_unwind(p));
-            out.extend(part);
-        }
-        out
-    });
+    let computed = global_grammar_mask_pool().run_batch(vocab, work);
     for (row_idx, mask) in computed {
         row_masks[row_idx] = mask;
     }
     row_masks
+}
+
+/// Asynchronous handle for a verify grammar bitmask batch submitted to the persistent worker pool
+/// (zero per-step `pthread_create` overhead on Strict JSON `C=8`).
+pub struct PendingGrammarMasks {
+    rx: std::sync::mpsc::Receiver<Vec<Arc<[u32]>>>,
+}
+
+impl PendingGrammarMasks {
+    pub fn wait(self) -> Option<Vec<Arc<[u32]>>> {
+        self.rx.recv().ok()
+    }
+}
+
+/// Submits [`build_verify_grammar_masks_parallel`] onto a persistent background dispatcher thread
+/// so the GPU worker can overlap CPU mask building behind Layers 0..39 without spawning OS threads
+/// on every decode step.
+pub fn submit_verify_grammar_masks_async(
+    vocab: Arc<GrammarVocab>,
+    slot_grammars: Vec<Option<JsonGrammarState>>,
+    drafts: Vec<i32>,
+    k: usize,
+    eos_ids: [i32; 2],
+) -> PendingGrammarMasks {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = global_grammar_mask_pool().dispatch_tx.send(GrammarDispatchJob {
+        vocab,
+        slot_grammars,
+        drafts,
+        k,
+        eos_ids,
+        reply: tx,
+    });
+    PendingGrammarMasks { rx }
+}
+
+struct GrammarDispatchJob {
+    vocab: Arc<GrammarVocab>,
+    slot_grammars: Vec<Option<JsonGrammarState>>,
+    drafts: Vec<i32>,
+    k: usize,
+    eos_ids: [i32; 2],
+    reply: std::sync::mpsc::SyncSender<Vec<Arc<[u32]>>>,
+}
+
+struct GrammarWorkerTask {
+    vocab: Arc<GrammarVocab>,
+    chunk: Vec<(usize, JsonGrammarState)>,
+    reply: std::sync::mpsc::SyncSender<Vec<(usize, Arc<[u32]>)>>,
+}
+
+struct GrammarMaskThreadPool {
+    dispatch_tx: std::sync::mpsc::Sender<GrammarDispatchJob>,
+    worker_txs: Vec<std::sync::mpsc::Sender<GrammarWorkerTask>>,
+}
+
+impl GrammarMaskThreadPool {
+    fn new() -> Self {
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 16);
+        let mut worker_txs = Vec::with_capacity(num_workers);
+        for idx in 0..num_workers {
+            let (tx, rx) = std::sync::mpsc::channel::<GrammarWorkerTask>();
+            let _ = std::thread::Builder::new()
+                .name(format!("qwen4-grammar-{idx}"))
+                .spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let out: Vec<(usize, Arc<[u32]>)> = task
+                            .chunk
+                            .into_iter()
+                            .map(|(row_idx, st)| (row_idx, st.build_token_mask(&task.vocab)))
+                            .collect();
+                        let _ = task.reply.send(out);
+                    }
+                });
+            worker_txs.push(tx);
+        }
+        let (dispatch_tx, dispatch_rx) = std::sync::mpsc::channel::<GrammarDispatchJob>();
+        let _ = std::thread::Builder::new()
+            .name("qwen4-grammar-dispatch".to_string())
+            .spawn(move || {
+                while let Ok(job) = dispatch_rx.recv() {
+                    let masks = build_verify_grammar_masks_parallel(
+                        &job.vocab,
+                        &job.slot_grammars,
+                        &job.drafts,
+                        job.k,
+                        &job.eos_ids,
+                    );
+                    let _ = job.reply.send(masks);
+                }
+            });
+        Self {
+            dispatch_tx,
+            worker_txs,
+        }
+    }
+
+    fn run_batch(
+        &self,
+        vocab: &Arc<GrammarVocab>,
+        work: Vec<(usize, JsonGrammarState)>,
+    ) -> Vec<(usize, Arc<[u32]>)> {
+        let n_workers = self.worker_txs.len().min(work.len()).max(1);
+        let chunk_size = work.len().div_ceil(n_workers);
+        let mut iter = work.into_iter();
+        let mut receivers = Vec::with_capacity(n_workers);
+        for tx in self.worker_txs.iter().take(n_workers) {
+            let chunk: Vec<(usize, JsonGrammarState)> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            let _ = tx.send(GrammarWorkerTask {
+                vocab: Arc::clone(vocab),
+                chunk,
+                reply,
+            });
+            receivers.push(rx);
+        }
+        let mut out = Vec::new();
+        for rx in receivers {
+            if let Ok(part) = rx.recv() {
+                out.extend(part);
+            }
+        }
+        out
+    }
+}
+
+fn global_grammar_mask_pool() -> &'static GrammarMaskThreadPool {
+    static POOL: std::sync::OnceLock<GrammarMaskThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(GrammarMaskThreadPool::new)
 }
 
 #[derive(Debug, Default)]

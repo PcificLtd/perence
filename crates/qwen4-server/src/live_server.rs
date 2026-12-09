@@ -218,6 +218,8 @@ mod protocol {
         /// Slot cap set by `QWEN4_MAX_CONCURRENT_SLOTS` / `--max-concurrent-slots`; `None` lets
         /// the engine size the pool from total VRAM (16 below 48 GiB, else 64).
         pub max_concurrent_slots_override: Option<usize>,
+        /// Power and thermal scheduling mode (`--power-mode full|auto|eco`, env `QWEN4_POWER_MODE`).
+        pub power_mode: crate::adaptive_ecu::PowerMode,
     }
 
     impl Default for ServerCli {
@@ -251,6 +253,7 @@ mod protocol {
                 bake_states: Vec::new(),
                 max_concurrent_slots: MAX_CONCURRENT_SLOTS,
                 max_concurrent_slots_override: None,
+                power_mode: crate::adaptive_ecu::PowerMode::default(),
             }
         }
     }
@@ -306,7 +309,7 @@ mod protocol {
            --state-dir <PATH>                  Directory of pre-baked .q4state snapshots (env: STATE_DIR)\n\
            --dflash2-dir <PATH>                DFlash2 drafter checkpoint dir (config.json + model.safetensors, env: DFLASH2_DIR)\n\
            --no-cuda-graphs                    Disable CUDA Graph capture/replay during decode\n\
-           --max-prefill-chunk <N>             Override prefill chunk size (default: 1024 on 5090, 256 on GB10)\n\
+           --max-prefill-chunk <N>             Override prefill chunk size (env: QWEN4_MAX_PREFILL_CHUNK; default: 2048 on GB10/5090/PRO 6000)\n\
            --swizzle-nvfp4-scales              Store 128x4 swizzled scales in .q4bin for cuBLASLt FP4 prefill (env: SWIZZLE_NVFP4_SCALES)\n\
            --no-swizzle-nvfp4-scales           Disable 128x4 swizzled scales (overrides SWIZZLE_NVFP4_SCALES)\n\
            --no-json-lookahead                 Disable lossless JSON Schema lookahead during MTP decode\n\
@@ -322,6 +325,7 @@ mod protocol {
            --max-seq-len <N>                   Max KV cache sequence length (env: MAX_SEQ_LEN; default: 131072 on >= 48 GiB VRAM, else 65536)\n\
            --max-image-pixels <N>              Max pixels per image (default: 1048576)\n\
            --max-concurrent-slots <N>          Concurrent request slots, clamped 1..=64 (env: QWEN4_MAX_CONCURRENT_SLOTS; default: 64 on >= 48 GiB VRAM, 32 on >= 28 GiB, else 16)\n\
+           --power-mode <full|auto|eco>        Power/thermal scheduling profile (env: QWEN4_POWER_MODE; default: auto)\n\
            -h, --help                          Show this help message"
     }
 
@@ -394,6 +398,11 @@ mod protocol {
         if let Some(v) = env("QWEN4_MAX_CONCURRENT_SLOTS").filter(|s| !s.trim().is_empty()) {
             cfg.max_concurrent_slots = parse_slots("QWEN4_MAX_CONCURRENT_SLOTS env var", &v)?;
             cfg.max_concurrent_slots_override = Some(cfg.max_concurrent_slots);
+        }
+        if let Some(v) = env("QWEN4_POWER_MODE").filter(|s| !s.trim().is_empty()) {
+            cfg.power_mode = crate::adaptive_ecu::PowerMode::parse_str(&v).ok_or_else(|| {
+                format!("invalid QWEN4_POWER_MODE env var: {v:?} (expected full, auto, or eco)")
+            })?;
         }
         if let Some(v) = env("MAX_SEQ_LEN").filter(|s| !s.trim().is_empty()) {
             cfg.max_seq_len = v
@@ -474,6 +483,15 @@ mod protocol {
                 }
                 "--precision" => {
                     cfg.precision = next_val(&mut i, "--precision")?;
+                }
+                "--power-mode" => {
+                    let raw = next_val(&mut i, "--power-mode")?;
+                    cfg.power_mode =
+                        crate::adaptive_ecu::PowerMode::parse_str(&raw).ok_or_else(|| {
+                            format!(
+                                "invalid --power-mode value: {raw:?} (expected full, auto, or eco)"
+                            )
+                        })?;
                 }
                 "--load-mode" => {
                     let raw = next_val(&mut i, "--load-mode")?;
@@ -3324,6 +3342,7 @@ mod server_impl {
             swizzle_nvfp4_scales: cli.swizzle_nvfp4_scales,
             dflash2_dir: cli.dflash2_dir.clone(),
             max_seq_len_auto: cli.max_seq_len_auto,
+            power_mode: cli.power_mode,
         };
 
         // Offline tool-state bake mode: bake every `--bake-state` spec and exit cleanly with code 0.
@@ -3617,7 +3636,13 @@ mod server_impl {
                     plan.slots
                 }
                 Ok(None) => {
-                    info!("continuous batching pool unavailable; running single-stream mode");
+                    let reason = engine.concurrent_decode_unavailable_reason().unwrap_or_else(
+                        || "insufficient free VRAM for >= 2 concurrent slots".to_string(),
+                    );
+                    warn!(
+                        reason = %reason,
+                        "continuous batching pool unavailable; running single-stream mode"
+                    );
                     1
                 }
                 Err(err) => {
@@ -3707,6 +3732,7 @@ mod server_impl {
                     }
                     warmup_step = warmup_step.saturating_add(1);
                 } else {
+                    engine.set_workload_regime(crate::adaptive_ecu::WorkloadRegime::Idle);
                     let next_incoming = {
                         let mut q = worker_queue.borrow_mut();
                         q.0.blocking_recv()
@@ -3743,7 +3769,8 @@ mod server_impl {
                     };
                     drain_initial(&mut initial, &mut next_job_id);
                     // Micro-coalesce concurrent structured JSON schema arrivals (up to 2 ms) so
-                    // C=8 JSON bursts batch all 8 prompts in one pass instead of a 1+7 split.
+                    // C=8 JSON bursts batch all 8 prompts in one pass instead of a 1+7 split, or
+                    // apply Eco mode's bounded admission coalesce window to amortize fixed weight reads.
                     if initial.len() == 1 && initial[0].input.json_schema.is_some() {
                         for _ in 0..8 {
                             std::thread::sleep(Duration::from_micros(250));
@@ -3753,6 +3780,12 @@ mod server_impl {
                                 drain_initial(&mut initial, &mut next_job_id);
                                 break;
                             }
+                        }
+                    } else if initial.len() == 1 {
+                        let eco_wait = engine.power_policy().eco_coalesce_window();
+                        if !eco_wait.is_zero() {
+                            std::thread::sleep(eco_wait);
+                            drain_initial(&mut initial, &mut next_job_id);
                         }
                     }
                     engine.run_concurrent_batch_with_control(
@@ -4169,6 +4202,35 @@ mod server_impl {
                 let ecu = state.ecu_telemetry.snapshot_json();
                 let body = serde_json::to_string(&ecu).expect("serialize ecu telemetry");
                 write_json_response(&mut stream, 200, "OK", &body).await?;
+            }
+            ("GET", "/debug/kernel-coverage") => {
+                if readiness.get_ready().await.is_none() {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let cov = crate::gpu_engine::kernel_coverage_snapshot_json();
+                let body = serde_json::to_string(&cov).expect("serialize kernel coverage");
+                write_json_response(&mut stream, 200, "OK", &body).await?;
+            }
+            ("POST", "/debug/kernel-coverage/reset") => {
+                if readiness.get_ready().await.is_none() {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                qwen4_kernels::global_kernel_coverage().reset_counts();
+                write_json_response(&mut stream, 200, "OK", "{\"reset\":true}").await?;
             }
             ("GET", "/debug/traces/recent") => {
                 let Some(state) = readiness.get_ready().await else {
@@ -6772,6 +6834,43 @@ mod tests {
             cfg.bake_states[0].out_path,
             PathBuf::from("/tmp/states/planner_v2.0.0.q4state")
         );
+    }
+
+    #[test]
+    fn cli_parses_power_mode_flag_and_env_with_full_auto_eco() {
+        use crate::adaptive_ecu::PowerMode;
+        use std::collections::HashMap;
+
+        assert!(usage().contains("--power-mode"));
+        let empty_env = |_: &str| None;
+        let def = super::protocol::parse_cli_with_env(&[], empty_env)
+            .expect("default parse")
+            .expect("not help");
+        assert_eq!(def.power_mode, PowerMode::Auto);
+
+        let env_eco: HashMap<&str, &str> = HashMap::from([("QWEN4_POWER_MODE", "eco")]);
+        let from_env =
+            super::protocol::parse_cli_with_env(&[], |k| env_eco.get(k).map(|v| (*v).to_string()))
+                .expect("env eco")
+                .expect("not help");
+        assert_eq!(from_env.power_mode, PowerMode::Eco);
+
+        let cli_full: Vec<String> = ["--power-mode", "full"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let override_full = super::protocol::parse_cli_with_env(&cli_full, |k| {
+            env_eco.get(k).map(|v| (*v).to_string())
+        })
+        .expect("cli full overrides env eco")
+        .expect("not help");
+        assert_eq!(override_full.power_mode, PowerMode::Full);
+
+        let cli_bad: Vec<String> = ["--power-mode", "turbo"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(super::protocol::parse_cli_with_env(&cli_bad, empty_env).is_err());
     }
 
     #[test]
@@ -9878,6 +9977,23 @@ mod tests {
         assert_eq!(
             clamp_default_thinking_budget_for_structured_output(explicit, 256, false, true, true),
             explicit
+        );
+    }
+
+    #[test]
+    fn cli_usage_reports_current_blackwell_prefill_chunk_default() {
+        let help = super::protocol::usage();
+        let line = help
+            .lines()
+            .find(|l| l.contains("--max-prefill-chunk"))
+            .expect("--max-prefill-chunk line in CLI usage");
+        assert!(
+            line.contains("2048"),
+            "CLI --help for --max-prefill-chunk must document the 2048 Blackwell default, got: {line}"
+        );
+        assert!(
+            !line.contains("256 on GB10"),
+            "CLI --help must not retain stale '256 on GB10' default, got: {line}"
         );
     }
 }

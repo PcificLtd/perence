@@ -16,6 +16,293 @@ use crate::fused_ops::{
 };
 use crate::ptx_kernels::PdlConfig;
 use crate::Result;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Maximum distinct CUDA kernel symbols tracked lock-free in [`KernelCoverageTable`].
+pub const MAX_TRACKED_KERNELS: usize = 512;
+
+/// One row in the runtime kernel launch coverage table (`GET /debug/kernel-coverage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelCoverageEntry {
+    pub name: String,
+    pub launches: u64,
+    pub min_grid_ctas: u64,
+    pub max_grid_ctas: u64,
+}
+
+/// Snapshot of runtime performance-invariant and resource-hygiene counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuntimeHealthSnapshot {
+    pub graphed_decode_steps: u64,
+    pub eager_decode_steps: u64,
+    pub cu_ctx_set_limit_calls: u64,
+    pub cu_ctx_set_limit_during_dual_stream: u64,
+    pub l2_persist_bytes_during_prefill_b64: u64,
+    pub l2_persist_bytes_during_c1_decode: u64,
+    pub l2_persist_releases: u64,
+    pub l2_persist_restores: u64,
+    pub active_kv_pages: u64,
+    pub active_ssm_slots: u64,
+    pub pending_deletion_queue_len: u64,
+    pub zdr_unscrubbed_exits: u64,
+}
+
+struct CoverageSlot {
+    name: OnceLock<String>,
+    launches: AtomicU64,
+    min_grid_ctas: AtomicU64,
+    max_grid_ctas: AtomicU64,
+}
+
+impl CoverageSlot {
+    fn new() -> Self {
+        Self {
+            name: OnceLock::new(),
+            launches: AtomicU64::new(0),
+            min_grid_ctas: AtomicU64::new(u64::MAX),
+            max_grid_ctas: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Lock-free, zero-GPU-sync runtime kernel launch coverage and driver health counter table.
+///
+/// Symbols are registered once at module load (`PtxModule::get_function`) into fixed atomic slots;
+/// every launch (`CudaFunction::launch`, `launch_ex`, and `CapturedGraph::launch_on`) executes
+/// only relaxed atomic updates with zero mutexes, allocations, or CUDA synchronization.
+pub struct KernelCoverageTable {
+    slots: Box<[CoverageSlot]>,
+    next_slot: AtomicUsize,
+    name_to_slot: Mutex<HashMap<String, usize>>,
+    graphed_decode_steps: AtomicU64,
+    eager_decode_steps: AtomicU64,
+    cu_ctx_set_limit_calls: AtomicU64,
+    cu_ctx_set_limit_during_dual_stream: AtomicU64,
+    dual_stream_active: AtomicBool,
+    l2_persist_bytes_during_prefill_b64: AtomicU64,
+    l2_persist_bytes_during_c1_decode: AtomicU64,
+    l2_persist_releases: AtomicU64,
+    l2_persist_restores: AtomicU64,
+    active_kv_pages: AtomicU64,
+    active_ssm_slots: AtomicU64,
+    pending_deletion_queue_len: AtomicU64,
+    zdr_unscrubbed_exits: AtomicU64,
+}
+
+impl Default for KernelCoverageTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelCoverageTable {
+    pub fn new() -> Self {
+        let slots: Vec<CoverageSlot> = (0..MAX_TRACKED_KERNELS)
+            .map(|_| CoverageSlot::new())
+            .collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            next_slot: AtomicUsize::new(0),
+            name_to_slot: Mutex::new(HashMap::new()),
+            graphed_decode_steps: AtomicU64::new(0),
+            eager_decode_steps: AtomicU64::new(0),
+            cu_ctx_set_limit_calls: AtomicU64::new(0),
+            cu_ctx_set_limit_during_dual_stream: AtomicU64::new(0),
+            dual_stream_active: AtomicBool::new(false),
+            l2_persist_bytes_during_prefill_b64: AtomicU64::new(0),
+            l2_persist_bytes_during_c1_decode: AtomicU64::new(0),
+            l2_persist_releases: AtomicU64::new(0),
+            l2_persist_restores: AtomicU64::new(0),
+            active_kv_pages: AtomicU64::new(0),
+            active_ssm_slots: AtomicU64::new(0),
+            pending_deletion_queue_len: AtomicU64::new(0),
+            zdr_unscrubbed_exits: AtomicU64::new(0),
+        }
+    }
+
+    /// Registers `name` once at module load and returns its fixed slot index (or `usize::MAX` if
+    /// the fixed table is full).
+    pub fn register(&self, name: &str) -> usize {
+        let mut map = self
+            .name_to_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&idx) = map.get(name) {
+            return idx;
+        }
+        let idx = self.next_slot.load(Ordering::Relaxed);
+        if idx >= self.slots.len() {
+            return usize::MAX;
+        }
+        let _ = self.slots[idx].name.set(name.to_string());
+        self.next_slot.store(idx + 1, Ordering::Release);
+        map.insert(name.to_string(), idx);
+        idx
+    }
+
+    /// Lock-free single kernel launch recording.
+    #[inline]
+    pub fn record_launch(&self, slot: usize, grid_ctas: u64) {
+        self.record_launch_n(slot, grid_ctas, 1);
+    }
+
+    /// Lock-free batched kernel launch recording (used by `CapturedGraph::launch_on`).
+    #[inline]
+    pub fn record_launch_n(&self, slot: usize, grid_ctas: u64, count: u64) {
+        if count == 0 || slot >= self.slots.len() {
+            return;
+        }
+        let s = &self.slots[slot];
+        s.launches.fetch_add(count, Ordering::Relaxed);
+        s.min_grid_ctas.fetch_min(grid_ctas, Ordering::Relaxed);
+        s.max_grid_ctas.fetch_max(grid_ctas, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_decode_step(&self, graphed: bool) {
+        if graphed {
+            self.graphed_decode_steps.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.eager_decode_steps.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn set_dual_stream_active(&self, active: bool) {
+        self.dual_stream_active.store(active, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_cu_ctx_set_limit(&self) {
+        self.cu_ctx_set_limit_calls.fetch_add(1, Ordering::Relaxed);
+        if self.dual_stream_active.load(Ordering::Relaxed) {
+            self.cu_ctx_set_limit_during_dual_stream
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn record_l2_persist_prefill_b64(&self, bytes: u64) {
+        self.l2_persist_bytes_during_prefill_b64
+            .fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_l2_persist_c1_decode(&self, bytes: u64) {
+        self.l2_persist_bytes_during_c1_decode
+            .fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_l2_persist_release(&self) {
+        self.l2_persist_releases.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_l2_persist_restore(&self) {
+        self.l2_persist_restores.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_idle_hygiene(
+        &self,
+        active_kv_pages: u64,
+        active_ssm_slots: u64,
+        pending_deletion_queue_len: u64,
+    ) {
+        self.active_kv_pages.store(active_kv_pages, Ordering::Relaxed);
+        self.active_ssm_slots
+            .store(active_ssm_slots, Ordering::Relaxed);
+        self.pending_deletion_queue_len
+            .store(pending_deletion_queue_len, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_zdr_unscrubbed_exit(&self) {
+        self.zdr_unscrubbed_exits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Resets launch counts and health counters while preserving all registered symbol slots so
+    /// zero-hit kernels remain visible across per-phase measurements.
+    pub fn reset_counts(&self) {
+        let len = self.next_slot.load(Ordering::Acquire).min(self.slots.len());
+        for s in &self.slots[..len] {
+            s.launches.store(0, Ordering::Relaxed);
+            s.min_grid_ctas.store(u64::MAX, Ordering::Relaxed);
+            s.max_grid_ctas.store(0, Ordering::Relaxed);
+        }
+        self.graphed_decode_steps.store(0, Ordering::Relaxed);
+        self.eager_decode_steps.store(0, Ordering::Relaxed);
+        self.cu_ctx_set_limit_calls.store(0, Ordering::Relaxed);
+        self.cu_ctx_set_limit_during_dual_stream
+            .store(0, Ordering::Relaxed);
+        self.l2_persist_bytes_during_prefill_b64
+            .store(0, Ordering::Relaxed);
+        self.l2_persist_bytes_during_c1_decode
+            .store(0, Ordering::Relaxed);
+        self.l2_persist_releases.store(0, Ordering::Relaxed);
+        self.l2_persist_restores.store(0, Ordering::Relaxed);
+        self.zdr_unscrubbed_exits.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns a lock-free snapshot of all registered kernels sorted by `launches` descending,
+    /// then `name` ascending.
+    pub fn snapshot(&self) -> Vec<KernelCoverageEntry> {
+        let len = self.next_slot.load(Ordering::Acquire).min(self.slots.len());
+        let mut out = Vec::with_capacity(len);
+        for s in &self.slots[..len] {
+            let Some(name) = s.name.get() else {
+                continue;
+            };
+            let launches = s.launches.load(Ordering::Relaxed);
+            let min_raw = s.min_grid_ctas.load(Ordering::Relaxed);
+            let max_grid_ctas = s.max_grid_ctas.load(Ordering::Relaxed);
+            out.push(KernelCoverageEntry {
+                name: name.clone(),
+                launches,
+                min_grid_ctas: if launches == 0 || min_raw == u64::MAX {
+                    0
+                } else {
+                    min_raw
+                },
+                max_grid_ctas,
+            });
+        }
+        out.sort_by(|a, b| b.launches.cmp(&a.launches).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
+
+    pub fn health_snapshot(&self) -> RuntimeHealthSnapshot {
+        RuntimeHealthSnapshot {
+            graphed_decode_steps: self.graphed_decode_steps.load(Ordering::Relaxed),
+            eager_decode_steps: self.eager_decode_steps.load(Ordering::Relaxed),
+            cu_ctx_set_limit_calls: self.cu_ctx_set_limit_calls.load(Ordering::Relaxed),
+            cu_ctx_set_limit_during_dual_stream: self
+                .cu_ctx_set_limit_during_dual_stream
+                .load(Ordering::Relaxed),
+            l2_persist_bytes_during_prefill_b64: self
+                .l2_persist_bytes_during_prefill_b64
+                .load(Ordering::Relaxed),
+            l2_persist_bytes_during_c1_decode: self
+                .l2_persist_bytes_during_c1_decode
+                .load(Ordering::Relaxed),
+            l2_persist_releases: self.l2_persist_releases.load(Ordering::Relaxed),
+            l2_persist_restores: self.l2_persist_restores.load(Ordering::Relaxed),
+            active_kv_pages: self.active_kv_pages.load(Ordering::Relaxed),
+            active_ssm_slots: self.active_ssm_slots.load(Ordering::Relaxed),
+            pending_deletion_queue_len: self.pending_deletion_queue_len.load(Ordering::Relaxed),
+            zdr_unscrubbed_exits: self.zdr_unscrubbed_exits.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Process-wide lock-free kernel launch coverage & runtime health table.
+pub fn global_kernel_coverage() -> &'static KernelCoverageTable {
+    static TABLE: OnceLock<KernelCoverageTable> = OnceLock::new();
+    TABLE.get_or_init(KernelCoverageTable::new)
+}
 
 /// CUDA 12.4+/13.0 Driver API launch attribute ID enabling Programmatic Dependent Launch (PDL)
 /// stream overlap (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6` in `cuda.h`).
@@ -494,6 +781,42 @@ pub fn should_enable_green_context_overlap(
         && GreenContextPartitionPlan::for_sm_count(sm_count).is_some()
 }
 
+/// CUDA primary context scheduling flags (`CUctx_flags`).
+pub const CU_CTX_SCHED_SPIN: u32 = 0x01;
+pub const CU_CTX_SCHED_YIELD: u32 = 0x02;
+pub const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 0x04;
+
+/// Resolves the CUDA primary-context sync scheduling flag.
+///
+/// On integrated unified-memory SoCs (such as GB10 Spark), the GPU worker is pinned onto an
+/// isolated P-core with zero peer threads in its runqueue, so `CU_CTX_SCHED_YIELD` returns
+/// immediately in a 3.9 GHz spin loop. Defaulting to `CU_CTX_SCHED_BLOCKING_SYNC` lets the
+/// core sleep in WFI during 10-20 ms decode and 50-500 ms prefill waits (~3-5 W SoC savings).
+pub fn resolve_cuda_ctx_sched_flag(
+    integrated: bool,
+    sched_mode_env: Option<&str>,
+    legacy_yield_env: Option<&str>,
+) -> Option<u32> {
+    if let Some(mode) = sched_mode_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        return match mode.as_str() {
+            "blocking" | "block" | "blocking_sync" => Some(CU_CTX_SCHED_BLOCKING_SYNC),
+            "yield" => Some(CU_CTX_SCHED_YIELD),
+            "spin" => Some(CU_CTX_SCHED_SPIN),
+            "auto" | "default" | "none" | "0" | "off" => None,
+            _ => integrated.then_some(CU_CTX_SCHED_BLOCKING_SYNC),
+        };
+    }
+    match legacy_yield_env.map(str::trim) {
+        Some("0" | "false" | "off") => None,
+        Some("1" | "true" | "on") => Some(CU_CTX_SCHED_YIELD),
+        _ => integrated.then_some(CU_CTX_SCHED_BLOCKING_SYNC),
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
     CapturedGraph, CuTileKernelSpec, CudaBackend, CudaEvent, CudaFunction, CudaGreenContextPair,
@@ -543,7 +866,6 @@ mod cuda_impl {
     const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 0x01;
     const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
     const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
-    const CU_CTX_SCHED_YIELD: c_uint = 0x02;
     const CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_uint = 1;
     const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: c_uint = 0x06;
 
@@ -770,7 +1092,9 @@ mod cuda_impl {
     type FnCuEventDestroy = unsafe extern "C" fn(CuEvent) -> CuResult;
     type FnCuEventRecord = unsafe extern "C" fn(CuEvent, CuStream) -> CuResult;
     type FnCuEventSynchronize = unsafe extern "C" fn(CuEvent) -> CuResult;
+    type FnCuEventQuery = unsafe extern "C" fn(CuEvent) -> CuResult;
     type FnCuStreamWaitEvent = unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult;
+    const CUDA_ERROR_NOT_READY: CuResult = 600;
     type FnCuMemAllocManaged =
         unsafe extern "C" fn(*mut CuDevicePtr, usize, c_uint) -> CuResult;
     type FnCuMemHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
@@ -897,6 +1221,7 @@ mod cuda_impl {
         cu_event_destroy: FnCuEventDestroy,
         cu_event_record: FnCuEventRecord,
         cu_event_synchronize: FnCuEventSynchronize,
+        cu_event_query: Option<FnCuEventQuery>,
         cu_stream_wait_event: FnCuStreamWaitEvent,
         cu_mem_alloc_managed: FnCuMemAllocManaged,
         cu_mem_host_alloc: FnCuMemHostAlloc,
@@ -1002,6 +1327,7 @@ mod cuda_impl {
                         .or_else(|_| load_symbol(lib, "cuEventDestroy"))?,
                     cu_event_record: load_symbol(lib, "cuEventRecord")?,
                     cu_event_synchronize: load_symbol(lib, "cuEventSynchronize")?,
+                    cu_event_query: load_symbol(lib, "cuEventQuery").ok(),
                     cu_stream_wait_event: load_symbol(lib, "cuStreamWaitEvent")?,
                     cu_mem_alloc_managed: load_symbol(lib, "cuMemAllocManaged")?,
                     cu_mem_host_alloc: load_symbol(lib, "cuMemHostAlloc")?,
@@ -2126,6 +2452,29 @@ mod cuda_impl {
             })
         }
 
+        /// Non-blocking check (`cuEventQuery`) returning `true` when all work recorded before this
+        /// event has completed, or `false` while work is still executing on the GPU.
+        pub fn is_ready(&self) -> Result<bool> {
+            let Some(query) = self.driver.cu_event_query else {
+                self.synchronize()?;
+                return Ok(true);
+            };
+            // SAFETY: `self.context` is a valid retained primary context.
+            check_cu("cuCtxSetCurrent", unsafe {
+                (self.driver.cu_ctx_set_current)(self.context)
+            })?;
+            // SAFETY: `self.event` is a valid CUDA event owned by `self`.
+            let rc = unsafe { query(self.event) };
+            if rc == CUDA_SUCCESS {
+                Ok(true)
+            } else if rc == CUDA_ERROR_NOT_READY {
+                Ok(false)
+            } else {
+                check_cu("cuEventQuery", rc)?;
+                Ok(true)
+            }
+        }
+
         /// Enqueue a GPU-side dependency making a raw `CUstream` wait until this event is signaled.
         ///
         /// # Safety
@@ -2155,11 +2504,48 @@ mod cuda_impl {
         }
     }
 
+    thread_local! {
+        static GRAPH_CAPTURE_LAUNCHES: std::cell::RefCell<Option<Vec<(usize, u64)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[inline]
+    fn record_cuda_function_launch(slot: usize, grid_dim: (u32, u32, u32)) {
+        let ctas = u64::from(grid_dim.0)
+            .saturating_mul(u64::from(grid_dim.1))
+            .saturating_mul(u64::from(grid_dim.2));
+        let captured = GRAPH_CAPTURE_LAUNCHES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if let Some(buf) = guard.as_mut() {
+                buf.push((slot, ctas));
+                true
+            } else {
+                false
+            }
+        });
+        if !captured {
+            super::global_kernel_coverage().record_launch(slot, ctas);
+        }
+    }
+
+    fn collapse_captured_launches(raw: Vec<(usize, u64)>) -> Vec<(usize, u64, u64)> {
+        let mut counts: std::collections::HashMap<(usize, u64), u64> =
+            std::collections::HashMap::new();
+        for (slot, ctas) in raw {
+            *counts.entry((slot, ctas)).or_insert(0) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|((slot, ctas), n)| (slot, ctas, n))
+            .collect()
+    }
+
     /// Instantiated executable CUDA Graph (`CUgraphExec`) for single-call multi-layer replay.
     pub struct CapturedGraph {
         driver: Arc<CudaDriverApi>,
         context: CuContext,
         exec: CuGraphExec,
+        replay_entries: Vec<(usize, u64, u64)>,
     }
 
     // SAFETY: `CUgraphExec` is owned exclusively and launched on a synchronized CUDA stream.
@@ -2170,9 +2556,14 @@ mod cuda_impl {
         /// Replay the captured CUDA graph on `backend`'s stream with a single driver call.
         pub fn launch_on(&self, backend: &CudaBackend) -> Result<()> {
             backend.make_current()?;
-            // SAFETY: `self.exec` is a valid instantiated graph and `backend.stream` is valid.
+            let cov = super::global_kernel_coverage();
+            for &(slot, ctas, count) in &self.replay_entries {
+                cov.record_launch_n(slot, ctas, count);
+            }
+            // SAFETY: `self.exec` is a valid instantiated graph and `backend.raw_stream()` is valid.
+            let stream = backend.raw_stream();
             check_cu("cuGraphLaunch", unsafe {
-                (self.driver.cu_graph_launch)(self.exec, backend.stream)
+                (self.driver.cu_graph_launch)(self.exec, stream)
             })
         }
     }
@@ -2216,9 +2607,11 @@ mod cuda_impl {
             check_cu("cuModuleGetFunction", unsafe {
                 (self.driver.cu_module_get_function)(&mut func, self.module, c_name.as_ptr())
             })?;
+            let coverage_slot = super::global_kernel_coverage().register(entry_name);
             Ok(CudaFunction {
                 driver: Arc::clone(&self.driver),
                 func,
+                coverage_slot,
             })
         }
 
@@ -2264,6 +2657,7 @@ mod cuda_impl {
     pub struct CudaFunction {
         driver: Arc<CudaDriverApi>,
         func: CuFunction,
+        coverage_slot: usize,
     }
 
     // SAFETY: `CUfunction` handles are immutable opaque pointers owned by the CUDA context.
@@ -2285,6 +2679,7 @@ mod cuda_impl {
             stream: *mut c_void,
             kernel_params: &mut [*mut c_void],
         ) -> Result<()> {
+            record_cuda_function_launch(self.coverage_slot, grid_dim);
             // SAFETY: Caller upholds ABI match between `kernel_params` and the PTX entry signature.
             check_cu("cuLaunchKernel", unsafe {
                 (self.driver.cu_launch_kernel)(
@@ -2342,6 +2737,7 @@ mod cuda_impl {
                 attrs: ptr::from_mut(&mut attr),
                 num_attrs: 1,
             };
+            record_cuda_function_launch(self.coverage_slot, grid_dim);
             // SAFETY: `config` and `attr` live for the duration of the `cuLaunchKernelEx` call and
             // caller guarantees `kernel_params` matches the PTX entry signature.
             check_cu("cuLaunchKernelEx", unsafe {
@@ -2356,6 +2752,7 @@ mod cuda_impl {
         device: CuDevice,
         context: CuContext,
         stream: CuStream,
+        active_stream_override: std::sync::atomic::AtomicPtr<c_void>,
         cublas_lt: OnceLock<Option<CublasLtApi>>,
         ptx_rmsnorm_hc_mix: OnceLock<PtxModule>,
         ptx_ple_gate_value: OnceLock<PtxModule>,
@@ -2381,9 +2778,11 @@ mod cuda_impl {
                 (driver.cu_device_get)(&mut device, device_ordinal)
             })?;
 
-            // On integrated unified-memory SoCs (e.g. GB10 Spark), `CU_CTX_SCHED_YIELD` reduces
-            // CPU busy-spin power (~5-8 W SoC headroom) during syncs unless explicitly disabled
-            // with `QWEN4_CUDA_SCHED_YIELD=0`. Must be set before retaining the primary context.
+            // On integrated unified-memory SoCs (e.g. GB10 Spark), default to
+            // `CU_CTX_SCHED_BLOCKING_SYNC` so the isolated GPU worker P-core sleeps in WFI
+            // during stream/event waits instead of spinning at 3.9 GHz under `CU_CTX_SCHED_YIELD`.
+            // Override with `QWEN4_CUDA_SCHED_MODE=blocking|yield|spin|auto` (or legacy
+            // `QWEN4_CUDA_SCHED_YIELD=0|1`). Must be set before retaining the primary context.
             if let Some(set_flags) = driver.cu_device_primary_ctx_set_flags {
                 let mut integrated: c_int = 0;
                 // SAFETY: `integrated` points to valid stack storage.
@@ -2394,20 +2793,17 @@ mod cuda_impl {
                         device,
                     )
                 };
-                let want_yield = match std::env::var("QWEN4_CUDA_SCHED_YIELD")
-                    .ok()
-                    .as_deref()
-                    .map(str::trim)
-                {
-                    Some("0" | "false" | "off") => false,
-                    Some("1" | "true" | "on") => true,
-                    _ => integrated != 0,
-                };
-                if want_yield {
+                let sched_mode_env = std::env::var("QWEN4_CUDA_SCHED_MODE").ok();
+                let legacy_yield_env = std::env::var("QWEN4_CUDA_SCHED_YIELD").ok();
+                if let Some(flag) = resolve_cuda_ctx_sched_flag(
+                    integrated != 0,
+                    sched_mode_env.as_deref(),
+                    legacy_yield_env.as_deref(),
+                ) {
                     // Best-effort: returns CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE if already active.
                     // SAFETY: `device` is a valid CUDA device handle.
                     unsafe {
-                        let _ = set_flags(device, CU_CTX_SCHED_YIELD);
+                        let _ = set_flags(device, flag as c_uint);
                     }
                 }
             }
@@ -2460,6 +2856,7 @@ mod cuda_impl {
                 device,
                 context,
                 stream,
+                active_stream_override: std::sync::atomic::AtomicPtr::new(ptr::null_mut()),
                 cublas_lt,
                 ptx_rmsnorm_hc_mix,
                 ptx_ple_gate_value,
@@ -2558,12 +2955,22 @@ mod cuda_impl {
             })
         }
 
-        /// Synchronize the backend's CUDA stream.
+        /// Synchronize the currently active CUDA stream (or primary stream when no override is set).
         pub fn synchronize(&self) -> Result<()> {
+            self.synchronize_raw_stream(self.raw_stream())
+        }
+
+        /// Synchronize an explicit raw `CUstream` (e.g. a Green Context decode or compute stream).
+        pub fn synchronize_raw_stream(&self, raw_stream: *mut c_void) -> Result<()> {
             self.make_current()?;
-            // SAFETY: `self.stream` is a valid CUDA stream.
+            let target = if raw_stream.is_null() {
+                self.stream
+            } else {
+                raw_stream
+            };
+            // SAFETY: `target` is a valid CUDA stream in this context.
             check_cu("cuStreamSynchronize", unsafe {
-                (self.driver.cu_stream_synchronize)(self.stream)
+                (self.driver.cu_stream_synchronize)(target)
             })
         }
 
@@ -3660,22 +4067,37 @@ mod cuda_impl {
             })
         }
 
-        /// Begin CUDA Graph capture (`CU_STREAM_CAPTURE_MODE_GLOBAL = 0`) on the backend stream.
+        /// Begin CUDA Graph capture on `self.raw_stream()` (`CU_STREAM_CAPTURE_MODE_GLOBAL = 0` on
+        /// primary stream, `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1` on Green Context override streams
+        /// so concurrent prefill on a sibling Green Context is unaffected).
         pub fn begin_graph_capture(&self) -> Result<()> {
             self.make_current()?;
-            // SAFETY: `self.stream` is a valid non-default CUDA stream.
-            check_cu("cuStreamBeginCapture_v2", unsafe {
-                (self.driver.cu_stream_begin_capture)(self.stream, 0)
-            })
+            let stream = self.raw_stream();
+            let mode = if stream == self.stream { 0 } else { 1 };
+            // SAFETY: `stream` is a valid non-default CUDA stream (primary or Green Context decode).
+            let res = check_cu("cuStreamBeginCapture_v2", unsafe {
+                (self.driver.cu_stream_begin_capture)(stream, mode)
+            });
+            if res.is_ok() {
+                GRAPH_CAPTURE_LAUNCHES.with(|cell| {
+                    *cell.borrow_mut() = Some(Vec::with_capacity(64));
+                });
+            }
+            res
         }
 
-        /// End CUDA Graph capture and instantiate an executable `CapturedGraph` for 1-call replay.
+        /// End CUDA Graph capture on `self.raw_stream()` and instantiate an executable
+        /// `CapturedGraph` for 1-call replay.
         pub fn end_graph_capture(&self) -> Result<CapturedGraph> {
             self.make_current()?;
+            let stream = self.raw_stream();
+            let captured_raw = GRAPH_CAPTURE_LAUNCHES
+                .with(|cell| cell.borrow_mut().take())
+                .unwrap_or_default();
             let mut graph: CuGraph = ptr::null_mut();
-            // SAFETY: stream is currently capturing.
+            // SAFETY: `stream` is currently capturing.
             check_cu("cuStreamEndCapture", unsafe {
-                (self.driver.cu_stream_end_capture)(self.stream, &mut graph)
+                (self.driver.cu_stream_end_capture)(stream, &mut graph)
             })?;
             let mut exec: CuGraphExec = ptr::null_mut();
             let inst_res = check_cu("cuGraphInstantiateWithFlags", unsafe {
@@ -3689,7 +4111,7 @@ mod cuda_impl {
             if let Some(upload) = self.driver.cu_graph_upload {
                 // Pre-upload graph allocations right after instantiation so low-VRAM GPUs (e.g.
                 // 32 GiB discrete cards) fail gracefully into eager fallback rather than OOM mid-launch.
-                if let Err(err) = check_cu("cuGraphUpload", unsafe { upload(exec, self.stream) }) {
+                if let Err(err) = check_cu("cuGraphUpload", unsafe { upload(exec, stream) }) {
                     // SAFETY: `exec` was instantiated above and is destroyed on upload failure.
                     unsafe {
                         let _ = (self.driver.cu_graph_exec_destroy)(exec);
@@ -3701,6 +4123,7 @@ mod cuda_impl {
                 driver: Arc::clone(&self.driver),
                 context: self.context,
                 exec,
+                replay_entries: collapse_captured_launches(captured_raw),
             })
         }
 
@@ -3729,9 +4152,110 @@ mod cuda_impl {
             Ok(slot.get().expect("ptx module slot initialized"))
         }
 
-        /// Expose the raw `CUstream` handle for direct PTX kernel launches.
+        /// Expose the currently active raw `CUstream` handle (Green Context override when set,
+        /// otherwise the primary non-blocking stream).
         pub fn raw_stream(&self) -> *mut c_void {
+            let ov = self
+                .active_stream_override
+                .load(std::sync::atomic::Ordering::Acquire);
+            if ov.is_null() { self.stream } else { ov }
+        }
+
+        /// Expose the primary (full-GPU) raw `CUstream` handle regardless of active overrides.
+        pub fn primary_raw_stream(&self) -> *mut c_void {
             self.stream
+        }
+
+        /// Swap the active stream override (`null` restores the primary full-GPU stream) and
+        /// return the previous override handle.
+        pub fn set_stream_override(&self, raw_stream: *mut c_void) -> *mut c_void {
+            self.active_stream_override
+                .swap(raw_stream, std::sync::atomic::Ordering::AcqRel)
+        }
+
+        /// Configure an explicit raw `CUstream` (e.g., a prefill Green Context stream) with
+        /// `CU_ACCESS_PROPERTY_STREAMING` (evict-first) over `[base_ptr, base_ptr + num_bytes)`
+        /// so cold weight sweeps do not evict another stream's persisting L2 arena.
+        pub fn set_raw_stream_l2_streaming(
+            &self,
+            raw_stream: *mut c_void,
+            base_ptr: u64,
+            num_bytes: usize,
+        ) -> Result<()> {
+            self.make_current()?;
+            let target = if raw_stream.is_null() {
+                self.stream
+            } else {
+                raw_stream
+            };
+            // CUDA caps `accessPolicyWindow.num_bytes` to the device's `maxAccessPolicyWindowSize`
+            // (typically 128 MiB-4 GiB; clamp cleanly to 128 MiB so drivers never reject it).
+            let win_bytes = num_bytes.min(128 * 1024 * 1024);
+            let mut attr = CuStreamAttrValue { _pad: [0; 8] };
+            attr.access_policy_window = if win_bytes == 0 || base_ptr == 0 {
+                CuAccessPolicyWindow {
+                    base_ptr: ptr::null_mut(),
+                    num_bytes: 0,
+                    hit_ratio: 0.0,
+                    hit_prop: L2CachePolicy::Normal as c_uint,
+                    miss_prop: L2CachePolicy::Normal as c_uint,
+                }
+            } else {
+                CuAccessPolicyWindow {
+                    base_ptr: base_ptr as *mut c_void,
+                    num_bytes: win_bytes,
+                    hit_ratio: 1.0,
+                    hit_prop: L2CachePolicy::EvictFirst as c_uint,
+                    miss_prop: L2CachePolicy::EvictFirst as c_uint,
+                }
+            };
+            // SAFETY: `attr` matches CUDA 13.0 `CUstreamAttrValue` ABI for access policy windows.
+            check_cu("cuStreamSetAttribute(streaming)", unsafe {
+                (self.driver.cu_stream_set_attribute)(
+                    target,
+                    CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                    &attr,
+                )
+            })
+        }
+
+        /// Sets a persisting L2 access policy window on `raw_stream` WITHOUT calling
+        /// `cuCtxSetLimit` (which is a context-wide synchronizing operation that would drain
+        /// concurrent Green Context streams). Caller relies on boot-time `cuCtxSetLimit`.
+        pub fn set_raw_stream_l2_persist_only(
+            &self,
+            raw_stream: *mut c_void,
+            base_ptr: u64,
+            num_bytes: usize,
+        ) -> Result<usize> {
+            self.make_current()?;
+            let target = if raw_stream.is_null() {
+                self.stream
+            } else {
+                raw_stream
+            };
+            let hw_cap = self.props.max_persisting_l2_bytes;
+            let effective_bytes = if hw_cap > 0 { num_bytes.min(hw_cap) } else { 0 };
+            if effective_bytes == 0 || base_ptr == 0 {
+                return Ok(0);
+            }
+            let mut attr = CuStreamAttrValue { _pad: [0; 8] };
+            attr.access_policy_window = CuAccessPolicyWindow {
+                base_ptr: base_ptr as *mut c_void,
+                num_bytes: effective_bytes,
+                hit_ratio: 1.0,
+                hit_prop: L2CachePolicy::Persisting as c_uint,
+                miss_prop: L2CachePolicy::Normal as c_uint,
+            };
+            // SAFETY: `attr` matches CUDA 13.0 `CUstreamAttrValue` ABI for access policy windows.
+            check_cu("cuStreamSetAttribute(persist_only)", unsafe {
+                (self.driver.cu_stream_set_attribute)(
+                    target,
+                    CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                    &attr,
+                )
+            })?;
+            Ok(effective_bytes)
         }
 
         /// Return `NVIDIA/cuda-rust` (`cutile-rs`) tile launch descriptors for all 6 `sm_121` kernels.
@@ -3770,6 +4294,7 @@ mod cuda_impl {
             }
 
             if hw_cap > 0 {
+                super::global_kernel_coverage().record_cu_ctx_set_limit();
                 // SAFETY: Reserves up to `hw_cap` bytes of device L2 cache for persisting accesses.
                 check_cu("cuCtxSetLimit", unsafe {
                     (self.driver.cu_ctx_set_limit)(
@@ -3803,7 +4328,7 @@ mod cuda_impl {
             // SAFETY: `attr` matches CUDA 13.0 `CUstreamAttrValue` ABI for access policy windows.
             check_cu("cuStreamSetAttribute", unsafe {
                 (self.driver.cu_stream_set_attribute)(
-                    self.stream,
+                    self.raw_stream(),
                     CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
                     &attr,
                 )
@@ -3836,6 +4361,7 @@ mod cuda_impl {
             }
 
             if effective_bytes > 0 {
+                super::global_kernel_coverage().record_cu_ctx_set_limit();
                 // SAFETY: Best-effort L2 persisting reservation; ignore non-zero return on older drivers.
                 let _ = unsafe {
                     (self.driver.cu_ctx_set_limit)(
@@ -3872,7 +4398,7 @@ mod cuda_impl {
             // SAFETY: `attr` matches CUDA Driver API `CUstreamAttrValue` ABI for access policy windows.
             check_cu("cuStreamSetAttribute", unsafe {
                 (self.driver.cu_stream_set_attribute)(
-                    self.stream,
+                    self.raw_stream(),
                     CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
                     &attr,
                 )
@@ -3894,7 +4420,7 @@ mod cuda_impl {
             // SAFETY: Resets stream access policy window to Normal / 0 bytes.
             check_cu("cuStreamSetAttribute", unsafe {
                 (self.driver.cu_stream_set_attribute)(
-                    self.stream,
+                    self.raw_stream(),
                     CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
                     &attr,
                 )
@@ -4298,7 +4824,8 @@ mod tests {
             120 * 1024 * 1024,
             1.0,
         );
-        assert_eq!(w_rtx.num_bytes, 64 * 1024 * 1024);
+        assert_eq!(w_rtx.num_bytes, RTX5090_MAX_PERSISTING_L2_BYTES);
+        assert_eq!(w_rtx.num_bytes, 60 * 1024 * 1024);
 
         let w_gb10 = L2PersistenceWindow::for_profile(
             &HardwareProfile::gb10_spark(),
@@ -4465,5 +4992,40 @@ mod tests {
         assert!(!should_use_2mib_vmm_backing(TWO_MIB - 1, true));
         assert!(should_use_2mib_vmm_backing(TWO_MIB, true));
         assert!(should_use_2mib_vmm_backing(21 * 1024 * 1024 * 1024, true));
+    }
+
+    #[test]
+    fn integrated_soc_defaults_to_blocking_sync_and_honors_overrides() {
+        // Integrated unified-memory SoCs (GB10 Spark) pin the GPU worker onto an isolated P-core
+        // with zero peer threads, so `CU_CTX_SCHED_YIELD` still spins at 100% / 3.9 GHz. Default
+        // to `CU_CTX_SCHED_BLOCKING_SYNC` (0x04) so the core sleeps in WFI during GPU waits.
+        assert_eq!(
+            resolve_cuda_ctx_sched_flag(true, None, None),
+            Some(CU_CTX_SCHED_BLOCKING_SYNC)
+        );
+        // Discrete GPUs keep the driver default unless explicitly overridden.
+        assert_eq!(resolve_cuda_ctx_sched_flag(false, None, None), None);
+
+        // Explicit `QWEN4_CUDA_SCHED_MODE` overrides win over legacy env and hardware default.
+        assert_eq!(
+            resolve_cuda_ctx_sched_flag(true, Some("spin"), None),
+            Some(CU_CTX_SCHED_SPIN)
+        );
+        assert_eq!(
+            resolve_cuda_ctx_sched_flag(true, Some("yield"), None),
+            Some(CU_CTX_SCHED_YIELD)
+        );
+        assert_eq!(
+            resolve_cuda_ctx_sched_flag(false, Some("blocking"), None),
+            Some(CU_CTX_SCHED_BLOCKING_SYNC)
+        );
+        assert_eq!(resolve_cuda_ctx_sched_flag(true, Some("auto"), None), None);
+
+        // Legacy `QWEN4_CUDA_SCHED_YIELD` still works when `QWEN4_CUDA_SCHED_MODE` is unset.
+        assert_eq!(resolve_cuda_ctx_sched_flag(true, None, Some("0")), None);
+        assert_eq!(
+            resolve_cuda_ctx_sched_flag(false, None, Some("1")),
+            Some(CU_CTX_SCHED_YIELD)
+        );
     }
 }

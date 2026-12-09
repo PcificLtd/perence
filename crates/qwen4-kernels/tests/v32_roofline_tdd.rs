@@ -258,3 +258,25 @@ fn v34_gdn_verify_deferred_replay_uses_bf16_a_log_abi() {
         "deferred GDN verify kernel must convert BF16 A_log to float before exp"
     );
 }
+
+#[test]
+fn v34_gdn_verify_deferred_replay_uses_l2_coherent_ldcg_after_head_done() {
+    let v34 = std::fs::read_to_string(kernels_dir().join("qwen4_sm120_v34.cuh")).unwrap();
+    let start = v34
+        .find("void gdn_verify_deferred_replay_v34_sm120(")
+        .expect("gdn_verify_deferred_replay_v34_sm120 must exist");
+    let body = &v34[start..];
+    let end = body[1..]
+        .find("\nextern \"C\" __global__")
+        .map(|i| i + 1)
+        .unwrap_or(body.len());
+    let kernel = &body[..end];
+    assert!(
+        !kernel.contains("float* __restrict__ out,"),
+        "out is written by 8 CTAs and read by the last CTA after head_done, so it must not be __restrict__"
+    );
+    assert!(
+        kernel.contains("__ldcg(out + idx)"),
+        "last CTA in gdn_verify_deferred_replay_v34_sm120 must bypass SM-local L1 with __ldcg(out + idx)"
+    );
+}

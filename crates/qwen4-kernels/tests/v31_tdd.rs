@@ -1236,3 +1236,18 @@ mod cuda_numerical {
         assert!(max_out_diff <= 1e-4, "V31 down max diff {max_out_diff} > 1e-4");
     }
 }
+
+#[test]
+fn v31_masked_lmhead_guards_unused_m_tile_smem_loads() {
+    let src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("kernels")
+            .join("qwen4_sm120_v31.cuh"),
+    )
+    .expect("read qwen4_sm120_v31.cuh");
+    let squashed: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        squashed.contains("if(row0+mt*16<B){constintr=mt*16+g;af[mt][0]=lds_b32_v26("),
+        "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120 must guard empty M_TILES SMEM loads"
+    );
+}

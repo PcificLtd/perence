@@ -7,8 +7,8 @@
 //! used only where hardware capabilities genuinely differ (unified vs discrete memory, PDL,
 //! Green Context SM splitting, and host-DDR5 swap).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use qwen4_core::HardwareProfile;
@@ -25,6 +25,351 @@ pub const ECU_PRESSURE_DWELL_SECS: u64 = 2;
 pub const ECU_L2_REPIN_DWELL_STEPS: u32 = 32;
 /// Hysteresis margin around online speculative breakeven `e*` (`+-10%` Schmitt trigger).
 pub const SPEC_SCHMITT_HYSTERESIS: f32 = 0.10;
+/// Minimum dwell duration before stepping GPU SM clocks DOWN (prevents thrash on short bursts).
+pub const ECU_CLOCK_STEP_DOWN_DWELL: Duration = Duration::from_millis(500);
+/// Slow supervisor poll cadence while serving active requests.
+pub const ECU_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Slow supervisor poll cadence while completely idle (1 Hz avoids waking E-cores unnecessarily).
+pub const ECU_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// Power and thermal operating mode (`--power-mode` / `QWEN4_POWER_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PowerMode {
+    /// Maximum raw throughput: no GPU SM clock capping, no thermal derating, full speculation.
+    Full,
+    /// Near-peak throughput on limited power: caps GPU SM clocks to the memory-bandwidth knee
+    /// during idle and low-concurrency decode, boosts immediately for prefill/high-batch, and
+    /// applies smooth thermal protection above 75 C.
+    #[default]
+    Auto,
+    /// Lowest power and temperature: trades modest latency/throughput via lower SM clock caps,
+    /// capped draft depth (`K <= 4`, tree off), energy-weighted speculation breakeven, smaller
+    /// prefill chunks (`<= 1024`), 3 ms admission coalescing, and earlier thermal guard (65 C).
+    Eco,
+}
+
+impl PowerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Auto => "auto",
+            Self::Eco => "eco",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" | "full-power" | "full_power" | "max" | "performance" => Some(Self::Full),
+            "auto" | "balanced" | "default" => Some(Self::Auto),
+            "eco" | "low-power" | "low_power" | "quiet" => Some(Self::Eco),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("QWEN4_POWER_MODE")
+            .ok()
+            .as_deref()
+            .and_then(Self::parse_str)
+            .unwrap_or_default()
+    }
+}
+
+/// Active workload phase published by the hot GPU worker to the slow ECU power controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum WorkloadRegime {
+    #[default]
+    Idle = 0,
+    MemBoundDecode = 1,
+    HighBatchDecode = 2,
+    ComputePrefill = 3,
+    ThermalGuard = 4,
+}
+
+impl WorkloadRegime {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::MemBoundDecode => "mem-bound-decode",
+            Self::HighBatchDecode => "high-batch-decode",
+            Self::ComputePrefill => "compute-prefill",
+            Self::ThermalGuard => "thermal-guard",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::MemBoundDecode,
+            2 => Self::HighBatchDecode,
+            3 => Self::ComputePrefill,
+            4 => Self::ThermalGuard,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Target GPU SM clock cap applied by the slow ECU supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SmClockCap {
+    /// Full unrestricted hardware boost (`nvmlDeviceResetGpuLockedClocks`).
+    #[default]
+    Unlocked,
+    /// Clamped SM clock range (`nvmlDeviceSetGpuLockedClocks(min_mhz, max_mhz)`).
+    Locked { min_mhz: u32, max_mhz: u32 },
+}
+
+impl SmClockCap {
+    /// Effective upper clock rank for comparing whether a transition steps UP or DOWN.
+    const fn rank_mhz(self) -> u32 {
+        match self {
+            Self::Unlocked => u32::MAX,
+            Self::Locked { max_mhz, .. } => max_mhz,
+        }
+    }
+
+    /// Reported cap MHz for `/debug/ecu` (`0` means unlocked).
+    pub const fn reported_max_mhz(self) -> u32 {
+        match self {
+            Self::Unlocked => 0,
+            Self::Locked { max_mhz, .. } => max_mhz,
+        }
+    }
+}
+
+/// Pure, hardware-parametric power and thermal policy derived from [`PowerMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerPolicy {
+    pub mode: PowerMode,
+    pub unified_memory: bool,
+    pub auto_decode_clock_mhz: u32,
+    pub eco_decode_clock_mhz: u32,
+    pub thermal_warn_c: u16,
+}
+
+impl PowerPolicy {
+    pub fn for_mode(mode: PowerMode, unified_memory: bool) -> Self {
+        let decode_override = std::env::var("QWEN4_DECODE_SM_CLOCK_MHZ")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&mhz| (600..=3000).contains(&mhz));
+        let auto_decode_clock_mhz =
+            decode_override.unwrap_or(if unified_memory { 1450 } else { 1650 });
+        let eco_decode_clock_mhz = decode_override
+            .map(|mhz| mhz.saturating_sub(300).max(900))
+            .unwrap_or(1150);
+        let thermal_warn_c = match mode {
+            PowerMode::Full => u16::MAX,
+            PowerMode::Auto => 75,
+            PowerMode::Eco => 65,
+        };
+        Self {
+            mode,
+            unified_memory,
+            auto_decode_clock_mhz,
+            eco_decode_clock_mhz,
+            thermal_warn_c,
+        }
+    }
+
+    pub const fn effective_regime(&self, requested: WorkloadRegime, temp_c: u16) -> WorkloadRegime {
+        if matches!(self.mode, PowerMode::Full) || matches!(requested, WorkloadRegime::Idle) {
+            return requested;
+        }
+        if temp_c >= self.thermal_warn_c {
+            WorkloadRegime::ThermalGuard
+        } else {
+            requested
+        }
+    }
+
+    pub const fn target_sm_clock(&self, regime: WorkloadRegime, temp_c: u16) -> SmClockCap {
+        match self.mode {
+            PowerMode::Full => SmClockCap::Unlocked,
+            PowerMode::Auto => match self.effective_regime(regime, temp_c) {
+                WorkloadRegime::Idle => SmClockCap::Locked {
+                    min_mhz: 300,
+                    max_mhz: 600,
+                },
+                WorkloadRegime::MemBoundDecode => SmClockCap::Locked {
+                    min_mhz: 300,
+                    max_mhz: self.auto_decode_clock_mhz,
+                },
+                WorkloadRegime::HighBatchDecode | WorkloadRegime::ComputePrefill => {
+                    SmClockCap::Unlocked
+                }
+                WorkloadRegime::ThermalGuard => {
+                    let overshoot = temp_c.saturating_sub(self.thermal_warn_c) as u32;
+                    let step_down = (overshoot / 2).saturating_mul(150);
+                    let cap = 1650u32.saturating_sub(step_down);
+                    let max_mhz = if cap < 900 { 900 } else { cap };
+                    SmClockCap::Locked {
+                        min_mhz: 300,
+                        max_mhz,
+                    }
+                }
+            },
+            PowerMode::Eco => match self.effective_regime(regime, temp_c) {
+                WorkloadRegime::Idle => SmClockCap::Locked {
+                    min_mhz: 300,
+                    max_mhz: 600,
+                },
+                WorkloadRegime::MemBoundDecode => SmClockCap::Locked {
+                    min_mhz: 300,
+                    max_mhz: self.eco_decode_clock_mhz,
+                },
+                WorkloadRegime::HighBatchDecode => SmClockCap::Locked {
+                    min_mhz: 300,
+                    max_mhz: 1500,
+                },
+                WorkloadRegime::ComputePrefill => SmClockCap::Locked {
+                    min_mhz: 300,
+                    max_mhz: 1800,
+                },
+                WorkloadRegime::ThermalGuard => {
+                    let overshoot = temp_c.saturating_sub(self.thermal_warn_c) as u32;
+                    let step_down = (overshoot / 2).saturating_mul(100);
+                    let cap = 1250u32.saturating_sub(step_down);
+                    let max_mhz = if cap < 900 { 900 } else { cap };
+                    SmClockCap::Locked {
+                        min_mhz: 300,
+                        max_mhz,
+                    }
+                }
+            },
+        }
+    }
+
+    pub const fn max_single_stream_drafts(&self, max_verify_drafts: usize, temp_c: u16) -> usize {
+        match self.mode {
+            PowerMode::Full => max_verify_drafts,
+            PowerMode::Auto => {
+                if temp_c >= self.thermal_warn_c && max_verify_drafts > 4 {
+                    4
+                } else {
+                    max_verify_drafts
+                }
+            }
+            PowerMode::Eco => {
+                let cap = if temp_c >= self.thermal_warn_c { 2 } else { 4 };
+                if max_verify_drafts > cap {
+                    cap
+                } else {
+                    max_verify_drafts
+                }
+            }
+        }
+    }
+
+    pub const fn allow_dflash2_tree(&self, temp_c: u16) -> bool {
+        match self.mode {
+            PowerMode::Full => true,
+            PowerMode::Auto => temp_c < self.thermal_warn_c,
+            PowerMode::Eco => false,
+        }
+    }
+
+    pub const fn spec_energy_multiplier(&self, temp_c: u16) -> f32 {
+        match self.mode {
+            PowerMode::Full => 1.0,
+            PowerMode::Auto => {
+                if temp_c >= self.thermal_warn_c {
+                    1.25
+                } else {
+                    1.0
+                }
+            }
+            PowerMode::Eco => {
+                if temp_c >= self.thermal_warn_c {
+                    1.50
+                } else {
+                    1.35
+                }
+            }
+        }
+    }
+
+    pub const fn prefill_chunk_cap(&self, base_chunk: usize, temp_c: u16) -> usize {
+        match self.mode {
+            PowerMode::Full => base_chunk,
+            PowerMode::Auto => {
+                if temp_c >= self.thermal_warn_c && base_chunk > 1024 {
+                    1024
+                } else {
+                    base_chunk
+                }
+            }
+            PowerMode::Eco => {
+                let cap = if temp_c >= self.thermal_warn_c {
+                    512
+                } else {
+                    1024
+                };
+                if base_chunk > cap { cap } else { base_chunk }
+            }
+        }
+    }
+
+    pub const fn eco_coalesce_window(&self) -> Duration {
+        match self.mode {
+            PowerMode::Full | PowerMode::Auto => Duration::ZERO,
+            PowerMode::Eco => Duration::from_millis(3),
+        }
+    }
+}
+
+/// Asymmetric hysteresis controller for GPU SM clock transitions.
+///
+/// Steps UP immediately (0 ms dwell) so prefill and burst arrivals never stall waiting on clocks,
+/// and requires continuous `step_down_dwell` (default 500 ms) before stepping DOWN so short gaps
+/// between tokens or requests never thrash NVML clock locks.
+#[derive(Debug, Clone)]
+pub struct PowerClockGovernor {
+    applied: SmClockCap,
+    pending_down: Option<(SmClockCap, Instant)>,
+    step_down_dwell: Duration,
+}
+
+impl PowerClockGovernor {
+    pub fn new(step_down_dwell: Duration) -> Self {
+        Self {
+            applied: SmClockCap::Unlocked,
+            pending_down: None,
+            step_down_dwell,
+        }
+    }
+
+    pub const fn applied(&self) -> SmClockCap {
+        self.applied
+    }
+
+    pub fn update(&mut self, desired: SmClockCap, now: Instant) -> Option<SmClockCap> {
+        if desired == self.applied {
+            self.pending_down = None;
+            return None;
+        }
+        if desired.rank_mhz() > self.applied.rank_mhz() {
+            self.applied = desired;
+            self.pending_down = None;
+            return Some(desired);
+        }
+        match self.pending_down {
+            Some((pending, since)) if pending == desired => {
+                if now.saturating_duration_since(since) >= self.step_down_dwell {
+                    self.applied = desired;
+                    self.pending_down = None;
+                    Some(desired)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.pending_down = Some((desired, now));
+                None
+            }
+        }
+    }
+}
 
 /// Selectable scheduling mode for controlled A/B benchmarking (`QWEN4_SCHED_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -268,11 +613,14 @@ impl BlackwellCostModel {
     }
 
     /// Predicted routed-MoE weight bytes across all 40 layers for a batch of `b` rows.
+    /// Unified-memory GB10 crosses into a full-sweep path past `moe_direct_b_cliff`, whereas
+    /// discrete Blackwell GPUs (`RTX 5090`, `RTX PRO 6000`) always touch only `U(B) / 256`
+    /// distinct experts via grouped W4A4 TMA MoE (`U(16)/256 = 39.7%` = `7.14 GB`, not `18 GB`).
     pub fn moe_weight_bytes(&self, b: usize) -> f64 {
         if b == 0 {
             return 0.0;
         }
-        if b > self.moe_direct_b_cliff {
+        if self.unified_memory && b > self.moe_direct_b_cliff {
             MOE_TOTAL_EXPERT_BYTES
         } else {
             (Self::distinct_experts(b) / MOE_NUM_EXPERTS) * MOE_TOTAL_EXPERT_BYTES
@@ -287,11 +635,21 @@ impl BlackwellCostModel {
         kv_bytes_per_token: usize,
     ) -> f64 {
         let moe_bytes = self.moe_weight_bytes(b_rows);
-        // Direct union path reaches ~47% effective bus efficiency on GB10; grouped reaches ~100%.
-        let eff = if b_rows <= self.moe_direct_b_cliff {
-            0.47
+        // Direct union path reaches ~47% effective bus efficiency on GB10 UMA (grouped ~100%).
+        // Discrete Blackwell GPUs (`RTX 5090`, `RTX PRO 6000`) hit ~85% on L2-pinned B<=8 decode,
+        // ~50% on sparse-padded M16 TMA MoE at B=9..=32, and ~90% on dense B>32 TMA MoE.
+        let eff = if self.unified_memory {
+            if b_rows <= self.moe_direct_b_cliff {
+                0.47
+            } else {
+                1.0
+            }
+        } else if b_rows <= self.moe_direct_b_cliff {
+            0.85
+        } else if b_rows <= 32 {
+            0.50
         } else {
-            1.0
+            0.90
         };
         let moe_ms = (moe_bytes / (self.sustained_bw_gbps * eff * 1e9)) * 1000.0;
         // Beyond B=32, W4A4 Tensor Core GEMM + verify lm_head + rollback add compute latency
@@ -534,6 +892,12 @@ impl OnlineStepTimers {
         active_c <= 1 && self.single_stream_dwell >= ECU_L2_REPIN_DWELL_STEPS
     }
 
+    /// Returns the measured EWMA plain decode step latency in ms for batch size `c` (`0.0` until
+    /// calibrated by at least one plain decode step at `c`).
+    pub fn plain_ms_for(&self, c: usize) -> f32 {
+        self.plain_ms[c.min(64)]
+    }
+
     /// Computes the live speculative breakeven `e*(C, K)` from measured complete-round timers,
     /// falling back to the parametric hardware cost model before both timers are populated.
     /// Because `verify_ms[c][k]` already times the complete round (draft + verify + rollback +
@@ -723,19 +1087,284 @@ pub fn next_pressure_state(
     }
 }
 
-/// Background 100 ms Tier-1 ECU supervisor publishing lock-free [`EcuSnapshot`]s.
+/// Shared lock-free power telemetry and workload regime state between the hot worker,
+/// the slow ECU supervisor, and `GET /debug/ecu`.
+#[derive(Debug)]
+struct PowerSupervisorState {
+    power_mode: PowerMode,
+    workload_regime: AtomicU8,
+    gpu_power_mw: AtomicU32,
+    gpu_sm_clock_cap_mhz: AtomicU32,
+    clock_control_active: AtomicBool,
+    clock_cap_transitions: AtomicU64,
+    wake_lock: Mutex<bool>,
+    wake_cv: Condvar,
+}
+
+impl PowerSupervisorState {
+    fn new(power_mode: PowerMode) -> Self {
+        Self {
+            power_mode,
+            workload_regime: AtomicU8::new(WorkloadRegime::Idle as u8),
+            gpu_power_mw: AtomicU32::new(0),
+            gpu_sm_clock_cap_mhz: AtomicU32::new(0),
+            clock_control_active: AtomicBool::new(false),
+            clock_cap_transitions: AtomicU64::new(0),
+            wake_lock: Mutex::new(false),
+            wake_cv: Condvar::new(),
+        }
+    }
+
+    fn notify_supervisor(&self) {
+        if let Ok(mut woken) = self.wake_lock.lock() {
+            *woken = true;
+            self.wake_cv.notify_one();
+        }
+    }
+}
+
+/// Selects the temperature fed into GPU clock derating and ECU telemetry.
+/// Always prefers the selected GPU's NVML temperature when available; on unified-memory SoCs
+/// (GB10) falls back to the system thermal-zone peak, while on discrete hosts avoids letting
+/// unrelated hot CPU thermal zones trigger false GPU `ThermalGuard` throttling.
+pub(crate) fn select_gpu_clock_temp_c(
+    unified_memory: bool,
+    nvml_gpu_temp_c: Option<u16>,
+    sysfs_peak_temp_c: u16,
+) -> u16 {
+    if let Some(gpu_temp_c) = nvml_gpu_temp_c {
+        return gpu_temp_c;
+    }
+    if unified_memory {
+        sysfs_peak_temp_c
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct NvmlClockActuator {
+    handle: *mut libc::c_void,
+    device: *mut libc::c_void,
+    fn_shutdown: Option<unsafe extern "C" fn() -> libc::c_int>,
+    fn_get_power: Option<unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int>,
+    fn_get_temperature:
+        Option<unsafe extern "C" fn(*mut libc::c_void, u32, *mut u32) -> libc::c_int>,
+    fn_set_locked_clocks:
+        Option<unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int>,
+    fn_reset_locked_clocks: Option<unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int>,
+    clock_control_supported: bool,
+    currently_locked: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl NvmlClockActuator {
+    const NVML_SUCCESS: libc::c_int = 0;
+    const NVML_TEMPERATURE_GPU: u32 = 0;
+
+    fn try_open(allow_clock_control: bool) -> Option<Self> {
+        unsafe {
+            let lib = libc::dlopen(
+                c"libnvidia-ml.so.1".as_ptr(),
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            );
+            if lib.is_null() {
+                return None;
+            }
+            let sym = |name: &std::ffi::CStr| libc::dlsym(lib, name.as_ptr());
+            let init_ptr = {
+                let p = sym(c"nvmlInit_v2");
+                if p.is_null() { sym(c"nvmlInit") } else { p }
+            };
+            let handle_ptr = {
+                let p = sym(c"nvmlDeviceGetHandleByIndex_v2");
+                if p.is_null() {
+                    sym(c"nvmlDeviceGetHandleByIndex")
+                } else {
+                    p
+                }
+            };
+            if init_ptr.is_null() || handle_ptr.is_null() {
+                libc::dlclose(lib);
+                return None;
+            }
+            let fn_init: unsafe extern "C" fn() -> libc::c_int = std::mem::transmute(init_ptr);
+            if fn_init() != Self::NVML_SUCCESS {
+                libc::dlclose(lib);
+                return None;
+            }
+            let fn_shutdown: Option<unsafe extern "C" fn() -> libc::c_int> = {
+                let p = sym(c"nvmlShutdown");
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            };
+            let fn_get_handle: unsafe extern "C" fn(u32, *mut *mut libc::c_void) -> libc::c_int =
+                std::mem::transmute(handle_ptr);
+            let mut device: *mut libc::c_void = std::ptr::null_mut();
+            if fn_get_handle(0, &mut device) != Self::NVML_SUCCESS || device.is_null() {
+                if let Some(shutdown) = fn_shutdown {
+                    let _ = shutdown();
+                }
+                libc::dlclose(lib);
+                return None;
+            }
+            let fn_get_power: Option<
+                unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int,
+            > = {
+                let p = sym(c"nvmlDeviceGetPowerUsage");
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            };
+            let fn_get_temperature: Option<
+                unsafe extern "C" fn(*mut libc::c_void, u32, *mut u32) -> libc::c_int,
+            > = {
+                let p = sym(c"nvmlDeviceGetTemperature");
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            };
+            let fn_set_locked_clocks: Option<
+                unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int,
+            > = {
+                let p = sym(c"nvmlDeviceSetGpuLockedClocks");
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            };
+            let fn_reset_locked_clocks: Option<
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+            > = {
+                let p = sym(c"nvmlDeviceResetGpuLockedClocks");
+                (!p.is_null()).then(|| std::mem::transmute(p))
+            };
+            // Probe reset once at startup to check whether the process has permission to adjust
+            // SM clocks without actually capping clocks yet.
+            let clock_control_supported = allow_clock_control
+                && fn_set_locked_clocks.is_some()
+                && fn_reset_locked_clocks
+                    .is_some_and(|reset| reset(device) == Self::NVML_SUCCESS);
+            Some(Self {
+                handle: lib,
+                device,
+                fn_shutdown,
+                fn_get_power,
+                fn_get_temperature,
+                fn_set_locked_clocks,
+                fn_reset_locked_clocks,
+                clock_control_supported,
+                currently_locked: false,
+            })
+        }
+    }
+
+    fn read_power_mw(&self) -> u32 {
+        let Some(get_power) = self.fn_get_power else {
+            return 0;
+        };
+        let mut mw = 0u32;
+        // SAFETY: `self.device` is a valid NVML device handle initialized in `try_open`.
+        if unsafe { get_power(self.device, &mut mw) } == Self::NVML_SUCCESS {
+            mw
+        } else {
+            0
+        }
+    }
+
+    fn read_temperature_c(&self) -> Option<u16> {
+        let get_temp = self.fn_get_temperature?;
+        let mut temp_c = 0u32;
+        // SAFETY: `self.device` is a valid NVML device handle initialized in `try_open`.
+        if unsafe { get_temp(self.device, Self::NVML_TEMPERATURE_GPU, &mut temp_c) }
+            == Self::NVML_SUCCESS
+        {
+            Some(temp_c.min(u16::MAX as u32) as u16)
+        } else {
+            None
+        }
+    }
+
+    fn apply_clock_cap(&mut self, cap: SmClockCap) -> bool {
+        if !self.clock_control_supported {
+            return false;
+        }
+        let rc = match cap {
+            SmClockCap::Unlocked => {
+                let Some(reset) = self.fn_reset_locked_clocks else {
+                    return false;
+                };
+                // SAFETY: `self.device` is a valid NVML device handle.
+                let rc = unsafe { reset(self.device) };
+                if rc == Self::NVML_SUCCESS {
+                    self.currently_locked = false;
+                }
+                rc
+            }
+            SmClockCap::Locked { min_mhz, max_mhz } => {
+                let Some(set_locked) = self.fn_set_locked_clocks else {
+                    return false;
+                };
+                // SAFETY: `self.device` is a valid NVML device handle.
+                let rc = unsafe { set_locked(self.device, min_mhz, max_mhz) };
+                if rc == Self::NVML_SUCCESS {
+                    self.currently_locked = true;
+                }
+                rc
+            }
+        };
+        if rc != Self::NVML_SUCCESS {
+            self.clock_control_supported = false;
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NvmlClockActuator {
+    fn drop(&mut self) {
+        if self.currently_locked
+            && let Some(reset) = self.fn_reset_locked_clocks
+        {
+            // SAFETY: always restore unrestricted GPU clocks before shutting down.
+            unsafe {
+                let _ = reset(self.device);
+            }
+        }
+        if let Some(shutdown) = self.fn_shutdown {
+            // SAFETY: balanced with `nvmlInit` in `try_open`.
+            unsafe {
+                let _ = shutdown();
+            }
+        }
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` came from `dlopen` in `try_open`.
+            unsafe {
+                let _ = libc::dlclose(self.handle);
+            }
+        }
+    }
+}
+
+/// Background Tier-1 ECU supervisor publishing lock-free [`EcuSnapshot`]s and actuating
+/// workload-aware GPU SM clock caps in `Auto` / `Eco` power modes.
 pub struct EcuSupervisor {
     packed: Arc<AtomicU64>,
     pressure_transitions: Arc<AtomicU64>,
+    power: Arc<PowerSupervisorState>,
+    policy: PowerPolicy,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EcuSupervisor {
-    /// Starts the slow 100 ms supervisor loop on a background thread for unified-memory GPUs.
-    /// On discrete GPUs (`!unified_memory`), publishes a static Green snapshot with zero
-    /// background threads or `/proc` polling.
+    /// Starts the slow supervisor loop on a background thread for unified-memory GPUs using
+    /// `QWEN4_POWER_MODE` (defaults to `PowerMode::Auto`).
     pub fn start(unified_memory: bool, os_reserve_bytes: usize) -> Self {
+        Self::start_with_power_mode(unified_memory, os_reserve_bytes, PowerMode::from_env())
+    }
+
+    /// Starts the slow supervisor loop with an explicit [`PowerMode`].
+    /// On discrete GPUs (`!unified_memory`) in `PowerMode::Full`, publishes a static Green
+    /// snapshot with zero background threads or `/proc` polling.
+    pub fn start_with_power_mode(
+        unified_memory: bool,
+        os_reserve_bytes: usize,
+        power_mode: PowerMode,
+    ) -> Self {
         let initial = EcuSnapshot {
             pressure: EcuPressureState::Green,
             storage_mode: EcuStorageMode::ServeHot,
@@ -746,17 +1375,23 @@ impl EcuSupervisor {
         };
         let packed = Arc::new(AtomicU64::new(initial.pack()));
         let pressure_transitions = Arc::new(AtomicU64::new(0));
+        let power = Arc::new(PowerSupervisorState::new(power_mode));
+        let policy = PowerPolicy::for_mode(power_mode, unified_memory);
         let stop = Arc::new(AtomicBool::new(false));
-        if !unified_memory {
+        let spawn_bg = unified_memory || (cfg!(target_os = "linux") && power_mode != PowerMode::Full);
+        if !spawn_bg {
             return Self {
                 packed,
                 pressure_transitions,
+                power,
+                policy,
                 stop,
                 handle: None,
             };
         }
         let packed_bg = Arc::clone(&packed);
         let transitions_bg = Arc::clone(&pressure_transitions);
+        let power_bg = Arc::clone(&power);
         let stop_bg = Arc::clone(&stop);
 
         let handle = std::thread::Builder::new()
@@ -768,36 +1403,108 @@ impl EcuSupervisor {
                 );
                 let mut state = EcuPressureState::Green;
                 let mut last_change = Instant::now();
+                #[cfg(target_os = "linux")]
+                let mut nvml = NvmlClockActuator::try_open(power_mode != PowerMode::Full);
+                #[cfg(target_os = "linux")]
+                let mut clock_gov = PowerClockGovernor::new(ECU_CLOCK_STEP_DOWN_DWELL);
+                #[cfg(target_os = "linux")]
+                if let Some(ref act) = nvml {
+                    power_bg
+                        .clock_control_active
+                        .store(act.clock_control_supported, Ordering::Relaxed);
+                }
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let (avail_bytes, mem_some, mem_full, io_some) = sample_linux_pressure();
-                    let dwell_ok = last_change.elapsed() >= Duration::from_secs(ECU_PRESSURE_DWELL_SECS);
-                    let next = next_pressure_state(
-                        state,
-                        mem_some,
-                        mem_full,
-                        avail_bytes,
-                        os_reserve_bytes,
-                        dwell_ok,
-                    );
-                    if next != state {
-                        state = next;
-                        last_change = Instant::now();
-                        transitions_bg.fetch_add(1, Ordering::Relaxed);
+                    let sysfs_temp_c = read_peak_thermal_c();
+                    #[cfg(target_os = "linux")]
+                    let nvml_gpu_temp_c = nvml.as_ref().and_then(NvmlClockActuator::read_temperature_c);
+                    #[cfg(not(target_os = "linux"))]
+                    let nvml_gpu_temp_c: Option<u16> = None;
+                    let temp_c = select_gpu_clock_temp_c(unified_memory, nvml_gpu_temp_c, sysfs_temp_c);
+                    if unified_memory {
+                        let (avail_bytes, mem_some, mem_full, io_some) = sample_linux_pressure();
+                        let dwell_ok =
+                            last_change.elapsed() >= Duration::from_secs(ECU_PRESSURE_DWELL_SECS);
+                        let next = next_pressure_state(
+                            state,
+                            mem_some,
+                            mem_full,
+                            avail_bytes,
+                            os_reserve_bytes,
+                            dwell_ok,
+                        );
+                        if next != state {
+                            state = next;
+                            last_change = Instant::now();
+                            transitions_bg.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let snap = EcuSnapshot {
+                            pressure: state,
+                            storage_mode: if io_some > 5.0 || state != EcuPressureState::Green {
+                                EcuStorageMode::ServePrefill
+                            } else {
+                                EcuStorageMode::ServeHot
+                            },
+                            avail_mib: (avail_bytes / (1024 * 1024)).min(u32::MAX as usize) as u32,
+                            temp_c,
+                            allow_bg_io: state == EcuPressureState::Green && io_some <= 5.0,
+                            request_page_cache_trim: state != EcuPressureState::Green,
+                        };
+                        packed_bg.store(snap.pack(), Ordering::Relaxed);
+                    } else {
+                        let snap = EcuSnapshot {
+                            pressure: EcuPressureState::Green,
+                            storage_mode: EcuStorageMode::ServeHot,
+                            avail_mib: 0,
+                            temp_c,
+                            allow_bg_io: true,
+                            request_page_cache_trim: false,
+                        };
+                        packed_bg.store(snap.pack(), Ordering::Relaxed);
                     }
-                    let snap = EcuSnapshot {
-                        pressure: state,
-                        storage_mode: if io_some > 5.0 || state != EcuPressureState::Green {
-                            EcuStorageMode::ServePrefill
-                        } else {
-                            EcuStorageMode::ServeHot
-                        },
-                        avail_mib: (avail_bytes / (1024 * 1024)).min(u32::MAX as usize) as u32,
-                        temp_c: read_peak_thermal_c(),
-                        allow_bg_io: state == EcuPressureState::Green && io_some <= 5.0,
-                        request_page_cache_trim: state != EcuPressureState::Green,
+
+                    let requested =
+                        WorkloadRegime::from_u8(power_bg.workload_regime.load(Ordering::Relaxed));
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref mut act) = nvml {
+                        let mw = act.read_power_mw();
+                        power_bg.gpu_power_mw.store(mw, Ordering::Relaxed);
+                        let desired_cap = policy.target_sm_clock(requested, temp_c);
+                        if let Some(new_cap) = clock_gov.update(desired_cap, Instant::now()) {
+                            if act.apply_clock_cap(new_cap) {
+                                power_bg
+                                    .gpu_sm_clock_cap_mhz
+                                    .store(new_cap.reported_max_mhz(), Ordering::Relaxed);
+                                power_bg
+                                    .clock_cap_transitions
+                                    .fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                power_bg
+                                    .clock_control_active
+                                    .store(false, Ordering::Relaxed);
+                                power_bg.gpu_sm_clock_cap_mhz.store(0, Ordering::Relaxed);
+                            }
+                        }
+                    }
+
+                    // Back off to 1 Hz while completely idle so E-cores stay asleep; wake
+                    // immediately via `wake_cv` when work arrives or on shutdown.
+                    let sleep_for = if requested == WorkloadRegime::Idle {
+                        ECU_IDLE_POLL_INTERVAL
+                    } else {
+                        ECU_ACTIVE_POLL_INTERVAL
                     };
-                    packed_bg.store(snap.pack(), Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_millis(100));
+                    if let Ok(mut woken) = power_bg.wake_lock.lock() {
+                        if !*woken && !stop_bg.load(Ordering::Relaxed) {
+                            let (guard, _) = power_bg
+                                .wake_cv
+                                .wait_timeout(woken, sleep_for)
+                                .unwrap_or_else(|e| e.into_inner());
+                            woken = guard;
+                        }
+                        *woken = false;
+                    } else {
+                        std::thread::sleep(sleep_for);
+                    }
                 }
             })
             .ok();
@@ -805,6 +1512,8 @@ impl EcuSupervisor {
         Self {
             packed,
             pressure_transitions,
+            power,
+            policy,
             stop,
             handle,
         }
@@ -813,6 +1522,41 @@ impl EcuSupervisor {
     /// Lock-free ~10 ns snapshot read on the hot decode path.
     pub fn snapshot(&self) -> EcuSnapshot {
         EcuSnapshot::unpack(self.packed.load(Ordering::Relaxed))
+    }
+
+    /// Active power mode (`Full`, `Auto`, or `Eco`).
+    pub const fn power_mode(&self) -> PowerMode {
+        self.policy.mode
+    }
+
+    /// Derived hardware-parametric power policy.
+    pub const fn power_policy(&self) -> PowerPolicy {
+        self.policy
+    }
+
+    /// Publishes the current workload phase from the hot GPU worker (~2 ns atomic store; wakes
+    /// the slow supervisor immediately when stepping UP or leaving Idle so SM clocks boost
+    /// with zero wait).
+    pub fn set_workload_regime(&self, regime: WorkloadRegime) {
+        let prev = self
+            .power
+            .workload_regime
+            .swap(regime as u8, Ordering::Relaxed);
+        if prev != regime as u8
+            && (prev == WorkloadRegime::Idle as u8
+                || matches!(
+                    regime,
+                    WorkloadRegime::ComputePrefill | WorkloadRegime::HighBatchDecode
+                ))
+        {
+            self.power.notify_supervisor();
+        }
+    }
+
+    /// Current effective workload regime taking thermal guard into account.
+    pub fn effective_workload_regime(&self) -> WorkloadRegime {
+        let raw = WorkloadRegime::from_u8(self.power.workload_regime.load(Ordering::Relaxed));
+        self.policy.effective_regime(raw, self.snapshot().temp_c)
     }
 
     /// Number of memory-pressure state transitions observed since engine startup.
@@ -827,6 +1571,8 @@ impl EcuSupervisor {
             telemetry,
             packed: Arc::clone(&self.packed),
             pressure_transitions: Arc::clone(&self.pressure_transitions),
+            power: Arc::clone(&self.power),
+            policy: self.policy,
         }
     }
 }
@@ -838,12 +1584,18 @@ pub struct EcuTelemetryReader {
     telemetry: Arc<EcuTelemetryAtomics>,
     packed: Arc<AtomicU64>,
     pressure_transitions: Arc<AtomicU64>,
+    power: Arc<PowerSupervisorState>,
+    policy: PowerPolicy,
 }
 
 impl EcuTelemetryReader {
     /// Constructs a static lock-free reader (Green pressure, zero background thread) for tests
     /// or non-CUDA states.
     pub fn static_for_mode(sched_mode: SchedMode) -> Self {
+        Self::static_for_modes(sched_mode, PowerMode::default())
+    }
+
+    pub fn static_for_modes(sched_mode: SchedMode, power_mode: PowerMode) -> Self {
         let initial = EcuSnapshot {
             pressure: EcuPressureState::Green,
             storage_mode: EcuStorageMode::ServeHot,
@@ -856,13 +1608,19 @@ impl EcuTelemetryReader {
             telemetry: Arc::new(EcuTelemetryAtomics::new(sched_mode)),
             packed: Arc::new(AtomicU64::new(initial.pack())),
             pressure_transitions: Arc::new(AtomicU64::new(0)),
+            power: Arc::new(PowerSupervisorState::new(power_mode)),
+            policy: PowerPolicy::for_mode(power_mode, false),
         }
     }
 
     pub fn snapshot(&self) -> EcuTelemetrySnapshot {
         let sup = EcuSnapshot::unpack(self.packed.load(Ordering::Relaxed));
-        self.telemetry
-            .snapshot_from_parts(sup, self.pressure_transitions.load(Ordering::Relaxed))
+        self.telemetry.snapshot_from_parts_and_power(
+            sup,
+            self.pressure_transitions.load(Ordering::Relaxed),
+            &self.power,
+            &self.policy,
+        )
     }
 
     pub fn snapshot_json(&self) -> serde_json::Value {
@@ -948,6 +1706,12 @@ pub struct EcuTelemetryAtomics {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EcuTelemetrySnapshot {
     pub sched_mode: &'static str,
+    pub power_mode: &'static str,
+    pub workload_regime: &'static str,
+    pub gpu_power_mw: u32,
+    pub gpu_sm_clock_cap_mhz: u32,
+    pub clock_control_active: bool,
+    pub clock_cap_transitions: u64,
     pub pressure_state: &'static str,
     pub pressure_transitions: u64,
     pub avail_mib: u32,
@@ -1032,7 +1796,12 @@ impl EcuTelemetryAtomics {
     }
 
     pub fn snapshot(&self, supervisor: &EcuSupervisor) -> EcuTelemetrySnapshot {
-        self.snapshot_from_parts(supervisor.snapshot(), supervisor.pressure_transitions())
+        self.snapshot_from_parts_and_power(
+            supervisor.snapshot(),
+            supervisor.pressure_transitions(),
+            &supervisor.power,
+            &supervisor.policy,
+        )
     }
 
     pub fn snapshot_from_parts(
@@ -1040,8 +1809,28 @@ impl EcuTelemetryAtomics {
         sup: EcuSnapshot,
         pressure_transitions: u64,
     ) -> EcuTelemetrySnapshot {
+        let default_power = PowerSupervisorState::new(PowerMode::default());
+        let default_policy = PowerPolicy::for_mode(PowerMode::default(), false);
+        self.snapshot_from_parts_and_power(sup, pressure_transitions, &default_power, &default_policy)
+    }
+
+    fn snapshot_from_parts_and_power(
+        &self,
+        sup: EcuSnapshot,
+        pressure_transitions: u64,
+        power: &PowerSupervisorState,
+        policy: &PowerPolicy,
+    ) -> EcuTelemetrySnapshot {
+        let raw_regime = WorkloadRegime::from_u8(power.workload_regime.load(Ordering::Relaxed));
+        let eff_regime = policy.effective_regime(raw_regime, sup.temp_c);
         EcuTelemetrySnapshot {
             sched_mode: self.sched_mode.as_str(),
+            power_mode: power.power_mode.as_str(),
+            workload_regime: eff_regime.as_str(),
+            gpu_power_mw: power.gpu_power_mw.load(Ordering::Relaxed),
+            gpu_sm_clock_cap_mhz: power.gpu_sm_clock_cap_mhz.load(Ordering::Relaxed),
+            clock_control_active: power.clock_control_active.load(Ordering::Relaxed),
+            clock_cap_transitions: power.clock_cap_transitions.load(Ordering::Relaxed),
             pressure_state: sup.pressure.as_str(),
             pressure_transitions,
             avail_mib: sup.avail_mib,
@@ -1064,6 +1853,7 @@ impl EcuTelemetryAtomics {
 impl Drop for EcuSupervisor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.power.notify_supervisor();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1396,5 +2186,167 @@ mod tests {
         }
         let ranked = detect_performance_cpu_ids_with_l3(&cores);
         assert_eq!(ranked, vec![15, 16, 17, 18, 19, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn power_mode_parses_full_auto_and_eco_variants() {
+        assert_eq!(PowerMode::parse_str("full"), Some(PowerMode::Full));
+        assert_eq!(PowerMode::parse_str("full-power"), Some(PowerMode::Full));
+        assert_eq!(PowerMode::parse_str("performance"), Some(PowerMode::Full));
+        assert_eq!(PowerMode::parse_str("auto"), Some(PowerMode::Auto));
+        assert_eq!(PowerMode::parse_str("balanced"), Some(PowerMode::Auto));
+        assert_eq!(PowerMode::parse_str("eco"), Some(PowerMode::Eco));
+        assert_eq!(PowerMode::parse_str("low-power"), Some(PowerMode::Eco));
+        assert_eq!(PowerMode::parse_str("invalid"), None);
+        assert_eq!(PowerMode::default(), PowerMode::Auto);
+    }
+
+    #[test]
+    fn power_policy_distinguishes_full_auto_and_eco_throughput_vs_power_tradeoffs() {
+        let full = PowerPolicy::for_mode(PowerMode::Full, true);
+        let auto = PowerPolicy::for_mode(PowerMode::Auto, true);
+        let eco = PowerPolicy::for_mode(PowerMode::Eco, true);
+
+        // Full power never caps SM clocks, never shrinks K/prefill, and keeps tree speculation on.
+        assert_eq!(full.target_sm_clock(WorkloadRegime::Idle, 60), SmClockCap::Unlocked);
+        assert_eq!(
+            full.target_sm_clock(WorkloadRegime::MemBoundDecode, 85),
+            SmClockCap::Unlocked
+        );
+        assert_eq!(full.max_single_stream_drafts(7, 85), 7);
+        assert!(full.allow_dflash2_tree(85));
+        assert_eq!(full.spec_energy_multiplier(85), 1.0);
+        assert_eq!(full.prefill_chunk_cap(4096, 85), 4096);
+        assert_eq!(full.eco_coalesce_window(), Duration::ZERO);
+
+        // Auto caps idle and memory-bound decode clocks to bandwidth knee, unlocks for prefill/high-batch,
+        // keeps full throughput knobs under normal temps, and only derates under ThermalGuard (>= 75 C).
+        assert_eq!(
+            auto.target_sm_clock(WorkloadRegime::Idle, 60),
+            SmClockCap::Locked {
+                min_mhz: 300,
+                max_mhz: 600
+            }
+        );
+        assert_eq!(
+            auto.target_sm_clock(WorkloadRegime::MemBoundDecode, 62),
+            SmClockCap::Locked {
+                min_mhz: 300,
+                max_mhz: 1450
+            }
+        );
+        assert_eq!(
+            auto.target_sm_clock(WorkloadRegime::HighBatchDecode, 62),
+            SmClockCap::Unlocked
+        );
+        assert_eq!(
+            auto.target_sm_clock(WorkloadRegime::ComputePrefill, 62),
+            SmClockCap::Unlocked
+        );
+        assert_eq!(auto.max_single_stream_drafts(7, 62), 7);
+        assert!(auto.allow_dflash2_tree(62));
+        assert_eq!(auto.prefill_chunk_cap(4096, 62), 4096);
+        assert_eq!(auto.eco_coalesce_window(), Duration::ZERO);
+        // Thermal guard kicks in at 75 C in Auto.
+        assert_eq!(
+            auto.effective_regime(WorkloadRegime::ComputePrefill, 78),
+            WorkloadRegime::ThermalGuard
+        );
+        assert_eq!(auto.max_single_stream_drafts(7, 78), 4);
+        assert!(!auto.allow_dflash2_tree(78));
+        assert!(auto.spec_energy_multiplier(78) > 1.0);
+        assert_eq!(auto.prefill_chunk_cap(4096, 78), 1024);
+
+        // Eco aggressively reduces clocks, draft depth, tree speculation, prefill spikes, and coalesces.
+        assert_eq!(
+            eco.target_sm_clock(WorkloadRegime::MemBoundDecode, 55),
+            SmClockCap::Locked {
+                min_mhz: 300,
+                max_mhz: 1150
+            }
+        );
+        assert_eq!(
+            eco.target_sm_clock(WorkloadRegime::ComputePrefill, 55),
+            SmClockCap::Locked {
+                min_mhz: 300,
+                max_mhz: 1800
+            }
+        );
+        assert_eq!(eco.max_single_stream_drafts(7, 55), 4);
+        assert!(!eco.allow_dflash2_tree(55));
+        assert!(eco.spec_energy_multiplier(55) > 1.25);
+        assert_eq!(eco.prefill_chunk_cap(4096, 55), 1024);
+        assert_eq!(eco.eco_coalesce_window(), Duration::from_millis(3));
+        // Eco thermal guard triggers earlier (65 C).
+        assert_eq!(eco.max_single_stream_drafts(7, 66), 2);
+        assert_eq!(eco.prefill_chunk_cap(4096, 66), 512);
+    }
+
+    #[test]
+    fn power_clock_governor_boosts_immediately_and_dwells_before_stepping_down() {
+        let t0 = Instant::now();
+        let mut gov = PowerClockGovernor::new(Duration::from_millis(500));
+        let decode_cap = SmClockCap::Locked {
+            min_mhz: 300,
+            max_mhz: 1450,
+        };
+        let idle_cap = SmClockCap::Locked {
+            min_mhz: 300,
+            max_mhz: 600,
+        };
+
+        // Initial state is Unlocked. Requesting decode_cap (step DOWN) must dwell 500 ms.
+        assert_eq!(gov.update(decode_cap, t0), None);
+        assert_eq!(gov.update(decode_cap, t0 + Duration::from_millis(499)), None);
+        assert_eq!(
+            gov.update(decode_cap, t0 + Duration::from_millis(500)),
+            Some(decode_cap)
+        );
+
+        // Requesting prefill boost (step UP to Unlocked) fires IMMEDIATELY (0 ms dwell).
+        assert_eq!(
+            gov.update(SmClockCap::Unlocked, t0 + Duration::from_millis(505)),
+            Some(SmClockCap::Unlocked)
+        );
+
+        // Stepping down again starts a fresh dwell window; interrupting resets the timer.
+        assert_eq!(gov.update(idle_cap, t0 + Duration::from_millis(600)), None);
+        assert_eq!(
+            gov.update(SmClockCap::Unlocked, t0 + Duration::from_millis(900)),
+            None
+        );
+        assert_eq!(gov.update(idle_cap, t0 + Duration::from_millis(1000)), None);
+        assert_eq!(
+            gov.update(idle_cap, t0 + Duration::from_millis(1500)),
+            Some(idle_cap)
+        );
+    }
+
+    #[test]
+    fn ecu_supervisor_and_telemetry_expose_power_mode_and_workload_regime() {
+        let sup = EcuSupervisor::start_with_power_mode(false, 8 * 1024 * 1024 * 1024, PowerMode::Eco);
+        assert_eq!(sup.power_mode(), PowerMode::Eco);
+        sup.set_workload_regime(WorkloadRegime::MemBoundDecode);
+
+        let tel = Arc::new(EcuTelemetryAtomics::new(SchedMode::EcuAdaptive));
+        let reader = sup.telemetry_reader(Arc::clone(&tel));
+        let json = reader.snapshot_json();
+        assert_eq!(json["power_mode"], "eco");
+        assert_eq!(json["workload_regime"], "mem-bound-decode");
+        assert_eq!(json["gpu_sm_clock_cap_mhz"], 0);
+        assert_eq!(json["clock_control_active"], false);
+        assert_eq!(json["clock_cap_transitions"], 0);
+    }
+
+    #[test]
+    fn pr2_codex_discrete_gpu_clock_policy_uses_nvml_gpu_temp_not_hot_cpu_sysfs() {
+        // Discrete GPU with NVML temp uses NVML GPU temp (62 C), ignoring hot 95 C CPU thermal zone.
+        assert_eq!(select_gpu_clock_temp_c(false, Some(62), 95), 62);
+        // Discrete GPU without NVML temp never lets CPU thermal zone falsely throttle the GPU.
+        assert_eq!(select_gpu_clock_temp_c(false, None, 95), 0);
+        // Unified-memory SoC (GB10) falls back to SoC thermal zone when NVML temp is absent,
+        // and still prefers NVML GPU temp when present.
+        assert_eq!(select_gpu_clock_temp_c(true, None, 86), 86);
+        assert_eq!(select_gpu_clock_temp_c(true, Some(74), 86), 74);
     }
 }

@@ -1,0 +1,9 @@
+# Minimal, dated allowlist for Layer 1 Static Dead-Code Watchdog (`scripts/watchdog_static.py`).
+# Every entry MUST carry a concrete `reason` and ISO `added_date` (YYYY-MM-DD).
+
+[dead_kernel_allowlist]
+apply_row_scale_f32 = { added_date = "2026-12-09", reason = "Example-only sm_121 reference kernel in qwen4_sm121.cu (used by qwen4-kernels examples)." }
+argmax_vocab = { added_date = "2026-12-09", reason = "Example-only sm_121 reference kernel in qwen4_sm121.cu (used by qwen4-kernels examples)." }
+f32_to_fp8_tensor = { added_date = "2026-12-09", reason = "Example-only sm_121 reference kernel in qwen4_sm121.cu (used by qwen4-kernels examples)." }
+fused_full_attn_decode_d256 = { added_date = "2026-12-09", reason = "Example-only sm_121 reference kernel in qwen4_sm121.cu (used by qwen4-kernels examples)." }
+fused_ple_engram_layer1_4x2048 = { added_date = "2026-12-09", reason = "Example-only sm_121 reference kernel in qwen4_sm121.cu (used by qwen4-kernels examples)." }

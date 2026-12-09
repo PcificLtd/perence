@@ -129,8 +129,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
                 wv[pass] = make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        const uint2* swp = reinterpret_cast<const uint2*>(w_scales + (size_t)(vt + tid) * 128 + kt * 8);
         const uint2 sw = (vt + tid < v_end)
-            ? *reinterpret_cast<const uint2*>(w_scales + (size_t)(vt + tid) * 128 + kt * 8)
+            ? (share_w_l2 ? *swp : ld_cs_u2_sm120(swp))
             : make_uint2(0u, 0u);
 
         *reinterpret_cast<uint4*>(&s_a[ld_r0][ld_col]) = a0;
@@ -148,16 +149,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_ma
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int bo = (kk << 5) + (tq << 2);
-            uint32_t af[M_TILES][4];
-            uint32_t sfa[M_TILES];
+            uint32_t af[M_TILES][4] = {};
+            uint32_t sfa[M_TILES] = {};
             #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
-                const int r = mt * 16 + g;
-                af[mt][0] = lds_b32_v26(&s_a[r][bo]);
-                af[mt][1] = lds_b32_v26(&s_a[r + 8][bo]);
-                af[mt][2] = lds_b32_v26(&s_a[r][bo + 16]);
-                af[mt][3] = lds_b32_v26(&s_a[r + 8][bo + 16]);
-                sfa[mt] = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
+                if (row0 + mt * 16 < B) {
+                    const int r = mt * 16 + g;
+                    af[mt][0] = lds_b32_v26(&s_a[r][bo]);
+                    af[mt][1] = lds_b32_v26(&s_a[r + 8][bo]);
+                    af[mt][2] = lds_b32_v26(&s_a[r][bo + 16]);
+                    af[mt][3] = lds_b32_v26(&s_a[r + 8][bo + 16]);
+                    sfa[mt] = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
+                }
             }
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {

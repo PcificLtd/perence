@@ -265,9 +265,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
     const float dts = down_ts[e];
     pdl_launch_dependents();
 
-    __shared__ __align__(16) uint4 s_mid[8][64];
-    __shared__ int32_t s_ent[8];
-    __shared__ float s_wscale[8];
+    __shared__ __align__(16) uint4 s_mid[4][64];
+    __shared__ int32_t s_ent[4];
+    __shared__ float s_wscale[4];
 
     const int m_r = tid >> 6;
     const int m_c = tid & 63;
@@ -275,17 +275,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
     const int m_hl = m_c >> 2;
     const int sm_idx = (m_j << 4) | (m_hl ^ (m_j << 1)); // zero-conflict XOR swizzle
 
-    for (int base = beg; base < end; base += 8) {
-        const int chunk_n = min(8, end - base);
+    for (int base = beg; base < end; base += 4) {
+        const int chunk_n = min(4, end - base);
         if (tid < chunk_n) {
             const int ent = group_entries[base + tid];
             s_ent[tid] = ent;
             s_wscale[tid] = topk_weights[ent] * dts;
         }
-        #pragma unroll 2
-        for (int k = m_r; k < chunk_n; k += 4) {
-            const int ent = group_entries[base + k];
-            s_mid[k][sm_idx] = reinterpret_cast<const uint4*>(mid_in_bf + (size_t)ent * 512)[m_c];
+        if (m_r < chunk_n) {
+            const int ent = group_entries[base + m_r];
+            s_mid[m_r][sm_idx] = reinterpret_cast<const uint4*>(mid_in_bf + (size_t)ent * 512)[m_c];
         }
         __syncthreads();
 
@@ -901,14 +900,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
         }
         __syncthreads();
 
-        const uint4 gw0 = ld_cs_u4_sm120(g_ptr + lane);
-        const uint4 uw0 = ld_cs_u4_sm120(u_ptr + lane);
-        const uint16_t gs0_u16 = ld_cs_u16_sm120(gs_ptr + lane);
-        const uint16_t us0_u16 = ld_cs_u16_sm120(us_ptr + lane);
-        const uint4 gw1 = ld_cs_u4_sm120(g_ptr + lane + 32);
-        const uint4 uw1 = ld_cs_u4_sm120(u_ptr + lane + 32);
-        const uint16_t gs1_u16 = ld_cs_u16_sm120(gs_ptr + lane + 32);
-        const uint16_t us1_u16 = ld_cs_u16_sm120(us_ptr + lane + 32);
+        const bool more_chunks = (base + 4 < end);
+        const uint4 gw0 = more_chunks ? ld_l2_normal_u4_sm120(g_ptr + lane) : ld_cs_u4_sm120(g_ptr + lane);
+        const uint4 uw0 = more_chunks ? ld_l2_normal_u4_sm120(u_ptr + lane) : ld_cs_u4_sm120(u_ptr + lane);
+        const uint16_t gs0_u16 = more_chunks ? ld_l2_normal_u16_sm120(gs_ptr + lane) : ld_cs_u16_sm120(gs_ptr + lane);
+        const uint16_t us0_u16 = more_chunks ? ld_l2_normal_u16_sm120(us_ptr + lane) : ld_cs_u16_sm120(us_ptr + lane);
+        const uint4 gw1 = more_chunks ? ld_l2_normal_u4_sm120(g_ptr + lane + 32) : ld_cs_u4_sm120(g_ptr + lane + 32);
+        const uint4 uw1 = more_chunks ? ld_l2_normal_u4_sm120(u_ptr + lane + 32) : ld_cs_u4_sm120(u_ptr + lane + 32);
+        const uint16_t gs1_u16 = more_chunks ? ld_l2_normal_u16_sm120(gs_ptr + lane + 32) : ld_cs_u16_sm120(gs_ptr + lane + 32);
+        const uint16_t us1_u16 = more_chunks ? ld_l2_normal_u16_sm120(us_ptr + lane + 32) : ld_cs_u16_sm120(us_ptr + lane + 32);
 
         float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};

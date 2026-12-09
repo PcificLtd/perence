@@ -691,14 +691,59 @@ impl ConversationCheckpointStore {
         self.evict_ssd_overflow()?;
         Ok(PutOutcome::Stored(tier))
     }
+}
 
-    /// Lock-free I/O variant of [`Self::put_checkpoint`]: inserts into the in-memory index
-    /// without performing any file I/O or CRC32C under the store lock. Returns any RAM overflow
-    /// entries to spill outside the lock via [`Self::execute_ssd_spill`] + [`Self::commit_ssd_spill`].
-    pub fn put_checkpoint_no_io(
+/// Checkpoint payload and SHA-256 prefix key prepared completely outside the store mutex so
+/// [`ConversationCheckpointStore::put_preencoded_checkpoint_no_io`] performs only O(1) map
+/// metadata insertion under lock.
+#[derive(Debug, Clone)]
+pub struct PreencodedCheckpoint {
+    pub prefix_key: Key256,
+    pub payload: Arc<[u8]>,
+}
+
+/// Parameters for inserting a [`PreencodedCheckpoint`] without rehashing or copying under lock.
+#[derive(Debug)]
+pub struct PreencodedCheckpointPut<'a> {
+    pub tenant_id: &'a str,
+    pub run_id: &'a str,
+    pub depth: usize,
+    pub pre: PreencodedCheckpoint,
+    pub deletion_fence: Option<(&'a RunDeletionFence, RunGeneration)>,
+}
+
+impl ConversationCheckpointStore {
+    /// Computes the SHA-256 prefix key and converts `payload` into a shared `Arc<[u8]>` outside
+    /// any store lock so large (30-300 MiB) checkpoint saves never stall concurrent readers.
+    pub fn prepare_checkpoint_off_lock(
+        prefix: &PrefixKeyInput<'_>,
+        depth: usize,
+        payload: Vec<u8>,
+    ) -> Result<PreencodedCheckpoint, SessionCacheError> {
+        if depth == 0 {
+            return Err(SessionCacheError::InvalidInput(
+                "checkpoint depth must be at least 1 token".into(),
+            ));
+        }
+        let prefix_key = prefix.keys_at(&[depth])?[0].ok_or_else(|| {
+            SessionCacheError::InvalidInput(format!(
+                "checkpoint depth {} exceeds prompt length {}",
+                depth,
+                prefix.token_ids.len()
+            ))
+        })?;
+        Ok(PreencodedCheckpoint {
+            prefix_key,
+            payload: Arc::from(payload),
+        })
+    }
+
+    /// Inserts a pre-hashed, pre-allocated [`PreencodedCheckpoint`] into the in-memory index
+    /// without hashing, copying the payload, or performing file I/O under the store lock.
+    pub fn put_preencoded_checkpoint_no_io(
         &mut self,
         policy: CacheRetentionPolicy,
-        put: CheckpointPut<'_>,
+        put: PreencodedCheckpointPut<'_>,
         now: SystemTime,
     ) -> Result<(PutOutcome, Vec<PendingSsdSpill>), SessionCacheError> {
         let Some(ttl) = policy.clamped_ttl(self.config.max_ttl) else {
@@ -714,24 +759,18 @@ impl ConversationCheckpointStore {
                 "checkpoint depth must be at least 1 token".into(),
             ));
         }
-        let prefix_key = put.prefix.keys_at(&[put.depth])?[0].ok_or_else(|| {
-            SessionCacheError::InvalidInput(format!(
-                "checkpoint depth {} exceeds prompt length {}",
-                put.depth,
-                put.prefix.token_ids.len()
-            ))
-        })?;
         if put
             .deletion_fence
             .is_some_and(|(fence, generation)| !fence.admits(put.tenant_id, put.run_id, generation))
         {
             return Ok((PutOutcome::SkippedDeletedRun, Vec::new()));
         }
+        let prefix_key = put.pre.prefix_key;
         let id = entry_id(put.tenant_id, put.run_id, &prefix_key);
         self.remove_entry(&id)?;
 
         let expires_at = now + ttl;
-        let payload_arc: Arc<[u8]> = Arc::from(put.payload);
+        let payload_arc = put.pre.payload;
         let mut spills = Vec::new();
         let tier = if payload_arc.len() <= self.config.ram_budget_bytes {
             self.ram_bytes += payload_arc.len();
@@ -824,6 +863,37 @@ impl ConversationCheckpointStore {
             return Ok((PutOutcome::Dropped, Vec::new()));
         };
         Ok((PutOutcome::Stored(tier), spills))
+    }
+
+    /// Lock-free I/O variant of [`Self::put_checkpoint`]: inserts into the in-memory index
+    /// without performing any file I/O or CRC32C under the store lock. Returns any RAM overflow
+    /// entries to spill outside the lock via [`Self::execute_ssd_spill`] + [`Self::commit_ssd_spill`].
+    pub fn put_checkpoint_no_io(
+        &mut self,
+        policy: CacheRetentionPolicy,
+        put: CheckpointPut<'_>,
+        now: SystemTime,
+    ) -> Result<(PutOutcome, Vec<PendingSsdSpill>), SessionCacheError> {
+        if policy.clamped_ttl(self.config.max_ttl).is_none() {
+            return Ok((PutOutcome::SkippedZeroDataRetention, Vec::new()));
+        }
+        if put.tenant_id.is_empty() || put.run_id.is_empty() {
+            return Err(SessionCacheError::InvalidInput(
+                "tenant_id and run_id must not be empty".into(),
+            ));
+        }
+        let pre = Self::prepare_checkpoint_off_lock(put.prefix, put.depth, put.payload.to_vec())?;
+        self.put_preencoded_checkpoint_no_io(
+            policy,
+            PreencodedCheckpointPut {
+                tenant_id: put.tenant_id,
+                run_id: put.run_id,
+                depth: put.depth,
+                pre,
+                deletion_fence: put.deletion_fence,
+            },
+            now,
+        )
     }
 
     /// Executes an SSD spill completely outside the store lock (CRC32C + atomic file write).
@@ -2772,5 +2842,54 @@ mod tests {
             nofsync_ms,
             fsync_ms / nofsync_ms.max(1e-6),
         );
+    }
+
+    #[test]
+    fn batch7_preencoded_checkpoint_inserts_without_rehash_or_copy() {
+        let mut store = ConversationCheckpointStore::new(CheckpointStoreConfig {
+            ram_budget_bytes: 16 * 1024 * 1024,
+            ssd_dir: None,
+            max_ttl: Duration::from_secs(3600),
+        })
+        .expect("store");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let tokens: Vec<i32> = (1..=512).collect();
+        let prefix = PrefixKeyInput {
+            tenant_salt: b"tenant-a",
+            weights_fingerprint: 0xDEAD_BEEF,
+            token_ids: &tokens,
+            image_hashes: &[],
+            mrope_positions: &[],
+        };
+        let payload = vec![0x42u8; 4096];
+        let pre = ConversationCheckpointStore::prepare_checkpoint_off_lock(&prefix, 512, payload)
+            .expect("off-lock prepare");
+        let ptr_before = pre.payload.as_ptr();
+        let (outcome, spills) = store
+            .put_preencoded_checkpoint_no_io(
+                CacheRetentionPolicy::from_client(false, None),
+                PreencodedCheckpointPut {
+                    tenant_id: "tenant-a",
+                    run_id: "run-1",
+                    depth: 512,
+                    pre,
+                    deletion_fence: None,
+                },
+                now,
+            )
+            .expect("preencoded insert");
+        assert_eq!(outcome, PutOutcome::Stored(Tier::HostRam));
+        assert!(spills.is_empty());
+        let step = store
+            .lookup_best_no_io("tenant-a", "run-1", &prefix, now)
+            .expect("restore")
+            .expect("hit");
+        match step {
+            LookupStep::Hit(h) => {
+                assert_eq!(h.depth, 512);
+                assert_eq!(h.payload.as_ptr(), ptr_before, "Arc<[u8]> must be stored zero-copy");
+            }
+            LookupStep::NeedSsdRead(_) => panic!("expected HostRam hit"),
+        }
     }
 }

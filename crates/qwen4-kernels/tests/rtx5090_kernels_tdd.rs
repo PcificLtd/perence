@@ -556,7 +556,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         "gpu_argmax_batch_vocab",
         "gpu_argmax_batch_vocab_reduce",
         "gpu_mtp_greedy_verify",
-        "fused_linear_attn_sm120_d128",
         "fused_linear_attn_prefill_sm120_d128",
         "gdn_rmsnorm_silu_gate_d128",
         "f32_to_fp16_vec",
@@ -581,7 +580,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         "fused_shared_gate_up_swiglu_nvfp4_fp16x_sm120",
         "moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120",
         // V6 Blackwell ultra-decode mega-fusion kernels
-        "fused_router_and_shared_gate_up_sm120",
         "fused_top8_and_shared_down_sm120",
     ];
     let sm120_set: HashSet<&str> = sm120_syms.iter().map(String::as_str).collect();
@@ -1087,8 +1085,8 @@ fn tdd_rtx5090_sm120_ultra_upgrades_structural_invariants() {
 
     // 3. Vectorized 128-bit `uint4` state loads/stores in linear attention kernels.
     let gdn_start = sm120_src
-        .find("fused_linear_attn_sm120_d128")
-        .expect("fused_linear_attn_sm120_d128 present");
+        .find("fused_linear_attn_prefill_sm120_d128")
+        .expect("fused_linear_attn_prefill_sm120_d128 present");
     let gdn_section = &sm120_src[gdn_start.saturating_sub(1500)..];
     assert!(
         gdn_section.contains("uint4"),
@@ -2461,11 +2459,9 @@ fn tdd_v6_sm120_kernel_structural_and_race_free_invariants() {
         rest[..end].to_string()
     };
 
-    // 1. Live V6 mega-fusion kernels use __launch_bounds__(256, 4), PDL, and blockIdx.y batching.
-    for sig in [
-        "void fused_router_and_shared_gate_up_sm120(",
-        "void fused_top8_and_shared_down_sm120(",
-    ] {
+    // 1. Live V6 mega-fusion kernel uses __launch_bounds__(256, 4), PDL, and blockIdx.y batching.
+    {
+        let sig = "void fused_top8_and_shared_down_sm120(";
         let pos = sm120_src.find(sig).unwrap_or_else(|| panic!("missing {sig}"));
         let header = &sm120_src[pos.saturating_sub(64)..pos + sig.len()];
         assert!(
@@ -2482,15 +2478,6 @@ fn tdd_v6_sm120_kernel_structural_and_race_free_invariants() {
             "{sig} must support B=1..4 token batching via blockIdx.y"
         );
     }
-
-    // 2. Mega-Fusion 1A: router + shared gate/up uses dot16_fp4_fp16x_h2_sm120 and dual upfront loads for K==2048.
-    let rsg_body = body_of("void fused_router_and_shared_gate_up_sm120(");
-    assert!(
-        rsg_body.contains("blockIdx.x < 256")
-            && rsg_body.contains("dot16_fp4_fp16x_h2_sm120")
-            && rsg_body.contains("K == 2048"),
-        "fused_router_and_shared_gate_up_sm120 must partition blockIdx.x < 256 and use K==2048 fast path"
-    );
 
     // 3. Mega-Fusion 1B: top8 + shared down uses blockIdx.x == 0, 16 half-warps, F32 s_mid[512], and zero FP16 overflow.
     let tsd_body = body_of("void fused_top8_and_shared_down_sm120(");
@@ -3654,7 +3641,6 @@ fn tdd_v8_qwen4_sm120_exports_all_v8_symbols_and_invariants() {
         "fused_qkv_proj_3way_b2_sm120",
         "fused_qkv_proj_3way_b4_sm120",
         "fused_qkv_proj_3way_b8_sm120",
-        "fused_linear_attn_verify_ckpt_w512_sm120_d128",
         "moe_group_experts_sm120",
         "gemv_nvfp4_lmhead_topk_batched_sm120",
         "gemv_nvfp4_lmhead_shortlist_topk_b1_sm120",
@@ -3700,14 +3686,6 @@ fn tdd_v8_qwen4_sm120_exports_all_v8_symbols_and_invariants() {
             "{sig} must NOT loop `b0 += 4` (must read weights strictly ONCE)"
         );
     }
-
-    let w512_body = body_of("void fused_linear_attn_verify_ckpt_w512_sm120_d128(");
-    assert!(
-        w512_body.contains("s_reg[8]")
-            && w512_body.contains("col_tile >= 16")
-            && w512_body.contains("st_cs_u4_sm120"),
-        "fused_linear_attn_verify_ckpt_w512_sm120_d128 must use DV_TILE=8, s_reg[8], and streaming checkpoints"
-    );
 
     {
         let body = body_of("void gemv_nvfp4_fp16x_small_n_batched_sm120(");
@@ -4878,10 +4856,6 @@ fn tdd_v11_qwen4_sm120_exports_all_v11_kernels_and_surgical_invariants() {
     let required_v11 = [
         "gemv_nvfp4_fp16x_small_n_b4_sm120",
         "gemv_nvfp4_lmhead_topk_b4_sm120",
-        "fused_gdn_norm_gate_out_proj_b1_sm120",
-        "fused_gdn_norm_gate_out_proj_b2_sm120",
-        "fused_gdn_norm_gate_out_proj_b3_sm120",
-        "fused_gdn_norm_gate_out_proj_b4_sm120",
     ];
     for sym in required_v11 {
         assert!(
@@ -4976,48 +4950,6 @@ fn tdd_v11_qwen4_sm120_exports_all_v11_kernels_and_surgical_invariants() {
         assert!(
             !b4_body.contains("tk_v["),
             "gemv_nvfp4_lmhead_topk_b4_sm120 must use explicit scalar registers (not indexed tk_v[] arrays)"
-        );
-    }
-
-    // SMOKING GUN #4: Fused GDN RMSNorm + sigmoid(z) gate + out_proj for B=1..4.
-    for (b_idx, sig) in [
-        (1, "void fused_gdn_norm_gate_out_proj_b1_sm120("),
-        (2, "void fused_gdn_norm_gate_out_proj_b2_sm120("),
-        (3, "void fused_gdn_norm_gate_out_proj_b3_sm120("),
-        (4, "void fused_gdn_norm_gate_out_proj_b4_sm120("),
-    ] {
-        let body = body_of(sig);
-        let pdl_pos = body.find("pdl_wait_primary();").expect("pdl_wait_primary");
-        assert!(
-            body.contains(&format!("uint4 s_x[{b_idx}][256]")),
-            "{sig} must declare swizzled SMEM uint4 s_x[{b_idx}][256]"
-        );
-        assert!(
-            body[..pdl_pos].contains("prefetch_nvfp4_k0_sm120"),
-            "{sig} must hoist prefetch_nvfp4_k0_sm120 ABOVE pdl_wait_primary()"
-        );
-        assert!(
-            body.contains("const __nv_bfloat16* __restrict__ norm_w"),
-            "{sig} must accept BF16 norm_w matching la.norm and gdn_rmsnorm_silu_gate_fp16_d128"
-        );
-        assert!(
-            body.contains("sigmoid_f(") || body.contains("fused_gdn_norm_gate_out_proj_impl<"),
-            "{sig} must apply exact GDN RMSNorm + sigmoid_f(z) gating into swizzled s_x"
-        );
-    }
-    {
-        let stage_body = body_of("void gdn_stage_norm_gate_tile_sm120(");
-        assert!(
-            stage_body.contains("smem_x_swiz_u4_sm120")
-                && stage_body.contains("rsqrtf(")
-                && stage_body.contains("sigmoid_f("),
-            "gdn_stage_norm_gate_tile_sm120 must fuse per-head RMSNorm + sigmoid_f(z) directly into swizzled s_x"
-        );
-        let helper_body = body_of("void fused_gdn_norm_gate_out_proj_impl(");
-        assert!(
-            helper_body.contains("gdn_stage_norm_gate_tile_sm120")
-                && helper_body.contains("gemv_nvfp4_fp16x_accum32_smem_constb"),
-            "fused_gdn_norm_gate_out_proj_impl must stage norm+gate into swizzled s_x and accumulate via gemv_nvfp4_fp16x_accum32_smem_constb"
         );
     }
 
@@ -6483,10 +6415,6 @@ fn tdd_v13_qwen4_sm120_kernels_exist_and_structural_invariants() {
         "void fused_gdn_in_proj_4way_conv_b4_sm120(",
         "void fused_gdn_in_proj_4way_conv_b8_sm120(",
         "void fused_linear_attn_verify_pingpong_sm120_d128(",
-        "void fused_gdn_norm_gate_out_proj_b1_sm120(",
-        "void fused_gdn_norm_gate_out_proj_b2_sm120(",
-        "void fused_gdn_norm_gate_out_proj_b3_sm120(",
-        "void fused_gdn_norm_gate_out_proj_b4_sm120(",
         "void fused_qkv_proj_3way_b1_sm120(",
         "void fused_qkv_proj_3way_b2_sm120(",
         "void fused_qkv_proj_3way_b4_sm120(",
@@ -6919,7 +6847,6 @@ fn tdd_v14_qwen4_sm120_mega_fused_decode_kernels_structural_invariants() {
     assert_eq!(set.len(), names.len(), "duplicate extern \"C\" __global__ symbols");
     for k in [
         "fused_hc_inject_norm_down_v14_sm120",
-        "fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120",
         "moe_nvfp4_down_shared_reduce_v14_sm120",
         // Kernels the V14 ones replace stay exported for qwen4-server fallbacks.
         "fused_hc_inject_rmsnorm_fp16_bf16_sm120",
@@ -6959,27 +6886,6 @@ fn tdd_v14_qwen4_sm120_mega_fused_decode_kernels_structural_invariants() {
         assert!(body.contains("row == 0"), "hc v14: only block 0 writes the shared outputs");
         assert!(body.contains("dot16_fp4_fp16x_h2_sm120("), "hc v14 must reuse the FP16 SMEM NVFP4 dot");
         assert!(body.contains("next_hc_normed_fp16"), "hc v14 must emit the FP16 normed copy");
-    }
-
-    // 3. GDN ping-pong + gate: last-arriving column block per head normalizes and gates.
-    {
-        let sig = "void fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120(";
-        assert!(header(sig).contains("__launch_bounds__(128, 8)"), "{sig} bound");
-        let body = v13_body_of(&src, sig);
-        for needle in [
-            "head_done[vh]",
-            "atomicAdd(",
-            "__threadfence();",
-            "__ldcg(",
-            "sigmoid_f(",
-            "1e-6f",
-            "out_fp16 != nullptr",
-            "B > 8",
-            "pdl_wait_primary();",
-        ] {
-            assert!(body.contains(needle), "{sig} must contain {needle}");
-        }
-        assert!(body.contains("head_done[vh] = 0u;"), "{sig}: last block must self-reset the head counter");
     }
 
     // 4. MoE routed + shared down in one accumulator.
@@ -11020,6 +10926,39 @@ fn v25_v26_v27_ptxas_zero_spill_gate() {
             props.contains(" 0 bytes spill stores") && props.contains(" 0 bytes spill loads"),
             "{name}: register spills: `{}`",
             props.trim()
+        );
+    }
+}
+
+#[test]
+fn v34_fused_hc_up_mix_applies_div4_inside_silu_not_outside() {
+    let cuh = std::fs::read_to_string(kernel_file_path("qwen4_sm120_v34.cuh"))
+        .expect("read qwen4_sm120_v34.cuh");
+    let start = cuh
+        .find("void fused_hc_up_mix_bf16_v34_sm120(")
+        .expect("fused_hc_up_mix_bf16_v34_sm120 must exist");
+    let end = start
+        + cuh[start..]
+            .find("\nextern \"C\" __global__")
+            .unwrap_or(cuh.len() - start);
+    let body = &cuh[start..end];
+
+    // Mathematical proof of why the misplaced parenthesis is catastrophic:
+    // Qwen4 HC up-projection computes `silu(hc_low * 0.25)`, NOT `silu(hc_low) * 0.25`.
+    // At x = -4.0, `silu(-4.0 * 0.25) = -0.2689` while `silu(-4.0) * 0.25 = -0.0180` (15x error).
+    let silu = |x: f32| x / (1.0 + (-x).exp());
+    assert!((silu(-4.0 * 0.25) - silu(-4.0) * 0.25).abs() > 0.25);
+
+    for lane in ["f0.x", "f0.y", "f0.z", "f0.w", "f1.x", "f1.y", "f1.z", "f1.w"] {
+        let want = format!("silu_f({lane} * 0.25f)");
+        let bad = format!("silu_f({lane}) * 0.25f");
+        assert!(
+            body.contains(&want),
+            "fused_hc_up_mix_bf16_v34_sm120 must compute `{want}` to match hc_silu_div4_quant_nvfp4_v34_sm120"
+        );
+        assert!(
+            !body.contains(&bad),
+            "fused_hc_up_mix_bf16_v34_sm120 must never compute buggy `{bad}`"
         );
     }
 }

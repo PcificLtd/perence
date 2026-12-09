@@ -199,6 +199,20 @@ impl EngramTable {
         // SAFETY: The Engram table is an immutable read-only weight file mapped for lookup.
         let mmap = unsafe { Mmap::map(&file)? };
 
+        #[cfg(target_os = "linux")]
+        if should_advise_hugepage(file_len) {
+            // Best-effort THP hint on >= 2 MiB Engram tables to cut 4 KiB minor page faults
+            // and TLB pressure on unified-memory hosts without blocking on unavailable THP.
+            // SAFETY: `mmap.as_ptr()` and `mmap.len()` describe the valid mapped region.
+            unsafe {
+                let _ = libc::madvise(
+                    mmap.as_ptr() as *mut libc::c_void,
+                    mmap.len(),
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+        }
+
         Ok(Self {
             #[cfg(target_os = "linux")]
             file,
@@ -376,6 +390,12 @@ impl EngramTable {
     }
 }
 
+/// Returns `true` when a mapped Engram table is large enough (`>= 2 MiB`) to benefit from
+/// Linux `MADV_HUGEPAGE` transparent hugepage backing (up to 512x fewer 4 KiB minor faults).
+pub const fn should_advise_hugepage(len_bytes: usize) -> bool {
+    len_bytes >= 2 * 1024 * 1024
+}
+
 fn host_os_page_size() -> usize {
     #[cfg(unix)]
     {
@@ -412,5 +432,15 @@ mod tests {
         assert_eq!(stats.slices_trimmed, 1);
         assert_eq!(stats.total_bytes_trimmed, OS_PAGE_SIZE * 2);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn engram_hugepage_advice_threshold_matches_2mib_pages() {
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        assert!(!should_advise_hugepage(0));
+        assert!(!should_advise_hugepage(OS_PAGE_SIZE));
+        assert!(!should_advise_hugepage(TWO_MIB - 1));
+        assert!(should_advise_hugepage(TWO_MIB));
+        assert!(should_advise_hugepage(64 * TWO_MIB));
     }
 }

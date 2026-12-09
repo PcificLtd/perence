@@ -11,8 +11,9 @@ use thiserror::Error;
 
 pub use backend::{
     CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, ComputeBackend, CpuBackend,
-    DeviceProperties, L2CachePolicy, L2PersistenceWindow, PdlLaunchAttrs,
-    VMM_DEFAULT_GRANULARITY_BYTES, VmmAllocationPlan, clamp_l2_window_bytes, nvcc_cubin_args,
+    DeviceProperties, KernelCoverageEntry, KernelCoverageTable, L2CachePolicy,
+    L2PersistenceWindow, PdlLaunchAttrs, RuntimeHealthSnapshot, VMM_DEFAULT_GRANULARITY_BYTES,
+    VmmAllocationPlan, clamp_l2_window_bytes, global_kernel_coverage, nvcc_cubin_args,
 };
 #[cfg(feature = "cuda")]
 pub use backend::{

@@ -53,8 +53,9 @@ pub const GB10_REGISTERS_PER_SM: usize = 65_536;
 /// Target RTX 5090 (`sm_120a` GB202) hardware constants.
 pub const RTX5090_SM_COUNT: usize = 170;
 pub const RTX5090_L2_CACHE_BYTES: usize = 96 * 1024 * 1024;
-/// Safe default ceiling when not queried live via `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`.
-pub const RTX5090_MAX_PERSISTING_L2_BYTES: usize = 64 * 1024 * 1024;
+/// Safe default ceiling when not queried live via `CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE`
+/// (measured `60.0 MiB` on RTX 5090 `sm_120a`).
+pub const RTX5090_MAX_PERSISTING_L2_BYTES: usize = 60 * 1024 * 1024;
 pub const RTX5090_SHARED_MEM_PER_SM_BYTES: usize = 100 * 1024;
 pub const RTX5090_VRAM_BYTES: usize = 32 * 1024 * 1024 * 1024;
 
@@ -509,7 +510,7 @@ mod tests {
     fn rtx5090_constants_and_hardware_profiles_match_architecture() {
         assert_eq!(RTX5090_SM_COUNT, 170);
         assert_eq!(RTX5090_L2_CACHE_BYTES, 96 * 1024 * 1024);
-        assert_eq!(RTX5090_MAX_PERSISTING_L2_BYTES, 64 * 1024 * 1024);
+        assert_eq!(RTX5090_MAX_PERSISTING_L2_BYTES, 60 * 1024 * 1024);
         assert_eq!(RTX5090_SHARED_MEM_PER_SM_BYTES, 100 * 1024);
         assert_eq!(RTX5090_VRAM_BYTES, 32 * 1024 * 1024 * 1024);
 

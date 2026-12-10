@@ -1375,7 +1375,9 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
         ("dflash2_qk_norm_rope_kv_write_v15_sm120", &rope15),
     ] {
         assert!(
-            body.contains("const double inv_freq = exp(")
+            body.contains("const double inv_freq =")
+                && (body.contains("const double inv_freq = exp(")
+                    || body.contains("kDflash2InvFreq64[pair]"))
                 && body.contains("const double ang = (double)pos * inv_freq;")
                 && !body.contains("const float inv_freq")
                 && !body.contains("const float ang")

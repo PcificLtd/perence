@@ -691,9 +691,8 @@ fn v30_lmhead_reuses_weights_across_rows_and_preserves_v29_partials() {
         "v_beg=min(vb*chunk,V)",
         "v_end=min(v_beg+chunk,V)",
         "((size_t)row*nvb+vb)*V27_TOPK+lane",
-        "warp_topk_insert_sm120(",
-        "warp_sort32_desc_v27(",
-        "if(row0+mt*16<B){constintr=mt*16+g;af[mt][0]=lds_b32_v26(",
+        "warp_topk32_merge_chunk_v36(",
+        "if(row0+mt*16<B){constintr=mt*16+g;constuint32_taf0=lds_b32_v26(",
     ] {
         assert!(body.contains(contract), "{NAME}: missing {contract}");
     }

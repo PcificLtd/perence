@@ -187,7 +187,10 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
     let v13_body = &cu[v13_start..v13_end];
     assert!(v13_body.contains("s_red_y[4][16]"));
     let first_sync = v13_body.find("__syncthreads()").expect("first sync in gdn_decode_v13");
-    let ticket_atomic = v13_body.find("atomicAdd(conv_tickets").expect("conv_tickets atomicAdd");
+    let ticket_atomic = v13_body
+        .find("atom.acq_rel.gpu.global.add.u32")
+        .expect("conv_tickets acq_rel atomic add");
+    assert!(v13_body.contains("conv_tickets + c * 16 + kh"));
     assert!(
         first_sync < ticket_atomic,
         "gdn_decode_v13 must call __syncthreads() before tid 0 takes conv_tickets"

@@ -788,7 +788,7 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
     assert!(c16_prior <= 2.6, "RTX 5090 C=16 cold prior must allow spec (<=2.6), got {c16_prior}");
     assert_eq!(mixed_prefill_t_max_for_hw(4096, false, false), 2048);
     assert_eq!(mixed_prefill_t_max_for_hw(4096, true, false), 1024);
-    assert_eq!(mixed_prefill_t_max_for_hw(4096, false, true), 512);
+    assert_eq!(mixed_prefill_t_max_for_hw(4096, false, true), 2048);
     assert_eq!(plan_mixed_prefill_tokens_for_hw(3, 1887, 4096, 2048, false, false), 1887);
     assert_eq!(plan_mixed_prefill_tokens_for_hw(3, 1887, 4096, 512, false, true), 509);
 

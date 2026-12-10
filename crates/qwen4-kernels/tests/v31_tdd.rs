@@ -1247,7 +1247,7 @@ fn v31_masked_lmhead_guards_unused_m_tile_smem_loads() {
     .expect("read qwen4_sm120_v31.cuh");
     let squashed: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        squashed.contains("if(row0+mt*16<B){constintr=mt*16+g;af[mt][0]=lds_b32_v26("),
+        squashed.contains("if(row0+mt*16<B){constintr=mt*16+g;constuint32_taf0=lds_b32_v26("),
         "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120 must guard empty M_TILES SMEM loads"
     );
 }

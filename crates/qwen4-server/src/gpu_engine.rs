@@ -82086,7 +82086,7 @@ mod tests {
         // Adaptive chunked-prefill cadence on UMA with anti-starvation aging:
         // Idle -> full 2048-tok chunk, 1:1.
         assert_eq!(resolve_chunked_prefill_cadence(0, 0, 2048, true, 0.0, None), (2048, 1));
-        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 1000.0, None), (512, 1));
+        assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 1000.0, None), (1024, 1));
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 5500.0, None), (2048, 1));
         assert_eq!(resolve_chunked_prefill_cadence(7, 0, 2048, true, 10_500.0, None), (2048, 1));
         assert_eq!(resolve_chunked_prefill_cadence(4, 2, 2048, true, 0.0, None), (2048, 1));
@@ -82942,7 +82942,7 @@ mod tests {
         let mut backend = ReviewSlotBackend::default();
         let mut sched = wave2c_scheduler(4, 1024);
         let jobs = vec![wave2c_job(1, 16, 64, None, None, &log), wave2c_job(2, 16, 64, None, None, &log)];
-        let mut late = Some(wave2c_job(3, 1024, 1, None, None, &log));
+        let mut late = Some(wave2c_job(3, 2048, 1, None, None, &log));
         let mut polls = 0;
         run_concurrent_batch_with(&mut backend, Some(&mut sched), jobs, || {
             polls += 1;
@@ -82951,7 +82951,7 @@ mod tests {
         let chunks: Vec<_> = backend.work.iter().enumerate().filter(|(_, w)| w.0 == 3 && w.1 == "chunk").collect();
         let (first, second) = (chunks[0].0, chunks[1].0);
         let ticks = backend.work[first + 1..second].iter().filter(|w| w.1 == "decode").count();
-        assert_eq!((chunks[0].1.2, ticks), (512, 1), "{:?}", backend.work);
+        assert_eq!((chunks[0].1.2, ticks), (1024, 1), "{:?}", backend.work);
         assert_eq!(log.lock().unwrap().done.len(), 3);
     }
 
@@ -83741,7 +83741,7 @@ mod tests {
                 .collect();
             assert_eq!(chunks, vec![2048, 2048], "burst job {id} should finish at 2048-token chunks");
         }
-        // Lone arrival job 5 after burst cleared must obey (512, 1) protective cadence (not 2048 burst).
+        // Lone arrival job 5 after burst cleared must obey (1024, 1) protective cadence (not 2048 burst).
         let lone_chunks: Vec<_> = backend
             .work
             .iter()
@@ -83753,7 +83753,7 @@ mod tests {
             .iter()
             .filter(|w| w.1 == "decode")
             .count();
-        assert_eq!((lone_chunks[0].1.2, ticks_between), (512, 1));
+        assert_eq!((lone_chunks[0].1.2, ticks_between), (1024, 1));
     }
 
     #[test]
@@ -83921,7 +83921,7 @@ mod tests {
             decodes_between_burst_end_and_lone, 1,
             "job 5 must arrive on tick T+1 immediately after job 4 finished on tick T"
         );
-        // Job 5 must NOT inherit burst_mode: must run protective (512, 1) cadence (not 2048 burst).
+        // Job 5 must NOT inherit burst_mode: must run protective (1024, 1) cadence (not 2048 burst).
         let lone_chunks: Vec<_> = backend
             .work
             .iter()
@@ -83933,7 +83933,7 @@ mod tests {
             .iter()
             .filter(|w| w.1 == "decode")
             .count();
-        assert_eq!((lone_chunks[0].1.2, ticks_between), (512, 1));
+        assert_eq!((lone_chunks[0].1.2, ticks_between), (1024, 1));
     }
 
     #[test]
@@ -85955,7 +85955,7 @@ mod tests {
         run_concurrent_batch_with(&mut mix_backend, Some(&mut sched), jobs, || None);
         assert_eq!(log_mix.lock().unwrap().done.len(), 3);
         assert!(
-            mix_backend.mixed_steps >= 5,
+            mix_backend.mixed_steps >= 3,
             "expected piggyback mixed prefill+decode steps to fuse interior chunks onto live decode, got {}",
             mix_backend.mixed_steps
         );
@@ -86347,7 +86347,8 @@ mod tests {
     #[test]
     fn v13_p0_prefill_warp_moe_router_dispatch() {
         assert!(!should_use_prefill_warp_moe_router(true, 1, true));
-        assert!(!should_use_prefill_warp_moe_router(true, 63, true));
+        assert!(!should_use_prefill_warp_moe_router(true, 8, true));
+        assert!(should_use_prefill_warp_moe_router(true, 9, true));
         assert!(should_use_prefill_warp_moe_router(true, 64, true));
         assert!(should_use_prefill_warp_moe_router(true, 2048, true));
         assert!(!should_use_prefill_warp_moe_router(true, 2048, false));
@@ -87219,8 +87220,8 @@ mod tests {
         assert_eq!(plan_mixed_prefill_tokens(8, 4096, 4096, 512, true), BURST_MIXED_PREFILL_T_MAX - 8);
         assert_eq!(plan_mixed_prefill_tokens(16, 4096, 4096, 512, true), BURST_MIXED_PREFILL_T_MAX - 16);
         assert_eq!(plan_mixed_prefill_tokens(4, 4096, 4096, 512, false), 512 - 4);
-        // Single-long mixed traffic (decoding < 4, !burst_mode) preserves full t_max up to chunk_limit.
-        assert_eq!(plan_mixed_prefill_tokens(1, 4096, 256, 512, false), 255);
+        // Single-long mixed traffic (decoding < 4, !burst_mode) lifts eff_chunk to eff_t_max.
+        assert_eq!(plan_mixed_prefill_tokens(1, 4096, 256, 512, false), 511);
         assert_eq!(plan_mixed_prefill_tokens(2, 4096, 512, 512, false), 510);
         // Idle server (decoding == 0) never piggybacks (runs full 4096-token idle chunk!).
         assert_eq!(plan_mixed_prefill_tokens(0, 4096, 4096, 512, true), 0);

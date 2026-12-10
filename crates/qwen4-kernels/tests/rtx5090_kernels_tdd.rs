@@ -6518,7 +6518,10 @@ fn tdd_v13_qwen4_sm120_kernels_exist_and_structural_invariants() {
     let hist = v13_body_of(&src, "void moe_router_top8_256_fast_hist_v13_sm120(");
     assert!(hist.contains("red.global.add.u32"), "hist router must use red.global.add.u32");
     assert!(hist.contains("hist_layer != nullptr"), "hist pointer must be nullable");
-    assert!(hist.contains("__shared__ float s_max;") && hist.contains("__shared__ float s_inv_sum;"));
+    assert!(
+        hist.contains("float bmax = s_red[0];") && hist.contains("float bsum = s_red[0];"),
+        "hist router must compute warp-local bmax/bsum directly from s_red[0..8]"
+    );
 
     // 8. Multi-slot decode kernels.
     {
@@ -6532,7 +6535,7 @@ fn tdd_v13_qwen4_sm120_kernels_exist_and_structural_invariants() {
             "multi-slot GDN must use the [8192, 3] conv layout"
         );
         // q/k conv channels are shared by 16 blocks: the last reader (ticket) shifts the register.
-        assert!(g.contains("conv_tickets[") && g.contains("atomicAdd") && g.contains("__threadfence()"));
+        assert!(g.contains("conv_tickets[") && g.contains("atom.acq_rel.gpu.global.add.u32"));
         let p = v13_body_of(&src, "void full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120(");
         for needle in ["page_table[", "seq_lens[", "page_shift", "f32_to_fp8_e4m3_sm120(", "mrope_sincos_d64(", "pdl_wait_primary();"] {
             assert!(p.contains(needle), "paged KV prep must contain {needle}");
@@ -10823,8 +10826,8 @@ fn router_kernels_declare_dedicated_s_max() {
     for name in &routers {
         let body = v13_body_of(&src, &format!("void {name}("));
         assert!(
-            body.contains("__shared__ float s_max;"),
-            "{name}: must declare a dedicated `__shared__ float s_max;`"
+            body.contains("__shared__ float s_max;") || body.contains("float bmax = s_red[0];"),
+            "{name}: must declare a dedicated `__shared__ float s_max;` or compute register-only `bmax`"
         );
     }
 }

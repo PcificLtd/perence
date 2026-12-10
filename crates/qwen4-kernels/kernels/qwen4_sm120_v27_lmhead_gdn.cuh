@@ -100,6 +100,66 @@ __device__ __forceinline__ void warp_sort32_desc_v27(float& v, int32_t& id, int 
     }
 }
 
+// Parallel 32-lane Batcher bitonic top-32 merge of one incoming 32-column chunk `(cv, ci, valid)`
+// into an already-descending `(rv, ri)` register vector (`lane 0` best .. `lane 31` worst = `rmin`),
+// under the exact `(val desc, id asc)` total order.
+// Replaces up to 32 serial `warp_topk_insert_sm120` calls (640 SHFLs) with a 1-cycle fast-skip
+// when no lane beats `rmin`, or 20 parallel SHFLs (no loop, zero divergence!) when any lane enters.
+__device__ __forceinline__ void warp_topk32_merge_chunk_v36(
+    float cv,
+    int32_t ci,
+    bool valid,
+    int lane,
+    float& rv,
+    int32_t& ri,
+    float& rmin
+) {
+    const float neg_inf = -__int_as_float(0x7f800000);
+    const bool ok = valid && (cv == cv);
+    if (!__any_sync(0xffffffffu, ok && (cv >= rmin))) {
+        return;
+    }
+    if (!ok) {
+        cv = neg_inf;
+        ci = 0x7fffffff;
+    }
+    // 1. Sort incoming 32 elements ASCENDING (`lane 0` worst .. `lane 31` best) so `[rv, cv]` is bitonic.
+    #pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool dir_asc = ((lane & k) == 0);
+        #pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, cv, j);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, ci, j);
+            const bool lane_is_lo = ((lane & j) == 0);
+            const bool other_better = (ov > cv) || (ov == cv && oi < ci);
+            const bool want_better = (lane_is_lo != dir_asc);
+            if (want_better ? other_better : (!other_better && (ov != cv || oi != ci))) {
+                cv = ov;
+                ci = oi;
+            }
+        }
+    }
+    // 2. Compare-take-max lane-by-lane: exact 32-element bitonic top half of the 64 elements.
+    if ((cv > rv) || (cv == rv && ci < ri)) {
+        rv = cv;
+        ri = ci;
+    }
+    // 3. 5-stage bitonic merge back to exact DESCENDING order (`lane 0` best .. `lane 31` worst).
+    #pragma unroll
+    for (int j = 16; j > 0; j >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, rv, j);
+        const int32_t oi = __shfl_xor_sync(0xffffffffu, ri, j);
+        const bool lane_is_lo = ((lane & j) == 0);
+        const bool other_better = (ov > rv) || (ov == rv && oi < ri);
+        if (lane_is_lo ? other_better : (!other_better && (ov != rv || oi != ri))) {
+            rv = ov;
+            ri = oi;
+        }
+    }
+    rmin = __shfl_sync(0xffffffffu, rv, 31);
+}
+
 // ============================================================================
 // V27-1: W4A4 NVFP4 lm_head on m16n8k64 FP4 Tensor Cores + on-chip per-row Top-32.
 // ============================================================================

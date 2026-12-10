@@ -1118,6 +1118,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_down_w4a4_m16_v30_sm120
 // that read each weight tile, from eight to four. One 16-row score buffer serves all slabs
 // in turn to keep enough shared memory for two blocks per multiprocessor.
 #define V30_LM_MAX_SPLITS 340
+#define V30_LM_MAX_SPLITS_RUNTIME 564
 
 // Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1). nvb = num_v_blocks > 0 ? num_v_blocks : 32.
 // Writes the V29 [B, nvb, 32] partials, sorted by value descending and ID ascending.
@@ -1144,13 +1145,18 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
     __shared__ __align__(16) uint8_t s_sw[V27_LM_BN][8];
     __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
     __shared__ float s_rs[V30_LM_BM];
+    // Wave 4.7F: Keep top-32 state in SMEM (16.5 KiB) instead of 64 live registers so nvcc drops
+    // REG 230 -> <= 128 (2 CTAs/SM -> 1 single concurrent wave on 188 SMs!).
+    __shared__ __align__(16) float s_tk_v[V30_LM_BM][V27_TOPK];
+    __shared__ __align__(16) int32_t s_tk_i[V30_LM_BM][V27_TOPK];
+    __shared__ float s_cur_min[V30_LM_BM];
 
     pdl_wait_primary();
 
     const int nvb = (num_v_blocks > 0) ? num_v_blocks : V29_LM_VBLOCKS;
     const int vb = blockIdx.x;
     const int row0 = blockIdx.y * V30_LM_BM;
-    if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B || V <= 0) return;
+    if (nvb > V30_LM_MAX_SPLITS_RUNTIME || vb >= nvb || row0 >= B || V <= 0) return;
 
     const int chunk = (V + nvb - 1) / nvb;
     const int v_beg = min(vb * chunk, V);
@@ -1173,40 +1179,35 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
     const int ld_r0 = tid >> 2;
     const int ld_col = (tid & 3) << 4;
     const bool share_w_l2 = (gridDim.y > 1u);
+#ifdef QWEN4_WIDE_L2_SM120A
+    (void)share_w_l2;
+#endif
 
-    float tk_v[M_TILES][WARP_ROWS];
-    int32_t tk_i[M_TILES][WARP_ROWS];
-    float cur_min[M_TILES][WARP_ROWS];
-    int fill_cnt[M_TILES][WARP_ROWS] = {};
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-        #pragma unroll
-        for (int r = 0; r < WARP_ROWS; ++r) {
-            tk_v[mt][r] = neg_inf;
-            tk_i[mt][r] = 0x7fffffff;
-            cur_min[mt][r] = neg_inf;
-        }
+    for (int rr = warp; rr < V30_LM_BM; rr += 4) {
+        s_tk_v[rr][lane] = neg_inf;
+        s_tk_i[rr][lane] = 0x7fffffff;
+    }
+    if (tid < V30_LM_BM) {
+        s_cur_min[tid] = neg_inf;
     }
 
     float acc[M_TILES][4][4] = {};
     const int total = n_tiles * K_STAGES;
 
-    #pragma unroll 1
-    for (int it = 0; it < total; ++it) {
-        const int kt = it % K_STAGES;
-        const int vt = v_beg + (it / K_STAGES) * V27_LM_BN;
+    auto load_tile = [&](int it_idx, uint4& out_a0, uint4& out_a1, uint2& out_sa, uint4 (&out_wv)[4], uint2& out_sw) __attribute__((always_inline)) {
+        const int kt = it_idx & 15;
+        const int vt = v_beg + (it_idx >> 4) * V27_LM_BN;
         const int a_row0 = row0 + ld_r0;
         const int a_row1 = row0 + ld_r0 + 32;
-        const uint4 a0 = (a_row0 < B)
+        out_a0 = (a_row0 < B)
             ? *reinterpret_cast<const uint4*>(act_packed + (size_t)a_row0 * 1024 + kt * 64 + ld_col)
             : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 a1 = (a_row1 < B)
+        out_a1 = (a_row1 < B)
             ? *reinterpret_cast<const uint4*>(act_packed + (size_t)a_row1 * 1024 + kt * 64 + ld_col)
             : make_uint4(0u, 0u, 0u, 0u);
-        const uint2 sa = (tid < V30_LM_BM && row0 + tid < B)
+        out_sa = (tid < V30_LM_BM && row0 + tid < B)
             ? *reinterpret_cast<const uint2*>(act_scales + (size_t)(row0 + tid) * 128 + kt * 8)
             : make_uint2(0u, 0u);
-        uint4 wv[4];
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
             const int r = ld_r0 + pass * 32;
@@ -1214,15 +1215,29 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 const uint4* wp = reinterpret_cast<const uint4*>(
                     w_packed + (size_t)(vt + r) * 1024 + kt * 64 + ld_col
                 );
-                wv[pass] = share_w_l2 ? ld_l2_normal_u4_sm120(wp) : ld_cs_u4_sm120(wp);
+#ifdef QWEN4_WIDE_L2_SM120A
+                out_wv[pass] = ld_l2_256b_u4_sm120(wp);
+#else
+                out_wv[pass] = share_w_l2 ? ld_l2_normal_u4_sm120(wp) : ld_cs_u4_sm120(wp);
+#endif
             } else {
-                wv[pass] = make_uint4(0u, 0u, 0u, 0u);
+                out_wv[pass] = make_uint4(0u, 0u, 0u, 0u);
             }
         }
-        const uint2 sw = (vt + tid < v_end)
+        out_sw = (vt + tid < v_end)
             ? *reinterpret_cast<const uint2*>(w_scales + (size_t)(vt + tid) * 128 + kt * 8)
             : make_uint2(0u, 0u);
+    };
 
+    uint4 a0 = make_uint4(0u, 0u, 0u, 0u), a1 = make_uint4(0u, 0u, 0u, 0u);
+    uint2 sa = make_uint2(0u, 0u), sw = make_uint2(0u, 0u);
+    uint4 wv[4];
+    if (total > 0) {
+        load_tile(0, a0, a1, sa, wv, sw);
+    }
+
+    #pragma unroll 1
+    for (int it = 0; it < total; ++it) {
         *reinterpret_cast<uint4*>(&s_a[ld_r0][ld_col]) = a0;
         *reinterpret_cast<uint4*>(&s_a[ld_r0 + 32][ld_col]) = a1;
         if (tid < V30_LM_BM) {
@@ -1235,22 +1250,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
         *reinterpret_cast<uint2*>(&s_sw[tid][0]) = sw;
         __syncthreads();
 
+        if (it + 1 < total) {
+            load_tile(it + 1, a0, a1, sa, wv, sw);
+        }
+
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int bo = (kk << 5) + (tq << 2);
-            uint32_t af[M_TILES][4] = {};
-            uint32_t sfa[M_TILES] = {};
-            #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                if (row0 + mt * 16 < B) {
-                    const int r = mt * 16 + g;
-                    af[mt][0] = lds_b32_v26(&s_a[r][bo]);
-                    af[mt][1] = lds_b32_v26(&s_a[r + 8][bo]);
-                    af[mt][2] = lds_b32_v26(&s_a[r][bo + 16]);
-                    af[mt][3] = lds_b32_v26(&s_a[r + 8][bo + 16]);
-                    sfa[mt] = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
-                }
-            }
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int n = warp * 32 + nt * 8 + g;
@@ -1260,8 +1266,14 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     if (row0 + mt * 16 < B) {
+                        const int r = mt * 16 + g;
+                        const uint32_t af0 = lds_b32_v26(&s_a[r][bo]);
+                        const uint32_t af1 = lds_b32_v26(&s_a[r + 8][bo]);
+                        const uint32_t af2 = lds_b32_v26(&s_a[r][bo + 16]);
+                        const uint32_t af3 = lds_b32_v26(&s_a[r + 8][bo + 16]);
+                        const uint32_t sfa = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
                         mma_nvfp4_m16n8k64_v26(
-                            af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sb, acc[mt][nt]
+                            af0, af1, af2, af3, b0, b1, sfa, sb, acc[mt][nt]
                         );
                     }
                 }
@@ -1290,29 +1302,25 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
                 }
                 __syncthreads();
 
-                #pragma unroll
+                #pragma unroll 1
                 for (int r = 0; r < WARP_ROWS; ++r) {
                     const int lr = warp * WARP_ROWS + r;
                     if (slab_row + lr < B) {
+                        const int row_l = mt * 16 + lr;
+                        float rv = s_tk_v[row_l][lane];
+                        int32_t ri = s_tk_i[row_l][lane];
+                        float rmin = s_cur_min[row_l];
                         #pragma unroll 1
                         for (int j = 0; j < 4; ++j) {
                             const int col = j * 32 + lane;
                             const int32_t vid = vt0 + col;
                             const float val = s_tile[lr][col];
-                            // IDs arrive in ascending order, so equal scores can keep the earlier ID.
-                            const bool cand = vid < v_end && val == val &&
-                                (fill_cnt[mt][r] < V27_TOPK || val > cur_min[mt][r]);
-                            unsigned mask = __ballot_sync(0xffffffffu, cand);
-                            while (mask != 0u) {
-                                const int src = __ffs(mask) - 1;
-                                mask &= mask - 1u;
-                                const float cv = __shfl_sync(0xffffffffu, val, src);
-                                const int32_t ci = __shfl_sync(0xffffffffu, vid, src);
-                                warp_topk_insert_sm120(
-                                    cv, ci, V27_TOPK, lane, tk_v[mt][r], tk_i[mt][r],
-                                    cur_min[mt][r], fill_cnt[mt][r]
-                                );
-                            }
+                            warp_topk32_merge_chunk_v36(val, vid, vid < v_end, lane, rv, ri, rmin);
+                        }
+                        s_tk_v[row_l][lane] = rv;
+                        s_tk_i[row_l][lane] = ri;
+                        if (lane == 0) {
+                            s_cur_min[row_l] = rmin;
                         }
                     }
                 }
@@ -1322,15 +1330,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void lmhead_nvfp4_w4a4_topk32_v3
         }
     }
 
-    #pragma unroll
+    #pragma unroll 1
     for (int mt = 0; mt < M_TILES; ++mt) {
-        #pragma unroll
+        #pragma unroll 1
         for (int r = 0; r < WARP_ROWS; ++r) {
-            const int row = row0 + mt * 16 + warp * WARP_ROWS + r;
+            const int row_l = mt * 16 + warp * WARP_ROWS + r;
+            const int row = row0 + row_l;
             if (row < B) {
-                float val = (lane < fill_cnt[mt][r]) ? tk_v[mt][r] : neg_inf;
-                int32_t id = (lane < fill_cnt[mt][r]) ? tk_i[mt][r] : 0x7fffffff;
-                warp_sort32_desc_v27(val, id, lane);
+                const float val = s_tk_v[row_l][lane];
+                const int32_t id = s_tk_i[row_l][lane];
                 const size_t o = ((size_t)row * nvb + vb) * V27_TOPK + lane;
                 out_vals[o] = val;
                 out_ids[o] = (id == 0x7fffffff) ? -1 : id;

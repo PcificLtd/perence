@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyBottleneck,
+  classifyCudaGraphHealth,
   classifyPathContention,
+  classifyPowerRegime,
   classifyThrottle,
   computeSmTimelinePoint,
   computeVramSegments,
   findRecentSmSplit,
   formatBenchmarkMarkdown,
   formatGiB,
+  formatMemoryControllerSummary,
   formatMiB,
   formatSmCellMs,
+  formatSmGridSummary,
   getBlackwellSmXrayProfile,
   inferNvmlPhase,
   isLowerBetterMetric,
@@ -411,5 +415,189 @@ describe("format utilities", () => {
       live: true,
     });
     expect(findRecentSmSplit(hist, 20_000, 10_000)).toBeNull();
+  });
+
+  it("avoids false power-drop alerts on prefill-to-decode transitions and flags only sustained high-batch starvation or throttling", () => {
+    // Normal prefill (450 W) -> decode (290 W) transition at C=1 must NOT false-alarm.
+    const normalTransition = classifyPowerRegime({
+      powerW: 290,
+      powerLimitW: 600,
+      smUtilPct: 95,
+      memCtrlUtilPct: 42,
+      throttleMask: 0,
+      activeBatch: 1,
+      decodeTokPerS: 420,
+      recentPowerW: [460, 450, 440, 310, 290],
+    });
+    expect(normalTransition.tone).not.toBe("bad");
+    expect(normalTransition.isStarved).toBe(false);
+
+    // Sustained high-batch (C=64) stuck under 45% TDP and <45% mem bus for >=4 frames DOES warn.
+    const sustainedStarved = classifyPowerRegime({
+      powerW: 255,
+      powerLimitW: 600,
+      smUtilPct: 99,
+      memCtrlUtilPct: 40,
+      throttleMask: 0,
+      activeBatch: 64,
+      decodeTokPerS: 2200,
+      recentPowerW: [260, 258, 256, 255],
+    });
+    expect(sustainedStarved.tone).toBe("warn");
+    expect(sustainedStarved.isStarved).toBe(true);
+    expect(sustainedStarved.tokPerW).toBeCloseTo(2200 / 255, 2);
+
+    const throttled = classifyPowerRegime({
+      powerW: 590,
+      powerLimitW: 600,
+      smUtilPct: 100,
+      memCtrlUtilPct: 70,
+      throttleMask: 0x0004,
+      activeBatch: 32,
+      decodeTokPerS: 2400,
+      recentPowerW: [590, 590],
+    });
+    expect(throttled.tone).toBe("bad");
+    expect(throttled.label).toContain("Throttle");
+
+    const saturated = classifyPowerRegime({
+      powerW: 460,
+      powerLimitW: 600,
+      smUtilPct: 98,
+      memCtrlUtilPct: 75,
+      throttleMask: 0,
+      activeBatch: 32,
+      decodeTokPerS: 3400,
+      recentPowerW: [440, 455, 460],
+    });
+    expect(saturated.tone).toBe("ok");
+    expect(saturated.isStarved).toBe(false);
+  });
+
+  it("reports only ground-truth SHM CUDA graph counters without guessing eager breaks", () => {
+    const hwBreak = classifyCudaGraphHealth({
+      shm: {
+        engine: "perence-pro6000",
+        model: "Qwen4-35B-A3B-NVFP4",
+        timestamp_ns: 0,
+        l2_pinned_bytes: 80 * 1024 * 1024,
+        l2_owner: "SSM State",
+        kv_used_pages: 100,
+        kv_total_pages: 69632,
+        prefix_hit_pct: 0,
+        gdn_slab_mib: 1920,
+        spec_slab_mib: 640,
+        active_batch: 1,
+        layer_timings_ms: [],
+        dflash_accept_hist: [],
+        cuda_graph_hits: 90,
+        cuda_graph_breaks: 10,
+        cuda_graph_recaptures: 2,
+        cuda_graph_break_reason: "qsa_sparse_eager",
+      },
+      activeBatch: 1,
+      decodeStepMs: 21.2,
+    });
+    expect(hwBreak.tone).toBe("bad");
+    expect(hwBreak.hitPct).toBeCloseTo(90.0, 1);
+    expect(hwBreak.reason).toBe("qsa_sparse_eager");
+    expect(hwBreak.hasHwCounters).toBe(true);
+
+    // Without real SHM counters, never guess a break — report neutral awaiting counters.
+    const noCounters = classifyCudaGraphHealth({
+      shm: null,
+      activeBatch: 8,
+      decodeStepMs: 21.2,
+    });
+    expect(noCounters.tone).toBe("neutral");
+    expect(noCounters.hasHwCounters).toBe(false);
+  });
+
+  it("reports NVML memory controller active time honestly instead of fabricating GB/s", () => {
+    const pro6000 = formatMemoryControllerSummary({
+      memCtrlUtilPct: 55,
+      memoryType: "GDDR7 ECC",
+      peakSpecGbps: 1597.6,
+      measuredCeilingGbps: 1459,
+      gpuAvailable: true,
+    });
+    expect(pro6000.headline).toBe("55% active");
+    expect(pro6000.headline).not.toContain("GB/s");
+    expect(pro6000.barPct).toBe(55);
+    expect(pro6000.hardwareRef).toBe("GDDR7 ECC · 1,459 GB/s measured (1,598 spec)");
+    expect(pro6000.provenanceNote).toBe("NVML active time (not GB/s)");
+
+    const unified = formatMemoryControllerSummary({
+      memCtrlUtilPct: 0,
+      memoryType: "LPDDR5X",
+      peakSpecGbps: 273,
+      measuredCeilingGbps: 273,
+      gpuAvailable: false,
+    });
+    expect(unified.headline).toBe("--");
+    expect(unified.provenanceNote).toBe("Unified host bus");
+
+    const withGpm = formatMemoryControllerSummary({
+      memCtrlUtilPct: 55,
+      memoryType: "GDDR7 ECC",
+      peakSpecGbps: 1597.6,
+      measuredCeilingGbps: 1459,
+      gpuAvailable: true,
+      gpm: {
+        sm_active_pct: 42,
+        sm_occupancy_pct: 28,
+        tensor_util_pct: 31,
+        dram_bw_util_pct: 78.4,
+        dram_bw_gbps: 1143.9,
+      },
+    });
+    expect(withGpm.headline).toBe("1,143.9 GB/s (78%)");
+    expect(withGpm.barPct).toBeCloseTo(78.4, 1);
+    expect(withGpm.provenanceNote).toBe("Live NVML GPM hardware DRAM counter");
+  });
+
+  it("distinguishes real GPM SM occupancy from legacy NVML busy-time and Green Context allocations", () => {
+    // Legacy NVML util.gpu=100% must NEVER claim 188/188 SMs active.
+    const legacy = formatSmGridSummary({
+      smCount: 188,
+      nvmlGpuBusyPct: 100,
+      decodeSms: 0,
+      prefillSms: 0,
+      gpuAvailable: true,
+      gpm: null,
+    });
+    expect(legacy.hasRealSmActive).toBe(false);
+    expect(legacy.summaryLabel).toBe("NVML kernel busy 100% (not per-SM fill)");
+    expect(legacy.summaryLabel).not.toContain("188 / 188 active");
+
+    // Green Context split without GPM must label itself as partition allocation.
+    const splitLegacy = formatSmGridSummary({
+      smCount: 188,
+      nvmlGpuBusyPct: 100,
+      decodeSms: 60,
+      prefillSms: 128,
+      gpuAvailable: true,
+      gpm: null,
+    });
+    expect(splitLegacy.summaryLabel).toBe("Split alloc · 60 dec / 128 pf (awaiting GPM)");
+
+    // With real GPM hardware counters, surface exact active SMs, occupancy, and Tensor Core %.
+    const withGpm = formatSmGridSummary({
+      smCount: 188,
+      nvmlGpuBusyPct: 100,
+      decodeSms: 0,
+      prefillSms: 0,
+      gpuAvailable: true,
+      gpm: {
+        sm_active_pct: 26.1,
+        sm_occupancy_pct: 18.0,
+        tensor_util_pct: 22.4,
+        dram_bw_util_pct: 52.0,
+        dram_bw_gbps: 758.8,
+      },
+    });
+    expect(withGpm.hasRealSmActive).toBe(true);
+    expect(withGpm.activeSms).toBe(49);
+    expect(withGpm.summaryLabel).toBe("GPM · 49 / 188 SMs · 18% occ · 22% TC");
   });
 });

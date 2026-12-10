@@ -328,6 +328,9 @@ pub fn build_shm_metrics_with_log(
         0.0
     };
 
+    let (cuda_graph_hits, cuda_graph_breaks, cuda_graph_recaptures, cuda_graph_break_reason) =
+        qwen4_kernels::global_kernel_coverage().cuda_graph_telemetry();
+
     ShmEngineMetrics {
         engine: engine_name.to_string(),
         model: "Qwen4-35B-A3B-NVFP4".to_string(),
@@ -351,6 +354,10 @@ pub fn build_shm_metrics_with_log(
         decode_tok_per_s,
         prefill_tokens_in_flight,
         active_kernel,
+        cuda_graph_hits,
+        cuda_graph_breaks,
+        cuda_graph_recaptures,
+        cuda_graph_break_reason: cuda_graph_break_reason.to_string(),
     }
 }
 
@@ -405,6 +412,9 @@ fn build_shm_metrics_from_live_state_with_log(
         .map(|l| l.last_b_hist.clone())
         .unwrap_or_default();
 
+    let (cuda_graph_hits, cuda_graph_breaks, cuda_graph_recaptures, cuda_graph_break_reason) =
+        qwen4_kernels::global_kernel_coverage().cuda_graph_telemetry();
+
     ShmEngineMetrics {
         engine: engine_name.to_string(),
         model: "Qwen4-35B-A3B-NVFP4".to_string(),
@@ -432,6 +442,10 @@ fn build_shm_metrics_from_live_state_with_log(
         decode_tok_per_s: snap.decode_tok_per_s,
         prefill_tokens_in_flight: snap.prefill_tokens_in_flight,
         active_kernel,
+        cuda_graph_hits,
+        cuda_graph_breaks,
+        cuda_graph_recaptures,
+        cuda_graph_break_reason: cuda_graph_break_reason.to_string(),
     }
 }
 

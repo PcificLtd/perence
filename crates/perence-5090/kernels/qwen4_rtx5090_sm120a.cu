@@ -6,9 +6,84 @@
 // stays untouched while `perence-5090` gets wide-L2 1-strip and 2-strip persistent TMA MoE
 // down-reduce kernels with register-pipelined `ld_cs_u4_sm120` (L2 evict_first) and PDL.
 
+// Enable 256B L2 prefetching on wide-L2 discrete Blackwell GPUs (96 MiB RTX 5090, 128 MiB PRO 6000)
+// while keeping GB10 (`sm_121a`, 24 MiB L2) on its proven `ld_cs_u4_sm120` evict-first path.
+#define QWEN4_WIDE_L2_SM120A 1
+#define QWEN4_LD_L2_256B_DEFINED 1
+__device__ __forceinline__ uint4 ld_l2_256b_u4_sm120(const uint4* ptr) {
+    uint4 v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr)
+    );
+#else
+    v = __ldg(ptr);
+#endif
+    return v;
+}
+
 #include "../../qwen4-kernels/kernels/qwen4_sm120.cu"
 
 namespace rtx5090 {
+
+__device__ __forceinline__ void red_global_add_v2_f32_sm120a(float* addr, float a, float b) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile(
+        "red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};\n"
+        :
+        : "l"(addr), "f"(a), "f"(b)
+        : "memory"
+    );
+#else
+    atomicAdd(addr, a);
+    atomicAdd(addr + 1, b);
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_acquire_u32_sm120a(const uint32_t* addr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(addr) : "memory");
+    return v;
+#else
+    return atomicAdd(const_cast<uint32_t*>(addr), 0u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t atom_release_add_u32_sm120a(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t old;
+    asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;\n"
+                 : "=r"(old) : "l"(addr), "r"(val) : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(addr, val);
+#endif
+}
+
+__device__ __forceinline__ uint32_t atom_acq_rel_add_u32_sm120a(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    uint32_t old;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;\n"
+                 : "=r"(old) : "l"(addr), "r"(val) : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(addr, val);
+#endif
+}
+
+__device__ __forceinline__ void st_release_u32_sm120a(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.release.gpu.global.u32 [%0], %1;\n" : : "l"(addr), "r"(val) : "memory");
+#else
+    __threadfence();
+    atomicExch(addr, val);
+#endif
+}
 
 template <int NUM_STRIPS>
 __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
@@ -27,16 +102,22 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
 ) {
     static_assert(NUM_STRIPS == 1 || NUM_STRIPS == 2, "RTX 5090 wide-L2 uses 1 or 2 strips");
     constexpr int N_BLOCKS_PER_STRIP = 32 / NUM_STRIPS;
-    constexpr int N_SHIFT = (NUM_STRIPS == 1) ? 5 : 4;
-    constexpr int N_MASK = N_BLOCKS_PER_STRIP - 1;
+    constexpr int N_GROUP = 4;
+    constexpr int N_GROUPS_PER_STRIP = N_BLOCKS_PER_STRIP / N_GROUP;
+    constexpr int G_SHIFT = (NUM_STRIPS == 1) ? 3 : 2;
+    constexpr int G_MASK = N_GROUPS_PER_STRIP - 1;
 
-    __shared__ __align__(128) uint8_t s_a[64][64];
+    // Stage ALL K=512 mid_packed (16 KiB) + mid_scales (2 KiB) once in SMEM and reuse across
+    // 4 consecutive N-blocks (256 output cols), slashing mid_packed reads & bsearches by 4x!
+    // Half-row s_out[32][64] (8 KiB) keeps total static SMEM at 31.15 KiB -> 3 CTAs/SM (768 thr/SM).
+    __shared__ __align__(128) uint8_t s_a_full[64][256];
+    __shared__ __align__(16) uint8_t s_asc_full[64][32];
     __shared__ __align__(128) uint8_t s_w[64][64];
-    __shared__ __align__(16) uint8_t s_asc[64][8];
     __shared__ __align__(16) uint8_t s_wsc[64][8];
     __shared__ __align__(16) int32_t s_tok[64];
     __shared__ __align__(16) int32_t s_ts[64];
     __shared__ __align__(16) float s_scale[64];
+    __shared__ __align__(16) float s_out[32][64];
 
     pdl_wait_primary();
 
@@ -52,14 +133,14 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
     const int sw_ac = v26_swz64(ar, ac);
 
     const int total_tiles = tile_offsets[256];
-    const int strip_work = total_tiles * N_BLOCKS_PER_STRIP;
+    const int strip_work = total_tiles * N_GROUPS_PER_STRIP;
 
     for (int strip = 0; strip < NUM_STRIPS; ++strip) {
         const int nb_base = strip * N_BLOCKS_PER_STRIP;
         for (int work = blockIdx.x; work < strip_work; work += gridDim.x) {
-            const int tile_id = work >> N_SHIFT;
-            const int nb = nb_base + (work & N_MASK);
-            const int n_base = nb << 6;
+            const int tile_id = work >> G_SHIFT;
+            const int grp = work & G_MASK;
+            const int nb_grp0 = nb_base + (grp << 2);
             const int e = v34_bsearch_expert(tile_offsets, tile_id);
             const int e_cnt = expert_counts[e];
             const int e_off = expert_offsets[e];
@@ -78,119 +159,140 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
             }
             __syncthreads();
 
-            float acc[2][2][4];
-            #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                #pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-                    #pragma unroll
-                    for (int k = 0; k < 4; ++k) acc[mt][nt][k] = 0.0f;
-                }
-            }
-
-            const size_t w_row_off = ((size_t)e * 2048 + n_base + ar) * 256 + ac;
-            const size_t sc_row_off = ((size_t)e * 2048 + n_base + ar) * 32;
+            // Load ALL 4 K-tiles of mid_packed + mid_scales ONCE for this M=64 tile.
             const int ts_ar = s_ts[ar];
             const bool live_ar = (ts_ar >= 0);
-            const size_t a_row_off = (live_ar ? (size_t)ts_ar * 256 : 0u) + ac;
-            const size_t asc_row_off = live_ar ? (size_t)ts_ar * 32 : 0u;
-
-            // Multi-tile hot experts (`e_cnt > 64`) reuse weights in the 96 MiB L2 via `ld_l2_256b_u4_sm120`;
-            // 1-tile cold experts stream `evict_first` (`ld_cs_u4_sm120` + `ld_cs_u2_sm120`) so they never
-            // evict `block_out` accumulation or pinned hot L2 state.
-            const bool cache_w = (e_cnt > 64);
-            const uint4* w_ptr0 = reinterpret_cast<const uint4*>(down_u8 + w_row_off);
-            const uint2* wsc_ptr0 = reinterpret_cast<const uint2*>(down_sc + sc_row_off);
-            uint4 p_w = cache_w ? ld_l2_256b_u4_sm120(w_ptr0) : ld_cs_u4_sm120(w_ptr0);
-            uint4 p_a = live_ar
-                ? *reinterpret_cast<const uint4*>(mid_packed + a_row_off)
-                : make_uint4(0u, 0u, 0u, 0u);
-            uint2 p_asc = (ac == 0 && live_ar)
-                ? *reinterpret_cast<const uint2*>(mid_scales + asc_row_off)
-                : make_uint2(0u, 0u);
-            uint2 p_wsc = (ac == 0)
-                ? (cache_w ? *wsc_ptr0 : ld_cs_u2_sm120(wsc_ptr0))
-                : make_uint2(0u, 0u);
-
-            #pragma unroll 1
+            const size_t a_base = live_ar ? ((size_t)ts_ar * 256 + ac) : 0u;
+            #pragma unroll
             for (int kt = 0; kt < 4; ++kt) {
-                *reinterpret_cast<uint4*>(&s_w[ar][sw_ac]) = p_w;
-                *reinterpret_cast<uint4*>(&s_a[ar][sw_ac]) = p_a;
-                if (ac == 0) {
-                    *reinterpret_cast<uint2*>(&s_asc[ar][0]) = p_asc;
-                    *reinterpret_cast<uint2*>(&s_wsc[ar][0]) = p_wsc;
-                }
-                __syncthreads();
-
-                if (kt + 1 < 4) {
-                    const size_t nk = (size_t)(kt + 1) * 64;
-                    const size_t nks = (size_t)(kt + 1) * 8;
-                    const uint4* w_ptr_n = reinterpret_cast<const uint4*>(down_u8 + w_row_off + nk);
-                    p_w = cache_w ? ld_l2_256b_u4_sm120(w_ptr_n) : ld_cs_u4_sm120(w_ptr_n);
-                    p_a = live_ar
-                        ? *reinterpret_cast<const uint4*>(mid_packed + a_row_off + nk)
-                        : make_uint4(0u, 0u, 0u, 0u);
-                    if (ac == 0) {
-                        p_asc = live_ar
-                            ? *reinterpret_cast<const uint2*>(mid_scales + asc_row_off + nks)
-                            : make_uint2(0u, 0u);
-                        const uint2* wsc_ptr_n = reinterpret_cast<const uint2*>(down_sc + sc_row_off + nks);
-                        p_wsc = cache_w ? *wsc_ptr_n : ld_cs_u2_sm120(wsc_ptr_n);
-                    }
-                }
-
-                #pragma unroll
-                for (int ks = 0; ks < 2; ++ks) {
-                    const int bo = (ks << 5) + (t << 2);
-                    const int so = ks << 2;
-                    uint32_t af[2][4];
-                    uint32_t sfa[2];
-                    #pragma unroll
-                    for (int mt = 0; mt < 2; ++mt) {
-                        const int r = (mg << 5) + (mt << 4) + g;
-                        af[mt][0] = lds_b32_v26(&s_a[r][v26_swz64(r, bo)]);
-                        af[mt][1] = lds_b32_v26(&s_a[r + 8][v26_swz64(r + 8, bo)]);
-                        af[mt][2] = lds_b32_v26(&s_a[r][v26_swz64(r, bo + 16)]);
-                        af[mt][3] = lds_b32_v26(&s_a[r + 8][v26_swz64(r + 8, bo + 16)]);
-                        sfa[mt] = *reinterpret_cast<const uint32_t*>(&s_asc[r + ((t & 1) << 3)][so]);
-                    }
-                    #pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) {
-                        const int n = (nw << 4) + (nt << 3) + g;
-                        const uint32_t b0 = lds_b32_v26(&s_w[n][v26_swz64(n, bo)]);
-                        const uint32_t b1 = lds_b32_v26(&s_w[n][v26_swz64(n, bo + 16)]);
-                        const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[n][so]);
-                        #pragma unroll
-                        for (int mt = 0; mt < 2; ++mt) {
-                            mma_nvfp4_m16n8k64_v26(
-                                af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sfb,
-                                acc[mt][nt]
-                            );
-                        }
-                    }
-                }
-                __syncthreads();
+                const uint4 av = live_ar
+                    ? *reinterpret_cast<const uint4*>(mid_packed + a_base + (size_t)kt * 64)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&s_a_full[ar][(kt << 6) + sw_ac]) = av;
+            }
+            if (ac < 32) {
+                const uint4 asv = live_ar
+                    ? *reinterpret_cast<const uint4*>(mid_scales + (size_t)ts_ar * 32 + ac)
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(&s_asc_full[ar][ac]) = asv;
             }
 
-            #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) {
-                const int r0 = (mg << 5) + (mt << 4) + g;
-                const int r1 = r0 + 8;
-                const int tok0 = (r0 < tile_m) ? s_tok[r0] : -1;
-                const int tok1 = (r1 < tile_m) ? s_tok[r1] : -1;
-                const float sc0 = (r0 < tile_m) ? s_scale[r0] : 0.0f;
-                const float sc1 = (r1 < tile_m) ? s_scale[r1] : 0.0f;
+            const bool cache_w = (e_cnt > 64);
+
+            #pragma unroll 1
+            for (int ng = 0; ng < N_GROUP; ++ng) {
+                const int nb = nb_grp0 + ng;
+                const int n_base = nb << 6;
+
+                float acc[2][2][4];
                 #pragma unroll
-                for (int nt = 0; nt < 2; ++nt) {
-                    const int col = n_base + (nw << 4) + (nt << 3) + (t << 1);
-                    if (tok0 >= 0) {
-                        atomicAdd(&block_out[(size_t)tok0 * 2048ULL + col], acc[mt][nt][0] * sc0);
-                        atomicAdd(&block_out[(size_t)tok0 * 2048ULL + col + 1], acc[mt][nt][1] * sc0);
+                for (int mt = 0; mt < 2; ++mt) {
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k) acc[mt][nt][k] = 0.0f;
                     }
-                    if (tok1 >= 0) {
-                        atomicAdd(&block_out[(size_t)tok1 * 2048ULL + col], acc[mt][nt][2] * sc1);
-                        atomicAdd(&block_out[(size_t)tok1 * 2048ULL + col + 1], acc[mt][nt][3] * sc1);
+                }
+
+                const size_t w_row_off = ((size_t)e * 2048 + n_base + ar) * 256 + ac;
+                const size_t sc_row_off = ((size_t)e * 2048 + n_base + ar) * 32;
+                const uint4* w_ptr0 = reinterpret_cast<const uint4*>(down_u8 + w_row_off);
+                const uint2* wsc_ptr0 = reinterpret_cast<const uint2*>(down_sc + sc_row_off);
+                uint4 p_w = ld_l2_256b_u4_sm120(w_ptr0);
+                uint2 p_wsc = (ac == 0)
+                    ? (cache_w ? *wsc_ptr0 : ld_cs_u2_sm120(wsc_ptr0))
+                    : make_uint2(0u, 0u);
+
+                #pragma unroll 1
+                for (int kt = 0; kt < 4; ++kt) {
+                    *reinterpret_cast<uint4*>(&s_w[ar][sw_ac]) = p_w;
+                    if (ac == 0) {
+                        *reinterpret_cast<uint2*>(&s_wsc[ar][0]) = p_wsc;
                     }
+                    __syncthreads();
+
+                    if (kt + 1 < 4) {
+                        const size_t nk = (size_t)(kt + 1) * 64;
+                        const size_t nks = (size_t)(kt + 1) * 8;
+                        p_w = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + w_row_off + nk));
+                        if (ac == 0) {
+                            const uint2* wsc_ptr_n = reinterpret_cast<const uint2*>(down_sc + sc_row_off + nks);
+                            p_wsc = cache_w ? *wsc_ptr_n : ld_cs_u2_sm120(wsc_ptr_n);
+                        }
+                    }
+
+                    const int kt_off = kt << 6;
+                    const int kts_off = kt << 3;
+                    #pragma unroll
+                    for (int ks = 0; ks < 2; ++ks) {
+                        const int bo = (ks << 5) + (t << 2);
+                        const int so = ks << 2;
+                        uint32_t af[2][4];
+                        uint32_t sfa[2];
+                        #pragma unroll
+                        for (int mt = 0; mt < 2; ++mt) {
+                            const int r = (mg << 5) + (mt << 4) + g;
+                            af[mt][0] = lds_b32_v26(&s_a_full[r][kt_off + v26_swz64(r, bo)]);
+                            af[mt][1] = lds_b32_v26(&s_a_full[r + 8][kt_off + v26_swz64(r + 8, bo)]);
+                            af[mt][2] = lds_b32_v26(&s_a_full[r][kt_off + v26_swz64(r, bo + 16)]);
+                            af[mt][3] = lds_b32_v26(&s_a_full[r + 8][kt_off + v26_swz64(r + 8, bo + 16)]);
+                            sfa[mt] = *reinterpret_cast<const uint32_t*>(&s_asc_full[r + ((t & 1) << 3)][kts_off + so]);
+                        }
+                        #pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) {
+                            const int n = (nw << 4) + (nt << 3) + g;
+                            const uint32_t b0 = lds_b32_v26(&s_w[n][v26_swz64(n, bo)]);
+                            const uint32_t b1 = lds_b32_v26(&s_w[n][v26_swz64(n, bo + 16)]);
+                            const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[n][so]);
+                            #pragma unroll
+                            for (int mt = 0; mt < 2; ++mt) {
+                                mma_nvfp4_m16n8k64_v26(
+                                    af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sfb,
+                                    acc[mt][nt]
+                                );
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+
+                // Half-row coalesced SMEM epilogue: stage 32 rows at a time into s_out[32][64]
+                // and emit 256-byte (2 full L2 lines) coalesced red.relaxed.gpu.global.add.v2.f32!
+                const int col_v2 = n_base + (lane << 1);
+                #pragma unroll
+                for (int half_mg = 0; half_mg < 2; ++half_mg) {
+                    if (mg == half_mg) {
+                        #pragma unroll
+                        for (int mt = 0; mt < 2; ++mt) {
+                            const int lr0 = (mt << 4) + g;
+                            const int lr1 = lr0 + 8;
+                            const int r0 = (half_mg << 5) + lr0;
+                            const int r1 = (half_mg << 5) + lr1;
+                            const float sc0 = (r0 < tile_m) ? s_scale[r0] : 0.0f;
+                            const float sc1 = (r1 < tile_m) ? s_scale[r1] : 0.0f;
+                            #pragma unroll
+                            for (int nt = 0; nt < 2; ++nt) {
+                                const int lc = (nw << 4) + (nt << 3) + (t << 1);
+                                *reinterpret_cast<float2*>(&s_out[lr0][lc]) =
+                                    make_float2(acc[mt][nt][0] * sc0, acc[mt][nt][1] * sc0);
+                                *reinterpret_cast<float2*>(&s_out[lr1][lc]) =
+                                    make_float2(acc[mt][nt][2] * sc1, acc[mt][nt][3] * sc1);
+                            }
+                        }
+                    }
+                    __syncthreads();
+
+                    const int r_base = half_mg << 5;
+                    const int lim = min(32, max(0, tile_m - r_base));
+                    #pragma unroll 1
+                    for (int lr = warp; lr < lim; lr += 8) {
+                        const int tok = s_tok[r_base + lr];
+                        if (tok >= 0) {
+                            const float2 v = *reinterpret_cast<const float2*>(&s_out[lr][lane << 1]);
+                            red_global_add_v2_f32_sm120a(block_out + (size_t)tok * 2048ULL + col_v2, v.x, v.y);
+                        }
+                    }
+                    __syncthreads();
                 }
             }
         }
@@ -405,14 +507,26 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
             }
             if (t == 6) {
                 __syncthreads();
+                float s0_reg[16];
                 #pragma unroll
                 for (int r = 0; r < 16; ++r) {
-                    const int ki = warp_id + (r << 3);
-                    out_head_ptr[(size_t)ki * 128 + dv_base + lane] = __float2bfloat16(s_reg[r]);
+                    s0_reg[r] = __bfloat162float(s_state[warp_id + (r << 3)][lane]);
                 }
+                __syncthreads();
                 #pragma unroll
                 for (int r = 0; r < 16; ++r) {
-                    s_reg[r] = __bfloat162float(s_state[warp_id + (r << 3)][lane]);
+                    s_state[warp_id + (r << 3)][lane] = __float2bfloat16(s_reg[r]);
+                }
+                __syncthreads();
+                const int r0 = tid >> 2;
+                const int c4 = (tid & 3) << 3;
+                *reinterpret_cast<uint4*>(out_head_ptr + (size_t)r0 * 128 + dv_base + c4) =
+                    *reinterpret_cast<const uint4*>(&s_state[r0][c4]);
+                *reinterpret_cast<uint4*>(out_head_ptr + (size_t)(r0 + 64) * 128 + dv_base + c4) =
+                    *reinterpret_cast<const uint4*>(&s_state[r0 + 64][c4]);
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    s_reg[r] = s0_reg[r];
                 }
             }
         }
@@ -520,10 +634,9 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
         partials_f32[((size_t)k_slice * 8 + col) * 256 + row] =
             tc_tile_sum_v17_sm120(s_red[0], l, j);
     }
-    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        s_arrived = atomicAdd(&done_u32[row_tile], 1u);
+        s_arrived = rtx5090::atom_acq_rel_add_u32_sm120a(&done_u32[row_tile], 1u);
     }
     __syncthreads();
 
@@ -536,15 +649,14 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
             }
             x_low_fp16[(size_t)col * 256 + row] = __float2half_rn(silu_f(sum * down_tensor_scale * 0.25f));
         }
-        __threadfence();
         __syncthreads();
         if (tid == 0) {
-            atomicExch(&done_u32[row_tile], 0u);
-            atomicAdd(&done_u32[16], 1u);
+            done_u32[row_tile] = 0u;
+            rtx5090::atom_release_add_u32_sm120a(&done_u32[16], 1u);
         }
     }
 
-    // Prefetch W_up tiles while waiting on the remaining 15 row tiles (~150 ns on 170 SMs).
+    // Prefetch W_up tiles while waiting on the remaining 15 row tiles (~150 ns on 170+ SMs).
     const int col_base = static_cast<int>(blockIdx.x) * 16;
     Nvfp4TcStreamV17Sm120 st_up[4];
     #pragma unroll
@@ -554,8 +666,8 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
         );
     }
     if (tid == 0) {
-        while (atomicAdd(&done_u32[16], 0u) < 16u) {
-            __nanosleep(16);
+        while (rtx5090::ld_acquire_u32_sm120a(&done_u32[16]) < 16u) {
+            __nanosleep(8);
         }
     }
     __syncthreads();
@@ -564,6 +676,12 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
         s_low[i >> 8][i & 255] = __ldcg(&x_low_fp16[i]);
     }
     __syncthreads();
+    if (tid == 0) {
+        if (rtx5090::atom_acq_rel_add_u32_sm120a(&done_u32[17], 1u) == 127u) {
+            rtx5090::st_release_u32_sm120a(&done_u32[16], 0u);
+            rtx5090::st_release_u32_sm120a(&done_u32[17], 0u);
+        }
+    }
 
     #pragma unroll
     for (int s = 0; s < 4; ++s) {
@@ -589,15 +707,6 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
         }
         if (out_fp16 != nullptr) {
             out_fp16[idx] = __float2half_rn(val);
-        }
-    }
-
-    __syncthreads();
-    if (tid == 0) {
-        if (atomicAdd(&done_u32[17], 1u) == 127u) {
-            atomicExch(&done_u32[16], 0u);
-            atomicExch(&done_u32[17], 0u);
-            __threadfence();
         }
     }
     pdl_launch_dependents();
@@ -840,16 +949,20 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
     pdl_wait_primary();
 
     __nv_bfloat16* in_head = ssm_in_ptrs[c] + (size_t)vh * 128 * 128;
-    __nv_bfloat16* out_head = ssm_out_ptrs[c] + (size_t)vh * 128 * 128;
+    __nv_bfloat16* out_head = (ssm_out_ptrs != nullptr)
+        ? (ssm_out_ptrs[c] + (size_t)vh * 128 * 128)
+        : nullptr;
 
     // 64B full-sector coalesced load of [128, 32] BF16 state (4 threads/row x 16B = 64B/row).
+    // At C >= 32 (64 MiB SSM/layer across 30 layers), stream with `ld_cs_u4_sm120` so SSM reads do
+    // not evict MoE weights and activations from the 128 MiB L2 cache.
     {
         const int r0 = tid >> 2;       // 0..63
         const int c4 = (tid & 3) << 3; // 0, 8, 16, 24
-        *reinterpret_cast<uint4*>(&s_state[r0][c4]) =
-            *reinterpret_cast<const uint4*>(in_head + (size_t)r0 * 128 + dv_base + c4);
-        *reinterpret_cast<uint4*>(&s_state[r0 + 64][c4]) =
-            *reinterpret_cast<const uint4*>(in_head + (size_t)(r0 + 64) * 128 + dv_base + c4);
+        const uint4* p0 = reinterpret_cast<const uint4*>(in_head + (size_t)r0 * 128 + dv_base + c4);
+        const uint4* p1 = reinterpret_cast<const uint4*>(in_head + (size_t)(r0 + 64) * 128 + dv_base + c4);
+        *reinterpret_cast<uint4*>(&s_state[r0][c4]) = (C >= 32) ? ld_cs_u4_sm120(p0) : *p0;
+        *reinterpret_cast<uint4*>(&s_state[r0 + 64][c4]) = (C >= 32) ? ld_cs_u4_sm120(p1) : *p1;
     }
     __syncthreads();
 
@@ -941,16 +1054,21 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
 
         const float q_inv = rsqrtf(s_q_wsq[0] + s_q_wsq[1] + s_q_wsq[2] + s_q_wsq[3] + 1e-6f) * q_scale;
         const float k_inv = rsqrtf(s_k_wsq[0] + s_k_wsq[1] + s_k_wsq[2] + s_k_wsq[3] + 1e-6f);
+        if (tid < 128) {
+            s_q[tid] = s_q[tid] * q_inv;
+            s_k[tid] = s_k[tid] * k_inv;
+        }
         const float a_in = a_proj[row_idx * 32 + vh] + dt_b;
         const float sp = (a_in > 20.0f) ? a_in : __logf(1.0f + __expf(a_in));
         const float decay = __expf(a_exp * sp);
         const float beta = sigmoid_f(b_proj[row_idx * 32 + vh]);
+        __syncthreads();
 
         if (k_step < max_log_steps) {
             const size_t kv_t_base = (size_t)k_step * (48 * 128);
             if (log_kv != nullptr) {
                 if (col_tile == 0 && (vh & 1) == 0 && tid < 128) {
-                    log_kv[kv_t_base + (size_t)kh * 128 + tid] = __float2bfloat16(s_k[tid] * k_inv);
+                    log_kv[kv_t_base + (size_t)kh * 128 + tid] = __float2bfloat16(s_k[tid]);
                 }
                 if (tid < 32) {
                     log_kv[kv_t_base + (size_t)(16 + vh) * 128 + dv_base + tid] =
@@ -968,7 +1086,7 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
         for (int r = 0; r < 16; ++r) {
             const int ki = warp_id + (r << 3);
             s_reg[r] *= decay;
-            pred_v = fmaf(s_reg[r], s_k[ki] * k_inv, pred_v);
+            pred_v = fmaf(s_reg[r], s_k[ki], pred_v);
         }
         s_red_v[warp_id][lane] = pred_v;
         __syncthreads();
@@ -983,8 +1101,8 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             const int ki = warp_id + (r << 3);
-            s_reg[r] = fmaf(s_k[ki] * k_inv, delta, s_reg[r]);
-            y = fmaf(s_reg[r], s_q[ki] * q_inv, y);
+            s_reg[r] = fmaf(s_k[ki], delta, s_reg[r]);
+            y = fmaf(s_reg[r], s_q[ki], y);
         }
         s_red_y[warp_id][lane] = y;
         __syncthreads();
@@ -1004,19 +1122,22 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
         }
     }
 
-    // 64B full-sector coalesced store of final post-K state into out_head.
-    #pragma unroll
-    for (int r = 0; r < 16; ++r) {
-        s_state[warp_id + (r << 3)][lane] = __float2bfloat16(s_reg[r]);
-    }
-    __syncthreads();
-    {
-        const int r0 = tid >> 2;
-        const int c4 = (tid & 3) << 3;
-        *reinterpret_cast<uint4*>(out_head + (size_t)r0 * 128 + dv_base + c4) =
-            *reinterpret_cast<const uint4*>(&s_state[r0][c4]);
-        *reinterpret_cast<uint4*>(out_head + (size_t)(r0 + 64) * 128 + dv_base + c4) =
-            *reinterpret_cast<const uint4*>(&s_state[r0 + 64][c4]);
+    // 64B full-sector coalesced store of final post-K state into out_head (skipped in always-deferred
+    // single-bank mode where ssm_out_ptrs == nullptr, saving 1.92 GiB/round at C=64!).
+    if (out_head != nullptr) {
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            s_state[warp_id + (r << 3)][lane] = __float2bfloat16(s_reg[r]);
+        }
+        __syncthreads();
+        {
+            const int r0 = tid >> 2;
+            const int c4 = (tid & 3) << 3;
+            *reinterpret_cast<uint4*>(out_head + (size_t)r0 * 128 + dv_base + c4) =
+                *reinterpret_cast<const uint4*>(&s_state[r0][c4]);
+            *reinterpret_cast<uint4*>(out_head + (size_t)(r0 + 64) * 128 + dv_base + c4) =
+                *reinterpret_cast<const uint4*>(&s_state[r0 + 64][c4]);
+        }
     }
 
     // 4-CTA Blackwell cluster DSMEM RMSNorm + sigmoid(z) gate directly from SMEM (zero threadfence!).
@@ -1165,6 +1286,70 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
         h[1] = __floats2half2_rn(n0.z, n0.w);
         *reinterpret_cast<uint2*>(next_hc_normed_fp16 + stream_off) =
             *reinterpret_cast<const uint2*>(h);
+    }
+    cluster_sync_sm120();
+    pdl_launch_dependents();
+}
+
+// ============================================================================
+// 8. 4-CTA Cluster DSMEM Split-K NVFP4 x FP16 Tensor-Core GEMV (B = 1..8)
+// ============================================================================
+// Replaces the 128-CTA `gemv_nvfp4_tc_b8_v17_sm120` for `N <= 2048, K >= 1024`
+// (`gdn_out` and `o_proj`, `[2048, 4096]`, 40 calls/step) on 188-SM RTX PRO 6000.
+// Launches `4 * (N / 16) = 512` CTAs across all 188 SMs in 4-CTA DSMEM clusters
+// (`128` clusters at `LB(128, 4)` = 752 slots): each rank accumulates `K / 4`
+// (`1024` elems = 16 K-tiles) via `nvfp4_tc_accum_v17_sm120`, then rank 0 reduces
+// all 4 peers directly in hardware DSMEM (`ld_dsmem_f32_sm120`) with zero atomics
+// and zero global scratch!
+// Grid: ((N / 16) * 4, 1, 1), Block: (128, 1, 1). Requires N % 16 == 0, K % 256 == 0.
+extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
+void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
+    const uint8_t* __restrict__ W_u8,    // [N, K/2] packed NVFP4
+    const uint8_t* __restrict__ W_scale, // [N, K/16] FP8 E4M3
+    float tensor_scale,
+    const __half* __restrict__ X_fp16,   // [B, K]
+    float* __restrict__ Y,               // [B, N]
+    int N,
+    int K,
+    int B
+) {
+    const int cluster_id = static_cast<int>(blockIdx.x) >> 2;
+    const int rank = static_cast<int>(blockIdx.x) & 3;
+    const int row_base = cluster_id * 16;
+    if (row_base >= N || B < 1 || B > 8 || (K & 255) != 0) return;
+
+    __shared__ __align__(16) float s_red[4][32][4];
+    __shared__ __align__(16) float s_part[8][16];
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const int k_slice = K >> 2;
+    const uint8_t* w_u8 = W_u8 + (size_t)rank * (size_t)(k_slice >> 1);
+    const uint8_t* w_sc = W_scale + (size_t)rank * (size_t)(k_slice >> 4);
+    Nvfp4TcStreamV17Sm120 st = nvfp4_tc_begin_v17_sm120(w_u8, w_sc, N, K, row_base, warp_id, lane);
+    pdl_wait_primary();
+    float acc[4];
+    nvfp4_tc_accum_v17_sm120(
+        st, X_fp16 + (size_t)rank * (size_t)k_slice, K, k_slice, B, warp_id, lane, acc
+    );
+    tc_tile_stash_v17_sm120(s_red, acc, tid);
+    __syncthreads();
+    const int l = tid >> 2;
+    const int j = tid & 3;
+    const int col = ((l & 3) << 1) | (j & 1);
+    const int local_row = (l >> 2) + ((j >> 1) << 3);
+    if (col < B) {
+        s_part[col][local_row] = tc_tile_sum_v17_sm120(s_red, l, j);
+    }
+    cluster_sync_sm120();
+    const int row = row_base + local_row;
+    if (rank == 0 && col < B && row < N) {
+        const float sum =
+            (s_part[col][local_row] + ld_dsmem_f32_sm120(&s_part[col][local_row], 1u)) +
+            (ld_dsmem_f32_sm120(&s_part[col][local_row], 2u) +
+             ld_dsmem_f32_sm120(&s_part[col][local_row], 3u));
+        Y[(size_t)col * N + row] = sum * tensor_scale;
     }
     cluster_sync_sm120();
     pdl_launch_dependents();

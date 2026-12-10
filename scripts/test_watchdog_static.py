@@ -104,6 +104,24 @@ class WatchdogStaticTests(unittest.TestCase):
                 f"Expected Tripwire 16 static failure, got: {res.errors}",
             )
 
+    def test_catches_sm120a_cubin_built_from_base_cu_without_wide_sm_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            al = make_fixture(
+                root,
+                cu="",
+                rs="fn noop() {}\n",
+                sh=(
+                    "nvcc -O3 -gencode arch=compute_120a,code=sm_120a -cubin "
+                    "crates/qwen4-kernels/kernels/qwen4_sm120.cu -o target/qwen4_sm120a.cubin\n"
+                ),
+            )
+            res = watchdog_static.audit_repo(root, al)
+            self.assertTrue(
+                any("MISSING WIDE-SM120A OVERLAY" in e for e in res.errors),
+                f"Expected missing wide-SM120A overlay error, got: {res.errors}",
+            )
+
     def test_real_repo_passes_cleanly(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         res = watchdog_static.audit_repo(repo_root, repo_root / "scripts/watchdog_allowlist.toml")

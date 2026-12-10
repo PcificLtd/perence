@@ -148,6 +148,83 @@ pub enum SchemaNode {
 }
 
 impl SchemaNode {
+    /// Deterministic structural hash of this compiled schema so independent HTTP requests carrying
+    /// the same JSON Schema share one [`SharedMaskCache`] instead of keying by `Arc::as_ptr`.
+    pub fn content_hash(&self) -> u64 {
+        fn hash_value(v: &Value, h: &mut DefaultHasher) {
+            std::mem::discriminant(v).hash(h);
+            match v {
+                Value::Null => {}
+                Value::Bool(b) => b.hash(h),
+                Value::Number(n) => n.to_string().hash(h),
+                Value::String(s) => s.hash(h),
+                Value::Array(arr) => {
+                    arr.len().hash(h);
+                    for item in arr {
+                        hash_value(item, h);
+                    }
+                }
+                Value::Object(map) => {
+                    map.len().hash(h);
+                    for (k, val) in map {
+                        k.hash(h);
+                        hash_value(val, h);
+                    }
+                }
+            }
+        }
+        fn hash_deep(node: &SchemaNode, h: &mut DefaultHasher) {
+            std::mem::discriminant(node).hash(h);
+            match node {
+                SchemaNode::Any | SchemaNode::Null | SchemaNode::Boolean => {}
+                SchemaNode::Integer(b) | SchemaNode::Number(b) => bounds_bits(b).hash(h),
+                SchemaNode::String { enum_values } => {
+                    if let Some(vals) = enum_values {
+                        true.hash(h);
+                        vals.as_slice().hash(h);
+                    } else {
+                        false.hash(h);
+                    }
+                }
+                SchemaNode::Const(v) => hash_value(v, h),
+                SchemaNode::Enum(vals) => {
+                    vals.len().hash(h);
+                    for v in vals.iter() {
+                        hash_value(v, h);
+                    }
+                }
+                SchemaNode::Array(spec) => {
+                    (spec.min_items, spec.max_items).hash(h);
+                    hash_deep(&spec.items, h);
+                }
+                SchemaNode::Object(spec) => {
+                    spec.ordered_keys.hash(h);
+                    spec.required.hash(h);
+                    spec.properties.len().hash(h);
+                    for (k, v) in &spec.properties {
+                        k.hash(h);
+                        hash_deep(v, h);
+                    }
+                    if let Some(ref add) = spec.additional_properties {
+                        true.hash(h);
+                        hash_deep(add, h);
+                    } else {
+                        false.hash(h);
+                    }
+                }
+                SchemaNode::Union(branches) | SchemaNode::OneOf(branches) => {
+                    branches.len().hash(h);
+                    for b in branches.iter() {
+                        hash_deep(b, h);
+                    }
+                }
+            }
+        }
+        let mut h = DefaultHasher::new();
+        hash_deep(self, &mut h);
+        h.finish()
+    }
+
     /// Compiles a raw JSON Schema [`Value`] into a normalized [`SchemaNode`], resolving
     /// local `#/$defs/...` and `#/definitions/...` references safely under strict depth and
     /// total-node budgets so pathological recursive schemas cannot exhaust CPU or RAM.
@@ -1101,6 +1178,13 @@ impl JsonGrammarState {
         self.step_bytes(bytes).is_some()
     }
 
+    /// Non-blocking cache probe: returns a cached mask if present without computing or waking workers.
+    fn try_cached_mask(&self) -> Option<Arc<[u32]>> {
+        let hash = state_hash(self.trailing_ws_bytes, &self.branches);
+        let guard = self.mask_cache.read();
+        guard.touch_shared(hash, self.trailing_ws_bytes, &self.branches, &self.mask_cache.clock)
+    }
+
     /// Packed 32-bit allowed-token bitmask over `vocab`. A state seen before within this request
     /// (a rolled-back draft, a repeated array element, or the next step of an unchanged prefix) is
     /// served from the request's own cache without re-checking any candidate token.
@@ -1448,9 +1532,14 @@ impl JsonGrammarState {
                             }
                         } else if spec.max_items.is_none_or(|m| count < m) {
                             let item_schema = spec.items.clone();
+                            let next_count = if spec.max_items.is_none() {
+                                (count + 1).min(spec.min_items.max(1))
+                            } else {
+                                count + 1
+                            };
                             stack.push(Frame::Array {
                                 spec,
-                                count: count + 1,
+                                count: next_count,
                                 phase: ArrPhase::AfterElem,
                             });
                             Self::enter_value(stack, item_schema, b, out);
@@ -1459,9 +1548,14 @@ impl JsonGrammarState {
                     ArrPhase::ExpectElem => {
                         if spec.max_items.is_none_or(|m| count < m) {
                             let item_schema = spec.items.clone();
+                            let next_count = if spec.max_items.is_none() {
+                                (count + 1).min(spec.min_items.max(1))
+                            } else {
+                                count + 1
+                            };
                             stack.push(Frame::Array {
                                 spec,
-                                count: count + 1,
+                                count: next_count,
                                 phase: ArrPhase::AfterElem,
                             });
                             Self::enter_value(stack, item_schema, b, out);
@@ -2258,20 +2352,55 @@ pub fn build_verify_grammar_masks_parallel(
     if work.is_empty() {
         return row_masks;
     }
+    // Wave 4.9D: Resolve cache hits inline (zero threadpool wakeup!) and deduplicate cold states
+    // across concurrent slots sharing a schema so 8 slots compute each distinct mask ONCE, not 8x!
+    let mut unique_work: Vec<(usize, JsonGrammarState)> = Vec::new();
+    let mut unique_hashes: Vec<u64> = Vec::new();
+    let mut fanout: Vec<Vec<usize>> = Vec::new();
+    for (row_idx, st) in work {
+        if let Some(hit) = st.try_cached_mask() {
+            row_masks[row_idx] = hit;
+            continue;
+        }
+        let h = state_hash(st.trailing_ws_bytes, &st.branches);
+        if let Some(pos) = unique_hashes.iter().enumerate().find_map(|(ui, &uh)| {
+            (uh == h
+                && same_state(
+                    (unique_work[ui].1.trailing_ws_bytes, &unique_work[ui].1.branches),
+                    (st.trailing_ws_bytes, &st.branches),
+                ))
+            .then_some(ui)
+        }) {
+            fanout[pos].push(row_idx);
+        } else {
+            let ui = unique_work.len();
+            unique_hashes.push(h);
+            unique_work.push((ui, st));
+            fanout.push(vec![row_idx]);
+        }
+    }
+    if unique_work.is_empty() {
+        return row_masks;
+    }
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .min(16)
-        .min(work.len());
+        .min(unique_work.len());
     if workers <= 1 {
-        for (row_idx, st) in work {
-            row_masks[row_idx] = st.build_token_mask(vocab);
+        for (ui, st) in unique_work {
+            let mask = st.build_token_mask(vocab);
+            for &row_idx in &fanout[ui] {
+                row_masks[row_idx] = Arc::clone(&mask);
+            }
         }
         return row_masks;
     }
-    let computed = global_grammar_mask_pool().run_batch(vocab, work);
-    for (row_idx, mask) in computed {
-        row_masks[row_idx] = mask;
+    let computed = global_grammar_mask_pool().run_batch(vocab, unique_work);
+    for (ui, mask) in computed {
+        for &row_idx in &fanout[ui] {
+            row_masks[row_idx] = Arc::clone(&mask);
+        }
     }
     row_masks
 }
@@ -3357,5 +3486,58 @@ mod tests {
         assert_eq!(par_masks.len(), slot_grammars.len() * k);
         assert_eq!(par_masks[0].as_ref(), m1.as_ref());
         assert_eq!(par_masks[k].as_ref(), vocab.all_tokens_mask.as_ref());
+    }
+
+    #[test]
+    fn wave4_9_unbounded_array_mask_cache_and_parallel_dedup_tdd() {
+        let vocab = Arc::new(parity_vocab());
+        // 1. Unbounded array (`max_items: None`) saturates `count` at `min_items.max(1)` so
+        //    elements 1, 2, 3, ... share ONE MaskCache entry without recomputing 30K candidates!
+        let schema = SchemaNode::from_json_schema(&json!({
+            "type": "array",
+            "items": { "type": "string" }
+        }));
+        let mc: SharedMaskCache = Arc::default();
+        let mut g = JsonGrammarState::new_with_shared_cache(schema.clone(), false, None, Arc::clone(&mc));
+        assert!(g.advance_bytes(0, br#"["alpha","#, false));
+        let m_elem1 = g.build_token_mask(&vocab);
+        let count_after_elem1 = g.cached_mask_count();
+        assert!(g.advance_bytes(0, br#""beta","#, false));
+        CANDIDATE_CHECKS.with(|n| n.set(0));
+        let m_elem2 = g.build_token_mask(&vocab);
+        assert_eq!(
+            CANDIDATE_CHECKS.with(|n| n.get()),
+            0,
+            "second element of unbounded array must hit MaskCache with 0 candidate checks"
+        );
+        assert!(Arc::ptr_eq(&m_elem1, &m_elem2));
+        assert_eq!(g.cached_mask_count(), count_after_elem1);
+
+        // Bounded `maxItems: 2` still strictly enforces the 2-item ceiling.
+        let bounded = SchemaNode::from_json_schema(&json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "maxItems": 2
+        }));
+        let mut gb = JsonGrammarState::new(bounded, false, None);
+        assert!(gb.advance_bytes(0, br#"["a","b""#, false));
+        assert!(!gb.advance_bytes(0, b",", false), "maxItems=2 must reject a third element");
+        assert!(gb.advance_bytes(0, b"]", false));
+
+        // 2. Parallel verify batch deduplicates identical cold states across 8 concurrent slots!
+        let mc_cold: SharedMaskCache = Arc::default();
+        let base_cold = JsonGrammarState::new_with_shared_cache(schema, false, None, Arc::clone(&mc_cold));
+        let slot_grammars = vec![Some(base_cold); 8];
+        let k = 4usize;
+        let drafts = vec![0i32; 8 * (k - 1)];
+        let par_masks = build_verify_grammar_masks_parallel(&vocab, &slot_grammars, &drafts, k, &[]);
+        assert_eq!(par_masks.len(), 32);
+        // All 8 slots' anchor row 0 must point to the exact same Arc<[u32]> mask!
+        for c in 1..8 {
+            assert!(
+                Arc::ptr_eq(&par_masks[0], &par_masks[c * k]),
+                "deduplicated parallel build must share one Arc<[u32]> across identical slot states"
+            );
+        }
     }
 }

@@ -1,0 +1,19 @@
+=== Long-Context Ladder (sglang-pro6000): [65536, 131072, 262144, 524288, 1000000] ===
+Calibrated tokens/line = 46.02
+
+--- Testing target=65536 tokens (prompt_chars=139,356) ---
+  OK target=65536 actual_ptok=62,526 cached=0 TTFT=8.12s prefill=7705 tok/s dec=330.8 tok/s (TPOT=3.05ms) needle=PASS peak_vram=83153.0MiB pwr=229.33/493.56W sm=2383.75MHz temp=54.0C
+
+--- Testing target=131072 tokens (prompt_chars=281,851) ---
+  OK target=131072 actual_ptok=128,071 cached=0 TTFT=5.33s prefill=24040 tok/s dec=207.6 tok/s (TPOT=4.86ms) needle=PASS peak_vram=83155.0MiB pwr=463.55/494.42W sm=2410.83MHz temp=56.0C
+
+--- Testing target=262144 tokens (prompt_chars=563,803) ---
+  OK target=262144 actual_ptok=256,231 cached=0 TTFT=11.03s prefill=23231 tok/s dec=222.6 tok/s (TPOT=4.53ms) needle=PASS peak_vram=83177.0MiB pwr=475.14/490.62W sm=2402.64MHz temp=59.0C
+
+--- Testing target=524288 tokens (prompt_chars=1,127,806) ---
+  OK target=524288 actual_ptok=512,596 cached=0 TTFT=23.72s prefill=21610 tok/s dec=227.0 tok/s (TPOT=4.44ms) needle=PASS peak_vram=83417.0MiB pwr=483.33/495.61W sm=2398.82MHz temp=63.0C
+
+--- Testing target=1000000 tokens (prompt_chars=2,172,996) ---
+  OK target=1000000 actual_ptok=999,534 cached=0 TTFT=53.06s prefill=18838 tok/s dec=226.6 tok/s (TPOT=4.45ms) needle=PASS peak_vram=84377.0MiB pwr=478.89/501.01W sm=2394.47MHz temp=65.0C
+
+Saved /workspace/results/sglang/long_context_1m.json (max_working_prompt_tokens=999534)

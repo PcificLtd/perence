@@ -168,6 +168,10 @@ fn shm_seqlock_roundtrip_is_exact_4kib() {
         decode_tok_per_s: 482.5,
         prefill_tokens_in_flight: 2048,
         active_kernel: "moe_w4a4_tma_gate_up_v34".into(),
+        cuda_graph_hits: 1420,
+        cuda_graph_breaks: 1,
+        cuda_graph_recaptures: 3,
+        cuda_graph_break_reason: "masked_verify".into(),
     };
     writer.write(&sample).unwrap();
 
@@ -190,6 +194,10 @@ fn shm_seqlock_roundtrip_is_exact_4kib() {
     assert!((loaded.decode_tok_per_s - 482.5).abs() < 1e-3);
     assert_eq!(loaded.prefill_tokens_in_flight, 2048);
     assert_eq!(loaded.active_kernel, "moe_w4a4_tma_gate_up_v34");
+    assert_eq!(loaded.cuda_graph_hits, 1420);
+    assert_eq!(loaded.cuda_graph_breaks, 1);
+    assert_eq!(loaded.cuda_graph_recaptures, 3);
+    assert_eq!(loaded.cuda_graph_break_reason, "masked_verify");
 
     let rtx5090 = lookup_chip_spec("NVIDIA GeForce RTX 5090");
     assert_eq!(rtx5090.sm_count, 170);

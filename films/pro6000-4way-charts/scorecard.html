@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>RTX PRO 6000 4-Way Inference Scorecard</title>
+<style>
+@font-face {
+  font-family: "Schibsted";
+  src: url("../split-sm-rtx5090/fonts/schibsted-grotesk-latin-wght-normal.woff2") format("woff2");
+  font-weight: 400 900;
+}
+@font-face {
+  font-family: "Hanken";
+  src: url("../split-sm-rtx5090/fonts/hanken-grotesk-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("../split-sm-rtx5090/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("../split-sm-rtx5090/fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2");
+  font-weight: 500;
+}
+
+:root {
+  --bg: #141412;
+  --surface: #1c1c1a;
+  --thead: #181815;
+  --white: #ffffff;
+  --ink: #f2f1ed;
+  --body: #c5c4bd;
+  --muted: #9a9993;
+  --dim: #73726c;
+  --line: #2d2c28;
+  --line-strong: #42413b;
+  --win-bg: rgba(255, 255, 255, 0.085);
+  --hero-bg: rgba(255, 255, 255, 0.075);
+  --head: "Schibsted", system-ui, sans-serif;
+  --ui: "Hanken", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+:root[data-theme="light"] {
+  --bg: #f4f3ef;
+  --surface: #ecebe6;
+  --thead: #e5e4de;
+  --white: #141412;
+  --ink: #141412;
+  --body: #3d3c37;
+  --muted: #5f5e59;
+  --dim: #76756f;
+  --line: #d6d4ce;
+  --line-strong: #bab8b0;
+  --win-bg: #ffffff;
+  --hero-bg: #ffffff;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  width: 2040px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+.slide {
+  width: 2040px;
+  padding: 58px 70px 44px 70px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 32px;
+}
+
+h1 {
+  font-family: var(--head);
+  font-size: 54px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.06;
+  color: var(--white);
+}
+
+.subtitle {
+  margin-top: 10px;
+  font-size: 21px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.hw-badge {
+  font-family: var(--mono);
+  font-size: 14px;
+  color: var(--muted);
+  text-align: right;
+  line-height: 1.45;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.score-table-wrap {
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+table.scorecard {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+table.scorecard th,
+table.scorecard td {
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  padding: 13px 18px;
+  vertical-align: top;
+  text-align: left;
+}
+table.scorecard th:last-child,
+table.scorecard td:last-child { border-right: none; }
+table.scorecard tr:last-child td { border-bottom: none; }
+
+table.scorecard thead th {
+  background: var(--thead);
+  padding: 16px 18px;
+  border-bottom: 1.5px solid var(--line-strong);
+}
+
+table.scorecard thead th.col-metric { width: 22.5%; }
+table.scorecard thead th.col-eng { width: 15.5%; }
+
+table.scorecard thead th.hero-col {
+  background: var(--hero-bg);
+  border-top: 3px solid var(--white);
+}
+
+.th-name {
+  font-family: var(--head);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--white);
+  line-height: 1.2;
+}
+.th-sub {
+  margin-top: 4px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.32;
+}
+.hero-col .th-sub { color: var(--body); }
+
+.metric-title {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.2;
+}
+.metric-sub {
+  margin-top: 3px;
+  font-size: 13.5px;
+  color: var(--muted);
+  line-height: 1.25;
+}
+
+td.win {
+  background: var(--win-bg);
+}
+
+.cell-val {
+  font-family: var(--head);
+  font-variant-numeric: tabular-nums;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--body);
+  line-height: 1.2;
+}
+td.win .cell-val {
+  color: var(--white);
+  font-weight: 700;
+}
+
+.cell-note {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.25;
+}
+td.win .cell-note { color: var(--body); }
+
+.transparency-box {
+  display: grid;
+  grid-template-columns: 0.92fr 1.08fr;
+  gap: 28px;
+  background: var(--surface);
+  border-radius: 6px;
+  padding: 20px 24px;
+}
+
+.tp-head {
+  font-family: var(--head);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--white);
+  margin-bottom: 7px;
+}
+
+.tp-text {
+  font-size: 14px;
+  line-height: 1.48;
+  color: var(--body);
+}
+.tp-text strong { color: var(--ink); font-weight: 600; }
+.mono { font-family: var(--mono); font-size: 13px; }
+
+.footer-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 6px;
+}
+
+.footnote {
+  font-size: 13.5px;
+  color: var(--muted);
+  max-width: 82%;
+  line-height: 1.4;
+}
+
+.wordmark {
+  height: 26px;
+  width: auto;
+  color: var(--white);
+  display: block;
+}
+</style>
+</head>
+<body>
+<section id="slide-scorecard" class="slide">
+  <div class="header-row">
+    <div class="title-block">
+      <h1>RTX PRO 6000 4-Way Inference Scorecard</h1>
+      <div class="subtitle">Qwen4-35B-A3B-NVFP4 on a single RunPod-hosted 94.97 GiB ECC RTX PRO 6000 Blackwell Server Edition (1M context, 64 slots). Winning cell per row highlighted; losses and PLE tradeoffs shown honestly.</div>
+    </div>
+    <div class="hw-badge">
+      RunPod Secure Cloud · 188 SMs · 128/80 MiB L2<br>
+      1,459.3 GB/s GDDR7 ECC · 600 W TDP · Thanks to RunPod
+    </div>
+  </div>
+
+  <div class="score-table-wrap">
+    <table class="scorecard">
+      <thead>
+        <tr>
+          <th class="col-metric">
+            <div class="th-name">Benchmark</div>
+            <div class="th-sub">Stage 3 H2H · Mixed · 64K to 1M · PCIFIC</div>
+          </th>
+          <th class="col-eng hero-col">
+            <div class="th-name">Perence-PRO6000 V4</div>
+            <div class="th-sub">1M · 64 slots · v36 + 160/28<br>VRAM FP8 PLE · 18/18 Watchdog</div>
+          </th>
+          <th class="col-eng">
+            <div class="th-name">Perence-PRO6000 V1</div>
+            <div class="th-sub">1M · 64 slots · Initial port<br>VRAM FP8 PLE · 16/16 Watchdog</div>
+          </th>
+          <th class="col-eng">
+            <div class="th-name">Basalt v0.7.2+</div>
+            <div class="th-sub">1M · 64 slots · DFlash2 spec=8<br>Host RAM 4-bit PLE (no VRAM PLE)</div>
+          </th>
+          <th class="col-eng">
+            <div class="th-name">vLLM Nightly</div>
+            <div class="th-sub">1M · 64 slots · FP8 KV + MTP-3<br>CPU Engram · 0.35.0rc1.dev683</div>
+          </th>
+          <th class="col-eng">
+            <div class="th-name">SGLang PR #55182</div>
+            <div class="th-sub">1M · 64 slots · FP8 KV + DFlash2<br>CPU PLE offload · ReplaySSM</div>
+          </th>
+        </tr>
+      </thead>
+      <tbody id="scorecardBody"></tbody>
+    </table>
+  </div>
+
+  <div class="transparency-box">
+    <div>
+      <div class="tp-head">Hardware, PLE &amp; Benchmark Warnings Disclosure</div>
+      <div class="tp-text">
+        <strong>Identical Live Silicon (Thanks to RunPod):</strong> All engines ran sequentially on the same RunPod Secure Cloud <strong>RTX PRO 6000 Blackwell Server Edition</strong> (0 MiB VRAM verified between engines, 188 SMs, 128/80 MiB L2, 94.97 GiB ECC GDDR7, 1,459.3 GB/s measured, 600 W TDP, 2,385 to 2,422 MHz steady).<br>
+        <strong>PLE Placement:</strong> <strong>Basalt</strong> (23.3 GiB VRAM / 36.5 GiB Host RAM) keeps 4-bit PLE (<span class="mono">10.7 GiB IQ4_NL</span>) in Host RAM (<span class="mono">--ple-io=ram</span>, plus <span class="mono">17.6 GiB</span> host cache) and has no VRAM PLE mode. <strong>Perence V4</strong> loads the full lossless <span class="mono">19.07 GiB FP8</span> PLE dictionary into VRAM, keeping Host RAM at <strong>4.79 GiB VmHWM</strong>.<br>
+        <strong>V4 Caveats (*):</strong> (1) Sequential full-suite <span class="mono">256K</span> (19.14 s) and <span class="mono">1M</span> (62.82 s) hit transient ElasticVMM slab-growth stalls (isolated warm V4 ran <strong>7.24 s / 37.83 s</strong>), and <span class="mono">128K</span> decode hit 3 first-time QSA graph captures (74 tok/s; 256K/512K/1M ran graphed at <strong>391 / 390 / 331 tok/s</strong>). (2) On <strong>JSON C=8</strong>, Perence injects full schema prompts (180 tok) with <strong>24/24 valid</strong>; Basalt omits schema injection (44 tok), truncates thinking at 176 tok, and failed 1/24. (3) RunPod Docker restricts <span class="mono">dmesg</span> (PCIFIC Xid UNVERIFIED for all 5 engines); V4 passed 12/13 checks (B7_soak flagged shared-host MemAvailable drift while process VmHWM stayed 4.79 GiB).
+      </div>
+    </div>
+    <div>
+      <div class="tp-head">Setup &amp; Configuration Transparency (Best-Effort Fair Runs)</div>
+      <div class="tp-text">
+        <strong>Perence-PRO6000 V4:</strong> Native Rust + unified wide-SM <span class="mono">sm_120a</span> cubin (0 stack spills, 256B L2 prefetch), FP8 ElasticVMM KV, adaptive DFlash2, <span class="mono">160/28</span> Green Context ladder, custom small-N W4A4 &amp; fused shared-expert kernels, single-bank deferred GDN replay, static zero-atomic MoE, parallel bitonic top-32 head, chunk-64 GDN &amp; 1-pass FP8 QSA prefill, parallel bit-exact tokenizer (18/18 Watchdog PASS, 0.69% eager, 0 masked-eager). &nbsp;
+        <strong>Basalt v0.7.2+:</strong> Built from <span class="mono">main 0b6f7579</span> (CUDA 13.2), <span class="mono">int8</span> KV, <span class="mono">ple-io=ram</span>, <span class="mono">vision=dynamic</span> for Scenario Bench. &nbsp;
+        <strong>vLLM Nightly:</strong> FP8 KV + MTP-3 + FlashInfer; 301.5 s cold boot; failed <span class="mono">N128K</span> needle (0/3) and Strict JSON C=1 (0/3). &nbsp;
+        <strong>SGLang PR #55182:</strong> FP8 KV + DFlash2 + ReplaySSM; 568.2 s cold boot; 58.0 GiB Host RAM peak.
+      </div>
+    </div>
+  </div>
+
+  <div class="footer-bar">
+    <div class="footnote">
+      All metrics measured live on RunPod pod e9d2n8ytv8dfjg. Basalt passed benign 256K / 512K / 1M needles in <span class="mono">competitors_summary.json</span> while failing 64K &amp; 128K; Perence V3 and SGLang passed all 5 depths (64K to 1M) plus N128K 3/3.
+    </div>
+    <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-120 -860 4420 960" role="img" aria-label="Perence">
+      <g transform="translate(-83.28 -848.98) scale(2.082)" fill="currentColor">
+        <path d="M80 135H322Q331 135 329 144L319 184Q317 190 311 190H108Q94 192 97 207L124 330Q129 352 152 352H293Q312 352 317 333L370 100Q376 73 405 73H465Q474 73 472 82L464 120Q462 128 453 128H433Q418 128 414 143L361 372Q352 408 318 408H115Q85 408 78 378L40 192C33 160 50 135 80 135Z"/>
+        <rect x="200" y="404" width="36" height="28" rx="3"/>
+        <rect x="168" y="428" width="105" height="11" rx="5.5"/>
+      </g>
+      <path transform="translate(774.4 0)" fill="currentColor" d="M67 0V-697H297.2Q415 -697 475.1 -646.7Q535.2 -596.4 535.2 -495.2Q535.2 -394 474.3 -341Q413.4 -288 297.2 -288H195.4V0H67ZM195.4 -403.2H284Q341.6 -403.2 373.7 -423.4Q405.8 -443.6 405.8 -493.6Q405.8 -542 375.3 -561.7Q344.8 -581.4 284 -581.4H195.4V-403.2ZM797.2 9.8Q733.2 9.8 687 -10.9Q640.8 -31.6 611.4 -67.5Q582 -103.4 568.1 -148.9Q554.2 -194.4 554.2 -243.6Q554.2 -291.6 567.9 -337.8Q581.6 -384 609.7 -421.2Q637.8 -458.4 682.5 -480.6Q727.2 -502.8 789.2 -502.8Q846.8 -502.8 889.8 -483.3Q932.8 -463.8 961.1 -429.2Q989.4 -394.6 1003.6 -349Q1017.8 -303.4 1017.8 -251.2Q1017.8 -243.6 1017.3 -231.2Q1016.8 -218.8 1014.8 -204.8H678.4Q683.2 -152 717.7 -125.2Q752.2 -98.4 803.6 -98.4Q842.4 -98.4 878 -111.5Q913.6 -124.6 941.6 -150.2L1003.6 -65.8Q969.4 -38.6 938.2 -21.9Q907 -5.2 873.5 2.3Q840 9.8 797.2 9.8ZM895.4 -267Q897.4 -275 898.5 -283Q899.6 -291 899.6 -298.4Q899.6 -319.4 892 -337.7Q884.4 -356 870.3 -369.8Q856.2 -383.6 836.4 -391.5Q816.6 -399.4 791.8 -399.4Q754.8 -399.4 730.1 -384.2Q705.4 -369 692.6 -345.6Q679.8 -322.2 676.8 -296.6H936.6L895.4 -267ZM1098.2 0V-493H1223.4V-359.2L1203.8 -357.2Q1207.2 -400 1230.1 -432.8Q1253 -465.6 1286.7 -484.2Q1320.4 -502.8 1355 -502.8Q1379.8 -502.8 1402.3 -496.3Q1424.8 -489.8 1449.2 -474.8L1389.2 -362.8Q1378.4 -369.4 1361 -374.3Q1343.6 -379.2 1326.8 -379.2Q1307 -379.2 1288.3 -372Q1269.6 -364.8 1255.1 -349.7Q1240.6 -334.6 1232.4 -310.4Q1227.8 -296.4 1225.3 -274.5Q1222.8 -252.6 1222.8 -211.8V0H1098.2ZM1698.2 9.8Q1634.2 9.8 1588 -10.9Q1541.8 -31.6 1512.4 -67.5Q1483 -103.4 1469.1 -148.9Q1455.2 -194.4 1455.2 -243.6Q1455.2 -291.6 1468.9 -337.8Q1482.6 -384 1510.7 -421.2Q1538.8 -458.4 1583.5 -480.6Q1628.2 -502.8 1690.2 -502.8Q1747.8 -502.8 1790.8 -483.3Q1833.8 -463.8 1862.1 -429.2Q1890.4 -394.6 1904.6 -349Q1918.8 -303.4 1918.8 -251.2Q1918.8 -243.6 1918.3 -231.2Q1917.8 -218.8 1915.8 -204.8H1579.4Q1584.2 -152 1618.7 -125.2Q1653.2 -98.4 1704.6 -98.4Q1743.4 -98.4 1779 -111.5Q1814.6 -124.6 1842.6 -150.2L1904.6 -65.8Q1870.4 -38.6 1839.2 -21.9Q1808 -5.2 1774.5 2.3Q1741 9.8 1698.2 9.8ZM1796.4 -267Q1798.4 -275 1799.5 -283Q1800.6 -291 1800.6 -298.4Q1800.6 -319.4 1793 -337.7Q1785.4 -356 1771.3 -369.8Q1757.2 -383.6 1737.4 -391.5Q1717.6 -399.4 1692.8 -399.4Q1655.8 -399.4 1631.1 -384.2Q1606.4 -369 1593.6 -345.6Q1580.8 -322.2 1577.8 -296.6H1837.6L1796.4 -267ZM1999.2 0V-493H2123.8V-381.4L2103.8 -378.6Q2116.6 -423.8 2141.8 -450.9Q2167 -478 2200.1 -490.4Q2233.2 -502.8 2268.2 -502.8Q2352.2 -502.8 2399.4 -455.3Q2446.6 -407.8 2446.6 -322V0H2322V-276Q2322 -337.8 2299.9 -366.4Q2277.8 -395 2230.8 -395Q2195.2 -395 2171.5 -378.4Q2147.8 -361.8 2135.8 -326.7Q2123.8 -291.6 2123.8 -236.4V0H1999.2ZM2760.2 9.8Q2700.4 9.8 2655.5 -11.4Q2610.6 -32.6 2580.4 -69Q2550.2 -105.4 2535.2 -151.4Q2520.2 -197.4 2520.2 -247Q2520.2 -296.2 2535.2 -342.2Q2550.2 -388.2 2580.4 -424.3Q2610.6 -460.4 2655.5 -481.6Q2700.4 -502.8 2760.2 -502.8Q2835 -502.8 2890.2 -467Q2945.4 -431.2 2972.2 -357.6L2863.6 -314.8Q2852 -350.2 2827.3 -372.6Q2802.6 -395 2760.2 -395Q2719.6 -395 2693.9 -373.5Q2668.2 -352 2656.3 -318.2Q2644.4 -284.4 2644.4 -247Q2644.4 -209.6 2656.3 -175.3Q2668.2 -141 2693.9 -119.7Q2719.6 -98.4 2760.2 -98.4Q2802.6 -98.4 2827.3 -120.6Q2852 -142.8 2863.6 -178.6L2972.2 -135.8Q2945.4 -62.2 2890.2 -26.2Q2835 9.8 2760.2 9.8ZM3265.2 9.8Q3201.2 9.8 3155 -10.9Q3108.8 -31.6 3079.4 -67.5Q3050 -103.4 3036.1 -148.9Q3022.2 -194.4 3022.2 -243.6Q3022.2 -291.6 3035.9 -337.8Q3049.6 -384 3077.7 -421.2Q3105.8 -458.4 3150.5 -480.6Q3195.2 -502.8 3257.2 -502.8Q3314.8 -502.8 3357.8 -483.3Q3400.8 -463.8 3429.1 -429.2Q3457.4 -394.6 3471.6 -349Q3485.8 -303.4 3485.8 -251.2Q3485.8 -243.6 3485.3 -231.2Q3484.8 -218.8 3482.8 -204.8H3146.4Q3151.2 -152 3185.7 -125.2Q3220.2 -98.4 3271.6 -98.4Q3310.4 -98.4 3346 -111.5Q3381.6 -124.6 3409.6 -150.2L3471.6 -65.8Q3437.4 -38.6 3406.2 -21.9Q3375 -5.2 3341.5 2.3Q3308 9.8 3265.2 9.8ZM3363.4 -267Q3365.4 -275 3366.5 -283Q3367.6 -291 3367.6 -298.4Q3367.6 -319.4 3360 -337.7Q3352.4 -356 3338.3 -369.8Q3324.2 -383.6 3304.4 -391.5Q3284.6 -399.4 3259.8 -399.4Q3222.8 -399.4 3198.1 -384.2Q3173.4 -369 3160.6 -345.6Q3147.8 -322.2 3144.8 -296.6H3404.6L3363.4 -267Z"/>
+    </svg>
+  </div>
+</section>
+
+<script>
+const params = new URLSearchParams(window.location.search);
+if (params.get("theme") === "light") {
+  document.documentElement.setAttribute("data-theme", "light");
+}
+
+const ROWS = [
+  {
+    m: "Cold boot to 1st token",
+    s: "Warm cache / 0s runtime JIT · lower is better",
+    c: [
+      { v: "8.38 s", n: "O_DIRECT PLE + graph prewarm · 2.9x", w: true },
+      { v: "10.03 s", n: "9.90 s ready · mmap PLE" },
+      { v: "24.50 s", n: "0.42 s lazy bind" },
+      { v: "301.50 s", n: "51 CuTeDSL + Triton JIT" },
+      { v: "568.16 s", n: "424 s graph + Marlin JIT" },
+    ],
+  },
+  {
+    m: "Proven 1M context & slots",
+    s: "Live 999,534-tok needle across 5 depths + N128K",
+    c: [
+      { v: "1M x 64", n: "5/5 depths + N128K 3/3 PASS", w: true },
+      { v: "1M x 64", n: "5/5 depths + N128K 3/3 PASS" },
+      { v: "1M x 64", n: "256K..1M PASS (64K/128K FAIL)" },
+      { v: "1M x 64", n: "5/5 depths (N128K 0/3 FAIL)" },
+      { v: "1M x 64", n: "5/5 depths + N128K 3/3 PASS" },
+    ],
+  },
+  {
+    m: "Concurrency C=4 / C=8",
+    s: "Aggregate tok/s · higher is better",
+    c: [
+      { v: "794 / 1,214", n: "#1 both (+15% vs vLLM at C=8)", w: true },
+      { v: "784 / 1,128", n: "TTFT 46 / 56 ms" },
+      { v: "714 / 955", n: "TTFT 196 / 340 ms" },
+      { v: "676 / 1,055", n: "TTFT 73 / 118 ms" },
+      { v: "556 / 891", n: "TTFT 201 / 218 ms" },
+    ],
+  },
+  {
+    m: "Concurrency C=16 / C=32",
+    s: "Power-profiled aggregate tok/s & tok/W · higher",
+    c: [
+      { v: "1,763 / 2,673", n: "#1 tok/s & tok/W (5.86 / 8.73)", w: true },
+      { v: "1,421 / 2,170", n: "TTFT 68 / 105 ms · 276 W" },
+      { v: "1,190 / 1,480", n: "3.66 / 4.28 tok/W · 346 W" },
+      { v: "1,598 / 2,401", n: "4.54 / 6.74 tok/W · 356 W" },
+      { v: "1,382 / 2,020", n: "4.34 / 5.56 tok/W · 364 W" },
+    ],
+  },
+  {
+    m: "Concurrency C=64 & tok/W",
+    s: "Aggregate tok/s & power efficiency · higher is better",
+    c: [
+      { v: "3,532.6", n: "10.95 tok/W (#1) · rep2 3,769", w: true },
+      { v: "2,535.0", n: "8.94 tok/W · 284 W · 196 ms TTFT" },
+      { v: "1,650.7", n: "4.77 tok/W · 2,792 ms TTFT" },
+      { v: "3,278.6", n: "8.87 tok/W · 370 W · 370 ms TTFT" },
+      { v: "2,471.7", n: "6.54 tok/W · 378 W · 320 ms TTFT" },
+    ],
+  },
+  {
+    m: "Mixed 4-dec + 4x 8K freeze",
+    s: "Max decode pause & 8K prefill TTFT · lower is better",
+    c: [
+      { v: "65.4 ms", n: "8K TTFT 656 ms (#1 on BOTH)", w: true },
+      { v: "86.2 ms", n: "8K TTFT 1,038 ms · 3-tier split" },
+      { v: "542.9 ms", n: "dec TTFT 318 ms · 8K TTFT 718 ms" },
+      { v: "228.1 ms", n: "dec TTFT 176 ms · 8K TTFT 702 ms" },
+      { v: "946.9 ms", n: "dec TTFT 288 ms · 8K TTFT 991 ms" },
+    ],
+  },
+  {
+    m: "256K / 512K decode (Needle)",
+    s: "Long-context decode tok/s & prefill · higher",
+    c: [
+      { v: "391 / 390", n: "512K pf 15.0s (#1) · 256K 19.1s* (7.2s warm)", w: true },
+      { v: "194 / 162", n: "10.2 s / 24.2 s pf · PASS / PASS" },
+      { v: "370 / 333", n: "7.3 s / 16.5 s pf · benign PASS" },
+      { v: "255 / 259", n: "8.8 s / 19.4 s pf · PASS / PASS" },
+      { v: "223 / 227", n: "11.0 s / 23.7 s pf · PASS / PASS" },
+    ],
+  },
+  {
+    m: "1M prefill & 1M decode",
+    s: "999,534-tok cold TTFT & decode tok/s (see notes*)",
+    c: [
+      { v: "62.8s* / 331", n: "Warm V4 pf 37.8s (#1) · 5/5 PASS" },
+      { v: "62.8 s / 111", n: "Eager QSA + BF16 keys · PASS" },
+      { v: "40.0 s / 336", n: "1M PASS (64K/128K FAIL)", w: true },
+      { v: "44.3 s / 249", n: "FP8 indexer · 1M PASS" },
+      { v: "53.1 s / 227", n: "1M PASS" },
+    ],
+  },
+  {
+    m: "Single-stream T=0.2 / T=0.0",
+    s: "Decode tok/s & ITL p50 · higher is better",
+    c: [
+      { v: "500 / 452", n: "#1 T=0.2 · T=0 pk 518 · ITL 0.04 ms", w: true },
+      { v: "393 / 366", n: "ITL p50 6.54 ms (coalesced SSE)" },
+      { v: "458 / 490", n: "#1 T=0.0 med · ITL 0.11 ms" },
+      { v: "274 / 252", n: "ITL p50 9.7 ms · MTP-3" },
+      { v: "262 / 267", n: "ITL p50 9.6 ms · DFlash2" },
+    ],
+  },
+  {
+    m: "Strict JSON C=1 / C=8",
+    s: "Median tok/s & 100% schema validity",
+    c: [
+      { v: "423 / 880", n: "#1 at 100% valid (24/24 · 1,059 pk)", w: true },
+      { v: "419 / 840", n: "100% valid (3/3 & 24/24)" },
+      { v: "480 / 1,277*", n: "23/24 valid (no schema prompt*)" },
+      { v: "262 / 1,108", n: "C=1: 0/3 FAIL · C=8: 19/24" },
+      { v: "270 / 1,003", n: "C=1: 2/3 · C=8: 18/24" },
+    ],
+  },
+  {
+    m: "Tool calls C=1 / C=8 & WS",
+    s: "Median tok/s (100% valid) & /v1/realtime",
+    c: [
+      { v: "482 / 974", n: "#1 both (1,113 pk) · WS 101 0.26 ms", w: true },
+      { v: "485 / 712", n: "WS 404 in V1" },
+      { v: "338 / 792", n: "WS 501 unsupported" },
+      { v: "282 / 881", n: "WS 403 unsupported" },
+      { v: "233 / 780", n: "WS 101 in 3.66 ms" },
+    ],
+  },
+  {
+    m: "Cold TTFT 2.4K / 9.6K / 40K",
+    s: "Single-stream prompt TTFT (ms) · lower is better",
+    c: [
+      { v: "74 / 244 / 1,013", n: "#1 on all 3 (-85 ms vs Basalt)", w: true },
+      { v: "97 / 331 / 1,363", n: "35 ms at 308 tok" },
+      { v: "94 / 259 / 1,098", n: "121 ms at 308 tok" },
+      { v: "88 / 324 / 1,279", n: "35 ms at 308 tok" },
+      { v: "110 / 422 / 1,639", n: "107 ms at 308 tok" },
+    ],
+  },
+  {
+    m: "Scenario Bench & PCIFIC H4",
+    s: "Marketplace TTFT / E2E & H4 JSON TPOT / J/tok",
+    c: [
+      { v: "61.8 / 531 ms", n: "#1 TTFT · H4 1.26 ms · 0.47 J/tok", w: true },
+      { v: "63.6 / 493 ms", n: "100% tools & happy · 0.62 J/tok" },
+      { v: "83.0 / 476 ms", n: "#1 E2E · H4 1.41 ms · 0.46 J/tok" },
+      { v: "94.8 / 974 ms", n: "100% happy · 0.71 J/tok" },
+      { v: "197.7 / 885 ms", n: "100% happy · 0.60 J/tok" },
+    ],
+  },
+  {
+    m: "Peak Host RAM (VmHWM / RSS)",
+    s: "Server system memory pressure · lower is better",
+    c: [
+      { v: "4.79 / 4.65 GiB", n: "7.6x to 12.1x lower than rivals", w: true },
+      { v: "19.7 / 13.9 GiB", n: "2.6x to 3.1x lower than rivals" },
+      { v: "36.5 / 36.5 GiB", n: "10.7 GiB PLE + 17.6 GiB host cache" },
+      { v: "41.0 / 40.3 GiB", n: "CPU Engram + Python runtime" },
+      { v: "58.0 / 42.9 GiB", n: "Highest host RAM pressure" },
+    ],
+  },
+  {
+    m: "VRAM (Idle / Peak to 1M)",
+    s: "94.97 GiB usable ECC GDDR7 · note PLE placement",
+    c: [
+      { v: "52.1 / 66.2 GiB", n: "-16.1 GiB idle · incl. 19.1 GiB PLE" },
+      { v: "68.2 / 69.1 GiB", n: "Incl. 19.1 GiB PLE + 10.2 dup KV" },
+      { v: "23.3 / 53.1 GiB", n: "PLE offloaded to Host RAM!", w: true },
+      { v: "89.0 / 89.9 GiB", n: "60.3 GiB static KV pre-alloc" },
+      { v: "82.6 / 83.0 GiB", n: "Static 1.05M KV pool" },
+    ],
+  },
+];
+
+document.getElementById("scorecardBody").innerHTML = ROWS.map((r) => `
+  <tr>
+    <td>
+      <div class="metric-title">${r.m}</div>
+      <div class="metric-sub">${r.s}</div>
+    </td>
+    ${r.c.map((cell) => `
+      <td class="${cell.w ? "win" : ""}">
+        <div class="cell-val">${cell.v}</div>
+        <div class="cell-note">${cell.n}</div>
+      </td>
+    `).join("")}
+  </tr>
+`).join("");
+
+window.scorecardReady = document.fonts.ready.then(() => {
+  const el = document.getElementById("slide-scorecard");
+  return { width: Math.ceil(el.scrollWidth), height: Math.ceil(el.scrollHeight) };
+});
+</script>
+</body>
+</html>

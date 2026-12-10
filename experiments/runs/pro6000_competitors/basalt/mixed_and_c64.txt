@@ -1,0 +1,9 @@
+--- Mixed Stress: 4 Active Decoders + 4x 8K Prefills ---
+  Mixed Stress: dec_itl_p50=0.73 p95=9.29 p99=15.28 max=542.91ms | dec_ttft=317.94ms | pf8k_ttft=717.71ms (toks=[7128, 7128, 7128, 7128])
+--- Power-Profiled Concurrency C=16 (128 tok x 2 reps) ---
+  C=16: agg= 1189.8 tok/s | TTFT p50/p95=812.0/817.6ms | avg/peak=325.44/364.47W (3.66 tok/W) | sm=2286.4MHz | errs=0
+--- Power-Profiled Concurrency C=32 (128 tok x 2 reps) ---
+  C=32: agg= 1480.0 tok/s | TTFT p50/p95=1471.4/1482.9ms | avg/peak=345.59/421.07W (4.28 tok/W) | sm=2296.7MHz | errs=0
+--- Power-Profiled Concurrency C=64 (128 tok x 2 reps) ---
+  C=64: agg= 1650.7 tok/s | TTFT p50/p95=2792.3/2813.4ms | avg/peak=346.26/403.05W (4.77 tok/W) | sm=2340.5MHz | errs=0
+Saved /workspace/results/basalt/mixed_stress.json and /workspace/results/basalt/power_conc_c64.json

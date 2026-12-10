@@ -288,10 +288,13 @@ extern "C" __global__ __launch_bounds__(128, 8) void dflash2_qk_norm_rope_multi_
     const float partner = s_y[d ^ 64];
 
     const int pair = d & 63;
-    const float inv_freq = expf((-2.0f * (float)pair / 128.0f) * logf(rope_theta));
-    const float ang = (float)pos * inv_freq;
-    const float two_pi = 6.28318530717958647692f;
-    const float red = ang - rintf(ang * (1.0f / two_pi)) * two_pi;
+    const double inv_freq = (rope_theta == 10000000.0f)
+        ? kDflash2InvFreq64[pair]
+        : (double)__expf(-(2.0f * (float)pair / 128.0f) * __logf(rope_theta));
+    const double ang = (double)pos * inv_freq;
+    constexpr double TWO_PI = 6.283185307179586476925286766559;
+    constexpr double INV_TWO_PI = 0.15915494309189533576888376337251;
+    const float red = (float)(ang - rint(ang * INV_TWO_PI) * TWO_PI);
     float s;
     float c;
     __sincosf(red, &s, &c);
@@ -697,7 +700,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gemv_nvfp4_shortlist_lmhead
     float* __restrict__ partial_vals,           // [B, gridDim.x, top_k]
     int32_t* __restrict__ partial_ids           // [B, gridDim.x, top_k]
 ) {
-    if (B < 1 || B > 512 || shortlist_len <= 0 || top_k <= 0 || top_k > 32 || K <= 0 || K > 2048 || (K & 31) != 0 || blockDim.x != 256) return;
+    if (B < 1 || B > 1024 || shortlist_len <= 0 || top_k <= 0 || top_k > 32 || K <= 0 || K > 2048 || (K & 31) != 0 || blockDim.x != 256) return;
     const int b_base = blockIdx.y * 8;
     if (b_base >= B) return;
     const int b_cnt = min(8, B - b_base);

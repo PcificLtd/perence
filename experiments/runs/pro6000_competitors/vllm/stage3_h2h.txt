@@ -1,0 +1,36 @@
+=== Stage 3 H2H Suite: vllm-pro6000 (http://127.0.0.1:18700, model=Qwen4-35B-A3B-NVFP4) ===
+--- [1/9] TTFT Ladder (128, 1024, 4096, 16384 tok x 3 reps) ---
+  TTFT ~  128 tok (actual [308, 308, 308]): median=   34.6 ms [34.29..97.86]
+  TTFT ~ 1024 tok (actual [2386, 2386, 2386]): median=   87.8 ms [87.72..241.22]
+  TTFT ~ 4096 tok (actual [9646, 9646, 9646]): median=  324.3 ms [318.27..327.62]
+  TTFT ~16384 tok (actual [39878, 39878, 39878]): median= 1279.3 ms [1271.79..1301.39]
+--- [2/9] Single-Stream Decode (256 tok x 3 reps) ---
+  Single (t02): dec=274.2 tok/s [248.78..276.34] | e2e=241.6 | ITL p50=9.7ms p95=10.0ms
+  Single (t00): dec=252.4 tok/s [249.04..275.37] | e2e=244.2 | ITL p50=9.7ms p95=9.9ms
+--- [3/9] Concurrency Ladder C=1, 4, 8, 16, 32 (128 tok x 3 reps) ---
+  C= 1: agg= 250.5 tok/s [224.63..260.38] (250.5/req) | TTFT p50/p95=32/32ms | ITL p50/p95=9.8/10.1ms | {'temp_c': 41.0, 'sm_mhz': 2302.0, 'power_w': 311.03}
+  C= 4: agg= 675.7 tok/s [669.03..689.04] (168.9/req) | TTFT p50/p95=73/74ms | ITL p50/p95=13.4/13.9ms | {'temp_c': 43.0, 'sm_mhz': 2295.0, 'power_w': 358.02}
+  C= 8: agg=1054.8 tok/s [1014.18..1074.12] (131.8/req) | TTFT p50/p95=118/120ms | ITL p50/p95=16.3/17.0ms | {'temp_c': 43.0, 'sm_mhz': 2295.0, 'power_w': 364.65}
+  C=16: agg=1598.8 tok/s [1583.58..1621.36] ( 99.9/req) | TTFT p50/p95=179/181ms | ITL p50/p95=20.8/21.8ms | {'temp_c': 43.0, 'sm_mhz': 2415.0, 'power_w': 379.0}
+  C=32: agg=2353.6 tok/s [2349.82..2359.34] ( 73.5/req) | TTFT p50/p95=246/251ms | ITL p50/p95=27.2/28.4ms | {'temp_c': 45.0, 'sm_mhz': 2415.0, 'power_w': 375.5}
+--- [4/9] Mixed (Short + 4K Prefill) & Bursty Traffic (x 3 reps) ---
+  Mixed short+4K: ITL p50=9.7 p95=11.3 max=131.6ms | long TTFT=248ms
+  Bursty 16-req: agg=826.1 tok/s | TTFT p95=459ms | ITL p95=45.9ms
+--- [5/9] Long Multi-Turn Chat (4 turns x 3 reps) ---
+  Turn 1: TTFT= 137.0ms [135.78..140.37] | dec=287.4 tok/s | cached=0
+  Turn 2: TTFT= 115.6ms [115.43..117.01] | dec=282.8 tok/s | cached=0
+  Turn 3: TTFT= 116.2ms [114.55..118.04] | dec=374.2 tok/s | cached=0
+  Turn 4: TTFT= 116.6ms [113.7..117.48] | dec=323.6 tok/s | cached=0
+--- [6/9] Strict JSON Schema & Tool Calls (C=1, C=8 x 3 reps) ---
+  Strict JSON C=1: median=262.4 tok/s [190.8..271.86] valid=0/3
+  Strict JSON C=8: median=1108.2 tok/s [1065.17..1168.77] valid=19/24
+  Tool Calls  C=1: median=281.5 tok/s [274.73..299.02] valid=3/3
+  Tool Calls  C=8: median=881.0 tok/s [856.62..895.96] valid=24/24
+--- [7/9] Cancellations (Mid-Prefill 8K & Mid-Decode x 3 reps) ---
+  Cancel recovery TTFT: post-8K-prefill=319.4ms | post-decode=39.9ms
+--- [8/9] WebSocket /v1/realtime Probe (x 3 reps) ---
+  WS /v1/realtime: supported=False status=HTTP/1.1 403 Forbidden hs=0.98ms
+--- [9/9] Sustained Soak (180s, C=4 continuous) ---
+  Soak (180s): win_tps=[585.5, 588.4, 579.0] reqs=1170 errs=0 | TTFT p50/p95=64.5/166.2ms | ITL p50/p95=13.2/32.0ms | {'temp_c': 51.0, 'sm_mhz': 2422.0, 'power_w': 349.05}
+Saved /workspace/results/vllm/stage3_h2h.json
+PERENCE_METRICS_JSON:{"c1_tps": 250.48, "c4_tps": 675.68, "c8_tps": 1054.77, "c16_tps": 1598.76, "c32_tps": 2353.56, "ttft_16k_ms": 1279.28, "ttft_4k_ms": 324.34, "single_t0_tps": 244.19, "mixed_short_max_itl_ms": 131.56, "soak_tps": 585.5}

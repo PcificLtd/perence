@@ -205,11 +205,6 @@ fn item_d_wave_quantisation_smem_limit_and_unspilled_kernels() {
         !lm19.contains("const uint16_t sc_pair[2]"),
         "lmhead_topk_fast_v19 must eliminate sc_pair[2] stack/reg pressure (STACK 8)"
     );
-    let hc14 = extract_kernel_body(&sm120, "fused_hc_inject_norm_down_v14_sm120");
-    assert!(
-        !hc14.contains("uint2 wq[4];"),
-        "hc_inject_norm_down_v14 must move wq[4]/sq[4] out of live registers (STACK 80)"
-    );
     let mtp = extract_kernel_body(&sm120, "fused_mtp_fc_add_hc_sm120");
     assert!(
         !mtp.contains("const int eff_b = (sync_b <= 8) ? sync_b : 8;"),
@@ -599,11 +594,12 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
         "warp_topk_insert_sm120 must reject NaN and tie-break by smaller token id (val, -row)"
     );
 
-    // 5. FP32 expf/logf/rintf/floorf in DFlash2 RoPE and ViT pos_embed (no FP64 pipe stalls).
+    // 5. FP64 double precision for DFlash2 RoPE (exact phase at 512K..1M context matching mrope_sincos_d64)
+    //    and FP32 floorf in ViT pos_embed.
     let rope25 = extract_kernel_body(&v25_df, "dflash2_qk_norm_rope_multi_slot_v25_sm120");
     assert!(
-        !rope25.contains("double inv_freq") && rope25.contains("expf(") && rope25.contains("logf("),
-        "DFlash2 RoPE must use FP32 expf/logf instead of FP64 exp/log"
+        rope25.contains("double inv_freq") && rope25.contains("rint(") && !rope25.contains("rintf("),
+        "DFlash2 RoPE must use FP64 double inv_freq and 2*pi range reduction for 512K..1M accuracy"
     );
     let vit_pos = extract_kernel_body(&prefill, "vit_pos_embed_interp_bf16_sm120");
     assert!(

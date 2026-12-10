@@ -541,8 +541,6 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         "gemv_nvfp4_lmhead_b1_sm120",
         "moe_nvfp4_gate_up_swiglu_b1_sm120",
         "moe_nvfp4_down_reduce_b1_sm120",
-        "moe_nvfp4_gate_up_swiglu_b4_sm120",
-        "moe_nvfp4_down_reduce_b4_sm120",
         "full_attn_prep_mrope_kv_fp8_d256",
         "full_attn_prep_mrope_kv_fp8_d256_devpos",
         "full_attn_flash_fp8_d256",
@@ -6846,7 +6844,6 @@ fn tdd_v14_qwen4_sm120_mega_fused_decode_kernels_structural_invariants() {
     let set: HashSet<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(set.len(), names.len(), "duplicate extern \"C\" __global__ symbols");
     for k in [
-        "fused_hc_inject_norm_down_v14_sm120",
         "moe_nvfp4_down_shared_reduce_v14_sm120",
         // Kernels the V14 ones replace stay exported for qwen4-server fallbacks.
         "fused_hc_inject_rmsnorm_fp16_bf16_sm120",
@@ -6871,22 +6868,6 @@ fn tdd_v14_qwen4_sm120_mega_fused_decode_kernels_structural_invariants() {
         header("void fused_gdn_in_proj_4way_sm120(").contains("__launch_bounds__(128, 4)"),
         "fused_gdn_in_proj_4way_sm120 must use __launch_bounds__(128, 4)"
     );
-
-    // 2. hc inject + norm + down: 128-thread weight-resident loop, out-of-place streams.
-    {
-        let sig = "void fused_hc_inject_norm_down_v14_sm120(";
-        assert!(header(sig).contains("__launch_bounds__(128, 4)"), "{sig} bound");
-        let body = v13_body_of(&src, sig);
-        let wait = body.find("pdl_wait_primary();").expect("hc v14 wait");
-        assert!(body[..wait].contains("__ldcs("), "hc v14 must load its down weight row before the wait");
-        assert!(body.contains("for (int b = 0; b < B; ++b)"), "hc v14 must loop tokens inside the block");
-        assert!(body.contains("B > 8"), "hc v14 must guard B <= 8");
-        assert!(!body.contains("blockIdx.y"), "hc v14 must read weights once, not per token");
-        assert!(body.contains("hc_streams_in") && body.contains("hc_streams_out"), "hc v14 must be out-of-place");
-        assert!(body.contains("row == 0"), "hc v14: only block 0 writes the shared outputs");
-        assert!(body.contains("dot16_fp4_fp16x_h2_sm120("), "hc v14 must reuse the FP16 SMEM NVFP4 dot");
-        assert!(body.contains("next_hc_normed_fp16"), "hc v14 must emit the FP16 normed copy");
-    }
 
     // 4. MoE routed + shared down in one accumulator.
     {
@@ -9427,27 +9408,7 @@ fn tdd_v19_qwen4_sm120_kernels_exported_with_frozen_abi() {
     let set: HashSet<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(set.len(), names.len(), "duplicate extern \"C\" __global__ symbols");
 
-    let abi: [(&str, &str, &[&str]); 7] = [
-        (
-            "fused_top8_groups_and_shared_down_v19_sm120",
-            "__launch_bounds__(128, 4)",
-            &[
-                "const float* __restrict__ router_logits",
-                "int32_t* __restrict__ topk_ids",
-                "float* __restrict__ topk_weights",
-                "int32_t* __restrict__ num_active_out",
-                "int32_t* __restrict__ active_experts",
-                "int32_t* __restrict__ group_offsets",
-                "int32_t* __restrict__ group_entries",
-                "const uint8_t* __restrict__ down_u8",
-                "const uint8_t* __restrict__ down_sc",
-                "float down_ts",
-                "const float* __restrict__ sh_gate_scalar",
-                "const float* __restrict__ sh_mid",
-                "float* __restrict__ block_out",
-                "int B",
-            ],
-        ),
+    let abi: [(&str, &str, &[&str]); 6] = [
         (
             "moe_nvfp4_down_atomic_v19_sm120",
             "__launch_bounds__(256, 4)",
@@ -9537,26 +9498,6 @@ fn tdd_v19_qwen4_sm120_kernels_exported_with_frozen_abi() {
         assert_eq!(v19_kernel_params(&src, new), v19_kernel_params(&src, old), "{new} keeps the {old} ABI");
         assert_eq!(v15_kernel_param_count(&src, new), n, "{new} parameter count");
     }
-
-    // 1. Router + expert groups + shared down: block 0 = top-8 for every token, then the V13 rank
-    //    arithmetic on SMEM ids; blocks 1..128 = shared down rows straight into block_out.
-    let top8 = v13_body_of(&src, "void fused_top8_groups_and_shared_down_v19_sm120(");
-    for needle in [
-        "if (blockIdx.x == 0)",
-        "for (int tok = 0; tok < B; ++tok)",
-        "s_ids[tok * 8 + tid] = s_sel_i[tid];",
-        "if (i >= total) s_ids[i] = 0x7fffffff;",
-        "__syncthreads_count(first)",
-        "group_entries[before + rank] = i;",
-        "group_offsets[128] = total;",
-        "num_active_out[0] = n_act;",
-        "(static_cast<int>(blockIdx.x) - 1) * 16",
-        "nvfp4_tc_accum_v17_sm120(st, &s_mid[0][0], 528, 512, B, warp_id, lane, acc);",
-        "block_out[(size_t)col * 2048 + row] = tc_tile_sum_v17_sm120(s_red, l, j) * s_eff[col];",
-    ] {
-        assert!(top8.contains(needle), "top8 groups v19 must contain `{needle}`");
-    }
-    assert!(!top8.contains("topk_ids[i]"), "group map reads the SMEM ids, not a global round trip");
 
     // 2. Atomic MoE down: 16 rows per block, 2 rows per warp, mid read once for both rows.
     let down = v13_body_of(&src, "void moe_nvfp4_down_atomic_v19_sm120(");
@@ -10008,12 +9949,30 @@ fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
         );
     }
 
-    // Kernel 1: the V19 14-arg ABI with the arrival counter inserted before `int B`.
-    let mut want_router = v19_kernel_params(&src, "fused_top8_groups_and_shared_down_v19_sm120");
-    want_router.insert(13, "uint32_t* __restrict__ router_done".to_string());
+    // Kernel 1: 15-arg parallel router + expert-major groups + shared down ABI.
+    let want_router: Vec<String> = [
+        "const float* __restrict__ router_logits",
+        "int32_t* __restrict__ topk_ids",
+        "float* __restrict__ topk_weights",
+        "int32_t* __restrict__ num_active_out",
+        "int32_t* __restrict__ active_experts",
+        "int32_t* __restrict__ group_offsets",
+        "int32_t* __restrict__ group_entries",
+        "const uint8_t* __restrict__ down_u8",
+        "const uint8_t* __restrict__ down_sc",
+        "float down_ts",
+        "const float* __restrict__ sh_gate_scalar",
+        "const float* __restrict__ sh_mid",
+        "float* __restrict__ block_out",
+        "uint32_t* __restrict__ router_done",
+        "int B",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let router = v19_kernel_params(&src, "fused_top8_groups_and_shared_down_v20_sm120");
     assert_eq!(router.len(), 15, "v20 router: 15 args");
-    assert_eq!(router, want_router, "v20 router ABI = v19 + router_done");
+    assert_eq!(router, want_router, "v20 router 15-arg ABI");
 
     // Kernel 2: exactly the 13-arg ABI of fused_full_attn_decode_fp8_d256_batched_devpos.
     let attn = v19_kernel_params(&src, "full_attn_decode_fp8_tc_b8_v20_sm120");
@@ -10860,7 +10819,7 @@ fn router_kernels_declare_dedicated_s_max() {
         .into_iter()
         .filter(|n| n.starts_with("moe_router_top8") || n.starts_with("fused_top8_"))
         .collect();
-    assert_eq!(routers.len(), 8, "top-8 router kernels: {routers:?}");
+    assert_eq!(routers.len(), 7, "top-8 router kernels: {routers:?}");
     for name in &routers {
         let body = v13_body_of(&src, &format!("void {name}("));
         assert!(

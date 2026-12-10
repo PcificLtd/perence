@@ -935,7 +935,11 @@ __device__ __forceinline__ void qsa_sparse_attn_core_v26(
     const uint8_t* __restrict__ v_cache, const float* __restrict__ v_scales,
     const int32_t* __restrict__ pt_row, int page_shift,
     const int32_t* __restrict__ sel_row, int num_sel, int q_pos, size_t row, int kvh,
-    float* __restrict__ out, __half* __restrict__ out_fp16
+    float* __restrict__ out, __half* __restrict__ out_fp16,
+    int split = 0, int num_splits = 1,
+    float* __restrict__ partial_out = nullptr,
+    float* __restrict__ partial_m = nullptr,
+    float* __restrict__ partial_l = nullptr
 ) {
     __shared__ __align__(16) __half s_kv[16 * V20_KV_STRIDE];
     __shared__ __align__(16) __half s_p[16 * V20_P_STRIDE];
@@ -1011,17 +1015,28 @@ __device__ __forceinline__ void qsa_sparse_attn_core_v26(
     }
 
     const int num_tiles = (num_sel + 3) >> 2;
+    const int tile_start = (num_splits > 1) ? ((num_tiles * split) / num_splits) : 0;
+    const int tile_end = (num_splits > 1) ? ((num_tiles * (split + 1)) / num_splits) : num_tiles;
+    if (num_splits > 1 && tile_start >= tile_end) {
+        if (warp_id == 0 && t == 0) {
+            const int qh = kvh * 8 + g;
+            const size_t head_split = (row * 16 + qh) * (size_t)num_splits + (size_t)split;
+            partial_m[head_split] = -3.402823466e+38f;
+            partial_l[head_split] = 0.0f;
+        }
+        return;
+    }
     const int ld_j = tid >> 3;
     uint4 kr0, kr1, vr0, vr1;
     qsa_kv_tile_ld_v26(k_cache, v_cache,
-                       qsa_kv_row_v26(pt_row, qsa_tile_kp_v26(sel_row, num_sel, 0, ld_j, q_pos), page_shift),
+                       qsa_kv_row_v26(pt_row, qsa_tile_kp_v26(sel_row, num_sel, tile_start, ld_j, q_pos), page_shift),
                        kvh, tid, kr0, kr1, vr0, vr1);
-    int kp_pref = qsa_tile_kp_v26(sel_row, num_sel, 0, tid & 15, q_pos);
+    int kp_pref = qsa_tile_kp_v26(sel_row, num_sel, tile_start, tid & 15, q_pos);
     float sc_pref = qsa_kv_scale_ld_v26(k_scales, v_scales, pt_row, page_shift, kp_pref, kvh, tid);
     __syncthreads();
 
     #pragma unroll 1
-    for (int tile = 0; tile < num_tiles; ++tile) {
+    for (int tile = tile_start; tile < tile_end; ++tile) {
         kv_tile_st_v20_sm120(s_kv, tid, kr0, kr1);
         if (tid < 16) {
             s_ksc[tid] = sc_pref;
@@ -1057,12 +1072,14 @@ __device__ __forceinline__ void qsa_sparse_attn_core_v26(
         __syncthreads();
 
         kv_tile_st_v20_sm120(s_kv, tid, vr0, vr1);
-        qsa_kv_tile_ld_v26(k_cache, v_cache,
-                           qsa_kv_row_v26(pt_row, qsa_tile_kp_v26(sel_row, num_sel, tile + 1, ld_j, q_pos), page_shift),
-                           kvh, tid, kr0, kr1, vr0, vr1);
-        const int kp_next = qsa_tile_kp_v26(sel_row, num_sel, tile + 1, tid & 15, q_pos);
-        sc_pref = qsa_kv_scale_ld_v26(k_scales, v_scales, pt_row, page_shift, kp_next, kvh, tid);
-        kp_pref = kp_next;
+        if (tile + 1 < tile_end) {
+            qsa_kv_tile_ld_v26(k_cache, v_cache,
+                               qsa_kv_row_v26(pt_row, qsa_tile_kp_v26(sel_row, num_sel, tile + 1, ld_j, q_pos), page_shift),
+                               kvh, tid, kr0, kr1, vr0, vr1);
+            const int kp_next = qsa_tile_kp_v26(sel_row, num_sel, tile + 1, tid & 15, q_pos);
+            sc_pref = qsa_kv_scale_ld_v26(k_scales, v_scales, pt_row, page_shift, kp_next, kvh, tid);
+            kp_pref = kp_next;
+        }
 
         const float2 w0 = *reinterpret_cast<const float2*>(&s_sc[0][sm_row][j0]);
         const float2 w1 = *reinterpret_cast<const float2*>(&s_sc[1][sm_row][j0]);
@@ -1130,11 +1147,28 @@ __device__ __forceinline__ void qsa_sparse_attn_core_v26(
         __syncthreads();
     }
 
-    if ((lane & 7) == 0) s_lsum[sm_row] = l_sum;
+    if ((lane & 7) == 0) {
+        s_lsum[sm_row] = l_sum;
+        s_alpha[sm_row] = m_max;
+    }
     __syncthreads();
 
     // Rows 0..7 (accumulator elements 0 and 1) are the 8 live query heads.
     const int qh = kvh * 8 + g;
+    if (num_splits > 1) {
+        const size_t head_split = (row * 16 + qh) * (size_t)num_splits + (size_t)split;
+        if (warp_id == 0 && t == 0) {
+            partial_m[head_split] = s_alpha[g];
+            partial_l[head_split] = s_lsum[g];
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int d = (warp_id << 6) + (nt << 3) + 2 * t;
+            *reinterpret_cast<float2*>(&partial_out[head_split * 256u + (size_t)d]) =
+                make_float2(o_acc[nt][0], o_acc[nt][1]);
+        }
+        return;
+    }
     const float l_den = fmaxf(s_lsum[g], 1e-6f);
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {

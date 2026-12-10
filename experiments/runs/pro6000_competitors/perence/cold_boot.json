@@ -1,0 +1,8 @@
+{
+  "engine": "perence-pro6000",
+  "version": "v0.1.0",
+  "models_ready_s": 9.903,
+  "first_token_warmup_s": 10.026,
+  "vram_after_boot": "69873 MiB, 27379 MiB, 97887 MiB, 2317 MHz, 94.57 W",
+  "warmup_reply": "OK."
+}

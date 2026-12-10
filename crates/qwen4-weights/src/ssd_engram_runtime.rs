@@ -869,6 +869,37 @@ impl SsdEngramRuntime {
         }
     }
 
+    /// Number of logical FP8 Engram shards.
+    #[inline]
+    pub fn num_shards(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Raw mapped FP8 byte slice of logical shard `shard_idx` for direct GPU VRAM upload
+    /// (allowing `>= 80 GiB` discrete GPUs to host the entire PLE table in GDDR7 and release
+    /// host page cache via [`Self::trim_page_cache`]).
+    pub fn shard_bytes(&self, shard_idx: usize) -> Option<&[u8]> {
+        let desc = self.shards.get(shard_idx)?;
+        let file = self.shard_files.get(desc.shard_file_idx)?;
+        let len = desc.rows.checked_mul(desc.dim)?;
+        let end = desc.byte_offset.checked_add(len)?;
+        file.mmap.get(desc.byte_offset..end)
+    }
+
+    /// File path, exact byte offset, and byte length of every logical FP8 Engram shard, enabling
+    /// parallel `O_DIRECT` + pinned-ring async DMA into GPU VRAM without faulting 19+ GiB into
+    /// process RSS via `mmap`.
+    pub fn shard_file_spans(&self) -> Vec<(PathBuf, u64, usize)> {
+        self.shards
+            .iter()
+            .filter_map(|desc| {
+                let file = self.shard_files.get(desc.shard_file_idx)?;
+                let len = desc.rows.checked_mul(desc.dim)?;
+                Some((file.path.clone(), desc.byte_offset as u64, len))
+            })
+            .collect()
+    }
+
     /// Normalizes a token history slice into `[tok_t, prev1, prev2]` with EOS boundary padding,
     /// matching [`Self::compute_head_rows`] and the GPU ATS gather kernel byte-for-byte.
     #[inline]
@@ -2613,6 +2644,66 @@ mod tests {
             }
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vram_resident_shard_upload_matches_cpu_lookup_bit_for_bit() {
+        let (dir, rt) = make_synthetic_runtime("vram_ple_parity", 8, 256);
+        assert_eq!(rt.num_shards(), 8);
+        assert_eq!(rt.total_table_bytes(), 8 * 256 * PLE_HEAD_DIM);
+
+        // Simulate uploading every logical shard into independent GPU VRAM allocations and
+        // gathering via `shard_base_ptrs` exactly as `engram_gather_dequant_dual_f32_fp16_v35_sm120` does.
+        let vram_copies: Vec<Vec<u8>> = (0..rt.num_shards())
+            .map(|i| rt.shard_bytes(i).expect("shard slice").to_vec())
+            .collect();
+        assert!(rt.shard_bytes(rt.num_shards()).is_none());
+
+        let layout = rt.ats_table_layout();
+        let histories: [&[i32]; 3] = [&[11, 22, 33], &[999, 4], &[0, 1, 2, 3, 4]];
+        let mut cpu_out = vec![0.0f32; histories.len() * PLE_EMBED_DIM];
+        rt.lookup_batch_f32(&histories, &mut cpu_out);
+
+        for (b, hist) in histories.iter().enumerate() {
+            let triple = SsdEngramRuntime::normalized_ngram_triple(hist);
+            let bigram = (i64::from(triple[0]).wrapping_mul(layout.layer_multipliers[0]))
+                ^ (i64::from(triple[1]).wrapping_mul(layout.layer_multipliers[1]));
+            let trigram = bigram ^ (i64::from(triple[2]).wrapping_mul(layout.layer_multipliers[2]));
+            for h in 0..PLE_NUM_HEADS {
+                let mix = if h < PLE_HEADS_PER_NGRAM { bigram } else { trigram };
+                let local_row = mix.rem_euclid(layout.head_vocabs[h]) as u64;
+                let global_row =
+                    (layout.head_offsets[h] as u64 + local_row).min(layout.total_rows - 1);
+                let shard_idx = (global_row / layout.rows_per_shard) as usize;
+                let row_in_shard = (global_row % layout.rows_per_shard) as usize;
+                let row = &vram_copies[shard_idx]
+                    [row_in_shard * PLE_HEAD_DIM..(row_in_shard + 1) * PLE_HEAD_DIM];
+                for d in 0..PLE_HEAD_DIM {
+                    let got = fp8_e4m3_to_f32(row[d]) * layout.weight_scale;
+                    let want = cpu_out[b * PLE_EMBED_DIM + h * PLE_HEAD_DIM + d];
+                    assert_eq!(got.to_bits(), want.to_bits());
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shard_file_spans_match_mapped_shard_bytes_bit_for_bit() {
+        use std::io::{Read, Seek, SeekFrom};
+        let (dir, rt) = make_synthetic_runtime("vram_ple_spans", 4, 128);
+        let spans = rt.shard_file_spans();
+        assert_eq!(spans.len(), rt.num_shards());
+        for (i, (path, offset, len)) in spans.into_iter().enumerate() {
+            let expected = rt.shard_bytes(i).expect("shard slice");
+            assert_eq!(len, expected.len());
+            let mut f = File::open(&path).expect("open shard file");
+            f.seek(SeekFrom::Start(offset)).expect("seek shard");
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf).expect("read shard");
+            assert_eq!(buf.as_slice(), expected);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

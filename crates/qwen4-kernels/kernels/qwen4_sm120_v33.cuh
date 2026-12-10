@@ -250,6 +250,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
 
     __shared__ __align__(16) uint4 s_w[4][256];
     const size_t base_row_off = (size_t)e * 2048 + row_base;
+#ifdef QWEN4_WIDE_L2_SM120A
+    const uint4 w0_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl);
+    const uint4 w1_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 1) * 256) + hl);
+    const uint4 w2_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 2) * 256) + hl);
+    const uint4 w3_raw = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 3) * 256) + hl);
+    const uint32_t sc01 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 0) * 32) + hl))
+        | (static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 1) * 32) + hl)) << 16);
+    const uint32_t sc23 = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 2) * 32) + hl))
+        | (static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 3) * 32) + hl)) << 16);
+#else
     const uint4 w0_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 0) * 256) + hl);
     const uint4 w1_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 1) * 256) + hl);
     const uint4 w2_raw = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + (base_row_off + 2) * 256) + hl);
@@ -258,6 +268,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_down_atomic_v32_s
         | (static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 1) * 32) + hl)) << 16);
     const uint32_t sc23 = static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 2) * 32) + hl))
         | (static_cast<uint32_t>(ld_cs_u16_sm120(reinterpret_cast<const uint16_t*>(down_sc + (base_row_off + 3) * 32) + hl)) << 16);
+#endif
     s_w[0][tid] = w0_raw;
     s_w[1][tid] = w1_raw;
     s_w[2][tid] = w2_raw;
@@ -452,21 +463,25 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     constexpr int M_TILES = V30_LM_BM / 16;
     constexpr int WARP_ROWS = 16 / 4;
     constexpr int K_STAGES = 2048 / 128;
-    __shared__ __align__(16) uint8_t s_a[2][V30_LM_BM][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_w[2][V27_LM_BN][V26_SMEM_ROW];
-    __shared__ __align__(16) uint8_t s_sa[2][V30_LM_BM][8];
-    __shared__ __align__(16) uint8_t s_sw[2][V27_LM_BN][8];
+    // Wave 4.8A: Single-buffered register-pipelined loads + SMEM top-32 state (~44.5 KiB SMEM,
+    // REG <= 180 -> 2 CTAs/SM on Blackwell instead of 1 CTA/SM!).
+    __shared__ __align__(16) uint8_t s_a[V30_LM_BM][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_w[V27_LM_BN][V26_SMEM_ROW];
+    __shared__ __align__(16) uint8_t s_sa[V30_LM_BM][8];
+    __shared__ __align__(16) uint8_t s_sw[V27_LM_BN][8];
     __shared__ __align__(16) float s_tile[16][V27_LM_TILE_LD];
-    __shared__ int32_t s_vid[2][V27_LM_BN];
-    __shared__ int32_t s_vid_tile[V27_LM_BN];
+    __shared__ int32_t s_vid_tile[2][V27_LM_BN];
     __shared__ float s_rs[V30_LM_BM];
+    __shared__ __align__(16) float s_tk_v[V30_LM_BM][V27_TOPK];
+    __shared__ __align__(16) int32_t s_tk_i[V30_LM_BM][V27_TOPK];
+    __shared__ float s_cur_min[V30_LM_BM];
 
     pdl_wait_primary();
 
     const int nvb = (num_v_blocks > 0) ? num_v_blocks : 16;
     const int vb = blockIdx.x;
     const int row0 = blockIdx.y * V30_LM_BM;
-    if (nvb > V30_LM_MAX_SPLITS || vb >= nvb || row0 >= B) return;
+    if (nvb > V30_LM_MAX_SPLITS_RUNTIME || vb >= nvb || row0 >= B) return;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -477,7 +492,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
 
     const int slen = d_short_len[0];
     if (slen <= 0) {
-        // Initialize every row's top-32 partial output to (-inf, -1) so downstream reduce never reads garbage.
         for (int lr = warp; lr < V30_LM_BM; lr += 4) {
             const int row = row0 + lr;
             if (row < B) {
@@ -493,125 +507,127 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     if (tid < V30_LM_BM) {
         const int row = row0 + tid;
         s_rs[tid] = (row < B) ? act_gs[row] * w_ts[0] : 0.0f;
+        s_cur_min[tid] = neg_inf;
+    }
+    for (int rr = warp; rr < V30_LM_BM; rr += 4) {
+        s_tk_v[rr][lane] = neg_inf;
+        s_tk_i[rr][lane] = 0x7fffffff;
     }
 
     const int chunk = (slen > 0) ? ((slen + nvb - 1) / nvb) : 0;
     const int v_beg = min(vb * chunk, slen);
     const int v_end = min(v_beg + chunk, slen);
     const int n_tiles = (v_end > v_beg) ? ((v_end - v_beg + V27_LM_BN - 1) / V27_LM_BN) : 0;
-    const int32_t fallback_vid = (v_beg < slen) ? shortlist_ids[v_beg] : 0;
+    const int ld_r0 = tid >> 2;
+    const int ld_col = (tid & 3) << 4;
 
-    auto issue_stage = [&](int stage, int it) {
-        const int kt = it % K_STAGES;
-        const int vt = v_beg + (it / K_STAGES) * V27_LM_BN;
-        // Stage shortlist_ids[vt..vt+128] into SMEM ONCE per V-tile (kt == 0) instead of 16x global re-reads.
-        if (kt == 0) {
-            s_vid_tile[tid] = (vt + tid < v_end) ? shortlist_ids[vt + tid] : -1;
-            __syncthreads();
-        }
-        const int col = (tid & 3) << 4;
-        #pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int r = (tid >> 2) + pass * 32;
-            const int row = row0 + r;
-            v9p_cp_async_ca_16(
-                &s_a[stage][r][col],
-                act_packed + (size_t)min(row, B - 1) * 1024 + kt * 64 + col,
-                row < B ? 16u : 0u
-            );
-        }
-        if (tid < V30_LM_BM) {
-            const int row = row0 + tid;
-            cp_async_8_zfill_v26(
-                &s_sa[stage][tid][0], act_scales + (size_t)min(row, B - 1) * 128 + kt * 8,
-                row < B ? 8u : 0u
-            );
-        }
-        // Keep shortlist weights resident in L2 (`evict_last`) across M-slabs and draft rounds.
-        const uint64_t w_policy = createpolicy_l2_evict_last_sm120();
+    if (n_tiles > 0) {
+        s_vid_tile[0][tid] = (v_beg + tid < v_end) ? shortlist_ids[v_beg + tid] : -1;
+    }
+    __syncthreads();
+
+#ifndef QWEN4_WIDE_L2_SM120A
+    const uint64_t evict_last = createpolicy_l2_evict_last_sm120();
+#endif
+    auto load_tile = [&](int it_idx, uint4& out_a0, uint4& out_a1, uint2& out_sa, uint4 (&out_wv)[4], uint2& out_sw) __attribute__((always_inline)) {
+        const int kt = it_idx & 15;
+        const int vs = (it_idx >> 4) & 1;
+        const int a_row0 = row0 + ld_r0;
+        const int a_row1 = row0 + ld_r0 + 32;
+        out_a0 = (a_row0 < B)
+            ? *reinterpret_cast<const uint4*>(act_packed + (size_t)a_row0 * 1024 + kt * 64 + ld_col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        out_a1 = (a_row1 < B)
+            ? *reinterpret_cast<const uint4*>(act_packed + (size_t)a_row1 * 1024 + kt * 64 + ld_col)
+            : make_uint4(0u, 0u, 0u, 0u);
+        out_sa = (tid < V30_LM_BM && row0 + tid < B)
+            ? *reinterpret_cast<const uint2*>(act_scales + (size_t)(row0 + tid) * 128 + kt * 8)
+            : make_uint2(0u, 0u);
         #pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
-            const int r = (tid >> 2) + pass * 32;
-            const int32_t raw_vid = s_vid_tile[r];
-            const bool valid = raw_vid >= 0;
-            const int32_t g_vid = valid ? raw_vid : fallback_vid;
-            v9p_cp_async_cg_16_zfill_evict_first(
-                &s_w[stage][r][col],
-                w_packed + (size_t)g_vid * 1024 + kt * 64 + col,
-                valid ? 16u : 0u,
-                w_policy
-            );
+            const int r = ld_r0 + pass * 32;
+            const int32_t raw_vid = s_vid_tile[vs][r];
+            if (raw_vid >= 0) {
+                const uint4* wp = reinterpret_cast<const uint4*>(
+                    w_packed + (size_t)raw_vid * 1024 + kt * 64 + ld_col
+                );
+#ifdef QWEN4_WIDE_L2_SM120A
+                out_wv[pass] = ld_l2_256b_u4_sm120(wp);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+                uint4 v;
+                asm volatile(
+                    "ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                    : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                    : "l"(wp), "l"(evict_last)
+                );
+                out_wv[pass] = v;
+#else
+                out_wv[pass] = *wp;
+#endif
+            } else {
+                out_wv[pass] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
-        const int32_t raw_vid_t = s_vid_tile[tid];
-        const bool valid = raw_vid_t >= 0;
-        const int32_t g_vid = valid ? raw_vid_t : fallback_vid;
-        if (kt == K_STAGES - 1) {
-            s_vid[stage][tid] = raw_vid_t;
-        }
-        cp_async_8_zfill_v26(
-            &s_sw[stage][tid][0], w_scales + (size_t)g_vid * 128 + kt * 8,
-            valid ? 8u : 0u
-        );
+        const int32_t raw_vid_t = s_vid_tile[vs][tid];
+        out_sw = (raw_vid_t >= 0)
+            ? *reinterpret_cast<const uint2*>(w_scales + (size_t)raw_vid_t * 128 + kt * 8)
+            : make_uint2(0u, 0u);
     };
-
-    float tk_v[M_TILES][WARP_ROWS];
-    int32_t tk_i[M_TILES][WARP_ROWS];
-    float cur_min[M_TILES][WARP_ROWS];
-    int fill_cnt[M_TILES][WARP_ROWS] = {};
-    #pragma unroll
-    for (int mt = 0; mt < M_TILES; ++mt) {
-        #pragma unroll
-        for (int r = 0; r < WARP_ROWS; ++r) {
-            tk_v[mt][r] = neg_inf;
-            tk_i[mt][r] = 0x7fffffff;
-            cur_min[mt][r] = neg_inf;
-        }
-    }
 
     float acc[M_TILES][4][4] = {};
     const int total = n_tiles * K_STAGES;
+    uint4 a0 = make_uint4(0u, 0u, 0u, 0u), a1 = make_uint4(0u, 0u, 0u, 0u);
+    uint2 sa = make_uint2(0u, 0u), sw = make_uint2(0u, 0u);
+    uint4 wv[4];
     if (total > 0) {
-        issue_stage(0, 0);
-        v9p_cp_async_commit();
+        load_tile(0, a0, a1, sa, wv, sw);
     }
 
     #pragma unroll 1
     for (int it = 0; it < total; ++it) {
-        const int cur = it & 1;
-        if (it + 1 < total) {
-            issue_stage(cur ^ 1, it + 1);
-            v9p_cp_async_commit();
-            v9p_cp_async_wait<1>();
-        } else {
-            v9p_cp_async_wait<0>();
+        const int vti = it >> 4;
+        const int vs = vti & 1;
+        *reinterpret_cast<uint4*>(&s_a[ld_r0][ld_col]) = a0;
+        *reinterpret_cast<uint4*>(&s_a[ld_r0 + 32][ld_col]) = a1;
+        if (tid < V30_LM_BM) {
+            *reinterpret_cast<uint2*>(&s_sa[tid][0]) = sa;
+        }
+        #pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            *reinterpret_cast<uint4*>(&s_w[ld_r0 + pass * 32][ld_col]) = wv[pass];
+        }
+        *reinterpret_cast<uint2*>(&s_sw[tid][0]) = sw;
+        // Stage next V-tile's shortlist IDs 15 K-stages ahead (shares existing barrier!).
+        if ((it & 15) == 0 && vti + 1 < n_tiles) {
+            const int nxt_vt = v_beg + (vti + 1) * V27_LM_BN;
+            s_vid_tile[vs ^ 1][tid] = (nxt_vt + tid < v_end) ? shortlist_ids[nxt_vt + tid] : -1;
         }
         __syncthreads();
+
+        if (it + 1 < total) {
+            load_tile(it + 1, a0, a1, sa, wv, sw);
+        }
 
         #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
             const int bo = (kk << 5) + (tq << 2);
-            uint32_t af[M_TILES][4];
-            uint32_t sfa[M_TILES];
-            #pragma unroll
-            for (int mt = 0; mt < M_TILES; ++mt) {
-                const int r = mt * 16 + g;
-                af[mt][0] = lds_b32_v26(&s_a[cur][r][bo]);
-                af[mt][1] = lds_b32_v26(&s_a[cur][r + 8][bo]);
-                af[mt][2] = lds_b32_v26(&s_a[cur][r][bo + 16]);
-                af[mt][3] = lds_b32_v26(&s_a[cur][r + 8][bo + 16]);
-                sfa[mt] = lds_b32_v26(&s_sa[cur][r + ((tq & 1) << 3)][kk << 2]);
-            }
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int n = warp * 32 + nt * 8 + g;
-                const uint32_t b0 = lds_b32_v26(&s_w[cur][n][bo]);
-                const uint32_t b1 = lds_b32_v26(&s_w[cur][n][bo + 16]);
-                const uint32_t sb = lds_b32_v26(&s_sw[cur][n][kk << 2]);
+                const uint32_t b0 = lds_b32_v26(&s_w[n][bo]);
+                const uint32_t b1 = lds_b32_v26(&s_w[n][bo + 16]);
+                const uint32_t sb = lds_b32_v26(&s_sw[n][kk << 2]);
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     if (row0 + mt * 16 < B) {
+                        const int r = mt * 16 + g;
+                        const uint32_t af0 = lds_b32_v26(&s_a[r][bo]);
+                        const uint32_t af1 = lds_b32_v26(&s_a[r + 8][bo]);
+                        const uint32_t af2 = lds_b32_v26(&s_a[r][bo + 16]);
+                        const uint32_t af3 = lds_b32_v26(&s_a[r + 8][bo + 16]);
+                        const uint32_t sfa = lds_b32_v26(&s_sa[r + ((tq & 1) << 3)][kk << 2]);
                         mma_nvfp4_m16n8k64_v26(
-                            af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1, sfa[mt], sb, acc[mt][nt]
+                            af0, af1, af2, af3, b0, b1, sfa, sb, acc[mt][nt]
                         );
                     }
                 }
@@ -619,7 +635,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
         }
         __syncthreads();
 
-        if (it % K_STAGES == K_STAGES - 1) {
+        if ((it & 15) == 15) {
             #pragma unroll
             for (int mt = 0; mt < M_TILES; ++mt) {
                 const int slab_row = row0 + mt * 16;
@@ -638,28 +654,25 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
                 }
                 __syncthreads();
 
-                #pragma unroll
+                #pragma unroll 1
                 for (int r = 0; r < WARP_ROWS; ++r) {
                     const int lr = warp * WARP_ROWS + r;
                     if (slab_row + lr < B) {
+                        const int row_l = mt * 16 + lr;
+                        float rv = s_tk_v[row_l][lane];
+                        int32_t ri = s_tk_i[row_l][lane];
+                        float rmin = s_cur_min[row_l];
                         #pragma unroll 1
                         for (int j = 0; j < 4; ++j) {
                             const int col = j * 32 + lane;
-                            const int32_t vid = s_vid[cur][col];
+                            const int32_t vid = s_vid_tile[vs][col];
                             const float val = s_tile[lr][col];
-                            const bool cand = vid >= 0 && val == val &&
-                                (fill_cnt[mt][r] < V27_TOPK || val > cur_min[mt][r]);
-                            unsigned mask = __ballot_sync(0xffffffffu, cand);
-                            while (mask != 0u) {
-                                const int src = __ffs(mask) - 1;
-                                mask &= mask - 1u;
-                                const float cv = __shfl_sync(0xffffffffu, val, src);
-                                const int32_t ci = __shfl_sync(0xffffffffu, vid, src);
-                                warp_topk_insert_sm120(
-                                    cv, ci, V27_TOPK, lane, tk_v[mt][r], tk_i[mt][r],
-                                    cur_min[mt][r], fill_cnt[mt][r]
-                                );
-                            }
+                            warp_topk32_merge_chunk_v36(val, vid, vid >= 0, lane, rv, ri, rmin);
+                        }
+                        s_tk_v[row_l][lane] = rv;
+                        s_tk_i[row_l][lane] = ri;
+                        if (lane == 0) {
+                            s_cur_min[row_l] = rmin;
                         }
                     }
                 }
@@ -668,15 +681,15 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
         }
     }
 
-    #pragma unroll
+    #pragma unroll 1
     for (int mt = 0; mt < M_TILES; ++mt) {
-        #pragma unroll
+        #pragma unroll 1
         for (int r = 0; r < WARP_ROWS; ++r) {
-            const int row = row0 + mt * 16 + warp * WARP_ROWS + r;
+            const int row_l = mt * 16 + warp * WARP_ROWS + r;
+            const int row = row0 + row_l;
             if (row < B) {
-                float val = (lane < fill_cnt[mt][r]) ? tk_v[mt][r] : neg_inf;
-                int32_t id = (lane < fill_cnt[mt][r]) ? tk_i[mt][r] : 0x7fffffff;
-                warp_sort32_desc_v27(val, id, lane);
+                const float val = s_tk_v[row_l][lane];
+                const int32_t id = s_tk_i[row_l][lane];
                 const size_t o = ((size_t)row * nvb + vb) * V27_TOPK + lane;
                 out_vals[o] = val;
                 out_ids[o] = (id == 0x7fffffff) ? -1 : id;
@@ -814,12 +827,13 @@ extern "C" __global__ __launch_bounds__(256, 6) void fused_hc_up_mix_nvfp4_wide_
 // Phase-0 compute. Bit-for-bit identical arithmetic to V15.
 // Grid: (64, min(8 * B, 128), 1), Block: (256, 1, 1). Exact 12-arg ABI of V15.
 // ============================================================================
-__device__ __forceinline__ void moe_gate_up_group_chunk4_smem_v33_sm120(
+template <int CHUNK>
+__device__ __forceinline__ void moe_gate_up_group_chunk_smem_v33_sm120(
     uint32_t g_lo, uint32_t g_hi, float gs,
     uint32_t u_lo, uint32_t u_hi, float us,
-    const uint4 (&s_x)[4][256],
+    const uint4 (&s_x)[CHUNK][256],
     int n, int sm_base, int sm_col,
-    float (&g_acc)[4], float (&u_acc)[4]
+    float (&g_acc)[CHUNK], float (&u_acc)[CHUNK]
 ) {
     const Fp4GroupH2V15 gw = decode_fp4_group_h2_v15_sm120(g_lo, g_hi);
     const Fp4GroupH2V15 uw = decode_fp4_group_h2_v15_sm120(u_lo, u_hi);
@@ -830,7 +844,7 @@ __device__ __forceinline__ void moe_gate_up_group_chunk4_smem_v33_sm120(
         const float gd = dot16_pre_h2_v15_sm120(gw, x0, x1);
         const float ud = dot16_pre_h2_v15_sm120(uw, x0, x1);
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < CHUNK; ++i) {
             if (i == t) {
                 g_acc[i] = fmaf(gd, gs, g_acc[i]);
                 u_acc[i] = fmaf(ud, us, u_acc[i]);
@@ -839,6 +853,8 @@ __device__ __forceinline__ void moe_gate_up_group_chunk4_smem_v33_sm120(
     }
 }
 
+// Wave 4.8C: Unified 16 KiB `s_x[4][256]` (5 CTAs/SM instead of 33.8 KiB 2 CTAs/SM -> 2.5x
+// occupancy on Single-Stream B=5/8, C=4, C=8!) with 256B L2 sector prefetch under QWEN4_WIDE_L2_SM120A.
 extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v33_sm120(
     const uint8_t* __restrict__ gate_u8,
     const uint8_t* __restrict__ gate_sc,
@@ -853,7 +869,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
     const __half* __restrict__ X_fp16,          // [B, 2048]
     __nv_bfloat16* __restrict__ mid_out_bf      // [B, 8, 512]
 ) {
-    __shared__ __align__(16) uint4 s_x[4][256]; // 16 KiB SMEM -> keeps 4-6 CTAs/SM occupancy!
+    __shared__ __align__(16) uint4 s_x[4][256]; // 16 KiB SMEM -> 4-5 CTAs/SM on Blackwell!
     __shared__ int32_t s_ent[4];
 
     const int g = blockIdx.y;
@@ -882,9 +898,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
     const float gts = gate_ts[e];
     const float uts = up_ts[e];
     const int sm_store_idx = ((tid & 3) << 6) | (tid >> 2);
-    // Keep 16 KiB SMEM (__launch_bounds__(256, 4)) + pure streaming ld_cs_u4_sm120 with
-    // all-4-loads-first overlap. Both a 16 KiB SMEM weight hoist (60.6->81.6 us, halved occupancy)
-    // and dynamic multi_chunk ? __ldg : ld_cs branching (60.6->64.2 us) regressed on GB10.
 
     pdl_launch_dependents();
 
@@ -900,6 +913,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
         }
         __syncthreads();
 
+#ifdef QWEN4_WIDE_L2_SM120A
+        const uint4 gw0 = ld_l2_256b_u4_sm120(g_ptr + lane);
+        const uint4 uw0 = ld_l2_256b_u4_sm120(u_ptr + lane);
+        const uint16_t gs0_u16 = __ldg(gs_ptr + lane);
+        const uint16_t us0_u16 = __ldg(us_ptr + lane);
+        const uint4 gw1 = ld_l2_256b_u4_sm120(g_ptr + lane + 32);
+        const uint4 uw1 = ld_l2_256b_u4_sm120(u_ptr + lane + 32);
+        const uint16_t gs1_u16 = __ldg(gs_ptr + lane + 32);
+        const uint16_t us1_u16 = __ldg(us_ptr + lane + 32);
+#else
         const bool more_chunks = (base + 4 < end);
         const uint4 gw0 = more_chunks ? ld_l2_normal_u4_sm120(g_ptr + lane) : ld_cs_u4_sm120(g_ptr + lane);
         const uint4 uw0 = more_chunks ? ld_l2_normal_u4_sm120(u_ptr + lane) : ld_cs_u4_sm120(u_ptr + lane);
@@ -909,6 +932,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
         const uint4 uw1 = more_chunks ? ld_l2_normal_u4_sm120(u_ptr + lane + 32) : ld_cs_u4_sm120(u_ptr + lane + 32);
         const uint16_t gs1_u16 = more_chunks ? ld_l2_normal_u16_sm120(gs_ptr + lane + 32) : ld_cs_u16_sm120(gs_ptr + lane + 32);
         const uint16_t us1_u16 = more_chunks ? ld_l2_normal_u16_sm120(us_ptr + lane + 32) : ld_cs_u16_sm120(us_ptr + lane + 32);
+#endif
 
         float g_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float u_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -916,14 +940,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void moe_nvfp4_gate_up_swiglu_v3
         {
             const float2 gs = fp8x2_to_f2(gs0_u16);
             const float2 us = fp8x2_to_f2(us0_u16);
-            moe_gate_up_group_chunk4_smem_v33_sm120(gw0.x, gw0.y, gs.x, uw0.x, uw0.y, us.x, s_x, n, 0, lane, g_acc, u_acc);
-            moe_gate_up_group_chunk4_smem_v33_sm120(gw0.z, gw0.w, gs.y, uw0.z, uw0.w, us.y, s_x, n, 128, lane, g_acc, u_acc);
+            moe_gate_up_group_chunk_smem_v33_sm120<4>(gw0.x, gw0.y, gs.x, uw0.x, uw0.y, us.x, s_x, n, 0, lane, g_acc, u_acc);
+            moe_gate_up_group_chunk_smem_v33_sm120<4>(gw0.z, gw0.w, gs.y, uw0.z, uw0.w, us.y, s_x, n, 128, lane, g_acc, u_acc);
         }
         {
             const float2 gs = fp8x2_to_f2(gs1_u16);
             const float2 us = fp8x2_to_f2(us1_u16);
-            moe_gate_up_group_chunk4_smem_v33_sm120(gw1.x, gw1.y, gs.x, uw1.x, uw1.y, us.x, s_x, n, 0, 32 + lane, g_acc, u_acc);
-            moe_gate_up_group_chunk4_smem_v33_sm120(gw1.z, gw1.w, gs.y, uw1.z, uw1.w, us.y, s_x, n, 128, 32 + lane, g_acc, u_acc);
+            moe_gate_up_group_chunk_smem_v33_sm120<4>(gw1.x, gw1.y, gs.x, uw1.x, uw1.y, us.x, s_x, n, 0, 32 + lane, g_acc, u_acc);
+            moe_gate_up_group_chunk_smem_v33_sm120<4>(gw1.z, gw1.w, gs.y, uw1.z, uw1.w, us.y, s_x, n, 128, 32 + lane, g_acc, u_acc);
         }
 
         #pragma unroll

@@ -1,0 +1,19 @@
+=== Long-Context Ladder (vllm-pro6000): [65536, 131072, 262144, 524288, 1000000] ===
+Calibrated tokens/line = 46.02
+
+--- Testing target=65536 tokens (prompt_chars=139,356) ---
+  OK target=65536 actual_ptok=62,526 cached=0 TTFT=2.01s prefill=31132 tok/s dec=260.0 tok/s (TPOT=3.88ms) needle=PASS peak_vram=90931.0MiB pwr=446.79/509.87W sm=2402.33MHz temp=57.0C
+
+--- Testing target=131072 tokens (prompt_chars=281,851) ---
+  OK target=131072 actual_ptok=128,071 cached=0 TTFT=4.20s prefill=30518 tok/s dec=264.9 tok/s (TPOT=3.81ms) needle=PASS peak_vram=90931.0MiB pwr=485.87/515.5W sm=2404.2MHz temp=59.0C
+
+--- Testing target=262144 tokens (prompt_chars=563,803) ---
+  OK target=262144 actual_ptok=256,231 cached=0 TTFT=8.80s prefill=29115 tok/s dec=255.4 tok/s (TPOT=3.95ms) needle=PASS peak_vram=91463.0MiB pwr=490.93/515.51W sm=2397.11MHz temp=61.0C
+
+--- Testing target=524288 tokens (prompt_chars=1,127,806) ---
+  OK target=524288 actual_ptok=512,596 cached=0 TTFT=19.41s prefill=26416 tok/s dec=259.4 tok/s (TPOT=3.89ms) needle=PASS peak_vram=91463.0MiB pwr=493.22/522.3W sm=2396.47MHz temp=63.0C
+
+--- Testing target=1000000 tokens (prompt_chars=2,172,996) ---
+  OK target=1000000 actual_ptok=999,534 cached=0 TTFT=44.29s prefill=22566 tok/s dec=249.0 tok/s (TPOT=4.05ms) needle=PASS peak_vram=91463.0MiB pwr=486.09/523.6W sm=2398.19MHz temp=65.0C
+
+Saved /workspace/results/vllm/long_context_1m.json (max_working_prompt_tokens=999534)

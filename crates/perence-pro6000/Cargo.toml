@@ -1,0 +1,31 @@
+[package]
+name = "perence-pro6000"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dedicated NVIDIA RTX PRO 6000 Blackwell Server Edition (sm_120a, 188 SMs, 128 MiB L2, 96 GB GDDR7 ECC, PCIe Gen5 x16, 400-600 W TDP) runtime and scheduler for Perence."
+
+[[bin]]
+name = "perence-pro6000"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["qwen4-kernels/cuda", "qwen4-server/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+qwen4-cache.workspace = true
+qwen4-core.workspace = true
+qwen4-kernels.workspace = true
+qwen4-server = { path = "../qwen4-server" }
+perence-probe = { path = "../perence-probe" }
+qwen4-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

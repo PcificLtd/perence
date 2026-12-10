@@ -1,0 +1,9 @@
+{
+  "engine": "basalt",
+  "git_commit": "0b6f75798c0814bd3d710f0add088d7caefdc3fa",
+  "version": "v0.7.2",
+  "models_ready_s": 0.419,
+  "first_token_warmup_s": 24.5,
+  "vram_after_boot": "23315 MiB, 73938 MiB, 97887 MiB, 2317 MHz, 92.19 W",
+  "warmup_reply": "OK."
+}

@@ -71,6 +71,84 @@ pub struct Qwen4Tokenizer {
     total_vocab_size: usize,
 }
 
+/// Splits `text` into up to `max_chunks` contiguous slices strictly after `\n` bytes that are
+/// followed by a non-`[\r\n]` byte. Because every newline-consuming branch of `QWEN4_PAT_STR`
+/// (`?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` and `\s*[\r\n]+`) precedes the bare whitespace branches and
+/// terminates immediately after the final `[\r\n]`, no regex match can cross such a boundary,
+/// making parallel chunk encoding 100% bit-exact with single-threaded encoding.
+pub(crate) fn split_ordinary_newline_chunks(text: &str, max_chunks: usize) -> Vec<&str> {
+    if text.is_empty() || max_chunks <= 1 {
+        return vec![text];
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let target = len.div_ceil(max_chunks).max(4096);
+    let mut chunks = Vec::with_capacity(max_chunks);
+    let mut start = 0usize;
+    while start < len && chunks.len() + 1 < max_chunks {
+        let seek = start.saturating_add(target);
+        if seek >= len {
+            break;
+        }
+        let mut split = None;
+        let mut i = seek;
+        while i < len {
+            if bytes[i - 1] == b'\n' && bytes[i] != b'\r' && bytes[i] != b'\n' {
+                split = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(pos) = split else {
+            break;
+        };
+        chunks.push(&text[start..pos]);
+        start = pos;
+    }
+    if start < len {
+        chunks.push(&text[start..]);
+    }
+    // Zero-newline fallback for long single-line prose (`>= 16 KiB`, e.g. space-separated clauses):
+    // split right before an ASCII space `b' '` that sits between an ASCII alphanumeric / `.` byte
+    // and an ASCII graphic byte (`b'!'..=b'~'`). Every branch of `QWEN4_PAT_STR` terminates at
+    // `bytes[i - 1]` and starts a fresh match at `bytes[i] == b' '`, so parallel chunking stays
+    // 100% bit-exact with single-threaded encoding even with zero newlines.
+    if chunks.len() <= 1 && len >= 16_384 {
+        let mut ws_chunks = Vec::with_capacity(max_chunks);
+        let mut ws_start = 0usize;
+        while ws_start < len && ws_chunks.len() + 1 < max_chunks {
+            let seek = ws_start.saturating_add(target);
+            if seek + 1 >= len {
+                break;
+            }
+            let mut split = None;
+            let mut i = seek.max(ws_start + 1);
+            while i + 1 < len {
+                if bytes[i] == b' '
+                    && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.')
+                    && bytes[i + 1].is_ascii_graphic()
+                {
+                    split = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(pos) = split else {
+                break;
+            };
+            ws_chunks.push(&text[ws_start..pos]);
+            ws_start = pos;
+        }
+        if ws_start < len {
+            ws_chunks.push(&text[ws_start..]);
+        }
+        if ws_chunks.len() > 1 {
+            return ws_chunks;
+        }
+    }
+    chunks
+}
+
 impl Qwen4Tokenizer {
     /// Load `tiktoken.model` and `tokenizer_config.json` from a model checkpoint directory.
     pub fn from_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
@@ -305,8 +383,8 @@ impl Qwen4Tokenizer {
         out
     }
 
-    /// Encode ordinary text without ever recognizing special tokens.
-    fn encode_ordinary_into(&self, text: &str, out: &mut Vec<i32>) {
+    /// Encode ordinary text sequentially without ever recognizing special tokens.
+    pub(crate) fn encode_ordinary_sequential_into(&self, text: &str, out: &mut Vec<i32>) {
         if text.is_empty() {
             return;
         }
@@ -318,6 +396,48 @@ impl Qwen4Tokenizer {
                 out.extend(self.byte_pair_encode(piece));
             }
         }
+    }
+
+    /// Encode ordinary text without ever recognizing special tokens, parallelizing long prompts
+    /// (`>= 16 KiB`) across exact newline boundaries so 64K..1M TTFT skips single-core stalls.
+    fn encode_ordinary_into(&self, text: &str, out: &mut Vec<i32>) {
+        if text.is_empty() {
+            return;
+        }
+        const PARALLEL_MIN_BYTES: usize = 16_384;
+        if text.len() >= PARALLEL_MIN_BYTES {
+            let max_threads = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(16);
+            if max_threads > 1 {
+                let chunks = split_ordinary_newline_chunks(text, max_threads);
+                if chunks.len() > 1 {
+                    let parts: Vec<Vec<i32>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = chunks
+                            .into_iter()
+                            .map(|chunk| {
+                                s.spawn(move || {
+                                    let mut local = Vec::with_capacity(chunk.len() / 3 + 16);
+                                    self.encode_ordinary_sequential_into(chunk, &mut local);
+                                    local
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("tokenizer worker panicked"))
+                            .collect()
+                    });
+                    let total_tokens: usize = parts.iter().map(Vec::len).sum();
+                    out.reserve(total_tokens);
+                    for part in parts {
+                        out.extend_from_slice(&part);
+                    }
+                    return;
+                }
+            }
+        }
+        self.encode_ordinary_sequential_into(text, out);
     }
 
     /// Tokenize a segment of text.
@@ -1062,5 +1182,75 @@ mod tests {
                 "32,768 shortlist must be a superset of 24,576 shortlist (missing {id})"
             );
         }
+    }
+
+    #[test]
+    fn parallel_newline_tokenization_is_bit_exact_with_sequential() {
+        let tok = byte_level_test_tokenizer();
+        let base_block = concat!(
+            "The quick brown fox isn't lazy!\n",
+            "   Indented line with 12345 numbers & JSON {\"k\": \"v\"}.\r\n",
+            "\n\n",
+            "Trailing spaces   \n",
+            "UTF-8 café naïve — line.\n",
+            "Punctuation!!!\n",
+            "   \n",
+            "Final line without trailing newline"
+        );
+        let mut big = String::with_capacity(80_000);
+        for i in 0..400 {
+            big.push_str(&format!("[row-{i}] {base_block}\n"));
+        }
+        big.push_str("tail_no_nl");
+
+        let chunks = split_ordinary_newline_chunks(&big, 8);
+        assert!(
+            chunks.len() >= 4,
+            "expected >=4 newline-aligned chunks for >64KB text, got {}",
+            chunks.len()
+        );
+        assert_eq!(chunks.concat(), big);
+
+        let mut seq = Vec::new();
+        tok.encode_ordinary_sequential_into(&big, &mut seq);
+        let par = tok.tokenize_segment(&big, false);
+        assert_eq!(
+            par, seq,
+            "parallel newline-boundary tokenization must be 100% bit-exact with sequential"
+        );
+    }
+
+    #[test]
+    fn parallel_whitespace_tokenization_is_bit_exact_with_sequential() {
+        let tok = byte_level_test_tokenizer();
+        // Zero-newline space-separated clauses matching `make_text_approx_tokens` in stage3_h2h_suite.py
+        // plus tricky contractions, punctuation, multi-spaces, numbers, and UTF-8.
+        let mut big = String::with_capacity(64_000);
+        for i in 0..600 {
+            if i > 0 {
+                big.push(' ');
+            }
+            big.push_str(&format!(
+                "[ttft-4096] Clause {i}: system node {} isn't slow, it's 100% verified (café)  status OK.",
+                1000 + i
+            ));
+        }
+        assert!(!big.contains('\n'), "test input must have zero newlines");
+
+        let chunks = split_ordinary_newline_chunks(&big, 8);
+        assert!(
+            chunks.len() >= 4,
+            "zero-newline >16KB text must split into >=4 safe whitespace chunks, got {}",
+            chunks.len()
+        );
+        assert_eq!(chunks.concat(), big);
+
+        let mut seq = Vec::new();
+        tok.encode_ordinary_sequential_into(&big, &mut seq);
+        let par = tok.tokenize_segment(&big, false);
+        assert_eq!(
+            par, seq,
+            "parallel zero-newline whitespace tokenization must be 100% bit-exact with sequential"
+        );
     }
 }

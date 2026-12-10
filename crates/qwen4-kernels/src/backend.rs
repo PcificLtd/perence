@@ -37,6 +37,7 @@ pub struct KernelCoverageEntry {
 pub struct RuntimeHealthSnapshot {
     pub graphed_decode_steps: u64,
     pub eager_decode_steps: u64,
+    pub masked_eager_decode_steps: u64,
     pub cu_ctx_set_limit_calls: u64,
     pub cu_ctx_set_limit_during_dual_stream: u64,
     pub l2_persist_bytes_during_prefill_b64: u64,
@@ -67,6 +68,22 @@ impl CoverageSlot {
     }
 }
 
+pub const GRAPH_BREAK_NONE: u64 = 0;
+pub const GRAPH_BREAK_EAGER_FALLBACK: u64 = 1;
+pub const GRAPH_BREAK_QSA_SHAPE_CHANGE: u64 = 2;
+pub const GRAPH_BREAK_MASKED_VERIFY: u64 = 3;
+pub const GRAPH_BREAK_CAPTURE_FAILED: u64 = 4;
+
+pub fn graph_break_reason_str(code: u64) -> &'static str {
+    match code {
+        GRAPH_BREAK_EAGER_FALLBACK => "eager_fallback",
+        GRAPH_BREAK_QSA_SHAPE_CHANGE => "qsa_shape_change",
+        GRAPH_BREAK_MASKED_VERIFY => "masked_verify",
+        GRAPH_BREAK_CAPTURE_FAILED => "capture_failed",
+        _ => "",
+    }
+}
+
 /// Lock-free, zero-GPU-sync runtime kernel launch coverage and driver health counter table.
 ///
 /// Symbols are registered once at module load (`PtxModule::get_function`) into fixed atomic slots;
@@ -78,6 +95,9 @@ pub struct KernelCoverageTable {
     name_to_slot: Mutex<HashMap<String, usize>>,
     graphed_decode_steps: AtomicU64,
     eager_decode_steps: AtomicU64,
+    masked_eager_decode_steps: AtomicU64,
+    cuda_graph_recaptures: AtomicU64,
+    cuda_graph_break_reason_code: AtomicU64,
     cu_ctx_set_limit_calls: AtomicU64,
     cu_ctx_set_limit_during_dual_stream: AtomicU64,
     dual_stream_active: AtomicBool,
@@ -108,6 +128,9 @@ impl KernelCoverageTable {
             name_to_slot: Mutex::new(HashMap::new()),
             graphed_decode_steps: AtomicU64::new(0),
             eager_decode_steps: AtomicU64::new(0),
+            masked_eager_decode_steps: AtomicU64::new(0),
+            cuda_graph_recaptures: AtomicU64::new(0),
+            cuda_graph_break_reason_code: AtomicU64::new(GRAPH_BREAK_NONE),
             cu_ctx_set_limit_calls: AtomicU64::new(0),
             cu_ctx_set_limit_during_dual_stream: AtomicU64::new(0),
             dual_stream_active: AtomicBool::new(false),
@@ -162,11 +185,58 @@ impl KernelCoverageTable {
 
     #[inline]
     pub fn record_decode_step(&self, graphed: bool) {
+        self.record_decode_step_with_reason(
+            graphed,
+            if graphed {
+                GRAPH_BREAK_NONE
+            } else {
+                GRAPH_BREAK_EAGER_FALLBACK
+            },
+        );
+    }
+
+    #[inline]
+    pub fn record_decode_step_with_reason(&self, graphed: bool, reason_code: u64) {
         if graphed {
             self.graphed_decode_steps.fetch_add(1, Ordering::Relaxed);
         } else {
             self.eager_decode_steps.fetch_add(1, Ordering::Relaxed);
+            if reason_code != GRAPH_BREAK_NONE {
+                self.cuda_graph_break_reason_code
+                    .store(reason_code, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Records a decode step where Stage-2 LM-head verification fell back to `MaskedEager`
+    /// while other stages replayed from CUDA graphs (tracked separately so it never hides
+    /// inside `graphed_decode_steps`).
+    #[inline]
+    pub fn record_masked_eager_decode_step(&self) {
+        self.masked_eager_decode_steps.fetch_add(1, Ordering::Relaxed);
+        self.cuda_graph_break_reason_code
+            .store(GRAPH_BREAK_MASKED_VERIFY, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_cuda_graph_recapture(&self) {
+        self.cuda_graph_recaptures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn cuda_graph_telemetry(&self) -> (u64, u64, u64, &'static str) {
+        let hits = self.graphed_decode_steps.load(Ordering::Relaxed);
+        let breaks = self
+            .eager_decode_steps
+            .load(Ordering::Relaxed)
+            .saturating_add(self.masked_eager_decode_steps.load(Ordering::Relaxed));
+        let recaptures = self.cuda_graph_recaptures.load(Ordering::Relaxed);
+        let reason = if breaks == 0 {
+            ""
+        } else {
+            graph_break_reason_str(self.cuda_graph_break_reason_code.load(Ordering::Relaxed))
+        };
+        (hits, breaks, recaptures, reason)
     }
 
     #[inline]
@@ -235,6 +305,10 @@ impl KernelCoverageTable {
         }
         self.graphed_decode_steps.store(0, Ordering::Relaxed);
         self.eager_decode_steps.store(0, Ordering::Relaxed);
+        self.masked_eager_decode_steps.store(0, Ordering::Relaxed);
+        self.cuda_graph_recaptures.store(0, Ordering::Relaxed);
+        self.cuda_graph_break_reason_code
+            .store(GRAPH_BREAK_NONE, Ordering::Relaxed);
         self.cu_ctx_set_limit_calls.store(0, Ordering::Relaxed);
         self.cu_ctx_set_limit_during_dual_stream
             .store(0, Ordering::Relaxed);
@@ -278,6 +352,7 @@ impl KernelCoverageTable {
         RuntimeHealthSnapshot {
             graphed_decode_steps: self.graphed_decode_steps.load(Ordering::Relaxed),
             eager_decode_steps: self.eager_decode_steps.load(Ordering::Relaxed),
+            masked_eager_decode_steps: self.masked_eager_decode_steps.load(Ordering::Relaxed),
             cu_ctx_set_limit_calls: self.cu_ctx_set_limit_calls.load(Ordering::Relaxed),
             cu_ctx_set_limit_during_dual_stream: self
                 .cu_ctx_set_limit_during_dual_stream
@@ -3536,16 +3611,52 @@ mod cuda_impl {
             let mut decode_res = CuDevResource::zeroed();
             let mut compute_res = CuDevResource::zeroed();
             let mut nb_groups: c_uint = 1;
-            check_cu("cuDevSmResourceSplitByCount", unsafe {
-                split_sm(
-                    &mut decode_res,
-                    &mut nb_groups,
-                    &total_res,
-                    &mut compute_res,
-                    0,
-                    plan.decode_sms,
-                )
-            })?;
+            // On 188-SM Blackwell (188 % 8 == 4), when `plan.compute_sms` is a clean 8-SM multiple
+            // (e.g. 16..128) while `plan.decode_sms` is not (172..60), splitting compute first
+            // preserves exact 8-SM ladder rungs (`16/172` .. `128/60`) with zero rounding collapse.
+            // If the driver rejects a remainder below its minimum (e.g. rem=60), gracefully fall
+            // back to splitting decode first (e.g. 64 decode / 124 compute).
+            let compute_first = plan.compute_sms >= 8
+                && plan.compute_sms.is_multiple_of(8)
+                && !plan.decode_sms.is_multiple_of(8);
+            if compute_first {
+                let first_res = check_cu("cuDevSmResourceSplitByCount(compute_first)", unsafe {
+                    split_sm(
+                        &mut compute_res,
+                        &mut nb_groups,
+                        &total_res,
+                        &mut decode_res,
+                        0,
+                        plan.compute_sms,
+                    )
+                });
+                if first_res.is_err() || decode_res.sm_count() < 8 {
+                    decode_res = CuDevResource::zeroed();
+                    compute_res = CuDevResource::zeroed();
+                    nb_groups = 1;
+                    check_cu("cuDevSmResourceSplitByCount", unsafe {
+                        split_sm(
+                            &mut decode_res,
+                            &mut nb_groups,
+                            &total_res,
+                            &mut compute_res,
+                            0,
+                            plan.decode_sms.max(64),
+                        )
+                    })?;
+                }
+            } else {
+                check_cu("cuDevSmResourceSplitByCount", unsafe {
+                    split_sm(
+                        &mut decode_res,
+                        &mut nb_groups,
+                        &total_res,
+                        &mut compute_res,
+                        0,
+                        plan.decode_sms,
+                    )
+                })?;
+            }
 
             let mut decode_desc: CuDevResourceDesc = ptr::null_mut();
             let mut compute_desc: CuDevResourceDesc = ptr::null_mut();

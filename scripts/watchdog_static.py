@@ -36,6 +36,9 @@ KILL_SWITCH_RE = re.compile(
     re.S,
 )
 NVCC_ARCH_RE = re.compile(r"nvcc\b[^\n]*?(?:-arch=|-gencode\s+arch=compute_)sm_12([01])(?![a-zA-Z0-9_])")
+NVCC_SM120A_BASE_ONLY_RE = re.compile(
+    r"nvcc\b[^\n]*?(?:sm_120a|compute_120a)[^\n]*?\bqwen4_sm120\.cu\b"
+)
 
 
 @dataclass
@@ -85,6 +88,7 @@ def collect_cuda_kernels(root: pathlib.Path) -> dict[str, list[str]]:
     kernel_dirs = [
         root / "crates/qwen4-kernels/kernels",
         root / "crates/perence-5090/kernels",
+        root / "crates/perence-pro6000/kernels",
     ]
     syms: dict[str, list[str]] = {}
     for kdir in kernel_dirs:
@@ -104,6 +108,7 @@ def collect_prod_rust_sources(root: pathlib.Path) -> dict[pathlib.Path, str]:
         root / "crates/qwen4-server/src",
         root / "crates/qwen4-kernels/src",
         root / "crates/perence-5090/src",
+        root / "crates/perence-pro6000/src",
     ]
     out: dict[pathlib.Path, str] = {}
     for sdir in src_dirs:
@@ -204,6 +209,11 @@ def audit_repo(root: pathlib.Path, allowlist_path: pathlib.Path) -> AuditResult:
                 rel = f.relative_to(root)
                 res.errors.append(
                     f"MISSING BLACKWELL 'a' SUFFIX: `{rel}` uses `sm_12{m.group(1)}` instead of `sm_12{m.group(1)}a`."
+                )
+            for _m in NVCC_SM120A_BASE_ONLY_RE.finditer(txt):
+                rel = f.relative_to(root)
+                res.errors.append(
+                    f"MISSING WIDE-SM120A OVERLAY: `{rel}` compiles `qwen4_sm120.cu` for `sm_120a` instead of `qwen4_rtx5090_sm120a.cu` (omits the 7 wide-SM Blackwell kernels)."
                 )
 
     # 6. Batch 7 static regression guards (Tripwires 13 & 16):

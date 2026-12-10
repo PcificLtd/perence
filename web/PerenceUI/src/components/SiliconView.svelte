@@ -1,15 +1,19 @@
 <script lang="ts">
   import {
     classifyBottleneck,
+    classifyCudaGraphHealth,
     classifyPathContention,
+    classifyPowerRegime,
     classifyPressure,
     classifyTemp,
     classifyThrottle,
     computeVramSegments,
     findRecentSmSplit,
     formatGiB,
+    formatMemoryControllerSummary,
     formatMiB,
     formatSmCellMs,
+    formatSmGridSummary,
     formatTimeShort,
     getBlackwellSmXrayProfile,
     inferNvmlPhase,
@@ -70,16 +74,22 @@
   );
   const memPressure = $derived(classifyPressure(memUsedPct));
 
-  const effectiveBwGbps = $derived(
-    frame && topo ? ((frame.gpu.mem_ctrl_util_pct / 100) * topo.peak_bandwidth_gbps) : 0,
-  );
   const measuredBwCeilingGbps = $derived(
     topo && !topo.unified_memory && Math.round(topo.peak_bandwidth_gbps) === 1792
       ? 1692
-      : topo?.peak_bandwidth_gbps ?? 0,
+      : topo && !topo.unified_memory && Math.round(topo.peak_bandwidth_gbps) === 1598
+        ? 1459
+        : topo?.peak_bandwidth_gbps ?? 0,
   );
-  const bwRooflinePct = $derived(
-    measuredBwCeilingGbps > 0 ? Math.min(100, (effectiveBwGbps / measuredBwCeilingGbps) * 100) : 0,
+  const memCtrlSummary = $derived(
+    formatMemoryControllerSummary({
+      memCtrlUtilPct: frame?.gpu.mem_ctrl_util_pct ?? 0,
+      memoryType: topo?.memory_type ?? "GDDR",
+      peakSpecGbps: topo?.peak_bandwidth_gbps ?? 0,
+      measuredCeilingGbps: measuredBwCeilingGbps,
+      gpuAvailable: frame?.gpu.available ?? false,
+      gpm: frame?.gpu.gpm ?? null,
+    }),
   );
 
   const smCount = $derived(Math.min(topo?.sm_count ?? 48, 192));
@@ -213,14 +223,23 @@
       profile: getBlackwellSmXrayProfile(frame?.shm?.active_kernel, role),
     };
   });
-  const activeSmCount = $derived(
-    frame ? Math.round(((frame.gpu.available ? frame.gpu.sm_util_pct : frame.cpu.total_util_pct) / 100) * smCount) : 0,
-  );
   const nvmlPhase = $derived(
     frame && frame.gpu.available
       ? inferNvmlPhase(frame.gpu.sm_util_pct, frame.gpu.mem_ctrl_util_pct)
       : "idle",
   );
+  const smGridSummary = $derived(
+    formatSmGridSummary({
+      smCount,
+      nvmlGpuBusyPct: frame ? (frame.gpu.available ? frame.gpu.sm_util_pct : frame.cpu.total_util_pct) : 0,
+      decodeSms,
+      prefillSms,
+      gpuAvailable: frame?.gpu.available ?? false,
+      gpm: frame?.gpu.gpm ?? null,
+      nvmlPhase,
+    }),
+  );
+  const activeSmCount = $derived(smGridSummary.activeSms);
   const frameWindowMs = $derived.by(() => {
     if (recentHistory.length >= 2) {
       const a = recentHistory[recentHistory.length - 2].ts_ms;
@@ -235,11 +254,13 @@
   const l2PinnedBytes = $derived(frame?.shm?.l2_pinned_bytes ?? 0);
   const l2PinnedPct = $derived(Math.min(100, (l2PinnedBytes / l2TotalBytes) * 100));
   const l2HwCapBytes = $derived(
-    topo && !topo.unified_memory && topo.l2_cache_bytes === 96 * 1024 * 1024
-      ? 60 * 1024 * 1024
-      : topo?.unified_memory && topo.l2_cache_bytes === 24 * 1024 * 1024
-        ? 18 * 1024 * 1024
-        : 0,
+    topo && !topo.unified_memory && topo.l2_cache_bytes === 128 * 1024 * 1024
+      ? 80 * 1024 * 1024
+      : topo && !topo.unified_memory && topo.l2_cache_bytes === 96 * 1024 * 1024
+        ? 60 * 1024 * 1024
+        : topo?.unified_memory && topo.l2_cache_bytes === 24 * 1024 * 1024
+          ? 18 * 1024 * 1024
+          : 0,
   );
   const l2HwCapPct = $derived(l2HwCapBytes > 0 ? (l2HwCapBytes / l2TotalBytes) * 100 : 0);
 
@@ -283,6 +304,30 @@
 
   const busSparkPoints = $derived(sparklinePoints(recentHistory.map((f) => f.gpu.mem_ctrl_util_pct)));
   const smSparkPoints = $derived(sparklinePoints(recentHistory.map((f) => f.gpu.sm_util_pct)));
+  const powerSparkPoints = $derived.by(() => {
+    const limit = frame?.gpu.power_limit_w || 0;
+    if (limit <= 0) return "";
+    return sparklinePoints(recentHistory.map((f) => (f.gpu.power_w / limit) * 100));
+  });
+  const powerRegime = $derived(
+    classifyPowerRegime({
+      powerW: frame?.gpu.power_w ?? 0,
+      powerLimitW: frame?.gpu.power_limit_w ?? null,
+      smUtilPct: frame?.gpu.sm_util_pct ?? 0,
+      memCtrlUtilPct: frame?.gpu.mem_ctrl_util_pct ?? 0,
+      throttleMask: frame?.gpu.throttle_mask ?? 0,
+      activeBatch: liveBatchDisplay,
+      decodeTokPerS,
+      recentPowerW: recentHistory.map((f) => f.gpu.power_w),
+    }),
+  );
+  const cudaGraphHealth = $derived(
+    classifyCudaGraphHealth({
+      shm: frame?.shm ?? null,
+      activeBatch: liveBatchDisplay,
+      decodeStepMs,
+    }),
+  );
 
   function smCellRole(idx: number): "decode" | "prefill" | "standard" | "idle" {
     if (hasSmSplit) {
@@ -622,30 +667,26 @@
 
           <div class={`panel-surface ${styles.archBlock}`}>
             <div class={styles.blockHeader}>
-              <span class={styles.blockTitle}>Memory bus flow</span>
+              <span class={styles.blockTitle}>Memory controller activity</span>
               <span class={`mono ${styles.blockStat}`}>
-                {effectiveBwGbps.toFixed(1)} / {topo.peak_bandwidth_gbps.toFixed(0)} GB/s
+                {memCtrlSummary.headline}
               </span>
             </div>
 
             <div class={styles.meterTrack}>
               <div
                 class={`${styles.meterFill} ${
-                  (frame?.gpu.mem_ctrl_util_pct ?? 0) >= 85
+                  memCtrlSummary.barPct >= 85
                     ? styles.meterFillWarn
                     : styles.meterFillOk
                 }`}
-                style={`width: ${Math.min(100, frame?.gpu.mem_ctrl_util_pct ?? 0).toFixed(1)}%`}
+                style={`width: ${memCtrlSummary.barPct.toFixed(1)}%`}
               ></div>
             </div>
 
             <div class={styles.busRow}>
-              <span>{topo.memory_type} controller · floor {measuredBwCeilingGbps.toFixed(0)} GB/s</span>
-              <span class="mono">
-                {frame?.gpu.available
-                  ? `${bwRooflinePct.toFixed(0)}% of ceiling (${frame.gpu.mem_ctrl_util_pct.toFixed(0)}% bus)`
-                  : "Unified host bus"}
-              </span>
+              <span>{memCtrlSummary.hardwareRef}</span>
+              <span class="mono">{memCtrlSummary.provenanceNote}</span>
             </div>
 
             <div class={styles.busRow}>
@@ -656,7 +697,7 @@
             </div>
 
             {#if busSparkPoints}
-              <div class={styles.sparklineWrap} title="Last 12s: Green = memory bus %, Muted = SM util %">
+              <div class={styles.sparklineWrap} title="Last 12s: Green = NVML memory controller active %, Muted = SM util %">
                 <svg class={styles.sparklineSvg} viewBox="0 0 240 30" preserveAspectRatio="none">
                   <polyline
                     fill="none"
@@ -708,6 +749,63 @@
                 <span class="mono">{formatMiB(l2TotalBytes)} free</span>
               {/if}
             </div>
+          </div>
+
+          <div class={`panel-surface ${styles.archBlock}`}>
+            <div class={styles.blockHeader}>
+              <span class={styles.blockTitle}>Power draw & CUDA Graph health</span>
+              <span class={`mono ${styles.blockStat} ${toneTextClass(powerRegime.tone)}`}>
+                {powerRegime.label}
+              </span>
+            </div>
+
+            <div class={styles.meterTrack}>
+              <div
+                class={`${styles.meterFill} ${
+                  powerRegime.tone === "bad"
+                    ? styles.meterFillBad
+                    : powerRegime.tone === "warn"
+                      ? styles.meterFillWarn
+                      : styles.meterFillOk
+                }`}
+                style={`width: ${powerRegime.powerPct.toFixed(1)}%`}
+              ></div>
+            </div>
+
+            <div class={styles.busRow}>
+              <span>{powerRegime.detail}</span>
+              <span class="mono">
+                {frame?.gpu.available
+                  ? `${frame.gpu.power_w.toFixed(0)} W${powerRegime.tokPerW > 0 ? ` · ${powerRegime.tokPerW.toFixed(2)} tok/W` : ""}`
+                  : "-- W"}
+              </span>
+            </div>
+
+            <div class={styles.busRow}>
+              <span>CUDA Graphs & Spec</span>
+              <span class={`mono ${toneTextClass(cudaGraphHealth.tone)}`} title={cudaGraphHealth.detail}>
+                {cudaGraphHealth.label} · {cudaGraphHealth.detail}
+              </span>
+            </div>
+
+            {#if powerSparkPoints}
+              <div class={styles.sparklineWrap} title="Last 12s: Amber = power % of TDP, Muted = SM util %">
+                <svg class={styles.sparklineSvg} viewBox="0 0 240 30" preserveAspectRatio="none">
+                  <polyline
+                    fill="none"
+                    stroke="var(--line-strong)"
+                    stroke-width="1.2"
+                    points={smSparkPoints}
+                  />
+                  <polyline
+                    fill="none"
+                    stroke={powerRegime.tone === "bad" ? "var(--bad)" : "var(--sm-prefill)"}
+                    stroke-width="1.6"
+                    points={powerSparkPoints}
+                  />
+                </svg>
+              </div>
+            {/if}
           </div>
         </div>
 
@@ -770,14 +868,12 @@
               </span>
             </div>
             <span class="mono">
-              {#if hasSmSplit}
-                SPLIT ACTIVE · {decodeSms} dec / {prefillSms} pf
-              {:else if recentSmSplit}
-                Solo ({activeSmCount}/{smCount}) · Last split {recentSmSplit.decodeSms}/{recentSmSplit.prefillSms} ({(recentSmSplit.ageMs / 1000).toFixed(1)}s ago)
-              {:else if smViewMode === "time"}
+              {#if smViewMode === "time"}
                 {frame?.shm ? "Engine step ms" : `Active ms / ${frameWindowMs}ms tick`}
+              {:else if recentSmSplit && !hasSmSplit && !smGridSummary.hasRealSmActive}
+                {smGridSummary.summaryLabel} · Last split {recentSmSplit.decodeSms}/{recentSmSplit.prefillSms} ({(recentSmSplit.ageMs / 1000).toFixed(1)}s ago)
               {:else}
-                Solo · {activeSmCount} / {smCount} active{smViewMode === "phase" && !frame?.shm ? ` · NVML ${nvmlPhase}` : ""}
+                {smGridSummary.summaryLabel}
               {/if}
             </span>
           </div>
@@ -786,20 +882,14 @@
             <div class={styles.smSplitBarWrap}>
               <div class={styles.smSplitMeta}>
                 <span class={hasSmSplit ? styles.smSplitBadgeActive : ""}>
-                  {hasSmSplit
-                    ? `Green Context Split · ${decodeSms} Decode / ${prefillSms} Prefill SMs`
-                    : nvmlPhase === "prefill" && activeSmCount > 0
-                      ? `Solo Prefill Pool · ${activeSmCount} / ${smCount} SMs`
-                      : activeSmCount > 0
-                        ? `Solo Decode Pool · ${activeSmCount} / ${smCount} SMs`
-                        : "Green Context Pool · Idle"}
+                  {smGridSummary.poolLabel}
                 </span>
                 <span class="mono">
                   {hasSmSplit
                     ? `${Math.round(splitBarDecodePct)}% blue · ${Math.round(splitBarPrefillPct)}% amber`
                     : recentSmSplit
                       ? `Recent split ${recentSmSplit.decodeSms} / ${recentSmSplit.prefillSms}`
-                      : "170/0 solo"}
+                      : `${smCount}/0 solo`}
                 </span>
               </div>
               <div class={styles.smSplitTrack}>

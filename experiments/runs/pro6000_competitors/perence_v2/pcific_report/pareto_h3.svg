@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320">
+<rect width="640" height="320" fill="#ffffff"/>
+<text x="24" y="28" font-family="monospace" font-size="15" fill="#111827">PCIFIC Benchmark H3 Throughput vs Latency</text>
+<line x1="60" y1="270" x2="600" y2="270" stroke="#374151" stroke-width="2"/>
+<line x1="60" y1="50" x2="60" y2="270" stroke="#374151" stroke-width="2"/>
+<circle cx="120" cy="80" r="7" fill="#2563eb"/>
+<text x="132" y="84" font-family="monospace" font-size="12" fill="#2563eb">perence-pro6000</text>
+</svg>

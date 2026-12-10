@@ -863,7 +863,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_shortlist_lmhead_dy
     float* __restrict__ partial_vals,           // [B, gridDim.x, top_k]
     int32_t* __restrict__ partial_ids           // [B, gridDim.x, top_k]
 ) {
-    if (B < 1 || B > 512 || top_k <= 0 || top_k > 32 || K <= 0 || K > 2048 || (K & 31) != 0 || blockDim.x != 256) return;
+    if (B < 1 || B > 1024 || top_k <= 0 || top_k > 32 || K <= 0 || K > 2048 || (K & 31) != 0 || blockDim.x != 256) return;
     const int b_base = blockIdx.y * 8;
     if (b_base >= B) return;
     const int b_cnt = min(8, B - b_base);

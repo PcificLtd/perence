@@ -1,0 +1,19 @@
+=== Long-Context Ladder (perence-pro6000): [65536, 131072, 262144, 524288, 1000000] ===
+Calibrated tokens/line = 46.02
+
+--- Testing target=65536 tokens (prompt_chars=137,937) ---
+  OK target=65536 actual_ptok=61,107 cached=0 TTFT=1.54s prefill=39548 tok/s dec=397.3 tok/s (TPOT=2.54ms) needle=PASS peak_vram=57417.0MiB pwr=400.27/490.94W sm=2414.5MHz temp=55.0C
+
+--- Testing target=131072 tokens (prompt_chars=279,007) ---
+  OK target=131072 actual_ptok=125,227 cached=0 TTFT=3.28s prefill=38230 tok/s dec=74.0 tok/s (TPOT=13.62ms) needle=PASS peak_vram=58557.0MiB pwr=378.61/492.07W sm=2412.75MHz temp=56.0C
+
+--- Testing target=262144 tokens (prompt_chars=558,111) ---
+  OK target=262144 actual_ptok=250,539 cached=0 TTFT=19.14s prefill=13087 tok/s dec=391.0 tok/s (TPOT=2.58ms) needle=PASS peak_vram=60737.0MiB pwr=252.12/491.93W sm=2379.0MHz temp=55.0C
+
+--- Testing target=524288 tokens (prompt_chars=1,116,417) ---
+  OK target=524288 actual_ptok=501,207 cached=0 TTFT=15.00s prefill=33410 tok/s dec=389.9 tok/s (TPOT=2.58ms) needle=PASS peak_vram=65077.0MiB pwr=473.51/487.7W sm=2407.62MHz temp=58.0C
+
+--- Testing target=1000000 tokens (prompt_chars=2,151,269) ---
+  OK target=1000000 actual_ptok=977,807 cached=0 TTFT=62.82s prefill=15564 tok/s dec=331.3 tok/s (TPOT=3.04ms) needle=PASS peak_vram=72671.0MiB pwr=401.74/493.62W sm=2402.34MHz temp=62.0C
+
+Saved /workspace/results/perence_v4/long_context_1m.json (max_working_prompt_tokens=977807)

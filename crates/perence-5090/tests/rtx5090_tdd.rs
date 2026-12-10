@@ -372,11 +372,16 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
         read_live_engine_shm_snapshot, LiveEngineShmSnapshot,
     };
 
-    // 1. GB10 Spark (unified memory, 48 SMs) is NEVER split by the RTX 5090 dual-stream dispatcher.
+    // 1. GB10 Spark (unified memory, 48 SMs) keeps short prefills (< 1024) on FullGpu
+    //    and uses its dedicated 32/16 LightMixed split for 4K+ concurrent prefills (exp-036).
+    let gb10_short = plan_dual_stream_green_ctx_dispatch(48, true, 4, 512, 4096);
+    assert_eq!(gb10_short.mode, DualStreamSmMode::FullGpu);
+    assert_eq!((gb10_short.decode_sms, gb10_short.prefill_sms), (48, 0));
+    assert!(!gb10_short.use_dual_stream);
     let gb10 = plan_dual_stream_green_ctx_dispatch(48, true, 4, 4096, 4096);
-    assert_eq!(gb10.mode, DualStreamSmMode::FullGpu);
-    assert_eq!((gb10.decode_sms, gb10.prefill_sms), (48, 0));
-    assert!(!gb10.use_dual_stream);
+    assert_eq!(gb10.mode, DualStreamSmMode::LightMixed);
+    assert_eq!((gb10.decode_sms, gb10.prefill_sms), (16, 32));
+    assert!(gb10.use_dual_stream);
 
     // 2. RTX 5090 solo decode or solo prefill -> FullGpu (170/0).
     let solo_dec = plan_dual_stream_green_ctx_dispatch(170, false, 8, 0, 4096);
@@ -938,7 +943,11 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
         ),
         (
             "void fused_hc_down_up_mix_128_rtx5090_sm120a(",
-            "atomicExch(&done_u32[17], 0u);",
+            "rtx5090::st_release_u32_sm120a(&done_u32[17], 0u);",
+        ),
+        (
+            "void fused_hc_down_up_mix_128_rtx5090_sm120a(",
+            "out_fp16[idx] = __float2half_rn(val);",
         ),
         (
             "void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(",

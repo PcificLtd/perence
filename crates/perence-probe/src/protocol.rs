@@ -139,6 +139,14 @@ pub struct ShmEngineMetrics {
     pub prefill_tokens_in_flight: u32,
     #[serde(default)]
     pub active_kernel: String,
+    #[serde(default)]
+    pub cuda_graph_hits: u64,
+    #[serde(default)]
+    pub cuda_graph_breaks: u64,
+    #[serde(default)]
+    pub cuda_graph_recaptures: u64,
+    #[serde(default)]
+    pub cuda_graph_break_reason: String,
 }
 
 /// Single telemetry frame emitted at 1..10 Hz.

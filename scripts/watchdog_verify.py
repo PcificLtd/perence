@@ -143,6 +143,7 @@ RTX5090_MUST_HIT_KERNELS: tuple[str, ...] = (
     "gdn_verify_deferred_replay_cluster4_rtx5090_sm120a",
     "fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a",
     "fused_hc_down_up_mix_128_rtx5090_sm120a",
+    "fused_hc_up_mix_nvfp4_wide_v33_sm120",
     "fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a",
     "fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a",
     "dflash2_shortlist_lmhead_w4a4_v33_sm120",
@@ -240,6 +241,11 @@ def resolve_hardware_policy(requested: str, hw: dict[str, Any]) -> HardwarePolic
             "hardware does not match the verified DGX Spark GB10 signature: " + ", ".join(mismatched)
         )
     return GB10_POLICY
+
+
+def prefill40k_settle_seconds(unified_memory: bool) -> float:
+    """Delay after `prefill40k` so async L2 session checkpoint writes finish on UMA before `wd-ss-0`."""
+    return 1.5 if unified_memory else 0.0
 
 
 def classify_zero_hit_kernels(
@@ -915,6 +921,13 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         f"eager={sweep['long_ctx_eager_decode_steps']}",
         flush=True,
     )
+
+    # On UMA / GB10, `prefill40k` triggers an async background L2 session checkpoint write
+    # (~450-600 ms over shared LPDDR5X). Let it finish before `wd-ss-0` times Rep-0 verify_ms.
+    hw_now = profile_counters(base_url).get("hardware", {})
+    settle_s = prefill40k_settle_seconds(bool(hw_now.get("unified_memory", False)))
+    if settle_s > 0.0:
+        time.sleep(settle_s)
 
     # 2b. Single-stream technical English decode (Tripwire 14: DFlash2 shortlist >= 80% + zero Rep-0 spike)
     prof_before_ss = profile_counters(base_url)

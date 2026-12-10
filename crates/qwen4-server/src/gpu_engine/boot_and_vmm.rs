@@ -3781,7 +3781,12 @@ impl LiveQwen4Engine {
             );
         // The V29 `lm_head` replaces the V27 kernel inside the fused path (same quantized
         // input and device tensor scale).
-        let mut v29 = V29Switches::resolve(|key| std::env::var(key).ok(), kernels.v29_loaded(), use_sm120);
+        let mut v29 = V29Switches::resolve(
+            |key| std::env::var(key).ok(),
+            kernels.v29_loaded(),
+            use_sm120,
+            kernels.fused_hc_up_mix_nvfp4_wide_v33_sm120.is_some(),
+        );
         v29.lmhead &= v27_fused_lmhead;
         let lm_head_ts = match lm_head_tensor_scale.filter(|_| v27_fused_lmhead) {
             Some(ts) => {

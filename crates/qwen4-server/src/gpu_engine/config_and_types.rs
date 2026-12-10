@@ -4485,6 +4485,7 @@ impl V29Switches {
         get: impl Fn(&str) -> Option<String>,
         loaded: [bool; V29_KERNEL_ABI.len()],
         use_sm120: bool,
+        has_v33_hc_up_mix: bool,
     ) -> Self {
         let master = parse_default_on_env(get("QWEN4_V29").as_deref());
         let on = |key: &str, idx: usize| {
@@ -4494,7 +4495,10 @@ impl V29Switches {
         Self {
             shared_gate: on("QWEN4_V29_SHARED_GATE", V29_SHARED_GATE_DOT),
             hc_inject_wide: on("QWEN4_V29_HC_INJECT", V29_HC_INJECT_WIDE),
-            hc_up_mix_wide: false,
+            hc_up_mix_wide: master
+                && use_sm120
+                && has_v33_hc_up_mix
+                && parse_default_on_env(get("QWEN4_V29_HC_UP_MIX").as_deref()),
             lmhead: false,
             verify,
             dflash2_dynlen: on("QWEN4_V29_DFLASH2_DYNLEN", V29_DFLASH2_SHORTLIST_DYNLEN),

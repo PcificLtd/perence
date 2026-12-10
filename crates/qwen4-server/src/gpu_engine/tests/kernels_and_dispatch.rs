@@ -2530,32 +2530,37 @@ fn v29_abi_matches_the_kernel_header() {
 fn v29_switches_default_on_and_resolve_against_kernels_and_env() {
     let none = |_: &str| None;
     let all = [true; 4];
-    let on = V29Switches::resolve(none, all, true);
+    let on = V29Switches::resolve(none, all, true, true);
     assert_eq!(
         on,
         V29Switches {
             shared_gate: true,
             hc_inject_wide: true,
-            hc_up_mix_wide: false,
+            hc_up_mix_wide: true,
             lmhead: false,
             verify: true,
             dflash2_dynlen: true,
         }
     );
-    assert_eq!(V29Switches::resolve(none, all, false), V29Switches::default());
-    assert_eq!(V29Switches::resolve(none, [false; 4], true), V29Switches::default());
+    assert!(!V29Switches::resolve(none, all, true, false).hc_up_mix_wide);
+    assert_eq!(V29Switches::resolve(none, all, false, true), V29Switches::default());
+    assert_eq!(V29Switches::resolve(none, [false; 4], true, false), V29Switches::default());
     let master_off = |k: &str| (k == "QWEN4_V29").then(|| "0".to_string());
-    assert_eq!(V29Switches::resolve(master_off, all, true), V29Switches::default());
+    assert_eq!(V29Switches::resolve(master_off, all, true, true), V29Switches::default());
     let gate_off = |k: &str| (k == "QWEN4_V29_SHARED_GATE").then(|| "off".to_string());
-    let r = V29Switches::resolve(gate_off, all, true);
-    assert!(!r.shared_gate && r.hc_inject_wide && r.verify);
+    let r = V29Switches::resolve(gate_off, all, true, true);
+    assert!(!r.shared_gate && r.hc_inject_wide && r.hc_up_mix_wide && r.verify);
     let verify_off = |k: &str| (k == "QWEN4_V29_VERIFY").then(|| "0".to_string());
-    let r = V29Switches::resolve(verify_off, all, true);
-    assert!(!r.verify && !r.lmhead && r.shared_gate && r.dflash2_dynlen);
-    for key in ["QWEN4_V29_HC_INJECT", "QWEN4_V29_DFLASH2_DYNLEN"] {
+    let r = V29Switches::resolve(verify_off, all, true, true);
+    assert!(!r.verify && !r.lmhead && r.shared_gate && r.hc_up_mix_wide && r.dflash2_dynlen);
+    for key in [
+        "QWEN4_V29_HC_INJECT",
+        "QWEN4_V29_HC_UP_MIX",
+        "QWEN4_V29_DFLASH2_DYNLEN",
+    ] {
         let off = |k: &str| (k == key).then(|| "0".to_string());
-        let r = V29Switches::resolve(off, all, true);
-        let flags = [r.hc_inject_wide, r.verify, r.dflash2_dynlen];
+        let r = V29Switches::resolve(off, all, true, true);
+        let flags = [r.hc_inject_wide, r.hc_up_mix_wide, r.verify, r.dflash2_dynlen];
         assert_eq!(flags.iter().filter(|f| !**f).count(), 1, "{key} turns off only its path");
     }
 }
@@ -2564,7 +2569,7 @@ fn v29_switches_default_on_and_resolve_against_kernels_and_env() {
 fn v29_profile_fields_report_loaded_missing_and_enabled() {
     let mut loaded = [true; 4];
     loaded[V29_DFLASH2_SHORTLIST_DYNLEN] = false;
-    let sw = V29Switches::resolve(|_| None, loaded, true);
+    let sw = V29Switches::resolve(|_| None, loaded, true, true);
     let f = v29_profile_fields(&loaded, &sw, 17);
     assert_eq!(f["concurrent_spec_draft_graph_hits"], 17);
     assert_eq!(f["v29_kernels_loaded"], 3);
@@ -2572,7 +2577,11 @@ fn v29_profile_fields_report_loaded_missing_and_enabled() {
     assert_eq!(f["v29_kernels_missing"][0], "dflash2_shortlist_lmhead_dynlen_v29_sm120");
     assert_eq!(f["v29_shared_gate_enabled"], true);
     assert_eq!(f["v29_dflash2_dynlen_enabled"], false);
-    for key in ["v29_hc_inject_wide_enabled", "v29_verify_enabled"] {
+    for key in [
+        "v29_hc_inject_wide_enabled",
+        "v29_hc_up_mix_wide_enabled",
+        "v29_verify_enabled",
+    ] {
         assert_eq!(f[key], true, "{key}");
     }
 }

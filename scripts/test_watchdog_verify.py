@@ -409,6 +409,22 @@ class Gb10HardwareProfileTests(unittest.TestCase):
         self.assertEqual(gb10.name, "gb10")
         self.assertEqual((gb10.prefill_9k6_limit_ms, gb10.prefill_40k_limit_ms), (1500.0, 6100.0))
 
+    def test_v33_wide_hc_up_mix_zero_hit_is_never_masked_by_fused_hc_allowlist(self) -> None:
+        kernels = [
+            {
+                "name": "fused_hc_up_mix_nvfp4_wide_v33_sm120",
+                "launches": 0,
+                "min_grid_ctas": 0,
+                "max_grid_ctas": 0,
+            }
+        ]
+        _, unexpected = watchdog_verify.classify_zero_hit_kernels(kernels)
+        self.assertEqual(unexpected, ["fused_hc_up_mix_nvfp4_wide_v33_sm120"])
+
+    def test_prefill40k_settle_delay_covers_uma_checkpoint_drain(self) -> None:
+        self.assertGreaterEqual(watchdog_verify.prefill40k_settle_seconds(unified_memory=True), 1.0)
+        self.assertGreaterEqual(watchdog_verify.prefill40k_settle_seconds(unified_memory=False), 0.0)
+
 
 class CounterOnlyProfileQueryTests(unittest.TestCase):
     COUNTERS = {

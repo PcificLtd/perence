@@ -3409,8 +3409,8 @@ fn f14_partial_ring_reanchors_after_cooldown_skip_ingest_or_prefix_miss() {
         "ingest_concurrent_ring_rows must delegate to should_ingest_concurrent_ring_row"
     );
     assert!(
-        body.contains("dflash2_attn_partial_v31.is_some()"),
-        "ingest_concurrent_ring_rows must pass allow_partial_ring from dflash2_attn_partial_v31"
+        body.contains("V34_DFLASH2_ATTN_SLIDING_1X_QKT"),
+        "ingest_concurrent_ring_rows must pass allow_partial_ring from V34_DFLASH2_ATTN_SLIDING_1X_QKT"
     );
 }
 
@@ -4249,9 +4249,9 @@ fn v15_b3_qsa_indexer_bf16_cache_bytes_and_dispatch() {
 
     let src = super::GPU_ENGINE_PROD_SRC;
     for sym in [
-        "qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120",
-        "qsa_indexer_score_topk_bf16_v34_sm120",
-        "qsa_indexer_score_topk_tc_bf16_v34_sm120",
+        "qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120",
+        "qsa_indexer_score_topk_tc_fp8_v35_sm120",
+        "qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120",
     ] {
         assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
     }

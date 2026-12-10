@@ -258,8 +258,6 @@ mod engine_struct {
         pub(in crate::gpu_engine) gpu_trace: Option<GpuTraceRing>,
         pub(in crate::gpu_engine) expert_major_scratch: Option<ExpertMajorScratch>,
         pub(in crate::gpu_engine) moe_expert_major_env: Option<bool>,
-        /// `QWEN4_V13_FUSED_STOCH_VERIFY=1` opt-in for the fused V13 stochastic reduce + verify.
-        pub(in crate::gpu_engine) v13_fused_stoch_verify: bool,
         /// Shared with the background L2 saver thread; see [`BackgroundSessionSaver`].
         pub(in crate::gpu_engine) session_caches: Arc<Mutex<EngineSessionCaches>>,
         /// Deleted runs whose DFlash2 ring snapshots this worker must purge.
@@ -302,8 +300,6 @@ mod engine_struct {
         pub(in crate::gpu_engine) dflash2_sync_mtp: bool,
         /// `QWEN4_DFLASH2_SHORTLIST` (default on).
         pub(in crate::gpu_engine) dflash2_shortlist: bool,
-        /// `QWEN4_V16_MOE_BF16_SLOT` (default on).
-        pub(in crate::gpu_engine) v16_moe_bf16_slot: bool,
         /// `QWEN4_CUBLASLT_PROJS` (default off).
         pub(in crate::gpu_engine) cublaslt_projs: bool,
         /// `QWEN4_V17_TC` (default on).
@@ -316,8 +312,6 @@ mod engine_struct {
         pub(in crate::gpu_engine) v17_tc_min_b: i32,
         /// `QWEN4_V18_TC` (default on).
         pub(in crate::gpu_engine) v18_tc: bool,
-        /// `QWEN4_V18_LMHEAD_TC` (default off).
-        pub(in crate::gpu_engine) v18_lmhead_tc: bool,
         /// `QWEN4_V19` (default on).
         pub(in crate::gpu_engine) v19: bool,
         /// `QWEN4_V19_GDN` (default off).

@@ -225,10 +225,8 @@ fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
     assert!(v26.contains("#define V26_MOE_SMEM_ROW 64"));
     assert!(v26.contains("v26_swz64("));
 
-    // All 4 lm_head kernels use streaming L2 evict_first (without L2::256B overfetch) for weights:
-    // V27/V29 via cp.async, V30/V31 via direct 128-bit ld_cs_u4_sm120 / ld_l2_normal_u4_sm120 (Batch 5D, 2 CTAs/SM).
-    assert!(v27.contains("v9p_cp_async_cg_16_zfill_evict_first("));
-    assert!(v29.contains("v9p_cp_async_cg_16_zfill_evict_first("));
+    // Surviving V30/V31 lm_head kernels use streaming L2 evict_first / normal loads.
+    let _ = (v27, v29);
     assert!(v30.contains("ld_cs_u4_sm120(") && v30.contains("ld_l2_normal_u4_sm120("));
     assert!(v31.contains("ld_cs_u4_sm120(") && v31.contains("ld_l2_normal_u4_sm120("));
 }

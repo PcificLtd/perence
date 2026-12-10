@@ -286,6 +286,10 @@ class Gb10HardwareProfileTests(unittest.TestCase):
         "gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120",
         "gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120",
         "nvfp4_w4a4_small_n_v36_sm120",
+        "moe_w4a4_group_and_plan_m16_v34_sm120",
+        "moe_w4a4_tma_down_reduce_m16_v34_sm120",
+        "moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120",
+        "pack_dflash2_verify_ctrl_v36_sm120",
     )
 
     def test_gb10_profile_accepts_zero_l2_pin_and_archived_prefill_ttft(self) -> None:
@@ -355,6 +359,34 @@ class Gb10HardwareProfileTests(unittest.TestCase):
 
         _, auto_unexpected = watchdog_verify.classify_zero_hit_kernels(kernels)
         self.assertEqual(auto_unexpected, list(self.GB10_ZERO_HIT))
+
+    def test_host_ple_32gib_rtx5090_allowlists_vram_ple_only_kernels(self) -> None:
+        kernels_host_ple = [
+            {"name": "dequant_fp8_engram_to_f32", "launches": 400, "min_grid_ctas": 32, "max_grid_ctas": 32},
+            {"name": "engram_gather_dequant_dual_f32_fp16_v35_sm120", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+            {"name": "pack_dflash2_verify_ctrl_v36_sm120", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+        ]
+        expected, unexpected = watchdog_verify.classify_zero_hit_kernels(kernels_host_ple)
+        self.assertEqual(unexpected, [])
+        self.assertIn("host_ple_replaces_vram_ple", expected)
+        self.assertEqual(
+            sorted(expected["host_ple_replaces_vram_ple"]),
+            [
+                "engram_gather_dequant_dual_f32_fp16_v35_sm120",
+                "pack_dflash2_verify_ctrl_v36_sm120",
+            ],
+        )
+
+        # When VRAM PLE IS active (Pro 6000 96 GiB), pack_dflash2_verify_ctrl_v36_sm120
+        # must still be flagged if it had zero hits.
+        kernels_vram_ple = [
+            {"name": "dequant_fp8_engram_to_f32", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+            {"name": "engram_gather_dequant_dual_f32_fp16_v35_sm120", "launches": 400, "min_grid_ctas": 32, "max_grid_ctas": 32},
+            {"name": "pack_dflash2_verify_ctrl_v36_sm120", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+        ]
+        expected_vram, unexpected_vram = watchdog_verify.classify_zero_hit_kernels(kernels_vram_ple)
+        self.assertIn("vram_ple_replaces_host_engram", expected_vram)
+        self.assertEqual(unexpected_vram, ["pack_dflash2_verify_ctrl_v36_sm120"])
 
     def test_gb10_architecture_guard_accepts_native_kernels_only(self) -> None:
         coverage = gb10_coverage()

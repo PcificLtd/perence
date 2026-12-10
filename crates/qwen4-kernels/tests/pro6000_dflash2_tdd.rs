@@ -82,15 +82,13 @@ fn kernel_signature(src: &str, name: &str) -> (usize, String) {
     (params, src[open..=j].to_string())
 }
 
-const KERNELS: [(&str, usize); 8] = [
+const KERNELS: [(&str, usize); 6] = [
     ("dflash2_embed_multi_slot_v25_sm120", 6),
     ("dflash2_gemm_fp8_tc_batched_v25_sm120", 8),
     ("dflash2_gemm_bf16_tc_batched_v25_sm120", 7),
     ("dflash2_qk_norm_rope_multi_slot_v25_sm120", 15),
-    ("dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120", 13),
     ("dflash2_candidate_selector_walk_multi_slot_v25_sm120", 17),
     ("dflash2_gather_tail_rows_v25_sm120", 5),
-    ("gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120", 11),
 ];
 
 #[test]
@@ -150,10 +148,6 @@ fn header_has_no_sixteen_slot_caps_and_supports_wide_batches() {
     );
     let (_, bf) = kernel_signature(&src, "dflash2_gemm_bf16_tc_batched_v25_sm120");
     assert!(bf.contains("B > 1024") && bf.contains("acc[4][4]"));
-    let (_, sl) = kernel_signature(&src, "gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120");
-    assert!(sl.contains("B > 1024") && sl.contains("blockIdx.y * 8"));
-    let (_, attn) = kernel_signature(&src, "dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120");
-    assert!(attn.contains("d_slot_ids != nullptr") && attn.contains("ring_slot_stride_elems"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1454,13 +1448,8 @@ fn pro6000_kernel_audit_fixes_v30_splits_1024_shortlist_and_64bit_splitkv() {
         );
     }
 
-    // Bug 2: V25 and V29 batched shortlist lm_head must accept B up to 1024 (C=64 x K=16 on PRO 6000).
-    let v25 = include_str!("../kernels/qwen4_sm120_pro6000_dflash2.cuh");
+    // Bug 2: V29 batched shortlist lm_head must accept B up to 1024 (C=64 x K=16 on PRO 6000).
     let v29 = include_str!("../kernels/qwen4_sm120_v29.cuh");
-    assert!(
-        v25.contains("if (B < 1 || B > 1024 || shortlist_len <= 0"),
-        "gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120 must allow B <= 1024 (C=64 x K=16)"
-    );
     assert!(
         v29.contains("if (B < 1 || B > 1024 || top_k <= 0"),
         "dflash2_shortlist_lmhead_dynlen_v29_sm120 must allow B <= 1024 (C=64 x K=16)"

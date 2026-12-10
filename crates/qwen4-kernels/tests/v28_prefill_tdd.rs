@@ -163,13 +163,6 @@ fn parse_kernels(src: &str) -> Vec<KernelSig> {
     out
 }
 
-fn find_kernel(src: &str, name: &str) -> KernelSig {
-    parse_kernels(src)
-        .into_iter()
-        .find(|k| k.name == name)
-        .unwrap_or_else(|| panic!("{name} not found"))
-}
-
 /// Every source of the translation unit that includes the V28 header before it.
 fn base_sources() -> String {
     [
@@ -204,13 +197,6 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
     }
-
-    // Drop-in ABI: identical parameter list to the V27 recurrence.
-    let v27 = find_kernel(
-        &kernel_source("qwen4_sm120_v27_lmhead_gdn.cuh"),
-        "gdn_prefill_tc_chunk16_recur_v27_sm120",
-    );
-    assert_eq!(kernels[0].params, v27.params, "V28 GDN recur == V27 ABI");
 
     // PDL: wait first (after the shared declarations), trigger last, once each.
     for sig in &kernels {

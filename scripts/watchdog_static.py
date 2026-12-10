@@ -95,7 +95,7 @@ def collect_cuda_kernels(root: pathlib.Path) -> dict[str, list[str]]:
         if not kdir.exists():
             continue
         for ext in ("*.cu", "*.cuh"):
-            for f in sorted(kdir.glob(ext)):
+            for f in sorted(kdir.rglob(ext)):
                 text = strip_line_comments(f.read_text(encoding="utf-8", errors="replace"))
                 rel = str(f.relative_to(root))
                 for m in GLOBAL_KERNEL_RE.finditer(text):

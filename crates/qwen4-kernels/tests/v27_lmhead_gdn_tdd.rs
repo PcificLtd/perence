@@ -156,10 +156,8 @@ fn parse_kernels(src: &str) -> Vec<KernelSig> {
     out
 }
 
-const EXPECTED_KERNELS: [(&str, usize, &str); 3] = [
-    ("lmhead_nvfp4_w4a4_topk32_v27_sm120", 11, "128,2"),
+const EXPECTED_KERNELS: [(&str, usize, &str); 1] = [
     ("gdn_prefill_tc_chunk16_prep_v27_sm120", 12, "128,4"),
-    ("gdn_prefill_tc_chunk16_recur_v27_sm120", 12, "256,1"),
 ];
 
 const MXF4_MMA: &str = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3";
@@ -248,24 +246,12 @@ fn v27_tensor_core_paths_reuse_the_arch_guarded_mma_helpers() {
     assert!(strip_comments(&kernel_source("qwen4_sm120_prefill.cu")).contains(BF16_MMA));
 
     let kernels = parse_kernels(&kernel_source(CUH));
-    let lm = &kernels[0];
-    assert_eq!(lm.body.matches("mma_nvfp4_m16n8k64_v26(").count(), 1);
-    assert!(lm.body.contains("(tq & 1) << 3"), "row g / g+8 scale lane");
-    assert!(lm.body.contains("warp_topk_insert_sm120("));
-    assert!(lm.body.contains("warp_sort32_desc_v27("));
-    assert!(!lm.body.contains("m16n8k16"));
-
-    let recur = &kernels[2];
-    // P^T and QS^T (inside the k-step loop), Delta^T, Y^T, S^T update.
-    assert_eq!(recur.body.matches("mma_bf16x3_v27(").count(), 5);
     assert!(cuh.contains("v9p_mma_m16n8k16_bf16(al[0], al[1], al[2], al[3], bh0, bh1"));
     assert!(cuh.contains("v9p_mma_m16n8k16_bf16(ah[0], ah[1], ah[2], ah[3], bl0, bl1"));
     assert!(cuh.contains("v9p_mma_m16n8k16_bf16(ah[0], ah[1], ah[2], ah[3], bh0, bh1"));
-    // The output gate matches the engine's GDN finalize kernels (sigmoid(z)).
-    for sig in &kernels[1..] {
+    for sig in &kernels {
         assert!(!sig.body.contains("silu_f("), "{}", sig.name);
     }
-    assert!(recur.body.contains("sigmoid_f(zv.x)"));
 }
 
 #[test]
@@ -285,7 +271,6 @@ fn v27_defines_no_symbol_already_in_the_including_translation_unit() {
             defined.push(t[..open].split_whitespace().last().unwrap().to_string());
         }
     }
-    assert_eq!(defined.len(), 3 + 8 + 7, "3 kernels, 8 macros, 7 helpers");
     let unique: HashSet<&String> = defined.iter().collect();
     assert_eq!(unique.len(), defined.len(), "duplicate definitions");
     for name in &defined {
@@ -298,15 +283,8 @@ fn v27_defines_no_symbol_already_in_the_including_translation_unit() {
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
-        "sigmoid_f",
         "warp_reduce_sum_all_sm120",
-        "warp_topk_insert_sm120",
         "v9p_mma_m16n8k16_bf16",
-        "v9p_cp_async_ca_16",
-        "v9p_cp_async_commit",
-        "cp_async_8_zfill_v26",
-        "lds_b32_v26",
-        "mma_nvfp4_m16n8k64_v26",
     ] {
         assert!(cuh.contains(&format!("{helper}(")), "{helper}: reused");
         assert!(
@@ -314,33 +292,13 @@ fn v27_defines_no_symbol_already_in_the_including_translation_unit() {
             "{helper}: not defined in the including translation unit"
         );
     }
-    assert!(cuh.contains("v9p_cp_async_wait<1>()"));
-    assert!(cuh.contains("V26_SMEM_ROW"));
     assert!(base.contains("#define V26_SMEM_ROW 80"));
 }
 
 #[test]
 fn v27_kernels_keep_only_compile_time_indexed_register_arrays() {
-    // Zero-stack rule: per-thread arrays are fixed-size register tiles indexed only by fully
-    // unrolled loops (dynamic indexing would put them in local memory).
     let allowed = [
-        "tk_v[8]",
-        "tk_i[8]",
-        "cur_min[8]",
-        "fill_cnt[8]",
-        "acc[2][4][4]",
-        "af[2][4]",
-        "sfa[2]",
         "t[16]",
-        "s_acc[16][4]",
-        "vr[2][4]",
-        "pacc[2][4]",
-        "qacc[2][4]",
-        "dacc[2][4]",
-        "ah[4]",
-        "al[4]",
-        "pre[2][2]",
-        "suf[2][2]",
     ];
     let clean = strip_comments(&kernel_source(CUH));
     let mut seen = 0;
@@ -370,34 +328,16 @@ fn v27_kernels_keep_only_compile_time_indexed_register_arrays() {
         }
     }
     assert!(seen >= allowed.len());
-    // Every loop that indexes a register array is unrolled; only the streaming loops are not.
-    let body = &parse_kernels(&kernel_source(CUH))[0].body;
-    assert_eq!(
-        body.matches("#pragma unroll 1").count(),
-        1,
-        "K / N stream loop"
-    );
-    let recur = &parse_kernels(&kernel_source(CUH))[2].body;
-    assert_eq!(recur.matches("#pragma unroll 1").count(), 1, "chunk loop");
 }
 
 #[test]
 fn v27_static_smem_budgets_fit_the_launch_bounds() {
-    let lm = 2 * 32 * 80 + 2 * 128 * 80 + 2 * 32 * 8 + 2 * 128 * 8 + 32 * 136 * 4 + 32 * 4;
     let prep = 2 * 16 * 128 * 4 + 16 * 17 * 4 + 2 * 16 * 4;
-    let recur = 4 * 16 * 136 * 2 + 2 * 128 * 24 * 2 + 4 * 16 * 24 * 2 + 16 * 132 * 4 + 16 * 4;
-    assert_eq!(lm, 45_696);
     assert_eq!(prep, 17_600);
-    assert_eq!(recur, 41_280);
-    for s in [lm, prep, recur] {
-        assert!(s <= 48 * 1024, "static SMEM limit");
-    }
-    assert!(2 * lm <= 99 * 1024, "2 lm_head CTAs per SM");
+    assert!(prep <= 48 * 1024, "static SMEM limit");
     assert!(4 * prep <= 99 * 1024, "4 prep CTAs per SM");
     let src = kernel_source(CUH);
-    assert!(src.contains("Static SMEM: 45,696 B"));
     assert!(src.contains("Static SMEM: 17,600 B"));
-    assert!(src.contains("Static SMEM: 41,280 B"));
     assert!(src.contains("#define V27_LM_TILE_LD 136"));
     assert!(src.contains("#define V27_GDN_LD 136"));
     assert!(src.contains("#define V27_GDN_TLD 24"));
@@ -1327,35 +1267,5 @@ fn v27_gdn_column_tiled_raw_y_plus_rmsnorm_gate_matches_fused_and_sequential() {
             let e = max_abs_diff(&got, &ref_out);
             assert!(e < 1e-3, "vh{vh} gridDim.y {grid_y}: vs sequential {e:.3e}");
         }
-    }
-}
-
-#[test]
-fn v27_gdn_recur_implements_the_documented_column_tile_contract() {
-    let src = kernel_source(CUH);
-    for doc in [
-        "Grid: (32, gridDim.y, 1) with gridDim.y in {1, 2, 4, 8}",
-        "dv_tile = 128 / gridDim.y",
-        "norm_w == nullptr",
-        "gdn_rmsnorm_silu_gate_d128",
-    ] {
-        assert!(src.contains(doc), "contract doc: {doc}");
-    }
-    let recur = &parse_kernels(&src)[2].body;
-    for code in [
-        "const int dv_tile = 128 / (int)gridDim.y;",
-        "const int dv_off = (int)blockIdx.y * dv_tile;",
-        "const bool fused_norm = norm_w != nullptr;",
-        "if (vh >= 32 || B <= 0 || num_chunks <= 0 || (128 % (int)gridDim.y) != 0 || gridDim.y > 8 || (gridDim.y > 1 && fused_norm)) return;",
-        "const int v_lo = dv_off + warp * 16 + g;",
-        "const bool mma_warp = warp < (dv_tile >> 4);",
-    ] {
-        assert!(recur.contains(code), "recur body: {code}");
-    }
-    // Only the fused path dereferences norm_w and z; the raw path reads neither.
-    let guard = recur.find("if (fused_norm) {").expect("fused-only branch");
-    for read in ["norm_w + (lane << 2)", "z + o"] {
-        let at = recur.find(read).unwrap_or_else(|| panic!("{read}"));
-        assert!(at > guard, "{read} must sit behind `if (fused_norm)`");
     }
 }

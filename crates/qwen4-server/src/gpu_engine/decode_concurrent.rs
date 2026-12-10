@@ -8,7 +8,7 @@ use qwen4_core::{
     HIDDEN_SIZE, VOCAB_SIZE,
 };
 use qwen4_kernels::{
-    CapturedGraph, DeviceBuffer,
+    CapturedGraph,
 };
 use qwen4_weights::SsdEngramRuntime;
 use tracing::{info, warn};
@@ -54,7 +54,7 @@ impl LiveQwen4Engine {
         if self.concurrent_ring_taps(pool) == 0 || self.dflash2_engine_launch().is_none() {
             return Ok(());
         }
-        let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+        let allow_partial = self.kernels.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some();
         let Some(spec) = pool.spec.as_mut() else {
             return Ok(());
         };
@@ -204,18 +204,18 @@ impl LiveQwen4Engine {
         b: usize,
         vocab_mask: Option<(u64, usize)>,
     ) -> Result<Option<usize>> {
-        let Some(stage1) = self.kernels.v25_multi_slot[V25_LOGITS_TOPK32_STAGE1].as_ref() else {
-            return Ok(None);
-        };
         // Fail closed: never launch an unmasked GPU `lm_head` when a grammar mask was requested.
         let use_fused_v27 = self.wave3c.v27_fused_lmhead
             && self.wave3c.lm_head_ts.is_some()
             && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
+        if !use_fused_v27 {
+            return Ok(None);
+        }
         if vocab_mask.is_some()
             && !batched_lmhead_can_mask(
                 use_fused_v27,
                 self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
-                self.kernels.v31[V31_APPLY_VOCAB_BITMASK].is_some(),
+                false,
             )
         {
             return Ok(None);
@@ -232,143 +232,63 @@ impl LiveQwen4Engine {
             bail!("batched lm_head expects {VOCAB_SIZE} vocab rows, lm_head has {vocab}");
         }
         let ctx = self.dense_ctx();
-        if let (true, Some(ts), DenseWeight::Nvfp4 { w, scales, .. }) =
-            (self.wave3c.v27_fused_lmhead, self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
-        {
-            let v29 = self.wave3c.v29.lmhead;
-            let nvb = if v29 && self.wave3c.v30.lmhead {
-                super::v33_lmhead_v_blocks_for_sm(
-                    b,
-                    spec.b_max,
-                    self.hardware_profile.unified_memory,
-                    self.hardware_profile.sm_count,
-                )
-            } else {
-                concurrent_verify_lmhead_blocks(v29)
-            };
-            let row_bytes = (nvb * LMHEAD_TOPK_MAX_K * 4) as u64;
-            let s = &self.scratch;
-            for row0 in (0..b).step_by(s.max_b) {
-                let chunk = (b - row0).min(s.max_b);
-                launch_v26_quantize_rows(
-                    &ctx,
-                    (x_f32 + (row0 * HIDDEN_SIZE * 4) as u64, 0),
-                    (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
-                    chunk,
-                    HIDDEN_SIZE,
-                )?;
-                let mut p_apk = s.v26_x_packed.device_ptr();
-                let mut p_asc = s.v26_x_scales.device_ptr();
-                let mut p_ags = s.v26_x_gs.device_ptr();
-                let mut p_w = w.device_ptr();
-                let mut p_wsc = scales.device_ptr();
-                let mut p_ts = ts.device_ptr();
-                let mut p_vals = spec.lmhead_stage1_vals.device_ptr() + row0 as u64 * row_bytes;
-                let mut p_ids = spec.lmhead_stage1_ids.device_ptr() + row0 as u64 * row_bytes;
-                let (mut b_arg, mut v_arg) = (chunk as i32, VOCAB_SIZE as i32);
-                let mut blocks = nvb as i32;
-                if let (Some((mask_base, mask_words)), Some(masked_fn)) =
-                    (vocab_mask, self.kernels.v31[V31_LMHEAD_MASKED].as_ref())
-                {
-                    let mut p_mask = mask_base + (row0 * mask_words * 4) as u64;
-                    let mut mw = mask_words as i32;
-                    let dims = v30_lmhead_dims(chunk, nvb);
-                    let args = &mut kernel_args![
-                        p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg,
-                        blocks, p_mask, mw
-                    ];
-                    // SAFETY: Kernel arguments match `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` (13 args, 64-row slab).
-                    unsafe {
-                        launch_pdl_if_supported(
-                            masked_fn, dims.0, dims.1, 0, ctx.stream, ctx.use_pdl, args,
-                        )?;
-                    }
-                    continue;
-                }
-                let args = &mut kernel_args![
-                    p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg, blocks
-                ];
-                if v29 && self.wave3c.v30.lmhead {
-                    let dims = v30_lmhead_dims(chunk, nvb);
-                    launch_v30(&self.kernels, V30_LMHEAD_W4A4_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
-                } else if v29 {
-                    let dims = v29_lmhead_dims(chunk, nvb);
-                    launch_v29(&self.kernels, V29_LMHEAD_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
-                } else {
-                    let dims = v29_lmhead_dims(chunk, nvb);
-                    launch_v27(&self.kernels, V27_LMHEAD_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
-                }
-            }
-            return Ok(Some(nvb));
-        }
-        let row_bytes = (CONCURRENT_SPEC_LMHEAD_BLOCKS * LMHEAD_TOPK_MAX_K * 4) as u64;
-        let Some(logits) = spec.multi_slot_logits.as_ref().map(DeviceBuffer::device_ptr) else {
-            bail!("batched lm_head has neither the fused V27 kernel nor a logits buffer");
+        let (Some(ts), DenseWeight::Nvfp4 { w, scales, .. }) =
+            (self.wave3c.lm_head_ts.as_ref(), &self.lm_head)
+        else {
+            return Ok(None);
         };
-        for row0 in (0..b).step_by(CONCURRENT_SPEC_LOGITS_ROWS) {
-            let chunk = (b - row0).min(CONCURRENT_SPEC_LOGITS_ROWS);
-            let x_chunk = x_f32 + (row0 * HIDDEN_SIZE * 4) as u64;
-            if !launch_cublaslt_nvfp4_rows(&ctx, &self.lm_head, x_chunk, logits, chunk as i32)? {
-                for r in (0..chunk).step_by(MAX_DECODE_BATCH) {
-                    let n = (chunk - r).min(MAX_DECODE_BATCH);
-                    launch_dense(
-                        &ctx,
-                        &self.lm_head,
-                        x_chunk + (r * HIDDEN_SIZE * 4) as u64,
-                        logits + (r * VOCAB_SIZE * 4) as u64,
-                        n as i32,
-                    )?;
-                }
-            }
-            if let (Some((mask_base, mask_words)), Some(mask_fn)) =
-                (vocab_mask, self.kernels.v31[V31_APPLY_VOCAB_BITMASK].as_ref())
-            {
-                let mut p_logits = logits;
-                let mut p_mask = mask_base + (row0 * mask_words * 4) as u64;
-                let (mut b_arg, mut v_arg, mut mw) =
-                    (chunk as i32, VOCAB_SIZE as i32, mask_words as i32);
-                // SAFETY: Kernel arguments match `apply_vocab_bitmask_f32_v31_sm120` (5 args).
-                unsafe {
-                    let mut args = kernel_args![p_logits, p_mask, b_arg, v_arg, mw];
-                    mask_fn.launch(
-                        ((VOCAB_SIZE as u32).div_ceil(256), chunk as u32, 1),
-                        (256, 1, 1),
-                        0,
-                        ctx.stream,
-                        &mut args,
-                    )?;
-                }
-            }
-            let mut p_logits = logits;
-            let mut n_arg = VOCAB_SIZE as i32;
-            let mut b_arg = chunk as i32;
-            let mut k_arg = LMHEAD_TOPK_MAX_K as i32;
+        let nvb = super::v33_lmhead_v_blocks_for_sm(
+            b,
+            spec.b_max,
+            self.hardware_profile.unified_memory,
+            self.hardware_profile.sm_count,
+        );
+        let row_bytes = (nvb * LMHEAD_TOPK_MAX_K * 4) as u64;
+        let s = &self.scratch;
+        for row0 in (0..b).step_by(s.max_b) {
+            let chunk = (b - row0).min(s.max_b);
+            launch_v26_quantize_rows(
+                &ctx,
+                (x_f32 + (row0 * HIDDEN_SIZE * 4) as u64, 0),
+                (s.v26_x_packed.device_ptr(), s.v26_x_scales.device_ptr(), s.v26_x_gs.device_ptr()),
+                chunk,
+                HIDDEN_SIZE,
+            )?;
+            let mut p_apk = s.v26_x_packed.device_ptr();
+            let mut p_asc = s.v26_x_scales.device_ptr();
+            let mut p_ags = s.v26_x_gs.device_ptr();
+            let mut p_w = w.device_ptr();
+            let mut p_wsc = scales.device_ptr();
+            let mut p_ts = ts.device_ptr();
             let mut p_vals = spec.lmhead_stage1_vals.device_ptr() + row0 as u64 * row_bytes;
             let mut p_ids = spec.lmhead_stage1_ids.device_ptr() + row0 as u64 * row_bytes;
-            let mut blocks = CONCURRENT_SPEC_LMHEAD_BLOCKS as i32;
-            // SAFETY: Kernel arguments match `gpu_logits_topk32_stage1_v25_sm120` (7 args):
-            // `[chunk, VOCAB_SIZE]` logits, and `[chunk, 16, 32]` partials at row `row0` of the
-            // `[B_max, 16, 32]` buffers (`row0 + chunk <= b <= B_max`).
-            unsafe {
-                let mut args: [*mut c_void; 7] = [
-                    (&mut p_logits as *mut u64).cast(),
-                    (&mut n_arg as *mut i32).cast(),
-                    (&mut b_arg as *mut i32).cast(),
-                    (&mut k_arg as *mut i32).cast(),
-                    (&mut p_vals as *mut u64).cast(),
-                    (&mut p_ids as *mut u64).cast(),
-                    (&mut blocks as *mut i32).cast(),
+            let (mut b_arg, mut v_arg) = (chunk as i32, VOCAB_SIZE as i32);
+            let mut blocks = nvb as i32;
+            if let (Some((mask_base, mask_words)), Some(masked_fn)) =
+                (vocab_mask, self.kernels.v31[V31_LMHEAD_MASKED].as_ref())
+            {
+                let mut p_mask = mask_base + (row0 * mask_words * 4) as u64;
+                let mut mw = mask_words as i32;
+                let dims = v30_lmhead_dims(chunk, nvb);
+                let args = &mut kernel_args![
+                    p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg,
+                    blocks, p_mask, mw
                 ];
-                stage1.launch(
-                    (CONCURRENT_SPEC_LMHEAD_BLOCKS as u32, chunk as u32, 1),
-                    (256, 1, 1),
-                    0,
-                    ctx.stream,
-                    &mut args,
-                )?;
+                // SAFETY: Kernel arguments match `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` (13 args, 64-row slab).
+                unsafe {
+                    launch_pdl_if_supported(
+                        masked_fn, dims.0, dims.1, 0, ctx.stream, ctx.use_pdl, args,
+                    )?;
+                }
+                continue;
             }
+            let args = &mut kernel_args![
+                p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg, blocks
+            ];
+            let dims = v30_lmhead_dims(chunk, nvb);
+            launch_v30(&self.kernels, V30_LMHEAD_W4A4_TOPK32, dims, ctx.stream, ctx.use_pdl, args)?;
         }
-        Ok(Some(CONCURRENT_SPEC_LMHEAD_BLOCKS))
+        Ok(Some(nvb))
     }
 
     /// Flushes all slices packed into the active 128 KiB ring frame of `self.ctrl_mapped` to
@@ -589,13 +509,13 @@ impl LiveQwen4Engine {
         let ready = self
             .dflash2
             .as_ref()
-            .is_some_and(|d| d.fp8.is_some() || d.nvfp4.is_some())
+            .is_some_and(|d| d.fp8.is_some())
             && self.kernels.dflash2_kernels().is_some()
             && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
             && self.kernels.v25_loaded().iter().all(|&ok| ok)
             && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
         let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
-        let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+        let allow_partial = self.kernels.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some();
         let views: Vec<ConcurrentSpecRowView<'_>> = rows
             .iter()
             .map(|r| ConcurrentSpecRowView {
@@ -635,7 +555,7 @@ impl LiveQwen4Engine {
             let spec_can_mask = batched_lmhead_can_mask(
                 use_fused_v27,
                 self.kernels.v31[V31_LMHEAD_MASKED].is_some(),
-                self.kernels.v31[V31_APPLY_VOCAB_BITMASK].is_some(),
+                false,
             );
             let mut kept = Vec::with_capacity(part.spec_indices.len());
             for idx in part.spec_indices {
@@ -727,13 +647,13 @@ impl LiveQwen4Engine {
         let ready = self
             .dflash2
             .as_ref()
-            .is_some_and(|d| d.fp8.is_some() || d.nvfp4.is_some())
+            .is_some_and(|d| d.fp8.is_some())
             && self.kernels.dflash2_kernels().is_some()
             && self.kernels.gpu_topk_softmax_filter_reduce.is_some()
             && self.kernels.v25_loaded().iter().all(|&ok| ok)
             && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
         let spec = pool.spec.as_ref().filter(|sp| ready && sp.shortlist_len() > 0);
-        let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+        let allow_partial = self.kernels.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some();
         let views: Vec<ConcurrentSpecRowView<'_>> = rows
             .iter()
             .map(|r| ConcurrentSpecRowView {
@@ -835,8 +755,8 @@ impl LiveQwen4Engine {
         let Some((dl, d)) = self.dflash2_engine_launch() else {
             bail!("concurrent speculative draft needs DFlash2 and its V15 kernels");
         };
-        if d.fp8.is_none() && d.nvfp4.is_none() {
-            bail!("concurrent speculative draft needs FP8 or NVFP4 DFlash2 linears");
+        if d.fp8.is_none() {
+            bail!("concurrent speculative draft needs FP8 DFlash2 linears");
         }
         let k = &self.kernels;
         let (blk, h) = (draft_blk.clamp(2, CONCURRENT_SPEC_K), DFLASH2_HIDDEN);
@@ -884,14 +804,10 @@ impl LiveQwen4Engine {
             }
             launch_v25_gemm_bf16(&dl, k, d.w(ly.attn_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
             launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.attn_conv_base), b_conv), 0, b)?;
-            if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                let qkv_mat = nv.layout.layers[l].qkv;
-                launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, qkv_mat, (b_conv, b_qkv), b, qkv_mat.n)?;
-            } else if let Some(fp8) = d.fp8.as_ref() {
-                launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].qkv, (b_conv, b_qkv), b)?;
-            } else {
-                bail!("concurrent speculative draft requires V34 NVFP4 kernel when only NVFP4 DFlash2 is loaded");
-            }
+            let Some(fp8) = d.fp8.as_ref() else {
+                bail!("concurrent speculative draft requires FP8 DFlash2 weights");
+            };
+            launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].qkv, (b_conv, b_qkv), b)?;
             launch_v25_qk_norm_rope(&dl, k, d, (l, rings), (b_qkv, row_slots, row_pos), b, false)?;
             {
                 let mut p_qkv = b_qkv;
@@ -907,48 +823,17 @@ impl LiveQwen4Engine {
                 let (mut ns, mut causal) = (splits, 1i32);
                 let mut stride = (CONCURRENT_SPEC_RING_BYTES / 2) as i32;
                 let dims = ((2, splits as u32, (c * blk.div_ceil(2)) as u32), (128, 1, 1));
-                if k.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some() {
-                    launch_v34(
-                        k,
-                        V34_DFLASH2_ATTN_SLIDING_1X_QKT,
-                        dims,
-                        dl.stream,
-                        dl.use_pdl,
-                        &mut kernel_args![
-                            p_qkv, p_kr, p_vr, p_prefix, p_ctx_from, p_slots, p_o, p_po, p_pm,
-                            p_pl, ns, causal, blk_a, stride
-                        ],
-                    )?;
-                } else if let Some(ref func) = k.dflash2_attn_partial_v31 {
-                    // SAFETY: Kernel arguments match `dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120` (14 args).
-                    unsafe {
-                        let mut args = kernel_args![
-                            p_qkv, p_kr, p_vr, p_prefix, p_ctx_from, p_slots, p_o, p_po, p_pm,
-                            p_pl, ns, causal, blk_a, stride
-                        ];
-                        launch_pdl_if_supported(
-                            func,
-                            dims.0,
-                            dims.1,
-                            0,
-                            dl.stream,
-                            dl.use_pdl,
-                            &mut args,
-                        )?;
-                    }
-                } else {
-                    launch_v25(
-                        k,
-                        V25_DFLASH2_ATTN,
-                        dims,
-                        dl.stream,
-                        dl.use_pdl,
-                        &mut kernel_args![
-                            p_qkv, p_kr, p_vr, p_prefix, p_slots, p_o, p_po, p_pm, p_pl, ns,
-                            causal, blk_a, stride
-                        ],
-                    )?;
-                }
+                launch_v34(
+                    k,
+                    V34_DFLASH2_ATTN_SLIDING_1X_QKT,
+                    dims,
+                    dl.stream,
+                    dl.use_pdl,
+                    &mut kernel_args![
+                        p_qkv, p_kr, p_vr, p_prefix, p_ctx_from, p_slots, p_o, p_po, p_pm,
+                        p_pl, ns, causal, blk_a, stride
+                    ],
+                )?;
             }
             launch_dflash2_attn_reduce_rows(
                 &dl,
@@ -961,14 +846,7 @@ impl LiveQwen4Engine {
                 splits,
                 b,
             )?;
-            if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                let o_mat = nv.layout.layers[l].o;
-                launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, o_mat, (b_attn, b_h), b, o_mat.n)?;
-            } else if let Some(fp8) = d.fp8.as_ref() {
-                launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].o, (b_attn, b_h), b)?;
-            } else {
-                bail!("DFlash2 concurrent draft o-proj requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
-            }
+            launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].o, (b_attn, b_h), b)?;
             match conv_rmsnorm {
                 Some(func) => launch_dflash2_conv_rmsnorm_rows(
                     &dl,
@@ -985,68 +863,31 @@ impl LiveQwen4Engine {
             }
             launch_v25_gemm_bf16(&dl, k, d.w(ly.mlp_conv_proj), (b_norm, b_coeffs), (CONV_PROJ_N, h), b)?;
             launch_dflash2_grouped_conv_rows(&dl, (b_norm, b_coeffs, d.w(ly.mlp_conv_base), b_conv), 0, b)?;
-            if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                let g_mat = nv.layout.layers[l].gate;
-                let u_mat = nv.layout.layers[l].up;
-                let d_mat = nv.layout.layers[l].down;
-                let gu_ld = g_mat.n + u_mat.n;
-                launch_v34_gemm_nvfp4_dflash2(
-                    &dl,
+            let fl = &fp8.layout.layers[l];
+            if super::should_use_v34_dflash2_fp8_gemm(
+                b,
+                k.v34[V34_DFLASH2_GATE_UP_SWIGLU_FP8].is_some(),
+            ) {
+                let mut pw = fp8.w(fl.gate_up);
+                let mut ps = fp8.s(fl.gate_up);
+                let mut px = b_conv;
+                let mut pm = spec.blk_mlp_mid.device_ptr();
+                let mut n_mid = (fl.gate_up.n / 2) as i32;
+                let mut k_a = fl.gate_up.k as i32;
+                let mut b_a = b as i32;
+                launch_v34(
                     k,
-                    nv,
-                    g_mat,
-                    (b_conv, spec.blk_mlp_gu.device_ptr()),
-                    b,
-                    gu_ld,
+                    V34_DFLASH2_GATE_UP_SWIGLU_FP8,
+                    (((n_mid as usize).div_ceil(32) as u32, b.div_ceil(32) as u32, 1), (128, 1, 1)),
+                    dl.stream,
+                    dl.use_pdl,
+                    &mut kernel_args![pw, ps, px, pm, n_mid, k_a, b_a],
                 )?;
-                launch_v34_gemm_nvfp4_dflash2(
-                    &dl,
-                    k,
-                    nv,
-                    u_mat,
-                    (b_conv, spec.blk_mlp_gu.device_ptr() + (g_mat.n * 2) as u64),
-                    b,
-                    gu_ld,
-                )?;
-                launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
-                launch_v34_gemm_nvfp4_dflash2(
-                    &dl,
-                    k,
-                    nv,
-                    d_mat,
-                    (spec.blk_mlp_mid.device_ptr(), b_h),
-                    b,
-                    d_mat.n,
-                )?;
-            } else if let Some(fp8) = d.fp8.as_ref() {
-                let fl = &fp8.layout.layers[l];
-                if super::should_use_v34_dflash2_fp8_gemm(
-                    b,
-                    k.v34[V34_DFLASH2_GATE_UP_SWIGLU_FP8].is_some(),
-                ) {
-                    let mut pw = fp8.w(fl.gate_up);
-                    let mut ps = fp8.s(fl.gate_up);
-                    let mut px = b_conv;
-                    let mut pm = spec.blk_mlp_mid.device_ptr();
-                    let mut n_mid = (fl.gate_up.n / 2) as i32;
-                    let mut k_a = fl.gate_up.k as i32;
-                    let mut b_a = b as i32;
-                    launch_v34(
-                        k,
-                        V34_DFLASH2_GATE_UP_SWIGLU_FP8,
-                        (((n_mid as usize).div_ceil(32) as u32, b.div_ceil(32) as u32, 1), (128, 1, 1)),
-                        dl.stream,
-                        dl.use_pdl,
-                        &mut kernel_args![pw, ps, px, pm, n_mid, k_a, b_a],
-                    )?;
-                } else {
-                    launch_v25_gemm_fp8(&dl, k, fp8, fl.gate_up, (b_conv, spec.blk_mlp_gu.device_ptr()), b)?;
-                    launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
-                }
-                launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
             } else {
-                bail!("DFlash2 concurrent draft MLP requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
+                launch_v25_gemm_fp8(&dl, k, fp8, fl.gate_up, (b_conv, spec.blk_mlp_gu.device_ptr()), b)?;
+                launch_dflash2_swiglu_rows(&dl, spec.blk_mlp_gu.device_ptr(), spec.blk_mlp_mid.device_ptr(), b)?;
             }
+            launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
             match conv_rmsnorm {
                 Some(func) => {
                     // The next layer's input RMSNorm, or the final norm (no residual out).
@@ -1176,29 +1017,15 @@ impl LiveQwen4Engine {
             let mut p_pv = spec.lmhead_stage1_vals.device_ptr();
             let mut p_pi = spec.lmhead_stage1_ids.device_ptr();
             let dims = ((num_partials as u32, tail_rows.div_ceil(8) as u32, 1), (256, 1, 1));
-            if self.wave3c.v29.dflash2_dynlen {
-                // V29: the length comes from `d_short_len` (written by
-                // `upload_shortlist_appendix`), so Graph A replays this launch as captured.
-                let mut p_short_len = spec.d_short_len.device_ptr();
-                launch_v29(
-                    k,
-                    V29_DFLASH2_SHORTLIST_DYNLEN,
-                    dims,
-                    dl.stream,
-                    dl.use_pdl,
-                    &mut kernel_args![p_w, p_s, ts, p_x, p_short, p_short_len, k_a, b_a, tk, p_pv, p_pi],
-                )?;
-            } else {
-                let mut short_len = spec.shortlist_len() as i32;
-                launch_v25(
-                    k,
-                    V25_SHORTLIST_LMHEAD,
-                    dims,
-                    dl.stream,
-                    dl.use_pdl,
-                    &mut kernel_args![p_w, p_s, ts, p_x, p_short, short_len, k_a, b_a, tk, p_pv, p_pi],
-                )?;
-            }
+            let mut p_short_len = spec.d_short_len.device_ptr();
+            launch_v29(
+                k,
+                V29_DFLASH2_SHORTLIST_DYNLEN,
+                dims,
+                dl.stream,
+                dl.use_pdl,
+                &mut kernel_args![p_w, p_s, ts, p_x, p_short, p_short_len, k_a, b_a, tk, p_pv, p_pi],
+            )?;
         }
         // Stage 2 under the drafter's fixed `T = 1` control (as `emit_dflash2_topk_reduce`).
         let Some(reduce_fn) = k.gpu_topk_softmax_filter_reduce.as_ref() else {
@@ -1438,9 +1265,6 @@ impl LiveQwen4Engine {
                     // conv rollback indexes the same way.
                     conv_hist: spec.gdn_conv_hist.device_ptr()
                         + gdn_conv_hist_layer_offset_bytes(lin, c, k_rows) as u64,
-                    replay_kv: spec.gdn_replay_kv.device_ptr()
-                        + (lin * c * LOG * 48 * 128 * 2) as u64,
-                    replay_gb: spec.gdn_replay_gb.device_ptr() + (lin * c * LOG * 64 * 4) as u64,
                     deferred: self.deferred_gdn_replay_active(spec).then(|| {
                         let layer_off = (lin * spec.spec_slots * 8) as u64;
                         GdnDeferredReplayPtrs {
@@ -1535,31 +1359,16 @@ impl LiveQwen4Engine {
         let mut p_num = spec.d_num_accepted.device_ptr();
         let (mut c_a, mut k_a, mut kd) = (c as i32, k_rows as i32, (k_rows - 1) as i32);
         let (mut dstride, mut astride) = ((k_rows - 1) as i32, k_rows as i32);
-        if self.wave3c.v29.verify {
-            // V29: same math for K <= 16 and any partial count; each slot verifies only its
-            // own `slot_draft_lens[c]` drafts, so padded rows can never emit a token.
-            let mut p_slot_lens = spec.d_slot_draft_lens.device_ptr();
-            return launch_v29(
-                k,
-                V29_STOCH_VERIFY,
-                ((c as u32, 1, 1), (256, 1, 1)),
-                stream,
-                self.use_pdl,
-                &mut kernel_args![
-                    p_pv, p_pi, np, ptk, p_sf32, p_ru32, p_dtok, p_dids, p_dprobs, p_dlens,
-                    p_slot_lens, p_acc, p_num, c_a, k_a, kd, dstride, astride
-                ],
-            );
-        }
-        launch_v25(
+        let mut p_slot_lens = spec.d_slot_draft_lens.device_ptr();
+        launch_v29(
             k,
-            V25_STOCH_VERIFY,
+            V29_STOCH_VERIFY,
             ((c as u32, 1, 1), (256, 1, 1)),
             stream,
             self.use_pdl,
             &mut kernel_args![
-                p_pv, p_pi, np, ptk, p_sf32, p_ru32, p_dtok, p_dids, p_dprobs, p_dlens, p_acc,
-                p_num, c_a, k_a, kd, dstride, astride
+                p_pv, p_pi, np, ptk, p_sf32, p_ru32, p_dtok, p_dids, p_dprobs, p_dlens,
+                p_slot_lens, p_acc, p_num, c_a, k_a, kd, dstride, astride
             ],
         )
     }
@@ -1680,27 +1489,7 @@ impl LiveQwen4Engine {
         let (mut c_a, mut k_a) = (c as i32, k_rows as i32);
         let mut layers = CONCURRENT_GDN_LAYERS as i32;
         if !self.deferred_gdn_replay_active(spec) {
-            let mut p_live = spec.d_ssm_live_ptrs.device_ptr();
-            let mut p_alt = spec.d_ssm_alt_ptrs.device_ptr();
-            let mut p_rkv = spec.gdn_replay_kv.device_ptr();
-            let mut p_rgb = spec.gdn_replay_gb.device_ptr();
-            let mut stride = spec.spec_slots as i32;
-            let mut log = CONCURRENT_SPEC_REPLAY_ROWS as i32;
-            launch_v25(
-                k,
-                V25_GDN_REPLAY,
-                (
-                    (
-                        32,
-                        super::concurrent_gdn_replay_col_tiles(),
-                        (CONCURRENT_GDN_LAYERS * c) as u32,
-                    ),
-                    (128, 1, 1),
-                ),
-                stream,
-                self.use_pdl,
-                &mut kernel_args![p_live, p_alt, p_rkv, p_rgb, p_num, stride, log, layers, c_a, k_a],
-            )?;
+            bail!("concurrent speculative rollback requires deferred GDN replay (V34)");
         }
         let mut p_hist = spec.gdn_conv_hist.device_ptr();
         let mut p_conv = pool.conv_ptr_tables.device_ptr();
@@ -1775,8 +1564,8 @@ impl LiveQwen4Engine {
         let Some((dl, d)) = self.dflash2_engine_launch() else {
             bail!("concurrent DFlash2 ingest needs DFlash2 and its V15 kernels");
         };
-        if d.fp8.is_none() && d.nvfp4.is_none() {
-            bail!("concurrent DFlash2 ingest needs FP8 or NVFP4 DFlash2 linears");
+        if d.fp8.is_none() {
+            bail!("concurrent DFlash2 ingest needs FP8 DFlash2 linears");
         }
         let k = &self.kernels;
         let stream = dl.stream;
@@ -1814,14 +1603,10 @@ impl LiveQwen4Engine {
         launch_dflash2_rmsnorm(&dl, b_h, 0, d.w(d.layout.hidden_norm), b_norm, 0, total)?;
         let rings = spec.dflash2_rings.device_ptr();
         for l in 0..DFLASH2_NUM_LAYERS {
-            if let Some(nv) = d.nvfp4.as_ref().filter(|_| k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()) {
-                let kv_mat = nv.layout.layers[l].kv();
-                launch_v34_gemm_nvfp4_dflash2(&dl, k, nv, kv_mat, (b_norm, b_kv), total, kv_mat.n)?;
-            } else if let Some(fp8) = d.fp8.as_ref() {
-                launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].kv(), (b_norm, b_kv), total)?;
-            } else {
-                bail!("DFlash2 concurrent ingest KV projection requires FP8 weights or NVFP4 weights with V34_DFLASH2_GEMM_NVFP4_TC loaded");
-            }
+            let Some(fp8) = d.fp8.as_ref() else {
+                bail!("DFlash2 concurrent ingest KV projection requires FP8 weights");
+            };
+            launch_v25_gemm_fp8(&dl, k, fp8, fp8.layout.layers[l].kv(), (b_norm, b_kv), total)?;
             launch_v25_qk_norm_rope(
                 &dl,
                 k,
@@ -1978,7 +1763,7 @@ impl LiveQwen4Engine {
             HostPenaltyAnchor,
             MissingRingAnchor,
         }
-        let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+        let allow_partial = self.kernels.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some();
         let row_modes: Vec<PerSlotMode> = rows
             .iter()
             .map(|r| {

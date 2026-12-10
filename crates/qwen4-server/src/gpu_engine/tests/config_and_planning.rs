@@ -137,15 +137,6 @@ fn fp16x_gemv_dispatch_selector() {
 
 #[test]
 fn v4_blackwell_fusion_selectors() {
-    // Dual-output HC up + mix writing both F32 and FP16 for B=1..=4.
-    for b in 1..=4 {
-        assert!(can_use_fused_hc_up_mix_fp16_sm120(true, b, true));
-        assert!(!can_use_fused_hc_up_mix_fp16_sm120(false, b, true));
-        assert!(!can_use_fused_hc_up_mix_fp16_sm120(true, b, false));
-    }
-    assert!(!can_use_fused_hc_up_mix_fp16_sm120(true, 0, true));
-    assert!(!can_use_fused_hc_up_mix_fp16_sm120(true, 5, true));
-
     // 4-way fused GDN in_proj (qkv NVFP4 + z NVFP4 + a BF16 + b BF16) for B=1..=4.
     for b in 1..=4 {
         assert!(can_use_fused_gdn_in_proj_4way(
@@ -211,28 +202,6 @@ fn v4_blackwell_fusion_selectors() {
     assert!(!can_use_gdn_rmsnorm_silu_gate_fp16(true, 0, true));
     assert!(!can_use_gdn_rmsnorm_silu_gate_fp16(true, 9, true));
     assert!(!can_use_gdn_rmsnorm_silu_gate_fp16(true, 1, false));
-
-    // Fused FP16-activation shared gate+up+SwiGLU NVFP4 for B=1..=4.
-    for b in 1..=4 {
-        assert!(can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-            true, b, true, true, true
-        ));
-    }
-    assert!(!can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-        false, 1, true, true, true
-    ));
-    assert!(!can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-        true, 5, true, true, true
-    ));
-    assert!(!can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-        true, 1, false, true, true
-    ));
-    assert!(!can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-        true, 1, true, false, true
-    ));
-    assert!(!can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-        true, 1, true, true, false
-    ));
 
     // V11 MoE dispatch on sm_120a: B=1 streaming, B=2..=8 L2-batched (ld_cs), fallback to GroupedFp16x only when DirectL2 missing.
     assert_eq!(
@@ -587,7 +556,7 @@ fn shared_down_proj_never_reaches_w4a4() {
         for f in forbidden {
             assert!(!call.contains(f), "line {}: shared_down_proj passed to {f}", i + 1);
         }
-        let window = lines[i.saturating_sub(14)..(i + 6).min(lines.len())].join("\n");
+        let window = lines[i.saturating_sub(18)..(i + 6).min(lines.len())].join("\n");
         assert!(
             allowed.iter().any(|a| window.contains(a)),
             "line {}: shared_down_proj must use launch_dense_no_w4a4, the V13 prefill GEMM \

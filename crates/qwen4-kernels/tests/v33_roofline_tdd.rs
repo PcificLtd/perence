@@ -153,16 +153,11 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
         .expect("qwen4_sm120_v33.cuh must exist");
 
     assert!(cu.contains("#include \"qwen4_sm120_v33.cuh\""));
-    assert!(v33.contains("void gdn_verify_pingpong_multi_slot_v33_sm120("));
     assert!(v33.contains("void moe_nvfp4_down_atomic_v32_sm120("));
     assert!(v33.contains("void nvfp4_quantize_rows_fp16_v33_sm120("));
     assert!(v33.contains("void dflash2_shortlist_lmhead_w4a4_v33_sm120("));
     assert!(v33.contains("void fused_hc_up_mix_nvfp4_wide_v33_sm120("));
     assert!(v33.contains("void moe_nvfp4_gate_up_swiglu_v33_sm120("));
-
-    // V33 GDN uses 16-BF16 (32 B full-sector) state tiles instead of 8-BF16 half-sector tiles.
-    assert!(v33.contains("s_state[128][16]"));
-    assert!(v33.contains("col_tile >= 8"));
 
     // V33 HC up+mix uses 2-phase barrier-free sigmoid buffer and all-8-warps coalesced mix.
     assert!(v33.contains("s_sig[V33_HC_BM][4][8]"));

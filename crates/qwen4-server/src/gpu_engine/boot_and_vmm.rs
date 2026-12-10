@@ -2859,11 +2859,6 @@ impl LiveQwen4Engine {
             std::env::var("QWEN4_DFLASH2_FP8_CACHE").ok().as_deref(),
         );
         let dflash2_want_fp8 = wave6b.dflash2_fp8 && v16_kernels_loaded.dflash2_fp8_gemv;
-        let dflash2_want_nvfp4 = should_use_v19_dflash2_nvfp4(
-            wave9b.dflash2_nvfp4,
-            kernels.dflash2_gemv_nvfp4_tc_b8_v19_sm120.is_some(),
-            kernels.dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120.is_some(),
-        );
         let dflash2_pre_dir: Option<std::path::PathBuf> = if !dflash2_disabled
             && v15_kernels_loaded.dflash2_suite
             && use_sm120
@@ -2899,7 +2894,7 @@ impl LiveQwen4Engine {
                     };
                     let payload = Dflash2HostPayload::prepare(
                         &dir,
-                        (dflash2_want_fp8, dflash2_want_nvfp4),
+                        dflash2_want_fp8,
                         dflash2_fp8_cache,
                     )
                     .with_context(|| format!("prepare DFlash2 drafter from {}", dir.display()))?;
@@ -3319,7 +3314,7 @@ impl LiveQwen4Engine {
                 .context("bind zero-copy VisionEncoderGpu from bundled .q4bin")?;
                 info!(
                     ms = format_args!("{:.1}", t_vis.elapsed().as_secs_f64() * 1000.0),
-                    bf16_sm120_attn = v.using_bf16_sm120_attn(),
+                    v9_bf16_kernels = v.using_v9_pure_bf16_kernels(),
                     shared_cublas = cublas.is_some(),
                     "bound zero-copy Qwen3-VL VisionEncoderGpu from .q4bin (shared PtxModule+cuBLAS)"
                 );
@@ -3333,7 +3328,7 @@ impl LiveQwen4Engine {
                 .context("load Qwen3-VL VisionEncoderGpu (checkpoint fallback)")?;
                 info!(
                     ms = format_args!("{:.1}", t_vis.elapsed().as_secs_f64() * 1000.0),
-                    bf16_sm120_attn = v.using_bf16_sm120_attn(),
+                    v9_bf16_kernels = v.using_v9_pure_bf16_kernels(),
                     "loaded Qwen3-VL VisionEncoderGpu from checkpoint safetensors"
                 );
                 v
@@ -3802,19 +3797,14 @@ impl LiveQwen4Engine {
         let qsa = if wave3c_knobs.qsa_sparse
             && use_sm120
             && kv_cache_dtype == KvCacheDType::FP8E4M3
-            && kernels.has_v26_qsa_prefill()
+            && kernels.has_v35_qsa_fp8_graph_decode()
             && let Some(weights) =
                 load_qsa_indexer_weights(&flat_img, &config.checkpoint_dir, &backend)?
         {
             let max_tokens =
                 qsa_max_tokens(wave3c_knobs.qsa_max_seq_len, max_seq_len, total_vram_bytes);
-            let qsa_bf16_cache = should_use_v34_qsa_bf16_cache(
-                use_sm120,
-                kernels.qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120.is_some(),
-                kernels.qsa_indexer_score_topk_tc_bf16_v34_sm120.is_some()
-                    && kernels.qsa_indexer_score_topk_bf16_v34_sm120.is_some(),
-            );
-            let qsa_fp8_cache = qsa_bf16_cache && kernels.has_v35_qsa_fp8_graph_decode();
+            let qsa_bf16_cache = true;
+            let qsa_fp8_cache = true;
             let qsa = alloc_qsa_gpu(
                 &backend,
                 weights,
@@ -3868,16 +3858,14 @@ impl LiveQwen4Engine {
             v30: V30Switches::resolve_for_hardware(
                 |key| std::env::var(key).ok(),
                 kernels.v30_loaded(),
-                kernels.v28_loaded()[V28_MOE_PLAN_TILES_M16],
+                kernels.has_v34_moe_m16(),
                 use_sm120,
                 hardware_profile.unified_memory,
             ),
             v31_moe_m64: use_sm120
-                && kernels.has_v31_moe_m64()
+                && kernels.has_v34_tma_moe()
                 && parse_default_on_env(std::env::var("QWEN4_V31_MOE_M64").ok().as_deref()),
-            v31_moe_w4a16: use_sm120
-                && kernels.has_v31_moe_w4a16()
-                && parse_default_on_env(std::env::var("QWEN4_V31_MOE_W4A16").ok().as_deref()),
+            v31_moe_w4a16: false,
             lm_head_ts,
             qsa,
             qsa_multimodal: wave3c_knobs.qsa_multimodal,
@@ -4024,7 +4012,7 @@ impl LiveQwen4Engine {
                         Some(p) => p,
                         None => Dflash2HostPayload::prepare(
                             dir,
-                            (dflash2_want_fp8, dflash2_want_nvfp4),
+                            dflash2_want_fp8,
                             dflash2_fp8_cache,
                         )
                         .with_context(|| {
@@ -4048,7 +4036,6 @@ impl LiveQwen4Engine {
                         weights_mib = d.layout.total_bytes / (1024 * 1024),
                         draft_len = d.draft_len,
                         fp8 = d.fp8.is_some(),
-                        nvfp4 = d.nvfp4.is_some(),
                         prepare_ms = format_args!("{dflash2_prepare_ms:.1}"),
                         fp8_cache_hit = dflash2_fp8_cache_hit,
                         "loaded DFlash2 drafter"
@@ -4090,12 +4077,10 @@ impl LiveQwen4Engine {
                 .as_ref()
                 .is_some_and(VisionEncoderGpu::using_v9_pure_bf16_kernels),
             v10_kernels_loaded: V10KernelsLoaded {
-                small_n_b2: kernels.gemv_nvfp4_fp16x_small_n_b2_sm120.is_some(),
+                small_n_b2: false,
                 lmhead_topk_b2: kernels.gemv_nvfp4_lmhead_topk_b2_sm120.is_some(),
                 mtp_fc_add_hc_b1: kernels.fused_mtp_fc_add_hc_b1_sm120.is_some(),
-                moe_tc_prefill: kernels.moe_nvfp4_gate_up_swiglu_tc_prefill_sm120.is_some()
-                    && kernels.moe_nvfp4_down_tc_prefill_sm120.is_some()
-                    && kernels.moe_reduce_8slots_shared_sm120.is_some(),
+                moe_tc_prefill: false,
                 gdn_wy_prefill: kernels.gdn_prefill_wy_chunk64_prep_sm120.is_some()
                     && kernels.gdn_prefill_wy_chunk64_recur_out_sm120.is_some(),
                 full_attn_tc_prefill: kernels
@@ -4106,7 +4091,7 @@ impl LiveQwen4Engine {
                     && kernels.ple_engram_layer1_update_conv_sm120.is_some(),
             },
             v11_kernels_loaded: V11KernelsLoaded {
-                small_n_b4: kernels.gemv_nvfp4_fp16x_small_n_b4_sm120.is_some(),
+                small_n_b4: false,
                 lmhead_topk_b4: kernels.gemv_nvfp4_lmhead_topk_b4_sm120.is_some(),
             },
             v13_kernels_loaded: kernels.v13_loaded(),
@@ -4185,8 +4170,7 @@ impl LiveQwen4Engine {
         let engram_ats_gpu = if let Some(ref rt) = ssd_engram {
             let (free_vram_now, _) = mem_ops.mem_get_info().unwrap_or((0, total_vram_bytes));
             let ple_vram_mode = PleVramMode::from_env();
-            let has_gpu_gather = kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.is_some()
-                || kernels.engram_ats_gather_dequant_fp8_to_f32.is_some();
+            let has_gpu_gather = kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.is_some();
             if has_gpu_gather
                 && should_use_vram_resident_ple(
                     ple_vram_mode,
@@ -4666,9 +4650,6 @@ impl LiveQwen4Engine {
             gpu_trace,
             expert_major_scratch,
             moe_expert_major_env,
-            v13_fused_stoch_verify: parse_fused_stoch_verify_env(
-                std::env::var("QWEN4_V13_FUSED_STOCH_VERIFY").ok().as_deref(),
-            ),
             draft_ring_purges: session_caches.draft_ring_purges(),
             run_fence: session_caches.run_fence(),
             blind_cache: Arc::new(EngineBlindCache::from_env(
@@ -4701,14 +4682,12 @@ impl LiveQwen4Engine {
             v15_moe: parse_default_on_env(std::env::var("QWEN4_V15_MOE").ok().as_deref()),
             dflash2_sync_mtp: wave6b.dflash2_sync_mtp,
             dflash2_shortlist: wave6b.dflash2_shortlist,
-            v16_moe_bf16_slot: wave6b.v16_moe_bf16_slot,
             cublaslt_projs: wave6b.cublaslt_projs,
             v17_tc: wave7b.v17_tc,
             adaptive_b: wave7b.adaptive_b,
             engram_on_network_fs,
             v17_tc_min_b: wave8b.v17_tc_min_b,
             v18_tc: wave8b.v18_tc,
-            v18_lmhead_tc: wave8b.v18_lmhead_tc,
             v19: wave9b.v19,
             v19_gdn: wave9b.v19_gdn,
             v20: wave10b.v20,
@@ -5480,7 +5459,6 @@ impl LiveQwen4Engine {
                 expert_major: self.expert_major_scratch.as_ref().map(ExpertMajorScratch::ptrs),
                 expert_major_env: self.moe_expert_major_env,
                 v15_moe: self.v15_moe,
-                v16_moe_bf16_slot: self.v16_moe_bf16_slot,
             },
             v14_mega_fusion: self.v14_mega_fusion,
             tree_alt7: false,
@@ -5493,14 +5471,10 @@ impl LiveQwen4Engine {
             v17_tc: self.v17_tc,
             v17_tc_min_b: self.v17_tc_min_b,
             v18_tc: self.v18_tc,
-            v18_lmhead_tc: self.v18_lmhead_tc,
             v19: self.v19,
-            v19_gdn: self.v19_gdn,
             v20: self.v20,
             v20_attn_tc: self.v20_attn_tc,
             router_done: self.scratch.router_done.device_ptr(),
-            hc_low_partials: self.scratch.hc_low_partials.device_ptr(),
-            hc_down_done: self.scratch.hc_down_done.device_ptr(),
             v21_hc_fused: self.v21_hc_fused,
             v21_dflash2: self.v21_dflash2,
             v21_dflash2_conv: self.v21_dflash2_conv,
@@ -5513,7 +5487,6 @@ impl LiveQwen4Engine {
             v29: self.wave3c.v29,
             v30: self.wave3c.v30,
             v31_moe_m64: self.wave3c.v31_moe_m64,
-            v31_moe_w4a16: self.wave3c.v31_moe_w4a16,
             qsa: None,
             layer_prof: None,
             ple_engram_fp16_ready: self
@@ -5546,47 +5519,28 @@ impl LiveQwen4Engine {
         let mut total_rows = desc.total_rows;
         let mut ws = desc.weight_scale;
         let mut b_arg = batch;
-        if let Some(dual_fn) = self.kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.as_ref() {
-            let mut p_dst_fp16 = self.scratch.ple_engram_fp16.device_ptr();
-            // SAFETY: Arguments match `engram_gather_dequant_dual_f32_fp16_v35_sm120` (11 args).
-            unsafe {
-                let mut args: [*mut c_void; 11] = [
-                    (&mut p_ngrams as *mut u64).cast(),
-                    (&mut p_shards as *mut u64).cast(),
-                    (&mut p_mults as *mut u64).cast(),
-                    (&mut p_offs as *mut u64).cast(),
-                    (&mut p_vocabs as *mut u64).cast(),
-                    (&mut p_dst_f32 as *mut u64).cast(),
-                    (&mut p_dst_fp16 as *mut u64).cast(),
-                    (&mut rows_per_shard as *mut u64).cast(),
-                    (&mut total_rows as *mut u64).cast(),
-                    (&mut ws as *mut f32).cast(),
-                    (&mut b_arg as *mut i32).cast(),
-                ];
-                dual_fn.launch((batch as u32, 16, 1), (32, 1, 1), 0, stream, &mut args)?;
-            }
-            return Ok(());
-        }
-        let ats_fn = self
+        let dual_fn = self
             .kernels
-            .engram_ats_gather_dequant_fp8_to_f32
+            .engram_gather_dequant_dual_f32_fp16_v35_sm120
             .as_ref()
-            .ok_or_else(|| anyhow!("missing engram_ats_gather_dequant_fp8_to_f32"))?;
-        // SAFETY: Arguments match `engram_ats_gather_dequant_fp8_to_f32` (10 args).
+            .ok_or_else(|| anyhow!("missing engram_gather_dequant_dual_f32_fp16_v35_sm120"))?;
+        let mut p_dst_fp16 = self.scratch.ple_engram_fp16.device_ptr();
+        // SAFETY: Arguments match `engram_gather_dequant_dual_f32_fp16_v35_sm120` (11 args).
         unsafe {
-            let mut args: [*mut c_void; 10] = [
+            let mut args: [*mut c_void; 11] = [
                 (&mut p_ngrams as *mut u64).cast(),
                 (&mut p_shards as *mut u64).cast(),
                 (&mut p_mults as *mut u64).cast(),
                 (&mut p_offs as *mut u64).cast(),
                 (&mut p_vocabs as *mut u64).cast(),
                 (&mut p_dst_f32 as *mut u64).cast(),
+                (&mut p_dst_fp16 as *mut u64).cast(),
                 (&mut rows_per_shard as *mut u64).cast(),
                 (&mut total_rows as *mut u64).cast(),
                 (&mut ws as *mut f32).cast(),
                 (&mut b_arg as *mut i32).cast(),
             ];
-            ats_fn.launch((batch as u32, 16, 1), (32, 1, 1), 0, stream, &mut args)?;
+            dual_fn.launch((batch as u32, 16, 1), (32, 1, 1), 0, stream, &mut args)?;
         }
         Ok(())
     }
@@ -5628,8 +5582,9 @@ impl LiveQwen4Engine {
     /// Returns `true` when all 30 linear layers support V9 ping-pong `S_A / S_B` + single-launch
     /// `ReplaySSM` (`gdn_replay_all30_sm120`) zero-checkpoint-write verification!
     pub(in crate::gpu_engine) fn supports_zero_rollback_ckpts(&self) -> bool {
-        let has_conv_all_b = (2..=MAX_DECODE_BATCH as i32)
-            .all(|b| self.kernels.gdn_in_proj_4way_conv_fn(b).is_some());
+        let has_conv_all_b = self.kernels.fused_gdn_in_proj_4way_conv_b2_sm120.is_some()
+            && self.kernels.fused_gdn_in_proj_4way_conv_b4_sm120.is_some()
+            && self.kernels.fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120.is_some();
         let has_pingpong_replay = self
             .kernels
             .fused_linear_attn_verify_pingpong_sm120_d128
@@ -5674,8 +5629,7 @@ impl LiveQwen4Engine {
         let Some(ref desc) = self.engram_ats_gpu else {
             return false;
         };
-        let has_kernel = self.kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.is_some()
-            || self.kernels.engram_ats_gather_dequant_fp8_to_f32.is_some();
+        let has_kernel = self.kernels.engram_gather_dequant_dual_f32_fp16_v35_sm120.is_some();
         if !(batch > 0 && batch <= desc.max_batch && has_kernel) {
             return false;
         }

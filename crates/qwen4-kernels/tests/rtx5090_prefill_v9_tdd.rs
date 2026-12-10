@@ -13,9 +13,7 @@ use qwen4_kernels::{
 };
 
 const EXPECTED_V9_PREFILL_KERNELS: &[(&str, usize)] = &[
-    // Family 1: W4A16 Mixed-Precision TC Grouped MoE
-    ("moe_nvfp4_gate_up_swiglu_tc_prefill_sm120", 12),
-    ("moe_nvfp4_down_tc_prefill_sm120", 10),
+    // Family 1: Grouped MoE reduction
     ("moe_reduce_8slots_shared_sm120", 5),
     // Family 2: Chunkwise Parallel WY Gated DeltaNet + 2D Conv1d
     ("gdn_conv1d_silu_prefill_2d_sm120", 5),
@@ -32,8 +30,6 @@ const EXPECTED_V9_PREFILL_KERNELS: &[(&str, usize)] = &[
     ("vit_pos_embed_interp_bf16_sm120", 8),
     ("vit_residual_add_ln_bf16_sm120", 10),
     ("vit_bias_gelu_bf16_sm120", 6),
-    // V13: single-launch per-token power-of-two scaled NVFP4 prefill GEMM
-    ("nvfp4_gemm_per_tok_scale_prefill_v13_sm120", 8),
 ];
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -2195,98 +2191,11 @@ fn tdd_v13_nvfp4_gemm_per_tok_scale_prefill_exact_no_clipping_m1_to_m1024() {
 }
 
 #[test]
-fn tdd_v13_prefill_cu_exports_single_launch_per_tok_scale_gemm() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu")).unwrap();
-    let names = extract_global_kernel_names(&src);
-    assert!(
-        names.iter().any(|n| n == "nvfp4_gemm_per_tok_scale_prefill_v13_sm120"),
-        "qwen4_sm120_prefill.cu must export nvfp4_gemm_per_tok_scale_prefill_v13_sm120"
-    );
-    assert_eq!(
-        extract_kernel_param_count(&src, "nvfp4_gemm_per_tok_scale_prefill_v13_sm120"),
-        Some(8),
-        "nvfp4_gemm_per_tok_scale_prefill_v13_sm120(W_u8, W_sc, ts, X, Y, M, N, K)"
-    );
-    let start = src.find("void nvfp4_gemm_per_tok_scale_prefill_v13_sm120(").unwrap();
-    let rest = &src[start..];
-    let body = &rest[..rest.find("\n}\n").unwrap()];
-    assert!(body.contains("frexpf("), "per-token scale must be an exact power of two via frexpf");
-    assert!(body.contains("blockIdx.y"), "one launch must cover all M tokens via blockIdx.y tiles");
-    assert!(!body.contains("168"), "no fixed activation clip");
-    assert!(body.contains("v9p_pdl_wait_primary()") && body.contains("v9p_pdl_launch_dependents()"));
-}
-
-// ============================================================================
-// Wave 3A-1-Prefill: 2-stage cp.async double-buffered MoE TC prefill K-loops
-// ============================================================================
-
-fn kernel_body<'a>(src: &'a str, kernel_name: &str) -> &'a str {
-    let needle = format!(" void {kernel_name}(");
-    let start = src
-        .find(&needle)
-        .unwrap_or_else(|| panic!("kernel {kernel_name} not found"));
-    let rest = &src[start..];
-    &rest[..rest
-        .find("\n}\n")
-        .expect("kernel body must end with a top-level `}`")]
-}
-
-fn strip_line_comments(body: &str) -> String {
-    body.lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Returns the dimensions of the `__shared__` array `name` declared inside `body`.
-fn shared_array_dims(body: &str, name: &str) -> Vec<usize> {
-    let decl = body
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("__shared__") && l.contains(&format!(" {name}[")))
-        .unwrap_or_else(|| panic!("missing __shared__ array `{name}`"));
-    let after = &decl[decl.find(&format!(" {name}[")).unwrap() + name.len() + 1..];
-    after
-        .split('[')
-        .skip(1)
-        .map(|seg| {
-            let dim = seg.split(']').next().unwrap().trim();
-            dim.parse::<usize>()
-                .unwrap_or_else(|_| panic!("`{name}` dim `{dim}` must be a numeric literal"))
-        })
-        .collect()
-}
-
-/// Number of distinct 4-byte SMEM banks hit when each of `rows` rows reads the same column word.
-fn distinct_banks_for_rows(
-    row_stride_bytes: usize,
-    rows: usize,
-    words_per_row_read: usize,
-) -> usize {
-    let mut banks = HashSet::new();
-    for r in 0..rows {
-        for w in 0..words_per_row_read {
-            banks.insert((r * row_stride_bytes / 4 + w) % 32);
-        }
-    }
-    banks.len()
-}
-
-const MOE_TC_PREFILL_KERNELS: &[(&str, &str, &[&str])] = &[
-    (
-        "moe_nvfp4_gate_up_swiglu_tc_prefill_sm120",
-        "s_x",
-        &["s_wg", "s_wu"],
-    ),
-    ("moe_nvfp4_down_tc_prefill_sm120", "s_mid", &["s_w"]),
-];
-
-#[test]
-fn tdd_w3a1_prefill_moe_tc_kloops_use_two_stage_cp_async_double_buffering() {
+fn tdd_w3a1_prefill_cp_async_helpers_present() {
     let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu")).unwrap();
     assert!(
         src.contains("cp.async.ca.shared.global"),
-        "MoE prefill tiles must be fetched with cp.async.ca.shared.global"
+        "prefill helpers must provide cp.async.ca.shared.global"
     );
     assert!(
         src.contains("cp.async.commit_group"),
@@ -2300,91 +2209,6 @@ fn tdd_w3a1_prefill_moe_tc_kloops_use_two_stage_cp_async_double_buffering() {
         src.contains("L2::cache_hint"),
         "cp.async weight streams must keep the L2::evict_first cache policy"
     );
-
-    for &(kernel, act_tile, weight_tiles) in MOE_TC_PREFILL_KERNELS {
-        let body = strip_line_comments(kernel_body(&src, kernel));
-
-        // No synchronous register round-trip global loads left in the K-loop.
-        assert!(
-            !body.contains("v9p_ld_") && !body.contains("ld.global"),
-            "{kernel}: weights must be staged with cp.async, not synchronous ld.global"
-        );
-        assert!(
-            !body.contains("*reinterpret_cast<const uint4*>("),
-            "{kernel}: activation tile must be staged with cp.async, not a synchronous uint4 load"
-        );
-
-        // Pipeline protocol: prologue commit, steady-state wait_group 1, drain wait_group 0.
-        assert!(
-            body.contains("v9p_cp_async_commit()"),
-            "{kernel}: missing commit_group"
-        );
-        assert!(
-            body.contains("v9p_cp_async_wait<1>()"),
-            "{kernel}: missing wait_group 1 (overlap)"
-        );
-        assert!(
-            body.contains("v9p_cp_async_wait<0>()"),
-            "{kernel}: missing wait_group 0 (drain)"
-        );
-        assert!(
-            body.matches("v9p_cp_async_commit()").count() >= 2,
-            "{kernel}: needs a prologue commit for stage 0 and an in-loop commit for k_tile + 1"
-        );
-
-        // Double-buffered SMEM stages.
-        let a_dims = shared_array_dims(&body, act_tile);
-        assert_eq!(
-            a_dims,
-            vec![2, 32, 72],
-            "{kernel}: `{act_tile}` must be [2 stages][32][64 + 8 pad]"
-        );
-        let a_stride_bytes = a_dims[2] * 2;
-        assert_eq!(
-            a_stride_bytes % 16,
-            0,
-            "{kernel}: A rows must stay 16-byte aligned for cp.async"
-        );
-        // ldmatrix-free A fragment read: 8 rows (group_id) x 4 words (tid_in_grp) must hit 32 banks.
-        assert_eq!(
-            distinct_banks_for_rows(a_stride_bytes, 8, 4),
-            32,
-            "{kernel}: A fragment reads must be bank-conflict free"
-        );
-
-        for &wt in weight_tiles {
-            let w_dims = shared_array_dims(&body, wt);
-            assert_eq!(
-                w_dims.len(),
-                4,
-                "{kernel}: `{wt}` must be [stage][warp][row][bytes]"
-            );
-            assert_eq!(w_dims[0], 2, "{kernel}: `{wt}` must have 2 cp.async stages");
-            assert_eq!(
-                &w_dims[1..3],
-                &[4, 16],
-                "{kernel}: `{wt}` must hold 4 warps x 16 rows"
-            );
-            let w_stride = w_dims[3];
-            assert!(
-                w_stride >= 32,
-                "{kernel}: `{wt}` row must hold 32 NVFP4 bytes (BK = 64)"
-            );
-            assert_eq!(
-                w_stride % 16,
-                0,
-                "{kernel}: `{wt}` rows must stay 16-byte aligned for cp.async"
-            );
-            // B fragment read: 8 rows (group_id) read one word each -> 8 distinct banks.
-            assert_eq!(
-                distinct_banks_for_rows(w_stride, 8, 1),
-                8,
-                "{kernel}: `{wt}` row stride {w_stride} B causes SMEM bank conflicts"
-            );
-        }
-    }
-
-    // cp.async helpers obey the v9p_ prefix rule.
     for helper in [
         "v9p_cp_async_ca_16",
         "v9p_cp_async_ca_16_evict_first",

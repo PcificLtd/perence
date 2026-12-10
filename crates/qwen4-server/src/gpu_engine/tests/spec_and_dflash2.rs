@@ -467,15 +467,12 @@ fn v10_ngram_order_tracking_and_high_confidence_extension_guard() {
 
 #[test]
 fn v10_specialized_b1_b2_kernel_selectors_with_fallback() {
-    // small_n_b2 & lmhead_topk_b2 fire for B <= 2 when kernel symbol is present, fallback otherwise.
+    // lmhead_topk_b2 fires for B <= 2 when kernel symbol is present, fallback otherwise.
     for b in [1, 2] {
-        assert!(should_use_v10_small_n_b2(b, true));
-        assert!(!should_use_v10_small_n_b2(b, false));
         assert!(should_use_v10_lmhead_topk_b2(b, true));
         assert!(!should_use_v10_lmhead_topk_b2(b, false));
     }
     for b in [0, 3, 4, 5, 6, 7, 8] {
-        assert!(!should_use_v10_small_n_b2(b, true));
         assert!(!should_use_v10_lmhead_topk_b2(b, true));
     }
 
@@ -678,26 +675,13 @@ fn wave3b_boot_json_exposes_v14_kernels() {
 
 #[test]
 fn wave3b_v14_launch_arg_counts_and_grids_match_the_cu_signatures() {
-    assert_eq!(wave3b_cu_param_count(V14_MOE_DOWN_SHARED_REDUCE), V14_MOE_DOWN_SHARED_REDUCE_ARGS);
+    assert_eq!(wave3b_cu_param_count(V14_MOE_DOWN_SHARED_GATED_REDUCE), V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS);
     assert_eq!(V14_GDN_VERIFY_NORM_GATE_ARGS, 16);
-    assert_eq!(V14_MOE_DOWN_SHARED_REDUCE_ARGS, 12);
+    assert_eq!(V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS, 13);
     assert_eq!(v14_gdn_verify_norm_gate_launch(), ((32, 16, 1), (128, 1, 1)));
     assert_eq!(v14_moe_down_shared_reduce_launch(5), ((256, 5, 1), (256, 1, 1)));
     // 32 `u32` arrival counters, zeroed once, self-reset by the kernel.
     assert_eq!(V14_GDN_HEAD_DONE_BYTES, 128);
-}
-
-#[test]
-fn wave3b_v14_gdn_and_moe_selection() {
-    // MoE: only on the staged routed path, and only when shared down was not already fused
-    // into the prelude (otherwise V14 would add router-only + gate launches).
-    assert!(select_v14_moe_down_shared(true, true, 4, true, true, false, true));
-    assert!(select_v14_moe_down_shared(true, true, 8, true, true, false, true));
-    assert!(!select_v14_moe_down_shared(true, true, 17, true, true, false, true));
-    assert!(!select_v14_moe_down_shared(true, true, 4, true, false, false, true));
-    assert!(!select_v14_moe_down_shared(true, true, 4, true, true, true, true));
-    assert!(!select_v14_moe_down_shared(true, true, 4, true, true, false, false));
-    assert!(!select_v14_moe_down_shared(false, true, 4, true, true, false, true));
 }
 
 #[test]
@@ -795,20 +779,6 @@ fn wave4b_v14_hc_fusion_is_opt_in() {
 }
 
 #[test]
-fn wave4b_small_n_k8192_b8_v14_covers_b3_to_b8_only() {
-    for b in 3..=8 {
-        assert!(should_use_v14_small_n_k8192_b8(true, 8192, b, true), "b = {b}");
-    }
-    // B = 2 keeps `small_n_b2` (2.66 us at 6 blocks/SM).
-    assert!(!should_use_v14_small_n_k8192_b8(true, 8192, 2, true));
-    assert!(!should_use_v14_small_n_k8192_b8(true, 8192, 1, true));
-    assert!(!should_use_v14_small_n_k8192_b8(true, 8192, 9, true));
-    assert!(!should_use_v14_small_n_k8192_b8(true, 2048, 4, true));
-    assert!(!should_use_v14_small_n_k8192_b8(true, 8192, 4, false));
-    assert!(!should_use_v14_small_n_k8192_b8(false, 8192, 4, true));
-}
-
-#[test]
 fn wave4b_v14_gated_moe_down_selection() {
     assert!(select_v14_moe_down_shared_gated(true, true, 1, true, true, true, true));
     assert!(select_v14_moe_down_shared_gated(true, true, 16, true, true, true, true));
@@ -822,7 +792,6 @@ fn wave4b_v14_gated_moe_down_selection() {
     assert!(!select_v14_moe_down_shared_gated(true, true, 4, true, true, true, false));
     assert_eq!(V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS, 13);
     assert_eq!(V14_MOE_DOWN_SHARED_GATED_REDUCE, "moe_nvfp4_down_shared_gated_reduce_v14_sm120");
-    assert_eq!(V14_SMALL_N_K8192_B8, "gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120");
     assert_eq!(V14_PLE_MULTI_SLOT, "fused_ple_engram_layer1_multi_slot_v14_sm120");
     assert_eq!(v14_ple_multi_slot_launch(5), ((4, 5, 1), (256, 1, 1)));
 }

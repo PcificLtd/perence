@@ -35,19 +35,13 @@ EXPECTED_ZERO_HIT_RULES: list[tuple[str, tuple[str, ...]]] = [
         "bf16_kv",
         "kv_bf16",
         "_bf16_d256",
-        "engram_ats_gather_dequant_fp8_to_f32",
         "fused_linear_attn_verify_pingpong_sm120_d128",
         "gdn_verify_deferred_replay_v34_sm120",
-        "gdn_conv1d_update_state_bf16_v34_sm120",
-        "gdn_recur_2warp_bf16io_v34_sm120",
         "full_attn_flash_d256",
-        "full_attn_flash_fp8_d256",
-        "full_attn_flash_fp8_d256_devpos",
         "full_attn_prep_mrope_kv_d256",
         "full_attn_splitkv_reduce_d256",
         "gemv_bf16_",
         "gemv_fp8_",
-        "dflash2_gemm_nvfp4",
         "dflash2_gemv_bf16",
         "dflash2_gemm_bf16",
         "dflash2_attn_sliding_bf16",
@@ -57,14 +51,8 @@ EXPECTED_ZERO_HIT_RULES: list[tuple[str, tuple[str, ...]]] = [
     )),
     ("diagnostic_trace_ring", ("trace_stamp", "calibrate_globaltimer")),
     ("no_cublas_or_unfused_fallback", (
-        "fused_gdn_in_proj_ab_bf16_tc_v34_sm120",
-        "fused_qkv_3way_w4a4_tc_v34_sm120",
-        "fused_gdn_in_proj_4way_conv_sm120",
-        "fused_qkv_proj_3way_sm120",
         "hc_combine_4x2048",
-        "hc_inject_splitk32_bf16",
         "moe_init_shared_out",
-        "quantize_f32_to_nvfp4_block16_swizzled",
     )),
     ("legacy_or_small_b_or_w4a16_fallback", (
         "_v7_",
@@ -172,18 +160,32 @@ GB10_VERIFIED_HARDWARE: dict[str, Any] = {
 # Kernels whose dispatch is gated off on GB10: zero hits are expected there and stay unexpected
 # zero-hits on every other hardware profile.
 GB10_EXPECTED_ZERO_HIT_RULES: list[tuple[str, tuple[str, ...]]] = [
-    # `should_use_gdn_chunk32_v36` and `should_use_small_n_w4a4_v36` both require
-    # `sm_count >= 120` and a discrete device, so a 48-SM UMA GB10 never dispatches these.
+    # `should_use_gdn_chunk32_v36`, `should_use_small_n_w4a4_v36`, and the wide-SM m16 MoE TMA
+    # path require `sm_count >= 120` and a discrete device, so a 48-SM UMA GB10 never dispatches
+    # these.
     ("gb10_wide_sm_only_dispatch", (
         "gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120",
         "gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120",
         "nvfp4_w4a4_small_n_v36_sm120",
+        "moe_w4a4_group_and_plan_m16_v34_sm120",
+        "moe_w4a4_tma_down_reduce_m16_v34_sm120",
+        "moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120",
     )),
-    # `should_use_vram_resident_ple` returns false on unified memory, and the GPU-direct ATS
-    # fallback is opt-in (`QWEN4_GPU_ATS_ENGRAM`, default off because ATS walks stall GB10), so
-    # GB10 keeps the host-RAM PLE gather path.
-    ("gb10_uma_ple_host_gather", ("engram_gather_dequant_dual_f32_fp16_v35_sm120",)),
+    # `should_use_vram_resident_ple` returns false on unified memory, and zero-sync verify packing
+    # (`pack_dflash2_verify_ctrl_v36_sm120`) requires VRAM-resident PLE, so GB10 keeps the host-RAM
+    # PLE gather path.
+    ("gb10_uma_ple_host_gather", (
+        "engram_gather_dequant_dual_f32_fp16_v35_sm120",
+        "pack_dflash2_verify_ctrl_v36_sm120",
+    )),
 ]
+
+# Kernels that only execute when VRAM-resident PLE is enabled (e.g. 96 GiB Pro 6000) and are
+# expected zero-hit when host-RAM PLE (`dequant_fp8_engram_to_f32`) is active (e.g. 32 GiB RTX 5090).
+VRAM_PLE_ONLY_KERNELS: tuple[str, ...] = (
+    "engram_gather_dequant_dual_f32_fp16_v35_sm120",
+    "pack_dflash2_verify_ctrl_v36_sm120",
+)
 
 
 class HardwareProfileError(RuntimeError):
@@ -249,12 +251,17 @@ def classify_zero_hit_kernels(
     expected: dict[str, list[str]] = {}
     unexpected: list[str] = []
     rules = EXPECTED_ZERO_HIT_RULES + (GB10_EXPECTED_ZERO_HIT_RULES if gb10 else [])
-    must_hit = set(RTX5090_MUST_HIT_KERNELS)
+    gb10_allowlisted = {
+        nd for _, needles in GB10_EXPECTED_ZERO_HIT_RULES for nd in needles
+    } if gb10 else set()
+    must_hit = set(RTX5090_MUST_HIT_KERNELS) - gb10_allowlisted
     vram_ple_active = any(
-        str(entry.get("name", "")) in (
-            "engram_gather_dequant_dual_f32_fp16_v35_sm120",
-            "engram_ats_gather_dequant_fp8_to_f32",
-        )
+        str(entry.get("name", "")) == "engram_gather_dequant_dual_f32_fp16_v35_sm120"
+        and int(entry.get("launches", 0)) > 0
+        for entry in kernels
+    )
+    host_ple_active = (not vram_ple_active) and any(
+        str(entry.get("name", "")) == "dequant_fp8_engram_to_f32"
         and int(entry.get("launches", 0)) > 0
         for entry in kernels
     )
@@ -264,6 +271,9 @@ def classify_zero_hit_kernels(
         name = str(entry["name"])
         if name == "dequant_fp8_engram_to_f32" and vram_ple_active:
             expected.setdefault("vram_ple_replaces_host_engram", []).append(name)
+            continue
+        if host_ple_active and name in VRAM_PLE_ONLY_KERNELS:
+            expected.setdefault("host_ple_replaces_vram_ple", []).append(name)
             continue
         if name in must_hit:
             unexpected.append(name)

@@ -19,16 +19,8 @@ use std::path::PathBuf;
 
 const CUH: &str = "qwen4_sm120_v31.cuh";
 
-const EXPECTED_V31_ABI: [(&str, usize, &str); 9] = [
+const EXPECTED_V31_ABI: [(&str, usize, &str); 1] = [
     ("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120", 13, "128,2"),
-    ("apply_vocab_bitmask_f32_v31_sm120", 5, "256,4"),
-    ("moe_plan_tiles_m64_v31_sm120", 2, "256,1"),
-    ("moe_nvfp4_w4a4_gate_up_swiglu_m64_v31_sm120", 14, "256,2"),
-    ("moe_nvfp4_w4a4_down_m64_v31_sm120", 12, "256,2"),
-    ("nvfp4_gemv_batched_b16_v31_sm120", 8, "128,4"),
-    ("dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120", 14, "128,4"),
-    ("moe_nvfp4_gate_up_swiglu_w4a16_v31_sm120", 11, "128,6"),
-    ("moe_nvfp4_down_w4a16_v31_sm120", 9, "128,8"),
 ];
 
 fn kernel_source(filename: &str) -> String {
@@ -162,14 +154,6 @@ fn v31_abi_names_arg_counts_launch_bounds_and_include_order() {
             );
         }
     }
-
-    // Verify frozen 13-arg v25 DFlash2 attention remains untouched in pro6000_dflash2.cuh.
-    let df_kernels = parse_kernels(&kernel_source("qwen4_sm120_pro6000_dflash2.cuh"));
-    let v25 = df_kernels
-        .iter()
-        .find(|k| k.name == "dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120")
-        .expect("v25 dflash2 attention");
-    assert_eq!(v25.params.len(), 13);
 }
 
 #[test]

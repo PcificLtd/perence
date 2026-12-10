@@ -349,9 +349,6 @@ mod cuda_part {
     
     
     use super::super::moe_and_layers::*;
-    
-    use std::ffi::c_void;
-    
     use std::path::Path;
     
     
@@ -526,10 +523,8 @@ mod cuda_part {
                 splitk_lo_hist: self.splitk_lo_hist.device_ptr(),
                 splitk_meta: self.splitk_meta.device_ptr(),
                 splitk_eq_buf: self.splitk_eq_buf.device_ptr(),
-                score_grid: self.score_grid,
                 score_scratch_rows: self.score_scratch_rows,
                 sm_count: self.sm_count,
-                bf16_cache: self.bf16_cache,
                 fp8_cache: self.fp8_cache,
                 sparse,
             }
@@ -735,11 +730,8 @@ mod cuda_part {
         pub(in crate::gpu_engine) splitk_lo_hist: u64,
         pub(in crate::gpu_engine) splitk_meta: u64,
         pub(in crate::gpu_engine) splitk_eq_buf: u64,
-        pub(in crate::gpu_engine) score_grid: u32,
         pub(in crate::gpu_engine) score_scratch_rows: u32,
         pub(in crate::gpu_engine) sm_count: usize,
-        /// `raw_k` and `idx_q` are stored in 2-byte BF16.
-        pub(in crate::gpu_engine) bf16_cache: bool,
         /// `pooled_k` is stored in 1-byte FP8 E4M3 with per-block F32 scales (`pooled_k_scales`).
         pub(in crate::gpu_engine) fp8_cache: bool,
         /// Run the block selection and the sparse attention (`start_pos + b > 2048`).
@@ -781,72 +773,29 @@ mod cuda_part {
         let mut max_tokens = qsa.max_tokens;
         let mut eps = 1e-6f32;
         let mut b_arg = b;
-        if qsa.fp8_cache {
-            let Some(prep_fp8) = ctx.k.qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120.as_ref() else {
-                bail!("FP8 QSA cache requires qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120");
-            };
-            let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
-            let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
-            let mut p_pool_sc = qsa.pooled_k_scales;
-            // SAFETY: Arguments match `qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120` (14 args).
-            unsafe {
-                let mut args = kernel_args![
-                    p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool,
-                    p_pool_sc, max_tokens, eps, b_arg
-                ];
-                launch_pdl_if_supported(
-                    prep_fp8,
-                    (b as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    ctx.stream,
-                    ctx.use_pdl,
-                    &mut args,
-                )?;
-            }
-        } else if qsa.bf16_cache {
-            let Some(prep_bf16) = ctx.k.qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120.as_ref() else {
-                bail!("BF16 QSA cache requires qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120");
-            };
-            let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
-            let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
-            // SAFETY: Arguments match `qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120` (13 args).
-            unsafe {
-                let mut args = kernel_args![
-                    p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool, max_tokens,
-                    eps, b_arg
-                ];
-                launch_pdl_if_supported(
-                    prep_bf16,
-                    (b as u32, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    ctx.stream,
-                    ctx.use_pdl,
-                    &mut args,
-                )?;
-            }
-        } else if ctx.k.v34[V34_QSA_PREP_POOL_MROPE3D].is_some() {
-            let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
-            let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
-            launch_v34(
-                ctx.k,
-                V34_QSA_PREP_POOL_MROPE3D,
-                ((b as u32, 1, 1), (128, 1, 1)),
+        if !qsa.fp8_cache {
+            bail!("QSA indexer requires FP8 cache (qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120)");
+        }
+        let Some(prep_fp8) = ctx.k.qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120.as_ref() else {
+            bail!("FP8 QSA cache requires qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120");
+        };
+        let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
+        let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
+        let mut p_pool_sc = qsa.pooled_k_scales;
+        // SAFETY: Arguments match `qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120` (14 args).
+        unsafe {
+            let mut args = kernel_args![
+                p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool,
+                p_pool_sc, max_tokens, eps, b_arg
+            ];
+            launch_pdl_if_supported(
+                prep_fp8,
+                (b as u32, 1, 1),
+                (128, 1, 1),
+                0,
                 ctx.stream,
                 ctx.use_pdl,
-                &mut kernel_args![
-                    p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool, max_tokens, eps, b_arg
-                ],
-            )?;
-        } else {
-            launch_v26(
-                ctx.k,
-                V26_QSA_PREP_POOL,
-                ((b as u32, 1, 1), (128, 1, 1)),
-                ctx.stream,
-                ctx.use_pdl,
-                &mut kernel_args![p_qk, p_qn, p_kn, p_pos, p_slot, p_idx_q, p_raw, p_pool, max_tokens, eps, b_arg],
+                &mut args,
             )?;
         }
         if !qsa.sparse {
@@ -856,221 +805,39 @@ mod cuda_part {
         let mut p_sel = qsa.selected;
         let mut p_nsel = qsa.num_selected;
         let mut max_blocks = (qsa.max_tokens + QSA_BLOCK_TOKENS as i32 - 1) / QSA_BLOCK_TOKENS as i32;
-        if qsa.fp8_cache {
-            let mut p_pool_sc = qsa.pooled_k_scales;
-            let max_pos = (start_pos + b - 1).max(0) as usize;
-            if should_use_qsa_bm32_1pass_v36(
-                ctx.use_sm120,
+        let mut p_pool_sc = qsa.pooled_k_scales;
+        let max_pos = (start_pos + b - 1).max(0) as usize;
+        if should_use_qsa_bm32_1pass_v36(
+            ctx.use_sm120,
+            qsa.sm_count,
+            b as usize,
+            max_pos,
+            ctx.k
+                .qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120
+                .is_some(),
+        ) {
+            let bm32_fn = ctx
+                .k
+                .qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120
+                .as_ref()
+                .expect("checked above");
+            let (bm32_grid, stride) = qsa_bm32_grid_and_stride(
                 qsa.sm_count,
                 b as usize,
                 max_pos,
-                ctx.k
-                    .qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120
-                    .is_some(),
-            ) {
-                let bm32_fn = ctx
-                    .k
-                    .qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120
-                    .as_ref()
-                    .expect("checked above");
-                let (bm32_grid, stride) = qsa_bm32_grid_and_stride(
-                    qsa.sm_count,
-                    b as usize,
-                    max_pos,
-                    max_blocks as usize,
-                    qsa.score_scratch_rows as usize,
-                );
-                let mut score_stride = stride as i32;
-                // SAFETY: Arguments match `qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120` (11 args).
-                unsafe {
-                    let mut args = kernel_args![
-                        p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
-                        max_blocks, score_stride, b_arg
-                    ];
-                    launch_pdl_if_supported(
-                        bm32_fn,
-                        (bm32_grid as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut args,
-                    )?;
-                }
-                return Ok(());
-            }
-            if should_use_v34_qsa_score_topk_tc(
-                ctx.use_sm120,
-                b,
-                ctx.k.qsa_indexer_score_topk_tc_fp8_v35_sm120.is_some(),
-            ) {
-                let tc_fp8 = ctx
-                    .k
-                    .qsa_indexer_score_topk_tc_fp8_v35_sm120
-                    .as_ref()
-                    .expect("checked above");
-                let (tc_grid, stride) = qsa_tc_score_grid_and_stride(
-                    qsa.sm_count,
-                    b as usize,
-                    max_pos,
-                    max_blocks as usize,
-                    qsa.score_scratch_rows as usize,
-                );
-                let mut score_stride = stride as i32;
-                // SAFETY: Arguments match `qsa_indexer_score_topk_tc_fp8_v35_sm120` (11 args).
-                unsafe {
-                    let mut args = kernel_args![
-                        p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
-                        max_blocks, score_stride, b_arg
-                    ];
-                    launch_pdl_if_supported(
-                        tc_fp8,
-                        (tc_grid as u32, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut args,
-                    )?;
-                }
-                return Ok(());
-            }
-            if b <= MAX_DECODE_BATCH as i32 && p_slot == 0 {
-                dispatch_qsa_decode_splitk_fp8(ctx, qsa, p_pos, b)?;
-                return Ok(());
-            }
-            bail!("FP8 QSA cache requires V35 FP8 TC prefill or Split-K decode kernels");
-        }
-        if qsa.bf16_cache {
-            if should_use_v34_qsa_score_topk_tc(
-                ctx.use_sm120,
-                b,
-                ctx.k.qsa_indexer_score_topk_tc_bf16_v34_sm120.is_some(),
-            ) {
-                let tc_bf16 = ctx
-                    .k
-                    .qsa_indexer_score_topk_tc_bf16_v34_sm120
-                    .as_ref()
-                    .expect("checked by should_use_v34_qsa_score_topk_tc");
-                let max_pos = (start_pos + b - 1).max(0) as usize;
-                let (tc_grid, stride) = qsa_tc_score_grid_and_stride(
-                    qsa.sm_count,
-                    b as usize,
-                    max_pos,
-                    max_blocks as usize,
-                    qsa.score_scratch_rows as usize,
-                );
-                let mut score_stride = stride as i32;
-                // SAFETY: Arguments match `qsa_indexer_score_topk_tc_bf16_v34_sm120` (10 args).
-                unsafe {
-                    let mut args = kernel_args![
-                        p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks,
-                        score_stride, b_arg
-                    ];
-                    launch_pdl_if_supported(
-                        tc_bf16,
-                        (tc_grid as u32, 1, 1),
-                        (128, 1, 1),
-                        0,
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut args,
-                    )?;
-                }
-                return Ok(());
-            }
-            if b <= MAX_DECODE_BATCH as i32
-                && p_slot == 0
-                && let (Some(splitk_score_fn), Some(topk_fn)) = (
-                    ctx.k.qsa_decode_score_splitk_v35_sm120.as_ref(),
-                    ctx.k.qsa_decode_topk_from_keys_v35_sm120.as_ref(),
-                )
-            {
-                let mut local_win_blocks = QSA_DECODE_LOCAL_WINDOW_BLOCKS;
-                let max_pos = (start_pos + b - 1).max(0) as usize;
-                let nb_max = (max_pos + 1).div_ceil(QSA_BLOCK_TOKENS).clamp(1, max_blocks as usize);
-                let split_grid = nb_max
-                    .div_ceil(64)
-                    .clamp(1, qsa.sm_count.saturating_mul(2).max(1)) as u32;
-                // SAFETY: Arguments match `qsa_decode_score_splitk_v35_sm120` (7 args) and
-                // `qsa_decode_topk_from_keys_v35_sm120` (6 args).
-                unsafe {
-                    let mut score_args = kernel_args![
-                        p_idx_q,
-                        p_pool,
-                        p_pos,
-                        p_score,
-                        max_blocks,
-                        local_win_blocks,
-                        b_arg
-                    ];
-                    launch_pdl_if_supported(
-                        splitk_score_fn,
-                        (split_grid, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut score_args,
-                    )?;
-                    let mut topk_args =
-                        kernel_args![p_pos, p_score, p_sel, p_nsel, max_blocks, b_arg];
-                    launch_pdl_if_supported(
-                        topk_fn,
-                        (b as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut topk_args,
-                    )?;
-                }
-                return Ok(());
-            }
-            if b <= MAX_DECODE_BATCH as i32
-                && let Some(dec_local_fn) =
-                    ctx.k.qsa_indexer_score_topk_decode_local_v35_sm120.as_ref()
-            {
-                let mut local_win_blocks = QSA_DECODE_LOCAL_WINDOW_BLOCKS;
-                let grid = (b as u32).min(qsa.score_grid);
-                // SAFETY: Arguments match `qsa_indexer_score_topk_decode_local_v35_sm120` (10 args).
-                unsafe {
-                    let mut args = kernel_args![
-                        p_idx_q,
-                        p_pool,
-                        p_pos,
-                        p_slot,
-                        p_score,
-                        p_sel,
-                        p_nsel,
-                        max_blocks,
-                        local_win_blocks,
-                        b_arg
-                    ];
-                    launch_pdl_if_supported(
-                        dec_local_fn,
-                        (grid, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        ctx.stream,
-                        ctx.use_pdl,
-                        &mut args,
-                    )?;
-                }
-                return Ok(());
-            }
-            let Some(score_bf16) = ctx.k.qsa_indexer_score_topk_bf16_v34_sm120.as_ref() else {
-                bail!("BF16 QSA cache (b < 16) requires qsa_indexer_score_topk_bf16_v34_sm120");
-            };
-            let grid = (b as u32).min(qsa.score_grid);
-            // SAFETY: Arguments match `qsa_indexer_score_topk_bf16_v34_sm120` (9 args).
+                max_blocks as usize,
+                qsa.score_scratch_rows as usize,
+            );
+            let mut score_stride = stride as i32;
+            // SAFETY: Arguments match `qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120` (11 args).
             unsafe {
                 let mut args = kernel_args![
-                    p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks, b_arg
+                    p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
+                    max_blocks, score_stride, b_arg
                 ];
                 launch_pdl_if_supported(
-                    score_bf16,
-                    (grid, 1, 1),
+                    bm32_fn,
+                    (bm32_grid as u32, 1, 1),
                     (256, 1, 1),
                     0,
                     ctx.stream,
@@ -1083,9 +850,13 @@ mod cuda_part {
         if should_use_v34_qsa_score_topk_tc(
             ctx.use_sm120,
             b,
-            ctx.k.qsa_indexer_score_topk_tc_v34_sm120.is_some(),
+            ctx.k.qsa_indexer_score_topk_tc_fp8_v35_sm120.is_some(),
         ) {
-            let max_pos = (start_pos + b - 1).max(0) as usize;
+            let tc_fp8 = ctx
+                .k
+                .qsa_indexer_score_topk_tc_fp8_v35_sm120
+                .as_ref()
+                .expect("checked above");
             let (tc_grid, stride) = qsa_tc_score_grid_and_stride(
                 qsa.sm_count,
                 b as usize,
@@ -1094,18 +865,14 @@ mod cuda_part {
                 qsa.score_scratch_rows as usize,
             );
             let mut score_stride = stride as i32;
-            let tc_fn = ctx
-                .k
-                .qsa_indexer_score_topk_tc_v34_sm120
-                .as_ref()
-                .expect("checked by should_use_v34_qsa_score_topk_tc");
-            // SAFETY: Arguments match `qsa_indexer_score_topk_tc_v34_sm120` (10 args).
+            // SAFETY: Arguments match `qsa_indexer_score_topk_tc_fp8_v35_sm120` (11 args).
             unsafe {
                 let mut args = kernel_args![
-                    p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks, score_stride, b_arg
+                    p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
+                    max_blocks, score_stride, b_arg
                 ];
                 launch_pdl_if_supported(
-                    tc_fn,
+                    tc_fp8,
                     (tc_grid as u32, 1, 1),
                     (128, 1, 1),
                     0,
@@ -1116,15 +883,11 @@ mod cuda_part {
             }
             return Ok(());
         }
-        let grid = (b as u32).min(qsa.score_grid);
-        launch_v26(
-            ctx.k,
-            V26_QSA_SCORE_TOPK,
-            ((grid, 1, 1), (256, 1, 1)),
-            ctx.stream,
-            ctx.use_pdl,
-            &mut kernel_args![p_idx_q, p_pool, p_pos, p_slot, p_score, p_sel, p_nsel, max_blocks, b_arg],
-        )
+        if b <= MAX_DECODE_BATCH as i32 && p_slot == 0 {
+            dispatch_qsa_decode_splitk_fp8(ctx, qsa, p_pos, b)?;
+            return Ok(());
+        }
+        bail!("FP8 QSA cache requires V35 FP8 TC prefill or Split-K decode kernels")
     }
 
     /// Fixed-grid 188-SM Native Blackwell FP8 Tensor Core (`mma_m16n8k32_e4m3_f32_v34`) Split-K
@@ -1301,36 +1064,7 @@ mod cuda_part {
                 }
                 return Ok(Some((dst_ptr, compact_bytes, valid_blocks * QSA_BLOCK_TOKENS)));
             }
-            let Some(pack_fn) = self.kernels.qsa_pooled_k_f32_to_bf16_sm120.as_ref() else {
-                return Ok(None);
-            };
-            let total_elems = (valid_blocks * QSA_HEAD_DIM) as u32;
-            let grid_x = total_elems.div_ceil(256).clamp(1, 1024);
-            let mut n_layers = 1i32;
-            let mut src_stride_blocks = (qsa.max_tokens / QSA_BLOCK_TOKENS) as i32;
-            let mut v_blocks = valid_blocks as i32;
-            for l in 0..num_layers {
-                let mut p_src = qsa.pooled_k[l].device_ptr();
-                let mut p_dst = dst_ptr + (l * row_bytes) as u64;
-                // SAFETY: Kernel arguments match `qsa_pooled_k_f32_to_bf16_sm120` (5 args).
-                unsafe {
-                    let mut args: [*mut c_void; 5] = [
-                        (&mut p_src as *mut u64).cast(),
-                        (&mut p_dst as *mut u64).cast(),
-                        (&mut n_layers as *mut i32).cast(),
-                        (&mut src_stride_blocks as *mut i32).cast(),
-                        (&mut v_blocks as *mut i32).cast(),
-                    ];
-                    pack_fn.launch(
-                        (grid_x, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        self.backend.raw_stream(),
-                        &mut args,
-                    )?;
-                }
-            }
-            Ok(Some((dst_ptr, compact_bytes, valid_blocks * QSA_BLOCK_TOKENS)))
+            Ok(None)
         }
 
         /// Unpacks compact BF16 QSA pooled keys from `src_bf16_dev` back into `self.wave3c.qsa.pooled_k`
@@ -1363,37 +1097,7 @@ mod cuda_part {
                 qsa.valid_len = valid_blocks * QSA_BLOCK_TOKENS;
                 return Ok(true);
             }
-            let Some(unpack_fn) = self.kernels.qsa_pooled_k_bf16_to_f32_sm120.as_ref() else {
-                return Ok(false);
-            };
-            let total_elems = (valid_blocks * QSA_HEAD_DIM) as u32;
-            let grid_x = total_elems.div_ceil(256).clamp(1, 1024);
-            let mut n_layers = 1i32;
-            let mut dst_stride_blocks = (qsa.max_tokens / QSA_BLOCK_TOKENS) as i32;
-            let mut v_blocks = valid_blocks as i32;
-            for l in 0..num_layers {
-                let mut p_src = src_bf16_dev + (l * row_bytes) as u64;
-                let mut p_dst = qsa.pooled_k[l].device_ptr();
-                // SAFETY: Kernel arguments match `qsa_pooled_k_bf16_to_f32_sm120` (5 args).
-                unsafe {
-                    let mut args: [*mut c_void; 5] = [
-                        (&mut p_src as *mut u64).cast(),
-                        (&mut p_dst as *mut u64).cast(),
-                        (&mut n_layers as *mut i32).cast(),
-                        (&mut dst_stride_blocks as *mut i32).cast(),
-                        (&mut v_blocks as *mut i32).cast(),
-                    ];
-                    unpack_fn.launch(
-                        (grid_x, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        self.backend.raw_stream(),
-                        &mut args,
-                    )?;
-                }
-            }
-            qsa.valid_len = valid_blocks * QSA_BLOCK_TOKENS;
-            Ok(true)
+            Ok(false)
         }
     }
 }

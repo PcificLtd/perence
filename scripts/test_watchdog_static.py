@@ -168,11 +168,54 @@ class WatchdogStaticTests(unittest.TestCase):
                 f"tests/ subdir should be excluded from prod scan: {res.errors}",
             )
 
+    def test_nested_sm120_domain_headers_are_scanned_recursively(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "crates/qwen4-kernels/kernels/sm120").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-server/src").mkdir(parents=True, exist_ok=True)
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-kernels/kernels/qwen4_sm120.cu").write_text(
+                '#include "sm120/moe.cuh"\n', encoding="utf-8"
+            )
+            (root / "crates/qwen4-kernels/kernels/sm120/moe.cuh").write_text(
+                'extern "C" __global__ void nested_live_kernel(int n) {}\n'
+                'extern "C" __global__ void nested_dead_kernel(int n) {}\n',
+                encoding="utf-8",
+            )
+            (root / "crates/qwen4-server/src/gpu_engine.rs").write_text(
+                'fn load() { let _ = opt("nested_live_kernel"); }\n', encoding="utf-8"
+            )
+            al = root / "scripts/watchdog_allowlist.toml"
+            al.write_text("[dead_kernel_allowlist]\n", encoding="utf-8")
+            res = watchdog_static.audit_repo(root, al)
+            self.assertEqual(res.total_kernels, 2)
+            self.assertEqual(res.referenced_kernels, 1)
+            self.assertTrue(
+                any("DEAD KERNEL" in e and "nested_dead_kernel" in e for e in res.errors),
+                f"Expected DEAD KERNEL error for nested header kernel, got: {res.errors}",
+            )
+
     def test_real_repo_passes_cleanly(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         res = watchdog_static.audit_repo(repo_root, repo_root / "scripts/watchdog_allowlist.toml")
         self.assertEqual(res.errors, [], f"Repo watchdog failed: {res.errors}")
-        self.assertGreaterEqual(res.total_kernels, 340)
+        self.assertGreaterEqual(res.total_kernels, 200)
+        self.assertLessEqual(res.total_kernels, 225)
+        self.assertEqual(res.allowlisted_kernels, [])
+        cuda_syms = watchdog_static.collect_cuda_kernels(repo_root)
+        for dead in (
+            "moe_down_w4a4_m16_v30_sm120",
+            "moe_nvfp4_down_w4a16_v28_sm120",
+            "moe_nvfp4_w4a4_down_m64_v31_sm120",
+            "gemv_nvfp4_b8_bf16x2",
+            "lmhead_nvfp4_w4a4_topk32_v27_sm120",
+            "dflash2_gemv_bf16_b8_v15_sm120",
+            "fused_top8_and_shared_down_v17_sm120",
+            "engram_ats_gather_dequant_fp8_to_f32",
+            "qsa_indexer_prep_pool_v26_sm120",
+            "vit_layernorm_f32",
+        ):
+            self.assertNotIn(dead, cuda_syms, f"Pruned dead kernel `{dead}` must not remain in CUDA sources")
 
 
 if __name__ == "__main__":

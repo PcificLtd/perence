@@ -102,50 +102,6 @@ extern "C" __global__ void ssm_conv_copy_all_layers_sm120(
     }
 }
 
-extern "C" __global__ void qsa_pooled_k_f32_to_bf16_sm120(
-    const float* __restrict__ src_f32,
-    uint16_t* __restrict__ dst_bf16,
-    int num_layers,
-    int src_layer_stride_blocks,
-    int valid_blocks
-) {
-    const int layer = (int)blockIdx.y;
-    if (layer >= num_layers) return;
-
-    const uint64_t total_elems = (uint64_t)valid_blocks * 128ull;
-    const float* src_layer = src_f32 + (uint64_t)layer * (uint64_t)src_layer_stride_blocks * 128ull;
-    uint16_t* dst_layer = dst_bf16 + (uint64_t)layer * total_elems;
-
-    const uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    const uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
-    for (uint64_t i = idx; i < total_elems; i += stride) {
-        __nv_bfloat16 bf = __float2bfloat16_rn(src_layer[i]);
-        dst_layer[i] = *reinterpret_cast<const uint16_t*>(&bf);
-    }
-}
-
-extern "C" __global__ void qsa_pooled_k_bf16_to_f32_sm120(
-    const uint16_t* __restrict__ src_bf16,
-    float* __restrict__ dst_f32,
-    int num_layers,
-    int dst_layer_stride_blocks,
-    int valid_blocks
-) {
-    const int layer = (int)blockIdx.y;
-    if (layer >= num_layers) return;
-
-    const uint64_t total_elems = (uint64_t)valid_blocks * 128ull;
-    const uint16_t* src_layer = src_bf16 + (uint64_t)layer * total_elems;
-    float* dst_layer = dst_f32 + (uint64_t)layer * (uint64_t)dst_layer_stride_blocks * 128ull;
-
-    const uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    const uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
-    for (uint64_t i = idx; i < total_elems; i += stride) {
-        uint16_t bits = src_layer[i];
-        __nv_bfloat16 bf = *reinterpret_cast<const __nv_bfloat16*>(&bits);
-        dst_layer[i] = __bfloat162float(bf);
-    }
-}
 
 extern "C" __global__ void copy_mapped_slices_sm120(
     const uint8_t* __restrict__ mapped_base,

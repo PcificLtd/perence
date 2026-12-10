@@ -144,9 +144,9 @@ fn pro6000_levers_cuh_defines_all_three_kernels_and_is_included_in_sm120() {
     );
     let cuh = include_str!("../kernels/qwen4_sm120_pro6000_levers.cuh");
     for sym in [
-        "void qsa_indexer_score_topk_decode_local_v35_sm120(",
-        "void qsa_decode_score_splitk_v35_sm120(",
-        "void qsa_decode_topk_from_keys_v35_sm120(",
+        "void qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120(",
+        "void qsa_decode_score_splitk_tc_fp8_v35_sm120(",
+        "void qsa_decode_topk_select_sort_v36_sm120(",
         "void engram_gather_dequant_dual_f32_fp16_v35_sm120(",
         "void vit_resize_norm_patchify_rgb_v35_sm120(",
     ] {
@@ -156,24 +156,6 @@ fn pro6000_levers_cuh_defines_all_three_kernels_and_is_included_in_sm120() {
     assert!(cuh.matches("pdl_wait_primary();").count() >= 5);
     assert!(cuh.matches("pdl_launch_dependents();").count() >= 5);
 
-    // Guard against Rust<->CUDA argument-order drift on the v35 Pro 6000 kernels.
-    let gpu_engine_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../qwen4-server/src/gpu_engine");
-    let mut rs_files: Vec<_> = std::fs::read_dir(&gpu_engine_dir)
-        .expect("read gpu_engine dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
-        .collect();
-    rs_files.sort();
-    let gpu_engine_src: String = rs_files
-        .iter()
-        .map(|p| std::fs::read_to_string(p).expect("read gpu_engine submodule"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        gpu_engine_src.contains("max_blocks,\n                        local_win_blocks,\n                        b_arg"),
-        "qsa_indexer_score_topk_decode_local_v35_sm120 callsite must pass (max_blocks, local_win_blocks, b_arg)"
-    );
     let vit_src = include_str!("../../qwen4-server/src/qwen4_vision.rs");
     assert!(
         vit_src.contains("(&mut p_src as *mut u64).cast(),\n                    (&mut p_out as *mut u64).cast(),\n                    (&mut sh as *mut i32).cast(),"),

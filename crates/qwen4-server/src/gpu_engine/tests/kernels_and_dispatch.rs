@@ -164,13 +164,6 @@ fn decode_graph_mode_selects_single_fp8_graph_for_b1_to_b8_and_bf16_fallback() {
 
 #[test]
 fn sm120_splitk_pdl_and_cublaslt_act_scale_guard_tuning() {
-    // Small N (<= 64, e.g. in_proj_a / in_proj_b with N=32, K=2048) raises split_k to 4.
-    assert_eq!(sm120_gemv_split_k(32, 2048), 4);
-    assert_eq!(sm120_gemv_split_k(64, 1024), 4);
-    assert_eq!(sm120_gemv_split_k(256, 2048), 2);
-    assert_eq!(sm120_gemv_split_k(256, 4096), 4);
-    assert_eq!(sm120_gemv_split_k(256, 8192), 4);
-
     // PDL is enabled exclusively on sm_120a (RTX 5090); GB10 sm_121a regressed -7.7% at C=1.
     assert!(should_enable_pdl(&HardwareProfile::rtx_5090()));
     assert!(!should_enable_pdl(&HardwareProfile::gb10_spark()));
@@ -254,15 +247,6 @@ fn hc_and_shared_fusion_selectors() {
         true, 1, true, 256, 8192, false
     ));
 
-    // Fused HC up + mix NVFP4 batched sm_120a B=1..=4
-    for b in 1..=4 {
-        assert!(can_use_fused_hc_up_mix_nvfp4_batched_sm120(true, b, true));
-        assert!(!can_use_fused_hc_up_mix_nvfp4_batched_sm120(false, b, true));
-        assert!(!can_use_fused_hc_up_mix_nvfp4_batched_sm120(true, b, false));
-    }
-    assert!(!can_use_fused_hc_up_mix_nvfp4_batched_sm120(true, 0, true));
-    assert!(!can_use_fused_hc_up_mix_nvfp4_batched_sm120(true, 5, true));
-
     // Fused HC inject + combine (BF16 and FP8) B=1..=4 on sm_120a
     for b in 1..=4 {
         assert_eq!(
@@ -294,46 +278,6 @@ fn hc_and_shared_fusion_selectors() {
         select_hc_inject_combine_path(true, 1, false, true, true, false),
         HcInjectCombinePath::Legacy
     );
-
-    // MoE active expert grid.y bound: (b * 8).min(NUM_EXPERTS)
-    assert_eq!(moe_max_active_experts(1), 8);
-    assert_eq!(moe_max_active_experts(2), 16);
-    assert_eq!(moe_max_active_experts(3), 24);
-    assert_eq!(moe_max_active_experts(4), 32);
-    assert_eq!(moe_max_active_experts(32), 256);
-    assert_eq!(moe_max_active_experts(64), 256);
-
-    // Fast warp+block MoE router on sm_120a for any B > 0
-    assert!(can_use_fast_moe_router(true, 1, true));
-    assert!(can_use_fast_moe_router(true, 4, true));
-    assert!(!can_use_fast_moe_router(false, 1, true));
-    assert!(!can_use_fast_moe_router(true, 1, false));
-    assert!(!can_use_fast_moe_router(true, 0, true));
-
-    // Fused shared down + gate NVFP4 B=1..=4 (requires sm_120a down_reduce that handles nullptr gate!)
-    for b in 1..=4 {
-        assert!(can_use_fused_shared_down_gated_nvfp4_b1(
-            true, b, true, true, true, true
-        ));
-        assert!(!can_use_fused_shared_down_gated_nvfp4_b1(
-            true, b, true, true, true, false
-        ));
-    }
-    assert!(!can_use_fused_shared_down_gated_nvfp4_b1(
-        true, 0, true, true, true, true
-    ));
-    assert!(!can_use_fused_shared_down_gated_nvfp4_b1(
-        true, 5, true, true, true, true
-    ));
-    assert!(!can_use_fused_shared_down_gated_nvfp4_b1(
-        false, 1, true, true, true, true
-    ));
-    assert!(!can_use_fused_shared_down_gated_nvfp4_b1(
-        true, 1, false, true, true, true
-    ));
-    assert!(!can_use_fused_shared_down_gated_nvfp4_b1(
-        true, 1, true, false, true, true
-    ));
 }
 
 #[test]
@@ -742,15 +686,7 @@ fn v8_cublaslt_nvfp4_bypass_for_shared_down_and_all_11_canonical_buckets() {
 
 #[test]
 fn v11_kernel_selectors_and_env_config_parsers() {
-    // 1. V12 small_n_b4 covers ALL B = 3..=8 (eliminating 32 KiB SMEM cliff on B=5..=8),
-    //    while lmhead_topk_b4 remains strictly B = 3..=4.
-    for b in 3..=8 {
-        assert!(should_use_v11_small_n_b4(b, true));
-        assert!(!should_use_v11_small_n_b4(b, false));
-    }
-    for b in [0, 1, 2, 9] {
-        assert!(!should_use_v11_small_n_b4(b, true));
-    }
+    // 1. lmhead_topk_b4 covers B = 3..=4.
     for b in [3, 4] {
         assert!(should_use_v11_lmhead_topk_b4(b, true));
         assert!(!should_use_v11_lmhead_topk_b4(b, false));
@@ -887,28 +823,6 @@ fn wave2a_v13_moe_path_defaults_expert_major_from_b4_with_env_override() {
     assert_eq!(select_v13_moe_path(true, 17, true, true, None), Legacy);
     assert_eq!(select_v13_moe_path(true, 0, true, true, None), Legacy);
     assert_eq!(select_v13_moe_path(false, 4, true, true, None), Legacy);
-}
-
-#[test]
-fn shared_down_gate_matches_kernel_row_cap() {
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_prefill.cu");
-    let start = src
-        .find("void nvfp4_gemm_per_tok_scale_prefill_v13_sm120(")
-        .expect("V13 shared_down prefill kernel must exist");
-    let body = &src[start..];
-    let end = body[1..].find("__global__").map_or(body.len(), |i| i + 1);
-    let kernel_cap: i32 = body[..end]
-        .split("M > ")
-        .nth(1)
-        .and_then(|rest| {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            digits.parse().ok()
-        })
-        .expect("kernel must guard `M > <cap>` in nvfp4_gemm_per_tok_scale_prefill_v13_sm120");
-    assert!(
-        V13_SHARED_DOWN_MAX_TILE_ROWS <= kernel_cap,
-        "V13_SHARED_DOWN_MAX_TILE_ROWS ({V13_SHARED_DOWN_MAX_TILE_ROWS}) exceeds CUDA kernel cap ({kernel_cap})"
-    );
 }
 
 #[test]
@@ -1908,48 +1822,42 @@ fn wave11b_hc_state_defers_the_down_to_the_fused_v21_kernel() {
 
 #[test]
 fn wave1b_v25_names_and_arg_counts_match_the_wave1a_kernels() {
-    let abi: [(&str, usize); 18] = [
+    let abi: [(&str, usize); 12] = [
         ("dflash2_embed_multi_slot_v25_sm120", 6),
         ("dflash2_gemm_fp8_tc_batched_v25_sm120", 8),
         ("dflash2_gemm_bf16_tc_batched_v25_sm120", 7),
         ("dflash2_qk_norm_rope_multi_slot_v25_sm120", 15),
-        ("dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120", 13),
         ("dflash2_candidate_selector_walk_multi_slot_v25_sm120", 17),
         ("dflash2_gather_tail_rows_v25_sm120", 5),
-        ("gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120", 11),
         ("gdn_conv1d_silu_multi_slot_verify_v25_sm120", 7),
         ("gdn_conv_rollback_all30_multi_slot_v25_sm120", 7),
-        ("gdn_verify_pingpong_multi_slot_v25_sm120", 18),
-        ("gdn_replay_all30_multi_slot_v25_sm120", 10),
         ("full_attn_prep_mrope_kv_paged_verify_v25_sm120", 20),
         ("full_attn_paged_fp8_verify_tc_v25_sm120", 17),
         ("ple_engram_layer1_verify_multi_slot_v25_sm120", 12),
         ("ple_conv_rollback_multi_slot_v25_sm120", 6),
-        ("gpu_logits_topk32_stage1_v25_sm120", 7),
-        ("lmhead_stoch_verify_multi_slot_v25_sm120", 17),
     ];
     assert_eq!(V25_KERNEL_ABI, abi);
 }
 
 #[test]
 fn wave1b_profile_fields_count_the_loaded_v25_kernels_and_name_the_missing_ones() {
-    let all = v25_profile_fields(&[true; 18]);
-    assert_eq!(all["v25_kernels_loaded"], 18);
-    assert_eq!(all["v25_kernels_total"], 18);
+    let all = v25_profile_fields(&[true; 12]);
+    assert_eq!(all["v25_kernels_loaded"], 12);
+    assert_eq!(all["v25_kernels_total"], 12);
     assert_eq!(all["v25_kernels_missing"], serde_json::json!([]));
-    let mut loaded = [true; 18];
+    let mut loaded = [true; 12];
     loaded[0] = false;
-    loaded[17] = false;
+    loaded[11] = false;
     let some = v25_profile_fields(&loaded);
-    assert_eq!(some["v25_kernels_loaded"], 16);
+    assert_eq!(some["v25_kernels_loaded"], 10);
     assert_eq!(
         some["v25_kernels_missing"],
         serde_json::json!([
             "dflash2_embed_multi_slot_v25_sm120",
-            "lmhead_stoch_verify_multi_slot_v25_sm120"
+            "ple_conv_rollback_multi_slot_v25_sm120"
         ])
     );
-    assert_eq!(v25_profile_fields(&[false; 18])["v25_kernels_loaded"], 0);
+    assert_eq!(v25_profile_fields(&[false; 12])["v25_kernels_loaded"], 0);
 }
 
 #[test]
@@ -2188,7 +2096,6 @@ fn wave1b2a_memcpy2d_abi_and_stage1_kernel_index_match_cuda() {
     assert_eq!((h.src_memory_type, h.dst_memory_type), (CU_MEMORYTYPE_HOST, CU_MEMORYTYPE_DEVICE));
     assert_eq!((h.src_host, h.src_device, h.src_pitch), (host.as_ptr() as usize, 0, 512));
     assert_eq!((h.dst_device, h.dst_pitch, h.width_in_bytes, h.height), (0x4000 + 896, 1408, 512, 2));
-    assert_eq!(V25_KERNEL_ABI[V25_LOGITS_TOPK32_STAGE1], ("gpu_logits_topk32_stage1_v25_sm120", 7));
 }
 
 #[test]
@@ -2208,26 +2115,22 @@ fn wave3c_v26_and_v27_abi_match_the_kernel_headers() {
     assert_eq!(V26_KERNEL_ABI[V26_MOE_PLAN_TILES].0, "moe_plan_tiles_v26_sm120");
     assert_eq!(V26_KERNEL_ABI[V26_MOE_W4A4_GATE_UP].1, 14);
     assert_eq!(V26_KERNEL_ABI[V26_MOE_W4A4_DOWN].1, 12);
-    assert_eq!(V26_KERNEL_ABI[V26_QSA_PREP_POOL].0, "qsa_indexer_prep_pool_v26_sm120");
-    assert_eq!(V26_KERNEL_ABI[V26_QSA_SCORE_TOPK].0, "qsa_indexer_score_topk_v26_sm120");
     assert_eq!(
-        V26_KERNEL_ABI[V26_QSA_SPARSE_PREFILL].0,
-        "full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120"
+        V26_KERNEL_ABI[V26_QSA_SPARSE_VERIFY].0,
+        "full_attn_paged_fp8_qsa_sparse_verify_v26_sm120"
     );
-    assert_eq!(V27_KERNEL_ABI[V27_LMHEAD_TOPK32].0, "lmhead_nvfp4_w4a4_topk32_v27_sm120");
     assert_eq!(V27_KERNEL_ABI[V27_GDN_PREP].0, "gdn_prefill_tc_chunk16_prep_v27_sm120");
-    assert_eq!(V27_KERNEL_ABI[V27_GDN_RECUR].0, "gdn_prefill_tc_chunk16_recur_v27_sm120");
     // The fused lm_head writes exactly the Stage-1 partial layout the verify reads.
     assert_eq!(V27_LMHEAD_V_BLOCKS, CONCURRENT_SPEC_LMHEAD_BLOCKS);
 }
 
 #[test]
 fn wave3c_profile_fields_report_loaded_kernels_switches_and_counters() {
-    let mut v26 = [true; 8];
-    v26[7] = false;
+    let mut v26 = [true; 5];
+    v26[4] = false;
     let p = Wave3cProfile {
         v26_loaded: v26,
-        v27_loaded: [true, false, true],
+        v27_loaded: [true],
         qsa_sparse_enabled: true,
         w4a4_prefill_enabled: true,
         w4a4_prefill_min_b: 1024,
@@ -2241,14 +2144,14 @@ fn wave3c_profile_fields_report_loaded_kernels_switches_and_counters() {
         cublaslt_fallbacks: 5,
         concurrent_spec_graphs_enabled: false,
         concurrent_spec_graph_hits: 0,
-        v28_loaded: [false; 5],
+        v28_loaded: [false; 2],
         v28_enabled: V28Switches::default(),
     };
     let f = wave3c_profile_fields(&p);
-    assert_eq!(f["v26_kernels_loaded"], 7);
-    assert_eq!(f["v26_kernels_total"], 8);
-    assert_eq!(f["v27_kernels_loaded"], 2);
-    assert_eq!(f["v27_kernels_total"], 3);
+    assert_eq!(f["v26_kernels_loaded"], 4);
+    assert_eq!(f["v26_kernels_total"], 5);
+    assert_eq!(f["v27_kernels_loaded"], 1);
+    assert_eq!(f["v27_kernels_total"], 1);
     assert_eq!(f["qsa_sparse_enabled"], true);
     assert_eq!(f["w4a4_prefill_enabled"], true);
     assert_eq!(f["w4a4_prefill_min_b"], 1024);
@@ -2263,7 +2166,7 @@ fn wave3c_profile_fields_report_loaded_kernels_switches_and_counters() {
 }
 
 // ========================================================================================
-// V28 (Wave 4A): BF16 TC shared_down, M = 16 W4A16 routed MoE, full-warp GDN recurrence.
+// V28 (Wave 4A): BF16 TC shared_down, full-warp GDN recurrence.
 // ========================================================================================
 
 #[test]
@@ -2279,20 +2182,9 @@ fn v28_kernel_abi_matches_cuh_headers() {
     )));
     assert_eq!(v28, owned(&V28_KERNEL_ABI));
     assert_eq!(V28_KERNEL_ABI[V28_SHARED_DOWN_BF16_TC], ("nvfp4_gemm_bf16_tc_v28_sm120", 8));
-    assert_eq!(V28_KERNEL_ABI[V28_MOE_PLAN_TILES_M16], ("moe_plan_tiles_m16_v28_sm120", 6));
-    assert_eq!(
-        V28_KERNEL_ABI[V28_MOE_GATE_UP_W4A16],
-        ("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120", 13)
-    );
-    assert_eq!(V28_KERNEL_ABI[V28_MOE_DOWN_W4A16], ("moe_nvfp4_down_w4a16_v28_sm120", 11));
     assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR], ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12));
-    // Drop-in ABI: the V28 GDN recurrence takes V27's arguments.
-    assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR].1, V27_KERNEL_ABI[V27_GDN_RECUR].1);
     // The header's launch contract: (32, 4, 1) x (128, 1, 1), anything else returns early.
     assert_eq!(V28_GDN_RECUR_DIMS, ((32, 4, 1), (128, 1, 1)));
-    // Header tile sizes.
-    let decode = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v28_decode.cuh");
-    assert!(decode.contains(&format!("#define V28_MOE_BM {V28_MOE_TILE_ROWS}")));
     // `qwen4_sm120.cu` compiles both headers into the cubin the engine loads.
     let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
     assert!(cu.contains("#include \"qwen4_sm120_v28_decode.cuh\""));
@@ -2321,15 +2213,10 @@ fn v28_knobs_default_on_and_env_disables_cleanly() {
     assert!(!only_gdn_off.v28_gdn);
 
     // Resolution against the loaded kernels and `use_sm120`.
-    let all = [true; 5];
+    let all = [true; 2];
     let on = V28Switches::resolve(&none, all, true, true);
-    assert_eq!(on, V28Switches { shared_down: true, w4a16_moe: true, gdn: true });
+    assert_eq!(on, V28Switches { shared_down: true, w4a16_moe: false, gdn: true });
     assert_eq!(V28Switches::resolve(&none, all, false, true), V28Switches::default());
-    let mut no_down = all;
-    no_down[V28_MOE_DOWN_W4A16] = false;
-    let r = V28Switches::resolve(&none, no_down, true, true);
-    assert!(!r.w4a16_moe && r.shared_down && r.gdn);
-    assert!(!V28Switches::resolve(&none, all, true, false).w4a16_moe, "needs group / reduce / f32->fp16");
     let mut no_gemm = all;
     no_gemm[V28_SHARED_DOWN_BF16_TC] = false;
     assert!(!V28Switches::resolve(&none, no_gemm, true, true).shared_down);
@@ -2356,18 +2243,18 @@ fn v28_knobs_default_on_and_env_disables_cleanly() {
     assert!(!should_use_v28_gdn(true, false, 1024), "raw y needs the RMSNorm gate after it");
 
     // Profile fields.
-    let mut loaded = [true; 5];
-    loaded[V28_MOE_DOWN_W4A16] = false;
+    let mut loaded = [true; 2];
+    loaded[V28_GDN_RECUR] = false;
     let f = wave3c_profile_fields(&Wave3cProfile {
         v28_loaded: loaded,
-        v28_enabled: V28Switches { shared_down: true, w4a16_moe: false, gdn: true },
+        v28_enabled: V28Switches { shared_down: true, w4a16_moe: false, gdn: false },
         ..Wave3cProfile::default()
     });
-    assert_eq!(f["v28_kernels_loaded"], 4);
-    assert_eq!(f["v28_kernels_total"], 5);
+    assert_eq!(f["v28_kernels_loaded"], 1);
+    assert_eq!(f["v28_kernels_total"], 2);
     assert_eq!(f["v28_shared_down_enabled"], true);
     assert_eq!(f["v28_w4a16_moe_enabled"], false);
-    assert_eq!(f["v28_gdn_enabled"], true);
+    assert_eq!(f["v28_gdn_enabled"], false);
 }
 
 #[test]
@@ -2394,31 +2281,24 @@ fn v28_dispatch_order_keeps_w4a4_first_and_v13_v9_v27_fallbacks() {
         .collect();
     for idx in [
         "V28_SHARED_DOWN_BF16_TC,",
-        "V28_MOE_PLAN_TILES_M16,",
-        "V28_MOE_GATE_UP_W4A16,",
-        "V28_MOE_DOWN_W4A16,",
         "V28_GDN_RECUR,",
     ] {
         assert!(launched.contains(&idx), "no launch_v28 of {idx}: {launched:?}");
     }
-    // shared_down: V28 BF16 TC first, then the V13 per-token-scale GEMM, then the no-W4A4 GEMV.
+    // shared_down: V28 BF16 TC first, then the no-W4A4 GEMV fallback.
     let moe = at("fn dispatch_moe_block(", 0);
     let v28_sd = at("launch_v28_shared_down_bf16_tc(", moe);
-    let v13_sd = at("launch_v13_shared_down_prefill(", moe);
-    let no_w4a4 = at("launch_dense_no_w4a4(", v13_sd);
-    assert!(v28_sd < v13_sd && v13_sd < no_w4a4);
-    // Grouped prefill MoE: W4A4 (b >= min_b), then V28 M = 16 W4A16, then V9 BM = 32.
+    let no_w4a4 = at("launch_dense_no_w4a4(", v28_sd);
+    assert!(v28_sd < no_w4a4);
+    // Grouped prefill MoE: W4A4 (b >= min_b) first.
     let grouped = at("MoeDecodePath::GroupedPrefill => {", moe);
     let w4a4 = at("dispatch_moe_w4a4_prefill(", grouped);
-    let v28_moe = at("dispatch_moe_w4a16_v28_prefill(", grouped);
-    let v9 = at("should_use_v9_moe_tc_prefill(", grouped);
-    assert!(w4a4 < v28_moe && v28_moe < v9);
-    // GDN: V28 inside the V27 chunk-16 block, V27 recurrence as its fallback.
+    assert!(w4a4 > grouped);
+    // GDN: V28 inside the V27 chunk-16 block.
     let v27_block = at("should_use_v27_gdn_tc(b,", 0);
     let v28_gdn = at("should_use_v28_gdn(", v27_block);
     let v28_recur = at("V28_GDN_RECUR,", v27_block);
-    let v27_recur = at("V27_GDN_RECUR,", v27_block);
-    assert!(v28_gdn < v28_recur && v28_recur < v27_recur);
+    assert!(v28_gdn < v28_recur);
 }
 
 #[test]
@@ -2609,24 +2489,21 @@ fn w6e_v30_abi_matches_the_kernel_header_and_its_predecessor_abis() {
     let count = |abi: &[(&str, usize)], name: &str| abi.iter().find(|(n, _)| *n == name).unwrap().1;
     assert_eq!(V30_KERNEL_ABI[V30_FULL_ATTN_BATCHED4].1, count(&V20_KERNEL_ABI, V20_FULL_ATTN_DECODE_FP8_TC_B8));
     assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_TOPK_B16].1, count(&V18_KERNEL_ABI, V18_LMHEAD_TOPK_TC_B8));
-    assert_eq!(V30_KERNEL_ABI[V30_GDN_RECUR_2WARP].1, count(&V28_KERNEL_ABI, "gdn_prefill_tc_chunk16_recur_v28_sm120"));
-    assert_eq!(V30_KERNEL_ABI[V30_MOE_GATE_UP_W4A4_M16].0, "moe_gate_up_w4a4_m16_v30_sm120");
-    assert_eq!(V30_KERNEL_ABI[V30_MOE_DOWN_W4A4_M16].0, "moe_down_w4a4_m16_v30_sm120");
     assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_W4A4_TOPK32], ("lmhead_nvfp4_w4a4_topk32_v30_sm120", 11));
 }
 
 #[test]
 fn w6e_v30_profile_reports_loaded_kernels_and_keeps_single_stream_at_b8() {
-    let mut loaded = [true; 6];
-    loaded[V30_MOE_DOWN_W4A4_M16] = false;
+    let mut loaded = [true; 3];
+    loaded[V30_LMHEAD_W4A4_TOPK32] = false;
     let f = v30_profile_fields(&loaded, true);
-    assert_eq!(f["v30_kernels_loaded"], 5);
-    assert_eq!(f["v30_kernels_total"], 6);
-    assert_eq!(f["v30_kernels_missing"][0], "moe_down_w4a4_m16_v30_sm120");
+    assert_eq!(f["v30_kernels_loaded"], 2);
+    assert_eq!(f["v30_kernels_total"], 3);
+    assert_eq!(f["v30_kernels_missing"][0], "lmhead_nvfp4_w4a4_topk32_v30_sm120");
     assert_eq!(f["v30_b16_enabled"], false, "B = 9..=16 verify still lacks its GDN / verify kernels");
     assert_eq!(f["single_stream_max_verify_b"], MAX_DECODE_BATCH);
     assert_eq!(f["qsa_multimodal_enabled"], true);
-    assert_eq!(v30_profile_fields(&[false; 6], false)["qsa_multimodal_enabled"], false);
+    assert_eq!(v30_profile_fields(&[false; 3], false)["qsa_multimodal_enabled"], false);
 }
 
 #[test]
@@ -2640,8 +2517,6 @@ fn v29_abi_matches_the_kernel_header() {
     assert_eq!(v29, owned(&V29_KERNEL_ABI));
     assert_eq!(V29_KERNEL_ABI[V29_SHARED_GATE_DOT], ("shared_gate_bf16_dot_v29_sm120", 5));
     assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].0, "fused_hc_inject_rmsnorm_wide_v29_sm120");
-    assert_eq!(V29_KERNEL_ABI[V29_HC_UP_MIX_WIDE].0, "fused_hc_up_mix_nvfp4_wide_v29_sm120");
-    assert_eq!(V29_KERNEL_ABI[V29_LMHEAD_TOPK32].0, "lmhead_nvfp4_w4a4_topk32_v29_sm120");
     assert_eq!(
         V29_KERNEL_ABI[V29_STOCH_VERIFY].0,
         "lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120"
@@ -2650,9 +2525,8 @@ fn v29_abi_matches_the_kernel_header() {
         V29_KERNEL_ABI[V29_DFLASH2_SHORTLIST_DYNLEN],
         ("dflash2_shortlist_lmhead_dynlen_v29_sm120", 11)
     );
-    // The wide HC kernels keep the ABI of the V7 kernels they extend.
+    // The wide HC kernel keeps the ABI of the V7 kernel it extends.
     assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].1, 9);
-    assert_eq!(V29_KERNEL_ABI[V29_HC_UP_MIX_WIDE].1, 8);
     let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v29.cuh");
     assert!(src.contains("#define V29_LM_VBLOCKS 32"));
     assert!(src.contains("#define V29_MAX_K 16"));
@@ -2662,68 +2536,50 @@ fn v29_abi_matches_the_kernel_header() {
 #[test]
 fn v29_switches_default_on_and_resolve_against_kernels_and_env() {
     let none = |_: &str| None;
-    let all = [true; 6];
+    let all = [true; 4];
     let on = V29Switches::resolve(none, all, true);
     assert_eq!(
         on,
         V29Switches {
             shared_gate: true,
             hc_inject_wide: true,
-            hc_up_mix_wide: true,
-            lmhead: true,
+            hc_up_mix_wide: false,
+            lmhead: false,
             verify: true,
             dflash2_dynlen: true,
         }
     );
     assert_eq!(V29Switches::resolve(none, all, false), V29Switches::default());
-    assert_eq!(V29Switches::resolve(none, [false; 6], true), V29Switches::default());
-    let mut no_lm = all;
-    no_lm[V29_LMHEAD_TOPK32] = false;
-    let r = V29Switches::resolve(none, no_lm, true);
-    assert!(!r.lmhead && r.verify && r.shared_gate);
+    assert_eq!(V29Switches::resolve(none, [false; 4], true), V29Switches::default());
     let master_off = |k: &str| (k == "QWEN4_V29").then(|| "0".to_string());
     assert_eq!(V29Switches::resolve(master_off, all, true), V29Switches::default());
     let gate_off = |k: &str| (k == "QWEN4_V29_SHARED_GATE").then(|| "off".to_string());
     let r = V29Switches::resolve(gate_off, all, true);
-    assert!(!r.shared_gate && r.hc_inject_wide && r.hc_up_mix_wide && r.verify);
-    // The 32-slice lm_head only runs with the V29 reducer (the V25 one scans 24 slices).
+    assert!(!r.shared_gate && r.hc_inject_wide && r.verify);
     let verify_off = |k: &str| (k == "QWEN4_V29_VERIFY").then(|| "0".to_string());
     let r = V29Switches::resolve(verify_off, all, true);
     assert!(!r.verify && !r.lmhead && r.shared_gate && r.dflash2_dynlen);
-    let mut no_verify_kernel = all;
-    no_verify_kernel[V29_STOCH_VERIFY] = false;
-    assert!(!V29Switches::resolve(none, no_verify_kernel, true).lmhead);
-    for key in [
-        "QWEN4_V29_HC_INJECT",
-        "QWEN4_V29_HC_UP_MIX",
-        "QWEN4_V29_LMHEAD",
-        "QWEN4_V29_DFLASH2_DYNLEN",
-    ] {
+    for key in ["QWEN4_V29_HC_INJECT", "QWEN4_V29_DFLASH2_DYNLEN"] {
         let off = |k: &str| (k == key).then(|| "0".to_string());
         let r = V29Switches::resolve(off, all, true);
-        let flags = [r.hc_inject_wide, r.hc_up_mix_wide, r.lmhead, r.verify, r.dflash2_dynlen];
+        let flags = [r.hc_inject_wide, r.verify, r.dflash2_dynlen];
         assert_eq!(flags.iter().filter(|f| !**f).count(), 1, "{key} turns off only its path");
     }
 }
 
 #[test]
 fn v29_profile_fields_report_loaded_missing_and_enabled() {
-    let mut loaded = [true; 6];
+    let mut loaded = [true; 4];
     loaded[V29_DFLASH2_SHORTLIST_DYNLEN] = false;
     let sw = V29Switches::resolve(|_| None, loaded, true);
     let f = v29_profile_fields(&loaded, &sw, 17);
     assert_eq!(f["concurrent_spec_draft_graph_hits"], 17);
-    assert_eq!(f["v29_kernels_loaded"], 5);
-    assert_eq!(f["v29_kernels_total"], 6);
+    assert_eq!(f["v29_kernels_loaded"], 3);
+    assert_eq!(f["v29_kernels_total"], 4);
     assert_eq!(f["v29_kernels_missing"][0], "dflash2_shortlist_lmhead_dynlen_v29_sm120");
     assert_eq!(f["v29_shared_gate_enabled"], true);
     assert_eq!(f["v29_dflash2_dynlen_enabled"], false);
-    for key in [
-        "v29_hc_inject_wide_enabled",
-        "v29_hc_up_mix_wide_enabled",
-        "v29_lmhead_enabled",
-        "v29_verify_enabled",
-    ] {
+    for key in ["v29_hc_inject_wide_enabled", "v29_verify_enabled"] {
         assert_eq!(f[key], true, "{key}");
     }
 }
@@ -2787,28 +2643,20 @@ fn verify_profile_arms_on_a_warmed_round() {
 
 #[test]
 fn w7e_v30_switches_default_on_and_need_their_kernels() {
-    let all = [true; 6];
-    // V30 experimental MoE/GDN/LM-head paths default off (opt-in via env) after RTX 5090 A/B.
+    let all = [true; 3];
+    // V30 experimental MoE/LM-head paths default off (opt-in via env) after RTX 5090 A/B.
     assert_eq!(V30Switches::resolve(|_| None, all, true, true), V30Switches::default());
     let all_on = |_: &str| Some("1".to_string());
     let on = V30Switches::resolve(all_on, all, true, true);
-    assert_eq!(on, V30Switches { moe_m16: true, gdn_2warp: true, lmhead: true });
+    assert_eq!(on, V30Switches { moe_m16: true, gdn_2warp: false, lmhead: true });
     assert_eq!(V30Switches::resolve(all_on, all, true, false), V30Switches::default(), "sm_120a only");
-    assert!(!V30Switches::resolve(all_on, all, false, true).moe_m16, "needs the V28 tile planner");
-    let mut no_down = all;
-    no_down[V30_MOE_DOWN_W4A4_M16] = false;
-    assert!(!V30Switches::resolve(all_on, no_down, true, true).moe_m16);
-    let mut no_gdn = all;
-    no_gdn[V30_GDN_RECUR_2WARP] = false;
-    let r = V30Switches::resolve(all_on, no_gdn, true, true);
-    assert!(r.moe_m16 && !r.gdn_2warp && r.lmhead);
+    assert!(!V30Switches::resolve(all_on, all, false, true).moe_m16, "needs V34 M16 MoE kernels");
     let mut no_lm = all;
     no_lm[V30_LMHEAD_W4A4_TOPK32] = false;
     assert!(!V30Switches::resolve(all_on, no_lm, true, true).lmhead);
     let only_one = |key: &'static str| move |k: &str| (k == key).then(|| "1".to_string());
     assert!(V30Switches::resolve(only_one("QWEN4_V30_MOE_M16"), all, true, true).moe_m16);
     assert!(!V30Switches::resolve(only_one("QWEN4_V30_MOE_M16"), all, true, true).gdn_2warp);
-    assert!(V30Switches::resolve(only_one("QWEN4_V30_GDN_2WARP"), all, true, true).gdn_2warp);
     assert!(V30Switches::resolve(only_one("QWEN4_V30_LMHEAD"), all, true, true).lmhead);
     assert_eq!(v30_lmhead_dims(256, 32), ((32, 4, 1), (128, 1, 1)));
     assert_eq!(v30_lmhead_dims(384, 32), ((32, 6, 1), (128, 1, 1)));
@@ -2816,23 +2664,10 @@ fn w7e_v30_switches_default_on_and_need_their_kernels() {
 
 #[test]
 fn w7e_v30_kernel_indices_and_launch_contracts_match_the_abi() {
-    assert_eq!(V30_KERNEL_ABI[V30_GDN_RECUR_2WARP], ("gdn_recur_2warp_v30_sm120", 12));
-    assert_eq!(V30_KERNEL_ABI[V30_MOE_GATE_UP_W4A4_M16], ("moe_gate_up_w4a4_m16_v30_sm120", 15));
-    assert_eq!(V30_KERNEL_ABI[V30_MOE_DOWN_W4A4_M16], ("moe_down_w4a4_m16_v30_sm120", 13));
-    // 256 CTAs x 64 threads: the only shape the 2-warp recurrence accepts.
+    assert_eq!(V30_KERNEL_ABI[V30_FULL_ATTN_BATCHED4].0, "full_attn_decode_fp8_batched4_v30_sm120");
+    assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_TOPK_B16].0, "lmhead_nvfp4_topk_b16_v30_sm120");
+    assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_W4A4_TOPK32], ("lmhead_nvfp4_w4a4_topk32_v30_sm120", 11));
     assert_eq!(V30_GDN_RECUR_2WARP_DIMS, ((32, 8, 1), (64, 1, 1)));
-    assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR].1, V30_KERNEL_ABI[V30_GDN_RECUR_2WARP].1);
-    let src = super::GPU_ENGINE_PROD_SRC;
-    let body = |start: &str, end: &str| {
-        let from = src.find(start).expect(start);
-        &src[from..from + src[from..].find(end).expect(end)]
-    };
-    let w4a4 = body("fn dispatch_moe_w4a4_prefill(", "\npub(in crate::gpu_engine) fn dispatch_moe_block(");
-    for name in ["V28_MOE_PLAN_TILES_M16,", "V30_MOE_GATE_UP_W4A4_M16,", "V30_MOE_DOWN_W4A4_M16,"] {
-        assert!(w4a4.contains(name), "the W4A4 MoE dispatcher never launches {name}");
-    }
-    let gdn = body("                if should_use_v28_gdn(ctx.v28.gdn", "                } else {");
-    assert!(gdn.contains("V30_GDN_RECUR_2WARP_DIMS,"), "the GDN prefill never launches the 2-warp recurrence");
 }
 
 #[test]
@@ -2891,7 +2726,7 @@ fn area2_penalized_greedy_matches_full_sampler() {
 
 #[test]
 fn v4_v30_lmhead_defaults_on_only_for_uma() {
-    let all = [true; 6];
+    let all = [true; 3];
     // GB10 unified memory defaults V30 64-row LM head ON (halves 286 MB vocab rereads on 237 GB/s bus).
     let uma = V30Switches::resolve_for_hardware(|_| None, all, true, true, true);
     assert!(uma.lmhead);
@@ -3351,9 +3186,8 @@ fn v15_b3_gdn_bf16_hc_up_attn_out_and_folded_conv_state() {
     let src = super::GPU_ENGINE_PROD_SRC;
     for sym in [
         "gdn_conv1d_silu_bf16_io_v34_sm120",
-        "gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120",
-        "gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120",
-        "gdn_recur_2warp_bf16io_v34_sm120",
+        "gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120",
+        "gdn_recur_2warp_bf16ws_v34_sm120",
         "gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120",
     ] {
         assert!(src.contains(sym), "gpu_engine.rs must wire {sym}");
@@ -4163,7 +3997,7 @@ fn wave4_8_kernel_efficiency_tdd() {
     let m31_pos = v31
         .find("void lmhead_nvfp4_w4a4_topk32_masked_v31_sm120(")
         .expect("masked_v31");
-    let m31_end = m31_pos + v31[m31_pos..].find("\nextern \"C\" __global__").unwrap_or(14000);
+    let m31_end = m31_pos + v31[m31_pos..].find("\nextern \"C\" __global__").unwrap_or(v31.len() - m31_pos);
     let m31_body = &v31[m31_pos..m31_end];
     assert!(
         m31_body.contains("s_tk_v[V30_LM_BM][V27_TOPK]")
@@ -4173,7 +4007,7 @@ fn wave4_8_kernel_efficiency_tdd() {
     let s33_pos = v33
         .find("void dflash2_shortlist_lmhead_w4a4_v33_sm120(")
         .expect("shortlist_v33");
-    let s33_end = s33_pos + v33[s33_pos..].find("\nextern \"C\" __global__").unwrap_or(14000);
+    let s33_end = s33_pos + v33[s33_pos..].find("\nextern \"C\" __global__").unwrap_or(v33.len() - s33_pos);
     let s33_body = &v33[s33_pos..s33_end];
     assert!(
         s33_body.contains("s_tk_v[V30_LM_BM][V27_TOPK]")
@@ -4188,7 +4022,7 @@ fn wave4_8_kernel_efficiency_tdd() {
     let rtr_pos = cu
         .find("void moe_router_top8_256_fast_hist_v13_sm120(")
         .expect("moe_router_v13");
-    let rtr_end = rtr_pos + cu[rtr_pos..].find("\nextern \"C\" __global__").unwrap_or(6000);
+    let rtr_end = rtr_pos + cu[rtr_pos..].find("\nextern \"C\" __global__").unwrap_or(cu.len() - rtr_pos);
     let rtr_body = &cu[rtr_pos..rtr_end];
     assert!(
         rtr_body.contains("s_cand_v[64]") && rtr_body.contains("s_cand_i[64]"),
@@ -4197,7 +4031,7 @@ fn wave4_8_kernel_efficiency_tdd() {
     let lmb_pos = cu
         .find("void gemv_nvfp4_lmhead_topk_batched_sm120(")
         .expect("lmhead_batched");
-    let lmb_end = lmb_pos + cu[lmb_pos..].find("\nextern \"C\" __global__").unwrap_or(8000);
+    let lmb_end = lmb_pos + cu[lmb_pos..].find("\nextern \"C\" __global__").unwrap_or(cu.len() - lmb_pos);
     let lmb_body = &cu[lmb_pos..lmb_end];
     assert!(
         lmb_body.contains("QWEN4_WIDE_L2_SM120A") && lmb_body.contains("ld_l2_256b_u4_sm120"),

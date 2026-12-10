@@ -51,14 +51,6 @@ fn v8_hc_inject_rmsnorm_2d_grid_scales_across_batch_and_exact_b_proj_selector() 
         select_fused_proj_batch_variant(9, true, true, true, true, true),
         None
     );
-
-    // Deterministic zero-atomic MoE down-reduce applies for B >= 2 on sm_120a (both decode 5..8 & prefill).
-    assert!(should_use_deterministic_moe_down_reduce(true, 5, true));
-    assert!(should_use_deterministic_moe_down_reduce(true, 8, true));
-    assert!(should_use_deterministic_moe_down_reduce(true, 1024, true));
-    assert!(!should_use_deterministic_moe_down_reduce(true, 1, true));
-    assert!(!should_use_deterministic_moe_down_reduce(false, 8, true));
-    assert!(!should_use_deterministic_moe_down_reduce(true, 8, false));
 }
 
 #[test]
@@ -1399,9 +1391,15 @@ fn qsa_sparse_prefill_dispatches_only_per_query_selection_and_attention() {
         &engine[start..end]
     };
     let indexer = body("fn dispatch_qsa_indexer(");
-    assert!(indexer.contains("V26_QSA_SCORE_TOPK,"), "per-query V26 indexer");
+    assert!(
+        indexer.contains("qsa_indexer_score_topk_tc_fp8_v35_sm120"),
+        "per-query V35 FP8 TC indexer"
+    );
     let core = body("fn dispatch_full_attn_core(");
-    assert!(core.contains("V26_QSA_SPARSE_PREFILL,"), "per-query V26 sparse attention");
+    assert!(
+        core.contains("full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120"),
+        "per-query V34 sparse attention"
+    );
     for shared in ["V28_QSA", "qsa_union", "union_v28", "QSA_UNION"] {
         assert!(!engine.contains(shared), "a shared-selection QSA path is still wired: `{shared}`");
     }

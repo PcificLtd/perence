@@ -868,19 +868,22 @@ impl LiveQwen4Engine {
             MtpGraphMode::KvSyncOnly => unreachable!("handled above"),
         };
         if use_fused_topk {
-            let used_short_topk = if want_shortlist && let Some(short_pair) = shortlist_pair {
-                dispatch_shortlist_lmhead_topk(
+            let short_partials = if want_shortlist && let Some(short_pair) = shortlist_pair {
+                dispatch_shortlist_lmhead_topk_b8(
                     ctx,
                     &self.lm_head,
                     &self.scratch,
                     (self.scratch.x_in.device_ptr(), final_x_fp16),
                     short_pair,
+                    1,
                     top_k,
                 )?
             } else {
-                false
+                None
             };
-            if !used_short_topk {
+            let num_partials = if let Some(p) = short_partials {
+                p
+            } else {
                 let ok = dispatch_fused_lmhead_topk(
                     ctx,
                     &self.lm_head,
@@ -892,10 +895,6 @@ impl LiveQwen4Engine {
                 if !ok {
                     bail!("MTP fused Top-K graph capture failed to launch lm_head");
                 }
-            }
-            let num_partials = if used_short_topk {
-                ctx.sm_grid.shortlist_v16_partials
-            } else {
                 ctx.sm_grid.full_lmhead_partials
             };
             dispatch_topk_softmax_filter_reduce(
@@ -913,29 +912,15 @@ impl LiveQwen4Engine {
                 1,
             )?;
         } else {
-            let used_shortlist = if want_shortlist && let Some(short_pair) = shortlist_pair {
-                dispatch_shortlist_lm_head_argmax(
-                    ctx,
-                    &self.lm_head,
-                    &self.scratch,
-                    (self.scratch.x_in.device_ptr(), final_x_fp16),
-                    short_pair,
-                    spec.out_id_ptr,
-                )?
-            } else {
-                false
-            };
-            if !used_shortlist {
-                launch_dense_with_fp16x(
-                    ctx,
-                    &self.lm_head,
-                    self.scratch.x_in.device_ptr(),
-                    final_x_fp16,
-                    self.scratch.logits.device_ptr(),
-                    1,
-                )?;
-                dispatch_gpu_argmax(ctx, &self.scratch, spec.out_id_ptr, 1)?;
-            }
+            launch_dense_with_fp16x(
+                ctx,
+                &self.lm_head,
+                self.scratch.x_in.device_ptr(),
+                final_x_fp16,
+                self.scratch.logits.device_ptr(),
+                1,
+            )?;
+            dispatch_gpu_argmax(ctx, &self.scratch, spec.out_id_ptr, 1)?;
         }
 
         if sync_b > 1 {
@@ -2075,14 +2060,8 @@ impl LiveQwen4Engine {
     }
 
     /// Stochastic top-32 reduce + lossless speculative verify for `b` rows (sampled token in
-    /// `argmax_out_ids` for `b == 1`, accepted ids for `b >= 2`). Uses the single fused V13
-    /// kernel only when `QWEN4_V13_FUSED_STOCH_VERIFY=1`, pending live numerical A/B parity.
+    /// `argmax_out_ids` for `b == 1`, accepted ids for `b >= 2`).
     pub(in crate::gpu_engine) fn dispatch_stoch_reduce_and_verify(&self, ctx: &DenseCtx<'_>, b: usize) -> Result<()> {
-        if let Some(fused_fn) = ctx.k.lmhead_topk_stoch_reduce_verify_v13_sm120.as_ref()
-            && use_v13_fused_stoch_verify(self.v13_fused_stoch_verify, true, b)
-        {
-            return dispatch_fused_stoch_reduce_verify(ctx, &self.scratch, fused_fn, b);
-        }
         let sampled_out = if b == 1 {
             self.scratch.argmax_out_ids.device_ptr()
         } else {
@@ -5788,7 +5767,7 @@ impl LiveQwen4Engine {
             let v19_fields = v19_profile_fields(
                 self.kernels.v19_loaded(),
                 self.v19,
-                self.dflash2.as_ref().is_some_and(|d| d.nvfp4.is_some()),
+                false,
                 dflash2_graph_shortlist_us,
             );
             let v20_fields = v20_profile_fields(
@@ -5957,7 +5936,7 @@ impl LiveQwen4Engine {
                     &self.kernels.v31_loaded(),
                     self.wave3c.v31_moe_m64,
                     self.wave3c.v31_moe_w4a16,
-                    self.kernels.dflash2_attn_partial_v31.is_some(),
+                    self.kernels.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some(),
                 );
                 let static_prefix_fields = serde_json::json!({
                     "static_prefix_hits": self.static_prefix_hits,
@@ -6340,21 +6319,17 @@ impl LiveQwen4Engine {
                 n: n_b_v,
                 ..
             },
-            Some(fused_conv_fn),
         ) = (
             &la0.in_proj_qkv,
             &la0.in_proj_z,
             &la0.in_proj_a,
             &la0.in_proj_b,
-            k.gdn_in_proj_4way_conv_fn(b),
+        ) && let Some((fused_conv_fn, (grid, block))) = k.gdn_in_proj_4way_conv_launch(
+            &ctx,
+            b,
+            (*n_qkv_v, *n_z_v, *n_a_v, *n_b_v),
+            *k_qkv,
         ) {
-            let (fused_conv_fn, (grid, block)) = k.gdn_in_proj_4way_conv_launch(
-                fused_conv_fn,
-                &ctx,
-                b,
-                (*n_qkv_v, *n_z_v, *n_a_v, *n_b_v),
-                *k_qkv,
-            );
             let (p_conv_ckpt_v, conv_ckpt_stride_v) = match ckpt0 {
                 Some(c) if c.recording_verify => (c.conv_ckpt_base, c.conv_slot_stride_elems),
                 _ => (0u64, 0usize),
@@ -6553,18 +6528,15 @@ impl LiveQwen4Engine {
                 n: vn,
                 ..
             },
-            Some(fused_qkv_fn),
-        ) =
-            (&fa3.q_proj, &fa3.k_proj, &fa3.v_proj, k.qkv_proj_3way_fn(b))
-        {
-            let (fused_qkv_fn, (grid, block)) = k.qkv_proj_3way_launch(
-                fused_qkv_fn,
+        ) = (&fa3.q_proj, &fa3.k_proj, &fa3.v_proj)
+            && let Some((fused_qkv_fn, (grid, block))) = k.qkv_proj_3way_launch(
                 ctx.v17_gate(),
                 ctx.use_sm120,
                 b,
                 (*qn, *kn, *vn),
                 *qk,
-            );
+            )
+        {
             Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                 let mut p_qw = qw.device_ptr();
                 let mut p_qsc = qsc.device_ptr();
@@ -6829,52 +6801,7 @@ impl LiveQwen4Engine {
                         None
                     }
                 }
-                Some(HcInjectNormDownPath::Fp8) => {
-                    if let (Some(DenseWeight::Fp8 { w, scales, .. }), Some(fused_fn)) = (
-                        layer0.attn_hc.inject.as_ref(),
-                        k.fused_hc_inject_rmsnorm_fp16_fp8_sm120.as_ref(),
-                    ) {
-                        Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
-                            let mut pw = w.device_ptr();
-                            let mut ps = scales.device_ptr();
-                            let mut p_prev_norm = s.hc_normed_ptr(HcBufSlot::Primary);
-                            let mut p_bo = s.block_out.device_ptr();
-                            let mut p_hc_streams = s.hc_streams.device_ptr();
-                            let mut p_next_norm_w = layer0.mlp_hc.hc_norm.device_ptr();
-                            let mut p_next_norm = s.hc_normed_ptr(HcBufSlot::Primary.flipped());
-                            let mut p_next_norm_fp16 = s.x_bf16_tmp.device_ptr();
-                            let mut eps = 1e-6f32;
-                            let mut b_arg = b;
-                            // SAFETY: Kernel arguments match `fused_hc_inject_rmsnorm_fp16_fp8_sm120` (10 args).
-                            unsafe {
-                                let mut args: [*mut c_void; 10] = [
-                                    (&mut pw as *mut u64).cast(),
-                                    (&mut ps as *mut u64).cast(),
-                                    (&mut p_prev_norm as *mut u64).cast(),
-                                    (&mut p_bo as *mut u64).cast(),
-                                    (&mut p_hc_streams as *mut u64).cast(),
-                                    (&mut p_next_norm_w as *mut u64).cast(),
-                                    (&mut p_next_norm as *mut u64).cast(),
-                                    (&mut p_next_norm_fp16 as *mut u64).cast(),
-                                    (&mut eps as *mut f32).cast(),
-                                    (&mut b_arg as *mut i32).cast(),
-                                ];
-                                launch_pdl_if_supported(
-                                    fused_fn,
-                                    hc_inject_rmsnorm_grid(b),
-                                    (256, 1, 1),
-                                    0,
-                                    stream,
-                                    ctx.use_pdl,
-                                    &mut args,
-                                )
-                            }
-                        })?)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
+                Some(HcInjectNormDownPath::Fp8) | None => None,
             };
 
         // 11. `hc_down` (* 80, or * 1 beside the V21 fused HC)
@@ -6921,8 +6848,8 @@ impl LiveQwen4Engine {
 
         // 12. `router_and_shared_gu` (* 40)
         let moe = &layer0.moe;
-        let v18_pair = v18_moe_prelude_pair(&ctx, moe, b);
-        let router_and_shared_gu_us = if let Some((v18_router, _)) = v18_pair {
+        let v18_router = v18_moe_router_fn(&ctx, moe, b);
+        let router_and_shared_gu_us = if let Some(v18_router) = v18_router {
             let x_pair = (s.x_in.device_ptr(), s.x_bf16_tmp.device_ptr());
             Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                 launch_v18_router_shared_gu(&ctx, v18_router, moe, s, x_pair, b)
@@ -7001,28 +6928,11 @@ impl LiveQwen4Engine {
 
         let has_direct_b1 = k.moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120.is_some()
             && k.moe_nvfp4_down_reduce_b1_sm120.is_some();
-        let has_direct_l2 = k.moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120.is_some()
-            && k.moe_nvfp4_down_reduce_l2_batched_sm120.is_some();
-        let has_grouped_fp16x = k.moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120.is_some()
-            && (k.moe_nvfp4_down_reduce_l2_batched_sm120.is_some()
-                || k.moe_nvfp4_down_reduce_grouped_sm120.is_some());
-        let use_deterministic_down = should_use_deterministic_moe_down_reduce(
-            ctx.use_sm120,
-            b,
-            k.moe_nvfp4_down_reduce_l2_batched_sm120.is_some(),
-        );
-        let moe_path = select_moe_decode_path(
-            ctx.use_sm120,
-            b,
-            has_direct_b1,
-            has_direct_l2,
-            has_grouped_fp16x,
-            true,
-        );
+        let moe_path = select_moe_decode_path(ctx.use_sm120, b, has_direct_b1, false, false, true);
         let v19_moe = v19_moe_fused_pair(
             &ctx,
             b,
-            v18_pair.is_some(),
+            v18_router.is_some(),
             v15_expert_major_active(&ctx, moe_path, b),
         );
 
@@ -7032,10 +6942,6 @@ impl LiveQwen4Engine {
         let top8_and_shared_down_us = if let Some((top8, _, em)) = v19_moe {
             Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                 launch_moe_pair_top8(&ctx, top8, moe, s, em, b)
-            })?)
-        } else if let Some((_, v18_top8)) = v18_pair {
-            Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
-                launch_v18_top8_shared_down(&ctx, v18_top8, moe, s, s.sh_out.device_ptr(), b)
             })?)
         } else if let (
             DenseWeight::Nvfp4 {
@@ -7052,13 +6958,7 @@ impl LiveQwen4Engine {
             k.fused_top8_and_shared_down_v7_sm120.as_ref(),
         ) {
             let (fused_fn, (grid, block)) =
-                k.top8_and_shared_down_launch(
-                    fused_v7_fn,
-                    ctx.v17_gate(),
-                    ctx.use_sm120,
-                    b,
-                    ctx.sm_grid.top8_shared_down_grid_x,
-                );
+                (fused_v7_fn, ((ctx.sm_grid.top8_shared_down_grid_x, 1, 1), (256, 1, 1)));
             Some(time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                 let mut p_rl = s.router_logits.device_ptr();
                 let mut p_ids = s.topk_ids.device_ptr();
@@ -7105,26 +7005,15 @@ impl LiveQwen4Engine {
         // 14 & 15. `moe_gate_up` (* 40) & `moe_down_reduce` (* 40) using actual `select_moe_decode_path(b)`!
 
         let (moe_gate_up_us, moe_down_reduce_us) = match moe_path {
-            MoeDecodePath::DirectStreamingB1 | MoeDecodePath::DirectL2Batched => {
-                let (gu_fn, dn_fn) = if moe_path == MoeDecodePath::DirectL2Batched {
-                    (
-                        k.moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120
-                            .as_ref()
-                            .expect("verified by select_moe_decode_path"),
-                        k.moe_nvfp4_down_reduce_l2_batched_sm120
-                            .as_ref()
-                            .expect("verified by select_moe_decode_path"),
-                    )
-                } else {
-                    (
-                        k.moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120
-                            .as_ref()
-                            .expect("verified by select_moe_decode_path"),
-                        k.moe_nvfp4_down_reduce_b1_sm120
-                            .as_ref()
-                            .expect("verified by select_moe_decode_path"),
-                    )
-                };
+            MoeDecodePath::DirectStreamingB1 => {
+                let (gu_fn, dn_fn) = (
+                    k.moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120
+                        .as_ref()
+                        .expect("verified by select_moe_decode_path"),
+                    k.moe_nvfp4_down_reduce_b1_sm120
+                        .as_ref()
+                        .expect("verified by select_moe_decode_path"),
+                );
                 let gu_us = if let Some((_, _, em)) = v19_moe {
                     time_gpu_loop(&self.backend, WARMUP, ITERS, || {
                         launch_v19_moe_gate_up_profile_parity(
@@ -7232,166 +7121,9 @@ impl LiveQwen4Engine {
                 };
                 (Some(gu_us), Some(dn_us))
             }
-            MoeDecodePath::GroupedFp16x => {
-                let gu_grp_fn = k
-                    .moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120
-                    .as_ref()
-                    .expect("verified by select_moe_decode_path");
-                let max_active = moe_max_active_experts(b);
-                let gu_us = time_gpu_loop(&self.backend, WARMUP, ITERS, || {
-                    let mut p_ids = s.topk_ids.device_ptr();
-                    let mut p_cnt = s.expert_counts.device_ptr();
-                    let mut p_off = s.expert_offsets.device_ptr();
-                    let mut p_srt = s.sorted_tok_slot.device_ptr();
-                    let mut p_act = s.active_experts.device_ptr();
-                    let mut b_arg = b;
-                    // SAFETY: Kernel arguments match `moe_group_experts[_sm120]` (6 args).
-                    unsafe {
-                        let mut args: [*mut c_void; 6] = [
-                            (&mut p_ids as *mut u64).cast(),
-                            (&mut p_cnt as *mut u64).cast(),
-                            (&mut p_off as *mut u64).cast(),
-                            (&mut p_srt as *mut u64).cast(),
-                            (&mut p_act as *mut u64).cast(),
-                            (&mut b_arg as *mut i32).cast(),
-                        ];
-                        if let Some(ref fast_grp) = k.moe_group_experts_sm120 {
-                            launch_pdl_if_supported(
-                                fast_grp,
-                                (1, 1, 1),
-                                (256, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args,
-                            )?;
-                        } else {
-                            k.moe_group_experts.launch(
-                                (1, 1, 1),
-                                (256, 1, 1),
-                                0,
-                                stream,
-                                &mut args,
-                            )?;
-                        }
-                    }
-                    let mut p_gu8 = moe.gate_u8.device_ptr();
-                    let mut p_gsc = moe.gate_sc.device_ptr();
-                    let mut p_gts = moe.gate_ts.device_ptr();
-                    let mut p_uu8 = moe.up_u8.device_ptr();
-                    let mut p_usc = moe.up_sc.device_ptr();
-                    let mut p_uts = moe.up_ts.device_ptr();
-                    let mut p_x_fp16 = s.x_bf16_tmp.device_ptr();
-                    let mut p_mid = s.moe_mid.device_ptr();
-                    // SAFETY: Kernel arguments match `moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120` (12 args).
-                    unsafe {
-                        let mut args: [*mut c_void; 12] = [
-                            (&mut p_gu8 as *mut u64).cast(),
-                            (&mut p_gsc as *mut u64).cast(),
-                            (&mut p_gts as *mut u64).cast(),
-                            (&mut p_uu8 as *mut u64).cast(),
-                            (&mut p_usc as *mut u64).cast(),
-                            (&mut p_uts as *mut u64).cast(),
-                            (&mut p_cnt as *mut u64).cast(),
-                            (&mut p_off as *mut u64).cast(),
-                            (&mut p_srt as *mut u64).cast(),
-                            (&mut p_act as *mut u64).cast(),
-                            (&mut p_x_fp16 as *mut u64).cast(),
-                            (&mut p_mid as *mut u64).cast(),
-                        ];
-                        launch_pdl_if_supported(
-                            gu_grp_fn,
-                            (128, max_active, 1),
-                            (128, 1, 1),
-                            0,
-                            stream,
-                            ctx.use_pdl,
-                            &mut args,
-                        )
-                    }
-                })?;
-                let dn_us = if use_deterministic_down
-                    && let Some(det_down_fn) = k.moe_nvfp4_down_reduce_l2_batched_sm120.as_ref()
-                {
-                    time_gpu_loop(&self.backend, WARMUP, ITERS, || {
-                        let mut p_du8 = moe.down_u8.device_ptr();
-                        let mut p_dsc = moe.down_sc.device_ptr();
-                        let mut p_dts = moe.down_ts.device_ptr();
-                        let mut p_ids = s.topk_ids.device_ptr();
-                        let mut p_w = s.topk_weights.device_ptr();
-                        let mut p_mid = s.moe_mid.device_ptr();
-                        let mut p_sho = s.sh_out.device_ptr();
-                        let mut p_shg = 0u64;
-                        let mut p_out = s.block_out.device_ptr();
-                        // SAFETY: Kernel arguments match `moe_nvfp4_down_reduce_l2_batched_sm120` (9 args).
-                        unsafe {
-                            let mut args: [*mut c_void; 9] = [
-                                (&mut p_du8 as *mut u64).cast(),
-                                (&mut p_dsc as *mut u64).cast(),
-                                (&mut p_dts as *mut u64).cast(),
-                                (&mut p_ids as *mut u64).cast(),
-                                (&mut p_w as *mut u64).cast(),
-                                (&mut p_mid as *mut u64).cast(),
-                                (&mut p_sho as *mut u64).cast(),
-                                (&mut p_shg as *mut u64).cast(),
-                                (&mut p_out as *mut u64).cast(),
-                            ];
-                            launch_pdl_if_supported(
-                                det_down_fn,
-                                (512, b as u32, 1),
-                                (128, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args,
-                            )
-                        }
-                    })?
-                } else {
-                    let dn_grp_fn = k
-                        .moe_nvfp4_down_reduce_grouped_sm120
-                        .as_ref()
-                        .expect("verified by select_moe_decode_path");
-                    time_gpu_loop(&self.backend, WARMUP, ITERS, || {
-                        let mut p_du8 = moe.down_u8.device_ptr();
-                        let mut p_dsc = moe.down_sc.device_ptr();
-                        let mut p_dts = moe.down_ts.device_ptr();
-                        let mut p_cnt = s.expert_counts.device_ptr();
-                        let mut p_off = s.expert_offsets.device_ptr();
-                        let mut p_srt = s.sorted_tok_slot.device_ptr();
-                        let mut p_act = s.active_experts.device_ptr();
-                        let mut p_w = s.topk_weights.device_ptr();
-                        let mut p_mid = s.moe_mid.device_ptr();
-                        let mut p_out = s.block_out.device_ptr();
-                        // SAFETY: Kernel arguments match `moe_nvfp4_down_reduce_grouped_sm120` (10 args).
-                        unsafe {
-                            let mut args: [*mut c_void; 10] = [
-                                (&mut p_du8 as *mut u64).cast(),
-                                (&mut p_dsc as *mut u64).cast(),
-                                (&mut p_dts as *mut u64).cast(),
-                                (&mut p_cnt as *mut u64).cast(),
-                                (&mut p_off as *mut u64).cast(),
-                                (&mut p_srt as *mut u64).cast(),
-                                (&mut p_act as *mut u64).cast(),
-                                (&mut p_w as *mut u64).cast(),
-                                (&mut p_mid as *mut u64).cast(),
-                                (&mut p_out as *mut u64).cast(),
-                            ];
-                            launch_pdl_if_supported(
-                                dn_grp_fn,
-                                (512, max_active, 1),
-                                (128, 1, 1),
-                                0,
-                                stream,
-                                ctx.use_pdl,
-                                &mut args,
-                            )
-                        }
-                    })?
-                };
-                (Some(gu_us), Some(dn_us))
-            }
-            MoeDecodePath::GroupedPrefill => (None, None),
+            MoeDecodePath::DirectL2Batched
+            | MoeDecodePath::GroupedFp16x
+            | MoeDecodePath::GroupedPrefill => (None, None),
         };
 
         // 16. `lm_head_topk_greedy` (K=1), `lm_head_topk_stoch` (K=32), `topk_reduce`, `stochastic_verify`

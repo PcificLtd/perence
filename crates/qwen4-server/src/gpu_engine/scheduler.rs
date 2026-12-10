@@ -6013,14 +6013,7 @@ mod cuda_part {
             // The speculative pool's bytes leave `free` before the KV pages are sized.
             let want_spec =
                 parse_default_on_env(std::env::var("QWEN4_CONCURRENT_SPEC").ok().as_deref())
-                    && self
-                        .dflash2
-                        .as_ref()
-                        .is_some_and(|d| {
-                            d.fp8.is_some()
-                                || (d.nvfp4.is_some()
-                                    && self.kernels.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some())
-                        })
+                    && self.dflash2.as_ref().is_some_and(|d| d.fp8.is_some())
                     && self.kernels.v25_loaded().iter().all(|&ok| ok);
             let target_kv_pages =
                 target_concurrent_kv_pages_for_ctx(self.total_vram_bytes, self.config.max_seq_len);

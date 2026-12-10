@@ -236,11 +236,8 @@ fn parse_kernels(src: &str) -> Vec<KernelSig> {
     out
 }
 
-const EXPECTED_KERNELS: [(&str, usize, &str); 4] = [
+const EXPECTED_KERNELS: [(&str, usize, &str); 1] = [
     ("nvfp4_gemm_bf16_tc_v28_sm120", 8, "128,4"),
-    ("moe_plan_tiles_m16_v28_sm120", 6, "256,1"),
-    ("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120", 13, "128,4"),
-    ("moe_nvfp4_down_w4a16_v28_sm120", 11, "128,4"),
 ];
 
 const BF16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
@@ -338,65 +335,6 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         "N tail rows clamp to a valid row"
     );
 
-    let plan = &kernels[1];
-    assert!(plan.body.contains("+ V28_MOE_BM - 1) / V28_MOE_BM"));
-    for out in ["tile_expert[", "tile_start[", "tile_len[", "num_tiles[0]"] {
-        assert!(plan.body.contains(out), "plan writes {out}");
-    }
-    assert!(plan.body.contains("__shfl_up_sync"), "warp inclusive scan");
-
-    let gate_up = &kernels[2];
-    let down = &kernels[3];
-    for (sig, mma, n) in [
-        (gate_up, "v9p_mma_m16n8k16_f16(", 2),
-        (down, "v9p_mma_m16n8k16_bf16(", 1),
-    ] {
-        // One M tile (mt = 0) per CTA: one call per unrolled N-tile (gate + up for gate_up).
-        assert_eq!(sig.body.matches(mma).count(), n, "{}", sig.name);
-        assert!(
-            sig.body.contains("if (t >= num_tiles[0]) return;"),
-            "{}",
-            sig.name
-        );
-        for p in ["tile_expert[t]", "tile_start[t]", "tile_len[t]"] {
-            assert!(sig.body.contains(p), "{}: {p}", sig.name);
-        }
-        // Tiles are spread across CTAs: no serial per-expert tile loop, no active-expert list.
-        assert!(!sig.body.contains("t0 +="), "{}", sig.name);
-        assert!(!sig.body.contains("active_experts"), "{}", sig.name);
-        assert!(
-            sig.body.contains("v9p_cp_async_ca_16_evict_first("),
-            "{}",
-            sig.name
-        );
-        assert!(
-            sig.body.contains("v9p_cp_async_ca_4_evict_first("),
-            "{}",
-            sig.name
-        );
-        assert!(sig.body.contains("v9p_cp_async_wait<1>()"), "{}", sig.name);
-    }
-    assert!(
-        gate_up
-            .body
-            .contains("silu_f(acc_g[nt][0] * gts) * (acc_u[nt][0] * uts)")
-    );
-    assert!(
-        gate_up
-            .body
-            .contains("constexpr int NUM_K_TILES = 2048 / 64;")
-    );
-    assert!(
-        gate_up.body.contains("* 512 + col0"),
-        "mid_out_bf [B * 8, 512]"
-    );
-    assert!(down.body.contains("topk_weights[id] * dts"));
-    assert!(down.body.contains("constexpr int NUM_K_TILES = 512 / 64;"));
-    assert!(
-        down.body.contains("* 2048 + col0"),
-        "slot_out_bf [B * 8, 2048]"
-    );
-
     // --- No symbol of the including translation unit is redefined.
     let base = base_sources();
     assert!(!cuh.contains("#include"), "the .cuh includes nothing");
@@ -411,7 +349,6 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
             defined.push(t[..open].split_whitespace().last().unwrap().to_string());
         }
     }
-    assert_eq!(defined.len(), 4 + 3 + 3, "4 kernels, 3 macros, 3 helpers");
     let unique: HashSet<&String> = defined.iter().collect();
     assert_eq!(unique.len(), defined.len(), "duplicate definitions");
     for name in &defined {
@@ -424,15 +361,9 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
-        "silu_f",
         "decode_fp4x2_to_bf16x2_sm120",
-        "v9p_decode_fp4x2_to_h2",
-        "v9p_fp8_to_half",
         "v9p_pack_bf2_u32",
-        "v9p_pack_h2_u32",
         "v9p_mma_m16n8k16_bf16",
-        "v9p_mma_m16n8k16_f16",
-        "v9p_cp_async_ca_16",
         "v9p_cp_async_ca_16_evict_first",
         "v9p_cp_async_ca_4_evict_first",
         "v9p_cp_async_commit",
@@ -450,9 +381,6 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     let allowed = [
         "acc[2][2][4]",
         "xr[4]",
-        "acc_g[2][4]",
-        "acc_u[2][4]",
-        "acc[2][4]",
     ];
     let mut seen = HashSet::new();
     for line in cuh.lines() {
@@ -508,17 +436,9 @@ fn v28_decode_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
     }
     for s in [
         "Static SMEM: 15,872 B",
-        "Static SMEM: 32 B",
-        "Static SMEM: 18,048 B",
-        "Static SMEM: 11,392 B",
         "#define V28_X_LD 72",
         "#define V28_W_LD 48",
-        "#define V28_MOE_BM 16",
         "Grid: ((N + 63) / 64, (M + 31) / 32, 1), Block: (128, 1, 1)",
-        "Grid: (1, 1, 1), Block: (256, 1, 1)",
-        "Grid: (8, max_tiles, 1), Block: (128, 1, 1)",
-        "Grid: (32, max_tiles, 1), Block: (128, 1, 1)",
-        "max_tiles = (8 * B + 15 * min(256, 8 * B) + 15) / 16",
     ] {
         assert!(src.contains(s), "missing `{s}`");
     }

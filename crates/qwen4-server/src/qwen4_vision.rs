@@ -1467,8 +1467,8 @@ mod cuda_vit {
     use super::{
         PreprocessedImage, VIT_DEPTH, VIT_HIDDEN_SIZE, VIT_INTERMEDIATE_SIZE, VIT_NUM_POS_EMBED,
         VIT_OUT_HIDDEN_SIZE, VIT_PATCH_DIM, VIT_ROPE_HALF_DIM, VIT_SPATIAL_MERGE_SIZE,
-        VitPackedInputLayout, compute_img_patch_offsets, interpolate_pos_embed_batch,
-        pack_vit_inputs_into, vit_attn_launch_config, vit_bias_gelu_bf16_grid, vit_tc_attn_grid,
+        VitPackedInputLayout, compute_img_patch_offsets,
+        pack_vit_inputs_into, vit_bias_gelu_bf16_grid, vit_tc_attn_grid,
     };
 
     const VIT_QKV_DIM: usize = VIT_HIDDEN_SIZE * 3;
@@ -2337,12 +2337,7 @@ mod cuda_vit {
     struct VitKernels {
         _module: Arc<PtxModule>,
         f32_to_bf16_vec: CudaFunction,
-        vit_layernorm_f32: CudaFunction,
-        vit_add_bias_gelu_tanh_f32: CudaFunction,
-        vit_add_bias_gelu_exact_f32: CudaFunction,
         vit_add_bias_residual_f32: CudaFunction,
-        vit_2d_rope_attn_f32: CudaFunction,
-        vit_2d_rope_attn_bf16_sm120: Option<CudaFunction>,
         vit_bf16_absmax_scale_f32: Option<CudaFunction>,
         vit_bf16_to_fp8_e4m3_tensor: Option<CudaFunction>,
         vit_resize_norm_patchify_rgb_v35_sm120: Option<CudaFunction>,
@@ -2354,14 +2349,7 @@ mod cuda_vit {
             let v9 = V9VitFastKernels::from_module(&module);
             Ok(Self {
                 f32_to_bf16_vec: module.get_function("f32_to_bf16_vec")?,
-                vit_layernorm_f32: module.get_function("vit_layernorm_f32")?,
-                vit_add_bias_gelu_tanh_f32: module.get_function("vit_add_bias_gelu_tanh_f32")?,
-                vit_add_bias_gelu_exact_f32: module.get_function("vit_add_bias_gelu_exact_f32")?,
                 vit_add_bias_residual_f32: module.get_function("vit_add_bias_residual_f32")?,
-                vit_2d_rope_attn_f32: module.get_function("vit_2d_rope_attn_f32")?,
-                vit_2d_rope_attn_bf16_sm120: module
-                    .get_function("vit_2d_rope_attn_bf16_sm120")
-                    .ok(),
                 vit_bf16_absmax_scale_f32: module
                     .get_function("vit_bf16_absmax_scale_f32")
                     .ok(),
@@ -2413,7 +2401,6 @@ mod cuda_vit {
 
     /// Live 27-block Qwen3-VL / Qwen4 Blackwell GPU Vision Encoder (`sm_121` & `sm_120a`).
     pub struct VisionEncoderGpu {
-        pos_embed_u16: Vec<u16>,
         pos_embed_bf16: VitWeightBuf,
         patch_embed_w: VitWeightBuf,
         patch_embed_b: VitWeightBuf,
@@ -2579,7 +2566,6 @@ mod cuda_vit {
             let fp8 = Self::try_build_fp8_pack(backend, &kernels, &blocks, &merger);
 
             Ok(Self {
-                pos_embed_u16,
                 pos_embed_bf16,
                 patch_embed_w,
                 patch_embed_b,
@@ -2782,10 +2768,6 @@ mod cuda_vit {
         }
 
         /// Returns `true` when the fast tiled `sm_120a` BF16 ViT FlashAttention kernel is active.
-        pub fn using_bf16_sm120_attn(&self) -> bool {
-            self.kernels.vit_2d_rope_attn_bf16_sm120.is_some()
-        }
-
         /// Returns `true` when all 4 V9 pure-BF16 ViT kernels were found in the loaded cubin.
         pub fn using_v9_pure_bf16_kernels(&self) -> bool {
             self.kernels.v9.is_complete()
@@ -2914,10 +2896,6 @@ mod cuda_vit {
 
             let pos_bytes =
                 read_bf16_bytes("pos_embed.weight", VIT_NUM_POS_EMBED * VIT_HIDDEN_SIZE)?;
-            let mut pos_embed_u16 = Vec::with_capacity(VIT_NUM_POS_EMBED * VIT_HIDDEN_SIZE);
-            for chunk in pos_bytes.chunks_exact(2) {
-                pos_embed_u16.push(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
             let mut pos_embed_dev = backend.alloc_device_bytes_raw(pos_bytes.len())?;
             pos_embed_dev.copy_from_host(&pos_bytes)?;
             let pos_embed_bf16 = VitWeightBuf::Owned(pos_embed_dev);
@@ -2986,7 +2964,6 @@ mod cuda_vit {
             let fp8 = Self::try_build_fp8_pack(backend, &kernels, &blocks, &merger);
 
             Ok(Self {
-                pos_embed_u16,
                 pos_embed_bf16,
                 patch_embed_w,
                 patch_embed_b,
@@ -3239,11 +3216,10 @@ mod cuda_vit {
                 grids.push(img.grid_thw);
             }
             let use_v9_bf16 = self.using_v9_pure_bf16_kernels();
-            let all_pos_embed = if use_v9_bf16 {
-                None
-            } else {
-                Some(interpolate_pos_embed_batch(&self.pos_embed_u16, &grids))
-            };
+            if !use_v9_bf16 {
+                bail!("VisionEncoderGpu requires V9 pure-BF16 ViT kernels in cubin");
+            }
+            let all_pos_embed: Option<Vec<f32>> = None;
 
             let stream = backend.raw_stream();
             self.cublas.bind_stream(stream)?;
@@ -3382,10 +3358,9 @@ mod cuda_vit {
             let d_sin_ptr = d_packed_in_ptr + layout.sin_offset as u64;
             let d_cu_seqlens_ptr = d_packed_in_ptr + layout.cu_seqlens_offset as u64;
             let d_grid_thw_ptr = d_packed_in_ptr + layout.grid_thw_offset as u64;
-            let d_pos_embed_ptr = d_packed_in_ptr + layout.pos_embed_offset as u64;
 
             // Shared high-water-mark scratch allocations reused across all 27 blocks, merger, and requests.
-            let act_elem_bytes = if use_v9_bf16 { 2 } else { 4 };
+            let act_elem_bytes = 2;
             let d_norm_ptr = ensure_device_buf(
                 &mut scratch.d_norm,
                 backend,
@@ -3792,193 +3767,6 @@ mod cuda_vit {
                     d_out_ptr,
                     (m_merged_i32, VIT_OUT_HIDDEN_SIZE as i32),
                 )?;
-            } else {
-                // 1. Patch embedding: x = patches @ patch_embed.w^T + patch_embed.b + pos_embed.
-                self.launch_f32_to_bf16(
-                    stream,
-                    d_patches_ptr,
-                    d_bf16_ptr,
-                    total_patches * VIT_PATCH_DIM,
-                )?;
-                self.cublas.gemm_bf16_f32(
-                    self.patch_embed_w.device_ptr(),
-                    d_bf16_ptr,
-                    d_x_ptr,
-                    (VIT_HIDDEN_SIZE as i32, n_i32, VIT_PATCH_DIM as i32),
-                )?;
-                self.launch_add_bias_residual(
-                    stream,
-                    d_x_ptr,
-                    self.patch_embed_b.device_ptr(),
-                    d_pos_embed_ptr,
-                    d_x_ptr,
-                    (n_i32, VIT_HIDDEN_SIZE as i32),
-                )?;
-
-                // 2. 27 ViT Transformer blocks.
-                for blk in &self.blocks {
-                    // Attention sub-block.
-                    self.launch_layernorm(
-                        stream,
-                        d_x_ptr,
-                        blk.norm1_w.device_ptr(),
-                        blk.norm1_b.device_ptr(),
-                        d_norm_ptr,
-                        (n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-                    self.launch_f32_to_bf16(
-                        stream,
-                        d_norm_ptr,
-                        d_bf16_ptr,
-                        total_patches * VIT_HIDDEN_SIZE,
-                    )?;
-                    self.cublas.gemm_bf16_f32(
-                        blk.qkv_w.device_ptr(),
-                        d_bf16_ptr,
-                        d_qkv_or_mlp_ptr,
-                        (VIT_QKV_DIM as i32, n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-                    self.launch_add_bias_residual(
-                        stream,
-                        d_qkv_or_mlp_ptr,
-                        blk.qkv_b.device_ptr(),
-                        0,
-                        d_qkv_or_mlp_ptr,
-                        (n_i32, VIT_QKV_DIM as i32),
-                    )?;
-                    self.launch_2d_rope_attn(
-                        stream,
-                        d_qkv_or_mlp_ptr,
-                        (d_cos_ptr, d_sin_ptr),
-                        d_cu_seqlens_ptr,
-                        d_attn_or_proj_ptr,
-                        (num_segs_i32, n_i32),
-                    )?;
-                    self.launch_f32_to_bf16(
-                        stream,
-                        d_attn_or_proj_ptr,
-                        d_bf16_ptr,
-                        total_patches * VIT_HIDDEN_SIZE,
-                    )?;
-                    self.cublas.gemm_bf16_f32(
-                        blk.proj_w.device_ptr(),
-                        d_bf16_ptr,
-                        d_attn_or_proj_ptr,
-                        (VIT_HIDDEN_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-                    self.launch_add_bias_residual(
-                        stream,
-                        d_attn_or_proj_ptr,
-                        blk.proj_b.device_ptr(),
-                        d_x_ptr,
-                        d_x_ptr,
-                        (n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-
-                    // MLP sub-block (gelu_pytorch_tanh).
-                    self.launch_layernorm(
-                        stream,
-                        d_x_ptr,
-                        blk.norm2_w.device_ptr(),
-                        blk.norm2_b.device_ptr(),
-                        d_norm_ptr,
-                        (n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-                    self.launch_f32_to_bf16(
-                        stream,
-                        d_norm_ptr,
-                        d_bf16_ptr,
-                        total_patches * VIT_HIDDEN_SIZE,
-                    )?;
-                    self.cublas.gemm_bf16_f32(
-                        blk.fc1_w.device_ptr(),
-                        d_bf16_ptr,
-                        d_qkv_or_mlp_ptr,
-                        (VIT_INTERMEDIATE_SIZE as i32, n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-                    self.launch_add_bias_gelu_tanh(
-                        stream,
-                        d_qkv_or_mlp_ptr,
-                        blk.fc1_b.device_ptr(),
-                        (n_i32, VIT_INTERMEDIATE_SIZE as i32),
-                    )?;
-                    self.launch_f32_to_bf16(
-                        stream,
-                        d_qkv_or_mlp_ptr,
-                        d_bf16_ptr,
-                        total_patches * VIT_INTERMEDIATE_SIZE,
-                    )?;
-                    self.cublas.gemm_bf16_f32(
-                        blk.fc2_w.device_ptr(),
-                        d_bf16_ptr,
-                        d_attn_or_proj_ptr,
-                        (VIT_HIDDEN_SIZE as i32, n_i32, VIT_INTERMEDIATE_SIZE as i32),
-                    )?;
-                    self.launch_add_bias_residual(
-                        stream,
-                        d_attn_or_proj_ptr,
-                        blk.fc2_b.device_ptr(),
-                        d_x_ptr,
-                        d_x_ptr,
-                        (n_i32, VIT_HIDDEN_SIZE as i32),
-                    )?;
-                }
-
-                // 3. Patch merger (`use_postshuffle_norm = false`, pre-norm over 1152 then view as [N/4, 4608]).
-                self.launch_layernorm(
-                    stream,
-                    d_x_ptr,
-                    self.merger.norm_w.device_ptr(),
-                    self.merger.norm_b.device_ptr(),
-                    d_norm_ptr,
-                    (n_i32, VIT_HIDDEN_SIZE as i32),
-                )?;
-                self.launch_f32_to_bf16(
-                    stream,
-                    d_norm_ptr,
-                    d_bf16_ptr,
-                    total_merged * VIT_MERGER_HIDDEN_SIZE,
-                )?;
-                self.cublas.gemm_bf16_f32(
-                    self.merger.fc1_w.device_ptr(),
-                    d_bf16_ptr,
-                    d_qkv_or_mlp_ptr,
-                    (
-                        VIT_MERGER_HIDDEN_SIZE as i32,
-                        m_merged_i32,
-                        VIT_MERGER_HIDDEN_SIZE as i32,
-                    ),
-                )?;
-                self.launch_add_bias_gelu_exact(
-                    stream,
-                    d_qkv_or_mlp_ptr,
-                    self.merger.fc1_b.device_ptr(),
-                    (m_merged_i32, VIT_MERGER_HIDDEN_SIZE as i32),
-                )?;
-                self.launch_f32_to_bf16(
-                    stream,
-                    d_qkv_or_mlp_ptr,
-                    d_bf16_ptr,
-                    total_merged * VIT_MERGER_HIDDEN_SIZE,
-                )?;
-                self.cublas.gemm_bf16_f32(
-                    self.merger.fc2_w.device_ptr(),
-                    d_bf16_ptr,
-                    d_out_ptr,
-                    (
-                        VIT_OUT_HIDDEN_SIZE as i32,
-                        m_merged_i32,
-                        VIT_MERGER_HIDDEN_SIZE as i32,
-                    ),
-                )?;
-                self.launch_add_bias_residual(
-                    stream,
-                    d_out_ptr,
-                    self.merger.fc2_b.device_ptr(),
-                    0,
-                    d_out_ptr,
-                    (m_merged_i32, VIT_OUT_HIDDEN_SIZE as i32),
-                )?;
             }
 
             // Record GPU-only completion marker on `stream` without stalling the host CPU:
@@ -4028,103 +3816,6 @@ mod cuda_vit {
             Ok(())
         }
 
-        fn launch_layernorm(
-            &self,
-            stream: *mut c_void,
-            x: u64,
-            w: u64,
-            b: u64,
-            out: u64,
-            dims: (i32, i32),
-        ) -> anyhow::Result<()> {
-            let mut p_x = x;
-            let mut p_w = w;
-            let mut p_b = b;
-            let mut p_out = out;
-            let (mut n, mut d) = dims;
-            let mut eps = VIT_LAYER_NORM_EPS;
-            let mut args: [*mut c_void; 7] = [
-                ptr::from_mut(&mut p_x).cast(),
-                ptr::from_mut(&mut p_w).cast(),
-                ptr::from_mut(&mut p_b).cast(),
-                ptr::from_mut(&mut p_out).cast(),
-                ptr::from_mut(&mut n).cast(),
-                ptr::from_mut(&mut d).cast(),
-                ptr::from_mut(&mut eps).cast(),
-            ];
-            // SAFETY: Parameter layout matches `vit_layernorm_f32` in `qwen4_sm121.cu`.
-            unsafe {
-                self.kernels.vit_layernorm_f32.launch(
-                    (n as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )?;
-            }
-            Ok(())
-        }
-
-        fn launch_add_bias_gelu_tanh(
-            &self,
-            stream: *mut c_void,
-            data: u64,
-            bias: u64,
-            dims: (i32, i32),
-        ) -> anyhow::Result<()> {
-            let mut p_data = data;
-            let mut p_bias = bias;
-            let (mut m, mut n_out) = dims;
-            let mut args: [*mut c_void; 4] = [
-                ptr::from_mut(&mut p_data).cast(),
-                ptr::from_mut(&mut p_bias).cast(),
-                ptr::from_mut(&mut m).cast(),
-                ptr::from_mut(&mut n_out).cast(),
-            ];
-            let grid_x = ((m as usize) * (n_out as usize)).div_ceil(256) as u32;
-            // SAFETY: Parameter layout matches `vit_add_bias_gelu_tanh_f32` in `qwen4_sm121.cu`.
-            unsafe {
-                self.kernels.vit_add_bias_gelu_tanh_f32.launch(
-                    (grid_x, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )?;
-            }
-            Ok(())
-        }
-
-        fn launch_add_bias_gelu_exact(
-            &self,
-            stream: *mut c_void,
-            data: u64,
-            bias: u64,
-            dims: (i32, i32),
-        ) -> anyhow::Result<()> {
-            let mut p_data = data;
-            let mut p_bias = bias;
-            let (mut m, mut n_out) = dims;
-            let mut args: [*mut c_void; 4] = [
-                ptr::from_mut(&mut p_data).cast(),
-                ptr::from_mut(&mut p_bias).cast(),
-                ptr::from_mut(&mut m).cast(),
-                ptr::from_mut(&mut n_out).cast(),
-            ];
-            let grid_x = ((m as usize) * (n_out as usize)).div_ceil(256) as u32;
-            // SAFETY: Parameter layout matches `vit_add_bias_gelu_exact_f32` in `qwen4_sm121.cu`.
-            unsafe {
-                self.kernels.vit_add_bias_gelu_exact_f32.launch(
-                    (grid_x, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    &mut args,
-                )?;
-            }
-            Ok(())
-        }
-
         fn launch_add_bias_residual(
             &self,
             stream: *mut c_void,
@@ -4148,7 +3839,7 @@ mod cuda_vit {
                 ptr::from_mut(&mut n_out).cast(),
             ];
             let grid_x = ((m as usize) * (n_out as usize)).div_ceil(256) as u32;
-            // SAFETY: Parameter layout matches `vit_add_bias_residual_f32` in `qwen4_sm121.cu`.
+            // SAFETY: Parameter layout matches `vit_add_bias_residual_f32`.
             unsafe {
                 self.kernels.vit_add_bias_residual_f32.launch(
                     (grid_x, 1, 1),
@@ -4157,47 +3848,6 @@ mod cuda_vit {
                     stream,
                     &mut args,
                 )?;
-            }
-            Ok(())
-        }
-
-        fn launch_2d_rope_attn(
-            &self,
-            stream: *mut c_void,
-            qkv: u64,
-            rope_cos_sin: (u64, u64),
-            cu_seqlens: u64,
-            attn_out: u64,
-            counts: (i32, i32),
-        ) -> anyhow::Result<()> {
-            let mut p_qkv = qkv;
-            let (mut p_cos, mut p_sin) = rope_cos_sin;
-            let mut p_cu = cu_seqlens;
-            let mut p_out = attn_out;
-            let (mut num_imgs_v, mut n_v) = counts;
-            let mut args: [*mut c_void; 7] = [
-                ptr::from_mut(&mut p_qkv).cast(),
-                ptr::from_mut(&mut p_cos).cast(),
-                ptr::from_mut(&mut p_sin).cast(),
-                ptr::from_mut(&mut p_cu).cast(),
-                ptr::from_mut(&mut p_out).cast(),
-                ptr::from_mut(&mut num_imgs_v).cast(),
-                ptr::from_mut(&mut n_v).cast(),
-            ];
-            if let Some(ref sm120_fn) = self.kernels.vit_2d_rope_attn_bf16_sm120 {
-                let (grid, block) = vit_attn_launch_config(n_v as usize, true);
-                // SAFETY: Parameter layout matches `vit_2d_rope_attn_bf16_sm120` in `qwen4_sm120.cu`.
-                unsafe {
-                    sm120_fn.launch(grid, block, 0, stream, &mut args)?;
-                }
-            } else {
-                let (grid, block) = vit_attn_launch_config(n_v as usize, false);
-                // SAFETY: Parameter layout matches `vit_2d_rope_attn_f32` in `qwen4_sm121.cu`.
-                unsafe {
-                    self.kernels
-                        .vit_2d_rope_attn_f32
-                        .launch(grid, block, 0, stream, &mut args)?;
-                }
             }
             Ok(())
         }

@@ -2451,26 +2451,18 @@ pub const V25_DFLASH2_EMBED: usize = 0;
 pub const V25_DFLASH2_GEMM_FP8: usize = 1;
 pub const V25_DFLASH2_GEMM_BF16: usize = 2;
 pub const V25_DFLASH2_QK_NORM_ROPE: usize = 3;
-pub const V25_DFLASH2_ATTN: usize = 4;
-pub const V25_DFLASH2_SELECTOR: usize = 5;
-pub const V25_DFLASH2_GATHER_TAIL: usize = 6;
-pub const V25_SHORTLIST_LMHEAD: usize = 7;
-pub const V25_GDN_CONV: usize = 8;
-pub const V25_GDN_CONV_ROLLBACK: usize = 9;
-pub const V25_GDN_PINGPONG: usize = 10;
-pub const V25_GDN_REPLAY: usize = 11;
-pub const V25_FULL_ATTN_PREP: usize = 12;
-pub const V25_FULL_ATTN_VERIFY: usize = 13;
-pub const V25_PLE_VERIFY: usize = 14;
-pub const V25_PLE_ROLLBACK: usize = 15;
-pub const V25_STOCH_VERIFY: usize = 17;
+pub const V25_DFLASH2_SELECTOR: usize = 4;
+pub const V25_DFLASH2_GATHER_TAIL: usize = 5;
+pub const V25_GDN_CONV: usize = 6;
+pub const V25_GDN_CONV_ROLLBACK: usize = 7;
+pub const V25_FULL_ATTN_PREP: usize = 8;
+pub const V25_FULL_ATTN_VERIFY: usize = 9;
+pub const V25_PLE_VERIFY: usize = 10;
+pub const V25_PLE_ROLLBACK: usize = 11;
 
 /// Smallest non-speculative concurrent step that takes the batched `cuBLASLt` `lm_head` (one GEMM
 /// for all rows instead of `C / 8` serial fused top-k chunks; `C = 1..=16` uses 510-CTA V30 B16).
 pub const CONCURRENT_BATCHED_LMHEAD_MIN_C: usize = 17;
-
-/// Index of `gpu_logits_topk32_stage1_v25_sm120` in [`V25_KERNEL_ABI`].
-pub const V25_LOGITS_TOPK32_STAGE1: usize = 16;
 
 impl ThinkingBudgetTracker {
     /// `None` without both think ids or without any budget.
@@ -5702,10 +5694,9 @@ pub fn dflash2_shortlist_stage1_partials(v21_shortlist: bool) -> i32 {
 pub fn should_use_v21_dflash2_conv_proj(v21_dflash2: bool, has_kernel: bool) -> bool {
     v21_dflash2 && has_kernel
 }
-pub const V34_DFLASH2_GEMM_FP8_M16N8K32: usize = 11;
-pub const V34_DFLASH2_GEMM_NVFP4_TC: usize = 12;
-pub const V34_DFLASH2_GATE_UP_SWIGLU_FP8: usize = 13;
-pub const V34_DFLASH2_ATTN_SLIDING_1X_QKT: usize = 14;
+pub const V34_DFLASH2_GEMM_FP8_M16N8K32: usize = 7;
+pub const V34_DFLASH2_GATE_UP_SWIGLU_FP8: usize = 8;
+pub const V34_DFLASH2_ATTN_SLIDING_1X_QKT: usize = 9;
 
 /// Maximum rows accepted per launch by V25 batched DFlash2 GEMM kernels (`B <= 1024`).
 pub const DFLASH2_INGEST_BATCHED_GEMM_MAX_ROWS: usize = 1024;
@@ -5717,7 +5708,7 @@ pub fn dflash2_ingest_batched_tile_rows(count: usize, batched_gemm_loaded: bool)
     (count > DFLASH2_BLOCK_SIZE && batched_gemm_loaded)
         .then_some(DFLASH2_INGEST_BATCHED_GEMM_MAX_ROWS)
 }
-pub const V29_DFLASH2_SHORTLIST_DYNLEN: usize = 5;
+pub const V29_DFLASH2_SHORTLIST_DYNLEN: usize = 3;
 
 /// `true` when a single-stream prefill chunk runs the MTP head over its rows. With DFlash2
 /// loaded MTP never drafts once the ring is valid, so the per-chunk MTP KV fill is dead work
@@ -6299,10 +6290,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) eps: f32,
         /// PDL launches (`ctx.use_pdl`).
         pub(in crate::gpu_engine) use_pdl: bool,
-        /// `QWEN4_V17_TC`.
-        pub(in crate::gpu_engine) v17_tc: bool,
-        /// `QWEN4_V18_TC`.
-        pub(in crate::gpu_engine) v18_tc: bool,
         /// `QWEN4_V19`.
         pub(in crate::gpu_engine) v19: bool,
         /// `QWEN4_V21_DFLASH2`.
@@ -6315,9 +6302,8 @@ mod cuda_part {
         /// The V21 tensor-core attention when selected for the 8-token block; the attention and
         /// its reduce both take their split count from this choice.
         pub(in crate::gpu_engine) fn attn_v21(&self) -> Option<&CudaFunction> {
-            self.k
-                .attn_sliding_v21
-                .filter(|_| should_use_v21_dflash2_attn(self.v21_dflash2, DFLASH2_BLOCK_SIZE, true))
+            should_use_v21_dflash2_attn(self.v21_dflash2, DFLASH2_BLOCK_SIZE, true)
+                .then_some(self.k.attn_sliding_v21)
         }
 
         /// The V21 fused pre-block conv projection + grouped conv when selected.
@@ -6346,29 +6332,6 @@ mod cuda_part {
         }
     }
 
-    /// NVFP4 E2M1 block-16 copies of the 5 layers' `qkv` / `o` / `gate` / `up` / `down` linears
-    /// (`QWEN4_DFLASH2_NVFP4`). Their BF16 originals are then never uploaded and no FP8 copy is made.
-    pub(in crate::gpu_engine) struct Dflash2Nvfp4Weights {
-        pub(in crate::gpu_engine) weights: DeviceBuffer,
-        pub(in crate::gpu_engine) scales: DeviceBuffer,
-        pub(in crate::gpu_engine) tensor_scales: Vec<f32>,
-        pub(in crate::gpu_engine) layout: Dflash2Nvfp4Layout,
-    }
-
-    impl Dflash2Nvfp4Weights {
-        pub(in crate::gpu_engine) fn w(&self, m: Dflash2Nvfp4Mat) -> u64 {
-            self.weights.device_ptr() + m.w_off as u64
-        }
-
-        pub(in crate::gpu_engine) fn s(&self, m: Dflash2Nvfp4Mat) -> u64 {
-            self.scales.device_ptr() + m.s_off as u64
-        }
-
-        pub(in crate::gpu_engine) fn ts(&self, m: Dflash2Nvfp4Mat) -> f32 {
-            self.tensor_scales[m.ts]
-        }
-    }
-
     /// One of the four large per-layer DFlash2 linears (`kv` is the context view of `qkv`).
     #[derive(Clone, Copy)]
     pub(in crate::gpu_engine) enum Dflash2Proj {
@@ -6388,7 +6351,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) weights: DeviceBuffer,
         pub(in crate::gpu_engine) layout: Dflash2Layout,
         pub(in crate::gpu_engine) fp8: Option<Dflash2Fp8Weights>,
-        pub(in crate::gpu_engine) nvfp4: Option<Dflash2Nvfp4Weights>,
         /// `[5][K|V][2048, 2, 128]` BF16: layer `l` K at `2l * 1 MiB`, V at `(2l + 1) * 1 MiB`.
         pub(in crate::gpu_engine) ring: DeviceBuffer,
         /// `[max_tap_b, 5 * 2048]` BF16 target hidden states captured at layers 20/24/28/32/36.
@@ -6493,13 +6455,6 @@ mod cuda_part {
     pub(in crate::gpu_engine) const DFLASH2_CTRL_CTX_START_BYTE_OFF: u64 = 8;
     pub(in crate::gpu_engine) const DFLASH2_RNG_SUBSTREAM: u32 = 300;
 
-    pub(in crate::gpu_engine) struct Dflash2HostNvfp4 {
-        pub(in crate::gpu_engine) weights: Vec<u8>,
-        pub(in crate::gpu_engine) scales: Vec<u8>,
-        pub(in crate::gpu_engine) tensor_scales: Vec<f32>,
-        pub(in crate::gpu_engine) layout: Dflash2Nvfp4Layout,
-    }
-
     pub(in crate::gpu_engine) struct Dflash2HostFp8 {
         pub(in crate::gpu_engine) weights: Vec<u8>,
         pub(in crate::gpu_engine) scales: Vec<f32>,
@@ -6511,19 +6466,17 @@ mod cuda_part {
         pub(in crate::gpu_engine) layout: Dflash2Layout,
         pub(in crate::gpu_engine) host_bf16: Vec<u8>,
         pub(in crate::gpu_engine) fp8: Option<Dflash2HostFp8>,
-        pub(in crate::gpu_engine) nvfp4: Option<Dflash2HostNvfp4>,
         pub(in crate::gpu_engine) prepare_ms: f64,
         pub(in crate::gpu_engine) fp8_cache_hit: bool,
     }
 
     impl Dflash2HostPayload {
-        /// Prepares DFlash2 host buffers (config + compact BF16 + optional FP8/NVFP4 quantized
+        /// Prepares DFlash2 host buffers (config + compact BF16 + optional FP8 quantized
         /// weights) off the CUDA thread so it overlaps `.q4bin` streaming at boot.
-        pub(in crate::gpu_engine) fn prepare(dir: &Path, (fp8, nvfp4): (bool, bool), enable_fp8_cache: bool) -> Result<Self> {
+        pub(in crate::gpu_engine) fn prepare(dir: &Path, fp8: bool, enable_fp8_cache: bool) -> Result<Self> {
             let t0 = Instant::now();
             let cfg = Dflash2Config::load(dir)?;
-            let want_fp8_only = fp8 && !nvfp4;
-            let source_fp = if want_fp8_only && enable_fp8_cache {
+            let source_fp = if fp8 && enable_fp8_cache {
                 dflash2_dir_source_fingerprint(dir).ok()
             } else {
                 None
@@ -6563,7 +6516,6 @@ mod cuda_part {
                                 scales: hit.fp8_scales,
                                 layout: fp8_layout,
                             }),
-                            nvfp4: None,
                             prepare_ms,
                             fp8_cache_hit: true,
                         });
@@ -6590,38 +6542,7 @@ mod cuda_part {
                 }
                 host[c.dst..c.dst + c.bytes].copy_from_slice(src);
             }
-            let nvfp4 = if nvfp4 {
-                let nv_layout = plan_dflash2_nvfp4_layout();
-                let mut q = vec![0u8; nv_layout.weight_bytes];
-                let mut sc = vec![0u8; nv_layout.scale_bytes];
-                let mut tensor_scales = vec![0f32; nv_layout.tensor_scales];
-                let gate_bytes = DFLASH2_INTERMEDIATE * DFLASH2_HIDDEN * 2;
-                for (ly, nl) in layout.layers.iter().zip(&nv_layout.layers) {
-                    for (src_off, m) in [
-                        (ly.qkv_proj, nl.qkv),
-                        (ly.o_proj, nl.o),
-                        (ly.gate_up_proj, nl.gate),
-                        (ly.gate_up_proj + gate_bytes, nl.up),
-                        (ly.down_proj, nl.down),
-                    ] {
-                        tensor_scales[m.ts] = quantize_rows_nvfp4_into(
-                            &host[src_off..src_off + m.n * m.k * 2],
-                            m.k,
-                            &mut q[m.w_off..m.w_off + m.n * m.k / 2],
-                            &mut sc[m.s_off..m.s_off + m.n * m.k / 16],
-                        );
-                    }
-                }
-                Some(Dflash2HostNvfp4 {
-                    weights: q,
-                    scales: sc,
-                    tensor_scales,
-                    layout: nv_layout,
-                })
-            } else {
-                None
-            };
-            let fp8 = if fp8 && nvfp4.is_none() {
+            let fp8 = if fp8 {
                 let fp8_layout = plan_dflash2_fp8_layout();
                 let mut q = vec![0u8; fp8_layout.weight_bytes];
                 let mut sc = vec![0f32; fp8_layout.scale_bytes / 4];
@@ -6653,14 +6574,13 @@ mod cuda_part {
             } else {
                 None
             };
-            let (layout, host_bf16) = if fp8.is_some() || nvfp4.is_some() {
-                let include_fc = fp8.is_some();
-                let compact = compact_dflash2_layout_for_fp8(&layout, include_fc);
+            let (layout, host_bf16) = if fp8.is_some() {
+                let compact = compact_dflash2_layout_for_fp8(&layout, true);
                 let mut packed = vec![0u8; compact.total_bytes];
                 let kept = layout
                     .copies
                     .iter()
-                    .filter(|c| !dflash2_drops_from_bf16(&c.name, include_fc));
+                    .filter(|c| !dflash2_drops_from_bf16(&c.name, true));
                 for (new, old) in compact.copies.iter().zip(kept) {
                     packed[new.dst..new.dst + new.bytes]
                         .copy_from_slice(&host[old.dst..old.dst + old.bytes]);
@@ -6696,7 +6616,6 @@ mod cuda_part {
                 layout,
                 host_bf16,
                 fp8,
-                nvfp4,
                 prepare_ms,
                 fp8_cache_hit: false,
             })
@@ -6717,32 +6636,8 @@ mod cuda_part {
                 layout,
                 host_bf16,
                 fp8: host_fp8,
-                nvfp4: host_nvfp4,
                 ..
             } = payload;
-            let nvfp4 = match host_nvfp4 {
-                Some(h) => {
-                    let mut weights = backend
-                        .alloc_device_bytes_raw(h.layout.weight_bytes)
-                        .context("alloc DFlash2 NVFP4 weights")?;
-                    weights
-                        .copy_from_host(&h.weights)
-                        .context("upload DFlash2 NVFP4 weights")?;
-                    let mut scales = backend
-                        .alloc_device_bytes_raw(h.layout.scale_bytes)
-                        .context("alloc DFlash2 NVFP4 block scales")?;
-                    scales
-                        .copy_from_host(&h.scales)
-                        .context("upload DFlash2 NVFP4 block scales")?;
-                    Some(Dflash2Nvfp4Weights {
-                        weights,
-                        scales,
-                        tensor_scales: h.tensor_scales,
-                        layout: h.layout,
-                    })
-                }
-                None => None,
-            };
             let fp8 = match host_fp8 {
                 Some(h) => {
                     let mut weights = backend
@@ -6794,7 +6689,6 @@ mod cuda_part {
                 weights,
                 layout,
                 fp8,
-                nvfp4,
                 ring: backend
                     .alloc_device_bytes(dflash2_ring_kv_bytes())
                     .context("alloc DFlash2 BF16 ring KV")?,
@@ -6917,12 +6811,7 @@ mod cuda_part {
             (&mut b_a as *mut i32).cast(),
             (&mut add as *mut i32).cast(),
         ];
-        let (func, dims) = match dl.k.gemv_bf16_tc_v18 {
-            Some(tc) if should_use_v18_dflash2_bf16(dl.v18_tc, b, n, k, true) => {
-                (tc, v18_dflash2_gemv_bf16_launch(n))
-            }
-            _ => (dl.k.gemv_b8, v15_gemv_b8_launch(n)),
-        };
+        let (func, dims) = (dl.k.gemv_bf16_tc_v18, v18_dflash2_gemv_bf16_launch(n));
         launch_v15(func, dims, dl.stream, dl.use_pdl, &mut args)
     }
 
@@ -6977,43 +6866,7 @@ mod cuda_part {
         launch_v15(kernel.0, kernel.1, dl.stream, dl.use_pdl, &mut args)
     }
 
-    /// `dflash2_gemv_nvfp4_tc_b8_v19_sm120`: `Y[B, N] = X[B, K] @ dequant(W_nvfp4[N, K])^T` for
-    /// `B <= 8` (BF16 `X` / `Y`), 8 rows per launch for `rows > 8` (context ingest).
-    pub(in crate::gpu_engine) fn launch_dflash2_gemv_nvfp4(
-        dl: &Dflash2Launch<'_>,
-        nv: &Dflash2Nvfp4Weights,
-        m: Dflash2Nvfp4Mat,
-        x: u64,
-        y: u64,
-        rows: usize,
-    ) -> Result<()> {
-        let Some(func) = dl.k.gemv_nvfp4_v19 else {
-            bail!("DFlash2 NVFP4 linears loaded without `{V19_DFLASH2_GEMV_NVFP4_TC_B8}`");
-        };
-        let (n, k) = (m.n, m.k);
-        for (off, cnt) in dflash2_gemv_chunks(rows) {
-            let (mut pw, mut ps, mut ts) = (nv.w(m), nv.s(m), nv.ts(m));
-            let (mut px, mut py) = (x + (off * k * 2) as u64, y + (off * n * 2) as u64);
-            let (mut n_a, mut k_a, mut b_a, mut add) = (n as i32, k as i32, cnt as i32, 0i32);
-            let mut args: [*mut c_void; 9] = [
-                (&mut pw as *mut u64).cast(),
-                (&mut ps as *mut u64).cast(),
-                (&mut ts as *mut f32).cast(),
-                (&mut px as *mut u64).cast(),
-                (&mut py as *mut u64).cast(),
-                (&mut n_a as *mut i32).cast(),
-                (&mut k_a as *mut i32).cast(),
-                (&mut b_a as *mut i32).cast(),
-                (&mut add as *mut i32).cast(),
-            ];
-            launch_v15(func, v19_dflash2_gemv_nvfp4_launch(n), dl.stream, dl.use_pdl, &mut args)?;
-        }
-        Ok(())
-    }
-
     /// Layer `l`'s MLP up half over the 8-token block: `mid = silu(x @ gate^T) * (x @ up^T)`.
-    /// NVFP4 linears run the fused V19 gate + up + SwiGLU in one launch; BF16 / FP8 run the
-    /// fused `gate_up` projection then `dflash2_swiglu_bf16_v15_sm120`.
     pub(in crate::gpu_engine) fn launch_dflash2_mlp_gate_up_swiglu(
         dl: &Dflash2Launch<'_>,
         d: &Dflash2Gpu,
@@ -7022,37 +6875,6 @@ mod cuda_part {
         mid: u64,
         blk: usize,
     ) -> Result<()> {
-        if let Some(nv) = d.nvfp4.as_ref() {
-            let Some(func) = dl.k.gate_up_swiglu_nvfp4_v19 else {
-                bail!("DFlash2 NVFP4 linears loaded without `{V19_DFLASH2_GATE_UP_SWIGLU_NVFP4_TC_B8}`");
-            };
-            let nl = &nv.layout.layers[l];
-            let (mut pg, mut psg, mut tg) = (nv.w(nl.gate), nv.s(nl.gate), nv.ts(nl.gate));
-            let (mut pu, mut psu, mut tu) = (nv.w(nl.up), nv.s(nl.up), nv.ts(nl.up));
-            let (mut px, mut pmid) = (x, mid);
-            let (mut inter, mut k_a, mut b_a) =
-                (DFLASH2_INTERMEDIATE as i32, DFLASH2_HIDDEN as i32, blk as i32);
-            let mut args: [*mut c_void; 11] = [
-                (&mut pg as *mut u64).cast(),
-                (&mut psg as *mut u64).cast(),
-                (&mut tg as *mut f32).cast(),
-                (&mut pu as *mut u64).cast(),
-                (&mut psu as *mut u64).cast(),
-                (&mut tu as *mut f32).cast(),
-                (&mut px as *mut u64).cast(),
-                (&mut pmid as *mut u64).cast(),
-                (&mut inter as *mut i32).cast(),
-                (&mut k_a as *mut i32).cast(),
-                (&mut b_a as *mut i32).cast(),
-            ];
-            return launch_v15(
-                func,
-                v19_dflash2_gate_up_swiglu_launch(DFLASH2_INTERMEDIATE),
-                dl.stream,
-                dl.use_pdl,
-                &mut args,
-            );
-        }
         launch_dflash2_proj(dl, d, l, Dflash2Proj::GateUp, x, d.blk_mlp_gu.device_ptr(), blk)?;
         let mut p_gu = d.blk_mlp_gu.device_ptr();
         let mut p_mid = mid;
@@ -7121,18 +6943,6 @@ mod cuda_part {
             Dflash2Proj::GateUp => (2 * inter, h),
             Dflash2Proj::Down => (h, inter),
         };
-        if let Some(nv) = d.nvfp4.as_ref() {
-            let nl = &nv.layout.layers[l];
-            let m = match proj {
-                Dflash2Proj::Qkv => nl.qkv,
-                Dflash2Proj::Kv => nl.kv(),
-                Dflash2Proj::O => nl.o,
-                Dflash2Proj::Down => nl.down,
-                Dflash2Proj::GateUp => bail!("DFlash2 NVFP4 gate/up runs fused with its SwiGLU"),
-            };
-            debug_assert_eq!((m.n, m.k), (n, k));
-            return launch_dflash2_gemv_nvfp4(dl, nv, m, x, y, rows);
-        }
         let Some(fp8) = d.fp8.as_ref() else {
             let ly = &d.layout.layers[l];
             let off = match proj {
@@ -7156,8 +6966,7 @@ mod cuda_part {
         launch_dflash2_gemv_fp8_rows(dl, fp8, m, x, y, rows)
     }
 
-    /// FP8 matrix `m` over `rows` BF16 rows, 8 per launch: the V17 tensor-core GEMV when
-    /// eligible for the chunk, else the V16 FP8 GEMV.
+    /// FP8 matrix `m` over `rows` BF16 rows, 8 per launch using `dflash2_gemv_fp8_tc_b8_v17_sm120`.
     pub(in crate::gpu_engine) fn launch_dflash2_gemv_fp8_rows(
         dl: &Dflash2Launch<'_>,
         fp8: &Dflash2Fp8Weights,
@@ -7166,17 +6975,12 @@ mod cuda_part {
         y: u64,
         rows: usize,
     ) -> Result<()> {
-        let Some(func) = dl.k.gemv_fp8_b8 else {
-            bail!("DFlash2 FP8 linears loaded without `{V16_DFLASH2_GEMV_FP8_B8}`");
+        let Some(tc) = dl.k.gemv_fp8_tc_v17 else {
+            bail!("DFlash2 FP8 linears loaded without `dflash2_gemv_fp8_tc_b8_v17_sm120`");
         };
         let (n, k) = (m.n, m.k);
+        let kernel = (tc, v17_tc_gemv_launch(n));
         for (off, cnt) in dflash2_gemv_chunks(rows) {
-            let kernel = match dl.k.gemv_fp8_tc_v17 {
-                Some(tc) if should_use_v17_dflash2_fp8(dl.v17_tc, cnt, n, k, true) => {
-                    (tc, v17_tc_gemv_launch(n))
-                }
-                _ => (func, v16_dflash2_gemv_fp8_launch(n)),
-            };
             launch_dflash2_gemv_fp8(
                 dl,
                 kernel,
@@ -7394,21 +7198,17 @@ mod cuda_part {
             (&mut splits as *mut i32).cast(),
             (&mut causal as *mut i32).cast(),
         ];
-        let (func, dims) = match v21 {
-            Some(tc) => (tc, v21_dflash2_attn_tc_launch(blk, splits)),
-            None => (dl.k.attn_sliding, v15_attn_sliding_launch(blk)),
-        };
+        let (func, dims) = (dl.k.attn_sliding_v21, v21_dflash2_attn_tc_launch(blk, splits));
         launch_v15(func, dims, dl.stream, dl.use_pdl, &mut args)
     }
 
-    /// `dflash2_attn_reduce_v15_sm120`: merges `d.splitkv_*` into `d.blk_attn_out` over the
-    /// split count the attention used (16 after the V21 attention, else 4).
+    /// `dflash2_attn_reduce_v15_sm120`: merges `d.splitkv_*` into `d.blk_attn_out`.
     pub(in crate::gpu_engine) fn launch_dflash2_attn_reduce(dl: &Dflash2Launch<'_>, d: &Dflash2Gpu, blk: usize) -> Result<()> {
         let mut p_out = d.blk_attn_out.device_ptr();
         let mut p_po = d.splitkv_out.device_ptr();
         let mut p_pm = d.splitkv_m.device_ptr();
         let mut p_pl = d.splitkv_l.device_ptr();
-        let mut splits = dflash2_attn_splits(dl.attn_v21().is_some());
+        let mut splits = dflash2_attn_splits(true);
         let mut b_a = blk as i32;
         let mut args: [*mut c_void; 6] = [
             (&mut p_po as *mut u64).cast(),
@@ -7425,19 +7225,6 @@ mod cuda_part {
             dl.use_pdl,
             &mut args,
         )
-    }
-
-    /// `dflash2_bf16_to_f32_v15_sm120` over `total` elements.
-    pub(in crate::gpu_engine) fn launch_dflash2_bf16_to_f32(dl: &Dflash2Launch<'_>, src: u64, dst: u64, total: usize) -> Result<()> {
-        let mut p_src = src;
-        let mut p_dst = dst;
-        let mut total_a = total as i32;
-        let mut args: [*mut c_void; 3] = [
-            (&mut p_src as *mut u64).cast(),
-            (&mut p_dst as *mut u64).cast(),
-            (&mut total_a as *mut i32).cast(),
-        ];
-        launch_v15(dl.k.bf16_to_f32, v15_bf16_to_f32_launch(total), dl.stream, dl.use_pdl, &mut args)
     }
 
     /// `dflash2_selector_walk_v15_sm120`: the `rows`-step candidate walk writing the draft ids
@@ -7594,9 +7381,7 @@ mod cuda_part {
             0,
             count,
         )?;
-        let has_kv_batched = if d.nvfp4.is_some() {
-            k.v34[V34_DFLASH2_GEMM_NVFP4_TC].is_some()
-        } else if d.fp8.is_some() {
+        let has_kv_batched = if d.fp8.is_some() {
             k.v25_multi_slot[V25_DFLASH2_GEMM_FP8].is_some()
         } else {
             k.v25_multi_slot[V25_DFLASH2_GEMM_BF16].is_some()
@@ -7608,18 +7393,7 @@ mod cuda_part {
                     let tile = (count - off).min(max_tile);
                     let x_tile = d.ctx_norm.device_ptr() + (off * DFLASH2_HIDDEN * 2) as u64;
                     let y_tile = d.ctx_kv.device_ptr() + (off * DFLASH2_KV_ROWS * 2) as u64;
-                    if let Some(nv) = d.nvfp4.as_ref() {
-                        let kv_mat = nv.layout.layers[l].kv();
-                        launch_v34_gemm_nvfp4_dflash2(
-                            dl,
-                            k,
-                            nv,
-                            kv_mat,
-                            (x_tile, y_tile),
-                            tile,
-                            kv_mat.n,
-                        )?;
-                    } else if let Some(fp8) = d.fp8.as_ref() {
+                    if let Some(fp8) = d.fp8.as_ref() {
                         launch_v25_gemm_fp8(
                             dl,
                             k,
@@ -7693,31 +7467,6 @@ mod cuda_part {
             dl.stream,
             dl.use_pdl,
             &mut kernel_args![pw, ps, px, py, n_a, k_a, b_a, add],
-        )
-    }
-
-    /// Multi-slot NVFP4 TC GEMM for DFlash2 (`QWEN4_DFLASH2_NVFP4=1` concurrent draft/ingest).
-    /// `out_ld` is the output row stride in BF16 elements (`m.n` for dense `[B, N]`, or `2 * m.n`
-    /// for interleaved `[B, 2*inter]` gate+up rows consumed by `dflash2_swiglu_bf16_v15_sm120`).
-    pub(in crate::gpu_engine) fn launch_v34_gemm_nvfp4_dflash2(
-        dl: &Dflash2Launch<'_>,
-        k: &Kernels,
-        nv: &Dflash2Nvfp4Weights,
-        m: Dflash2Nvfp4Mat,
-        (x, y): (u64, u64),
-        b: usize,
-        out_ld: usize,
-    ) -> Result<()> {
-        let (mut pw, mut ps, mut ts, mut px, mut py) = (nv.w(m), nv.s(m), nv.ts(m), x, y);
-        let (mut n_a, mut k_a, mut b_a, mut add, mut ld_a) =
-            (m.n as i32, m.k as i32, b as i32, 0i32, out_ld as i32);
-        launch_v34(
-            k,
-            V34_DFLASH2_GEMM_NVFP4_TC,
-            ((m.n.div_ceil(32) as u32, b.div_ceil(16) as u32, 1), (128, 1, 1)),
-            dl.stream,
-            dl.use_pdl,
-            &mut kernel_args![pw, ps, ts, px, py, n_a, k_a, b_a, add, ld_a],
         )
     }
 
@@ -7857,8 +7606,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) gdn_head_done: DeviceBuffer,
         // [8, 8, 256] f32 V18 split-K `hc_down` partials.
         pub(in crate::gpu_engine) hc_low_partials: DeviceBuffer,
-        // [16] u32 V18 `hc_down` per-tile done counters (zeroed once, self-resetting).
-        pub(in crate::gpu_engine) hc_down_done: DeviceBuffer,
         // [1] u32 V20 top-8 router arrival counter (zeroed once; the last router block resets it).
         pub(in crate::gpu_engine) router_done: DeviceBuffer,
         // [MAX_DECODE_BATCH, 256] fp16 V21 fused HC low-rank activations (4 KiB).
@@ -7955,13 +7702,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) v27_ws_g: DeviceBuffer,        // [chunks16, 32, 16] f32
         pub(in crate::gpu_engine) v27_ws_solve: DeviceBuffer,    // [chunks16, 32, 16, 16] f32
         pub(in crate::gpu_engine) v27_ws_mqk: DeviceBuffer,      // [chunks16, 32, 16, 16] f32
-        // V28 16-row MoE tile plan (`v28_moe_tile_scratch_bytes`):
-        pub(in crate::gpu_engine) v28_tile_expert: DeviceBuffer, // [v28_max_tiles] i32
-        pub(in crate::gpu_engine) v28_tile_start: DeviceBuffer,  // [v28_max_tiles] i32
-        pub(in crate::gpu_engine) v28_tile_len: DeviceBuffer,    // [v28_max_tiles] i32
-        pub(in crate::gpu_engine) v28_num_tiles: DeviceBuffer,   // [1] i32
-        /// `v28_moe_max_tiles(max_b)`: capacity of the V28 tile plan buffers.
-        pub(in crate::gpu_engine) v28_max_tiles: usize,
         pub(in crate::gpu_engine) mm_embeds_buf: Option<DeviceBuffer>,
     }
 
@@ -8319,32 +8059,16 @@ mod cuda_part {
                         1,
                         &mut hc_state,
                     )?;
-                    let used_shortlist = if let (Some(out_id_ptr), Some(short_dev)) =
-                        (shortlist_out_id_ptr, self.lm_head_shortlist_ids.as_ref())
-                    {
-                        dispatch_shortlist_lm_head_argmax(
-                            &ctx,
-                            &self.lm_head,
-                            &self.scratch,
-                            (self.scratch.x_in.device_ptr(), final_x_fp16),
-                            (short_dev.device_ptr(), self.shortlist_ids_host.len() as i32),
-                            out_id_ptr,
-                        )?
-                    } else {
-                        false
-                    };
-                    if !used_shortlist {
-                        launch_dense_with_fp16x(
-                            &ctx,
-                            &self.lm_head,
-                            self.scratch.x_in.device_ptr(),
-                            final_x_fp16,
-                            self.scratch.logits.device_ptr(),
-                            1,
-                        )?;
-                        if let Some(out_id_ptr) = shortlist_out_id_ptr {
-                            dispatch_gpu_argmax(&ctx, &self.scratch, out_id_ptr, 1)?;
-                        }
+                    launch_dense_with_fp16x(
+                        &ctx,
+                        &self.lm_head,
+                        self.scratch.x_in.device_ptr(),
+                        final_x_fp16,
+                        self.scratch.logits.device_ptr(),
+                        1,
+                    )?;
+                    if let Some(out_id_ptr) = shortlist_out_id_ptr {
+                        dispatch_gpu_argmax(&ctx, &self.scratch, out_id_ptr, 1)?;
                     }
                 }
                 LmHeadMode::LastTokenGpuTopK { top_k } => {
@@ -8359,21 +8083,24 @@ mod cuda_part {
                         &mut hc_state,
                     )?;
                     let out_id_ptr = shortlist_out_id_ptr.unwrap_or(0u64);
-                    let used_short = if use_shortlist_for_topk
+                    let short_partials = if use_shortlist_for_topk
                         && let Some(short_dev) = self.lm_head_shortlist_ids.as_ref()
                     {
-                        dispatch_shortlist_lmhead_topk(
+                        dispatch_shortlist_lmhead_topk_b8(
                             &ctx,
                             &self.lm_head,
                             &self.scratch,
                             (self.scratch.x_in.device_ptr(), final_x_fp16),
                             (short_dev.device_ptr(), self.shortlist_ids_host.len() as i32),
+                            1,
                             top_k,
                         )?
                     } else {
-                        false
+                        None
                     };
-                    if !used_short {
+                    let num_partials = if let Some(p) = short_partials {
+                        p
+                    } else {
                         let ok = dispatch_fused_lmhead_topk(
                             &ctx,
                             &self.lm_head,
@@ -8387,10 +8114,6 @@ mod cuda_part {
                                 "MTP eager LastTokenGpuTopK requires NVFP4 lm_head + V8 topk kernels"
                             );
                         }
-                    }
-                    let num_partials = if used_short {
-                        ctx.sm_grid.shortlist_v16_partials
-                    } else {
                         ctx.sm_grid.full_lmhead_partials
                     };
                     dispatch_topk_softmax_filter_reduce(
@@ -8411,33 +8134,16 @@ mod cuda_part {
                 LmHeadMode::AllTokens => {
                     let final_x_fp16 =
                         launch_hc_mix(&ctx, &mtp.final_hc, &self.scratch, b_i32, &mut hc_state)?;
-                    let used_shortlist = if b == 1
-                        && let (Some(out_id_ptr), Some(short_dev)) =
-                            (shortlist_out_id_ptr, self.lm_head_shortlist_ids.as_ref())
-                    {
-                        dispatch_shortlist_lm_head_argmax(
-                            &ctx,
-                            &self.lm_head,
-                            &self.scratch,
-                            (self.scratch.x_in.device_ptr(), final_x_fp16),
-                            (short_dev.device_ptr(), self.shortlist_ids_host.len() as i32),
-                            out_id_ptr,
-                        )?
-                    } else {
-                        false
-                    };
-                    if !used_shortlist {
-                        launch_dense_with_fp16x(
-                            &ctx,
-                            &self.lm_head,
-                            self.scratch.x_in.device_ptr(),
-                            final_x_fp16,
-                            self.scratch.logits.device_ptr(),
-                            b_i32,
-                        )?;
-                        if let Some(out_id_ptr) = shortlist_out_id_ptr {
-                            dispatch_gpu_argmax(&ctx, &self.scratch, out_id_ptr, b_i32)?;
-                        }
+                    launch_dense_with_fp16x(
+                        &ctx,
+                        &self.lm_head,
+                        self.scratch.x_in.device_ptr(),
+                        final_x_fp16,
+                        self.scratch.logits.device_ptr(),
+                        b_i32,
+                    )?;
+                    if let Some(out_id_ptr) = shortlist_out_id_ptr {
+                        dispatch_gpu_argmax(&ctx, &self.scratch, out_id_ptr, b_i32)?;
                     }
                 }
             }
@@ -8680,19 +8386,7 @@ mod cuda_part {
                 let use_fused_topk = self.can_use_fused_nvfp4_lmhead_topk();
                 let num_drafts = req.num_drafts.min(MAX_VERIFY_DRAFTS);
                 let draft_base = self.scratch.mtp_draft_ids_dev.device_ptr();
-                let has_shortlist_kernel = if use_fused_topk {
-                    self.kernels
-                        .gemv_nvfp4_lmhead_shortlist_topk_b1_sm120
-                        .is_some()
-                } else {
-                    self.kernels
-                        .gemv_nvfp4_lmhead_shortlist_argmax_b1_sm120
-                        .is_some()
-                };
-                let use_shortlist = req.use_shortlist
-                    && self.use_sm120
-                    && self.lm_head_shortlist_ids.is_some()
-                    && has_shortlist_kernel;
+                let use_shortlist = false;
                 let graph_mode = match (is_stochastic, use_shortlist) {
                     (false, true) => MtpGraphMode::ShortlistGreedy,
                     (false, false) => MtpGraphMode::FullVocabGreedy,
@@ -9261,7 +8955,6 @@ mod cuda_part {
                         num_drafts: round.mtp_steps,
                         sampling: plan_ctx.sampling,
                         generated_tokens: plan_ctx.generated_tokens,
-                        use_shortlist: plan_ctx.use_mtp_shortlist,
                         out_mode: plan_ctx.out_mode,
                         req_seed: plan_ctx.req_seed,
                     },
@@ -9454,7 +9147,6 @@ mod cuda_part {
                     num_drafts: mtp_k,
                     sampling: plan_ctx.sampling,
                     generated_tokens: plan_ctx.generated_tokens,
-                    use_shortlist: plan_ctx.use_mtp_shortlist,
                     out_mode: plan_ctx.out_mode,
                     req_seed: plan_ctx.req_seed,
                 },
@@ -9684,8 +9376,6 @@ mod cuda_part {
                 stream: self.backend.raw_stream(),
                 eps: d.cfg.rms_norm_eps,
                 use_pdl: self.use_pdl,
-                v17_tc: self.v17_tc,
-                v18_tc: self.v18_tc,
                 v19: self.v19,
                 v21_dflash2: self.v21_dflash2,
                 v21_dflash2_conv: self.v21_dflash2_conv,
@@ -9761,7 +9451,7 @@ mod cuda_part {
         /// [`dflash2_store_ring_snapshot`] for what happens to the displaced snapshot.
         pub(in crate::gpu_engine) fn dflash2_snapshot_ring(&mut self, write: Dflash2RingWrite) -> Result<()> {
             self.dflash2_apply_ring_purges()?;
-            let allow_partial = self.kernels.dflash2_attn_partial_v31.is_some();
+            let allow_partial = self.kernels.v34[V34_DFLASH2_ATTN_SLIDING_1X_QKT].is_some();
             let Some(d) = self.dflash2.as_mut() else {
                 return Ok(());
             };
@@ -9812,8 +9502,9 @@ mod cuda_part {
                 use_mtp_shortlist,
                 self.dflash2_shortlist,
                 self.kernels
-                    .gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120
-                    .is_some(),
+                    .gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120
+                    .is_some()
+                    || self.kernels.dflash2_shortlist_lmhead_w4a4_v33_sm120.is_some(),
                 self.lm_head_shortlist_ids.is_some(),
             )
         }
@@ -9903,8 +9594,6 @@ mod cuda_part {
                 stream,
                 eps: d.cfg.rms_norm_eps,
                 use_pdl: ctx.use_pdl,
-                v17_tc: ctx.v17_tc,
-                v18_tc: ctx.v18_tc,
                 v19: ctx.v19,
                 v21_dflash2: ctx.v21_dflash2,
                 v21_dflash2_conv: ctx.v21_dflash2_conv,
@@ -10002,28 +9691,28 @@ mod cuda_part {
             let rows = out_rows.clamp(1, blk.saturating_sub(1).clamp(1, DFLASH2_MAX_DRAFTS));
             let tail = b_norm + (h * 2) as u64;
             launch_dflash2_gemv(&dl, d.w(d.layout.hidden_proj), tail, d.blk_proj_hidden.device_ptr(), DFLASH2_SELECTOR_RANK, h, rows)?;
-            let x_fp16_direct = if let Some(conv_fn) = self.kernels.dflash2_bf16_to_fp16_v34_sm120.as_ref() {
-                let mut p_src = tail;
-                let mut p_dst = s.x_bf16_tmp.device_ptr();
-                let mut total = (rows * h) as i32;
-                // SAFETY: Arguments match `dflash2_bf16_to_fp16_v34_sm120` (3 args).
-                unsafe {
-                    let mut args = kernel_args![p_src, p_dst, total];
-                    launch_pdl_if_supported(
-                        conv_fn,
-                        ((rows * h).div_ceil(2048) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        dl.stream,
-                        dl.use_pdl,
-                        &mut args,
-                    )?;
-                }
-                Some(s.x_bf16_tmp.device_ptr())
-            } else {
-                launch_dflash2_bf16_to_f32(&dl, tail, s.x_in.device_ptr(), rows * h)?;
-                None
-            };
+            let conv_fn = self
+                .kernels
+                .dflash2_bf16_to_fp16_v34_sm120
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("DFlash2 draft requires dflash2_bf16_to_fp16_v34_sm120"))?;
+            let mut p_src = tail;
+            let mut p_dst = s.x_bf16_tmp.device_ptr();
+            let mut total = (rows * h) as i32;
+            // SAFETY: Arguments match `dflash2_bf16_to_fp16_v34_sm120` (3 args).
+            unsafe {
+                let mut args = kernel_args![p_src, p_dst, total];
+                launch_pdl_if_supported(
+                    conv_fn,
+                    ((rows * h).div_ceil(2048) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    dl.stream,
+                    dl.use_pdl,
+                    &mut args,
+                )?;
+            }
+            let x_fp16_direct = Some(s.x_bf16_tmp.device_ptr());
             let stage1_partials = self.emit_dflash2_lmhead_topk(ctx, rows, use_shortlist, x_fp16_direct)?;
             // Stage 2 under the fixed `T = 1` control: exact top-32 ids sorted by descending
             // logit (ties to the lower id) and their softmax over those 32.
@@ -10586,8 +10275,6 @@ mod cuda_part {
                 stream,
                 eps: d.cfg.rms_norm_eps,
                 use_pdl: ctx.use_pdl,
-                v17_tc: ctx.v17_tc,
-                v18_tc: ctx.v18_tc,
                 v19: ctx.v19,
                 v21_dflash2: ctx.v21_dflash2,
                 v21_dflash2_conv: ctx.v21_dflash2_conv,
@@ -10660,7 +10347,28 @@ mod cuda_part {
                         h,
                         rows,
                     ),
-                    "bf16_to_f32" => launch_dflash2_bf16_to_f32(&dl, tail, s.x_in.device_ptr(), rows * h),
+                    "bf16_to_f32" => {
+                        let conv_fn = self
+                            .kernels
+                            .dflash2_bf16_to_fp16_v34_sm120
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("missing dflash2_bf16_to_fp16_v34_sm120"))?;
+                        let mut p_src = tail;
+                        let mut p_dst = s.x_bf16_tmp.device_ptr();
+                        let mut total = (rows * h) as i32;
+                        unsafe {
+                            let mut args = kernel_args![p_src, p_dst, total];
+                            launch_pdl_if_supported(
+                                conv_fn,
+                                ((rows * h).div_ceil(2048) as u32, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                dl.stream,
+                                dl.use_pdl,
+                                &mut args,
+                            )
+                        }
+                    }
                     "shortlist_lmhead" => self.emit_dflash2_lmhead_topk(&ctx, rows, use_shortlist, None).map(drop),
                     "topk_reduce" => self.emit_dflash2_topk_reduce(&ctx, rows, partials),
                     "selector_walk" => launch_dflash2_selector_walk(&dl, d, s, rows),

@@ -3936,15 +3936,9 @@ pub(crate) fn cache_snap_with_pool(
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_GDN_VERIFY_NORM_GATE_ARGS: usize = 16;
 #[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) const V14_MOE_DOWN_SHARED_REDUCE: &str = "moe_nvfp4_down_shared_reduce_v14_sm120";
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) const V14_MOE_DOWN_SHARED_REDUCE_ARGS: usize = 12;
-#[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_MOE_DOWN_SHARED_GATED_REDUCE: &str = "moe_nvfp4_down_shared_gated_reduce_v14_sm120";
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS: usize = 13;
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) const V14_SMALL_N_K8192_B8: &str = "gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120";
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) const V14_PLE_MULTI_SLOT: &str = "fused_ple_engram_layer1_multi_slot_v14_sm120";
 /// `[32]` `u32` per-head arrival counters of the V14 GDN kernel (zeroed once; self-resetting).
@@ -3969,13 +3963,6 @@ pub(in crate::gpu_engine) fn v14_ple_multi_slot_launch(c: usize) -> ((u32, u32, 
     ((4, c as u32, 1), (256, 1, 1))
 }
 
-/// V14.1 `hc.down` GEMV (`[256, 8192]`, 80 launches per step) for `B = 3..=8`. `B = 2` keeps
-/// `small_n_b2` (2.66 us at 6 blocks/SM) and `B = 1` keeps `small_n_b1`.
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn should_use_v14_small_n_k8192_b8(use_sm120: bool, k: i32, b: i32, has_kernel: bool) -> bool {
-    use_sm120 && has_kernel && k == 8192 && (3..=8).contains(&b)
-}
-
 /// V14.1 gated MoE down: routed down-reduce + shared down + `sigmoid(shared_gate_w . x)` in one
 /// launch. It takes priority over `fused_top8_and_shared_down_*`, so the prelude runs only the
 /// router and neither the shared down GEMV nor the shared gate GEMV launches.
@@ -3996,28 +3983,6 @@ pub(in crate::gpu_engine) fn select_v14_moe_down_shared_gated(
         && staged_path_selected
         && shared_shapes_ok
         && gate_shape_ok
-}
-
-/// V14 MoE replaces the staged routed down-reduce and the separate shared-expert down launch.
-/// When the prelude already fused shared down into `fused_top8_and_shared_down_*`, that kernel
-/// cannot run router-only, so switching would add a router and a gate launch: keep V13 there.
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn select_v14_moe_down_shared(
-    enabled: bool,
-    use_sm120: bool,
-    b: i32,
-    has_kernel: bool,
-    staged_path_selected: bool,
-    shared_down_already_fused: bool,
-    shared_shapes_ok: bool,
-) -> bool {
-    enabled
-        && use_sm120
-        && has_kernel
-        && (1..=16).contains(&b)
-        && staged_path_selected
-        && !shared_down_already_fused
-        && shared_shapes_ok
 }
 
 #[cfg(any(feature = "cuda", test))]

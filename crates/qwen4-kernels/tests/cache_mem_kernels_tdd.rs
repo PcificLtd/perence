@@ -15,8 +15,6 @@ fn cache_mem_cuh_abi_symbols_included_without_duplicates() {
     for sym in [
         "kv_fp8_scatter_gather_all_layers_sm120",
         "ssm_conv_copy_all_layers_sm120",
-        "qsa_pooled_k_f32_to_bf16_sm120",
-        "qsa_pooled_k_bf16_to_f32_sm120",
         "copy_mapped_slices_sm120",
     ] {
         let needle = format!("void {sym}(");

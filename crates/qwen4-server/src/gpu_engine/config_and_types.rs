@@ -1896,17 +1896,6 @@ pub(in crate::gpu_engine) fn select_fused_proj_batch_variant(
     }
 }
 
-/// V8-P3 + Bug #3 fix: selects deterministic zero-`atomicAdd` `moe_nvfp4_down_reduce_l2_batched_sm120`
-/// (with 1 KiB SMEM LUT and fused `shared_out` + `shared_gate`) for `B >= 2` on `sm_120a`.
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn should_use_deterministic_moe_down_reduce(
-    use_sm120: bool,
-    b: i32,
-    has_l2_batched_down: bool,
-) -> bool {
-    use_sm120 && (2..=65_535).contains(&b) && has_l2_batched_down
-}
-
 /// Chooses the Split-KV split count for `fused_full_attn_decode_fp8_d256_batched_devpos` across
 /// `B = 1..=8` so `16 * num_splits * B` saturates all 170 SMs on RTX 5090 within `splitkv_out`.
 #[cfg(any(feature = "cuda", test))]
@@ -2109,13 +2098,6 @@ pub(in crate::gpu_engine) fn plan_decode_graph_mode(
     }
 }
 
-/// Split-K factor for `gemv_nvfp4_b1_sm120_splitk`: uses `4` when `K >= 4096` or `N <= 64` (such
-/// as `in_proj_a` / `in_proj_b` with `N = 32, K = 2048`) to saturate RTX 5090's 170 SMs.
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn sm120_gemv_split_k(n_arg: i32, k_arg: i32) -> u32 {
-    if k_arg >= 4096 || n_arg <= 64 { 4 } else { 2 }
-}
-
 /// Enables Blackwell Programmatic Dependent Launch (`cuLaunchKernelEx`) on `sm_120a` GPUs.
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn should_enable_pdl(profile: &HardwareProfile) -> bool {
@@ -2295,19 +2277,6 @@ pub(in crate::gpu_engine) fn select_nvfp4_fp16x_gemv_kernel(
     }
 }
 
-/// MoE execution path selected by batch size `B` on RTX 5090 (`sm_120a`).
-#[cfg(any(feature = "cuda", test))]
-#[inline]
-pub(in crate::gpu_engine) fn should_use_v10_small_n_b2(b: i32, has_small_n_b2: bool) -> bool {
-    (1..=2).contains(&b) && has_small_n_b2
-}
-
-#[cfg(any(feature = "cuda", test))]
-#[inline]
-pub(in crate::gpu_engine) fn should_use_v11_small_n_b4(b: i32, has_small_n_b4: bool) -> bool {
-    (3..=8).contains(&b) && has_small_n_b4
-}
-
 #[cfg(any(feature = "cuda", test))]
 #[inline]
 pub(in crate::gpu_engine) fn should_use_v10_lmhead_topk_b2(b: i32, has_topk_b2: bool) -> bool {
@@ -2453,11 +2422,6 @@ pub(in crate::gpu_engine) fn can_use_fused_hc_norm_down_nvfp4_b1(
 }
 
 #[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn can_use_fused_hc_up_mix_nvfp4_batched_sm120(use_sm120: bool, b: i32, has_kernel: bool) -> bool {
-    use_sm120 && (1..=4).contains(&b) && has_kernel
-}
-
-#[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn can_use_fused_hc_up_mix_v7(use_sm120: bool, b: i32, has_kernel: bool) -> bool {
     use_sm120 && (1..=MAX_DECODE_BATCH as i32).contains(&b) && has_kernel
 }
@@ -2481,21 +2445,6 @@ pub(in crate::gpu_engine) fn select_hc_inject_combine_path(
     } else {
         HcInjectCombinePath::Legacy
     }
-}
-
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn moe_max_active_experts(b: i32) -> u32 {
-    ((b.max(0) as usize) * 8).min(qwen4_core::NUM_EXPERTS) as u32
-}
-
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn can_use_fast_moe_router(use_sm120: bool, b: i32, has_kernel: bool) -> bool {
-    use_sm120 && b > 0 && has_kernel
-}
-
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn can_use_fused_hc_up_mix_fp16_sm120(use_sm120: bool, b: i32, has_kernel: bool) -> bool {
-    use_sm120 && (1..=4).contains(&b) && has_kernel
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -2562,34 +2511,6 @@ pub(in crate::gpu_engine) fn can_use_fused_qkv_proj_3way(
 #[cfg(any(feature = "cuda", test))]
 pub(in crate::gpu_engine) fn can_use_gdn_rmsnorm_silu_gate_fp16(use_sm120: bool, b: i32, has_kernel: bool) -> bool {
     use_sm120 && (1..=MAX_DECODE_BATCH as i32).contains(&b) && has_kernel
-}
-
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn can_use_fused_shared_gate_up_swiglu_fp16x_sm120(
-    use_sm120: bool,
-    b: i32,
-    both_nvfp4_aligned: bool,
-    has_x_fp16: bool,
-    has_kernel: bool,
-) -> bool {
-    use_sm120 && (1..=4).contains(&b) && both_nvfp4_aligned && has_x_fp16 && has_kernel
-}
-
-#[cfg(any(feature = "cuda", test))]
-pub(in crate::gpu_engine) fn can_use_fused_shared_down_gated_nvfp4_b1(
-    use_sm120: bool,
-    b: i32,
-    down_is_nvfp4_2048x512: bool,
-    gate_is_bf16_1x2048: bool,
-    has_fused_shared_kernel: bool,
-    has_sm120_down_reduce: bool,
-) -> bool {
-    use_sm120
-        && (1..=4).contains(&b)
-        && down_is_nvfp4_2048x512
-        && gate_is_bf16_1x2048
-        && has_fused_shared_kernel
-        && has_sm120_down_reduce
 }
 
 #[cfg(any(feature = "cuda", test))]
@@ -3722,30 +3643,24 @@ pub fn v21_profile_fields(
 /// Frozen V25 kernel ABI: `(name, parameter count)`, the 8 batched DFlash2 kernels of
 /// `qwen4_sm120_pro6000_dflash2.cuh` then the 10 verify / rollback kernels of
 /// `qwen4_sm120_pro6000_verify.cuh`. All optional: older cubins report them missing.
-pub const V25_KERNEL_ABI: [(&str, usize); 18] = [
+pub const V25_KERNEL_ABI: [(&str, usize); 12] = [
     ("dflash2_embed_multi_slot_v25_sm120", 6),
     ("dflash2_gemm_fp8_tc_batched_v25_sm120", 8),
     ("dflash2_gemm_bf16_tc_batched_v25_sm120", 7),
     ("dflash2_qk_norm_rope_multi_slot_v25_sm120", 15),
-    ("dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120", 13),
     ("dflash2_candidate_selector_walk_multi_slot_v25_sm120", 17),
     ("dflash2_gather_tail_rows_v25_sm120", 5),
-    ("gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120", 11),
     ("gdn_conv1d_silu_multi_slot_verify_v25_sm120", 7),
     ("gdn_conv_rollback_all30_multi_slot_v25_sm120", 7),
-    ("gdn_verify_pingpong_multi_slot_v25_sm120", 18),
-    ("gdn_replay_all30_multi_slot_v25_sm120", 10),
     ("full_attn_prep_mrope_kv_paged_verify_v25_sm120", 20),
     ("full_attn_paged_fp8_verify_tc_v25_sm120", 17),
     ("ple_engram_layer1_verify_multi_slot_v25_sm120", 12),
     ("ple_conv_rollback_multi_slot_v25_sm120", 6),
-    ("gpu_logits_topk32_stage1_v25_sm120", 7),
-    ("lmhead_stoch_verify_multi_slot_v25_sm120", 17),
 ];
 
 /// Wave 1B fields `/debug/profile` reports: how many of the [`V25_KERNEL_ABI`] kernels the
 /// cubin exports (`loaded[i]` is entry `i`) and the names of the missing ones.
-pub fn v25_profile_fields(loaded: &[bool; 18]) -> serde_json::Value {
+pub fn v25_profile_fields(loaded: &[bool; V25_KERNEL_ABI.len()]) -> serde_json::Value {
     let missing: Vec<&str> = V25_KERNEL_ABI
         .iter()
         .zip(loaded)
@@ -3765,14 +3680,11 @@ pub fn v25_profile_fields(loaded: &[bool; 18]) -> serde_json::Value {
 // ============================================================================================
 
 /// Frozen V26 kernel ABI of `qwen4_sm120_prefill_v26.cuh`: `(name, parameter count)`.
-pub const V26_KERNEL_ABI: [(&str, usize); 8] = [
+pub const V26_KERNEL_ABI: [(&str, usize); 5] = [
     ("nvfp4_quantize_rows_v26_sm120", 7),
     ("moe_plan_tiles_v26_sm120", 2),
     ("moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120", 14),
     ("moe_nvfp4_w4a4_down_tc_v26_sm120", 12),
-    ("qsa_indexer_prep_pool_v26_sm120", 11),
-    ("qsa_indexer_score_topk_v26_sm120", 9),
-    ("full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120", 11),
     ("full_attn_paged_fp8_qsa_sparse_verify_v26_sm120", 16),
 ];
 
@@ -3781,43 +3693,31 @@ pub const V26_NVFP4_QUANTIZE_ROWS: usize = 0;
 pub const V26_MOE_PLAN_TILES: usize = 1;
 pub const V26_MOE_W4A4_GATE_UP: usize = 2;
 pub const V26_MOE_W4A4_DOWN: usize = 3;
-pub const V26_QSA_PREP_POOL: usize = 4;
-pub const V26_QSA_SCORE_TOPK: usize = 5;
-pub const V26_QSA_SPARSE_PREFILL: usize = 6;
-pub const V26_QSA_SPARSE_VERIFY: usize = 7;
+pub const V26_QSA_SPARSE_VERIFY: usize = 4;
 
 /// V34 Blackwell GB10 (`sm_121a`) architecture-fix kernel ABI (`qwen4_sm120_v34.cuh`):
 /// `(name, parameter count)`.
-pub const V34_KERNEL_ABI: [(&str, usize); 15] = [
-    ("qsa_indexer_prep_pool_mrope3d_v34_sm120", 13),
+pub const V34_KERNEL_ABI: [(&str, usize); 10] = [
     ("full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120", 20),
     ("full_attn_paged_fp8_verify_tc_pack4_v34_sm120", 17),
     ("moe_group_and_plan_tiles_v34_sm120", 7),
     ("moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120", 20),
     ("moe_w4a4_tma_down_reduce_v34_sm120", 12),
-    ("gemm_bf16_f32_tc_sm121_v34_sm120", 6),
-    ("fused_gdn_in_proj_ab_bf16_tc_v34_sm120", 9),
-    ("fused_qkv_3way_w4a4_tc_v34_sm120", 20),
     ("full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120", 9),
     ("gdn_verify_deferred_replay_v34_sm120", 20),
     ("dflash2_gemm_fp8_m16n8k32_v34_sm120", 8),
-    ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 10),
     ("dflash2_gate_up_swiglu_fp8_v34_sm120", 7),
     ("dflash2_attn_sliding_1x_qkt_v34_sm120", 14),
 ];
 
 /// Indices into [`V34_KERNEL_ABI`] (and `Kernels::v34`).
-pub const V34_QSA_PREP_POOL_MROPE3D: usize = 0;
-pub const V34_QSA_SPARSE_VERIFY_SPLITK: usize = 1;
-pub const V34_PAGED_VERIFY_PACK4: usize = 2;
-pub const V34_MOE_GROUP_AND_PLAN: usize = 3;
-pub const V34_MOE_TMA_GATE_UP_QUANT: usize = 4;
-pub const V34_MOE_TMA_DOWN_REDUCE: usize = 5;
-pub const V34_GEMM_BF16_F32_TC: usize = 6;
-pub const V34_FUSED_GDN_IN_PROJ_AB: usize = 7;
-pub const V34_FUSED_QKV_3WAY_W4A4: usize = 8;
-pub const V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL: usize = 9;
-pub const V34_GDN_VERIFY_DEFERRED_REPLAY: usize = 10;
+pub const V34_QSA_SPARSE_VERIFY_SPLITK: usize = 0;
+pub const V34_PAGED_VERIFY_PACK4: usize = 1;
+pub const V34_MOE_GROUP_AND_PLAN: usize = 2;
+pub const V34_MOE_TMA_GATE_UP_QUANT: usize = 3;
+pub const V34_MOE_TMA_DOWN_REDUCE: usize = 4;
+pub const V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL: usize = 5;
+pub const V34_GDN_VERIFY_DEFERRED_REPLAY: usize = 6;
 
 /// Persistent CTA count for V34 grouped MoE (`3 CTAs/SM`, i.e. 144 CTAs on 48-SM GB10,
 /// matching the register-pipelined `ld_cs_u4_sm120` occupancy sweet spot proven on GB10).
@@ -3844,34 +3744,23 @@ pub fn v34_tma_moe_gate_up_grid(sm_count: usize, _b: i32) -> u32 {
     (sm_count.max(1) * 2) as u32
 }
 
-/// Frozen V27 kernel ABI of `qwen4_sm120_v27_lmhead_gdn.cuh`: `(name, parameter count)`.
-pub const V27_KERNEL_ABI: [(&str, usize); 3] = [
-    ("lmhead_nvfp4_w4a4_topk32_v27_sm120", 11),
+/// Frozen V27 kernel ABI: `(name, parameter count)`.
+pub const V27_KERNEL_ABI: [(&str, usize); 1] = [
     ("gdn_prefill_tc_chunk16_prep_v27_sm120", 12),
-    ("gdn_prefill_tc_chunk16_recur_v27_sm120", 12),
 ];
 
 /// Indices into [`V27_KERNEL_ABI`] (and `Kernels::v27`).
-pub const V27_LMHEAD_TOPK32: usize = 0;
-pub const V27_GDN_PREP: usize = 1;
-pub const V27_GDN_RECUR: usize = 2;
+pub const V27_GDN_PREP: usize = 0;
 
-/// Frozen V28 kernel ABI of `qwen4_sm120_v28_decode.cuh` then `qwen4_sm120_v28_prefill.cuh`:
-/// `(name, parameter count)`.
-pub const V28_KERNEL_ABI: [(&str, usize); 5] = [
+/// Frozen V28 kernel ABI: `(name, parameter count)`.
+pub const V28_KERNEL_ABI: [(&str, usize); 2] = [
     ("nvfp4_gemm_bf16_tc_v28_sm120", 8),
-    ("moe_plan_tiles_m16_v28_sm120", 6),
-    ("moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120", 13),
-    ("moe_nvfp4_down_w4a16_v28_sm120", 11),
     ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12),
 ];
 
 /// Indices into [`V28_KERNEL_ABI`] (and `Kernels::v28`).
 pub const V28_SHARED_DOWN_BF16_TC: usize = 0;
-pub const V28_MOE_PLAN_TILES_M16: usize = 1;
-pub const V28_MOE_GATE_UP_W4A16: usize = 2;
-pub const V28_MOE_DOWN_W4A16: usize = 3;
-pub const V28_GDN_RECUR: usize = 4;
+pub const V28_GDN_RECUR: usize = 1;
 
 /// `QWEN4_W4A4_PREFILL_MIN_B` default: smallest prefill chunk whose routed MoE runs W4A4. Decode
 /// and verify (`B < 1024`) keep W4A16 weights x 16-bit activations.
@@ -4499,15 +4388,16 @@ pub struct V28Switches {
 }
 
 impl V28Switches {
-    /// `moe_helpers_loaded`: `moe_group_experts_sm120`, `moe_reduce_8slots_shared_sm120` and
-    /// `f32_to_fp16_vec`, which the V28 MoE shares with V9.
-    pub fn resolve(knobs: &Wave3cKnobs, loaded: [bool; 5], use_sm120: bool, moe_helpers_loaded: bool) -> Self {
+    pub fn resolve(
+        knobs: &Wave3cKnobs,
+        loaded: [bool; V28_KERNEL_ABI.len()],
+        use_sm120: bool,
+        _moe_helpers_loaded: bool,
+    ) -> Self {
         let all = |idx: &[usize]| use_sm120 && idx.iter().all(|&i| loaded[i]);
         Self {
             shared_down: knobs.v28_shared_down && all(&[V28_SHARED_DOWN_BF16_TC]),
-            w4a16_moe: knobs.v28_w4a16_moe
-                && moe_helpers_loaded
-                && all(&[V28_MOE_PLAN_TILES_M16, V28_MOE_GATE_UP_W4A16, V28_MOE_DOWN_W4A16]),
+            w4a16_moe: false,
             gdn: knobs.v28_gdn && all(&[V28_GDN_RECUR]),
         }
     }
@@ -4550,13 +4440,10 @@ pub fn should_use_v28_gdn(enabled: bool, has_gdn_norm: bool, b: i32) -> bool {
 // device-length DFlash2 shortlist lm_head (`qwen4_sm120_v29.cuh`).
 // ============================================================================================
 
-/// Frozen V29 kernel ABI of `qwen4_sm120_v29.cuh`: `(name, parameter count)`. All optional:
-/// older cubins report them missing.
-pub const V29_KERNEL_ABI: [(&str, usize); 6] = [
+/// Frozen V29 kernel ABI: `(name, parameter count)`. All optional.
+pub const V29_KERNEL_ABI: [(&str, usize); 4] = [
     ("shared_gate_bf16_dot_v29_sm120", 5),
     ("fused_hc_inject_rmsnorm_wide_v29_sm120", 9),
-    ("fused_hc_up_mix_nvfp4_wide_v29_sm120", 8),
-    ("lmhead_nvfp4_w4a4_topk32_v29_sm120", 11),
     ("lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120", 18),
     ("dflash2_shortlist_lmhead_dynlen_v29_sm120", 11),
 ];
@@ -4564,9 +4451,7 @@ pub const V29_KERNEL_ABI: [(&str, usize); 6] = [
 /// Indices into [`V29_KERNEL_ABI`] (and `Kernels::v29`).
 pub const V29_SHARED_GATE_DOT: usize = 0;
 pub const V29_HC_INJECT_WIDE: usize = 1;
-pub const V29_HC_UP_MIX_WIDE: usize = 2;
-pub const V29_LMHEAD_TOPK32: usize = 3;
-pub const V29_STOCH_VERIFY: usize = 4;
+pub const V29_STOCH_VERIFY: usize = 2;
 
 /// Vocab slices (partial Top-32 lists per row) of `lmhead_nvfp4_w4a4_topk32_v29_sm120`
 /// (`V29_LM_VBLOCKS`): grid `(32, ceil(B / 32))` is 384 CTAs at `B = 384`, enough to fill the
@@ -4596,7 +4481,11 @@ impl V29Switches {
     /// Every path defaults on; `QWEN4_V29=0` turns all of them off, and each per-path switch
     /// turns off just its own path. A path is only enabled when `use_sm120` and its kernel is
     /// loaded.
-    pub fn resolve(get: impl Fn(&str) -> Option<String>, loaded: [bool; 6], use_sm120: bool) -> Self {
+    pub fn resolve(
+        get: impl Fn(&str) -> Option<String>,
+        loaded: [bool; V29_KERNEL_ABI.len()],
+        use_sm120: bool,
+    ) -> Self {
         let master = parse_default_on_env(get("QWEN4_V29").as_deref());
         let on = |key: &str, idx: usize| {
             master && use_sm120 && loaded[idx] && parse_default_on_env(get(key).as_deref())
@@ -4605,29 +4494,26 @@ impl V29Switches {
         Self {
             shared_gate: on("QWEN4_V29_SHARED_GATE", V29_SHARED_GATE_DOT),
             hc_inject_wide: on("QWEN4_V29_HC_INJECT", V29_HC_INJECT_WIDE),
-            hc_up_mix_wide: on("QWEN4_V29_HC_UP_MIX", V29_HC_UP_MIX_WIDE),
-            lmhead: verify && on("QWEN4_V29_LMHEAD", V29_LMHEAD_TOPK32),
+            hc_up_mix_wide: false,
+            lmhead: false,
             verify,
             dflash2_dynlen: on("QWEN4_V29_DFLASH2_DYNLEN", V29_DFLASH2_SHORTLIST_DYNLEN),
         }
     }
 }
 
-/// Frozen V30 kernel ABI of `qwen4_sm120_v30.cuh` (Track W6-K): `(name, parameter count)`.
-/// The `b16` kernels take the same arguments as the `B <= 8` kernels they widen (V17 / V18 /
-/// Frozen V30 kernel ABI of `qwen4_sm120_v30.cuh` (Wave 6E): `(name, parameter count)`.
-/// All optional.
-pub const V30_KERNEL_ABI: [(&str, usize); 6] = [
+/// Frozen V30 kernel ABI: `(name, parameter count)`. All optional.
+pub const V30_KERNEL_ABI: [(&str, usize); 3] = [
     ("full_attn_decode_fp8_batched4_v30_sm120", 13),
     ("lmhead_nvfp4_topk_b16_v30_sm120", 10),
-    ("gdn_recur_2warp_v30_sm120", 12),
-    ("moe_gate_up_w4a4_m16_v30_sm120", 15),
-    ("moe_down_w4a4_m16_v30_sm120", 13),
     ("lmhead_nvfp4_w4a4_topk32_v30_sm120", 11),
 ];
 
 /// V30 / Wave 6 fields of `/debug/profile`.
-pub fn v30_profile_fields(loaded: &[bool; 6], qsa_multimodal: bool) -> serde_json::Value {
+pub fn v30_profile_fields(
+    loaded: &[bool; V30_KERNEL_ABI.len()],
+    qsa_multimodal: bool,
+) -> serde_json::Value {
     let missing: Vec<&str> = V30_KERNEL_ABI
         .iter()
         .zip(loaded)
@@ -4648,10 +4534,7 @@ pub fn v30_profile_fields(loaded: &[bool; 6], qsa_multimodal: bool) -> serde_jso
 pub const V30_FULL_ATTN_BATCHED4: usize = 0;
 /// `lmhead_nvfp4_topk_b16_v30_sm120`: the FP16-activation fused `lm_head` top-k at `B = 1..=16`.
 pub const V30_LMHEAD_TOPK_B16: usize = 1;
-pub const V30_GDN_RECUR_2WARP: usize = 2;
-pub const V30_MOE_GATE_UP_W4A4_M16: usize = 3;
-pub const V30_MOE_DOWN_W4A4_M16: usize = 4;
-pub const V30_LMHEAD_W4A4_TOPK32: usize = 5;
+pub const V30_LMHEAD_W4A4_TOPK32: usize = 2;
 /// The only launch shape `gdn_recur_2warp_v30_sm120` accepts: 256 CTAs (32 heads x 8 tiles of 16
 /// value columns) of 2 warps, enough to cover all 170 RTX 5090 SMs where V28's 128 CTAs left 42
 /// idle. Any other shape returns without writing.
@@ -4684,23 +4567,17 @@ impl V30Switches {
     /// three V30 experimental kernels at `b = 2048` and `C = 8..32`, so they stay opt-in via env.
     pub fn resolve(
         get: impl Fn(&str) -> Option<String>,
-        loaded: [bool; 6],
-        v28_plan_loaded: bool,
+        loaded: [bool; V30_KERNEL_ABI.len()],
+        v34_moe_m16_loaded: bool,
         use_sm120: bool,
     ) -> Self {
-        Self::resolve_for_hardware(get, loaded, v28_plan_loaded, use_sm120, false)
+        Self::resolve_for_hardware(get, loaded, v34_moe_m16_loaded, use_sm120, false)
     }
 
-    /// Hardware-aware V30 kernel switch resolution:
-    /// - Discrete `sm_120a` GPUs (RTX 5090 / RTX PRO 6000): all three stay opt-in (`V29` wins).
-    /// - Unified-memory GB10 (`unified_memory && use_sm120`): `lmhead` (64-row slab retiled W4A4)
-    ///   defaults ON because halving the `286 MiB` vocab weight rereads on the `237 GB/s` bus
-    ///   boosted `C=1` (`+3.8%` -> `97.2 tok/s`) and `C=16` JSON (`+7.3%`). Override via
-    ///   `QWEN4_V30_LMHEAD=0|1`.
     pub fn resolve_for_hardware(
         get: impl Fn(&str) -> Option<String>,
-        loaded: [bool; 6],
-        v28_plan_loaded: bool,
+        loaded: [bool; V30_KERNEL_ABI.len()],
+        v34_moe_m16_loaded: bool,
         use_sm120: bool,
         unified_memory: bool,
     ) -> Self {
@@ -4711,40 +4588,23 @@ impl V30Switches {
             on("QWEN4_V30_LMHEAD")
         };
         Self {
-            moe_m16: on("QWEN4_V30_MOE_M16")
-                && v28_plan_loaded
-                && loaded[V30_MOE_GATE_UP_W4A4_M16]
-                && loaded[V30_MOE_DOWN_W4A4_M16],
-            gdn_2warp: on("QWEN4_V30_GDN_2WARP") && loaded[V30_GDN_RECUR_2WARP],
+            moe_m16: on("QWEN4_V30_MOE_M16") && v34_moe_m16_loaded,
+            gdn_2warp: false,
             lmhead: lmhead_on && loaded[V30_LMHEAD_W4A4_TOPK32],
         }
     }
 }
 
-/// Frozen V31 kernel ABI of `qwen4_sm120_v31.cuh` (Wave 9): `(name, parameter count)`. All optional.
-pub const V31_KERNEL_ABI: [(&str, usize); 8] = [
+/// Frozen V31 kernel ABI: `(name, parameter count)`. All optional.
+pub const V31_KERNEL_ABI: [(&str, usize); 1] = [
     ("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120", 13),
-    ("apply_vocab_bitmask_f32_v31_sm120", 5),
-    ("moe_plan_tiles_m64_v31_sm120", 2),
-    ("moe_nvfp4_w4a4_gate_up_swiglu_m64_v31_sm120", 14),
-    ("moe_nvfp4_w4a4_down_m64_v31_sm120", 12),
-    ("nvfp4_gemv_batched_b16_v31_sm120", 8),
-    ("moe_nvfp4_gate_up_swiglu_w4a16_v31_sm120", 11),
-    ("moe_nvfp4_down_w4a16_v31_sm120", 9),
 ];
 
 pub const V31_LMHEAD_MASKED: usize = 0;
-pub const V31_APPLY_VOCAB_BITMASK: usize = 1;
-pub const V31_MOE_PLAN_M64: usize = 2;
-pub const V31_MOE_GATE_UP_M64: usize = 3;
-pub const V31_MOE_DOWN_M64: usize = 4;
-pub const V31_NVFP4_GEMV_B16: usize = 5;
-pub const V31_MOE_GATE_UP_W4A16: usize = 6;
-pub const V31_MOE_DOWN_W4A16: usize = 7;
 
 /// V31 kernel availability and switch telemetry reported in `/debug/profile`.
 pub fn v31_profile_fields(
-    loaded: &[bool; 8],
+    loaded: &[bool; V31_KERNEL_ABI.len()],
     v31_moe_m64_enabled: bool,
     v31_moe_w4a16_enabled: bool,
     dflash2_attn_partial_v31_loaded: bool,
@@ -4903,7 +4763,11 @@ pub fn wave7_profile_fields(p: &Wave7Profile) -> serde_json::Value {
 }
 
 /// V29 fields of `/debug/profile`.
-pub fn v29_profile_fields(loaded: &[bool; 6], enabled: &V29Switches, draft_graph_hits: u64) -> serde_json::Value {
+pub fn v29_profile_fields(
+    loaded: &[bool; V29_KERNEL_ABI.len()],
+    enabled: &V29Switches,
+    draft_graph_hits: u64,
+) -> serde_json::Value {
     let missing: Vec<&str> = V29_KERNEL_ABI
         .iter()
         .zip(loaded)
@@ -5140,8 +5004,8 @@ pub static CUBLASLT_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Wave 3C state `/debug/profile` reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Wave3cProfile {
-    pub v26_loaded: [bool; 8],
-    pub v27_loaded: [bool; 3],
+    pub v26_loaded: [bool; V26_KERNEL_ABI.len()],
+    pub v27_loaded: [bool; V27_KERNEL_ABI.len()],
     pub qsa_sparse_enabled: bool,
     pub w4a4_prefill_enabled: bool,
     pub w4a4_prefill_min_b: usize,
@@ -5157,7 +5021,7 @@ pub struct Wave3cProfile {
     pub concurrent_spec_graphs_enabled: bool,
     /// Concurrent speculative rounds that replayed captured verify graphs.
     pub concurrent_spec_graph_hits: u64,
-    pub v28_loaded: [bool; 5],
+    pub v28_loaded: [bool; V28_KERNEL_ABI.len()],
     pub v28_enabled: V28Switches,
 }
 
@@ -5306,7 +5170,6 @@ mod cuda_part {
     // The V20 attention writes `V20_FULL_ATTN_TC_SPLITS` partials per row into `splitkv_*`.
     const _: () = assert!(V20_FULL_ATTN_TC_SPLITS as usize == MAX_SPLITKV_SPLITS);
     pub(in crate::gpu_engine) const ARGMAX_BLOCKS_PER_ROW: i32 = 128;
-    pub(in crate::gpu_engine) const SHORTLIST_ARGMAX_PARTIALS: i32 = 256;
     pub(in crate::gpu_engine) const LMHEAD_TOPK_MAX_K: usize = 32;
     pub(in crate::gpu_engine) const ARGMAX_MAX_PARTIALS: usize = 256;
     pub(in crate::gpu_engine) const REPLAY_KV_STEP_BYTES: usize = 48 * 128 * 2; // [48, 128] BF16 per layer per log step
@@ -6785,19 +6648,8 @@ mod cuda_part {
 
     pub(in crate::gpu_engine) struct Kernels {
         pub(in crate::gpu_engine) module: Arc<PtxModule>,
-        pub(in crate::gpu_engine) gemv_bf16_b1: CudaFunction,
-        pub(in crate::gpu_engine) gemv_bf16_b1_small_n: CudaFunction,
         pub(in crate::gpu_engine) gemv_bf16_b8: CudaFunction,
-        pub(in crate::gpu_engine) gemv_bf16_b16: CudaFunction,
-        pub(in crate::gpu_engine) gemv_fp8_b1: CudaFunction,
-        pub(in crate::gpu_engine) gemv_fp8_b1_small_n: CudaFunction,
         pub(in crate::gpu_engine) gemv_fp8_b8: CudaFunction,
-        pub(in crate::gpu_engine) gemv_fp8_b16: CudaFunction,
-        pub(in crate::gpu_engine) gemv_nvfp4_b1: CudaFunction,
-        pub(in crate::gpu_engine) gemv_nvfp4_b1_small_n: CudaFunction,
-        pub(in crate::gpu_engine) gemv_nvfp4_b2: CudaFunction,
-        pub(in crate::gpu_engine) gemv_nvfp4_b4: CudaFunction,
-        pub(in crate::gpu_engine) gemv_nvfp4_b8_bf16x2: CudaFunction,
         pub(in crate::gpu_engine) grouped_gemma_rmsnorm_8192: CudaFunction,
         pub(in crate::gpu_engine) gemma_rmsnorm_2048: CudaFunction,
         pub(in crate::gpu_engine) mtp_broadcast_add_4x2048: CudaFunction,
@@ -6808,44 +6660,20 @@ mod cuda_part {
         pub(in crate::gpu_engine) hc_silu_div4: CudaFunction,
         pub(in crate::gpu_engine) hc_mix_reduce_4x2048: CudaFunction,
         pub(in crate::gpu_engine) hc_combine_4x2048: CudaFunction,
-        pub(in crate::gpu_engine) fused_hc_up_mix_bf16: CudaFunction,
-        pub(in crate::gpu_engine) fused_hc_up_mix_fp8: CudaFunction,
-        pub(in crate::gpu_engine) fused_hc_up_mix_nvfp4: CudaFunction,
-        pub(in crate::gpu_engine) hc_inject_splitk32_bf16: CudaFunction,
-        pub(in crate::gpu_engine) fused_hc_combine_from_splitk32_4x2048: CudaFunction,
-        pub(in crate::gpu_engine) fused_shared_gate_up_swiglu_bf16: CudaFunction,
-        pub(in crate::gpu_engine) fused_shared_gate_up_swiglu_fp8: CudaFunction,
-        pub(in crate::gpu_engine) fused_shared_gate_up_swiglu_nvfp4: CudaFunction,
-        pub(in crate::gpu_engine) fused_linear_attn_smem_d128: CudaFunction,
-        pub(in crate::gpu_engine) moe_router_top8_256: CudaFunction,
-        pub(in crate::gpu_engine) moe_group_experts: CudaFunction,
-        pub(in crate::gpu_engine) moe_init_shared_out: CudaFunction,
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu: CudaFunction,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce: CudaFunction,
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_b1: CudaFunction,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_b1: CudaFunction,
         pub(in crate::gpu_engine) swiglu_vec: CudaFunction,
         pub(in crate::gpu_engine) embed_tokens_to_hc4: CudaFunction,
         pub(in crate::gpu_engine) embed_tokens_with_mm_to_hc4: CudaFunction,
         pub(in crate::gpu_engine) f32_to_bf16_vec: CudaFunction,
-        // Optional RTX 5090 (`sm_120a`) kernels (gracefully `None` on `qwen4_sm121.cubin`).
-        pub(in crate::gpu_engine) gemv_nvfp4_b1_2row_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_b1_sm120_splitk: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_lmhead_b1_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_b1_sm120: Option<CudaFunction>,
+        // Blackwell (`sm_120a` / `sm_121a`) kernels.
         pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_nvfp4_down_reduce_b1_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_prep_mrope_kv_fp8_d256: Option<CudaFunction>,
-        pub(in crate::gpu_engine) full_attn_flash_fp8_d256: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_full_attn_decode_fp8_d256: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_splitkv_reduce_d256: Option<CudaFunction>,
         pub(in crate::gpu_engine) dequant_fp8_engram_to_f32: Option<CudaFunction>,
-        pub(in crate::gpu_engine) engram_ats_gather_dequant_fp8_to_f32: Option<CudaFunction>,
         pub(in crate::gpu_engine) engram_gather_dequant_dual_f32_fp16_v35_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) pack_dflash2_verify_ctrl_v36_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) quantize_f32_to_nvfp4_block16_swizzled: Option<CudaFunction>,
         pub(in crate::gpu_engine) quantize_f32_to_nvfp4_block16_swizzled_padded: Option<CudaFunction>,
-        // RTX 5090 (`sm_120a`) GPU argmax/MTP verify, GDN linear attention, and `_devpos` FP8 attention.
         pub(in crate::gpu_engine) gpu_argmax_batch_vocab: Option<CudaFunction>,
         pub(in crate::gpu_engine) gpu_argmax_batch_vocab_reduce: Option<CudaFunction>,
         pub(in crate::gpu_engine) gpu_mtp_greedy_verify: Option<CudaFunction>,
@@ -6853,77 +6681,43 @@ mod cuda_part {
         pub(in crate::gpu_engine) gdn_rmsnorm_silu_gate_d128: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_rmsnorm_silu_gate_fp16_d128: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_prep_mrope_kv_fp8_d256_devpos: Option<CudaFunction>,
-        pub(in crate::gpu_engine) full_attn_flash_fp8_d256_devpos: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_full_attn_decode_fp8_d256_devpos: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_full_attn_decode_fp8_d256_batched_devpos: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_splitkv_reduce_fp16_d256: Option<CudaFunction>,
-        // Ultra-fused RTX 5090 (`sm_120a`) FP16-activation NVFP4 GEMVs (`B = 1..=8`), HC, and MoE.
         pub(in crate::gpu_engine) f32_to_fp16_vec: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b1_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_small_n_b1_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_small_n_b2_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_small_n_b4_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_fp16x_small_n_batched_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_lmhead_fp16x_b1_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_lmhead_shortlist_argmax_b1_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b2_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b3_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b4_exact_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b4_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b5_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b6_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b8_exact_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_fp16x_b8_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_gdn_in_proj_4way_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_qkv_proj_3way_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_router_top8_256_fast: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_norm_down_nvfp4_b1: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_hc_up_mix_nvfp4_batched_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_hc_up_mix_nvfp4_batched_fp16_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_up_mix_nvfp4_v7_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_inject_combine_bf16_b1: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_hc_inject_combine_fp8_b1: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_inject_rmsnorm_fp16_bf16_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_hc_inject_rmsnorm_fp16_fp8_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_shared_gate_up_swiglu_nvfp4_fp16x_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_shared_down_gated_nvfp4_b1: Option<CudaFunction>,
-        // V7 Blackwell single-W-read MoE prelude + L2/grouped MoE kernels.
         pub(in crate::gpu_engine) fused_router_and_shared_gate_up_v7_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_top8_and_shared_down_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_top8_and_shared_down_v7_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_l2_batched_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_grouped_sm120: Option<CudaFunction>,
-        // V8 Blackwell sm_120a kernels: GPU PLE reject splice, exact-B GDN/QKV, wave-512 GDN verify,
-        // PDL moe_group_experts, and fused persistent Top-K lm_head + stochastic verify.
         pub(in crate::gpu_engine) splice_ple_conv_state_after_reject_gpu: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_b1_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_b2_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_b4_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_b8_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_qkv_proj_3way_b1_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_qkv_proj_3way_b2_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_qkv_proj_3way_b4_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_qkv_proj_3way_b8_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_group_experts_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_lmhead_topk_b2_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_lmhead_topk_b4_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_lmhead_topk_batched_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_lmhead_shortlist_topk_b1_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gpu_topk_softmax_filter_reduce: Option<CudaFunction>,
         pub(in crate::gpu_engine) gpu_mtp_stochastic_verify: Option<CudaFunction>,
-        // V9 Blackwell sm_120a decode/MTP/ping-pong kernels:
         pub(in crate::gpu_engine) fused_linear_attn_verify_pingpong_sm120_d128: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_replay_all30_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) mtp_advance_ctrl_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_mtp_embed_and_norm_fp16_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_mtp_fc_add_hc_b1_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_mtp_fc_add_hc_sm120: Option<CudaFunction>,
-        // V9 Blackwell sm_120a Tensor Core prefill kernels (`qwen4_sm120_prefill.cu`):
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_tc_prefill_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_tc_prefill_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_reduce_8slots_shared_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_conv1d_silu_prefill_2d_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_conv1d_update_state_sm120: Option<CudaFunction>,
@@ -6933,32 +6727,20 @@ mod cuda_part {
         pub(in crate::gpu_engine) ple_engram_layer1_prep_gate_prefill_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) ple_engram_layer1_prefill_2d_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) ple_engram_layer1_update_conv_sm120: Option<CudaFunction>,
-        // V13 Blackwell sm_120a kernels (all optional; older cubins keep the V12 paths):
         pub(in crate::gpu_engine) fused_hc_norm_down_nvfp4_batched_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_l2_staged_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_build_expert_groups_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_expert_major_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_expert_major_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_reduce_8slots_shared_f32_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) lmhead_topk_stoch_reduce_verify_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) nvfp4_gemm_per_tok_scale_prefill_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) calibrate_globaltimer_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_router_top8_256_fast_hist_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_router_top8_256_prefill_warp_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_indexer_score_topk_tc_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_inject_rmsnorm_bf16_quant_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) hc_mix_reduce_bf16_quant_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) hc_mix_reduce_bf16_multi_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_up_mix_bf16_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) shared_down_bf16_tc_gated_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) hc_silu_div4_quant_nvfp4_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_conv1d_silu_bf16_io_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_recur_2warp_bf16io_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_recur_2warp_bf16ws_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120: Option<CudaFunction>,
@@ -6982,12 +6764,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) full_attn_prep_mrope_kv_paged_multi_slot_bf16in_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_indexer_score_topk_bf16_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_indexer_score_topk_tc_bf16_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_indexer_score_topk_decode_local_v35_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_decode_score_splitk_v35_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_decode_topk_from_keys_v35_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) qsa_indexer_score_topk_tc_fp8_v35_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) qsa_decode_score_splitk_tc_fp8_v35_sm120: Option<CudaFunction>,
@@ -7002,96 +6778,62 @@ mod cuda_part {
         pub(in crate::gpu_engine) gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_inject_combine_bf16_to_f32_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_conv1d_update_state_bf16_v34_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_paged_fp8_decode_multi_slot_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gdn_decode_multi_slot_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) trace_stamp_v13_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_shared_reduce_v14_sm120: Option<CudaFunction>,
-        // V14.1 (all optional):
-        pub(in crate::gpu_engine) gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_nvfp4_down_shared_gated_reduce_v14_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_ple_engram_layer1_multi_slot_v14_sm120: Option<CudaFunction>,
-        // V15 (all optional; frozen ABI in `V15_KERNEL_ABI`):
         pub(in crate::gpu_engine) dflash2_capture_tap_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_embed_block_bf16_v15_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) dflash2_gemv_bf16_b8_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_rmsnorm_bf16_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_grouped_conv_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_swiglu_bf16_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_qk_norm_rope_kv_write_v15_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) dflash2_attn_sliding_bf16_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_attn_splitkv_reduce_v15_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) dflash2_bf16_to_f32_v15_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_candidate_selector_walk_v15_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_expert_major_v15_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) dflash2_gemv_fp8_b8_v16_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) moe_nvfp4_down_reduce_bf16slot_v16_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_nvfp4_down_reduce_bf16slot_v32_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_nvfp4_down_atomic_v32_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gdn_verify_pingpong_multi_slot_v33_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) nvfp4_quantize_rows_fp16_v33_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_shortlist_lmhead_w4a4_v33_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_up_mix_nvfp4_wide_v33_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_nvfp4_gate_up_swiglu_v33_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) moe_reduce_8slots_shared_bf16_v16_sm120: Option<CudaFunction>,
-        // V17 (all optional; frozen ABI in `V17_KERNEL_ABI`):
         pub(in crate::gpu_engine) gemv_nvfp4_tc_b8_v17_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_qkv_proj_3way_tc_b8_v17_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) hc_down_nvfp4_k8192_b8_v17_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_gemv_fp8_tc_b8_v17_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_top8_and_shared_down_v17_sm120: Option<CudaFunction>,
-        // V18 (all optional; frozen ABI in `V18_KERNEL_ABI`):
-        pub(in crate::gpu_engine) hc_down_nvfp4_tc_splitk_v18_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_hc_up_mix_tc_b8_v18_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) fused_router_and_shared_gate_up_tc_b8_v18_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_top8_and_shared_down_v18_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_gemv_bf16_tc_b8_v18_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_sm120: Option<CudaFunction>,
-        // V19 (all optional; frozen ABI in `V19_KERNEL_ABI`):
-        pub(in crate::gpu_engine) moe_nvfp4_down_atomic_v19_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_lmhead_topk_fast_v19_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) dflash2_gemv_nvfp4_tc_b8_v19_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_grouped_conv_rmsnorm_v19_sm120: Option<CudaFunction>,
-        // V20 (all optional; frozen ABI in `V20_KERNEL_ABI`):
         pub(in crate::gpu_engine) fused_top8_groups_and_shared_down_v20_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) full_attn_decode_fp8_tc_b8_v20_sm120: Option<CudaFunction>,
-        // V21 (all optional; frozen ABI in `V21_KERNEL_ABI`):
         pub(in crate::gpu_engine) fused_hc_down_up_mix_tc_b8_v21_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_attn_sliding_bf16_tc_b8_v21_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) dflash2_conv_proj_and_grouped_conv_v21_sm120: Option<CudaFunction>,
         /// V25 multi-slot kernels in [`V25_KERNEL_ABI`] order.
-        pub(in crate::gpu_engine) v25_multi_slot: [Option<CudaFunction>; 18],
+        pub(in crate::gpu_engine) v25_multi_slot: [Option<CudaFunction>; V25_KERNEL_ABI.len()],
         /// V26 prefill kernels in [`V26_KERNEL_ABI`] order.
-        pub(in crate::gpu_engine) v26: [Option<CudaFunction>; 8],
+        pub(in crate::gpu_engine) v26: [Option<CudaFunction>; V26_KERNEL_ABI.len()],
         /// V27 kernels in [`V27_KERNEL_ABI`] order.
-        pub(in crate::gpu_engine) v27: [Option<CudaFunction>; 3],
+        pub(in crate::gpu_engine) v27: [Option<CudaFunction>; V27_KERNEL_ABI.len()],
         /// V28 kernels in [`V28_KERNEL_ABI`] order.
-        pub(in crate::gpu_engine) v28: [Option<CudaFunction>; 5],
+        pub(in crate::gpu_engine) v28: [Option<CudaFunction>; V28_KERNEL_ABI.len()],
         /// V29 kernels in [`V29_KERNEL_ABI`] order.
-        pub(in crate::gpu_engine) v29: [Option<CudaFunction>; 6],
+        pub(in crate::gpu_engine) v29: [Option<CudaFunction>; V29_KERNEL_ABI.len()],
         /// V30 kernels in [`V30_KERNEL_ABI`] order.
         pub(in crate::gpu_engine) v30: [Option<CudaFunction>; V30_KERNEL_ABI.len()],
-        /// Optional V31 partial-ring multi-slot DFlash2 sliding attention kernel (14 args).
-        pub(in crate::gpu_engine) dflash2_attn_partial_v31: Option<CudaFunction>,
         /// V31 kernels in [`V31_KERNEL_ABI`] order (all optional).
-        pub(in crate::gpu_engine) v31: [Option<CudaFunction>; 8],
+        pub(in crate::gpu_engine) v31: [Option<CudaFunction>; V31_KERNEL_ABI.len()],
         /// V34 Blackwell GB10 architecture-fix kernels in [`V34_KERNEL_ABI`] order (optional).
         pub(in crate::gpu_engine) v34: [Option<CudaFunction>; V34_KERNEL_ABI.len()],
-        // Cache & memory transfer kernels (`qwen4_sm120_cache_mem.cuh`, all optional).
+        // Cache & memory transfer kernels (all optional).
         pub(in crate::gpu_engine) kv_fp8_scatter_gather_all_layers_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) ssm_conv_copy_all_layers_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_pooled_k_f32_to_bf16_sm120: Option<CudaFunction>,
-        pub(in crate::gpu_engine) qsa_pooled_k_bf16_to_f32_sm120: Option<CudaFunction>,
         pub(in crate::gpu_engine) copy_mapped_slices_sm120: Option<CudaFunction>,
     }
 
@@ -7111,19 +6853,8 @@ mod cuda_part {
             };
             let opt = |name: &str| -> Option<CudaFunction> { module.get_function(name).ok() };
             Ok(Self {
-                gemv_bf16_b1: get("gemv_bf16_b1")?,
-                gemv_bf16_b1_small_n: get("gemv_bf16_b1_small_n")?,
                 gemv_bf16_b8: get("gemv_bf16_b8")?,
-                gemv_bf16_b16: get("gemv_bf16_b16")?,
-                gemv_fp8_b1: get("gemv_fp8_b1")?,
-                gemv_fp8_b1_small_n: get("gemv_fp8_b1_small_n")?,
                 gemv_fp8_b8: get("gemv_fp8_b8")?,
-                gemv_fp8_b16: get("gemv_fp8_b16")?,
-                gemv_nvfp4_b1: get("gemv_nvfp4_b1")?,
-                gemv_nvfp4_b1_small_n: get("gemv_nvfp4_b1_small_n")?,
-                gemv_nvfp4_b2: get("gemv_nvfp4_b2")?,
-                gemv_nvfp4_b4: get("gemv_nvfp4_b4")?,
-                gemv_nvfp4_b8_bf16x2: get("gemv_nvfp4_b8_bf16x2")?,
                 grouped_gemma_rmsnorm_8192: get("grouped_gemma_rmsnorm_8192")?,
                 gemma_rmsnorm_2048: get("gemma_rmsnorm_2048")?,
                 mtp_broadcast_add_4x2048: get("mtp_broadcast_add_4x2048")?,
@@ -7134,49 +6865,22 @@ mod cuda_part {
                 hc_silu_div4: get("hc_silu_div4")?,
                 hc_mix_reduce_4x2048: get("hc_mix_reduce_4x2048")?,
                 hc_combine_4x2048: get("hc_combine_4x2048")?,
-                fused_hc_up_mix_bf16: get("fused_hc_up_mix_bf16")?,
-                fused_hc_up_mix_fp8: get("fused_hc_up_mix_fp8")?,
-                fused_hc_up_mix_nvfp4: get("fused_hc_up_mix_nvfp4")?,
-                hc_inject_splitk32_bf16: get("hc_inject_splitk32_bf16")?,
-                fused_hc_combine_from_splitk32_4x2048: get(
-                    "fused_hc_combine_from_splitk32_4x2048",
-                )?,
-                fused_shared_gate_up_swiglu_bf16: get("fused_shared_gate_up_swiglu_bf16")?,
-                fused_shared_gate_up_swiglu_fp8: get("fused_shared_gate_up_swiglu_fp8")?,
-                fused_shared_gate_up_swiglu_nvfp4: get("fused_shared_gate_up_swiglu_nvfp4")?,
-                fused_linear_attn_smem_d128: get("fused_linear_attn_smem_d128")?,
-                moe_router_top8_256: get("moe_router_top8_256")?,
-                moe_group_experts: get("moe_group_experts")?,
-                moe_init_shared_out: get("moe_init_shared_out")?,
-                moe_nvfp4_gate_up_swiglu: get("moe_nvfp4_gate_up_swiglu")?,
-                moe_nvfp4_down_reduce: get("moe_nvfp4_down_reduce")?,
-                moe_nvfp4_gate_up_swiglu_b1: get("moe_nvfp4_gate_up_swiglu_b1")?,
-                moe_nvfp4_down_reduce_b1: get("moe_nvfp4_down_reduce_b1")?,
                 swiglu_vec: get("swiglu_vec")?,
                 embed_tokens_to_hc4: get("embed_tokens_to_hc4")?,
                 embed_tokens_with_mm_to_hc4: get("embed_tokens_with_mm_to_hc4")?,
                 f32_to_bf16_vec: get("f32_to_bf16_vec")?,
-                gemv_nvfp4_b1_2row_sm120: opt("gemv_nvfp4_b1_2row_sm120"),
-                gemv_nvfp4_b1_sm120_splitk: opt("gemv_nvfp4_b1_sm120_splitk"),
-                gemv_nvfp4_lmhead_b1_sm120: opt("gemv_nvfp4_lmhead_b1_sm120"),
-                moe_nvfp4_gate_up_swiglu_b1_sm120: opt("moe_nvfp4_gate_up_swiglu_b1_sm120"),
                 moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120: opt(
                     "moe_nvfp4_gate_up_swiglu_fp16x_batched_sm120",
                 ),
                 moe_nvfp4_down_reduce_b1_sm120: opt("moe_nvfp4_down_reduce_b1_sm120"),
                 full_attn_prep_mrope_kv_fp8_d256: opt("full_attn_prep_mrope_kv_fp8_d256"),
-                full_attn_flash_fp8_d256: opt("full_attn_flash_fp8_d256"),
                 fused_full_attn_decode_fp8_d256: opt("fused_full_attn_decode_fp8_d256"),
                 full_attn_splitkv_reduce_d256: opt("full_attn_splitkv_reduce_d256"),
                 dequant_fp8_engram_to_f32: opt("dequant_fp8_engram_to_f32"),
-                engram_ats_gather_dequant_fp8_to_f32: opt("engram_ats_gather_dequant_fp8_to_f32"),
                 engram_gather_dequant_dual_f32_fp16_v35_sm120: opt(
                     "engram_gather_dequant_dual_f32_fp16_v35_sm120",
                 ),
                 pack_dflash2_verify_ctrl_v36_sm120: opt("pack_dflash2_verify_ctrl_v36_sm120"),
-                quantize_f32_to_nvfp4_block16_swizzled: opt(
-                    "quantize_f32_to_nvfp4_block16_swizzled",
-                ),
                 quantize_f32_to_nvfp4_block16_swizzled_padded: opt(
                     "quantize_f32_to_nvfp4_block16_swizzled_padded",
                 ),
@@ -7189,89 +6893,47 @@ mod cuda_part {
                 full_attn_prep_mrope_kv_fp8_d256_devpos: opt(
                     "full_attn_prep_mrope_kv_fp8_d256_devpos",
                 ),
-                full_attn_flash_fp8_d256_devpos: opt("full_attn_flash_fp8_d256_devpos"),
-                fused_full_attn_decode_fp8_d256_devpos: opt(
-                    "fused_full_attn_decode_fp8_d256_devpos",
-                ),
                 fused_full_attn_decode_fp8_d256_batched_devpos: opt(
                     "fused_full_attn_decode_fp8_d256_batched_devpos",
                 ),
                 full_attn_splitkv_reduce_fp16_d256: opt("full_attn_splitkv_reduce_fp16_d256"),
                 f32_to_fp16_vec: opt("f32_to_fp16_vec"),
                 gemv_nvfp4_fp16x_b1_sm120: opt("gemv_nvfp4_fp16x_b1_sm120"),
-                gemv_nvfp4_fp16x_small_n_b1_sm120: opt("gemv_nvfp4_fp16x_small_n_b1_sm120"),
-                gemv_nvfp4_fp16x_small_n_b2_sm120: opt("gemv_nvfp4_fp16x_small_n_b2_sm120"),
-                gemv_nvfp4_fp16x_small_n_b4_sm120: opt("gemv_nvfp4_fp16x_small_n_b4_sm120"),
                 gemv_nvfp4_fp16x_small_n_batched_sm120: opt(
                     "gemv_nvfp4_fp16x_small_n_batched_sm120",
                 ),
                 gemv_nvfp4_lmhead_fp16x_b1_sm120: opt("gemv_nvfp4_lmhead_fp16x_b1_sm120"),
-                gemv_nvfp4_lmhead_shortlist_argmax_b1_sm120: opt(
-                    "gemv_nvfp4_lmhead_shortlist_argmax_b1_sm120",
-                ),
                 gemv_nvfp4_fp16x_b2_sm120: opt("gemv_nvfp4_fp16x_b2_sm120"),
                 gemv_nvfp4_fp16x_b3_sm120: opt("gemv_nvfp4_fp16x_b3_sm120"),
                 gemv_nvfp4_fp16x_b4_exact_sm120: opt("gemv_nvfp4_fp16x_b4_exact_sm120"),
-                gemv_nvfp4_fp16x_b4_sm120: opt("gemv_nvfp4_fp16x_b4_sm120"),
-                gemv_nvfp4_fp16x_b5_sm120: opt("gemv_nvfp4_fp16x_b5_sm120"),
-                gemv_nvfp4_fp16x_b6_sm120: opt("gemv_nvfp4_fp16x_b6_sm120"),
-                gemv_nvfp4_fp16x_b8_exact_sm120: opt("gemv_nvfp4_fp16x_b8_exact_sm120"),
                 gemv_nvfp4_fp16x_b8_sm120: opt("gemv_nvfp4_fp16x_b8_sm120"),
                 fused_gdn_in_proj_4way_sm120: opt("fused_gdn_in_proj_4way_sm120"),
-                fused_gdn_in_proj_4way_conv_sm120: opt("fused_gdn_in_proj_4way_conv_sm120"),
-                fused_qkv_proj_3way_sm120: opt("fused_qkv_proj_3way_sm120"),
-                moe_router_top8_256_fast: opt("moe_router_top8_256_fast"),
                 fused_hc_norm_down_nvfp4_b1: opt("fused_hc_norm_down_nvfp4_b1"),
-                fused_hc_up_mix_nvfp4_batched_sm120: opt("fused_hc_up_mix_nvfp4_batched_sm120"),
-                fused_hc_up_mix_nvfp4_batched_fp16_sm120: opt(
-                    "fused_hc_up_mix_nvfp4_batched_fp16_sm120",
-                ),
                 fused_hc_up_mix_nvfp4_v7_sm120: opt("fused_hc_up_mix_nvfp4_v7_sm120"),
                 fused_hc_inject_combine_bf16_b1: opt("fused_hc_inject_combine_bf16_b1"),
-                fused_hc_inject_combine_fp8_b1: opt("fused_hc_inject_combine_fp8_b1"),
                 fused_hc_inject_rmsnorm_fp16_bf16_sm120: opt(
                     "fused_hc_inject_rmsnorm_fp16_bf16_sm120",
                 ),
-                fused_hc_inject_rmsnorm_fp16_fp8_sm120: opt(
-                    "fused_hc_inject_rmsnorm_fp16_fp8_sm120",
-                ),
-                fused_shared_gate_up_swiglu_nvfp4_fp16x_sm120: opt(
-                    "fused_shared_gate_up_swiglu_nvfp4_fp16x_sm120",
-                ),
-                fused_shared_down_gated_nvfp4_b1: opt("fused_shared_down_gated_nvfp4_b1"),
                 fused_router_and_shared_gate_up_v7_sm120: opt(
                     "fused_router_and_shared_gate_up_v7_sm120",
                 ),
-                fused_top8_and_shared_down_sm120: opt("fused_top8_and_shared_down_sm120"),
                 fused_top8_and_shared_down_v7_sm120: opt("fused_top8_and_shared_down_v7_sm120"),
                 moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120: opt(
                     "moe_nvfp4_gate_up_swiglu_fp16x_l2_batched_sm120",
                 ),
-                moe_nvfp4_down_reduce_l2_batched_sm120: opt(
-                    "moe_nvfp4_down_reduce_l2_batched_sm120",
-                ),
-                moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120: opt(
-                    "moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120",
-                ),
-                moe_nvfp4_down_reduce_grouped_sm120: opt("moe_nvfp4_down_reduce_grouped_sm120"),
                 splice_ple_conv_state_after_reject_gpu: opt(
                     "splice_ple_conv_state_after_reject_gpu",
                 ),
                 fused_gdn_in_proj_4way_conv_b1_sm120: opt("fused_gdn_in_proj_4way_conv_b1_sm120"),
                 fused_gdn_in_proj_4way_conv_b2_sm120: opt("fused_gdn_in_proj_4way_conv_b2_sm120"),
                 fused_gdn_in_proj_4way_conv_b4_sm120: opt("fused_gdn_in_proj_4way_conv_b4_sm120"),
-                fused_gdn_in_proj_4way_conv_b8_sm120: opt("fused_gdn_in_proj_4way_conv_b8_sm120"),
                 fused_qkv_proj_3way_b1_sm120: opt("fused_qkv_proj_3way_b1_sm120"),
                 fused_qkv_proj_3way_b2_sm120: opt("fused_qkv_proj_3way_b2_sm120"),
                 fused_qkv_proj_3way_b4_sm120: opt("fused_qkv_proj_3way_b4_sm120"),
-                fused_qkv_proj_3way_b8_sm120: opt("fused_qkv_proj_3way_b8_sm120"),
                 moe_group_experts_sm120: opt("moe_group_experts_sm120"),
                 gemv_nvfp4_lmhead_topk_b2_sm120: opt("gemv_nvfp4_lmhead_topk_b2_sm120"),
                 gemv_nvfp4_lmhead_topk_b4_sm120: opt("gemv_nvfp4_lmhead_topk_b4_sm120"),
                 gemv_nvfp4_lmhead_topk_batched_sm120: opt("gemv_nvfp4_lmhead_topk_batched_sm120"),
-                gemv_nvfp4_lmhead_shortlist_topk_b1_sm120: opt(
-                    "gemv_nvfp4_lmhead_shortlist_topk_b1_sm120",
-                ),
                 gpu_topk_softmax_filter_reduce: opt("gpu_topk_softmax_filter_reduce"),
                 gpu_mtp_stochastic_verify: opt("gpu_mtp_stochastic_verify"),
                 fused_linear_attn_verify_pingpong_sm120_d128: opt(
@@ -7282,10 +6944,6 @@ mod cuda_part {
                 fused_mtp_embed_and_norm_fp16_sm120: opt("fused_mtp_embed_and_norm_fp16_sm120"),
                 fused_mtp_fc_add_hc_b1_sm120: opt("fused_mtp_fc_add_hc_b1_sm120"),
                 fused_mtp_fc_add_hc_sm120: opt("fused_mtp_fc_add_hc_sm120"),
-                moe_nvfp4_gate_up_swiglu_tc_prefill_sm120: opt(
-                    "moe_nvfp4_gate_up_swiglu_tc_prefill_sm120",
-                ),
-                moe_nvfp4_down_tc_prefill_sm120: opt("moe_nvfp4_down_tc_prefill_sm120"),
                 moe_reduce_8slots_shared_sm120: opt("moe_reduce_8slots_shared_sm120"),
                 gdn_conv1d_silu_prefill_2d_sm120: opt("gdn_conv1d_silu_prefill_2d_sm120"),
                 gdn_conv1d_update_state_sm120: opt("gdn_conv1d_update_state_sm120"),
@@ -7304,34 +6962,13 @@ mod cuda_part {
                 fused_hc_norm_down_nvfp4_batched_v13_sm120: opt(
                     "fused_hc_norm_down_nvfp4_batched_v13_sm120",
                 ),
-                moe_nvfp4_down_reduce_l2_staged_v13_sm120: opt(
-                    "moe_nvfp4_down_reduce_l2_staged_v13_sm120",
-                ),
                 moe_build_expert_groups_v13_sm120: opt("moe_build_expert_groups_v13_sm120"),
-                moe_nvfp4_gate_up_swiglu_expert_major_v13_sm120: opt(
-                    "moe_nvfp4_gate_up_swiglu_expert_major_v13_sm120",
-                ),
-                moe_nvfp4_down_reduce_expert_major_v13_sm120: opt(
-                    "moe_nvfp4_down_reduce_expert_major_v13_sm120",
-                ),
-                moe_reduce_8slots_shared_f32_v13_sm120: opt(
-                    "moe_reduce_8slots_shared_f32_v13_sm120",
-                ),
-                lmhead_topk_stoch_reduce_verify_v13_sm120: opt(
-                    "lmhead_topk_stoch_reduce_verify_v13_sm120",
-                ),
-                nvfp4_gemm_per_tok_scale_prefill_v13_sm120: opt(
-                    "nvfp4_gemm_per_tok_scale_prefill_v13_sm120",
-                ),
                 calibrate_globaltimer_v13_sm120: opt("calibrate_globaltimer_v13_sm120"),
                 moe_router_top8_256_fast_hist_v13_sm120: opt(
                     "moe_router_top8_256_fast_hist_v13_sm120",
                 ),
                 moe_router_top8_256_prefill_warp_v34_sm120: opt(
                     "moe_router_top8_256_prefill_warp_v34_sm120",
-                ),
-                qsa_indexer_score_topk_tc_v34_sm120: opt(
-                    "qsa_indexer_score_topk_tc_v34_sm120",
                 ),
                 full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120: opt(
                     "full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120",
@@ -7341,9 +6978,6 @@ mod cuda_part {
                 ),
                 fused_hc_inject_rmsnorm_bf16_quant_v34_sm120: opt(
                     "fused_hc_inject_rmsnorm_bf16_quant_v34_sm120",
-                ),
-                hc_mix_reduce_bf16_quant_v34_sm120: opt(
-                    "hc_mix_reduce_bf16_quant_v34_sm120",
                 ),
                 hc_mix_reduce_bf16_multi_v34_sm120: opt(
                     "hc_mix_reduce_bf16_multi_v34_sm120",
@@ -7360,17 +6994,8 @@ mod cuda_part {
                 gdn_conv1d_silu_bf16_io_v34_sm120: opt(
                     "gdn_conv1d_silu_bf16_io_v34_sm120",
                 ),
-                gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120: opt(
-                    "gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120",
-                ),
                 gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120: opt(
                     "gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120",
-                ),
-                gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120: opt(
-                    "gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120",
-                ),
-                gdn_recur_2warp_bf16io_v34_sm120: opt(
-                    "gdn_recur_2warp_bf16io_v34_sm120",
                 ),
                 gdn_recur_2warp_bf16ws_v34_sm120: opt(
                     "gdn_recur_2warp_bf16ws_v34_sm120",
@@ -7435,20 +7060,6 @@ mod cuda_part {
                 full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120: opt(
                     "full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120",
                 ),
-                qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120: opt(
-                    "qsa_indexer_prep_pool_mrope3d_bf16_v34_sm120",
-                ),
-                qsa_indexer_score_topk_bf16_v34_sm120: opt(
-                    "qsa_indexer_score_topk_bf16_v34_sm120",
-                ),
-                qsa_indexer_score_topk_tc_bf16_v34_sm120: opt(
-                    "qsa_indexer_score_topk_tc_bf16_v34_sm120",
-                ),
-                qsa_indexer_score_topk_decode_local_v35_sm120: opt(
-                    "qsa_indexer_score_topk_decode_local_v35_sm120",
-                ),
-                qsa_decode_score_splitk_v35_sm120: opt("qsa_decode_score_splitk_v35_sm120"),
-                qsa_decode_topk_from_keys_v35_sm120: opt("qsa_decode_topk_from_keys_v35_sm120"),
                 qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120: opt(
                     "qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120",
                 ),
@@ -7483,15 +7094,6 @@ mod cuda_part {
                 fused_hc_inject_combine_bf16_to_f32_v34_sm120: opt(
                     "fused_hc_inject_combine_bf16_to_f32_v34_sm120",
                 ),
-                gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120: opt(
-                    "gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120",
-                ),
-                gdn_conv1d_update_state_bf16_v34_sm120: opt(
-                    "gdn_conv1d_update_state_bf16_v34_sm120",
-                ),
-                gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120: opt(
-                    "gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120",
-                ),
                 full_attn_paged_fp8_decode_multi_slot_v13_sm120: opt(
                     "full_attn_paged_fp8_decode_multi_slot_v13_sm120",
                 ),
@@ -7500,29 +7102,18 @@ mod cuda_part {
                     "full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120",
                 ),
                 trace_stamp_v13_sm120: opt("trace_stamp_v13_sm120"),
-                moe_nvfp4_down_shared_reduce_v14_sm120: opt(V14_MOE_DOWN_SHARED_REDUCE),
-                gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120: opt(V14_SMALL_N_K8192_B8),
                 moe_nvfp4_down_shared_gated_reduce_v14_sm120: opt(V14_MOE_DOWN_SHARED_GATED_REDUCE),
                 fused_ple_engram_layer1_multi_slot_v14_sm120: opt(V14_PLE_MULTI_SLOT),
                 dflash2_capture_tap_v15_sm120: opt(V15_DFLASH2_CAPTURE_TAP),
                 dflash2_embed_block_bf16_v15_sm120: opt(V15_DFLASH2_EMBED_BLOCK),
-                dflash2_gemv_bf16_b8_v15_sm120: opt(V15_DFLASH2_GEMV_B8),
                 dflash2_rmsnorm_bf16_v15_sm120: opt(V15_DFLASH2_RMSNORM),
                 dflash2_grouped_conv_v15_sm120: opt(V15_DFLASH2_GROUPED_CONV),
                 dflash2_swiglu_bf16_v15_sm120: opt(V15_DFLASH2_SWIGLU),
                 dflash2_qk_norm_rope_kv_write_v15_sm120: opt(V15_DFLASH2_QK_NORM_ROPE_KV),
-                dflash2_attn_sliding_bf16_v15_sm120: opt(V15_DFLASH2_ATTN_SLIDING),
                 dflash2_attn_splitkv_reduce_v15_sm120: opt(V15_DFLASH2_ATTN_REDUCE),
-                dflash2_bf16_to_f32_v15_sm120: opt(V15_DFLASH2_BF16_TO_F32),
                 dflash2_candidate_selector_walk_v15_sm120: opt(V15_DFLASH2_SELECTOR_WALK),
-                moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120: opt(V15_MOE_GATE_UP_EXPERT_MAJOR),
-                moe_nvfp4_down_reduce_expert_major_v15_sm120: opt(V15_MOE_DOWN_EXPERT_MAJOR),
-                dflash2_gemv_fp8_b8_v16_sm120: opt(V16_DFLASH2_GEMV_FP8_B8),
-                gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120: opt(V16_SHORTLIST_LMHEAD_TOPK_B8),
-                moe_nvfp4_down_reduce_bf16slot_v16_sm120: opt(V16_MOE_DOWN_BF16_SLOT),
                 moe_nvfp4_down_reduce_bf16slot_v32_sm120: opt(super::V32_MOE_DOWN_BF16_SLOT),
                 moe_nvfp4_down_atomic_v32_sm120: opt(super::V32_MOE_DOWN_ATOMIC),
-                gdn_verify_pingpong_multi_slot_v33_sm120: opt(super::V33_GDN_VERIFY),
                 nvfp4_quantize_rows_fp16_v33_sm120: opt(super::V33_QUANTIZE_FP16),
                 dflash2_shortlist_lmhead_w4a4_v33_sm120: opt(super::V33_SHORTLIST_LMHEAD_W4A4),
                 fused_hc_up_mix_nvfp4_wide_v33_sm120: opt(super::V33_HC_UP_MIX_WIDE),
@@ -7533,23 +7124,10 @@ mod cuda_part {
                 fused_qkv_proj_3way_tc_b8_v17_sm120: opt(V17_QKV_3WAY_TC_B8),
                 hc_down_nvfp4_k8192_b8_v17_sm120: opt(V17_HC_DOWN_K8192_B8),
                 dflash2_gemv_fp8_tc_b8_v17_sm120: opt(V17_DFLASH2_GEMV_FP8_TC_B8),
-                fused_top8_and_shared_down_v17_sm120: opt(V17_TOP8_SHARED_DOWN),
-                hc_down_nvfp4_tc_splitk_v18_sm120: opt(V18_HC_DOWN_SPLITK),
                 fused_hc_up_mix_tc_b8_v18_sm120: opt(V18_HC_UP_MIX_TC_B8),
                 fused_router_and_shared_gate_up_tc_b8_v18_sm120: opt(V18_ROUTER_SHARED_GU_TC_B8),
-                fused_top8_and_shared_down_v18_sm120: opt(V18_TOP8_SHARED_DOWN),
                 dflash2_gemv_bf16_tc_b8_v18_sm120: opt(V18_DFLASH2_GEMV_BF16_TC_B8),
-                gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120: opt(V18_LMHEAD_TOPK_TC_B8),
-                gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_sm120: opt(
-                    V18_SHORTLIST_LMHEAD_TOPK_TC_B8,
-                ),
-                moe_nvfp4_down_atomic_v19_sm120: opt(V19_MOE_DOWN_ATOMIC),
-                fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120: opt(V19_GDN_4WAY_CONV_TC_B8),
                 gemv_nvfp4_lmhead_topk_fast_v19_sm120: opt(V19_LMHEAD_TOPK_FAST),
-                dflash2_gemv_nvfp4_tc_b8_v19_sm120: opt(V19_DFLASH2_GEMV_NVFP4_TC_B8),
-                dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120: opt(
-                    V19_DFLASH2_GATE_UP_SWIGLU_NVFP4_TC_B8,
-                ),
                 dflash2_grouped_conv_rmsnorm_v19_sm120: opt(V19_DFLASH2_CONV_RMSNORM),
                 fused_top8_groups_and_shared_down_v20_sm120: opt(V20_TOP8_GROUPS_SHARED_DOWN),
                 full_attn_decode_fp8_tc_b8_v20_sm120: opt(V20_FULL_ATTN_DECODE_FP8_TC_B8),
@@ -7563,66 +7141,60 @@ mod cuda_part {
                 v28: V28_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v29: V29_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v30: V30_KERNEL_ABI.map(|(name, _)| opt(name)),
-                dflash2_attn_partial_v31: opt(V31_DFLASH2_ATTN_PARTIAL),
                 v31: V31_KERNEL_ABI.map(|(name, _)| opt(name)),
                 v34: V34_KERNEL_ABI.map(|(name, _)| opt(name)),
                 kv_fp8_scatter_gather_all_layers_sm120: opt(
                     "kv_fp8_scatter_gather_all_layers_sm120",
                 ),
                 ssm_conv_copy_all_layers_sm120: opt("ssm_conv_copy_all_layers_sm120"),
-                qsa_pooled_k_f32_to_bf16_sm120: opt("qsa_pooled_k_f32_to_bf16_sm120"),
-                qsa_pooled_k_bf16_to_f32_sm120: opt("qsa_pooled_k_bf16_to_f32_sm120"),
                 copy_mapped_slices_sm120: opt("copy_mapped_slices_sm120"),
                 module,
             })
         }
 
         pub(in crate::gpu_engine) fn v33_loaded(&self) -> bool {
-            self.gdn_verify_pingpong_multi_slot_v33_sm120.is_some()
-                && self.nvfp4_quantize_rows_fp16_v33_sm120.is_some()
+            self.nvfp4_quantize_rows_fp16_v33_sm120.is_some()
                 && self.dflash2_shortlist_lmhead_w4a4_v33_sm120.is_some()
                 && self.fused_hc_up_mix_nvfp4_wide_v33_sm120.is_some()
                 && self.moe_nvfp4_gate_up_swiglu_v33_sm120.is_some()
         }
 
         pub(in crate::gpu_engine) fn fp16x_caps(&self) -> Nvfp4Fp16xCaps {
+            let has_small_n = self.gemv_nvfp4_fp16x_small_n_batched_sm120.is_some();
+            let has_b8 = self.gemv_nvfp4_fp16x_b8_sm120.is_some();
             Nvfp4Fp16xCaps {
                 has_f32_to_fp16: self.f32_to_fp16_vec.is_some(),
                 has_b1: self.gemv_nvfp4_fp16x_b1_sm120.is_some(),
-                has_small_n_b1: self.gemv_nvfp4_fp16x_small_n_b1_sm120.is_some(),
-                has_small_n_batched: self.gemv_nvfp4_fp16x_small_n_batched_sm120.is_some(),
+                has_small_n_b1: has_small_n,
+                has_small_n_batched: has_small_n,
                 has_lmhead_b1: self.gemv_nvfp4_lmhead_fp16x_b1_sm120.is_some(),
                 has_b2: self.gemv_nvfp4_fp16x_b2_sm120.is_some(),
                 has_b3: self.gemv_nvfp4_fp16x_b3_sm120.is_some(),
                 has_b4_exact: self.gemv_nvfp4_fp16x_b4_exact_sm120.is_some(),
-                has_b4: self.gemv_nvfp4_fp16x_b4_sm120.is_some(),
-                has_b5: self.gemv_nvfp4_fp16x_b5_sm120.is_some(),
-                has_b6: self.gemv_nvfp4_fp16x_b6_sm120.is_some(),
-                has_b8_exact: self.gemv_nvfp4_fp16x_b8_exact_sm120.is_some(),
-                has_b8: self.gemv_nvfp4_fp16x_b8_sm120.is_some(),
+                has_b4: has_b8,
+                has_b5: has_b8,
+                has_b6: has_b8,
+                has_b8_exact: has_b8,
+                has_b8,
             }
         }
 
         pub(in crate::gpu_engine) fn has_v13_expert_major(&self) -> bool {
             self.moe_build_expert_groups_v13_sm120.is_some()
-                && self.moe_nvfp4_gate_up_swiglu_expert_major_v13_sm120.is_some()
-                && self.moe_nvfp4_down_reduce_expert_major_v13_sm120.is_some()
-                && self.moe_reduce_8slots_shared_f32_v13_sm120.is_some()
+                && self.moe_nvfp4_gate_up_swiglu_v33_sm120.is_some()
+                && self.moe_nvfp4_down_reduce_bf16slot_v32_sm120.is_some()
+                && self.moe_reduce_8slots_shared_bf16_v16_sm120.is_some()
         }
 
         pub(in crate::gpu_engine) fn v13_loaded(&self) -> V13KernelsLoaded {
             V13KernelsLoaded {
                 hc_norm_down_batched: self.fused_hc_norm_down_nvfp4_batched_v13_sm120.is_some(),
                 moe_down_reduce_l2_staged: self
-                    .moe_nvfp4_down_reduce_l2_staged_v13_sm120
+                    .moe_nvfp4_down_shared_gated_reduce_v14_sm120
                     .is_some(),
                 moe_expert_major: self.has_v13_expert_major(),
-                lmhead_topk_stoch_reduce_verify: self
-                    .lmhead_topk_stoch_reduce_verify_v13_sm120
-                    .is_some(),
-                nvfp4_gemm_per_tok_scale_prefill: self
-                    .nvfp4_gemm_per_tok_scale_prefill_v13_sm120
-                    .is_some(),
+                lmhead_topk_stoch_reduce_verify: false,
+                nvfp4_gemm_per_tok_scale_prefill: false,
                 calibrate_globaltimer: self.calibrate_globaltimer_v13_sm120.is_some(),
                 moe_router_fast_hist: self.moe_router_top8_256_fast_hist_v13_sm120.is_some(),
                 full_attn_paged_multi_slot: self
@@ -7637,8 +7209,8 @@ mod cuda_part {
 
         pub(in crate::gpu_engine) fn v14_loaded(&self) -> V14KernelsLoaded {
             V14KernelsLoaded {
-                moe_down_shared_reduce: self.moe_nvfp4_down_shared_reduce_v14_sm120.is_some(),
-                small_n_k8192_b8: self.gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120.is_some(),
+                moe_down_shared_reduce: false,
+                small_n_k8192_b8: false,
                 moe_down_shared_gated_reduce: self
                     .moe_nvfp4_down_shared_gated_reduce_v14_sm120
                     .is_some(),
@@ -7650,36 +7222,33 @@ mod cuda_part {
             self.dflash2_capture_tap_v15_sm120.as_ref()?;
             Some(Dflash2Kernels {
                 embed_block: self.dflash2_embed_block_bf16_v15_sm120.as_ref()?,
-                gemv_b8: self.dflash2_gemv_bf16_b8_v15_sm120.as_ref()?,
                 rmsnorm: self.dflash2_rmsnorm_bf16_v15_sm120.as_ref()?,
                 grouped_conv: self.dflash2_grouped_conv_v15_sm120.as_ref()?,
                 swiglu: self.dflash2_swiglu_bf16_v15_sm120.as_ref()?,
                 qk_norm_rope_kv: self.dflash2_qk_norm_rope_kv_write_v15_sm120.as_ref()?,
-                attn_sliding: self.dflash2_attn_sliding_bf16_v15_sm120.as_ref()?,
                 attn_reduce: self.dflash2_attn_splitkv_reduce_v15_sm120.as_ref()?,
-                bf16_to_f32: self.dflash2_bf16_to_f32_v15_sm120.as_ref()?,
                 selector_walk: self.dflash2_candidate_selector_walk_v15_sm120.as_ref()?,
-                gemv_fp8_b8: self.dflash2_gemv_fp8_b8_v16_sm120.as_ref(),
                 gemv_fp8_tc_v17: self.dflash2_gemv_fp8_tc_b8_v17_sm120.as_ref(),
-                gemv_bf16_tc_v18: self.dflash2_gemv_bf16_tc_b8_v18_sm120.as_ref(),
-                gemv_nvfp4_v19: self.dflash2_gemv_nvfp4_tc_b8_v19_sm120.as_ref(),
-                gate_up_swiglu_nvfp4_v19: self.dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120.as_ref(),
+                gemv_bf16_tc_v18: self.dflash2_gemv_bf16_tc_b8_v18_sm120.as_ref()?,
                 conv_rmsnorm_v19: self.dflash2_grouped_conv_rmsnorm_v19_sm120.as_ref(),
-                attn_sliding_v21: self.dflash2_attn_sliding_bf16_tc_b8_v21_sm120.as_ref(),
+                attn_sliding_v21: self.dflash2_attn_sliding_bf16_tc_b8_v21_sm120.as_ref()?,
                 conv_proj_v21: self.dflash2_conv_proj_and_grouped_conv_v21_sm120.as_ref(),
             })
         }
 
         pub(in crate::gpu_engine) fn has_v15_expert_major(&self) -> bool {
-            self.moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120.is_some()
-                && self.moe_nvfp4_down_reduce_expert_major_v15_sm120.is_some()
+            self.moe_nvfp4_gate_up_swiglu_v33_sm120.is_some()
+                && self.moe_nvfp4_down_reduce_bf16slot_v32_sm120.is_some()
         }
 
         pub(in crate::gpu_engine) fn v16_loaded(&self) -> V16KernelsLoaded {
             V16KernelsLoaded {
-                dflash2_fp8_gemv: self.dflash2_gemv_fp8_b8_v16_sm120.is_some(),
-                shortlist_lmhead_b8: self.gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120.is_some(),
-                moe_bf16_slot: self.moe_nvfp4_down_reduce_bf16slot_v16_sm120.is_some()
+                dflash2_fp8_gemv: self.dflash2_gemv_fp8_tc_b8_v17_sm120.is_some(),
+                shortlist_lmhead_b8: self
+                    .gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120
+                    .is_some()
+                    || self.dflash2_shortlist_lmhead_w4a4_v33_sm120.is_some(),
+                moe_bf16_slot: self.moe_nvfp4_down_reduce_bf16slot_v32_sm120.is_some()
                     && self.moe_reduce_8slots_shared_bf16_v16_sm120.is_some(),
             }
         }
@@ -7691,44 +7260,31 @@ mod cuda_part {
                 qkv_3way_tc_b8: self.fused_qkv_proj_3way_tc_b8_v17_sm120.is_some(),
                 hc_down_k8192_b8: self.hc_down_nvfp4_k8192_b8_v17_sm120.is_some(),
                 dflash2_gemv_fp8_tc_b8: self.dflash2_gemv_fp8_tc_b8_v17_sm120.is_some(),
-                top8_shared_down: self.fused_top8_and_shared_down_v17_sm120.is_some(),
+                top8_shared_down: false,
             }
         }
 
         pub(in crate::gpu_engine) fn v18_loaded(&self) -> V18KernelsLoaded {
             V18KernelsLoaded {
-                hc_down_splitk: self.hc_down_nvfp4_tc_splitk_v18_sm120.is_some(),
+                hc_down_splitk: false,
                 hc_up_mix_tc_b8: self.fused_hc_up_mix_tc_b8_v18_sm120.is_some(),
                 router_shared_gu_tc_b8: self
                     .fused_router_and_shared_gate_up_tc_b8_v18_sm120
                     .is_some(),
-                top8_shared_down: self.fused_top8_and_shared_down_v18_sm120.is_some(),
+                top8_shared_down: false,
                 dflash2_gemv_bf16_tc_b8: self.dflash2_gemv_bf16_tc_b8_v18_sm120.is_some(),
-                lmhead_topk_tc_b8: self.gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120.is_some(),
-                shortlist_lmhead_topk_tc_b8: self
-                    .gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_sm120
-                    .is_some(),
+                lmhead_topk_tc_b8: false,
+                shortlist_lmhead_topk_tc_b8: false,
             }
-        }
-
-        /// The V18 router + top-8 pair, only when both are in the cubin (they hand over
-        /// `sh_gate_scalar`, so one never runs without the other).
-        pub(in crate::gpu_engine) fn v18_router_shared_pair(&self) -> Option<(&CudaFunction, &CudaFunction)> {
-            Some((
-                self.fused_router_and_shared_gate_up_tc_b8_v18_sm120.as_ref()?,
-                self.fused_top8_and_shared_down_v18_sm120.as_ref()?,
-            ))
         }
 
         pub(in crate::gpu_engine) fn v19_loaded(&self) -> V19KernelsLoaded {
             V19KernelsLoaded {
-                moe_down_atomic: self.moe_nvfp4_down_atomic_v19_sm120.is_some(),
-                gdn_4way_conv_tc_b8: self.fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120.is_some(),
+                moe_down_atomic: self.moe_nvfp4_down_atomic_v32_sm120.is_some(),
+                gdn_4way_conv_tc_b8: false,
                 lmhead_topk_fast: self.gemv_nvfp4_lmhead_topk_fast_v19_sm120.is_some(),
-                dflash2_gemv_nvfp4_tc_b8: self.dflash2_gemv_nvfp4_tc_b8_v19_sm120.is_some(),
-                dflash2_gate_up_swiglu_nvfp4_tc_b8: self
-                    .dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120
-                    .is_some(),
+                dflash2_gemv_nvfp4_tc_b8: false,
+                dflash2_gate_up_swiglu_nvfp4_tc_b8: false,
                 dflash2_conv_rmsnorm: self.dflash2_grouped_conv_rmsnorm_v19_sm120.is_some(),
             }
         }
@@ -7740,67 +7296,51 @@ mod cuda_part {
             }
         }
 
-        pub(in crate::gpu_engine) fn v25_loaded(&self) -> [bool; 18] {
+        pub(in crate::gpu_engine) fn v25_loaded(&self) -> [bool; V25_KERNEL_ABI.len()] {
             self.v25_multi_slot.each_ref().map(Option::is_some)
         }
 
-        pub(in crate::gpu_engine) fn v26_loaded(&self) -> [bool; 8] {
+        pub(in crate::gpu_engine) fn v26_loaded(&self) -> [bool; V26_KERNEL_ABI.len()] {
             self.v26.each_ref().map(Option::is_some)
         }
 
-        pub(in crate::gpu_engine) fn v27_loaded(&self) -> [bool; 3] {
+        pub(in crate::gpu_engine) fn v27_loaded(&self) -> [bool; V27_KERNEL_ABI.len()] {
             self.v27.each_ref().map(Option::is_some)
         }
 
-        pub(in crate::gpu_engine) fn v28_loaded(&self) -> [bool; 5] {
+        pub(in crate::gpu_engine) fn v28_loaded(&self) -> [bool; V28_KERNEL_ABI.len()] {
             self.v28.each_ref().map(Option::is_some)
         }
 
-        pub(in crate::gpu_engine) fn v29_loaded(&self) -> [bool; 6] {
+        pub(in crate::gpu_engine) fn v29_loaded(&self) -> [bool; V29_KERNEL_ABI.len()] {
             self.v29.each_ref().map(Option::is_some)
         }
 
-        pub(in crate::gpu_engine) fn v30_loaded(&self) -> [bool; 6] {
+        pub(in crate::gpu_engine) fn v30_loaded(&self) -> [bool; V30_KERNEL_ABI.len()] {
             self.v30.each_ref().map(Option::is_some)
         }
 
-        pub(in crate::gpu_engine) fn v31_loaded(&self) -> [bool; 8] {
+        pub(in crate::gpu_engine) fn v31_loaded(&self) -> [bool; V31_KERNEL_ABI.len()] {
             self.v31.each_ref().map(Option::is_some)
         }
 
         pub(in crate::gpu_engine) fn has_v34_bf16_hc_prefill(&self) -> bool {
             self.grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120.is_some()
                 && self.fused_hc_inject_rmsnorm_bf16_quant_v34_sm120.is_some()
-                && self.hc_mix_reduce_bf16_quant_v34_sm120.is_some()
+                && self.hc_mix_reduce_bf16_multi_v34_sm120.is_some()
                 && self.fused_hc_inject_combine_bf16_to_f32_v34_sm120.is_some()
         }
 
         pub(in crate::gpu_engine) fn has_v34_gdn_bf16_prefill(&self) -> bool {
-            self.gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120.is_some()
-                && self.gdn_conv1d_update_state_bf16_v34_sm120.is_some()
-                && self.gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120.is_some()
-        }
-
-        pub(in crate::gpu_engine) fn has_v31_moe_m64(&self) -> bool {
-            self.v31[V31_MOE_PLAN_M64].is_some()
-                && self.v31[V31_MOE_GATE_UP_M64].is_some()
-                && self.v31[V31_MOE_DOWN_M64].is_some()
-        }
-
-        pub(in crate::gpu_engine) fn has_v31_moe_w4a16(&self) -> bool {
-            self.v31[V31_MOE_GATE_UP_W4A16].is_some() && self.v31[V31_MOE_DOWN_W4A16].is_some()
+            self.gdn_conv1d_silu_bf16_io_v34_sm120.is_some()
+                && self.gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120.is_some()
+                && self.gdn_recur_2warp_bf16ws_v34_sm120.is_some()
+                && self.gdn_rmsnorm_silu_gate_bf16io_quant_v34_sm120.is_some()
         }
 
         /// The quantizer, tile planner and both W4A4 MoE GEMMs of V26.
         pub(in crate::gpu_engine) fn has_v26_w4a4_moe(&self) -> bool {
             [V26_NVFP4_QUANTIZE_ROWS, V26_MOE_PLAN_TILES, V26_MOE_W4A4_GATE_UP, V26_MOE_W4A4_DOWN]
-                .iter()
-                .all(|&i| self.v26[i].is_some())
-        }
-
-        /// The QSA indexer prep / score kernels and the sparse prefill attention of V26.
-        pub(in crate::gpu_engine) fn has_v26_qsa_prefill(&self) -> bool {
-            [V26_QSA_PREP_POOL, V26_QSA_SCORE_TOPK, V26_QSA_SPARSE_PREFILL]
                 .iter()
                 .all(|&i| self.v26[i].is_some())
         }
@@ -7836,13 +7376,14 @@ mod cuda_part {
                 && self.gdn_flush_deferred_replay_v34_sm120.is_some()
         }
 
-        /// The V26 activation quantizer and the V27 fused `lm_head` Top-32.
+        /// The V26 activation quantizer and the V30 fused `lm_head` Top-32.
         pub(in crate::gpu_engine) fn has_v27_fused_lmhead(&self) -> bool {
-            self.v26[V26_NVFP4_QUANTIZE_ROWS].is_some() && self.v27[V27_LMHEAD_TOPK32].is_some()
+            self.v26[V26_NVFP4_QUANTIZE_ROWS].is_some()
+                && self.v30[V30_LMHEAD_W4A4_TOPK32].is_some()
         }
 
         pub(in crate::gpu_engine) fn has_v27_gdn_tc(&self) -> bool {
-            self.v27[V27_GDN_PREP].is_some() && self.v27[V27_GDN_RECUR].is_some()
+            self.v27[V27_GDN_PREP].is_some() && self.v28[V28_GDN_RECUR].is_some()
         }
 
         pub(in crate::gpu_engine) fn v21_loaded(&self) -> V21KernelsLoaded {
@@ -7924,91 +7465,100 @@ mod cuda_part {
             Some((batched, ((16, ns as u32, b as u32), (256, 1, 1)), ns))
         }
 
-        /// GDN `in_proj` 4-way + conv kernel and grid: the V17 tensor-core kernel when eligible,
-        /// else `legacy` (the per-batch / generic kernel). `n` is `(n_qkv, n_z, n_a, n_b)`.
         pub(in crate::gpu_engine) fn has_v34_dflash2_tree(&self) -> bool {
             self.gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120.is_some()
                 && self.gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120.is_some()
                 && self.full_attn_decode_fp8_tc_b8_tree_v34_sm120.is_some()
         }
 
+        /// GDN `in_proj` 4-way + conv kernel and grid: tree V34, V17 TC, or exact B=1/2/4.
         pub(in crate::gpu_engine) fn gdn_in_proj_4way_conv_launch<'a>(
             &'a self,
-            legacy: &'a CudaFunction,
             ctx: &DenseCtx<'_>,
             b: i32,
             n: (i32, i32, i32, i32),
             k: i32,
-        ) -> (&'a CudaFunction, LaunchDims) {
+        ) -> Option<(&'a CudaFunction, LaunchDims)> {
             let (n_qkv, n_z, n_a, n_b) = n;
             if ctx.tree_alt7
                 && b == 8
                 && let Some(tree_fn) = self.gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120.as_ref()
             {
-                return (tree_fn, v19_gdn_4way_tc_launch(n_qkv as usize, n_z as usize, n_a as usize, n_b as usize));
+                return Some((
+                    tree_fn,
+                    v19_gdn_4way_tc_launch(n_qkv as usize, n_z as usize, n_a as usize, n_b as usize),
+                ));
             }
-            let (use_sm120, multi_slot) = (ctx.use_sm120, ctx.multi_slot.is_some());
-            if let Some(v19) = self.fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120.as_ref()
-                && should_use_v19_gdn_4way(ctx.v19_gdn_gate(), use_sm120, b, n, k, multi_slot, true)
+            if let Some(tc) = self.fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120.as_ref()
+                && should_use_v17_gdn_4way(
+                    ctx.v17_gate(),
+                    ctx.use_sm120,
+                    b,
+                    (n_qkv, n_z),
+                    k,
+                    false,
+                    true,
+                )
             {
-                let dims = v19_gdn_4way_tc_launch(n_qkv as usize, n_z as usize, n_a as usize, n_b as usize);
-                return (v19, dims);
-            }
-            match self.fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120.as_ref() {
-                Some(tc) if should_use_v17_gdn_4way(ctx.v17_gate(), use_sm120, b, (n_qkv, n_z), k, false, true) => (
+                return Some((
                     tc,
                     v17_gdn_4way_tc_launch(n_qkv as usize, n_z as usize, n_a as usize, n_b as usize),
-                ),
-                _ => {
-                    let blocks = (n_qkv as u32).div_ceil(4)
-                        + (n_z as u32).div_ceil(4)
-                        + n_a as u32
-                        + n_b as u32;
-                    (legacy, ((blocks, 1, 1), (128, 1, 1)))
-                }
+                ));
             }
+            let legacy = match select_fused_proj_batch_variant(
+                b,
+                self.fused_gdn_in_proj_4way_conv_b1_sm120.is_some(),
+                self.fused_gdn_in_proj_4way_conv_b2_sm120.is_some(),
+                self.fused_gdn_in_proj_4way_conv_b4_sm120.is_some(),
+                false,
+                false,
+            )? {
+                FusedProjBatchVariant::B1 => self.fused_gdn_in_proj_4way_conv_b1_sm120.as_ref()?,
+                FusedProjBatchVariant::B2 => self.fused_gdn_in_proj_4way_conv_b2_sm120.as_ref()?,
+                FusedProjBatchVariant::B4 => self.fused_gdn_in_proj_4way_conv_b4_sm120.as_ref()?,
+                FusedProjBatchVariant::B8 | FusedProjBatchVariant::Generic => return None,
+            };
+            let blocks = (n_qkv as u32).div_ceil(4)
+                + (n_z as u32).div_ceil(4)
+                + n_a as u32
+                + n_b as u32;
+            Some((legacy, ((blocks, 1, 1), (128, 1, 1))))
         }
 
-        /// Full-attention QKV 3-way kernel and grid: the V17 tensor-core kernel when eligible,
-        /// else `legacy` (the per-batch / generic kernel). `n` is `(n_q, n_k, n_v)`.
+        /// Full-attention QKV 3-way kernel and grid: V17 TC or exact B=1/2/4.
         pub(in crate::gpu_engine) fn qkv_proj_3way_launch<'a>(
             &'a self,
-            legacy: &'a CudaFunction,
             tc_gate: V17TcGate,
             use_sm120: bool,
             b: i32,
             n: (i32, i32, i32),
             k: i32,
-        ) -> (&'a CudaFunction, LaunchDims) {
-            match self.fused_qkv_proj_3way_tc_b8_v17_sm120.as_ref() {
-                Some(tc) if should_use_v17_qkv_3way(tc_gate, use_sm120, b, n, k, true) => {
-                    (tc, v17_qkv_3way_tc_launch(n.0 as usize, n.1 as usize, n.2 as usize))
-                }
-                _ => {
-                    let blocks = (n.0 as u32).div_ceil(4)
-                        + (n.1 as u32).div_ceil(4)
-                        + (n.2 as u32).div_ceil(4);
-                    (legacy, ((blocks, 1, 1), (128, 1, 1)))
-                }
+        ) -> Option<(&'a CudaFunction, LaunchDims)> {
+            if let Some(tc) = self.fused_qkv_proj_3way_tc_b8_v17_sm120.as_ref()
+                && should_use_v17_qkv_3way(tc_gate, use_sm120, b, n, k, true)
+            {
+                return Some((
+                    tc,
+                    v17_qkv_3way_tc_launch(n.0 as usize, n.1 as usize, n.2 as usize),
+                ));
             }
-        }
-
-        /// MoE prelude top-8 + shared down kernel and grid (11-arg ABI): V17 when eligible, else
-        /// `v7` (`fused_top8_and_shared_down_v7_sm120`).
-        pub(in crate::gpu_engine) fn top8_and_shared_down_launch<'a>(
-            &'a self,
-            v7: &'a CudaFunction,
-            tc_gate: V17TcGate,
-            use_sm120: bool,
-            b: i32,
-            v7_grid_x: u32,
-        ) -> (&'a CudaFunction, LaunchDims) {
-            match self.fused_top8_and_shared_down_v17_sm120.as_ref() {
-                Some(tc) if should_use_v17_top8_shared_down(tc_gate, use_sm120, b, true) => {
-                    (tc, v17_top8_shared_down_launch(b as usize))
-                }
-                _ => (v7, ((v7_grid_x, 1, 1), (256, 1, 1))),
-            }
+            let legacy = match select_fused_proj_batch_variant(
+                b,
+                self.fused_qkv_proj_3way_b1_sm120.is_some(),
+                self.fused_qkv_proj_3way_b2_sm120.is_some(),
+                self.fused_qkv_proj_3way_b4_sm120.is_some(),
+                false,
+                false,
+            )? {
+                FusedProjBatchVariant::B1 => self.fused_qkv_proj_3way_b1_sm120.as_ref()?,
+                FusedProjBatchVariant::B2 => self.fused_qkv_proj_3way_b2_sm120.as_ref()?,
+                FusedProjBatchVariant::B4 => self.fused_qkv_proj_3way_b4_sm120.as_ref()?,
+                FusedProjBatchVariant::B8 | FusedProjBatchVariant::Generic => return None,
+            };
+            let blocks = (n.0 as u32).div_ceil(4)
+                + (n.1 as u32).div_ceil(4)
+                + (n.2 as u32).div_ceil(4);
+            Some((legacy, ((blocks, 1, 1), (128, 1, 1))))
         }
 
         pub(in crate::gpu_engine) fn v15_loaded(&self) -> V15KernelsLoaded {
@@ -8020,7 +7570,8 @@ mod cuda_part {
 
         pub(in crate::gpu_engine) fn supports_fp8_kv(&self) -> bool {
             self.full_attn_prep_mrope_kv_fp8_d256.is_some()
-                && self.full_attn_flash_fp8_d256.is_some()
+                && self.full_attn_flash_fp8_tc_prefill_d256_sm120.is_some()
+                && self.fused_full_attn_decode_fp8_d256.is_some()
         }
 
         pub(in crate::gpu_engine) fn supports_gpu_argmax(&self) -> bool {
@@ -8039,80 +7590,33 @@ mod cuda_part {
             self.supports_gpu_topk_sampling() && self.gpu_mtp_stochastic_verify.is_some()
         }
 
-        pub(in crate::gpu_engine) fn gdn_in_proj_4way_conv_fn(&self, b: i32) -> Option<&CudaFunction> {
-            match select_fused_proj_batch_variant(
-                b,
-                self.fused_gdn_in_proj_4way_conv_b1_sm120.is_some(),
-                self.fused_gdn_in_proj_4way_conv_b2_sm120.is_some(),
-                self.fused_gdn_in_proj_4way_conv_b4_sm120.is_some(),
-                self.fused_gdn_in_proj_4way_conv_b8_sm120.is_some(),
-                self.fused_gdn_in_proj_4way_conv_sm120.is_some(),
-            )? {
-                FusedProjBatchVariant::B1 => self.fused_gdn_in_proj_4way_conv_b1_sm120.as_ref(),
-                FusedProjBatchVariant::B2 => self.fused_gdn_in_proj_4way_conv_b2_sm120.as_ref(),
-                FusedProjBatchVariant::B4 => self.fused_gdn_in_proj_4way_conv_b4_sm120.as_ref(),
-                FusedProjBatchVariant::B8 => self.fused_gdn_in_proj_4way_conv_b8_sm120.as_ref(),
-                FusedProjBatchVariant::Generic => self.fused_gdn_in_proj_4way_conv_sm120.as_ref(),
-            }
-        }
-
-        pub(in crate::gpu_engine) fn qkv_proj_3way_fn(&self, b: i32) -> Option<&CudaFunction> {
-            match select_fused_proj_batch_variant(
-                b,
-                self.fused_qkv_proj_3way_b1_sm120.is_some(),
-                self.fused_qkv_proj_3way_b2_sm120.is_some(),
-                self.fused_qkv_proj_3way_b4_sm120.is_some(),
-                self.fused_qkv_proj_3way_b8_sm120.is_some(),
-                self.fused_qkv_proj_3way_sm120.is_some(),
-            )? {
-                FusedProjBatchVariant::B1 => self.fused_qkv_proj_3way_b1_sm120.as_ref(),
-                FusedProjBatchVariant::B2 => self.fused_qkv_proj_3way_b2_sm120.as_ref(),
-                FusedProjBatchVariant::B4 => self.fused_qkv_proj_3way_b4_sm120.as_ref(),
-                FusedProjBatchVariant::B8 => self.fused_qkv_proj_3way_b8_sm120.as_ref(),
-                FusedProjBatchVariant::Generic => self.fused_qkv_proj_3way_sm120.as_ref(),
-            }
-        }
-
         pub(in crate::gpu_engine) fn supports_fp8_devpos(&self) -> bool {
             self.full_attn_prep_mrope_kv_fp8_d256_devpos.is_some()
-                && self.full_attn_flash_fp8_d256_devpos.is_some()
-                && (self
+                && self
                     .fused_full_attn_decode_fp8_d256_batched_devpos
                     .is_some()
-                    || self.fused_full_attn_decode_fp8_d256_devpos.is_some())
                 && (self.full_attn_splitkv_reduce_fp16_d256.is_some()
                     || self.full_attn_splitkv_reduce_d256.is_some())
         }
     }
 
-    /// The `dflash2_*_v15_sm120` kernels the ingest and draft pass launch (the capture-tap
-    /// kernel is launched from `dispatch_layer` through `Kernels` directly). DFlash2 runs only
-    /// when all 11 are in the cubin.
+    /// The active DFlash2 kernels the ingest and draft pass launch.
     pub(in crate::gpu_engine) struct Dflash2Kernels<'a> {
         pub(in crate::gpu_engine) embed_block: &'a CudaFunction,
-        pub(in crate::gpu_engine) gemv_b8: &'a CudaFunction,
         pub(in crate::gpu_engine) rmsnorm: &'a CudaFunction,
         pub(in crate::gpu_engine) grouped_conv: &'a CudaFunction,
         pub(in crate::gpu_engine) swiglu: &'a CudaFunction,
         pub(in crate::gpu_engine) qk_norm_rope_kv: &'a CudaFunction,
-        pub(in crate::gpu_engine) attn_sliding: &'a CudaFunction,
         pub(in crate::gpu_engine) attn_reduce: &'a CudaFunction,
-        pub(in crate::gpu_engine) bf16_to_f32: &'a CudaFunction,
         pub(in crate::gpu_engine) selector_walk: &'a CudaFunction,
-        /// V16 FP8 GEMV, used only when the drafter loaded FP8 linears.
-        pub(in crate::gpu_engine) gemv_fp8_b8: Option<&'a CudaFunction>,
-        /// V17 tensor-core FP8 GEMV, preferred over `gemv_fp8_b8` when eligible.
+        /// V17 tensor-core FP8 GEMV.
         pub(in crate::gpu_engine) gemv_fp8_tc_v17: Option<&'a CudaFunction>,
-        /// V18 tensor-core BF16 GEMV, preferred over `gemv_b8` when eligible.
-        pub(in crate::gpu_engine) gemv_bf16_tc_v18: Option<&'a CudaFunction>,
-        /// V19 NVFP4 GEMV, used only when the drafter loaded NVFP4 linears.
-        pub(in crate::gpu_engine) gemv_nvfp4_v19: Option<&'a CudaFunction>,
-        /// V19 NVFP4 gate + up + SwiGLU, used only when the drafter loaded NVFP4 linears.
-        pub(in crate::gpu_engine) gate_up_swiglu_nvfp4_v19: Option<&'a CudaFunction>,
+        /// V18 tensor-core BF16 GEMV.
+        pub(in crate::gpu_engine) gemv_bf16_tc_v18: &'a CudaFunction,
         /// V19 post-block grouped conv + RMSNorm (`QWEN4_V19`).
         pub(in crate::gpu_engine) conv_rmsnorm_v19: Option<&'a CudaFunction>,
-        /// V21 BF16 tensor-core sliding attention with 16 splits (`QWEN4_V21_DFLASH2`).
-        pub(in crate::gpu_engine) attn_sliding_v21: Option<&'a CudaFunction>,
+        /// V21 BF16 tensor-core sliding attention with 16 splits.
+        pub(in crate::gpu_engine) attn_sliding_v21: &'a CudaFunction,
         /// V21 pre-block conv projection + grouped conv (`QWEN4_V21_DFLASH2`).
         pub(in crate::gpu_engine) conv_proj_v21: Option<&'a CudaFunction>,
     }
@@ -8134,7 +7638,6 @@ mod cuda_part {
             let pad4_kblocks = (8192usize / 16).div_ceil(4) * 4;
             let max_chunks = max_b.div_ceil(64).max(1);
             let chunks16 = v27_gdn_workspace_chunks16_with_cap(max_b, resolve_gdn_l2_subtile_max_b());
-            let v28_max_tiles = v28_moe_max_tiles(max_b);
             Ok(Self {
                 max_b,
                 token_ids: f(max_b)?,
@@ -8157,14 +7660,6 @@ mod cuda_part {
                 hc_low_partials: backend
                     .alloc_device_bytes_raw(V18_HC_LOW_PARTIALS_BYTES)
                     .context("alloc V18 hc_low_partials")?,
-                hc_down_done: {
-                    let mut buf = backend
-                        .alloc_device_bytes_raw(V18_HC_DOWN_DONE_BYTES)
-                        .context("alloc V18 hc_down_done")?;
-                    buf.copy_from_host(&[0u8; V18_HC_DOWN_DONE_BYTES])
-                        .context("zero V18 hc_down_done")?;
-                    buf
-                },
                 router_done: {
                     let mut buf = backend
                         .alloc_device_bytes_raw(4)
@@ -8293,11 +7788,6 @@ mod cuda_part {
                 v27_ws_g: f(chunks16 * 32 * 16)?,
                 v27_ws_solve: f(chunks16 * 32 * 16 * 16)?,
                 v27_ws_mqk: f(chunks16 * 32 * 16 * 16)?,
-                v28_tile_expert: f(v28_max_tiles)?,
-                v28_tile_start: f(v28_max_tiles)?,
-                v28_tile_len: f(v28_max_tiles)?,
-                v28_num_tiles: f(1)?,
-                v28_max_tiles,
                 mm_embeds_buf: None,
             })
         }
@@ -8461,22 +7951,14 @@ mod cuda_part {
         pub(in crate::gpu_engine) v17_tc_min_b: i32,
         /// `QWEN4_V18_TC` (default on): V18 tensor-core kernels when loaded.
         pub(in crate::gpu_engine) v18_tc: bool,
-        /// `QWEN4_V18_LMHEAD_TC` (default off): V18 full-vocab TC lm_head when loaded.
-        pub(in crate::gpu_engine) v18_lmhead_tc: bool,
         /// `QWEN4_V19` (default on): V19 target-decode and MoE-fusion kernels when loaded.
         pub(in crate::gpu_engine) v19: bool,
-        /// `QWEN4_V19_GDN` (default off): V19 GDN 4-way when loaded.
-        pub(in crate::gpu_engine) v19_gdn: bool,
         /// `QWEN4_V20` (default on): V20 kernels when loaded.
         pub(in crate::gpu_engine) v20: bool,
         /// `QWEN4_V20_ATTN_TC` (default on, off with `QWEN4_V20=0`): V20 TC full attention.
         pub(in crate::gpu_engine) v20_attn_tc: bool,
         /// `[1]` u32 V20 top-8 router arrival counter (zeroed once, self-resetting).
         pub(in crate::gpu_engine) router_done: u64,
-        /// `[8, 8, HC_LOWRANK]` f32 split-K partials of the V18 `hc_down`.
-        pub(in crate::gpu_engine) hc_low_partials: u64,
-        /// `[16]` u32 V18 `hc_down` per-tile done counters (zeroed once, self-resetting).
-        pub(in crate::gpu_engine) hc_down_done: u64,
         /// `QWEN4_V21_HC_FUSED` (default on, off with `QWEN4_V21=0`): V21 fused HC down + up_mix.
         pub(in crate::gpu_engine) v21_hc_fused: bool,
         /// `QWEN4_V21_DFLASH2` (default on, off with `QWEN4_V21=0`): V21 DFlash2 kernels.
@@ -8502,8 +7984,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) v30: V30Switches,
         /// `QWEN4_V31_MOE_M64` (default on when V31 64-row-tile W4A4 MoE kernels loaded).
         pub(in crate::gpu_engine) v31_moe_m64: bool,
-        /// `QWEN4_V31_MOE_W4A16` (default on when V31 register-direct W4A16 MoE kernels loaded).
-        pub(in crate::gpu_engine) v31_moe_w4a16: bool,
         /// Per-layer QSA indexer state, set by the single-stream prefill layer loop only.
         pub(in crate::gpu_engine) qsa: Option<QsaLayerCtx<'a>>,
         /// Stage marks of the one profiled concurrent verify forward
@@ -8528,11 +8008,6 @@ mod cuda_part {
                 enabled: self.v19,
                 min_b: self.v17_tc_min_b,
             }
-        }
-
-        /// [`v19_gdn_gate`]: `QWEN4_V19` and `QWEN4_V19_GDN` with the batch window.
-        pub(in crate::gpu_engine) fn v19_gdn_gate(&self) -> V17TcGate {
-            v19_gdn_gate(self.v19_gate(), self.v19_gdn)
         }
     }
 
@@ -8659,9 +8134,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) ssm_alt_table: u64,
         /// `[C, K + 3, 8192]` F32 conv history of this layer.
         pub(in crate::gpu_engine) conv_hist: u64,
-        /// `[C, max_log_steps, 48, 128]` BF16 / `[C, max_log_steps, 64]` F32 replay logs.
-        pub(in crate::gpu_engine) replay_kv: u64,
-        pub(in crate::gpu_engine) replay_gb: u64,
         /// Non-zero when `V34_GDN_VERIFY_DEFERRED_REPLAY` is active: per-row `[C]` u64 pointer
         /// tables to prev/out replay logs + `[C]` i32 `prev_adv` count.
         pub(in crate::gpu_engine) deferred: Option<GdnDeferredReplayPtrs>,
@@ -8727,7 +8199,6 @@ mod cuda_part {
         pub(in crate::gpu_engine) num_drafts: usize,
         pub(in crate::gpu_engine) sampling: &'a SamplingParams,
         pub(in crate::gpu_engine) generated_tokens: &'a [i32],
-        pub(in crate::gpu_engine) use_shortlist: bool,
         pub(in crate::gpu_engine) out_mode: DecodeOutputMode,
         pub(in crate::gpu_engine) req_seed: u64,
     }

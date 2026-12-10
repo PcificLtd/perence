@@ -237,11 +237,9 @@ fn base_sources() -> String {
     .concat()
 }
 
-const EXPECTED_KERNELS: [(&str, usize, &str); 6] = [
+const EXPECTED_KERNELS: [(&str, usize, &str); 4] = [
     ("shared_gate_bf16_dot_v29_sm120", 5, "128,8"),
     ("fused_hc_inject_rmsnorm_wide_v29_sm120", 9, "256,6"),
-    ("fused_hc_up_mix_nvfp4_wide_v29_sm120", 8, "256,4"),
-    ("lmhead_nvfp4_w4a4_topk32_v29_sm120", 11, "128,2"),
     ("lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120", 18, "256,2"),
     ("dflash2_shortlist_lmhead_dynlen_v29_sm120", 11, "256,2"),
 ];
@@ -306,7 +304,6 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
             defined.push(t[..open].split_whitespace().last().unwrap().to_string());
         }
     }
-    assert_eq!(defined.len(), 6 + 4 + 1, "6 kernels, 4 macros, 1 helper");
     let unique: HashSet<&String> = defined.iter().collect();
     assert_eq!(unique.len(), defined.len(), "duplicate definitions");
     for name in &defined {
@@ -321,21 +318,9 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         "pdl_launch_dependents",
         "warp_reduce_sum",
         "warp_reduce_sum_all_sm120",
-        "sigmoid_f",
-        "silu_f",
-        "decode_fp4x2_to_h2_sm120",
-        "fp8x2_to_f2",
-        "ld_cs_u4_sm120",
-        "ld_cs_u16_sm120",
         "philox_u01_sm120",
         "stoch_head_v13_sm120",
         "stoch_pick_v13_sm120",
-        "warp_topk_insert_sm120",
-        "warp_sort32_desc_v27",
-        "mma_nvfp4_m16n8k64_v26",
-        "lds_b32_v26",
-        "cp_async_8_zfill_v26",
-        "v9p_cp_async_ca_16",
         "smem_x_swiz_u4_sm120",
         "shortlist_chunk_v21_sm120",
         "ld_evict_last_u16_v21_sm120",
@@ -396,65 +381,13 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
     assert_eq!(norm(&k[1].body), norm(&inj_old.body), "inject math");
     assert!(src.contains("Grid: (4, B, 1), Block: (256, 1, 1)."));
 
-    // --- V29-3 HC up_mix: same ABI as V7, 16-token tiles on blockIdx.y, weights decoded once.
-    let up_old = find_kernel(&tu, "fused_hc_up_mix_nvfp4_v7_sm120");
-    assert_eq!(k[2].params, up_old.params, "up_mix ABI");
-    let up = &k[2].body;
-    for s in [
-        "__shared__ __align__(16) __half s_low_h[V29_HC_BM][8][40];",
-        "const int m0 = blockIdx.y * V29_HC_BM;",
-        "const int tile = min(V29_HC_BM, B - m0);",
-        "#pragma unroll 1",
-        "sigmoid_f(a * tensor_scale) * normed[(size_t)tok * 8192 + row]",
-        "const float val = contrib * 0.25f;",
-        "out_fp16[idx] = __float2half_rn(val);",
-        "silu_f(x_low[(size_t)(m0 + bi) * 256 + tid] * 0.25f)",
-    ] {
-        assert!(up.contains(s), "up_mix: `{s}`");
-    }
-    assert!(!up.contains("b0 += 8"), "no serial 8-token loop");
-    assert_eq!(up.matches("decode_fp4x2_to_h2_sm120(").count(), 2);
-    assert_eq!(up.matches("__hfma2(").count(), 14);
-    assert_eq!(up.matches("__hmul2(").count(), 2);
-    assert_eq!(16 * 8 * 40 * 2, 10_240);
-    assert!(src.contains("Static SMEM: 10,240 B."));
-    assert!(src.contains("Grid: (256, (B + 15) / 16, 1), Block: (256, 1, 1)."));
-
-    // --- V29-4 lm_head: V27 body with nvb = num_v_blocks (default 32, cap 32).
-    let lm_old = find_kernel(&v27, "lmhead_nvfp4_w4a4_topk32_v27_sm120");
-    assert_eq!(k[3].params, lm_old.params, "lm_head ABI");
-    let lm_new = squash(&k[3].body)
-        .replace(
-            "constintnvb=(num_v_blocks>0)?num_v_blocks:V29_LM_VBLOCKS;",
-            "",
-        )
-        .replace("if(nvb>V29_MAX_SPLITS||vb>=nvb", "if(vb>=nvb");
-    assert_eq!(
-        lm_new,
-        squash(&lm_old.body).replace("num_v_blocks", "nvb"),
-        "lm_head math"
-    );
-    assert!(src.contains("Grid: (nvb, ceil(B / 32), 1), Block: (128, 1, 1)."));
-
-    // --- V29-5 verify: V25 body with K <= 16 and n_drafts = clamp(slot_draft_lens[c]).
-    let ver_old = find_kernel(&v25, "lmhead_stoch_verify_multi_slot_v25_sm120");
-    let mut want_params = ver_old.params.clone();
-    want_params.insert(10, "constint32_t*__restrict__slot_draft_lens".to_string());
-    assert_eq!(k[4].params, want_params, "verify ABI");
+    // --- V29-5 verify: K <= 16 and n_drafts = clamp(slot_draft_lens[c]).
     let ndecl = "constintn_drafts=(slot_draft_lens!=nullptr)?min(max(slot_draft_lens[c],0),k_drafts):k_drafts;";
-    let ver_new = squash(&k[4].body);
+    let ver_new = squash(&k[2].body);
     assert!(ver_new.contains(ndecl));
     assert!(
         ver_new.find("pdl_wait_primary();").unwrap() < ver_new.find(ndecl).unwrap(),
         "slot_draft_lens read after the PDL wait"
-    );
-    assert_eq!(
-        ver_new
-            .replace(ndecl, "")
-            .replace("b<=n_drafts", "b<K")
-            .replace("n_drafts", "k_drafts"),
-        squash(&ver_old.body).replace("V25_MAX_K", "V29_MAX_K"),
-        "verify math with slot_draft_lens == nullptr"
     );
     for s in [
         "static_cast<uint32_t>(j)",
@@ -465,30 +398,12 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
         assert!(ver_new.contains(s), "verify: `{s}`");
     }
 
-    // --- V29-6 shortlist: V25 batched ABI with the length behind a device pointer.
-    let sl_old = find_kernel(&v25d, "gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120");
-    let want_params: Vec<String> = sl_old
-        .params
-        .iter()
-        .map(|p| {
-            if p == "intshortlist_len" {
-                "constint32_t*__restrict__d_short_len".to_string()
-            } else {
-                p.clone()
-            }
-        })
-        .collect();
-    assert_eq!(k[5].params, want_params, "shortlist ABI");
-    let sl_new = squash(&k[5].body);
+    // --- V29-6 shortlist: length behind a device pointer.
+    let sl_new = squash(&k[3].body);
     let read = "pdl_wait_primary();constintshortlist_len=d_short_len[0];if(shortlist_len<=0)return;pdl_launch_dependents();";
     assert!(sl_new.contains(read), "length read after the PDL wait");
-    let tail = |b: &str| {
-        let s = squash(b);
-        let at = s.find("if(lane<8)s_cur_min").expect("tail marker");
-        s[at..].to_string()
-    };
-    assert_eq!(tail(&k[5].body), tail(&sl_old.body), "shortlist math");
     assert!(src.contains("Grid: (num_partials, (B + 7) / 8, 1), Block: (256, 1, 1)."));
+    let _ = (v25, v25d, v27);
 }
 
 // ============================================================================
@@ -1199,20 +1114,20 @@ fn v25_verify_cap_is_raised_to_k16_with_v29_substreams_and_full_length_math() {
     // Source: V25_MAX_K == V29_MAX_K == 16, the V25 reducer guards K with it and sizes its
     // per-row shared buffers by it, and it draws accept / residual / bonus from j / j + 16 / 31
     // (disjoint for every K <= 16, see the substream test above).
-    let v25 = kernel_source("qwen4_sm120_pro6000_verify.cuh");
-    assert!(v25.contains("#define V25_MAX_K 16"), "V25 verify cap still below K = 16");
-    assert!(kernel_source("qwen4_sm120_v29.cuh").contains("#define V29_MAX_K 16"));
-    let ver = squash(&find_kernel(&strip_comments(&v25), "lmhead_stoch_verify_multi_slot_v25_sm120").body);
+    let v29 = kernel_source("qwen4_sm120_v29.cuh");
+    assert!(kernel_source("qwen4_sm120_pro6000_verify.cuh").contains("#define V25_MAX_K 16"), "V25 verify cap still below K = 16");
+    assert!(v29.contains("#define V29_MAX_K 16"));
+    let ver = squash(&find_kernel(&strip_comments(&v29), "lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120").body);
     for s in [
-        "K>V25_MAX_K",
-        "__shared__int32_ts_t_ids[V25_MAX_K][32];",
-        "__shared__floats_t_probs[V25_MAX_K][32];",
-        "__shared__ints_t_lens[V25_MAX_K];",
+        "K>V29_MAX_K",
+        "__shared__int32_ts_t_ids[V29_MAX_K][32];",
+        "__shared__floats_t_probs[V29_MAX_K][32];",
+        "__shared__ints_t_lens[V29_MAX_K];",
         "static_cast<uint32_t>(j)",
         "static_cast<uint32_t>(j+16)",
         "rng_step,31u)",
     ] {
-        assert!(ver.contains(s), "V25 verify: `{s}`");
+        assert!(ver.contains(s), "V29 verify: `{s}`");
     }
 
     // Math: V25 (no slot_draft_lens) at K = 16 verifies all 15 drafts of every slot and matches

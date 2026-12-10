@@ -175,11 +175,9 @@ fn parse_kernels(src: &str) -> Vec<KernelSig> {
     out
 }
 
-const EXPECTED_KERNELS: [(&str, usize, &str); 10] = [
+const EXPECTED_KERNELS: [(&str, usize, &str); 6] = [
     ("gdn_conv1d_silu_multi_slot_verify_v25_sm120", 7, "256,4"),
     ("gdn_conv_rollback_all30_multi_slot_v25_sm120", 7, "256,4"),
-    ("gdn_verify_pingpong_multi_slot_v25_sm120", 18, "128,8"),
-    ("gdn_replay_all30_multi_slot_v25_sm120", 10, "128,8"),
     (
         "full_attn_prep_mrope_kv_paged_verify_v25_sm120",
         20,
@@ -188,8 +186,6 @@ const EXPECTED_KERNELS: [(&str, usize, &str); 10] = [
     ("full_attn_paged_fp8_verify_tc_v25_sm120", 17, "128,4"),
     ("ple_engram_layer1_verify_multi_slot_v25_sm120", 12, "256,4"),
     ("ple_conv_rollback_multi_slot_v25_sm120", 6, "256,4"),
-    ("gpu_logits_topk32_stage1_v25_sm120", 7, "256,4"),
-    ("lmhead_stoch_verify_multi_slot_v25_sm120", 17, "256,2"),
 ];
 
 #[test]
@@ -310,9 +306,6 @@ fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
         "pdl_launch_dependents",
         "silu_f",
         "sigmoid_f",
-        "warp_reduce_sum",
-        "warp_reduce_max_sm120",
-        "warp_reduce_sum_all_sm120",
         "f32_to_fp8_e4m3_sm120",
         "mrope_sincos_d64",
         "mma_m16n8k16_f16_acc_v20_sm120",
@@ -321,11 +314,6 @@ fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
         "pack_h2_v20_sm120",
         "kv_tile_st_v20_sm120",
         "shfl_xor8_max_v20_sm120",
-        "philox_u01_sm120",
-        "warp_topk_insert_sm120",
-        "block_merge_warps_topk_sm120",
-        "stoch_head_v13_sm120",
-        "stoch_pick_v13_sm120",
     ] {
         assert!(
             cuh.contains(&format!("{helper}(")),

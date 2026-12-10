@@ -1327,7 +1327,7 @@ fn area2_readback_has_only_final_raw_pairs() {
     assert!(branch.contains("concurrent_topk_readback_spans(c)"));
     assert!(!branch.contains("vec![0u8"), "no pageable per-step buffers");
     assert!(!branch.contains("merge_lmhead_topk_partials"), "no host merge of raw partials");
-    let kernel = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let kernel = super::SM120_ALL_CUDA_SRC;
     let reduce = &kernel[kernel.find("void gpu_topk_softmax_filter_reduce(").expect("reduce kernel")..];
     let reduce = &reduce[..reduce.find("} else if (num_partials <= 1024)").expect("cursor path")];
     assert!(reduce.contains("if ((ov > bv) || (ov == bv && oi < bi))"), "lower-id tie break");
@@ -2330,12 +2330,12 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
     assert_eq!(tracker.dirty_slots_in(&[0, 1]), vec![(0, 8, 1), (1, 3, 1)]);
 
     // 3. Wide-L2 sm_120a cubin enables QWEN4_WIDE_L2_SM120A for ld_l2_256b in V17 dense/DFlash2 GEMVs.
-    let rtx_cu = include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu");
+    let rtx_cu = super::WIDE_SM120A_CUDA_SRC;
     assert!(
         rtx_cu.contains("#define QWEN4_WIDE_L2_SM120A 1"),
         "qwen4_rtx5090_sm120a.cu must define QWEN4_WIDE_L2_SM120A 1 before including qwen4_sm120.cu"
     );
-    let sm120_cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let sm120_cu = super::SM120_ALL_CUDA_SRC;
     let v17_load_start = sm120_cu.find("void nvfp4_tc_load_chunk_v17_sm120(").expect("v17 load");
     let v17_load = &sm120_cu[v17_load_start..v17_load_start + 800];
     assert!(
@@ -2354,14 +2354,14 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
     );
 
     // 5. V30 & V31 W4A4 LM-head use ld_l2_256b_u4_sm120 (no 64B half-line ld_cs eviction) + K-loop prefetch.
-    let v30_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh");
+    let v30_cuh = super::SM120_ALL_CUDA_SRC;
     let lm30_start = v30_cuh.find("void lmhead_nvfp4_w4a4_topk32_v30_sm120(").expect("lm30");
     let lm30 = &v30_cuh[lm30_start..];
     assert!(
         lm30.contains("QWEN4_WIDE_L2_SM120A") && lm30.contains("ld_l2_256b_u4_sm120"),
         "lmhead_nvfp4_w4a4_topk32_v30_sm120 must use ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A"
     );
-    let v31_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v31.cuh");
+    let v31_cuh = super::SM120_ALL_CUDA_SRC;
     let lm31_start = v31_cuh
         .find("void lmhead_nvfp4_w4a4_topk32_masked_v31_sm120(")
         .expect("lm31");
@@ -2373,7 +2373,7 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
     );
 
     // 6. full_attn_paged_fp8_verify_tc_pack4_v34_sm120 overlaps K/V into s_kv[16][256] (3 CTAs/SM!).
-    let v34_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let v34_cuh = super::SM120_ALL_CUDA_SRC;
     let pack4_start = v34_cuh
         .find("void full_attn_paged_fp8_verify_tc_pack4_v34_sm120(")
         .expect("pack4");
@@ -2460,8 +2460,8 @@ fn wave4_5_total_victory_gate_tdd() {
 
 #[test]
 fn wave4_6_final_total_victory_tdd() {
-    let v34 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
-    let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let v34 = super::SM120_ALL_CUDA_SRC;
+    let cu = super::SM120_ALL_CUDA_SRC;
     let pro_main = include_str!("../../../../perence-pro6000/src/main.rs");
     let engine_src = super::GPU_ENGINE_PROD_SRC;
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
@@ -2560,9 +2560,9 @@ fn wave4_6_final_total_victory_tdd() {
 
 #[test]
 fn wave4_7_total_victory_knockout_tdd() {
-    let cu_5090 = include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu");
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
-    let v30 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh");
+    let cu_5090 = super::WIDE_SM120A_CUDA_SRC;
+    let levers = super::SM120_ALL_CUDA_SRC;
+    let v30 = super::SM120_ALL_CUDA_SRC;
     let engine_src = super::GPU_ENGINE_PROD_SRC;
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
     let prod_src = &engine_src[..prod_end];
@@ -2643,7 +2643,7 @@ fn wave4_7_total_victory_knockout_tdd() {
 
 #[test]
 fn wave4_9_total_victory_single_c4_json_tool_tdd() {
-    let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let cu = super::SM120_ALL_CUDA_SRC;
     let self_src = super::GPU_ENGINE_PROD_SRC;
     let prod_end = self_src.find("#[cfg(test)]\nmod tests {").unwrap_or(self_src.len());
     let prod_src = &self_src[..prod_end];
@@ -2702,19 +2702,9 @@ fn wave4_9_total_victory_single_c4_json_tool_tdd() {
 
 #[test]
 fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dflash_cuh = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120_pro6000_dflash2.cuh"),
-    )
-    .expect("read qwen4_sm120_pro6000_dflash2.cuh");
-    let sm120_cu = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120.cu"),
-    )
-    .expect("read qwen4_sm120.cu");
-    let levers = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh"),
-    )
-    .expect("read qwen4_sm120_pro6000_levers.cuh");
+    let dflash_cuh = super::SM120_ALL_CUDA_SRC;
+    let sm120_cu = super::SM120_ALL_CUDA_SRC;
+    let levers = super::SM120_ALL_CUDA_SRC;
     let prod_src = super::GPU_ENGINE_PROD_SRC;
 
     // 1. Eliminate 1/64-rate FP64 exp/log in DFlash2 QK-norm+RoPE (75.1 us -> ~2.5 us!).
@@ -2801,7 +2791,7 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
 #[test]
 fn pro6000_wave4_15_cluster4_splitk_and_small_n_routing_tdd() {
     let prod_src = super::GPU_ENGINE_PROD_SRC;
-    let rtx5090_cu = include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu");
+    let rtx5090_cu = super::WIDE_SM120A_CUDA_SRC;
 
     // 1. 4-CTA DSMEM split-K NVFP4 TC GEMV kernel replaces 128-CTA `gemv_nvfp4_tc_b8_v17_sm120`
     //    on 188-SM PRO 6000 for `N <= 2048, K >= 1024` (`gdn_out` + `o_proj` = 40 calls/step!).
@@ -2864,7 +2854,7 @@ fn pro6000_wave4_15_cluster4_splitk_and_small_n_routing_tdd() {
 
 #[test]
 fn pro6000_v4_splitkv_verify_unnormalized_partial_out_tdd() {
-    let v34 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let v34 = super::SM120_ALL_CUDA_SRC;
     for (kname, forbidden) in [
         ("void full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120(", "o_acc[nt][0] * l_den"),
         ("void full_attn_paged_fp8_verify_tc_pack4_v34_sm120(", "a0 * inv_l"),

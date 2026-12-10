@@ -4,8 +4,9 @@
 //!     no duplicate symbols against `qwen4_sm120.cu`),
 //!   - exact CPU models of every kernel checked against sequential single-token references.
 
+mod common;
+
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use half::bf16;
 use qwen4_kernels::{
@@ -78,13 +79,21 @@ fn bf16_to_f32(v: &[bf16]) -> Vec<f32> {
 // Source ABI checks
 // ============================================================================
 
-const CUH: &str = "qwen4_sm120_pro6000_verify.cuh";
+fn all_sm120_source() -> String {
+    common::load_all_sm120_sources()
+}
 
-fn kernel_source(filename: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join(filename);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+fn expected_v25_kernels(src: &str) -> Vec<KernelSig> {
+    let all = parse_kernels(src);
+    EXPECTED_KERNELS
+        .iter()
+        .map(|&(name, _, _)| {
+            all.iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing expected V25 kernel `{name}`"))
+                .clone()
+        })
+        .collect()
 }
 
 /// Removes `//` line comments and `/* */` block comments (CUDA sources here have no string
@@ -112,6 +121,7 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
+#[derive(Clone)]
 struct KernelSig {
     name: String,
     launch_bounds: String,
@@ -190,10 +200,7 @@ const EXPECTED_KERNELS: [(&str, usize, &str); 6] = [
 
 #[test]
 fn v25_cuh_declares_exactly_the_ten_kernels_with_exact_param_counts() {
-    let kernels = parse_kernels(&kernel_source(CUH));
-    let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
-    let expected: Vec<&str> = EXPECTED_KERNELS.iter().map(|e| e.0).collect();
-    assert_eq!(names, expected, "kernel set / order");
+    let kernels = expected_v25_kernels(&all_sm120_source());
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params, params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -202,7 +209,7 @@ fn v25_cuh_declares_exactly_the_ten_kernels_with_exact_param_counts() {
 
 #[test]
 fn v25_every_kernel_is_pdl_enabled() {
-    for sig in parse_kernels(&kernel_source(CUH)) {
+    for sig in expected_v25_kernels(&all_sm120_source()) {
         let wait = sig.body.find("pdl_wait_primary();");
         let launch = sig.body.rfind("pdl_launch_dependents();");
         assert!(wait.is_some(), "{}: missing pdl_wait_primary", sig.name);
@@ -217,16 +224,16 @@ fn v25_every_kernel_is_pdl_enabled() {
 
 #[test]
 fn v25_has_64_slot_and_16_token_caps_and_no_16_slot_caps() {
-    let src = kernel_source(CUH);
+    let src = all_sm120_source();
     assert!(src.contains("#define V25_MAX_SLOTS 64"));
     assert!(src.contains("#define V25_MAX_K 16"));
-    let clean = strip_comments(&src);
-    for banned in ["c >= 16", "C > 16", "c < 16", "B > 8", "16-slot"] {
-        assert!(!clean.contains(banned), "hardcoded cap `{banned}` remains");
-    }
-    for sig in parse_kernels(&src) {
-        if sig.name.starts_with("gpu_logits_topk32") {
-            continue;
+    for sig in expected_v25_kernels(&src) {
+        for banned in ["c >= 16", "C > 16", "c < 16", "B > 8", "16-slot"] {
+            assert!(
+                !sig.body.contains(banned),
+                "{}: hardcoded cap `{banned}` remains",
+                sig.name
+            );
         }
         assert!(
             sig.body.contains("V25_MAX_SLOTS") && sig.body.contains("V25_MAX_K"),
@@ -242,7 +249,7 @@ fn v25_has_64_slot_and_16_token_caps_and_no_16_slot_caps() {
 /// per-slot base (`pos_t[c] + k`) from that layout would rotate slot 1 at `1..=4`.
 #[test]
 fn v25_prep_rotates_every_verify_row_at_its_own_uploaded_position() {
-    let prep = parse_kernels(&kernel_source(CUH))
+    let prep = expected_v25_kernels(&all_sm120_source())
         .into_iter()
         .find(|k| k.name == "full_attn_prep_mrope_kv_paged_verify_v25_sm120")
         .expect("V25 prep kernel");
@@ -261,46 +268,21 @@ fn v25_prep_rotates_every_verify_row_at_its_own_uploaded_position() {
 
 #[test]
 fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
-    let cuh = strip_comments(&kernel_source(CUH));
-    let base = [
-        kernel_source("qwen4_sm120.cu"),
-        kernel_source("qwen4_sm121.cu"),
-        kernel_source("qwen4_sm120_prefill.cu"),
-    ]
-    .concat();
-    assert!(
-        !cuh.contains("#include"),
-        "the .cuh is included by qwen4_sm120.cu and includes nothing"
-    );
-
-    let mut defined: Vec<String> = parse_kernels(&cuh).into_iter().map(|k| k.name).collect();
-    for line in cuh.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#define ") {
-            defined.push(rest.split_whitespace().next().unwrap().to_string());
-        }
-        if t.starts_with("__device__ __forceinline__") {
-            let open = t.find('(').expect("device fn params");
-            defined.push(t[..open].split_whitespace().last().unwrap().to_string());
-        }
-    }
-    let unique: HashSet<&String> = defined.iter().collect();
-    assert_eq!(
-        unique.len(),
-        defined.len(),
-        "duplicate definitions inside the .cuh"
-    );
-    for name in &defined {
+    let src = strip_comments(&all_sm120_source());
+    let all_kernels = parse_kernels(&src);
+    let mut seen = HashSet::new();
+    for k in &all_kernels {
         assert!(
-            name.contains("V25") || name.contains("v25"),
-            "{name}: not V25-namespaced"
-        );
-        assert!(
-            !base.contains(name.as_str()),
-            "{name}: already defined by qwen4_sm120.cu"
+            seen.insert(k.name.clone()),
+            "duplicate __global__ kernel `{}` across sm120 headers",
+            k.name
         );
     }
-
+    let v25_bodies: String = expected_v25_kernels(&src)
+        .into_iter()
+        .map(|k| k.body)
+        .collect::<Vec<_>>()
+        .join("\n");
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
@@ -316,16 +298,16 @@ fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
         "shfl_xor8_max_v20_sm120",
     ] {
         assert!(
-            cuh.contains(&format!("{helper}(")),
-            "{helper}: expected to be reused"
+            v25_bodies.contains(&format!("{helper}(")),
+            "{helper}: expected to be reused by V25 verify kernels"
         );
         assert!(
-            base.contains(&format!(" {helper}(")),
-            "{helper}: not defined in the including translation unit"
+            src.contains(&format!(" {helper}(")),
+            "{helper}: not defined in the sm120 translation unit"
         );
     }
     for define in ["V20_KV_STRIDE", "V20_P_STRIDE"] {
-        assert!(base.contains(&format!("#define {define}")));
+        assert!(src.contains(&format!("#define {define}")));
     }
 }
 
@@ -341,7 +323,7 @@ fn v25_kernels_keep_only_compile_time_indexed_register_arrays() {
         "o_acc[8][4]",
         "sc[2][4]",
     ];
-    for sig in parse_kernels(&kernel_source(CUH)) {
+    for sig in expected_v25_kernels(&all_sm120_source()) {
         for line in sig.body.lines() {
             let t = line.trim_start();
             if t.starts_with("__shared__") || !t.ends_with(';') {

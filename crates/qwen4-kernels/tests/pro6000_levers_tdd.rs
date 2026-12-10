@@ -135,14 +135,18 @@ fn qsa_decode_local_select_ref(
     selected
 }
 
+mod common;
+
 #[test]
 fn pro6000_levers_cuh_defines_all_three_kernels_and_is_included_in_sm120() {
     let sm120 = include_str!("../kernels/qwen4_sm120.cu");
-    assert!(
-        sm120.contains("#include \"qwen4_sm120_pro6000_levers.cuh\""),
-        "qwen4_sm120.cu must include qwen4_sm120_pro6000_levers.cuh"
-    );
-    let cuh = include_str!("../kernels/qwen4_sm120_pro6000_levers.cuh");
+    for hdr in common::SM120_DOMAIN_HEADERS {
+        assert!(
+            sm120.contains(&format!("#include \"{hdr}\"")),
+            "qwen4_sm120.cu must include {hdr}"
+        );
+    }
+    let cuh = common::load_all_sm120_sources();
     for sym in [
         "void qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120(",
         "void qsa_decode_score_splitk_tc_fp8_v35_sm120(",
@@ -150,9 +154,9 @@ fn pro6000_levers_cuh_defines_all_three_kernels_and_is_included_in_sm120() {
         "void engram_gather_dequant_dual_f32_fp16_v35_sm120(",
         "void vit_resize_norm_patchify_rgb_v35_sm120(",
     ] {
-        assert!(cuh.contains(sym), "missing `{sym}` in qwen4_sm120_pro6000_levers.cuh");
+        assert!(cuh.contains(sym), "missing `{sym}` in sm120 domain headers");
     }
-    // Verify balanced PDL calls in the new header.
+    // Verify balanced PDL calls in the domain headers.
     assert!(cuh.matches("pdl_wait_primary();").count() >= 5);
     assert!(cuh.matches("pdl_launch_dependents();").count() >= 5);
 

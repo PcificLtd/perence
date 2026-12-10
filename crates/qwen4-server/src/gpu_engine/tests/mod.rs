@@ -32,6 +32,34 @@ pub(super) const GPU_ENGINE_PROD_SRC: &str = concat!(
     include_str!("../moe_and_layers.rs")
 );
 
+pub(super) const SM120_ALL_CUDA_SRC: &str = concat!(
+    include_str!("../../../../qwen4-kernels/kernels/sm120/common.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/gemv_gemm.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/hc_and_norms.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/gdn.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/attention.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/qsa.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/moe.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/lmhead.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/dflash2.cuh"),
+    "\n",
+    include_str!("../../../../qwen4-kernels/kernels/sm120/vision_and_ple.cuh"),
+);
+
+pub(super) const WIDE_SM120A_CUDA_SRC: &str = concat!(
+    include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu"),
+    "\n",
+    include_str!("../../../../perence-5090/kernels/wide_sm120a.cuh"),
+);
+
 mod config_and_planning;
 mod kernels_and_dispatch;
 mod prefix_and_caches;
@@ -447,10 +475,10 @@ pub(in crate::gpu_engine) fn wave3b_vision_trip(
 
 /// Counts the parameters of `extern "C" __global__ ... void <name>(...)` in the cubin source.
 pub(in crate::gpu_engine) fn wave3b_cu_param_count(name: &str) -> usize {
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = SM120_ALL_CUDA_SRC;
     let at = src
         .find(&format!("void {name}("))
-        .unwrap_or_else(|| panic!("{name} not in qwen4_sm120.cu"));
+        .unwrap_or_else(|| panic!("{name} not in SM120_ALL_CUDA_SRC"));
     let code: String = src[at..]
         .lines()
         .map(|l| l.split("//").next().unwrap_or(""))

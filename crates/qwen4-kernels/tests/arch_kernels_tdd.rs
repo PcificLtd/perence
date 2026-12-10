@@ -2,16 +2,14 @@
 //! (Items A-H plus GDN replay, SMEM bank conflicts, DFlash2, masked LM-head, GPU penalties,
 //! edge-case safety, and naming/comment consistency).
 
+mod common;
+
 use std::path::PathBuf;
 
 use qwen4_kernels::all_kernel_specs;
 
-fn kernel_file(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join(name);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn kernel_file(_name: &str) -> String {
+    common::load_all_sm120_sources()
 }
 
 fn src_file(name: &str) -> String {
@@ -112,14 +110,16 @@ fn item_f_dead_kernels_deleted_and_pdl_excludes_sm1210() {
     }
 
     // PDL macro must exclude __CUDA_ARCH__ == 1210 (GB10 sm_121a).
-    let pdl_region = &sm120[..sm120.find("mid_swz_v13_sm120").unwrap_or(1500)];
+    let manifest = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels/qwen4_sm120.cu"),
+    )
+    .expect("read qwen4_sm120.cu");
     assert!(
-        pdl_region.contains("__CUDA_ARCH__ != 1210"),
-        "PDL macros in qwen4_sm120.cu must exclude __CUDA_ARCH__ == 1210"
+        sm120.contains("__CUDA_ARCH__ != 1210"),
+        "PDL macros in sm120/common.cuh must exclude __CUDA_ARCH__ == 1210"
     );
     assert!(
-        pdl_region.contains("-gencode arch=compute_121a,code=sm_121a")
-            || sm120[..600].contains("-gencode arch=compute_121a,code=sm_121a"),
+        manifest.contains("-gencode arch=compute_121a,code=sm_121a"),
         "qwen4_sm120.cu compile comment must document -gencode arch=compute_121a,code=sm_121a"
     );
 }
@@ -219,10 +219,11 @@ fn item_c_strip_l2_256b_fix_l2_policies_and_hw_e2m1() {
     let v31 = kernel_file("qwen4_sm120_v31.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
 
-    // 1. Strip rejected .L2::256B prefetch from all PTX loads.
+    // 1. Strip rejected .L2::256B prefetch from ld_cs_u4_sm120 (only explicit ld_l2_256b_u4_sm120 uses it).
+    let ld_cs_pos = sm120.find("uint4 ld_cs_u4_sm120(").unwrap();
     assert!(
-        !sm120.contains(".L2::256B."),
-        "qwen4_sm120.cu must strip rejected .L2::256B prefetch from PTX load helpers"
+        !sm120[ld_cs_pos..ld_cs_pos + 500].contains(".L2::256B."),
+        "ld_cs_u4_sm120 must strip rejected .L2::256B prefetch"
     );
 
     // 2. ld_cs_u16_sm120 and ld_cs_u32_sm120 must emit L2::evict_first cache hint.
@@ -365,10 +366,15 @@ fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
         "full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120 must guard p < 0 before indexing page_table"
     );
 
-    // V34 included in qwen4_sm120.cu + split-K/packed QSA sparse verify + widened 4-tok verify.
+    // Domain headers included in qwen4_sm120.cu + split-K/packed QSA sparse verify + widened 4-tok verify.
+    let manifest = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels/qwen4_sm120.cu"),
+    )
+    .expect("read qwen4_sm120.cu");
     assert!(
-        sm120.contains("#include \"qwen4_sm120_v34.cuh\""),
-        "qwen4_sm120.cu must include qwen4_sm120_v34.cuh"
+        manifest.contains("#include \"sm120/qsa.cuh\"")
+            && manifest.contains("#include \"sm120/attention.cuh\""),
+        "qwen4_sm120.cu must include sm120/qsa.cuh and sm120/attention.cuh"
     );
     assert!(
         v34.contains("void full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120("),

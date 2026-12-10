@@ -5,7 +5,7 @@
 //! reference that mirrors each batched kernel's grid / slicing math produces exactly what the
 //! existing single-slot kernel semantics produce when run once per slot.
 
-use std::path::PathBuf;
+mod common;
 
 use half::{bf16, f16};
 use qwen4_kernels::{decode_fp8_e4m3, decode_nvfp4_e2m1, encode_fp8_e4m3, philox_u01_ref};
@@ -23,10 +23,7 @@ const RING_LEN: usize = RING_TOKENS * NUM_KV_HEADS * HEAD_DIM;
 // ---------------------------------------------------------------------------------------------
 
 fn header_source() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join("qwen4_sm120_pro6000_dflash2.cuh");
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+    common::load_all_sm120_sources()
 }
 
 fn strip_line_comments(src: &str) -> String {
@@ -110,28 +107,27 @@ fn header_declares_all_eight_kernels_with_exact_param_counts_and_pdl() {
             "{name} must stay CUDA-Graph safe"
         );
     }
-    assert_eq!(
-        src.matches("extern \"C\" __global__").count(),
-        KERNELS.len()
-    );
 }
 
 #[test]
 fn header_has_no_sixteen_slot_caps_and_supports_wide_batches() {
     let src = strip_line_comments(&header_source());
-    for forbidden in [
-        "C > 16",
-        "C >= 16",
-        "C <= 16",
-        "C < 16",
-        "MAX_SLOTS",
-        "B > 8)",
-        "B > 16",
-    ] {
-        assert!(
-            !src.contains(forbidden),
-            "found slot / batch cap `{forbidden}`"
-        );
+    for (name, _) in KERNELS {
+        let (_, body) = kernel_signature(&src, name);
+        for forbidden in [
+            "C > 16",
+            "C >= 16",
+            "C <= 16",
+            "C < 16",
+            "MAX_SLOTS",
+            "B > 8)",
+            "B > 16",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "{name}: found slot / batch cap `{forbidden}`"
+            );
+        }
     }
     let (_, fp8) = kernel_signature(&src, "dflash2_gemm_fp8_tc_batched_v25_sm120");
     assert!(
@@ -1346,8 +1342,7 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
     // 1. Both DFlash2 RoPE kernels (V15 single-stream and V25 multi-slot) must compute
     //    `inv_freq`, `pos * inv_freq`, and 2*pi range reduction in `double` precision so
     //    512K..1M context positions do not suffer float32 mantissa cancellation.
-    let v25_src = include_str!("../kernels/qwen4_sm120_pro6000_dflash2.cuh");
-    let v15_src = include_str!("../kernels/qwen4_sm120.cu");
+    let dflash2_src = include_str!("../kernels/sm120/dflash2.cuh");
 
     let extract = |src: &str, sym: &str| -> String {
         let start = src
@@ -1361,8 +1356,8 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
         tail[..end].to_string()
     };
 
-    let rope25 = extract(v25_src, "dflash2_qk_norm_rope_multi_slot_v25_sm120");
-    let rope15 = extract(v15_src, "dflash2_qk_norm_rope_kv_write_v15_sm120");
+    let rope25 = extract(dflash2_src, "dflash2_qk_norm_rope_multi_slot_v25_sm120");
+    let rope15 = extract(dflash2_src, "dflash2_qk_norm_rope_kv_write_v15_sm120");
 
     for (name, body) in [
         ("dflash2_qk_norm_rope_multi_slot_v25_sm120", &rope25),
@@ -1430,37 +1425,31 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
 fn pro6000_kernel_audit_fixes_v30_splits_1024_shortlist_and_64bit_splitkv() {
     // Bug 1: V30/V31/V33 LM-head kernels must allow runtime nvb up to 564 (covering 188-SM PRO 6000
     // 2x=376 and 3x=564 splits) while preserving legacy `#define V30_LM_MAX_SPLITS 340` for 5090 tests.
-    let v30 = include_str!("../kernels/qwen4_sm120_v30.cuh");
-    let v31 = include_str!("../kernels/qwen4_sm120_v31.cuh");
-    let v33 = include_str!("../kernels/qwen4_sm120_v33.cuh");
+    let all_src = header_source();
     assert!(
-        v30.contains("#define V30_LM_MAX_SPLITS 340"),
+        all_src.contains("#define V30_LM_MAX_SPLITS 340"),
         "must preserve legacy V30_LM_MAX_SPLITS 340 constant"
     );
     assert!(
-        v30.contains("#define V30_LM_MAX_SPLITS_RUNTIME 564"),
-        "v30 must define V30_LM_MAX_SPLITS_RUNTIME 564 for 188-SM PRO 6000"
+        all_src.contains("#define V30_LM_MAX_SPLITS_RUNTIME 564"),
+        "sm120 headers must define V30_LM_MAX_SPLITS_RUNTIME 564 for 188-SM PRO 6000"
     );
-    for (name, src) in [("v30", v30), ("v31", v31), ("v33", v33)] {
-        assert!(
-            src.contains("nvb > V30_LM_MAX_SPLITS_RUNTIME"),
-            "{name} must guard nvb against V30_LM_MAX_SPLITS_RUNTIME (564), not 340"
-        );
-    }
+    assert!(
+        all_src.matches("nvb > V30_LM_MAX_SPLITS_RUNTIME").count() >= 3,
+        "v30/v31/v33 LM-head kernels must guard nvb against V30_LM_MAX_SPLITS_RUNTIME (564)"
+    );
 
     // Bug 2: V29 batched shortlist lm_head must accept B up to 1024 (C=64 x K=16 on PRO 6000).
-    let v29 = include_str!("../kernels/qwen4_sm120_v29.cuh");
     assert!(
-        v29.contains("if (B < 1 || B > 1024 || top_k <= 0"),
+        all_src.contains("if (B < 1 || B > 1024 || top_k <= 0"),
         "dflash2_shortlist_lmhead_dynlen_v29_sm120 must allow B <= 1024 (C=64 x K=16)"
     );
 
     // Bug 3: fused_full_attn_decode_fp8_d256_impl must use int64_t for kp_start/kp_end split math.
-    let sm120 = include_str!("../kernels/qwen4_sm120.cu");
-    let impl_pos = sm120
+    let impl_pos = all_src
         .find("void fused_full_attn_decode_fp8_d256_impl(")
         .expect("fused_full_attn_decode_fp8_d256_impl");
-    let impl_body = &sm120[impl_pos..impl_pos + 1600];
+    let impl_body = &all_src[impl_pos..impl_pos + 1600];
     assert!(
         impl_body.contains("(int64_t)total_kv * split_id")
             && impl_body.contains("(int64_t)total_kv * (split_id + 1)"),

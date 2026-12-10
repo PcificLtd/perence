@@ -12,6 +12,8 @@
 //!         independent dense rejection sampler, plus first-token losslessness,
 //!       * the device-length shortlist lm_head replayed with one captured argument set.
 
+mod common;
+
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -113,7 +115,9 @@ fn merge_partials(vals: &[f32], ids: &[i32], k: usize) -> Vec<(f32, i32)> {
 // Source checks
 // ============================================================================
 
-const CUH: &str = "qwen4_sm120_v29.cuh";
+fn all_sm120_source() -> String {
+    common::load_all_sm120_sources()
+}
 
 fn kernel_source(filename: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -150,6 +154,7 @@ fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+#[derive(Clone)]
 struct KernelSig {
     name: String,
     launch_bounds: String,
@@ -220,21 +225,17 @@ fn find_kernel(src: &str, name: &str) -> KernelSig {
         .unwrap_or_else(|| panic!("{name} not found"))
 }
 
-/// Every source that precedes the V29 header in the `qwen4_sm120.cu` translation unit.
-fn base_sources() -> String {
-    [
-        "qwen4_sm120.cu",
-        "qwen4_sm121.cu",
-        "qwen4_sm120_prefill.cu",
-        "qwen4_sm120_pro6000_dflash2.cuh",
-        "qwen4_sm120_pro6000_verify.cuh",
-        "qwen4_sm120_prefill_v26.cuh",
-        "qwen4_sm120_v27_lmhead_gdn.cuh",
-        "qwen4_sm120_v28_decode.cuh",
-        "qwen4_sm120_v28_prefill.cuh",
-    ]
-    .map(kernel_source)
-    .concat()
+fn expected_v29_kernels(src: &str) -> Vec<KernelSig> {
+    let all = parse_kernels(src);
+    EXPECTED_KERNELS
+        .iter()
+        .map(|&(name, _, _)| {
+            all.iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing expected V29 kernel `{name}`"))
+                .clone()
+        })
+        .collect()
 }
 
 const EXPECTED_KERNELS: [(&str, usize, &str); 4] = [
@@ -246,13 +247,10 @@ const EXPECTED_KERNELS: [(&str, usize, &str); 4] = [
 
 #[test]
 fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
-    let src = kernel_source(CUH);
-    let cuh = strip_comments(&src);
-    let kernels = parse_kernels(&src);
+    let src = all_sm120_source();
+    let clean = strip_comments(&src);
+    let kernels = expected_v29_kernels(&src);
 
-    let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
-    let expected: Vec<&str> = EXPECTED_KERNELS.iter().map(|e| e.0).collect();
-    assert_eq!(names, expected, "kernel set / order");
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -266,53 +264,36 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
             1,
             "{name}: one PDL trigger"
         );
+        assert!(!sig.body.contains("asm"), "{name}: no inline PTX of its own");
     }
 
-    // Included in qwen4_sm120.cu right after the V28 prefill header (V30 and V31 follow).
+    // qwen4_sm120.cu includes every cohesive sm120 domain header.
     let tu = kernel_source("qwen4_sm120.cu");
     let includes: Vec<&str> = tu
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("#include"))
+        .filter(|l| l.starts_with("#include \"sm120/"))
         .collect();
-    assert_eq!(
-        includes[includes.len() - 8..],
-        [
-            "#include \"qwen4_sm120_v28_prefill.cuh\"",
-            "#include \"qwen4_sm120_v29.cuh\"",
-            "#include \"qwen4_sm120_v30.cuh\"",
-            "#include \"qwen4_sm120_v31.cuh\"",
-            "#include \"qwen4_sm120_v32.cuh\"",
-            "#include \"qwen4_sm120_v33.cuh\"",
-            "#include \"qwen4_sm120_v34.cuh\"",
-            "#include \"qwen4_sm120_pro6000_levers.cuh\""
-        ]
-    );
+    let expected_includes: Vec<String> = common::SM120_DOMAIN_HEADERS
+        .iter()
+        .map(|h| format!("#include \"{h}\""))
+        .collect();
+    assert_eq!(includes, expected_includes);
 
-    // No headers, no inline PTX, every new symbol V29-namespaced and new to the TU.
-    assert!(!cuh.contains("#include"), "the .cuh includes nothing");
-    assert!(!cuh.contains("asm"), "no inline PTX of its own");
-    let base = base_sources();
-    let mut defined: Vec<String> = kernels.iter().map(|k| k.name.clone()).collect();
-    for line in cuh.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#define ") {
-            defined.push(rest.split_whitespace().next().unwrap().to_string());
-        }
-        if t.starts_with("__device__ __forceinline__") {
-            let open = t.find('(').expect("device fn params");
-            defined.push(t[..open].split_whitespace().last().unwrap().to_string());
-        }
-    }
-    let unique: HashSet<&String> = defined.iter().collect();
-    assert_eq!(unique.len(), defined.len(), "duplicate definitions");
-    for name in &defined {
+    // No duplicate __global__ kernel definitions across sm120 headers.
+    let mut seen_kernels = HashSet::new();
+    for k in parse_kernels(&clean) {
         assert!(
-            name.contains("V29") || name.contains("v29"),
-            "{name}: not V29-namespaced"
+            seen_kernels.insert(k.name.clone()),
+            "duplicate __global__ kernel `{}`",
+            k.name
         );
-        assert!(!base.contains(name.as_str()), "{name}: already defined");
     }
+    let v29_bodies: String = kernels
+        .iter()
+        .map(|k| k.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
@@ -328,10 +309,10 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         "lmhead_stash_v19_sm120",
         "lmhead_warp_merge_v19_sm120",
     ] {
-        assert!(cuh.contains(&format!("{helper}(")), "{helper}: reused");
+        assert!(v29_bodies.contains(&format!("{helper}(")), "{helper}: reused");
         assert!(
-            base.contains(&format!(" {helper}(")),
-            "{helper}: not defined in the including translation unit"
+            clean.contains(&format!(" {helper}(")),
+            "{helper}: not defined in the sm120 translation unit"
         );
     }
     for m in [
@@ -346,12 +327,8 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
 
 #[test]
 fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
-    let src = kernel_source(CUH);
-    let k = parse_kernels(&src);
-    let tu = kernel_source("qwen4_sm120.cu");
-    let v25 = kernel_source("qwen4_sm120_pro6000_verify.cuh");
-    let v25d = kernel_source("qwen4_sm120_pro6000_dflash2.cuh");
-    let v27 = kernel_source("qwen4_sm120_v27_lmhead_gdn.cuh");
+    let src = all_sm120_source();
+    let k = expected_v29_kernels(&src);
 
     // --- V29-1 shared gate: one warp per row, BF16-rounded activations, zero SMEM.
     let sg = &k[0];
@@ -371,7 +348,7 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
     assert!(src.contains("Grid: ((B + 3) / 4, 1, 1), Block: (128, 1, 1)."));
 
     // --- V29-2 HC inject: same ABI and same math as the V8-P0 kernel; PDL trigger at the end.
-    let inj_old = find_kernel(&tu, "fused_hc_inject_rmsnorm_fp16_bf16_sm120");
+    let inj_old = find_kernel(&src, "fused_hc_inject_rmsnorm_fp16_bf16_sm120");
     assert_eq!(k[1].params, inj_old.params, "inject ABI");
     let norm = |b: &str| {
         squash(b)
@@ -403,7 +380,6 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
     let read = "pdl_wait_primary();constintshortlist_len=d_short_len[0];if(shortlist_len<=0)return;pdl_launch_dependents();";
     assert!(sl_new.contains(read), "length read after the PDL wait");
     assert!(src.contains("Grid: (num_partials, (B + 7) / 8, 1), Block: (256, 1, 1)."));
-    let _ = (v25, v25d, v27);
 }
 
 // ============================================================================
@@ -1114,10 +1090,10 @@ fn v25_verify_cap_is_raised_to_k16_with_v29_substreams_and_full_length_math() {
     // Source: V25_MAX_K == V29_MAX_K == 16, the V25 reducer guards K with it and sizes its
     // per-row shared buffers by it, and it draws accept / residual / bonus from j / j + 16 / 31
     // (disjoint for every K <= 16, see the substream test above).
-    let v29 = kernel_source("qwen4_sm120_v29.cuh");
-    assert!(kernel_source("qwen4_sm120_pro6000_verify.cuh").contains("#define V25_MAX_K 16"), "V25 verify cap still below K = 16");
-    assert!(v29.contains("#define V29_MAX_K 16"));
-    let ver = squash(&find_kernel(&strip_comments(&v29), "lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120").body);
+    let all_src = all_sm120_source();
+    assert!(all_src.contains("#define V25_MAX_K 16"), "V25 verify cap still below K = 16");
+    assert!(all_src.contains("#define V29_MAX_K 16"));
+    let ver = squash(&find_kernel(&strip_comments(&all_src), "lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120").body);
     for s in [
         "K>V29_MAX_K",
         "__shared__int32_ts_t_ids[V29_MAX_K][32];",

@@ -4286,23 +4286,10 @@ fn v15_b5_decode_splitkv_48sm_and_uma_zero_copy_engram() {
 
 #[test]
 fn wave4_11_total_victory_icache_router_shared_down_c4_and_ss_tdd() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let v33 = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120_v33.cuh"),
-    )
-    .expect("read qwen4_sm120_v33.cuh");
-    let v31 = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120_v31.cuh"),
-    )
-    .expect("read qwen4_sm120_v31.cuh");
-    let v30 = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120_v30.cuh"),
-    )
-    .expect("read qwen4_sm120_v30.cuh");
-    let levers = std::fs::read_to_string(
-        root.join("../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh"),
-    )
-    .expect("read qwen4_sm120_pro6000_levers.cuh");
+    let v33 = super::SM120_ALL_CUDA_SRC;
+    let v31 = super::SM120_ALL_CUDA_SRC;
+    let v30 = super::SM120_ALL_CUDA_SRC;
+    let levers = super::SM120_ALL_CUDA_SRC;
     let prod_src = super::GPU_ENGINE_PROD_SRC;
 
     // 1. V33/V31/V30 LM-head top-32 epilogue loops must use `#pragma unroll 1` to eliminate
@@ -4410,11 +4397,11 @@ fn wave4_11_total_victory_icache_router_shared_down_c4_and_ss_tdd() {
 #[test]
 fn pro6000_wave4_13_bitonic_topk_grammar_drain_c4_engram_and_zero_sync_tdd() {
     let prod_src = super::GPU_ENGINE_PROD_SRC;
-    let v27 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v27_lmhead_gdn.cuh");
-    let v30 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh");
-    let v31 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v31.cuh");
-    let v33 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v33.cuh");
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
+    let v27 = super::SM120_ALL_CUDA_SRC;
+    let v30 = super::SM120_ALL_CUDA_SRC;
+    let v31 = super::SM120_ALL_CUDA_SRC;
+    let v33 = super::SM120_ALL_CUDA_SRC;
+    let levers = super::SM120_ALL_CUDA_SRC;
 
     // 1. Parallel 32-lane Batcher bitonic top-32 merge replaces serial warp_topk_insert_sm120
     //    in v33 shortlist lm_head, v31 masked lm_head, and v30 lm_head (-1.1 ms/round!).

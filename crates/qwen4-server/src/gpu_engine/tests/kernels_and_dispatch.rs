@@ -1013,7 +1013,7 @@ fn wave5b_v15_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
         assert!(name.ends_with("_v15_sm120"), "{name}");
     }
     // Once Wave 5A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -1054,7 +1054,7 @@ fn wave6b_v16_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V16_MOE_DOWN_BF16_SLOT, abi[2].0);
     assert_eq!(V16_MOE_REDUCE_BF16_SLOT, abi[3].0);
     // Once Wave 6A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -1248,7 +1248,7 @@ fn wave7b_v17_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V17_DFLASH2_GEMV_FP8_TC_B8, abi[4].0);
     assert_eq!(V17_TOP8_SHARED_DOWN, abi[5].0);
     // Once Wave 7A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -1415,7 +1415,7 @@ fn wave8b_v18_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(V18_LMHEAD_TOPK_TC_B8, abi[5].0);
     assert_eq!(V18_SHORTLIST_LMHEAD_TOPK_TC_B8, abi[6].0);
     // Once Wave 8A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -1485,7 +1485,7 @@ fn wave9b_v19_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(abi[1].1, 24);
     assert_eq!(abi[2].1, 10);
     // Once Wave 9A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -1606,7 +1606,7 @@ fn wave10b_v20_names_arg_counts_and_launch_geometry_match_the_frozen_abi() {
     assert_eq!(abi[0].1, 15);
     assert_eq!(abi[1].1, 13);
     // Once Wave 10A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -1746,7 +1746,7 @@ fn wave11b_v21_names_and_arg_counts_match_the_frozen_abi() {
     assert_eq!(V21_SHORTLIST_LMHEAD_TOPK_FAST, abi[2].0);
     assert_eq!(V21_DFLASH2_CONV_PROJ_GROUPED_CONV, abi[3].0);
     // Once Wave 11A lands a kernel in the cubin source its parameter count must match.
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let src = super::SM120_ALL_CUDA_SRC;
     for (name, args) in abi {
         if src.contains(&format!("void {name}(")) {
             assert_eq!(wave3b_cu_param_count(name), args, "{name}");
@@ -2100,17 +2100,12 @@ fn wave1b2a_memcpy2d_abi_and_stage1_kernel_index_match_cuda() {
 
 #[test]
 fn wave3c_v26_and_v27_abi_match_the_kernel_headers() {
-    let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
-        abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
-    };
-    let v26 = wave3c_cuh_kernel_arg_counts(include_str!(
-        "../../../../qwen4-kernels/kernels/qwen4_sm120_prefill_v26.cuh"
-    ));
-    assert_eq!(v26, owned(&V26_KERNEL_ABI));
-    let v27 = wave3c_cuh_kernel_arg_counts(include_str!(
-        "../../../../qwen4-kernels/kernels/qwen4_sm120_v27_lmhead_gdn.cuh"
-    ));
-    assert_eq!(v27, owned(&V27_KERNEL_ABI));
+    let all: HashMap<String, usize> = wave3c_cuh_kernel_arg_counts(super::SM120_ALL_CUDA_SRC)
+        .into_iter()
+        .collect();
+    for &(name, count) in V26_KERNEL_ABI.iter().chain(V27_KERNEL_ABI.iter()) {
+        assert_eq!(all.get(name).copied(), Some(count), "ABI mismatch for {name}");
+    }
     assert_eq!(V26_KERNEL_ABI[V26_NVFP4_QUANTIZE_ROWS], ("nvfp4_quantize_rows_v26_sm120", 7));
     assert_eq!(V26_KERNEL_ABI[V26_MOE_PLAN_TILES].0, "moe_plan_tiles_v26_sm120");
     assert_eq!(V26_KERNEL_ABI[V26_MOE_W4A4_GATE_UP].1, 14);
@@ -2171,24 +2166,20 @@ fn wave3c_profile_fields_report_loaded_kernels_switches_and_counters() {
 
 #[test]
 fn v28_kernel_abi_matches_cuh_headers() {
-    let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
-        abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
-    };
-    let mut v28 = wave3c_cuh_kernel_arg_counts(include_str!(
-        "../../../../qwen4-kernels/kernels/qwen4_sm120_v28_decode.cuh"
-    ));
-    v28.extend(wave3c_cuh_kernel_arg_counts(include_str!(
-        "../../../../qwen4-kernels/kernels/qwen4_sm120_v28_prefill.cuh"
-    )));
-    assert_eq!(v28, owned(&V28_KERNEL_ABI));
+    let all: HashMap<String, usize> = wave3c_cuh_kernel_arg_counts(super::SM120_ALL_CUDA_SRC)
+        .into_iter()
+        .collect();
+    for &(name, count) in &V28_KERNEL_ABI {
+        assert_eq!(all.get(name).copied(), Some(count), "ABI mismatch for {name}");
+    }
     assert_eq!(V28_KERNEL_ABI[V28_SHARED_DOWN_BF16_TC], ("nvfp4_gemm_bf16_tc_v28_sm120", 8));
     assert_eq!(V28_KERNEL_ABI[V28_GDN_RECUR], ("gdn_prefill_tc_chunk16_recur_v28_sm120", 12));
     // The header's launch contract: (32, 4, 1) x (128, 1, 1), anything else returns early.
     assert_eq!(V28_GDN_RECUR_DIMS, ((32, 4, 1), (128, 1, 1)));
-    // `qwen4_sm120.cu` compiles both headers into the cubin the engine loads.
+    // `qwen4_sm120.cu` compiles both domain headers into the cubin the engine loads.
     let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
-    assert!(cu.contains("#include \"qwen4_sm120_v28_decode.cuh\""));
-    assert!(cu.contains("#include \"qwen4_sm120_v28_prefill.cuh\""));
+    assert!(cu.contains("#include \"sm120/gemv_gemm.cuh\""));
+    assert!(cu.contains("#include \"sm120/gdn.cuh\""));
 }
 
 #[test]
@@ -2385,7 +2376,11 @@ fn every_engine_kernel_name_exists_in_cu_sources() {
     let mut cu = String::new();
     let rtx5090_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../perence-5090/kernels");
     let has_rtx5090_kernels = rtx5090_dir.is_dir();
-    for rel in ["../qwen4-kernels/kernels", "../perence-5090/kernels"] {
+    for rel in [
+        "../qwen4-kernels/kernels",
+        "../qwen4-kernels/kernels/sm120",
+        "../perence-5090/kernels",
+    ] {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries {
@@ -2479,13 +2474,12 @@ fn w6e_qsa_multimodal_switch_indexes_image_chunks_without_gaps() {
 
 #[test]
 fn w6e_v30_abi_matches_the_kernel_header_and_its_predecessor_abis() {
-    let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
-        abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
-    };
-    let v30 = wave3c_cuh_kernel_arg_counts(include_str!(
-        "../../../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh"
-    ));
-    assert_eq!(v30, owned(&V30_KERNEL_ABI));
+    let all: HashMap<String, usize> = wave3c_cuh_kernel_arg_counts(super::SM120_ALL_CUDA_SRC)
+        .into_iter()
+        .collect();
+    for &(name, count) in &V30_KERNEL_ABI {
+        assert_eq!(all.get(name).copied(), Some(count), "ABI mismatch for {name}");
+    }
     let count = |abi: &[(&str, usize)], name: &str| abi.iter().find(|(n, _)| *n == name).unwrap().1;
     assert_eq!(V30_KERNEL_ABI[V30_FULL_ATTN_BATCHED4].1, count(&V20_KERNEL_ABI, V20_FULL_ATTN_DECODE_FP8_TC_B8));
     assert_eq!(V30_KERNEL_ABI[V30_LMHEAD_TOPK_B16].1, count(&V18_KERNEL_ABI, V18_LMHEAD_TOPK_TC_B8));
@@ -2508,13 +2502,12 @@ fn w6e_v30_profile_reports_loaded_kernels_and_keeps_single_stream_at_b8() {
 
 #[test]
 fn v29_abi_matches_the_kernel_header() {
-    let owned = |abi: &[(&str, usize)]| -> Vec<(String, usize)> {
-        abi.iter().map(|(n, c)| (n.to_string(), *c)).collect()
-    };
-    let v29 = wave3c_cuh_kernel_arg_counts(include_str!(
-        "../../../../qwen4-kernels/kernels/qwen4_sm120_v29.cuh"
-    ));
-    assert_eq!(v29, owned(&V29_KERNEL_ABI));
+    let all: HashMap<String, usize> = wave3c_cuh_kernel_arg_counts(super::SM120_ALL_CUDA_SRC)
+        .into_iter()
+        .collect();
+    for &(name, count) in &V29_KERNEL_ABI {
+        assert_eq!(all.get(name).copied(), Some(count), "ABI mismatch for {name}");
+    }
     assert_eq!(V29_KERNEL_ABI[V29_SHARED_GATE_DOT], ("shared_gate_bf16_dot_v29_sm120", 5));
     assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].0, "fused_hc_inject_rmsnorm_wide_v29_sm120");
     assert_eq!(
@@ -2527,7 +2520,7 @@ fn v29_abi_matches_the_kernel_header() {
     );
     // The wide HC kernel keeps the ABI of the V7 kernel it extends.
     assert_eq!(V29_KERNEL_ABI[V29_HC_INJECT_WIDE].1, 9);
-    let src = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v29.cuh");
+    let src = super::SM120_ALL_CUDA_SRC;
     assert!(src.contains("#define V29_LM_VBLOCKS 32"));
     assert!(src.contains("#define V29_MAX_K 16"));
     assert_eq!(V29_LMHEAD_V_BLOCKS, 32);
@@ -3235,7 +3228,7 @@ fn v15_b4_moe_gate_up_96_cta_grid_and_expert_stationary() {
         src.contains("let gate_up_ctas = v34_tma_moe_gate_up_grid("),
         "V34_MOE_TMA_GATE_UP_QUANT must launch with 2-CTA/SM v34_tma_moe_gate_up_grid"
     );
-    let cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let cuh = super::SM120_ALL_CUDA_SRC;
     let gu_start = cuh
         .find("void moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120(")
         .expect("gate_up kernel");
@@ -3365,7 +3358,7 @@ fn v15_b9a_mixed_gdn_bf16_deep_and_mixed_full_attn_qsa_gates() {
     assert!(!should_use_v34_mixed_full_attn_bf16_nvfp4(true, 384, 372, true, false, true));
 
     // Verify V34 CUDA kernel source exports the new zero-spill BF16 multi-slot kernels + dst_row_offset.
-    let cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let cuh = super::SM120_ALL_CUDA_SRC;
     assert!(
         cuh.contains("void gdn_decode_multi_slot_bf16io_v34_sm120("),
         "v34.cuh must define gdn_decode_multi_slot_bf16io_v34_sm120"
@@ -3688,11 +3681,15 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
     // 3. Static source guard: v34_moe_m16 uses unconditional ld_l2_256b_u4_sm120 + Persistent
     //    MoE Tile-Queue (`atomicAdd(&tile_offsets[257/258]`), and V35 FP8 QSA prefill uses
     //    native Blackwell FP8xFP8 `mma_m16n8k32_e4m3_f32_v34` with zero software unpack.
-    let v34_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let v34_cuh = super::SM120_ALL_CUDA_SRC;
     let m16_start = v34_cuh
-        .find("moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120")
+        .find("void moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120(")
         .expect("m16 gate_up");
-    let m16_body = &v34_cuh[m16_start..];
+    let m16_end = m16_start
+        + v34_cuh[m16_start..]
+            .find("\nextern \"C\" __global__")
+            .unwrap_or(v34_cuh.len() - m16_start);
+    let m16_body = &v34_cuh[m16_start..m16_end];
     assert!(
         !m16_body.contains("ld_cs_u4_sm120"),
         "v34_moe_m16 must not use evict-first ld_cs_u4_sm120 (causes 2x GDDR7 half-line re-reads)"
@@ -3701,7 +3698,7 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
         m16_body.contains("for (int work = (int)blockIdx.x; work < total_work; work += (int)gridDim.x)"),
         "v34_moe_m16 must use zero-atomic static grid-stride across all CTAs"
     );
-    let levers_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
+    let levers_cuh = super::SM120_ALL_CUDA_SRC;
     let qsa_pf_start = levers_cuh
         .find("void qsa_indexer_score_topk_tc_fp8_v35_sm120(")
         .expect("qsa prefill fp8");
@@ -3822,7 +3819,7 @@ fn pro6000_pass2_v35_qsa_fp8_graph_and_moe_m16_l2_grid_invariants() {
         qsa_dec_body.contains("__match_any_sync"),
         "qsa_decode_score_splitk_tc_fp8_v35_sm120 must warp-aggregate s_hi_hist SMEM atomics"
     );
-    let sm120_cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let sm120_cu = super::SM120_ALL_CUDA_SRC;
     let lm19_start = sm120_cu
         .find("void gemv_nvfp4_lmhead_topk_fast_v19_sm120(")
         .expect("v19 lmhead");
@@ -3871,7 +3868,7 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
     );
 
     // 2. Single-pass 8-token MoE gate_up + ld_l2_256b down_atomic under QWEN4_WIDE_L2_SM120A.
-    let v33_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v33.cuh");
+    let v33_cuh = super::SM120_ALL_CUDA_SRC;
     // 2. Wave 3C / 4.8C: moe_nvfp4_gate_up_swiglu_v33_sm120 uses 16 KiB s_x[4][256] (5 CTAs/SM)
     //    with ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A.
     let gu_start = v33_cuh.find("void moe_nvfp4_gate_up_swiglu_v33_sm120(").expect("v33 gu");
@@ -3890,7 +3887,7 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
 
     // 3. Zero-memset self-clearing precomputed_alpha in fused_hc_inject_rmsnorm_bf16_quant_v34_sm120
     //    and sh_gate_scalar zeroing in attn_hc fused_hc_up_mix_bf16_v34_sm120.
-    let v34_cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let v34_cuh = super::SM120_ALL_CUDA_SRC;
     let inj_start = v34_cuh.find("void fused_hc_inject_rmsnorm_bf16_quant_v34_sm120(").expect("hc inj");
     let inj_end = inj_start + v34_cuh[inj_start..].find("\nextern \"C\" __global__").unwrap_or(5000);
     let inj_body = &v34_cuh[inj_start..inj_end];
@@ -3923,7 +3920,7 @@ fn wave3b_pro6000_v4_zero_memset_8tok_moe_and_c16_k4_invariants() {
 fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
     // 1. M16 MoE gate_up & down_reduce use ZERO-ATOMIC static grid-stride (100% 752-CTA fill,
     //    no step=8 starvation leaving 527 of 752 CTAs idle!).
-    let v34 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let v34 = super::SM120_ALL_CUDA_SRC;
     let gu_start = v34.find("void moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120(").expect("m16 gu");
     let dn_start = v34.find("void moe_w4a4_tma_down_reduce_m16_v34_sm120(").expect("m16 dn");
     let gu_body = &v34[gu_start..dn_start];
@@ -3950,14 +3947,14 @@ fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
     assert!(!should_use_wide_hc_up_mix_v36(64, 188, true));
     assert_eq!(fused_hc_up_mix_bf16_wide_grid(64, 64), (32, 4, 1));
     assert_eq!(fused_hc_up_mix_bf16_wide_grid(256, 256), (32, 16, 1));
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
+    let levers = super::SM120_ALL_CUDA_SRC;
     assert!(
         levers.contains("void fused_hc_up_mix_bf16_wide_v36_sm120("),
         "pro6000_levers.cuh must define fused_hc_up_mix_bf16_wide_v36_sm120"
     );
 
     // 3. GDN deferred replay pre-scales s_q/s_k once and streams in_head at C>=32.
-    let rtx5090_cu = include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu");
+    let rtx5090_cu = super::WIDE_SM120A_CUDA_SRC;
     let gdn_start = rtx5090_cu.find("void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(").expect("gdn c4");
     let gdn_end = gdn_start + rtx5090_cu[gdn_start..].find("void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(").unwrap_or(10000);
     let gdn_body = &rtx5090_cu[gdn_start..gdn_end];
@@ -3989,9 +3986,9 @@ fn wave3d_pro6000_v4_zero_atomic_m16_wide_hc_up_mix_and_b8_ss() {
 
 #[test]
 fn wave4_8_kernel_efficiency_tdd() {
-    let v31 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v31.cuh");
-    let v33 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v33.cuh");
-    let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let v31 = super::SM120_ALL_CUDA_SRC;
+    let v33 = super::SM120_ALL_CUDA_SRC;
+    let cu = super::SM120_ALL_CUDA_SRC;
 
     // 1. Wave 4.8A: masked_v31 & shortlist_v33 lm_head move top-32 state to SMEM (2 CTAs/SM!).
     let m31_pos = v31
@@ -4043,7 +4040,11 @@ fn wave4_8_kernel_efficiency_tdd() {
     let gu_pos = v33
         .find("void moe_nvfp4_gate_up_swiglu_v33_sm120(")
         .expect("v33_gu");
-    let gu_body = &v33[gu_pos..];
+    let gu_end = gu_pos
+        + v33[gu_pos..]
+            .find("\nextern \"C\" __global__")
+            .unwrap_or(v33.len() - gu_pos);
+    let gu_body = &v33[gu_pos..gu_end];
     assert!(
         gu_body.contains("s_x[4][256]")
             && !gu_body.contains("s_x[8][256]")
@@ -4062,7 +4063,7 @@ fn wave4_8_kernel_efficiency_tdd() {
 
 #[test]
 fn wave4_10_c4_triple_fusion_b5_prose_and_b8_cliff_guard_tdd() {
-    let cu = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let cu = super::SM120_ALL_CUDA_SRC;
     let pro_main = include_str!("../../../../perence-pro6000/src/main.rs");
     let self_src = super::GPU_ENGINE_PROD_SRC;
     let prod_end = self_src.find("#[cfg(test)]\nmod tests {").unwrap_or(self_src.len());
@@ -4165,7 +4166,7 @@ fn pro6000_v4_watchdog_profiler_parity_knows_moe_down_atomic_v32_tdd() {
 
 #[test]
 fn pro6000_v4_hc_up_mix_wide_s_norm_war_barrier_tdd() {
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
+    let levers = super::SM120_ALL_CUDA_SRC;
     let start = levers
         .find("void fused_hc_up_mix_bf16_wide_v36_sm120(")
         .expect("fused_hc_up_mix_bf16_wide_v36_sm120");

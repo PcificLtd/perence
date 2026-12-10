@@ -193,47 +193,39 @@ fn v32_halfwarp_down_proj_matches_v16_reference() {
     assert!(err < 1e-4, "v32 half-warp sum {} != v16 ref {} (err={err})", buf[0], ref_sum);
 }
 
+mod common;
+
 #[test]
 fn v32_cuda_sources_contain_roofline_kernels_swizzles_and_l2_hints() {
     let dir = kernels_dir();
     let cu = std::fs::read_to_string(dir.join("qwen4_sm120.cu")).expect("qwen4_sm120.cu");
-    let prefill =
-        std::fs::read_to_string(dir.join("qwen4_sm120_prefill.cu")).expect("qwen4_sm120_prefill.cu");
-    let v26 = std::fs::read_to_string(dir.join("qwen4_sm120_prefill_v26.cuh"))
-        .expect("qwen4_sm120_prefill_v26.cuh");
-    let v29 = std::fs::read_to_string(dir.join("qwen4_sm120_v29.cuh")).expect("v29.cuh");
-    let v30 = std::fs::read_to_string(dir.join("qwen4_sm120_v30.cuh")).expect("v30.cuh");
-    let v27 = std::fs::read_to_string(dir.join("qwen4_sm120_v27_lmhead_gdn.cuh")).expect("v27.cuh");
-    let v31 = std::fs::read_to_string(dir.join("qwen4_sm120_v31.cuh")).expect("v31.cuh");
-    let v32 = std::fs::read_to_string(dir.join("qwen4_sm120_v32.cuh"))
-        .expect("qwen4_sm120_v32.cuh must exist");
+    let all = common::load_all_sm120_sources();
 
-    assert!(cu.contains("#include \"qwen4_sm120_v32.cuh\""));
-    assert!(v32.contains("void moe_nvfp4_down_reduce_bf16slot_v32_sm120("));
-    assert!(v32.contains("ld_cs_u4_sm120("));
-    assert!(v32.contains("s_mid["));
-    assert!(v32.contains("pdl_wait_primary();"));
+    assert!(cu.contains("#include \"sm120/moe.cuh\""));
+    assert!(all.contains("void moe_nvfp4_down_reduce_bf16slot_v32_sm120("));
+    assert!(all.contains("ld_cs_u4_sm120("));
+    assert!(all.contains("s_mid["));
+    assert!(all.contains("pdl_wait_primary();"));
 
     // Prefill: L1-bypass + evict_first + GDN XOR swizzles (no L2::256B overfetch on 64B K-tiles).
-    assert!(prefill.contains("cp.async.cg.shared.global.L2::cache_hint"));
-    assert!(prefill.contains("v9p_cp_async_cg_16_zfill_evict_first"));
-    assert!(prefill.contains("v9p_swz_bf16"));
-    assert!(prefill.contains("v9p_swz_f32_s"));
+    assert!(all.contains("cp.async.cg.shared.global.L2::cache_hint"));
+    assert!(all.contains("v9p_cp_async_cg_16_zfill_evict_first"));
+    assert!(all.contains("v9p_swz_bf16"));
+    assert!(all.contains("v9p_swz_f32_s"));
 
     // V26 W4A4: 64-byte swizzled SMEM row for 4 blocks/SM occupancy while preserving V26_SMEM_ROW 80.
-    assert!(v26.contains("#define V26_SMEM_ROW 80"));
-    assert!(v26.contains("#define V26_MOE_SMEM_ROW 64"));
-    assert!(v26.contains("v26_swz64("));
+    assert!(all.contains("#define V26_SMEM_ROW 80"));
+    assert!(all.contains("#define V26_MOE_SMEM_ROW 64"));
+    assert!(all.contains("v26_swz64("));
 
     // Surviving V30/V31 lm_head kernels use streaming L2 evict_first / normal loads.
-    let _ = (v27, v29);
-    assert!(v30.contains("ld_cs_u4_sm120(") && v30.contains("ld_l2_normal_u4_sm120("));
-    assert!(v31.contains("ld_cs_u4_sm120(") && v31.contains("ld_l2_normal_u4_sm120("));
+    let lmhead = std::fs::read_to_string(dir.join("sm120/lmhead.cuh")).expect("lmhead.cuh");
+    assert!(lmhead.contains("ld_cs_u4_sm120(") && lmhead.contains("ld_l2_normal_u4_sm120("));
 }
 
 #[test]
 fn v34_gdn_verify_deferred_replay_uses_bf16_a_log_abi() {
-    let v34 = std::fs::read_to_string(kernels_dir().join("qwen4_sm120_v34.cuh")).unwrap();
+    let v34 = std::fs::read_to_string(kernels_dir().join("sm120/gdn.cuh")).unwrap();
     let start = v34
         .find("void gdn_verify_deferred_replay_v34_sm120(")
         .expect("gdn_verify_deferred_replay_v34_sm120 must exist");
@@ -259,7 +251,7 @@ fn v34_gdn_verify_deferred_replay_uses_bf16_a_log_abi() {
 
 #[test]
 fn v34_gdn_verify_deferred_replay_uses_l2_coherent_ldcg_after_head_done() {
-    let v34 = std::fs::read_to_string(kernels_dir().join("qwen4_sm120_v34.cuh")).unwrap();
+    let v34 = std::fs::read_to_string(kernels_dir().join("sm120/gdn.cuh")).unwrap();
     let start = v34
         .find("void gdn_verify_deferred_replay_v34_sm120(")
         .expect("gdn_verify_deferred_replay_v34_sm120 must exist");

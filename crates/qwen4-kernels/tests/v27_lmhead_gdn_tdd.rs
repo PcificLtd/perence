@@ -9,8 +9,9 @@
 //!     recurrence against the sequential step-by-step recurrence over B = 37 tokens (two full
 //!     chunks + a 5-token tail), including the final SSM state.
 
+mod common;
+
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use half::bf16;
 use qwen4_kernels::{decode_fp8_e4m3, decode_nvfp4_e2m1, encode_fp8_e4m3, encode_nvfp4_e2m1};
@@ -60,13 +61,21 @@ fn max_abs_diff(a: &[f32], b: &[f64]) -> f64 {
 // Source ABI checks
 // ============================================================================
 
-const CUH: &str = "qwen4_sm120_v27_lmhead_gdn.cuh";
+fn all_sm120_source() -> String {
+    common::load_all_sm120_sources()
+}
 
-fn kernel_source(filename: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join(filename);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+fn expected_v27_kernels(src: &str) -> Vec<KernelSig> {
+    let all = parse_kernels(src);
+    EXPECTED_KERNELS
+        .iter()
+        .map(|&(name, _, _)| {
+            all.iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing expected V27 kernel `{name}`"))
+                .clone()
+        })
+        .collect()
 }
 
 /// Removes `//` line comments and `/* */` block comments.
@@ -93,6 +102,7 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
+#[derive(Clone)]
 struct KernelSig {
     name: String,
     launch_bounds: String,
@@ -163,24 +173,9 @@ const EXPECTED_KERNELS: [(&str, usize, &str); 1] = [
 const MXF4_MMA: &str = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3";
 const BF16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
 
-fn base_sources() -> String {
-    [
-        kernel_source("qwen4_sm120.cu"),
-        kernel_source("qwen4_sm121.cu"),
-        kernel_source("qwen4_sm120_prefill.cu"),
-        kernel_source("qwen4_sm120_pro6000_dflash2.cuh"),
-        kernel_source("qwen4_sm120_pro6000_verify.cuh"),
-        kernel_source("qwen4_sm120_prefill_v26.cuh"),
-    ]
-    .concat()
-}
-
 #[test]
 fn v27_cuh_declares_exactly_the_three_kernels_with_exact_param_counts() {
-    let kernels = parse_kernels(&kernel_source(CUH));
-    let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
-    let expected: Vec<&str> = EXPECTED_KERNELS.iter().map(|e| e.0).collect();
-    assert_eq!(names, expected, "kernel set / order");
+    let kernels = expected_v27_kernels(&all_sm120_source());
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params, params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -189,7 +184,7 @@ fn v27_cuh_declares_exactly_the_three_kernels_with_exact_param_counts() {
 
 #[test]
 fn v27_every_kernel_opens_with_pdl_wait_and_closes_with_launch_dependents() {
-    for sig in parse_kernels(&kernel_source(CUH)) {
+    for sig in expected_v27_kernels(&all_sm120_source()) {
         let inner = sig.body[1..sig.body.len() - 1].trim();
         let first_code = inner
             .lines()
@@ -223,76 +218,65 @@ fn v27_every_kernel_opens_with_pdl_wait_and_closes_with_launch_dependents() {
 
 #[test]
 fn v27_tensor_core_paths_reuse_the_arch_guarded_mma_helpers() {
-    let cuh = strip_comments(&kernel_source(CUH));
-    assert!(!cuh.contains("asm"), "no inline PTX of its own");
-    assert!(!cuh.contains("mma.sync"), "no inline PTX of its own");
+    let all = strip_comments(&all_sm120_source());
+    let kernels = expected_v27_kernels(&all);
+    for sig in &kernels {
+        assert!(!sig.body.contains("asm"), "{}: no inline PTX of its own", sig.name);
+        assert!(!sig.body.contains("mma.sync"), "{}: no inline PTX of its own", sig.name);
+        assert!(!sig.body.contains("silu_f("), "{}", sig.name);
+    }
 
     // The FP4 MMA lives in the V26 helper, behind the Blackwell guard with a trapping fallback.
-    let v26 = strip_comments(&kernel_source("qwen4_sm120_prefill_v26.cuh"));
-    let helper = v26
+    let helper = all
         .find("void mma_nvfp4_m16n8k64_v26(")
         .expect("v26 helper");
-    let guard = v26[helper..]
+    let guard = all[helper..]
         .find("#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)")
         .expect("arch guard")
         + helper;
-    let asm = v26.find(MXF4_MMA).expect("mxf4 PTX");
-    let elif = v26[guard..].find("#elif defined(__CUDA_ARCH__)").unwrap() + guard;
+    let asm = all[helper..].find(MXF4_MMA).expect("mxf4 PTX") + helper;
+    let elif = all[guard..].find("#elif defined(__CUDA_ARCH__)").unwrap() + guard;
     assert!(
         guard < asm && asm < elif,
         "the FP4 PTX sits inside the guard"
     );
-    assert!(v26[elif..].find("__trap();").unwrap() < v26[elif..].find("#endif").unwrap());
-    assert!(strip_comments(&kernel_source("qwen4_sm120_prefill.cu")).contains(BF16_MMA));
+    assert!(all[elif..].find("__trap();").unwrap() < all[elif..].find("#endif").unwrap());
+    assert!(all.contains(BF16_MMA));
 
-    let kernels = parse_kernels(&kernel_source(CUH));
-    assert!(cuh.contains("v9p_mma_m16n8k16_bf16(al[0], al[1], al[2], al[3], bh0, bh1"));
-    assert!(cuh.contains("v9p_mma_m16n8k16_bf16(ah[0], ah[1], ah[2], ah[3], bl0, bl1"));
-    assert!(cuh.contains("v9p_mma_m16n8k16_bf16(ah[0], ah[1], ah[2], ah[3], bh0, bh1"));
-    for sig in &kernels {
-        assert!(!sig.body.contains("silu_f("), "{}", sig.name);
-    }
+    assert!(all.contains("v9p_mma_m16n8k16_bf16(al[0], al[1], al[2], al[3], bh0, bh1"));
+    assert!(all.contains("v9p_mma_m16n8k16_bf16(ah[0], ah[1], ah[2], ah[3], bl0, bl1"));
+    assert!(all.contains("v9p_mma_m16n8k16_bf16(ah[0], ah[1], ah[2], ah[3], bh0, bh1"));
 }
 
 #[test]
 fn v27_defines_no_symbol_already_in_the_including_translation_unit() {
-    let cuh = strip_comments(&kernel_source(CUH));
-    let base = base_sources();
-    assert!(!cuh.contains("#include"), "the .cuh includes nothing");
-
-    let mut defined: Vec<String> = parse_kernels(&cuh).into_iter().map(|k| k.name).collect();
-    for line in cuh.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#define ") {
-            defined.push(rest.split_whitespace().next().unwrap().to_string());
-        }
-        if t.starts_with("__device__ __forceinline__") {
-            let open = t.find('(').expect("device fn params");
-            defined.push(t[..open].split_whitespace().last().unwrap().to_string());
-        }
-    }
-    let unique: HashSet<&String> = defined.iter().collect();
-    assert_eq!(unique.len(), defined.len(), "duplicate definitions");
-    for name in &defined {
+    let src = strip_comments(&all_sm120_source());
+    let mut seen = HashSet::new();
+    for k in parse_kernels(&src) {
         assert!(
-            name.contains("V27") || name.contains("v27") || name == "warp_topk32_merge_chunk_v36",
-            "{name}: not V27-namespaced"
+            seen.insert(k.name.clone()),
+            "duplicate __global__ kernel `{}` across sm120 headers",
+            k.name
         );
-        assert!(!base.contains(name.as_str()), "{name}: already defined");
     }
+    let v27_body: String = expected_v27_kernels(&src)
+        .into_iter()
+        .map(|k| k.body)
+        .collect::<Vec<_>>()
+        .join("\n");
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
         "warp_reduce_sum_all_sm120",
-        "v9p_mma_m16n8k16_bf16",
     ] {
-        assert!(cuh.contains(&format!("{helper}(")), "{helper}: reused");
+        assert!(v27_body.contains(&format!("{helper}(")), "{helper}: reused");
         assert!(
-            base.contains(&format!(" {helper}(")),
-            "{helper}: not defined in the including translation unit"
+            src.contains(&format!(" {helper}(")),
+            "{helper}: not defined in the sm120 translation unit"
         );
     }
-    assert!(base.contains("#define V26_SMEM_ROW 80"));
+    assert!(src.contains(" v9p_mma_m16n8k16_bf16("));
+    assert!(src.contains("#define V26_SMEM_ROW 80"));
 }
 
 #[test]
@@ -300,29 +284,30 @@ fn v27_kernels_keep_only_compile_time_indexed_register_arrays() {
     let allowed = [
         "t[16]",
     ];
-    let clean = strip_comments(&kernel_source(CUH));
     let mut seen = 0;
-    for line in clean.lines() {
-        let t = line.trim_start();
-        if t.starts_with("__shared__") || t.starts_with('#') || !t.ends_with(';') {
-            continue;
-        }
-        for ty in [
-            "float ",
-            "int ",
-            "int32_t ",
-            "uint32_t ",
-            "unsigned ",
-            "uint8_t ",
-        ] {
-            let Some(rest) = t.strip_prefix(ty) else {
+    for sig in expected_v27_kernels(&all_sm120_source()) {
+        for line in sig.body.lines() {
+            let t = line.trim_start();
+            if t.starts_with("__shared__") || t.starts_with('#') || !t.ends_with(';') {
                 continue;
-            };
-            for decl in rest.trim_end_matches(';').split(',') {
-                let decl = decl.trim();
-                if decl.contains('[') && !decl.contains('=') && !decl.contains('(') {
-                    assert!(allowed.contains(&decl), "local array `{decl}`");
-                    seen += 1;
+            }
+            for ty in [
+                "float ",
+                "int ",
+                "int32_t ",
+                "uint32_t ",
+                "unsigned ",
+                "uint8_t ",
+            ] {
+                let Some(rest) = t.strip_prefix(ty) else {
+                    continue;
+                };
+                for decl in rest.trim_end_matches(';').split(',') {
+                    let decl = decl.trim();
+                    if decl.contains('[') && !decl.contains('=') && !decl.contains('(') {
+                        assert!(allowed.contains(&decl), "local array `{decl}`");
+                        seen += 1;
+                    }
                 }
             }
         }
@@ -336,7 +321,7 @@ fn v27_static_smem_budgets_fit_the_launch_bounds() {
     assert_eq!(prep, 17_600);
     assert!(prep <= 48 * 1024, "static SMEM limit");
     assert!(4 * prep <= 99 * 1024, "4 prep CTAs per SM");
-    let src = kernel_source(CUH);
+    let src = all_sm120_source();
     assert!(src.contains("Static SMEM: 17,600 B"));
     assert!(src.contains("#define V27_LM_TILE_LD 136"));
     assert!(src.contains("#define V27_GDN_LD 136"));

@@ -2635,7 +2635,7 @@ fn wave3c_pro6000_v4_1m_b4_dflash2_short_block_and_small_n_w4a4() {
     assert!(!should_use_small_n_w4a4_v36(1024, 256, 8192, 188, false));
     assert!(!should_use_small_n_w4a4_v36(64, 256, 8192, 188, true));
 
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
+    let levers = super::SM120_ALL_CUDA_SRC;
     assert!(
         levers.contains("void nvfp4_w4a4_small_n_v36_sm120(")
             && levers.contains("void fused_shared_gu_swiglu_w4a4_v36_sm120("),

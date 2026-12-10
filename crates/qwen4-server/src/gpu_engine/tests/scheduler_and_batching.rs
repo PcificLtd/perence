@@ -5051,7 +5051,7 @@ fn v15_b8c_fused_hc_up_mix_parked_bg_batched_short_and_mixed_bf16_hc() {
     assert!(!should_use_v34_fused_hc_up_mix(true, 32, true));
 
     // 2. CUDA kernel symbol, parked-bg batched short prefill, and BF16 HC mixed/batched wiring.
-    let cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let cuh = super::SM120_ALL_CUDA_SRC;
     assert!(cuh.contains("void fused_hc_up_mix_bf16_v34_sm120("), "missing fused_hc_up_mix_bf16_v34_sm120");
     let src = super::GPU_ENGINE_PROD_SRC;
     assert!(src.contains("fused_hc_up_mix_bf16_v34_sm120"), "gpu_engine must wire fused_hc_up_mix_bf16");
@@ -5081,7 +5081,7 @@ fn v15_b8b_prefill_tail_splitkv_checkpoint_moe_l2_strip_hc_alpha_and_qsa_wave() 
     }
 
     // 3. Structural kernel invariants: MoE down_reduce L2 N-strip + HC inject_alpha fusion.
-    let cuh = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let cuh = super::SM120_ALL_CUDA_SRC;
     let dn_start = cuh.find("void moe_w4a4_tma_down_reduce_v34_sm120(").expect("down_reduce");
     let dn_end = dn_start + cuh[dn_start..].find("
 }
@@ -5815,8 +5815,8 @@ fn pro6000_pass1_ecu_green_ctx_3tier_and_adaptive_k_stepup() {
 
 #[test]
 fn wave4_prefill_total_victory_tdd() {
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
-    let v34 = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_v34.cuh");
+    let levers = super::SM120_ALL_CUDA_SRC;
+    let v34 = super::SM120_ALL_CUDA_SRC;
     let engine_src = super::GPU_ENGINE_PROD_SRC;
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
     let prod_src = &engine_src[..prod_end];
@@ -5846,7 +5846,7 @@ fn wave4_prefill_total_victory_tdd() {
 
     // 1b. Wave 4.3B: Coalesced SMEM-staged `red.relaxed.gpu.global.add.v2.f32` in wide-L2 MoE
     //     down_reduce (8x fewer L2 scatter transactions + 2x fewer global atomics!).
-    let rtx5090_cu = include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu");
+    let rtx5090_cu = super::WIDE_SM120A_CUDA_SRC;
     assert!(
         rtx5090_cu.contains("red.relaxed.gpu.global.add.v2.f32")
             && rtx5090_cu.contains("s_out[32][64]"),
@@ -5938,8 +5938,8 @@ fn wave4_prefill_total_victory_tdd() {
 
 #[test]
 fn wave4_4_prefill_mixed_ss_victory_tdd() {
-    let cu_5090 = include_str!("../../../../perence-5090/kernels/qwen4_rtx5090_sm120a.cu");
-    let levers = include_str!("../../../../qwen4-kernels/kernels/qwen4_sm120_pro6000_levers.cuh");
+    let cu_5090 = super::WIDE_SM120A_CUDA_SRC;
+    let levers = super::SM120_ALL_CUDA_SRC;
     let engine_src = super::GPU_ENGINE_PROD_SRC;
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
     let prod_src = &engine_src[..prod_end];

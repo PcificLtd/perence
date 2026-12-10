@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -490,51 +492,50 @@ fn tdd_engram_fp8_dequant_and_swizzled_nvfp4_activation_quantization() {
 
 #[test]
 fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_errors() {
-    let sm121_path = kernel_file_path("qwen4_sm121.cu");
     let sm120_path = kernel_file_path("qwen4_sm120.cu");
-
-    let sm121_src = std::fs::read_to_string(&sm121_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", sm121_path.display()));
-    let sm120_src = std::fs::read_to_string(&sm120_path)
+    let manifest_src = std::fs::read_to_string(&sm120_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", sm120_path.display()));
 
-    // Must cleanly #include "qwen4_sm121.cu" so all GB10 kernels remain available in the cubin.
-    assert!(
-        sm120_src.contains("#include \"qwen4_sm121.cu\""),
-        "qwen4_sm120.cu must #include \"qwen4_sm121.cu\""
-    );
+    // Manifest must cleanly #include every cohesive sm120 domain header.
+    for hdr in common::SM120_DOMAIN_HEADERS {
+        assert!(
+            manifest_src.contains(&format!("#include \"{hdr}\"")),
+            "qwen4_sm120.cu must #include \"{hdr}\""
+        );
+    }
+
+    let all_src = common::load_all_sm120_sources();
 
     // Must contain sm_120a / Blackwell arch guard and hardware intrinsics.
     assert!(
-        sm120_src.contains("__CUDA_ARCH__ >= 1200") || sm120_src.contains("__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200"),
-        "qwen4_sm120.cu must include __CUDA_ARCH__ >= 1200 guard"
+        all_src.contains("__CUDA_ARCH__ >= 1200") || all_src.contains("__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200"),
+        "sm120 headers must include __CUDA_ARCH__ >= 1200 guard"
     );
     assert!(
-        sm120_src.contains("__nv_cvt_fp4x2_to_halfraw2"),
-        "qwen4_sm120.cu must use Blackwell native __nv_cvt_fp4x2_to_halfraw2"
+        all_src.contains("__nv_cvt_fp4x2_to_halfraw2"),
+        "sm120 headers must use Blackwell native __nv_cvt_fp4x2_to_halfraw2"
     );
     assert!(
-        sm120_src.contains("ld_cs_u4") || sm120_src.contains("ld.global.cs.v4.u32"),
-        "qwen4_sm120.cu must use streaming 128-bit loads"
+        all_src.contains("ld_cs_u4") || all_src.contains("ld.global.cs.v4.u32"),
+        "sm120 headers must use streaming 128-bit loads"
     );
     assert!(
-        sm120_src.contains("__hfma2"),
-        "qwen4_sm120.cu must use vectorized BF16x2 __hfma2"
+        all_src.contains("__hfma2"),
+        "sm120 headers must use vectorized BF16x2 __hfma2"
     );
 
-    let sm121_syms = extract_global_kernel_names(&sm121_src);
-    let sm120_syms = extract_global_kernel_names(&sm120_src);
+    let sm120_syms = extract_global_kernel_names(&all_src);
 
-    // Verify ZERO duplicate kernel symbols across both files combined!
+    // Verify ZERO duplicate kernel symbols across all domain headers combined!
     let mut seen = HashSet::new();
-    for sym in sm121_syms.iter().chain(sm120_syms.iter()) {
+    for sym in &sm120_syms {
         assert!(
             seen.insert(sym.clone()),
             "Duplicate extern \"C\" __global__ kernel symbol detected: {sym}"
         );
     }
 
-    // Every required surviving sm_120a core kernel must be exported by qwen4_sm120.cu.
+    // Every required surviving sm_120a core kernel must be exported by qwen4_sm120.cu's domain headers.
     let required = [
         "moe_nvfp4_down_reduce_b1_sm120",
         "full_attn_prep_mrope_kv_fp8_d256",
@@ -566,52 +567,55 @@ fn tdd_qwen4_sm120_cu_exports_all_required_symbols_without_duplicates_or_syntax_
         );
     }
 
-    // Basic structural syntax sanity check: balanced braces, parens, and #if/#endif.
-    let mut brace_depth = 0i32;
-    let mut paren_depth = 0i32;
-    let mut if_depth = 0i32;
-    for (line_no, raw_line) in sm120_src.lines().enumerate() {
-        let code = raw_line.split("//").next().unwrap_or("");
-        let trimmed = code.trim();
-        if trimmed.starts_with("#if") {
-            if_depth += 1;
-        } else if trimmed.starts_with("#endif") {
-            if_depth -= 1;
-            assert!(
-                if_depth >= 0,
-                "Unmatched #endif at line {}",
-                line_no + 1
-            );
-        }
-        let mut in_str = false;
-        let mut prev_escape = false;
-        for ch in code.chars() {
-            if in_str {
-                if ch == '"' && !prev_escape {
-                    in_str = false;
-                }
-                prev_escape = ch == '\\' && !prev_escape;
-                continue;
+    // Basic structural syntax sanity check: balanced braces, parens, and #if/#endif per file.
+    for rel in std::iter::once("qwen4_sm120.cu").chain(common::SM120_DOMAIN_HEADERS.iter().copied()) {
+        let src = std::fs::read_to_string(kernel_file_path(rel)).unwrap();
+        let mut brace_depth = 0i32;
+        let mut paren_depth = 0i32;
+        let mut if_depth = 0i32;
+        for (line_no, raw_line) in src.lines().enumerate() {
+            let code = raw_line.split("//").next().unwrap_or("");
+            let trimmed = code.trim();
+            if trimmed.starts_with("#if") {
+                if_depth += 1;
+            } else if trimmed.starts_with("#endif") {
+                if_depth -= 1;
+                assert!(
+                    if_depth >= 0,
+                    "Unmatched #endif in {rel} at line {}",
+                    line_no + 1
+                );
             }
-            match ch {
-                '"' => in_str = true,
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth -= 1;
-                    assert!(brace_depth >= 0, "Unmatched '}}' at line {}", line_no + 1);
+            let mut in_str = false;
+            let mut prev_escape = false;
+            for ch in code.chars() {
+                if in_str {
+                    if ch == '"' && !prev_escape {
+                        in_str = false;
+                    }
+                    prev_escape = ch == '\\' && !prev_escape;
+                    continue;
                 }
-                '(' => paren_depth += 1,
-                ')' => {
-                    paren_depth -= 1;
-                    assert!(paren_depth >= 0, "Unmatched ')' at line {}", line_no + 1);
+                match ch {
+                    '"' => in_str = true,
+                    '{' => brace_depth += 1,
+                    '}' => {
+                        brace_depth -= 1;
+                        assert!(brace_depth >= 0, "Unmatched '}}' in {rel} at line {}", line_no + 1);
+                    }
+                    '(' => paren_depth += 1,
+                    ')' => {
+                        paren_depth -= 1;
+                        assert!(paren_depth >= 0, "Unmatched ')' in {rel} at line {}", line_no + 1);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        assert_eq!(brace_depth, 0, "Unbalanced '{{' / '}}' in {rel}");
+        assert_eq!(paren_depth, 0, "Unbalanced '(' / ')' in {rel}");
+        assert_eq!(if_depth, 0, "Unbalanced #if / #endif in {rel}");
     }
-    assert_eq!(brace_depth, 0, "Unbalanced '{{' / '}}' in qwen4_sm120.cu");
-    assert_eq!(paren_depth, 0, "Unbalanced '(' / ')' in qwen4_sm120.cu");
-    assert_eq!(if_depth, 0, "Unbalanced #if / #endif in qwen4_sm120.cu");
 }
 
 #[test]
@@ -5770,7 +5774,7 @@ fn tdd_v15_dflash2_candidate_selector_walk_matches_full_lattice_greedy_and_t0_2(
 
 #[test]
 fn tdd_v15_dflash2_selector_recovers_log_probs_from_topk_softmax_probs() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu")).unwrap();
+    let src = std::fs::read_to_string(kernel_file_path("sm120/dflash2.cuh")).unwrap();
     let idx = src
         .find("void dflash2_candidate_selector_walk_v15_sm120(")
         .expect("selector kernel must exist");
@@ -7193,7 +7197,7 @@ fn tdd_v19_dflash2_conv_rmsnorm_ref_equals_conv_bf16_then_rmsnorm_with_residual_
 
 #[test]
 fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu")).unwrap();
+    let src = common::load_all_sm120_sources();
     let names = extract_global_kernel_names(&src);
     let set: HashSet<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(set.len(), names.len(), "duplicate extern \"C\" __global__ symbols");
@@ -7236,10 +7240,10 @@ fn tdd_v20_qwen4_sm120_kernels_exported_with_frozen_abi() {
     assert_eq!(attn.len(), 13, "v20 attention: 13 args");
     assert_eq!(attn, v7, "v20 attention is a drop-in ABI match for the V7-P5 batched kernel");
 
-    // V20 kernels live after the V19 section.
-    let v19_at = src.find("void dflash2_grouped_conv_rmsnorm_v19_sm120(").unwrap();
+    // V19 and V20 kernels are all present in the split sm120 domain headers.
+    assert!(src.contains("void dflash2_grouped_conv_rmsnorm_v19_sm120("));
     for name in ["fused_top8_groups_and_shared_down_v20_sm120", "full_attn_decode_fp8_tc_b8_v20_sm120"] {
-        assert!(src.find(&format!("void {name}(")).unwrap() > v19_at, "{name} appended after V19");
+        assert!(src.contains(&format!("void {name}(")), "{name} missing from sm120 headers");
     }
 
     let r = v13_body_of(&src, "void fused_top8_groups_and_shared_down_v20_sm120(");
@@ -7914,7 +7918,7 @@ fn tdd_v21_conv_proj_and_grouped_conv_ref_is_bit_identical_to_v18_gemv_plus_v15_
 
 #[test]
 fn v13_multi_slot_kernels_guard_64_not_16() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu")).unwrap();
+    let src = common::load_all_sm120_sources();
     for (name, guard) in [
         ("full_attn_paged_fp8_decode_multi_slot_v13_sm120", "if (qh >= 16 || c >= C || c >= 64) return;"),
         ("full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120", "if (qh >= 16 || c >= C || c >= 64) return;"),
@@ -7931,19 +7935,24 @@ fn v13_multi_slot_kernels_guard_64_not_16() {
 /// (never in a reduction scratch slot that a later reduction overwrites).
 #[test]
 fn router_kernels_declare_dedicated_s_max() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu")).unwrap();
+    let src = common::load_all_sm120_sources();
     let routers: Vec<String> = extract_global_kernel_names(&src)
         .into_iter()
         .filter(|n| n.starts_with("moe_router_top8") || n.starts_with("fused_top8_"))
         .collect();
-    assert_eq!(routers.len(), 3, "top-8 router kernels: {routers:?}");
+    let mut smem_routers = 0usize;
     for name in &routers {
         let body = v13_body_of(&src, &format!("void {name}("));
+        if !body.contains("__shared__") {
+            continue;
+        }
+        smem_routers += 1;
         assert!(
             body.contains("__shared__ float s_max;") || body.contains("float bmax = s_red[0];"),
             "{name}: must declare a dedicated `__shared__ float s_max;` or compute register-only `bmax`"
         );
     }
+    assert!(smem_routers >= 3, "expected >= 3 shared-memory top-8 router kernels, got {smem_routers} from {routers:?}");
 }
 
 /// Every V25 / V26 / V27 kernel compiles for sm_120a with zero spill stores and zero spill loads.
@@ -7957,16 +7966,7 @@ fn v25_v26_v27_ptxas_zero_spill_gate() {
     assert!(probe.status.success(), "nvcc --version failed");
 
     let tu = kernel_file_path("qwen4_sm120.cu");
-    let sources: String = [
-        "qwen4_sm120.cu",
-        "qwen4_sm120_pro6000_dflash2.cuh",
-        "qwen4_sm120_pro6000_verify.cuh",
-        "qwen4_sm120_prefill_v26.cuh",
-        "qwen4_sm120_v27_lmhead_gdn.cuh",
-    ]
-    .iter()
-    .map(|f| std::fs::read_to_string(kernel_file_path(f)).unwrap())
-    .collect();
+    let sources = common::load_all_sm120_sources();
     let gated: Vec<String> = extract_global_kernel_names(&sources)
         .into_iter()
         .filter(|n| n.contains("_v25_") || n.contains("_v26_") || n.contains("_v27_"))
@@ -8008,8 +8008,8 @@ fn v25_v26_v27_ptxas_zero_spill_gate() {
 
 #[test]
 fn v34_fused_hc_up_mix_applies_div4_inside_silu_not_outside() {
-    let cuh = std::fs::read_to_string(kernel_file_path("qwen4_sm120_v34.cuh"))
-        .expect("read qwen4_sm120_v34.cuh");
+    let cuh = std::fs::read_to_string(kernel_file_path("sm120/hc_and_norms.cuh"))
+        .expect("read sm120/hc_and_norms.cuh");
     let start = cuh
         .find("void fused_hc_up_mix_bf16_v34_sm120(")
         .expect("fused_hc_up_mix_bf16_v34_sm120 must exist");

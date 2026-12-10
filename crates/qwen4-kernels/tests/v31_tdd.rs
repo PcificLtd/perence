@@ -14,10 +14,10 @@
 //!       * `nvfp4_gemv_batched_b16_v31_sm120` vs exact CPU NVFP4 GEMV at `B = 9, 12, 15`,
 //!       * `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` unmasked parity + masked rank-#180,000 rescue.
 
+mod common;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
-
-const CUH: &str = "qwen4_sm120_v31.cuh";
 
 const EXPECTED_V31_ABI: [(&str, usize, &str); 1] = [
     ("lmhead_nvfp4_w4a4_topk32_masked_v31_sm120", 13, "128,2"),
@@ -122,37 +122,38 @@ fn parse_kernels(src: &str) -> Vec<KernelSig> {
 #[test]
 fn v31_abi_names_arg_counts_launch_bounds_and_include_order() {
     let cu = kernel_source("qwen4_sm120.cu");
-    let pos_v30 = cu
-        .find("#include \"qwen4_sm120_v30.cuh\"")
-        .expect("v30 include in qwen4_sm120.cu");
-    let pos_v31 = cu
-        .find("#include \"qwen4_sm120_v31.cuh\"")
-        .expect("v31 include in qwen4_sm120.cu");
-    assert!(pos_v31 > pos_v30, "v31 must be included after v30");
+    let pos_common = cu
+        .find("#include \"sm120/common.cuh\"")
+        .expect("sm120/common.cuh include in qwen4_sm120.cu");
+    let pos_lmhead = cu
+        .find("#include \"sm120/lmhead.cuh\"")
+        .expect("sm120/lmhead.cuh include in qwen4_sm120.cu");
+    assert!(pos_lmhead > pos_common, "sm120/lmhead.cuh must be included after sm120/common.cuh");
 
-    let kernels = parse_kernels(&kernel_source(CUH));
-    assert_eq!(kernels.len(), EXPECTED_V31_ABI.len());
+    let all_kernels = parse_kernels(&common::load_all_sm120_sources());
     let mut seen = HashSet::new();
-    for (k, &(want_name, want_args, want_bounds)) in kernels.iter().zip(EXPECTED_V31_ABI.iter()) {
-        assert_eq!(k.name, want_name);
+    for k in &all_kernels {
+        assert!(seen.insert(k.name.clone()), "duplicate kernel {}", k.name);
+    }
+    for &(want_name, want_args, want_bounds) in EXPECTED_V31_ABI.iter() {
+        let k = all_kernels
+            .iter()
+            .find(|k| k.name == want_name)
+            .unwrap_or_else(|| panic!("missing expected V31 kernel {want_name}"));
         assert_eq!(k.params.len(), want_args, "arg count mismatch for {}", k.name);
         assert_eq!(k.launch_bounds, want_bounds, "launch bounds mismatch for {}", k.name);
-        assert!(seen.insert(k.name.clone()), "duplicate kernel {}", k.name);
-        // Every PDL-enabled V31 kernel (except simple elementwise bitmask) pairs wait + launch.
-        if k.name != "apply_vocab_bitmask_f32_v31_sm120" {
-            assert_eq!(
-                k.body.matches("pdl_wait_primary()").count(),
-                1,
-                "{} must call pdl_wait_primary() once",
-                k.name
-            );
-            assert_eq!(
-                k.body.matches("pdl_launch_dependents()").count(),
-                1,
-                "{} must call pdl_launch_dependents() once",
-                k.name
-            );
-        }
+        assert_eq!(
+            k.body.matches("pdl_wait_primary()").count(),
+            1,
+            "{} must call pdl_wait_primary() once",
+            k.name
+        );
+        assert_eq!(
+            k.body.matches("pdl_launch_dependents()").count(),
+            1,
+            "{} must call pdl_launch_dependents() once",
+            k.name
+        );
     }
 }
 
@@ -1226,9 +1227,9 @@ fn v31_masked_lmhead_guards_unused_m_tile_smem_loads() {
     let src = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("kernels")
-            .join("qwen4_sm120_v31.cuh"),
+            .join("sm120/lmhead.cuh"),
     )
-    .expect("read qwen4_sm120_v31.cuh");
+    .expect("read sm120/lmhead.cuh");
     let squashed: String = src.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         squashed.contains("if(row0+mt*16<B){constintr=mt*16+g;constuint32_taf0=lds_b32_v26("),

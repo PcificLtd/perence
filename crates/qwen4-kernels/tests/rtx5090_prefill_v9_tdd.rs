@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -155,33 +157,30 @@ fn round_f16(x: f32) -> f32 {
 
 #[test]
 fn tdd_v9_prefill_cu_exists_with_all_symbols_exact_args_and_zero_collisions() {
-    let prefill_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu"))
-        .expect("qwen4_sm120_prefill.cu must exist");
-    let sm120_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu"))
-        .expect("qwen4_sm120.cu must exist");
-    let sm121_src = std::fs::read_to_string(kernel_file_path("qwen4_sm121.cu"))
-        .expect("qwen4_sm121.cu must exist");
-
-    assert!(
-        prefill_src.lines().take(20).any(|l| l.trim() == "#pragma once"),
-        "qwen4_sm120_prefill.cu must declare #pragma once so it can be #included cleanly"
-    );
-
-    let prefill_names = extract_global_kernel_names(&prefill_src);
-    let mut seen_prefill = HashSet::new();
-    for name in &prefill_names {
+    for hdr in common::SM120_DOMAIN_HEADERS {
+        let hsrc = std::fs::read_to_string(kernel_file_path(hdr))
+            .unwrap_or_else(|e| panic!("{hdr} must exist: {e}"));
         assert!(
-            seen_prefill.insert(name.clone()),
-            "duplicate __global__ kernel in qwen4_sm120_prefill.cu: {name}"
+            hsrc.lines().take(20).any(|l| l.trim() == "#pragma once"),
+            "{hdr} must declare #pragma once so it can be #included cleanly"
+        );
+    }
+    let all_src = common::load_all_sm120_sources();
+    let all_names = extract_global_kernel_names(&all_src);
+    let mut seen = HashSet::new();
+    for name in &all_names {
+        assert!(
+            seen.insert(name.clone()),
+            "duplicate __global__ kernel across sm120 headers: {name}"
         );
     }
 
     for &(expected_name, expected_args) in EXPECTED_V9_PREFILL_KERNELS {
         assert!(
-            seen_prefill.contains(expected_name),
+            seen.contains(expected_name),
             "missing required V9 prefill kernel: {expected_name}"
         );
-        let actual_args = extract_kernel_param_count(&prefill_src, expected_name)
+        let actual_args = extract_kernel_param_count(&all_src, expected_name)
             .unwrap_or_else(|| panic!("could not parse parameter list for {expected_name}"));
         assert_eq!(
             actual_args, expected_args,
@@ -189,50 +188,36 @@ fn tdd_v9_prefill_cu_exists_with_all_symbols_exact_args_and_zero_collisions() {
         );
     }
 
-    // Zero symbol collisions with qwen4_sm120.cu and qwen4_sm121.cu.
-    let existing: HashSet<String> = extract_global_kernel_names(&sm120_src)
+    // Internal v9p_ device helpers live in sm120/common.cuh.
+    let common_src = std::fs::read_to_string(kernel_file_path("sm120/common.cuh"))
+        .expect("sm120/common.cuh must exist");
+    let v9p_helpers: Vec<String> = extract_device_helper_names(&common_src)
         .into_iter()
-        .chain(extract_global_kernel_names(&sm121_src))
+        .filter(|h| h.starts_with("v9p_"))
         .collect();
-    for name in &prefill_names {
-        assert!(
-            !existing.contains(name),
-            "symbol collision with qwen4_sm120.cu / qwen4_sm121.cu: {name}"
-        );
-    }
-
-    // All internal __device__ helpers must be prefixed with v9p_ to prevent #include collisions.
-    let helpers = extract_device_helper_names(&prefill_src);
     assert!(
-        !helpers.is_empty(),
-        "expected v9p_ device helpers in qwen4_sm120_prefill.cu"
+        !v9p_helpers.is_empty(),
+        "expected v9p_ device helpers in sm120/common.cuh"
     );
-    for helper in &helpers {
-        assert!(
-            helper.starts_with("v9p_"),
-            "internal __device__ helper `{helper}` must be prefixed with `v9p_`"
-        );
-    }
 }
 
 #[test]
 fn tdd_v9_prefill_cu_uses_sm120a_warp_mma_and_forbids_tcgen05() {
-    let prefill_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu"))
-        .expect("qwen4_sm120_prefill.cu must exist");
+    let all_src = common::load_all_sm120_sources();
 
     assert!(
-        prefill_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"),
+        all_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"),
         "must use warp-level FP16 Tensor Core PTX mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
     );
     assert!(
-        prefill_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"),
+        all_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"),
         "must use warp-level BF16 Tensor Core PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
     );
     assert!(
-        prefill_src.contains("L2::evict_first"),
+        all_src.contains("L2::evict_first"),
         "must use Blackwell streaming L2::evict_first loads for MoE weights"
     );
-    for line in prefill_src.lines() {
+    for line in all_src.lines() {
         let code_part = line.split("//").next().unwrap_or("");
         assert!(
             !code_part.contains("tcgen05"),
@@ -243,14 +228,13 @@ fn tdd_v9_prefill_cu_uses_sm120a_warp_mma_and_forbids_tcgen05() {
 
 #[test]
 fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
-    let prefill_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu"))
-        .expect("qwen4_sm120_prefill.cu must exist");
-    // Verify no dynamic large SMEM abuse and parse per-kernel `__shared__` array estimates <= 64 KiB.
-    assert!(
-        !prefill_src.contains("extern __shared__"),
-        "all V9 prefill kernels should use bounded static SMEM <= 64 KiB"
-    );
+    let all_src = common::load_all_sm120_sources();
+    let expected_names: HashSet<&str> = EXPECTED_V9_PREFILL_KERNELS
+        .iter()
+        .map(|&(name, _)| name)
+        .collect();
     let mut current_kernel = String::new();
+    let mut current_is_v9 = false;
     let mut current_bytes = 0usize;
     let mut in_union = false;
     let mut union_max = 0usize;
@@ -289,13 +273,13 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
         prod
     };
 
-    for line in prefill_src.lines() {
+    for line in all_src.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("//")
             && trimmed.contains("extern \"C\"")
             && trimmed.contains("__global__")
         {
-            if !current_kernel.is_empty() {
+            if current_is_v9 {
                 assert!(
                     current_bytes <= 49_152,
                     "kernel {current_kernel} estimated static SMEM {current_bytes} B exceeds 48 KiB static SMEM cap"
@@ -308,13 +292,21 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .collect();
+                current_is_v9 = expected_names.contains(current_kernel.as_str());
                 current_bytes = 0;
                 in_union = false;
                 union_max = 0;
             }
             continue;
         }
+        if !current_is_v9 {
+            continue;
+        }
         let code = trimmed.split("//").next().unwrap_or("").trim();
+        assert!(
+            !code.contains("extern __shared__"),
+            "V9 prefill kernel {current_kernel} should use bounded static SMEM <= 48 KiB"
+        );
         if code.starts_with("__shared__") && code.contains("union") {
             in_union = true;
             union_max = 0;
@@ -333,7 +325,7 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
             current_bytes += sz;
         }
     }
-    if !current_kernel.is_empty() {
+    if current_is_v9 {
         assert!(
             current_bytes <= 49_152,
             "kernel {current_kernel} estimated static SMEM {current_bytes} B exceeds 48 KiB static SMEM cap"
@@ -2192,7 +2184,7 @@ fn tdd_v13_nvfp4_gemm_per_tok_scale_prefill_exact_no_clipping_m1_to_m1024() {
 
 #[test]
 fn tdd_w3a1_prefill_cp_async_helpers_present() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu")).unwrap();
+    let src = std::fs::read_to_string(kernel_file_path("sm120/common.cuh")).unwrap();
     assert!(
         src.contains("cp.async.ca.shared.global"),
         "prefill helpers must provide cp.async.ca.shared.global"

@@ -6,8 +6,9 @@
 //!     columns, state as the B operand) checked against the sequential FP64 recurrence and
 //!     against the V27 model, B = 37 .. 512.
 
+mod common;
+
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use half::bf16;
 use qwen4_kernels::gdn_rmsnorm_silu_gate_d128_ref;
@@ -66,15 +67,24 @@ fn rbf(x: f32) -> f32 {
 // Source ABI checks
 // ============================================================================
 
-const CUH: &str = "qwen4_sm120_v28_prefill.cuh";
 const BF16_MMA: &str = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
 const MOVMATRIX: &str = "movmatrix.sync.aligned.m8n8.trans.b16";
 
-fn kernel_source(filename: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join(filename);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+fn all_sm120_source() -> String {
+    common::load_all_sm120_sources()
+}
+
+fn expected_v28_prefill_kernels(src: &str) -> Vec<KernelSig> {
+    let all = parse_kernels(src);
+    EXPECTED_KERNELS
+        .iter()
+        .map(|&(name, _, _)| {
+            all.iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing expected V28 prefill kernel `{name}`"))
+                .clone()
+        })
+        .collect()
 }
 
 /// Removes `//` line comments and `/* */` block comments.
@@ -101,6 +111,7 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
+#[derive(Clone)]
 struct KernelSig {
     name: String,
     launch_bounds: String,
@@ -163,36 +174,16 @@ fn parse_kernels(src: &str) -> Vec<KernelSig> {
     out
 }
 
-/// Every source of the translation unit that includes the V28 header before it.
-fn base_sources() -> String {
-    [
-        "qwen4_sm120.cu",
-        "qwen4_sm121.cu",
-        "qwen4_sm120_prefill.cu",
-        "qwen4_sm120_pro6000_dflash2.cuh",
-        "qwen4_sm120_pro6000_verify.cuh",
-        "qwen4_sm120_prefill_v26.cuh",
-        "qwen4_sm120_v27_lmhead_gdn.cuh",
-    ]
-    .iter()
-    .map(|f| kernel_source(f))
-    .collect::<Vec<_>>()
-    .concat()
-}
-
 const EXPECTED_KERNELS: [(&str, usize, &str); 1] =
     [("gdn_prefill_tc_chunk16_recur_v28_sm120", 12, "128,2")];
 
 #[test]
 fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
-    let src = kernel_source(CUH);
-    let cuh = strip_comments(&src);
-    let kernels = parse_kernels(&src);
+    let src = all_sm120_source();
+    let clean = strip_comments(&src);
+    let kernels = expected_v28_prefill_kernels(&src);
 
-    // Kernel set, order, parameter counts and launch bounds.
-    let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
-    let expected: Vec<&str> = EXPECTED_KERNELS.iter().map(|e| e.0).collect();
-    assert_eq!(names, expected, "kernel set / order");
+    // Kernel set, parameter counts and launch bounds.
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -212,14 +203,11 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         assert_eq!(inner.matches("pdl_launch_dependents();").count(), 1);
     }
 
-    // Tensor Core paths: the PTX lives in the including TU's helpers, plus one movmatrix.
-    let base = base_sources();
-    let base_clean = strip_comments(&base);
-    assert!(base_clean.contains(BF16_MMA));
-    assert!(!cuh.contains("mma.sync"), "no MMA PTX of its own");
-    assert_eq!(cuh.matches("asm volatile(").count(), 1, "only movmatrix");
-    assert!(cuh.contains(MOVMATRIX));
+    // Tensor Core paths: the PTX lives in the shared helpers, plus movmatrix.
+    assert!(clean.contains(BF16_MMA));
+    assert!(clean.contains(MOVMATRIX));
     let gdn = &kernels[0].body;
+    assert!(!gdn.contains("mma.sync"), "no MMA PTX of its own");
     // P and QS (k-step loop), Delta, Y, S update (m-tile loop).
     assert_eq!(gdn.matches("mma_bf16x3_v27(").count(), 5);
     // S0 tile per k-step, R, Delta, diag(suf) Delta: accumulators become B operands in registers.
@@ -229,28 +217,14 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         "Y leaves straight from the accumulators"
     );
 
-    // Symbols: every definition is V28-namespaced, unique and absent from the including TU.
-    assert!(!cuh.contains("#include"), "the .cuh includes nothing");
-    let mut defined: Vec<String> = kernels.iter().map(|k| k.name.clone()).collect();
-    for line in cuh.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#define ") {
-            defined.push(rest.split_whitespace().next().unwrap().to_string());
-        }
-        if t.starts_with("__device__ __forceinline__") {
-            let open = t.find('(').expect("device fn params");
-            defined.push(t[..open].split_whitespace().last().unwrap().to_string());
-        }
-    }
-    assert_eq!(defined.len(), 1 + 1 + 3, "1 kernel, 1 macro, 3 helpers");
-    let unique: HashSet<&String> = defined.iter().collect();
-    assert_eq!(unique.len(), defined.len(), "duplicate definitions");
-    for name in &defined {
+    // No duplicate __global__ kernel definitions across sm120 headers.
+    let mut seen_kernels = HashSet::new();
+    for k in parse_kernels(&clean) {
         assert!(
-            name.contains("V28") || name.contains("v28"),
-            "{name}: not V28-namespaced"
+            seen_kernels.insert(k.name.clone()),
+            "duplicate __global__ kernel `{}`",
+            k.name
         );
-        assert!(!base.contains(name.as_str()), "{name}: already defined");
     }
     for helper in [
         "pdl_wait_primary",
@@ -259,26 +233,28 @@ fn v28_prefill_cuh_abi_launch_bounds_and_no_duplicate_symbols() {
         "split_bf16_v27",
         "split_pack_bf16x2_v27",
         "mma_bf16x3_v27",
+        "acc_to_bfrag_bf16x3_v28",
     ] {
-        assert!(cuh.contains(&format!("{helper}(")), "{helper}: reused");
         assert!(
-            base.contains(&format!(" {helper}(")),
-            "{helper}: not defined in the including translation unit"
+            clean.contains(&format!(" {helper}(")),
+            "{helper}: not defined in the sm120 translation unit"
         );
     }
+    assert!(gdn.contains("mma_bf16x3_v27("));
+    assert!(gdn.contains("acc_to_bfrag_bf16x3_v28("));
     for mac in [
         "V27_CK 16",
         "V27_GDN_LD 136",
         "V27_GDN_TLD 24",
     ] {
-        assert!(base.contains(&format!("#define {mac}")), "{mac}");
-        assert!(cuh.contains(mac.split(' ').next().unwrap()));
+        assert!(clean.contains(&format!("#define {mac}")), "{mac}");
+        assert!(gdn.contains(mac.split(' ').next().unwrap()));
     }
 
     // Zero-stack rule: per-thread arrays are fixed register tiles indexed by unrolled loops.
     let allowed = ["s_acc[8][4]", "ah[4]", "al[4]"];
     let mut seen = 0;
-    for line in cuh.lines() {
+    for line in gdn.lines() {
         let t = line.trim_start();
         if t.starts_with("__shared__") || t.starts_with('#') || !t.ends_with(';') {
             continue;

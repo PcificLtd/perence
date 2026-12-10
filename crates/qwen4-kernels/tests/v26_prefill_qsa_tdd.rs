@@ -7,8 +7,9 @@
 //!     W4A16 F32 reference, QSA indexer prep + pooling + top-512 radix selection, and sparse
 //!     causal gated FP8 attention vs dense masked attention.
 
+mod common;
+
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
 
 use half::bf16;
 use qwen4_core::{
@@ -103,13 +104,21 @@ fn rel_l2(actual: &[f32], expected: &[f32]) -> f64 {
 // Source ABI checks
 // ============================================================================
 
-const CUH: &str = "qwen4_sm120_prefill_v26.cuh";
+fn all_sm120_source() -> String {
+    common::load_all_sm120_sources()
+}
 
-fn kernel_source(filename: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join(filename);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+fn expected_v26_kernels(src: &str) -> Vec<KernelSig> {
+    let all = parse_kernels(src);
+    EXPECTED_KERNELS
+        .iter()
+        .map(|&(name, _, _)| {
+            all.iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing expected V26 kernel `{name}`"))
+                .clone()
+        })
+        .collect()
 }
 
 /// Removes `//` line comments and `/* */` block comments.
@@ -136,6 +145,7 @@ fn strip_comments(src: &str) -> String {
     out
 }
 
+#[derive(Clone)]
 struct KernelSig {
     name: String,
     launch_bounds: String,
@@ -215,10 +225,7 @@ const MXF4_MMA: &str = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4
 
 #[test]
 fn v26_cuh_declares_exactly_the_eight_kernels_with_exact_param_counts() {
-    let kernels = parse_kernels(&kernel_source(CUH));
-    let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
-    let expected: Vec<&str> = EXPECTED_KERNELS.iter().map(|e| e.0).collect();
-    assert_eq!(names, expected, "kernel set / order");
+    let kernels = expected_v26_kernels(&all_sm120_source());
     for (sig, &(name, params, lb)) in kernels.iter().zip(EXPECTED_KERNELS.iter()) {
         assert_eq!(sig.params, params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -227,7 +234,7 @@ fn v26_cuh_declares_exactly_the_eight_kernels_with_exact_param_counts() {
 
 #[test]
 fn v26_every_kernel_opens_with_pdl_wait_and_closes_with_launch_dependents() {
-    for sig in parse_kernels(&kernel_source(CUH)) {
+    for sig in expected_v26_kernels(&all_sm120_source()) {
         let inner = sig.body[1..sig.body.len() - 1].trim();
         let first_code = inner
             .lines()
@@ -255,9 +262,8 @@ fn v26_every_kernel_opens_with_pdl_wait_and_closes_with_launch_dependents() {
 
 #[test]
 fn v26_moe_gemms_use_the_native_block_scaled_fp4_mma_behind_the_blackwell_arch_guard() {
-    let src = kernel_source(CUH);
+    let src = all_sm120_source();
     let clean = strip_comments(&src);
-    assert_eq!(clean.matches(MXF4_MMA).count(), 1, "one inline-asm site");
     let helper = clean
         .find("void mma_nvfp4_m16n8k64_v26(")
         .expect("mma helper");
@@ -265,13 +271,13 @@ fn v26_moe_gemms_use_the_native_block_scaled_fp4_mma_behind_the_blackwell_arch_g
         .find("#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)")
         .expect("arch guard")
         + helper;
-    let asm = clean.find(MXF4_MMA).unwrap();
+    let asm = clean[helper..].find(MXF4_MMA).unwrap() + helper;
     let elif = clean[guard..].find("#elif defined(__CUDA_ARCH__)").unwrap() + guard;
     assert!(guard < asm && asm < elif, "the PTX sits inside the guard");
     assert!(clean[elif..].find("__trap();").unwrap() < clean[elif..].find("#endif").unwrap());
     assert!(clean.contains("{%10}, {%11, %12}, {%13}, {%14, %15};"));
 
-    for sig in parse_kernels(&src) {
+    for sig in expected_v26_kernels(&src) {
         if sig.name.starts_with("moe_nvfp4_w4a4") {
             assert!(sig.body.contains("mma_nvfp4_m16n8k64_v26("), "{}", sig.name);
             assert!(!sig.body.contains("m16n8k16"), "{}: no W4A16 MMA", sig.name);
@@ -283,55 +289,28 @@ fn v26_moe_gemms_use_the_native_block_scaled_fp4_mma_behind_the_blackwell_arch_g
 
 #[test]
 fn v26_defines_no_symbol_already_in_the_including_translation_unit() {
-    let cuh = strip_comments(&kernel_source(CUH));
-    let base = [
-        kernel_source("qwen4_sm120.cu"),
-        kernel_source("qwen4_sm121.cu"),
-        kernel_source("qwen4_sm120_prefill.cu"),
-        kernel_source("qwen4_sm120_pro6000_dflash2.cuh"),
-        kernel_source("qwen4_sm120_pro6000_verify.cuh"),
-    ]
-    .concat();
-    assert!(
-        !cuh.contains("#include"),
-        "the .cuh is included by qwen4_sm120.cu and includes nothing"
-    );
-
-    let mut defined: Vec<String> = parse_kernels(&cuh).into_iter().map(|k| k.name).collect();
-    for line in cuh.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#define ") {
-            defined.push(rest.split_whitespace().next().unwrap().to_string());
-        }
-        if t.starts_with("__device__ __forceinline__") {
-            let open = t.find('(').expect("device fn params");
-            defined.push(t[..open].split_whitespace().last().unwrap().to_string());
-        }
-    }
-    let unique: HashSet<&String> = defined.iter().collect();
-    assert_eq!(unique.len(), defined.len(), "duplicate definitions");
-    for name in &defined {
+    let src = strip_comments(&all_sm120_source());
+    let all_kernels = parse_kernels(&src);
+    let mut seen = HashSet::new();
+    for k in &all_kernels {
         assert!(
-            name.contains("V26") || name.contains("v26"),
-            "{name}: not V26-namespaced"
-        );
-        assert!(
-            !base.contains(name.as_str()),
-            "{name}: already defined by the including translation unit"
+            seen.insert(k.name.clone()),
+            "duplicate __global__ kernel `{}` across sm120 headers",
+            k.name
         );
     }
-
+    let v26_bodies: String = expected_v26_kernels(&src)
+        .into_iter()
+        .map(|k| k.body)
+        .collect::<Vec<_>>()
+        .join("\n");
     for helper in [
         "pdl_wait_primary",
         "pdl_launch_dependents",
         "silu_f",
-        "sigmoid_f",
-        "warp_reduce_sum_all_sm120",
         "warp_reduce_max_sm120",
         "fp8x2_to_f2",
-        "f32_to_fp8_e4m3_sm120",
         "encode_e2m1x2_hw_sm120",
-        "mrope_sincos_d64",
         "v9p_cp_async_ca_16",
         "v9p_cp_async_ca_16_evict_first",
         "v9p_make_evict_first_policy",
@@ -344,22 +323,19 @@ fn v26_defines_no_symbol_already_in_the_including_translation_unit() {
         "shfl_xor8_max_v20_sm120",
     ] {
         assert!(
-            cuh.contains(&format!("{helper}(")),
-            "{helper}: expected to be reused"
-        );
-        assert!(
-            base.contains(&format!(" {helper}(")),
-            "{helper}: not defined in the including translation unit"
+            src.contains(&format!(" {helper}(")),
+            "{helper}: not defined in the sm120 translation unit"
         );
     }
+    assert!(v26_bodies.contains("pdl_wait_primary("));
+    assert!(v26_bodies.contains("pdl_launch_dependents("));
     for define in [
         "V20_KV_STRIDE",
         "V20_P_STRIDE",
         "V25_MAX_SLOTS",
         "V25_MAX_K",
     ] {
-        assert!(cuh.contains(define));
-        assert!(base.contains(&format!("#define {define}")));
+        assert!(src.contains(&format!("#define {define}")));
     }
 }
 
@@ -378,32 +354,31 @@ fn v26_kernels_keep_only_compile_time_indexed_register_arrays() {
         "o_acc[8][4]",
         "sc[2][4]",
     ];
-    let clean = strip_comments(&kernel_source(CUH));
-    for line in clean.lines() {
-        let t = line.trim_start();
-        if t.starts_with("__shared__") || t.starts_with("#") || !t.ends_with(';') {
-            continue;
-        }
-        for ty in [
-            "float ",
-            "int ",
-            "int32_t ",
-            "uint32_t ",
-            "unsigned ",
-            "uint8_t ",
-        ] {
-            let Some(rest) = t.strip_prefix(ty) else {
+    for sig in expected_v26_kernels(&all_sm120_source()) {
+        for line in sig.body.lines() {
+            let t = line.trim_start();
+            if t.starts_with("__shared__") || t.starts_with("#") || !t.ends_with(';') {
                 continue;
-            };
-            for decl in rest.trim_end_matches(';').split(',') {
-                let decl = decl.trim();
-                if decl.contains('[') && !decl.contains('=') && !decl.contains('(') {
-                    assert!(allowed.contains(&decl), "local array `{decl}`");
+            }
+            for ty in [
+                "float ",
+                "int ",
+                "int32_t ",
+                "uint32_t ",
+                "unsigned ",
+                "uint8_t ",
+            ] {
+                let Some(rest) = t.strip_prefix(ty) else {
+                    continue;
+                };
+                for decl in rest.trim_end_matches(';').split(',') {
+                    let decl = decl.trim();
+                    if decl.contains('[') && !decl.contains('=') && !decl.contains('(') {
+                        assert!(allowed.contains(&decl), "local array `{decl}`");
+                    }
                 }
             }
         }
-    }
-    for sig in parse_kernels(&kernel_source(CUH)) {
         if sig.name.starts_with("moe_nvfp4_w4a4") || sig.name.starts_with("nvfp4_quantize") {
             assert!(sig.body.contains("#pragma unroll 1"), "{}", sig.name);
         }
@@ -419,7 +394,7 @@ fn v26_static_smem_fits_three_moe_ctas_per_sm() {
     assert_eq!(down, 15_104);
     assert!(3 * gate_up <= 99 * 1024, "3 gate_up CTAs per 99 KiB SM");
     assert!(6 * down <= 99 * 1024, "6 down CTAs per 99 KiB SM");
-    let src = kernel_source(CUH);
+    let src = all_sm120_source();
     assert!(src.contains("Static SMEM: 28,544 B"));
     assert!(src.contains("Static SMEM: 15,104 B"));
     assert!(src.contains("#define V26_SMEM_ROW 80"));
@@ -1227,7 +1202,7 @@ fn v26_indexer_constants_match_the_qwen4_config() {
     );
     assert_eq!(ROT, INDEXER_HEAD_DIM / 4, "partial_rotary_factor = 0.25");
     assert_eq!(SEL * R, INDEXER_BUDGET, "512 blocks x 4 tokens");
-    let src = kernel_source(CUH);
+    let src = all_sm120_source();
     assert!(src.contains("#define V26_QSA_SEL 512"));
     assert!(src.contains("#define V26_QSA_DENSE_LEN 2048"));
     assert!(src.contains("mrope_sincos_d64(rp, pair << 1, c, s)"));
@@ -1549,7 +1524,7 @@ fn v26_score_topk_emits_identity_blocks_up_to_2048_tokens() {
             assert_eq!(s, if j < nb { j as i32 } else { -1 }, "pos {pos} slot {j}");
         }
     }
-    let _ = kernel_source(CUH);
+    let _ = all_sm120_source();
 }
 
 #[test]

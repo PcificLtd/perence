@@ -745,6 +745,20 @@ impl FrozenToolState {
         self
     }
 
+    /// Clones this frozen state under a new `(tool_id, release)` key while keeping its exact
+    /// payload bytes, checksums, and `weights_fingerprint`.
+    pub fn clone_with_key(&self, tool_id: String, release: String) -> Self {
+        let mut header = self.header.clone();
+        header.tool_id = tool_id;
+        header.release = release;
+        Self {
+            header,
+            prompt_tokens: self.prompt_tokens.clone(),
+            payload: self.payload.clone(),
+            zeroize_on_drop: self.zeroize_on_drop,
+        }
+    }
+
     /// Appends a compact BF16 QSA indexer pooled-K cache section (`[num_full_layers, blocks, 128]`)
     /// at 256-byte alignment and updates `qsa_valid_len` and `payload_checksum_fnv1a64`.
     pub fn with_qsa_pooled_k(
@@ -1385,6 +1399,45 @@ impl ToolStateBank {
     ///
     /// Every candidate is verified with exact token-by-token [`FrozenToolState::matches_prefix`] so
     /// a stale snapshot or hash collision can never be returned.
+    /// Strict tool-scoped lookup without cross-tool fallback. Used for tenant-scoped hibernated
+    /// `.q4state` snapshots so one tenant can never resolve another tenant's persisted state.
+    pub fn resolve_exact_tool(
+        &mut self,
+        tool_id: &str,
+        release: Option<&str>,
+        prompt_tokens: &[i32],
+    ) -> Option<Arc<FrozenToolState>> {
+        if prompt_tokens.is_empty() {
+            return None;
+        }
+        if let Some(rel) = release {
+            let key = ToolStateKey::new(tool_id, rel);
+            return self.try_load_matching(&key, prompt_tokens);
+        }
+        let mut candidates: Vec<(usize, ToolStateKey)> = self
+            .discovered
+            .iter()
+            .filter_map(|(key, meta)| {
+                if key.tool_id != tool_id
+                    || meta.prompt_token_len == 0
+                    || prompt_tokens.len() < meta.prompt_token_len
+                {
+                    return None;
+                }
+                let prefix_hash = fnv1a64_tokens(&prompt_tokens[..meta.prompt_token_len]);
+                (prefix_hash == meta.prompt_hash_fnv1a64)
+                    .then_some((meta.prompt_token_len, key.clone()))
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, key) in candidates {
+            if let Some(state) = self.try_load_matching(&key, prompt_tokens) {
+                return Some(state);
+            }
+        }
+        None
+    }
+
     pub fn resolve_for_request(
         &mut self,
         tool: Option<&str>,

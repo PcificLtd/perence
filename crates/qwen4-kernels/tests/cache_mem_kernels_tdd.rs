@@ -7,23 +7,21 @@ use qwen4_kernels::{
 #[test]
 fn cache_mem_cuh_abi_symbols_included_without_duplicates() {
     let cu_src = include_str!("../kernels/qwen4_sm120.cu");
-    let cuh_src = include_str!("../kernels/qwen4_sm120_cache_mem.cuh");
+    let cuh_src = include_str!("../kernels/sm120/common.cuh");
     assert!(
-        cu_src.contains("#include \"qwen4_sm120_cache_mem.cuh\""),
-        "qwen4_sm120.cu must include qwen4_sm120_cache_mem.cuh"
+        cu_src.contains("#include \"sm120/common.cuh\""),
+        "qwen4_sm120.cu must include sm120/common.cuh"
     );
     for sym in [
         "kv_fp8_scatter_gather_all_layers_sm120",
         "ssm_conv_copy_all_layers_sm120",
-        "qsa_pooled_k_f32_to_bf16_sm120",
-        "qsa_pooled_k_bf16_to_f32_sm120",
         "copy_mapped_slices_sm120",
     ] {
         let needle = format!("void {sym}(");
         assert_eq!(
             cuh_src.matches(&needle).count(),
             1,
-            "expected exactly one definition of {sym} in qwen4_sm120_cache_mem.cuh"
+            "expected exactly one definition of {sym} in sm120/common.cuh"
         );
         assert_eq!(
             cu_src.matches(&needle).count(),

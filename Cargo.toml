@@ -11,6 +11,7 @@ members = [
     "crates/perence-probe",
     "crates/perence-hub",
     "crates/perence-5090",
+    "crates/perence-pro6000",
 ]
 exclude = ["benchmarks/pcific-bench"]
 

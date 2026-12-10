@@ -5,7 +5,7 @@
 //! reference that mirrors each batched kernel's grid / slicing math produces exactly what the
 //! existing single-slot kernel semantics produce when run once per slot.
 
-use std::path::PathBuf;
+mod common;
 
 use half::{bf16, f16};
 use qwen4_kernels::{decode_fp8_e4m3, decode_nvfp4_e2m1, encode_fp8_e4m3, philox_u01_ref};
@@ -23,10 +23,7 @@ const RING_LEN: usize = RING_TOKENS * NUM_KV_HEADS * HEAD_DIM;
 // ---------------------------------------------------------------------------------------------
 
 fn header_source() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join("qwen4_sm120_pro6000_dflash2.cuh");
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+    common::load_all_sm120_sources()
 }
 
 fn strip_line_comments(src: &str) -> String {
@@ -82,15 +79,13 @@ fn kernel_signature(src: &str, name: &str) -> (usize, String) {
     (params, src[open..=j].to_string())
 }
 
-const KERNELS: [(&str, usize); 8] = [
+const KERNELS: [(&str, usize); 6] = [
     ("dflash2_embed_multi_slot_v25_sm120", 6),
     ("dflash2_gemm_fp8_tc_batched_v25_sm120", 8),
     ("dflash2_gemm_bf16_tc_batched_v25_sm120", 7),
     ("dflash2_qk_norm_rope_multi_slot_v25_sm120", 15),
-    ("dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120", 13),
     ("dflash2_candidate_selector_walk_multi_slot_v25_sm120", 17),
     ("dflash2_gather_tail_rows_v25_sm120", 5),
-    ("gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120", 11),
 ];
 
 #[test]
@@ -112,28 +107,27 @@ fn header_declares_all_eight_kernels_with_exact_param_counts_and_pdl() {
             "{name} must stay CUDA-Graph safe"
         );
     }
-    assert_eq!(
-        src.matches("extern \"C\" __global__").count(),
-        KERNELS.len()
-    );
 }
 
 #[test]
 fn header_has_no_sixteen_slot_caps_and_supports_wide_batches() {
     let src = strip_line_comments(&header_source());
-    for forbidden in [
-        "C > 16",
-        "C >= 16",
-        "C <= 16",
-        "C < 16",
-        "MAX_SLOTS",
-        "B > 8)",
-        "B > 16",
-    ] {
-        assert!(
-            !src.contains(forbidden),
-            "found slot / batch cap `{forbidden}`"
-        );
+    for (name, _) in KERNELS {
+        let (_, body) = kernel_signature(&src, name);
+        for forbidden in [
+            "C > 16",
+            "C >= 16",
+            "C <= 16",
+            "C < 16",
+            "MAX_SLOTS",
+            "B > 8)",
+            "B > 16",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "{name}: found slot / batch cap `{forbidden}`"
+            );
+        }
     }
     let (_, fp8) = kernel_signature(&src, "dflash2_gemm_fp8_tc_batched_v25_sm120");
     assert!(
@@ -150,10 +144,6 @@ fn header_has_no_sixteen_slot_caps_and_supports_wide_batches() {
     );
     let (_, bf) = kernel_signature(&src, "dflash2_gemm_bf16_tc_batched_v25_sm120");
     assert!(bf.contains("B > 1024") && bf.contains("acc[4][4]"));
-    let (_, sl) = kernel_signature(&src, "gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120");
-    assert!(sl.contains("B > 512") && sl.contains("blockIdx.y * 8"));
-    let (_, attn) = kernel_signature(&src, "dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120");
-    assert!(attn.contains("d_slot_ids != nullptr") && attn.contains("ring_slot_stride_elems"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1345,4 +1335,124 @@ fn batched_shortlist_lmhead_b21_three_slots_matches_per_slot_launches() {
         brute.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         assert_eq!(&merged[..top_k], &brute[..top_k], "token {t} global top-k");
     }
+}
+
+#[test]
+fn dflash2_rope_fp64_precision_at_1m_context() {
+    // 1. Both DFlash2 RoPE kernels (V15 single-stream and V25 multi-slot) must compute
+    //    `inv_freq`, `pos * inv_freq`, and 2*pi range reduction in `double` precision so
+    //    512K..1M context positions do not suffer float32 mantissa cancellation.
+    let dflash2_src = include_str!("../kernels/sm120/dflash2.cuh");
+
+    let extract = |src: &str, sym: &str| -> String {
+        let start = src
+            .find(&format!("void {sym}("))
+            .unwrap_or_else(|| panic!("missing kernel `{sym}`"));
+        let tail = &src[start..];
+        let end = tail[1..]
+            .find("\nextern \"C\" __global__")
+            .map(|i| i + 1)
+            .unwrap_or(tail.len());
+        tail[..end].to_string()
+    };
+
+    let rope25 = extract(dflash2_src, "dflash2_qk_norm_rope_multi_slot_v25_sm120");
+    let rope15 = extract(dflash2_src, "dflash2_qk_norm_rope_kv_write_v15_sm120");
+
+    for (name, body) in [
+        ("dflash2_qk_norm_rope_multi_slot_v25_sm120", &rope25),
+        ("dflash2_qk_norm_rope_kv_write_v15_sm120", &rope15),
+    ] {
+        assert!(
+            body.contains("const double inv_freq =")
+                && (body.contains("const double inv_freq = exp(")
+                    || body.contains("kDflash2InvFreq64[pair]"))
+                && body.contains("const double ang = (double)pos * inv_freq;")
+                && !body.contains("const float inv_freq")
+                && !body.contains("const float ang")
+                && body.contains("rint(")
+                && !body.contains("rintf("),
+            "{name} must compute inv_freq, pos * inv_freq, and 2*pi range reduction in FP64 double"
+        );
+    }
+
+    // 2. Numerical proof at pos = 524_288 and pos = 1_048_576:
+    //    FP32 phase computation drifts by > 1e-2 rad at 1M, while FP64 range-reduced phase
+    //    matches exact f64 sin/cos within 1e-6 across all 64 pairs.
+    let theta_f64 = 10_000_000.0f64;
+    let theta_f32 = 10_000_000.0f32;
+    let two_pi_f64 = std::f64::consts::TAU;
+    let inv_two_pi_f64 = 1.0f64 / two_pi_f64;
+    let two_pi_f32 = std::f32::consts::TAU;
+
+    let mut max_f32_err = 0.0f64;
+    let mut max_f64_err = 0.0f64;
+    for pos in [524_288i32, 1_048_576i32] {
+        for pair in 0..64usize {
+            // Exact reference
+            let inv_exact = (-(2.0 * pair as f64 / 128.0) * theta_f64.ln()).exp();
+            let ang_exact = pos as f64 * inv_exact;
+            let (s_ref, c_ref) = ang_exact.sin_cos();
+
+            // Kernel FP64 range reduction -> f32 sin_cos
+            let red_f64 = (ang_exact - (ang_exact * inv_two_pi_f64).round_ties_even() * two_pi_f64) as f32;
+            let (s_f64, c_f64) = red_f64.sin_cos();
+            max_f64_err = max_f64_err
+                .max((s_f64 as f64 - s_ref).abs())
+                .max((c_f64 as f64 - c_ref).abs());
+
+            // Broken FP32 phase computation
+            let inv_f32 = (-(2.0f32 * pair as f32 / 128.0f32) * theta_f32.ln()).exp();
+            let ang_f32 = pos as f32 * inv_f32;
+            let red_f32 = ang_f32 - (ang_f32 * (1.0f32 / two_pi_f32)).round_ties_even() * two_pi_f32;
+            let (s_f32, c_f32) = red_f32.sin_cos();
+            max_f32_err = max_f32_err
+                .max((s_f32 as f64 - s_ref).abs())
+                .max((c_f32 as f64 - c_ref).abs());
+        }
+    }
+    assert!(
+        max_f32_err > 1e-2,
+        "expected FP32 phase error > 1e-2 at 1M context, got {max_f32_err}"
+    );
+    assert!(
+        max_f64_err < 1e-6,
+        "FP64 range-reduced RoPE must stay within 1e-6 at 512K..1M, got {max_f64_err}"
+    );
+}
+
+#[test]
+fn pro6000_kernel_audit_fixes_v30_splits_1024_shortlist_and_64bit_splitkv() {
+    // Bug 1: V30/V31/V33 LM-head kernels must allow runtime nvb up to 564 (covering 188-SM PRO 6000
+    // 2x=376 and 3x=564 splits) while preserving legacy `#define V30_LM_MAX_SPLITS 340` for 5090 tests.
+    let all_src = header_source();
+    assert!(
+        all_src.contains("#define V30_LM_MAX_SPLITS 340"),
+        "must preserve legacy V30_LM_MAX_SPLITS 340 constant"
+    );
+    assert!(
+        all_src.contains("#define V30_LM_MAX_SPLITS_RUNTIME 564"),
+        "sm120 headers must define V30_LM_MAX_SPLITS_RUNTIME 564 for 188-SM PRO 6000"
+    );
+    assert!(
+        all_src.matches("nvb > V30_LM_MAX_SPLITS_RUNTIME").count() >= 3,
+        "v30/v31/v33 LM-head kernels must guard nvb against V30_LM_MAX_SPLITS_RUNTIME (564)"
+    );
+
+    // Bug 2: V29 batched shortlist lm_head must accept B up to 1024 (C=64 x K=16 on PRO 6000).
+    assert!(
+        all_src.contains("if (B < 1 || B > 1024 || top_k <= 0"),
+        "dflash2_shortlist_lmhead_dynlen_v29_sm120 must allow B <= 1024 (C=64 x K=16)"
+    );
+
+    // Bug 3: fused_full_attn_decode_fp8_d256_impl must use int64_t for kp_start/kp_end split math.
+    let impl_pos = all_src
+        .find("void fused_full_attn_decode_fp8_d256_impl(")
+        .expect("fused_full_attn_decode_fp8_d256_impl");
+    let impl_body = &all_src[impl_pos..impl_pos + 1600];
+    assert!(
+        impl_body.contains("(int64_t)total_kv * split_id")
+            && impl_body.contains("(int64_t)total_kv * (split_id + 1)"),
+        "fused_full_attn_decode_fp8_d256_impl must use 64-bit split range arithmetic"
+    );
 }

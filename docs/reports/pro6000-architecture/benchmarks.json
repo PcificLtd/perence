@@ -1,0 +1,163 @@
+{
+  "meta": {
+    "document_title": "Perence-PRO6000 Architecture & Engineering Report",
+    "subtitle": "Native Rust + Blackwell sm_120a inference architecture for Qwen4-35B-A3B-NVFP4 + DFlash2 on a single 96 GiB NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "version": "Live V4 Golden Verified (RunPod RTX PRO 6000 Server Edition)",
+    "date": "December 2026",
+    "status_note": "All five columns (Perence V4, Perence V1, Basalt, vLLM, and SGLang) contain live measured results on the same RunPod RTX PRO 6000 Blackwell Server Edition pod (e9d2n8ytv8dfjg).",
+    "hardware": {
+      "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "arch": "GB202 (sm_120a)",
+      "sms": 188,
+      "l2_mib": 128,
+      "persisting_l2_mib": 80,
+      "vram_usable_gib": 94.97,
+      "vram_usable_mib": 97252,
+      "ecc": "Enabled",
+      "bw_nominal_gbps": 1597.6,
+      "bw_measured_gbps": 1459.3,
+      "tdp_w": 600,
+      "sm_clock_steady_mhz": "2,385 to 2,422",
+      "pcie": "Gen 5 x16 (55.8 GB/s H2D)",
+      "driver": "595.112.07",
+      "cuda": "13.2"
+    }
+  },
+  "scorecard": [
+    {
+      "metric": "Cold boot to 1st token",
+      "sub": "Warm cache / 0s runtime JIT · lower",
+      "perence_v2": { "val": "8.38 s", "note": "O_DIRECT PLE · 2.9x vs Basalt", "win": true },
+      "perence_v1": { "val": "10.03 s", "note": "9.90 s ready · mmap PLE" },
+      "basalt": { "val": "24.50 s", "note": "0.42 s lazy bind" },
+      "vllm": { "val": "301.50 s", "note": "51 CuTeDSL + Triton JIT" },
+      "sglang": { "val": "568.16 s", "note": "424 s graph + Marlin JIT" }
+    },
+    {
+      "metric": "Proven 1M context & slots",
+      "sub": "Live 999,534-tok needle · 5 depths + N128K",
+      "perence_v2": { "val": "1M x 64", "note": "5/5 depths + N128K 3/3 PASS", "win": true },
+      "perence_v1": { "val": "1M x 64", "note": "5/5 depths + N128K 3/3 PASS" },
+      "basalt": { "val": "1M x 64", "note": "256K..1M PASS (64K/128K FAIL)" },
+      "vllm": { "val": "1M x 64", "note": "5/5 depths (N128K 0/3 FAIL)" },
+      "sglang": { "val": "1M x 64", "note": "5/5 depths + N128K 3/3 PASS" }
+    },
+    {
+      "metric": "Concurrency C=4 / C=8",
+      "sub": "Aggregate tok/s · higher is better",
+      "perence_v2": { "val": "794 / 1,214", "note": "#1 both (+15% vs vLLM at C=8)", "win": true },
+      "perence_v1": { "val": "784 / 1,128", "note": "TTFT 46 / 56 ms" },
+      "basalt": { "val": "714 / 955", "note": "TTFT 196 / 340 ms" },
+      "vllm": { "val": "676 / 1,055", "note": "TTFT 73 / 118 ms" },
+      "sglang": { "val": "556 / 891", "note": "TTFT 201 / 218 ms" }
+    },
+    {
+      "metric": "Concurrency C=16 / C=32",
+      "sub": "Aggregate tok/s & tok/W · higher",
+      "perence_v2": { "val": "1,763 / 2,673", "note": "#1 tok/s & tok/W (5.86 / 8.73)", "win": true },
+      "perence_v1": { "val": "1,421 / 2,170", "note": "TTFT 68 / 105 ms · 276 W" },
+      "basalt": { "val": "1,190 / 1,480", "note": "3.66 / 4.28 tok/W · 346 W" },
+      "vllm": { "val": "1,598 / 2,401", "note": "4.54 / 6.74 tok/W · 356 W" },
+      "sglang": { "val": "1,382 / 2,020", "note": "4.34 / 5.56 tok/W · 364 W" }
+    },
+    {
+      "metric": "Concurrency C=64 & tok/W",
+      "sub": "Aggregate tok/s & efficiency · higher",
+      "perence_v2": { "val": "3,532.6", "note": "10.95 tok/W (#1) · rep2 3,769", "win": true },
+      "perence_v1": { "val": "2,535.0", "note": "8.94 tok/W · 284 W · 196 ms TTFT" },
+      "basalt": { "val": "1,650.7", "note": "4.77 tok/W · 2,792 ms TTFT" },
+      "vllm": { "val": "3,278.6", "note": "8.87 tok/W · 370 W · 370 ms TTFT" },
+      "sglang": { "val": "2,471.7", "note": "6.54 tok/W · 378 W · 320 ms TTFT" }
+    },
+    {
+      "metric": "Mixed 4-dec + 4x 8K freeze",
+      "sub": "Max decode pause & 8K TTFT · lower",
+      "perence_v2": { "val": "65.4 ms", "note": "8K TTFT 656 ms (#1 on BOTH)", "win": true },
+      "perence_v1": { "val": "86.2 ms", "note": "8K TTFT 1,038 ms · 3-tier split" },
+      "basalt": { "val": "542.9 ms", "note": "dec TTFT 318 ms · 8K 718 ms" },
+      "vllm": { "val": "228.1 ms", "note": "dec TTFT 176 ms · 8K 702 ms" },
+      "sglang": { "val": "946.9 ms", "note": "dec TTFT 288 ms · 8K 991 ms" }
+    },
+    {
+      "metric": "256K / 512K decode (Needle)",
+      "sub": "Long-ctx decode tok/s & prefill · higher",
+      "perence_v2": { "val": "391 / 390", "note": "512K 15.0s (#1) · 256K 7.2s warm*", "win": true },
+      "perence_v1": { "val": "194 / 162", "note": "10.2 s / 24.2 s pf · PASS / PASS" },
+      "basalt": { "val": "370 / 333", "note": "7.3 s / 16.5 s pf · benign PASS" },
+      "vllm": { "val": "255 / 259", "note": "8.8 s / 19.4 s pf · PASS / PASS" },
+      "sglang": { "val": "223 / 227", "note": "11.0 s / 23.7 s pf · PASS / PASS" }
+    },
+    {
+      "metric": "1M prefill & 1M decode",
+      "sub": "999,534-tok cold TTFT & decode (see notes*)",
+      "perence_v2": { "val": "62.8s* / 331", "note": "Warm V4 pf 37.8s (#1) · 5/5 PASS" },
+      "perence_v1": { "val": "62.8 s / 111", "note": "Eager QSA + BF16 keys · PASS" },
+      "basalt": { "val": "40.0 s / 336", "note": "1M PASS (64K/128K FAIL)", "win": true },
+      "vllm": { "val": "44.3 s / 249", "note": "FP8 indexer · 1M PASS" },
+      "sglang": { "val": "53.1 s / 227", "note": "1M PASS" }
+    },
+    {
+      "metric": "Single-stream T=0.2 / T=0.0",
+      "sub": "Decode tok/s & ITL p50 · higher",
+      "perence_v2": { "val": "500 / 452", "note": "#1 T=0.2 · T=0 pk 518 · ITL 0.04 ms", "win": true },
+      "perence_v1": { "val": "393 / 366", "note": "ITL p50 6.54 ms (coalesced SSE)" },
+      "basalt": { "val": "458 / 490", "note": "#1 T=0.0 med · ITL 0.11 ms" },
+      "vllm": { "val": "274 / 252", "note": "ITL p50 9.7 ms · MTP-3" },
+      "sglang": { "val": "262 / 267", "note": "ITL p50 9.6 ms · DFlash2" }
+    },
+    {
+      "metric": "Strict JSON C=1 / C=8",
+      "sub": "Median tok/s & 100% schema validity",
+      "perence_v2": { "val": "423 / 880", "note": "#1 at 100% valid (24/24 · 1,059 pk)", "win": true },
+      "perence_v1": { "val": "419 / 840", "note": "100% valid (3/3 & 24/24)" },
+      "basalt": { "val": "480 / 1,277*", "note": "23/24 valid (no schema prompt*)" },
+      "vllm": { "val": "262 / 1,108", "note": "C=1: 0/3 FAIL · C=8: 19/24" },
+      "sglang": { "val": "270 / 1,003", "note": "C=1: 2/3 · C=8: 18/24" }
+    },
+    {
+      "metric": "Tool calls C=1 / C=8 & WS",
+      "sub": "Median tok/s (100% valid) & /v1/realtime",
+      "perence_v2": { "val": "482 / 974", "note": "#1 both (1,113 pk) · WS 101 0.26 ms", "win": true },
+      "perence_v1": { "val": "485 / 712", "note": "WS 404 in V1" },
+      "basalt": { "val": "338 / 792", "note": "WS 501 unsupported" },
+      "vllm": { "val": "282 / 881", "note": "WS 403 unsupported" },
+      "sglang": { "val": "233 / 780", "note": "WS 101 in 3.66 ms" }
+    },
+    {
+      "metric": "Cold TTFT 2.4K / 9.6K / 40K",
+      "sub": "Single-stream prompt TTFT (ms) · lower",
+      "perence_v2": { "val": "74 / 244 / 1,013", "note": "#1 on all 3 (-85 ms vs Basalt)", "win": true },
+      "perence_v1": { "val": "97 / 331 / 1,363", "note": "35 ms at 308 tok" },
+      "basalt": { "val": "94 / 259 / 1,098", "note": "121 ms at 308 tok" },
+      "vllm": { "val": "88 / 324 / 1,279", "note": "35 ms at 308 tok" },
+      "sglang": { "val": "110 / 422 / 1,639", "note": "107 ms at 308 tok" }
+    },
+    {
+      "metric": "Scenario Bench & PCIFIC H4",
+      "sub": "Marketplace TTFT / E2E & H4 JSON TPOT",
+      "perence_v2": { "val": "61.8 / 531 ms", "note": "#1 TTFT · H4 1.26 ms · 0.47 J/tok", "win": true },
+      "perence_v1": { "val": "63.6 / 493 ms", "note": "100% tools & happy · 0.62 J/tok" },
+      "basalt": { "val": "83.0 / 476 ms", "note": "#1 E2E · H4 1.41 ms · 0.46 J/tok" },
+      "vllm": { "val": "94.8 / 974 ms", "note": "100% happy · 0.71 J/tok" },
+      "sglang": { "val": "197.7 / 885 ms", "note": "100% happy · 0.60 J/tok" }
+    },
+    {
+      "metric": "Peak Host RAM (VmHWM / RSS)",
+      "sub": "Server system memory pressure · lower",
+      "perence_v2": { "val": "4.79 / 4.65 GiB", "note": "7.6x to 12.1x lower than rivals", "win": true },
+      "perence_v1": { "val": "19.7 / 13.9 GiB", "note": "2.6x to 3.1x lower than rivals" },
+      "basalt": { "val": "36.5 / 36.5 GiB", "note": "10.7 GiB PLE + 17.6 GiB cache" },
+      "vllm": { "val": "41.0 / 40.3 GiB", "note": "CPU Engram + Python runtime" },
+      "sglang": { "val": "58.0 / 42.9 GiB", "note": "Highest host RAM pressure" }
+    },
+    {
+      "metric": "VRAM (Idle / Peak to 1M)",
+      "sub": "94.97 GiB ECC GDDR7 · note PLE",
+      "perence_v2": { "val": "52.1 / 66.2 GiB", "note": "-16.1 GiB idle · incl. 19.1 PLE" },
+      "perence_v1": { "val": "68.2 / 69.1 GiB", "note": "Incl. 19.1 PLE + 10.2 dup KV" },
+      "basalt": { "val": "23.3 / 53.1 GiB", "note": "PLE offloaded to Host RAM!", "win": true },
+      "vllm": { "val": "89.0 / 89.9 GiB", "note": "60.3 GiB static KV pre-alloc" },
+      "sglang": { "val": "82.6 / 83.0 GiB", "note": "Static 1.05M KV pool" }
+    }
+  ]
+}

@@ -1,0 +1,880 @@
+=== Boot Log (first 60 lines) ===
+  [#][#][#][ ]   PERENCE-PRO6000 v0.1.0
+  [#][ ][ ][+]   Dedicated RTX PRO 6000 Blackwell Server Edition (188 SMs, 128 MiB L2, 96 GB ECC)
+  [#][#][#][ ]   Qwen4-35B-A3B-NVFP4 + DFlash2 | 1M Unified ElasticVMM + 188-SM Green Contexts
+  [#][ ][ ][ ]   MIT License | https://github.com/PcificLtd/perence
+
+[perence-pro6000] 96 GB VRAM plan (nominal=96.00 GiB): ctx=1048576 slots=64 kv_pages=413847 (64.13 GiB ElasticVMM) qsa=1048576tok (3.12 GiB cache + 2.94 GiB scratch) l2_mode=ssm-shared (cap=96 MiB) vit_max_px=2088960
+[2m2026-12-10T03:46:28.509028Z[0m [32m INFO[0m [2mqwen4_server::live_server::server_impl[0m[2m:[0m qwen4_live_server bound; loading GPU engine (GET /ping -> 204 until ready) [3mbind[0m[2m=[0m127.0.0.1:18600 [3mmodel[0m[2m=[0mQwen4-35B-A3B-NVFP4
+[2m2026-12-10T03:46:28.971615Z[0m [32m INFO[0m [2mqwen4_weights::safetensors[0m[2m:[0m indexed safetensors checkpoint directory [3mshards[0m[2m=[0m1 [3mloaded_tensors[0m[2m=[0m81 [3mloaded_bytes[0m[2m=[0m790317568 [3mskipped_visual_bytes[0m[2m=[0m0 [3mskipped_mtp_bytes[0m[2m=[0m0 [3mskipped_ple_bytes[0m[2m=[0m0
+[2m2026-12-10T03:46:28.971639Z[0m [32m INFO[0m [2mqwen4_weights::flat_image[0m[2m:[0m flat image filesystem probe [3mpath[0m[2m=[0m/workspace/models/qwen4_pro6000.q4bin [3mprobe[0m[2m=[0mstatfs f_type=0x58465342 (xfs) -> direct
+[2m2026-12-10T03:46:29.142976Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m loaded Qwen4Tokenizer and built L2 draft shortlist [3mshortlist_len[0m[2m=[0m65536 [3mms[0m[2m=[0m241.8
+[2m2026-12-10T03:46:29.181541Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m opened SSD Engram runtime [3mgb[0m[2m=[0m20.48 [3mshards[0m[2m=[0m128 [3mpolicy[0m[2m=[0mRetainInHostRam [3mms[0m[2m=[0m280.4
+[2m2026-12-10T03:46:29.400126Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m loaded pre-packed DFlash2 FP8 cache [3mpath[0m[2m=[0m/workspace/models/DFlash2/dflash2_fp8.q4bin [3mms[0m[2m=[0m499.1
+[2m2026-12-10T03:46:30.963963Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m loaded GPU weight image from .q4bin [3mcache[0m[2m=[0m/workspace/models/qwen4_pro6000.q4bin [3mload_mode[0m[2m=[0mAuto [3mmode[0m[2m=[0m"pipelined-o_direct" [3msequential[0m[2m=[0mfalse [3mgb[0m[2m=[0m21.51 [3mgb_s[0m[2m=[0m11.52 [3mo_direct[0m[2m=[0mtrue [3mvmm_2mib[0m[2m=[0mtrue [3mverify_checksum[0m[2m=[0mtrue [3msecs[0m[2m=[0m2.06
+[2m2026-12-10T03:46:31.042087Z[0m [32m INFO[0m [2mqwen4_server::qwen4_vision::cuda_vit[0m[2m:[0m Item E: quantized 0.89 GB BF16 ViT linears to FP8 E4M3 (214 TFLOPS Blackwell Tensor Cores) [3mblocks[0m[2m=[0m27
+[2m2026-12-10T03:46:31.102793Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m bound zero-copy Qwen3-VL VisionEncoderGpu from .q4bin (shared PtxModule+cuBLAS) [3mms[0m[2m=[0m76.6 [3mbf16_sm120_attn[0m[2m=[0mtrue [3mshared_cublas[0m[2m=[0mtrue
+[2m2026-12-10T03:46:31.179511Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m packed contiguous Shared Expert weights into persisting L2 arena [3mpacked_slices[0m[2m=[0m96 [3mtotal_slices[0m[2m=[0m360 [3mused_mib[0m[2m=[0m20.00 [3mpinned_mib[0m[2m=[0m80.00
+[2m2026-12-10T03:46:31.503365Z[0m [32m INFO[0m [2mqwen4_weights::safetensors[0m[2m:[0m indexed safetensors checkpoint directory [3mshards[0m[2m=[0m11 [3mloaded_tensors[0m[2m=[0m123765 [3mloaded_bytes[0m[2m=[0m23728285952 [3mskipped_visual_bytes[0m[2m=[0m893142496 [3mskipped_mtp_bytes[0m[2m=[0m1717249536 [3mskipped_ple_bytes[0m[2m=[0m20522516764
+[2m2026-12-10T03:46:31.580165Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m QSA sparse indexer enabled [3mmax_tokens[0m[2m=[0m1048576 [3mcache_mib[0m[2m=[0m1600 [3mbf16_cache[0m[2m=[0mtrue [3mfp8_cache[0m[2m=[0mtrue
+[2m2026-12-10T03:46:31.855042Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m loaded DFlash2 drafter [3mdir[0m[2m=[0m/workspace/models/DFlash2 [3mweights_mib[0m[2m=[0m263 [3mdraft_len[0m[2m=[0m7 [3mfp8[0m[2m=[0mtrue [3mnvfp4[0m[2m=[0mfalse [3mprepare_ms[0m[2m=[0m499.1 [3mfp8_cache_hit[0m[2m=[0mtrue
+[2m2026-12-10T03:46:31.855134Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m LiveQwen4Engine ready [3mgpu[0m[2m=[0mNVIDIA RTX PRO 6000 Blackwell Server Edition [3march[0m[2m=[0msm_120a [3msms[0m[2m=[0m188 [3ml2_mib[0m[2m=[0m128 [3mpin_ssm_l2[0m[2m=[0mtrue [3mkv_dtype[0m[2m=[0mFP8E4M3 [3mmax_prefill_chunk[0m[2m=[0m8192 [3mcuda_graphs[0m[2m=[0mtrue [3mtotal_secs[0m[2m=[0m3.35 [3mprecision[0m[2m=[0m"nvfp4-dense" [3mmax_seq_len[0m[2m=[0m1048576 [3mvision[0m[2m=[0mtrue [3mssd_engram[0m[2m=[0mtrue [3mmtp[0m[2m=[0mfalse [3mmtp_steps[0m[2m=[0m0 [3mshortlist_tokens[0m[2m=[0m65536 [3mcublas_bf16[0m[2m=[0mtrue [3mcublaslt_nvfp4[0m[2m=[0mtrue
+[2m2026-12-10T03:46:34.097768Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m loaded FP8 PLE/Engram table directly into GPU VRAM (zero host gather / PCIe copy) [3mshards[0m[2m=[0m128 [3mtable_gib[0m[2m=[0m19.07 [3mfree_vram_before_gib[0m[2m=[0m68.78
+[2m2026-12-10T03:46:34.145228Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m enabled simultaneous dual-stream Green Context 8-SM ladder with L2 streaming isolation [3mlight_prefill_sms[0m[2m=[0m56 [3mlight_decode_sms[0m[2m=[0m132 [3mheavy_prefill_sms[0m[2m=[0m124 [3mheavy_decode_sms[0m[2m=[0m64 [3mmega_prefill_sms[0m[2m=[0m128 [3mmega_decode_sms[0m[2m=[0m60 [3mladder_rungs[0m[2m=[0m8 [3mladder_hw_splits[0m[2m=[0m["16->16/172", "32->32/156", "48->48/140", "64->64/124", "80->80/108", "96->96/92", "112->112/76", "128->128/60"] [3mdecode_scratch_mib[0m[2m=[0m194
+[2m2026-12-10T03:46:34.404931Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m Architecture F: enabled Elastic 2 MiB VMM KV pool (fixed VA for CUDA graphs) [3mreserved_mib[0m[2m=[0m10880 [3minitial_mib[0m[2m=[0m160
+[2m2026-12-10T03:46:34.439173Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m allocated concurrent speculative pool [3mspec_slots[0m[2m=[0m64 [3mspec_mib[0m[2m=[0m2098
+[2m2026-12-10T03:46:34.439343Z[0m [32m INFO[0m [2mqwen4_server::gpu_engine::cuda_engine[0m[2m:[0m allocated continuous-batching slot pool [3mslots[0m[2m=[0m64 [3mkv_pages[0m[2m=[0m69632 [3mkv_mib[0m[2m=[0m11050 [3mstate_mib[0m[2m=[0m2118
+[2m2026-12-10T03:46:34.439355Z[0m [32m INFO[0m [2mqwen4_server::live_server::server_impl[0m[2m:[0m continuous batching pool enabled [3mmax_slots[0m[2m=[0m64 [3mkv_pages[0m[2m=[0m69632
+[2m2026-12-10T03:46:34.439416Z[0m [32m INFO[0m [2mqwen4_server::live_server::server_impl[0m[2m:[0m qwen4_live_server ready (GET /ping -> 200 healthy) [3mbind[0m[2m=[0m127.0.0.1:18600 [3mmodel[0m[2m=[0mQwen4-35B-A3B-NVFP4 [3mvision[0m[2m=[0mtrue [3mmtp[0m[2m=[0mfalse [3mmtp_steps[0m[2m=[0m0 [3mssd_engram[0m[2m=[0mtrue [3mmax_seq_len[0m[2m=[0m1048576 [3mmax_concurrent_slots[0m[2m=[0m64
+[2m2026-12-10T03:46:34.777392Z[0m [32m INFO[0m [2mqwen4_server::live_server::protocol[0m[2m:[0m completed generation [3mid[0m[2m=[0mchatcmpl-1 [3mprompt_tokens[0m[2m=[0m27 [3mcompletion_tokens[0m[2m=[0m2 [3mreasoning_tokens[0m[2m=[0m0 [3mfinish_reason[0m[2m=[0m"stop" [3mqueue_wait_us[0m[2m=[0m118318 [3mttft_ms[0m[2m=[0m77.3 [3mdecode_tps[0m[2m=[0m151.1 [3mstate_restore_ms[0m[2m=[0m0.00 [3mprefix_reused_tokens[0m[2m=[0m0 [3msession_cache_reused_tokens[0m[2m=[0m0 [3mvision_cache_hits[0m[2m=[0m0 [3mmtp_drafts[0m[2m=[0m2 [3mmtp_accepted[0m[2m=[0m2 [3mdecode_stats[0m[2m=[0mrounds=1,emitted=1,avg_emit=1.00,verify_ms=5.7,engram_ms=0.0,mtp_ms=0.0,dflash2_ms=0.7,restore_ms=0.0,host_ms=0.0,json_drafts=0,ngram_drafts=0,suffix_drafts=0,skips=0,b_hist=0/0/0/0/0/0/0/1,pf_vision_ms=0.0,pf_restore_ms=0.0,pf_ms=77.1,pf_tok0_ms=0.0
+=== /health ===
+{"status":"ok","decode_ready":true,"model":"Qwen4-35B-A3B-NVFP4","vision":true,"mtp":false,"mtp_steps":0,"ssd_engram":true,"max_seq_len":1048576,"max_concurrent_slots":64}
+=== /v1/models ===
+{"object":"list","data":[{"id":"Qwen4-35B-A3B-NVFP4","object":"model","created":1796874394,"owned_by":"spark-qwen4-1p1d"}]}
+=== /debug/profile ===
+{
+  "adaptive_b": true,
+  "auto_prefix_pins": 0,
+  "blind_cache_active_runs": 0,
+  "blind_cache_bytes": 0,
+  "blind_cache_deletes": 0,
+  "blind_cache_hits": 0,
+  "blind_cache_seals": 0,
+  "boot": {
+    "cublas_init_ms": 197.965968,
+    "cublaslt_min_b": 16,
+    "cublaslt_projs": false,
+    "dflash2_fp8": true,
+    "dflash2_fp8_cache_hit": true,
+    "dflash2_load_ms": 273.357883,
+    "dflash2_loaded": true,
+    "dflash2_prepare_ms": 499.10290499999996,
+    "engram_open_ms": 280.35329399999995,
+    "engram_warm_done": false,
+    "engram_warm_gb_s": null,
+    "engram_warm_ms": null,
+    "fs_probe": "statfs f_type=0x58465342 (xfs) -> direct",
+    "globaltimer_resolution_ns": 32.0,
+    "l2_pin_error": null,
+    "load_mode_requested": "auto",
+    "load_mode_resolved": "pipelined-o_direct",
+    "o_direct": true,
+    "pin_ssm_l2_mb": 80.0,
+    "q4bin_gb_s": 11.524757633366029,
+    "q4bin_load_ms": 2062.719487,
+    "sequential_read": false,
+    "state_bank_preload_ms": 0.0,
+    "tokenizer_ms": 241.77703,
+    "total_boot_ms": 3345.72759,
+    "use_pdl": true,
+    "using_v9_pure_bf16_vit": true,
+    "v10_kernels_loaded": {
+      "full_attn_tc_prefill": true,
+      "gdn_wy_prefill": true,
+      "lmhead_topk_b2": true,
+      "moe_tc_prefill": true,
+      "mtp_fc_add_hc_b1": true,
+      "ple_2d_prefill": true,
+      "small_n_b2": true
+    },
+    "v11_kernels_loaded": {
+      "lmhead_topk_b4": true,
+      "small_n_b4": true
+    },
+    "v13_kernels_loaded": {
+      "calibrate_globaltimer": true,
+      "full_attn_paged_multi_slot": true,
+      "full_attn_prep_paged_multi_slot": true,
+      "gdn_decode_multi_slot": true,
+      "hc_norm_down_batched": true,
+      "lmhead_topk_stoch_reduce_verify": true,
+      "moe_down_reduce_l2_staged": true,
+      "moe_expert_major": true,
+      "moe_router_fast_hist": true,
+      "nvfp4_gemm_per_tok_scale_prefill": true
+    },
+    "v14_kernels_loaded": {
+      "moe_down_shared_gated_reduce": true,
+      "moe_down_shared_reduce": true,
+      "ple_engram_multi_slot": true,
+      "small_n_k8192_b8": true
+    },
+    "v15_kernels_loaded": {
+      "dflash2_suite": true,
+      "moe_expert_major_v15": true
+    },
+    "v16_kernels_loaded": {
+      "dflash2_fp8_gemv": true,
+      "moe_bf16_slot": true,
+      "shortlist_lmhead_b8": true
+    },
+    "vision_bind_ms": 142.90346300000002
+  },
+  "chunked_prefill_chunks": 0,
+  "chunked_prefill_preemptions": 0,
+  "chunked_prefill_yields": 0,
+  "components_us": {
+    "b2": {
+      "batch_size": 2,
+      "estimated_sum_greedy_us": 2577.85,
+      "estimated_sum_stoch_us": 2602.35,
+      "full_attn_decode_fp8_batched": {
+        "count": 10,
+        "per_launch_us": 7.93,
+        "total_us": 79.3
+      },
+      "full_attn_decode_fp8_batched_plus_reduce": {
+        "count": 10,
+        "per_launch_us": 10.05,
+        "total_us": 100.5
+      },
+      "full_attn_o_proj": {
+        "count": 10,
+        "per_launch_us": 4.6,
+        "total_us": 46.0
+      },
+      "full_attn_prep_mrope_kv": {
+        "count": 10,
+        "per_launch_us": 3.42,
+        "total_us": 34.2
+      },
+      "full_attn_qkv_3way": {
+        "count": 10,
+        "per_launch_us": 5.47,
+        "total_us": 54.7
+      },
+      "full_attn_splitkv_reduce": {
+        "count": 10,
+        "per_launch_us": 2.12,
+        "total_us": 21.2
+      },
+      "gdn_in_proj_4way_conv": {
+        "count": 30,
+        "per_launch_us": 7.14,
+        "total_us": 214.2
+      },
+      "gdn_out_proj": {
+        "count": 30,
+        "per_launch_us": 4.61,
+        "total_us": 138.3
+      },
+      "gdn_replay_all30": {
+        "count": 1,
+        "per_launch_us": 35.24,
+        "total_us": 35.24
+      },
+      "gdn_rmsnorm_silu_gate": {
+        "count": 30,
+        "per_launch_us": 1.98,
+        "total_us": 59.4
+      },
+      "gdn_verify_pingpong": {
+        "count": 30,
+        "per_launch_us": 3.98,
+        "total_us": 119.4
+      },
+      "hc_down": {
+        "count": 80,
+        "per_launch_us": 3.03,
+        "total_us": 242.4
+      },
+      "hc_down_up_mix": null,
+      "hc_inject_rmsnorm": {
+        "count": 80,
+        "per_launch_us": 3.03,
+        "total_us": 242.4
+      },
+      "hc_up_mix": {
+        "count": 81,
+        "per_launch_us": 2.95,
+        "total_us": 238.95
+      },
+      "lm_head_topk_greedy": {
+        "count": 1,
+        "per_launch_us": 180.3,
+        "total_us": 180.3
+      },
+      "lm_head_topk_stoch": {
+        "count": 1,
+        "per_launch_us": 192.82,
+        "total_us": 192.82
+      },
+      "moe_decode_path": "DirectL2Batched",
+      "moe_down_reduce": {
+        "count": 40,
+        "per_launch_us": 6.63,
+        "total_us": 265.2
+      },
+      "moe_gate_up": {
+        "count": 40,
+        "per_launch_us": 7.11,
+        "total_us": 284.4
+      },
+      "router_and_shared_gu": {
+        "count": 40,
+        "per_launch_us": 3.58,
+        "total_us": 143.2
+      },
+      "stochastic_verify": {
+        "count": 1,
+        "per_launch_us": 4.16,
+        "total_us": 4.16
+      },
+      "top8_and_shared_down": {
+        "count": 40,
+        "per_launch_us": 5.2,
+        "total_us": 208.0
+      },
+      "topk_reduce_greedy": {
+        "count": 1,
+        "per_launch_us": 2.14,
+        "total_us": 2.14
+      },
+      "topk_reduce_stoch": {
+        "count": 1,
+        "per_launch_us": 14.12,
+        "total_us": 14.12
+      }
+    },
+    "b4": {
+      "batch_size": 4,
+      "estimated_sum_greedy_us": 3508.36,
+      "estimated_sum_stoch_us": 3561.82,
+      "full_attn_decode_fp8_batched": {
+        "count": 10,
+        "per_launch_us": 13.77,
+        "total_us": 137.7
+      },
+      "full_attn_decode_fp8_batched_plus_reduce": {
+        "count": 10,
+        "per_launch_us": 15.92,
+        "total_us": 159.2
+      },
+      "full_attn_o_proj": {
+        "count": 10,
+        "per_launch_us": 5.98,
+        "total_us": 59.8
+      },
+      "full_attn_prep_mrope_kv": {
+        "count": 10,
+        "per_launch_us": 3.34,
+        "total_us": 33.4
+      },
+      "full_attn_qkv_3way": {
+        "count": 10,
+        "per_launch_us": 8.13,
+        "total_us": 81.3
+      },
+      "full_attn_splitkv_reduce": {
+        "count": 10,
+        "per_launch_us": 2.15,
+        "total_us": 21.5
+      },
+      "gdn_in_proj_4way_conv": {
+        "count": 30,
+        "per_launch_us": 10.86,
+        "total_us": 325.8
+      },
+      "gdn_out_proj": {
+        "count": 30,
+        "per_launch_us": 6.03,
+        "total_us": 180.9
+      },
+      "gdn_replay_all30": {
+        "count": 1,
+        "per_launch_us": 35.25,
+        "total_us": 35.25
+      },
+      "gdn_rmsnorm_silu_gate": {
+        "count": 30,
+        "per_launch_us": 1.96,
+        "total_us": 58.8
+      },
+      "gdn_verify_pingpong": {
+        "count": 30,
+        "per_launch_us": 5.99,
+        "total_us": 179.7
+      },
+      "hc_down": {
+        "count": 80,
+        "per_launch_us": 4.4,
+        "total_us": 352.0
+      },
+      "hc_down_up_mix": null,
+      "hc_inject_rmsnorm": {
+        "count": 80,
+        "per_launch_us": 3.02,
+        "total_us": 241.6
+      },
+      "hc_up_mix": {
+        "count": 81,
+        "per_launch_us": 3.52,
+        "total_us": 285.12
+      },
+      "lm_head_topk_greedy": {
+        "count": 1,
+        "per_launch_us": 187.57,
+        "total_us": 187.57
+      },
+      "lm_head_topk_stoch": {
+        "count": 1,
+        "per_launch_us": 228.78,
+        "total_us": 228.78
+      },
+      "moe_decode_path": "DirectL2Batched",
+      "moe_down_reduce": {
+        "count": 40,
+        "per_launch_us": 9.93,
+        "total_us": 397.2
+      },
+      "moe_gate_up": {
+        "count": 40,
+        "per_launch_us": 12.24,
+        "total_us": 489.6
+      },
+      "router_and_shared_gu": {
+        "count": 40,
+        "per_launch_us": 4.61,
+        "total_us": 184.4
+      },
+      "stochastic_verify": {
+        "count": 1,
+        "per_launch_us": 4.22,
+        "total_us": 4.22
+      },
+      "top8_and_shared_down": {
+        "count": 40,
+        "per_launch_us": 7.14,
+        "total_us": 285.6
+      },
+      "topk_reduce_greedy": {
+        "count": 1,
+        "per_launch_us": 2.15,
+        "total_us": 2.15
+      },
+      "topk_reduce_stoch": {
+        "count": 1,
+        "per_launch_us": 14.4,
+        "total_us": 14.4
+      }
+    },
+    "b8": {
+      "batch_size": 8,
+      "estimated_sum_greedy_us": 4894.66,
+      "estimated_sum_stoch_us": 5009.27,
+      "full_attn_decode_fp8_batched": {
+        "count": 10,
+        "per_launch_us": 7.62,
+        "total_us": 76.2
+      },
+      "full_attn_decode_fp8_batched_plus_reduce": {
+        "count": 10,
+        "per_launch_us": 10.4,
+        "total_us": 104.0
+      },
+      "full_attn_o_proj": {
+        "count": 10,
+        "per_launch_us": 6.87,
+        "total_us": 68.7
+      },
+      "full_attn_prep_mrope_kv": {
+        "count": 10,
+        "per_launch_us": 3.36,
+        "total_us": 33.6
+      },
+      "full_attn_qkv_3way": {
+        "count": 10,
+        "per_launch_us": 8.47,
+        "total_us": 84.7
+      },
+      "full_attn_splitkv_reduce": {
+        "count": 10,
+        "per_launch_us": 2.78,
+        "total_us": 27.8
+      },
+      "gdn_in_proj_4way_conv": {
+        "count": 30,
+        "per_launch_us": 13.76,
+        "total_us": 412.8
+      },
+      "gdn_out_proj": {
+        "count": 30,
+        "per_launch_us": 6.85,
+        "total_us": 205.5
+      },
+      "gdn_replay_all30": {
+        "count": 1,
+        "per_launch_us": 35.23,
+        "total_us": 35.23
+      },
+      "gdn_rmsnorm_silu_gate": {
+        "count": 30,
+        "per_launch_us": 2.02,
+        "total_us": 60.6
+      },
+      "gdn_verify_pingpong": {
+        "count": 30,
+        "per_launch_us": 10.16,
+        "total_us": 304.8
+      },
+      "hc_down": {
+        "count": 1,
+        "per_launch_us": 3.71,
+        "total_us": 3.71
+      },
+      "hc_down_up_mix": {
+        "count": 79,
+        "per_launch_us": 7.84,
+        "total_us": 619.36
+      },
+      "hc_inject_rmsnorm": {
+        "count": 80,
+        "per_launch_us": 3.13,
+        "total_us": 250.4
+      },
+      "hc_up_mix": {
+        "count": 2,
+        "per_launch_us": 2.78,
+        "total_us": 5.56
+      },
+      "lm_head_topk_greedy": {
+        "count": 1,
+        "per_launch_us": 251.66,
+        "total_us": 251.66
+      },
+      "lm_head_topk_stoch": {
+        "count": 1,
+        "per_launch_us": 353.58,
+        "total_us": 353.58
+      },
+      "moe_decode_path": "DirectL2Batched",
+      "moe_down_reduce": {
+        "count": 40,
+        "per_launch_us": 17.14,
+        "total_us": 685.6
+      },
+      "moe_gate_up": {
+        "count": 40,
+        "per_launch_us": 33.34,
+        "total_us": 1333.6
+      },
+      "router_and_shared_gu": {
+        "count": 40,
+        "per_launch_us": 6.06,
+        "total_us": 242.4
+      },
+      "stochastic_verify": {
+        "count": 1,
+        "per_launch_us": 4.24,
+        "total_us": 4.24
+      },
+      "top8_and_shared_down": {
+        "count": 40,
+        "per_launch_us": 5.53,
+        "total_us": 221.2
+      },
+      "topk_reduce_greedy": {
+        "count": 1,
+        "per_launch_us": 2.23,
+        "total_us": 2.23
+      },
+      "topk_reduce_stoch": {
+        "count": 1,
+        "per_launch_us": 14.92,
+        "total_us": 14.92
+      }
+    }
+  },
+  "concurrent_pool_kv_pages": 69632,
+  "concurrent_pool_slots": 64,
+  "concurrent_spec": {
+    "device_mib": 2098.7292518615723,
+    "draft_ms": 0.0,
+    "emit_hist": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "enabled": true,
+    "engram_host_ms": 0.0,
+    "ingest_ms": 0.0,
+    "json_draft_tokens": 0,
+    "lmhead_ms": 0.0,
+    "mean_emitted_per_round": 0.0,
+    "pinned_readback_bytes": 8192,
+    "plain_decode_steps": 0,
+    "plain_decode_tokens": 0,
+    "rollback_ms": 0.0,
+    "rounds": 0,
+    "shortlist_len": 32768,
+    "spec_slots": 64,
+    "split_spec_ticks": 0,
+    "stage_a_rounds": 0,
+    "suffix_draft_tokens": 0,
+    "total_emitted": 0,
+    "verify_ms": 0.0,
+    "vetoes": {
+      "batch_bounds": 0,
+      "kv_pages": 0,
+      "low_acceptance": 0,
+      "no_pool": 0,
+      "ring_coverage": 0,
+      "row_cap": 0,
+      "sampling": 0,
+      "seq_limit": 0
+    }
+  },
+  "concurrent_spec_draft_graph_hits": 0,
+  "concurrent_spec_graph_cache_max": 128,
+  "concurrent_spec_graph_captures": 0,
+  "concurrent_spec_graph_eager": 0,
+  "concurrent_spec_graph_evictions": 0,
+  "concurrent_spec_graph_hits": 0,
+  "concurrent_spec_graphs_enabled": true,
+  "cublaslt_fallbacks": 0,
+  "cublaslt_min_b": 16,
+  "cublaslt_projs": false,
+  "cuda_graphs_us": {
+    "b1": {
+      "greedy_top1": 2679.84,
+      "stochastic_top32": 2597.88
+    },
+    "b2": {
+      "greedy_top1": 3435.19,
+      "stochastic_top32": 3460.55
+    },
+    "b3": {
+      "greedy_top1": 4021.47,
+      "stochastic_top32": 4057.08
+    },
+    "b4": {
+      "greedy_top1": 4365.77,
+      "stochastic_top32": 4455.02
+    },
+    "b5": {
+      "greedy_top1": 4757.84,
+      "stochastic_top32": 4839.32
+    },
+    "b6": {
+      "greedy_top1": 5036.44,
+      "stochastic_top32": 5115.3
+    },
+    "b7": {
+      "greedy_top1": 5312.76,
+      "stochastic_top32": 5408.12
+    },
+    "b8": {
+      "greedy_top1": 5501.21,
+      "stochastic_top32": 5601.67
+    }
+  },
+  "decode_stall_count": 0,
+  "decode_stall_ms_total": 0.0,
+  "dflash2_attn_partial_v31_loaded": true,
+  "dflash2_components_us": {
+    "attn_reduce": {
+      "count": 5,
+      "per_launch_us": 2.19,
+      "total_us": 10.95
+    },
+    "attn_sliding": {
+      "count": 5,
+      "per_launch_us": 4.46,
+      "total_us": 22.3
+    },
+    "bf16_to_f32": {
+      "count": 1,
+      "per_launch_us": 1.97,
+      "total_us": 1.97
+    },
+    "conv_proj_grouped_conv": {
+      "count": 10,
+      "per_launch_us": 4.74,
+      "total_us": 47.4
+    },
+    "embed": {
+      "count": 1,
+      "per_launch_us": 2.09,
+      "total_us": 2.09
+    },
+    "gap_us": 30.9,
+    "graph_us": 491.5,
+    "hidden_proj": {
+      "count": 1,
+      "per_launch_us": 4.32,
+      "total_us": 4.32
+    },
+    "mlp_down": {
+      "count": 5,
+      "per_launch_us": 12.29,
+      "total_us": 61.45
+    },
+    "mlp_gate_up": {
+      "count": 5,
+      "per_launch_us": 19.2,
+      "total_us": 96.0
+    },
+    "o_proj": {
+      "count": 5,
+      "per_launch_us": 5.05,
+      "total_us": 25.25
+    },
+    "post_conv_rmsnorm": {
+      "count": 10,
+      "per_launch_us": 2.0,
+      "total_us": 20.0
+    },
+    "qk_norm_rope": {
+      "count": 5,
+      "per_launch_us": 3.31,
+      "total_us": 16.55
+    },
+    "qkv": {
+      "count": 5,
+      "per_launch_us": 4.67,
+      "total_us": 23.35
+    },
+    "rmsnorm": {
+      "count": 1,
+      "per_launch_us": 2.15,
+      "total_us": 2.15
+    },
+    "selector_walk": {
+      "count": 1,
+      "per_launch_us": 19.67,
+      "total_us": 19.67
+    },
+    "shortlist_lmhead": {
+      "count": 1,
+      "per_launch_us": 88.01,
+      "total_us": 88.01
+    },
+    "sum_us": 460.6,
+    "topk_reduce": {
+      "count": 1,
+      "per_launch_us": 19.14,
+      "total_us": 19.14
+    }
+  },
+  "dflash2_fc_fp8": true,
+  "dflash2_fp8": true,
+  "dflash2_full_rounds_total": 0,
+  "dflash2_graph_shortlist_us": 491.5,
+  "dflash2_graph_us": 710.26,
+  "dflash2_ingest_b8_us": 70.91,
+  "dflash2_ingest_fc_us": 24.9,
+  "dflash2_ingest_graph": true,
+  "dflash2_loaded": true,
+  "dflash2_nvfp4": false,
+  "dflash2_shortlist_rounds_total": 1,
+  "engram_on_network_fs": false,
+  "engram_ram_cache_bytes": 0,
+  "grammar_mask_steps_total": 0,
+  "grammar_mask_wait_us_total": 0,
+  "hardware": {
+    "arch": "sm_120a",
+    "kv_cache_dtype": "FP8E4M3",
+    "l2_mib": 128,
+    "max_persisting_l2_mib": 80.0,
+    "sm_count": 188,
+    "unified_memory": false,
+    "use_cuda_graphs": true,
+    "use_pdl": true,
+    "use_sm120": true
+  },
+  "interleaved_prefill_admissions": 0,
+  "kv_oom_truncations": 0,
+  "kv_pos": 1024,
+  "l2_cache_mib": 128.0,
+  "last_request": {
+    "avg_emit": 1.0,
+    "batch_hist": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1
+    ],
+    "decode_rounds": 1,
+    "dflash2_draft_tokens": 7,
+    "dflash2_full_rounds": 0,
+    "dflash2_rounds": 1,
+    "dflash2_shortlist_rounds": 1,
+    "dflash2_us": 701,
+    "engram_ms": 0.0,
+    "header_value": "rounds=1,emitted=1,avg_emit=1.00,verify_ms=5.7,engram_ms=0.0,mtp_ms=0.0,dflash2_ms=0.7,restore_ms=0.0,host_ms=0.0,json_drafts=0,ngram_drafts=0,suffix_drafts=0,skips=0,b_hist=0/0/0/0/0/0/0/1,pf_vision_ms=0.0,pf_restore_ms=0.0,pf_ms=77.1,pf_tok0_ms=0.0",
+    "host_ms": 0.0,
+    "json_draft_tokens": 0,
+    "mtp_ms": 0.0,
+    "mtp_skip_rounds": 0,
+    "ngram_draft_tokens": 0,
+    "prefill_breakdown": {
+      "prefill_ms": 77.09,
+      "restore_ms": 0.0,
+      "tok0_ms": 0.039,
+      "vision_ms": 0.0
+    },
+    "restore_ms": 0.0,
+    "suffix_draft_tokens": 0,
+    "total_emitted": 1,
+    "verify_ms": 5.73
+  },
+  "max_persisting_l2_mib": 80.0,
+  "max_seq_len": 1048576,
+  "mtp_single_graph_us": {
+    "mtp_enabled": false,
+    "supported": false
+  },
+  "paged_verify_splits": 1,
+  "qsa_multimodal_enabled": true,
+  "qsa_sparse_enabled": true,
+  "shared_prefix_pages_saved": 0,
+  "shared_prefix_pages_saved_peak": 0,
+  "shared_prefix_pages_saved_total": 0,
+  "single_stream_max_verify_b": 8,
+  "sm_count": 188,
+  "sm_grid": {
+    "full_lmhead_partials": 564,
+    "shortlist_v16_partials": 188,
+    "shortlist_v21_partials": 376,
+    "sm_count": 188,
+    "top8_shared_down_grid_x": 188
+  },
+  "spec_fallback_ticks": 0,
+  "static_prefix_entries": 0,
+  "static_prefix_hits": 0,
+  "suffix_k12_rounds": 0,
+  "thinking_budget_closures": 0,
+  "total_vram_mib": 97251.75,
+  "v15_kernels_loaded": {
+    "dflash2_suite": true,
+    "moe_expert_major_v15": true
+  },
+  "v16_kernels_loaded": {
+    "dflash2_fp8_gemv": true,
+    "moe_bf16_slot": true,
+    "shortlist_lmhead_b8": true
+  },
+  "v17_kernels_loaded": {
+    "dflash2_gemv_fp8_tc_b8": true,
+    "gdn_4way_conv_tc_b8": true,
+    "hc_down_k8192_b8": true,
+    "qkv_3way_tc_b8": true,
+    "tc_gemv_b8": true,
+    "top8_shared_down": true
+  },
+  "v17_tc": true,
+  "v17_tc_min_b": 5,
+  "v18_kernels_loaded": {
+    "dflash2_gemv_bf16_tc_b8": true,
+    "hc_down_splitk": true,
+    "hc_up_mix_tc_b8": true,
+    "lmhead_topk_tc_b8": true,
+    "router_shared_gu_tc_b8": true,
+    "shortlist_lmhead_topk_tc_b8": true,
+    "top8_shared_down": true
+  },
+  "v18_tc": true,
+  "v19": true,
+  "v19_gdn": false,
+  "v19_kernels_loaded": {
+    "dflash2_conv_rmsnorm": true,
+    "dflash2_gate_up_swiglu_nvfp4_tc_b8": true,
+    "dflash2_gemv_nvfp4_tc_b8": true,
+    "gdn_4way_conv_tc_b8": true,
+    "lmhead_topk_fast": true,
+    "moe_down_atomic": true
+  },
+  "v20": true,
+  "v20_attn_tc": true,
+  "v20_kernels_loaded": {
+    "full_attn_decode_fp8_tc_b8": true,
+    "top8_groups_shared_down": true
+  },
+  "v21": true,
+  "v21_dflash2": true,
+  "v21_hc_fused": true,
+  "v21_kernels_loaded": {
+    "dflash2_attn_sliding_bf16_tc_b8": true,
+    "dflash2_conv_proj_grouped_conv": true,
+    "hc_down_up_mix_tc_b8": true,
+    "shortlist_lmhead_topk_fast": true
+  },
+  "v25_kernels_loaded": 18,
+  "v25_kernels_missing": [],
+  "v25_kernels_total": 18,
+  "v26_kernels_loaded": 8,
+  "v26_kernels_total": 8,
+  "v27_fused_lmhead_enabled": true,
+  "v27_gdn_tc_enabled": true,
+  "v27_kernels_loaded": 3,
+  "v27_kernels_total": 3,
+  "v28_gdn_enabled": true,
+  "v28_kernels_loaded": 5,
+  "v28_kernels_total": 5,
+  "v28_shared_down_enabled": true,
+  "v28_w4a16_moe_enabled": true,
+  "v29_dflash2_dynlen_enabled": true,
+  "v29_hc_inject_wide_enabled": true,
+  "v29_hc_up_mix_wide_enabled": true,
+  "v29_kernels_loaded": 6,
+  "v29_kernels_missing": [],
+  "v29_kernels_total": 6,
+  "v29_lmhead_enabled": true,
+  "v29_shared_gate_enabled": true,
+  "v29_verify_enabled": true,
+  "v30_b16_enabled": false,
+  "v30_gdn_2warp_enabled": false,
+  "v30_kernels_loaded": 6,
+  "v30_kernels_missing": [],
+  "v30_kernels_total": 6,
+  "v30_lmhead_enabled": true,
+  "v30_moe_m16_enabled": true,
+  "v31_kernels_loaded": 8,
+  "v31_kernels_missing": [],
+  "v31_kernels_total": 8,
+  "v31_moe_m64_enabled": true,
+  "v31_moe_w4a16_enabled": true,
+  "w4a4_prefill_enabled": true,
+  "w4a4_prefill_min_b": 17
+}
+=== /debug/ecu ===
+{"active_spec_k":0,"active_v25_splits":0,"avail_mib":0,"clock_cap_transitions":0,"clock_control_active":false,"ecu_plan_ns_ema":0,"engram_pressure_trims":0,"gpu_power_mw":322385,"gpu_sm_clock_cap_mhz":0,"l2_persist_active":true,"l2_persist_releases":0,"l2_persist_restores":0,"plain_steps":0,"power_mode":"auto","pressure_state":"green","pressure_transitions":0,"sched_mode":"ecu-adaptive","spec_mode_switches":0,"spec_rounds":0,"split_spec_ticks":0,"temp_c":40,"workload_regime":"idle"}
+=== nvidia-smi ===
+Thu Dec 10 03:46:40 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 595.112.07             Driver Version: 595.112.07     CUDA Version: 13.2     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA RTX PRO 6000 Blac...    On  |   00000000:41:00.0 Off |                    0 |
+| N/A   44C    P0            346W /  600W |   50213MiB /  97887MiB |     98%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A          122956      C   ./target/release/perence-pro6000      50204MiB |
++-----------------------------------------------------------------------------------------+

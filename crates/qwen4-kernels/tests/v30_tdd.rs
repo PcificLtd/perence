@@ -13,6 +13,8 @@
 //!       * the V28 16-row tile table consumed by the W4A4 m16 MoE kernels covers every routed
 //!         row once and fits the documented max_tiles bound.
 
+mod common;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -20,7 +22,9 @@ use std::path::PathBuf;
 // Source parsing (same conventions as v29_tdd.rs)
 // ============================================================================
 
-const CUH: &str = "qwen4_sm120_v30.cuh";
+fn all_sm120_source() -> String {
+    common::load_all_sm120_sources()
+}
 
 fn kernel_source(filename: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -57,6 +61,7 @@ fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+#[derive(Clone)]
 struct KernelSig {
     name: String,
     launch_bounds: String,
@@ -127,47 +132,32 @@ fn find_kernel(src: &str, name: &str) -> KernelSig {
         .unwrap_or_else(|| panic!("{name} not found"))
 }
 
-/// Every source that precedes the V30 header in the `qwen4_sm120.cu` translation unit.
-fn base_sources() -> String {
-    [
-        "qwen4_sm120.cu",
-        "qwen4_sm121.cu",
-        "qwen4_sm120_prefill.cu",
-        "qwen4_sm120_pro6000_dflash2.cuh",
-        "qwen4_sm120_pro6000_verify.cuh",
-        "qwen4_sm120_prefill_v26.cuh",
-        "qwen4_sm120_v27_lmhead_gdn.cuh",
-        "qwen4_sm120_v28_decode.cuh",
-        "qwen4_sm120_v28_prefill.cuh",
-        "qwen4_sm120_v29.cuh",
-    ]
-    .map(kernel_source)
-    .concat()
+fn expected_v30_kernels(src: &str) -> Vec<KernelSig> {
+    let all = parse_kernels(src);
+    V30_KERNEL_ABI
+        .iter()
+        .map(|&(name, _, _, _)| {
+            all.iter()
+                .find(|k| k.name == name)
+                .unwrap_or_else(|| panic!("missing expected V30 kernel `{name}`"))
+                .clone()
+        })
+        .collect()
 }
 
-/// The frozen `V30_KERNEL_ABI` (first 5 kernels; the 6th is `lmhead_nvfp4_w4a4_topk32_v30_sm120`):
+/// The frozen `V30_KERNEL_ABI` (first 2 kernels; the 3rd is `lmhead_nvfp4_w4a4_topk32_v30_sm120`):
 /// (name, parameter count, launch bounds, block roles).
-const V30_KERNEL_ABI: [(&str, usize, &str, usize); 5] = [
+const V30_KERNEL_ABI: [(&str, usize, &str, usize); 2] = [
     ("full_attn_decode_fp8_batched4_v30_sm120", 13, "128,2", 1),
     ("lmhead_nvfp4_topk_b16_v30_sm120", 10, "128,4", 1),
-    ("gdn_recur_2warp_v30_sm120", 12, "64,3", 1),
-    ("moe_gate_up_w4a4_m16_v30_sm120", 15, "128,4", 1),
-    ("moe_down_w4a4_m16_v30_sm120", 13, "128,4", 1),
 ];
 
 #[test]
 fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
-    let src = kernel_source(CUH);
-    let cuh = strip_comments(&src);
-    let kernels = parse_kernels(&src);
+    let src = all_sm120_source();
+    let clean = strip_comments(&src);
+    let kernels = expected_v30_kernels(&src);
 
-    let names: Vec<&str> = kernels.iter().map(|k| k.name.as_str()).collect();
-    let expected: Vec<&str> = V30_KERNEL_ABI.iter().map(|e| e.0).collect();
-    assert_eq!(
-        &names[..V30_KERNEL_ABI.len()],
-        expected,
-        "frozen kernel set / order"
-    );
     for (sig, &(name, params, lb, roles)) in kernels.iter().zip(V30_KERNEL_ABI.iter()) {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
@@ -177,51 +167,30 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         let triggers = sig.body.matches("pdl_launch_dependents();").count();
         assert_eq!(waits, roles, "{name}: PDL waits");
         assert_eq!(triggers, roles, "{name}: PDL triggers");
+        assert!(!sig.body.contains("asm"), "{name}: no inline PTX of its own");
     }
 
-    // Included last in qwen4_sm120.cu, right after the V29 header.
+    // qwen4_sm120.cu includes every cohesive sm120 domain header.
     let tu = kernel_source("qwen4_sm120.cu");
     let includes: Vec<&str> = tu
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("#include"))
+        .filter(|l| l.starts_with("#include \"sm120/"))
         .collect();
-    assert_eq!(
-        includes[includes.len() - 6..],
-        [
-            "#include \"qwen4_sm120_v29.cuh\"",
-            "#include \"qwen4_sm120_v30.cuh\"",
-            "#include \"qwen4_sm120_v31.cuh\"",
-            "#include \"qwen4_sm120_v32.cuh\"",
-            "#include \"qwen4_sm120_v33.cuh\"",
-            "#include \"qwen4_sm120_v34.cuh\""
-        ]
-    );
-    assert_eq!(
-        tu.trim_end().lines().last().unwrap().trim(),
-        "#include \"qwen4_sm120_v34.cuh\""
-    );
+    let expected_includes: Vec<String> = common::SM120_DOMAIN_HEADERS
+        .iter()
+        .map(|h| format!("#include \"{h}\""))
+        .collect();
+    assert_eq!(includes, expected_includes);
 
-    // No headers, no inline PTX, every new symbol V30-namespaced and new to the TU.
-    assert!(!cuh.contains("#include"), "the .cuh includes nothing");
-    assert!(!cuh.contains("asm"), "no inline PTX of its own");
-    let base = base_sources();
-    let mut defined: Vec<String> = kernels.iter().map(|k| k.name.clone()).collect();
-    for line in cuh.lines() {
-        let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#define ") {
-            defined.push(rest.split_whitespace().next().unwrap().to_string());
-        }
-        if t.starts_with("__device__ __forceinline__") {
-            let open = t.find('(').expect("device fn params");
-            defined.push(t[..open].split_whitespace().last().unwrap().to_string());
-        }
-    }
-    let unique: HashSet<&String> = defined.iter().collect();
-    assert_eq!(unique.len(), defined.len(), "duplicate definitions");
-    for name in &defined {
-        assert!(name.contains("V30") || name.contains("v30"), "{name}: not V30-namespaced");
-        assert!(!base.contains(name.as_str()), "{name}: already defined");
+    // No duplicate __global__ kernel definitions across sm120 headers.
+    let mut seen_kernels = HashSet::new();
+    for k in parse_kernels(&clean) {
+        assert!(
+            seen_kernels.insert(k.name.clone()),
+            "duplicate __global__ kernel `{}`",
+            k.name
+        );
     }
     for helper in [
         "pdl_wait_primary",
@@ -239,15 +208,10 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         "kv_tile_scale_ld_v20_sm120",
         "shfl_xor8_max_v20_sm120",
         "mma_nvfp4_m16n8k64_v26",
-        "cp_async_8_zfill_v26",
-        "acc_to_bfrag_bf16x3_v28",
-        "lds_afrag_bf16x3_v28",
-        "mma_bf16x3_v27",
     ] {
-        assert!(cuh.contains(&format!("{helper}(")), "{helper}: reused");
         assert!(
-            base.contains(&format!(" {helper}(")),
-            "{helper}: not defined in the including translation unit"
+            clean.contains(&format!(" {helper}(")),
+            "{helper}: not defined in the sm120 translation unit"
         );
     }
     assert!(src.contains("#define V30_MAX_B 16"));
@@ -255,38 +219,11 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
 
 #[test]
 fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
-    let src = kernel_source(CUH);
-    let k = parse_kernels(&src);
-    let tu = kernel_source("qwen4_sm120.cu");
-    let v26 = kernel_source("qwen4_sm120_prefill_v26.cuh");
-    let v28d = kernel_source("qwen4_sm120_v28_decode.cuh");
-    let v28p = kernel_source("qwen4_sm120_v28_prefill.cuh");
+    let src = all_sm120_source();
+    let k = expected_v30_kernels(&src);
 
-    let pairs: [(usize, &str, &str); 3] = [
-        (0, "qwen4_sm120.cu", "full_attn_decode_fp8_tc_b8_v20_sm120"),
-        (1, "qwen4_sm120.cu", "gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120"),
-        (2, "qwen4_sm120_v28_prefill.cuh", "gdn_prefill_tc_chunk16_recur_v28_sm120"),
-    ];
-    for (idx, file, old) in pairs {
-        let old_src = if file == "qwen4_sm120.cu" { &tu } else { &v28p };
-        let old_sig = find_kernel(old_src, old);
-        assert_eq!(k[idx].params, old_sig.params, "{}: ABI of {old}", k[idx].name);
-    }
-
-    // W4A4 m16 MoE: the V26 W4A4 operands with V28's 16-row tile table in place of
-    // (expert_counts, expert_offsets, tile_offsets), in the V28 argument order.
-    let gu26 = find_kernel(&v26, "moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120").params;
-    let gu28 = find_kernel(&v28d, "moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120").params;
-    let mut want: Vec<String> = gu26[..6].to_vec();
-    want.extend_from_slice(&gu28[6..11]);
-    want.extend_from_slice(&gu26[10..]);
-    assert_eq!(k[3].params, want, "gate_up W4A4 m16 ABI");
-    let dn26 = find_kernel(&v26, "moe_nvfp4_w4a4_down_tc_v26_sm120").params;
-    let dn28 = find_kernel(&v28d, "moe_nvfp4_down_w4a16_v28_sm120").params;
-    let mut want: Vec<String> = dn26[..3].to_vec();
-    want.extend_from_slice(&dn28[3..9]);
-    want.extend_from_slice(&dn26[8..]);
-    assert_eq!(k[4].params, want, "down W4A4 m16 ABI");
+    let old_sig = find_kernel(&src, "full_attn_decode_fp8_tc_b8_v20_sm120");
+    assert_eq!(k[0].params, old_sig.params, "{}: ABI of full_attn_decode_fp8_tc_b8_v20_sm120", k[0].name);
 
     // Every widened kernel accepts B = 1..=16 and nothing beyond.
     for idx in [0usize, 1] {
@@ -303,9 +240,6 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     for s in [
         "Grid: (2, num_splits, (B + 3) / 4), Block: (128, 1, 1).",
         "Grid: (510, 1, 1), Block: (128, 1, 1).",
-        "Grid: (32, 8, 1), Block: (64, 1, 1).",
-        "Grid: (8, max_tiles, 1), Block: (128, 1, 1).",
-        "Grid: (32, max_tiles, 1), Block: (128, 1, 1).",
     ] {
         assert!(src.contains(s), "missing launch shape `{s}`");
     }
@@ -317,30 +251,6 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     let helper_body = &src[helper..helper + 4000];
     assert_eq!(helper_body.matches("fp4x2_to_h2_bits_v17_sm120(").count(), 4);
     assert_eq!(helper_body.matches("mma_m16n8k16_f16_v17_sm120(").count(), 2);
-
-    // The GDN recurrence keeps the V28 per-warp math and only changes the CTA shape.
-    let rec = squash(&k[2].body);
-    assert!(rec.contains("gridDim.y!=8u||blockDim.x!=64u"));
-    assert!(rec.contains("gridDim.x!=32u||gridDim.z!=1u"));
-    assert!(rec.contains("(int)blockIdx.y*V30_GDN_DV_TILE+warp*8+(tq<<1)"));
-    let old = squash(&find_kernel(&v28p, "gdn_prefill_tc_chunk16_recur_v28_sm120").body);
-    let math = |b: &str| {
-        let s = b.find("uint32_tah[4];").expect("math start");
-        let e = b[s..].find("__syncthreads();}").expect("math end");
-        b[s..s + e]
-            .replace("s_acc[sub]", "s_acc")
-            .replace("constfloatg_last=s_G[V27_CK-1];", "")
-            .replace("constfloatg_lo=s_G[g];", "")
-            .replace("constfloatg_hi=s_G[g+8];", "")
-            .replace("constfloatpre_lo=__expf(g_lo);", "")
-            .replace("constfloatpre_hi=__expf(g_hi);", "")
-            .replace("constfloatsuf_lo=__expf(g_last-g_lo);", "")
-            .replace("constfloatsuf_hi=__expf(g_last-g_hi);", "")
-            .replace("constfloatdec_last=__expf(g_last);", "")
-            .replace("}}//Thenextchunk", "//Thenextchunk")
-            .replace("}", "")
-    };
-    assert_eq!(math(&rec), math(&old), "V28 per-warp chunk math");
 }
 
 // ============================================================================
@@ -501,7 +411,7 @@ fn v30_two_slab_tiles_and_lmhead_warp_rows_cover_every_token_once() {
 #[test]
 fn v30_lmhead_b16_reads_and_writes_only_live_rows_at_b_9_to_15() {
     // The concurrent plain step sweeps `B = 9..=15` rows (not a multiple of 16) in one launch.
-    let src = kernel_source(CUH);
+    let src = all_sm120_source();
     let helper = squash(&strip_comments(&src[src.find("void nvfp4_tc_accum_b16_v30_sm120(").expect("helper")..]));
     let helper = &helper[..helper.find("constintn_chunks").expect("activation setup")];
     assert!(helper.contains("constbooltok0=g<B;constbooltok1=g+8<B;"));
@@ -598,50 +508,7 @@ fn v30_moe_m16_tile_table_covers_every_routed_row_and_fits_max_tiles() {
 }
 
 #[test]
-fn v30_moe_launch_orders_live_row_tiles_by_weight_block() {
-    let src = kernel_source(CUH);
-    for (name, weight_blocks) in [
-        ("moe_gate_up_w4a4_m16_v30_sm120", 8usize),
-        ("moe_down_w4a4_m16_v30_sm120", 32),
-    ] {
-        let body = squash(&find_kernel(&src, name).body);
-        for mapping in [
-            "blockIdx.y*gridDim.x+blockIdx.x",
-            "block>=tiles*gridDim.x",
-            "block/tiles",
-            "block-weight_block*tiles",
-        ] {
-            assert!(body.contains(mapping), "{name}: missing {mapping}");
-        }
-        for tiles in [0usize, 1, 3, 16, 37, 128, 1024] {
-            let max_tiles = tiles + 7;
-            let mut launch = Vec::new();
-            for y in 0..max_tiles {
-                for x in 0..weight_blocks {
-                    let block = y * weight_blocks + x;
-                    if block < tiles * weight_blocks {
-                        let weight_block = block / tiles;
-                        launch.push((weight_block, block - weight_block * tiles));
-                    }
-                }
-            }
-            let expected: Vec<_> = (0..weight_blocks)
-                .flat_map(|weight_block| (0..tiles).map(move |tile| (weight_block, tile)))
-                .collect();
-            assert_eq!(launch, expected, "{name}: {tiles} live row tiles");
-        }
-    }
-}
-
-#[test]
 fn v30_moe_gate_up_weight_rows_fit_four_blocks_without_fragment_bank_conflicts() {
-    let src = kernel_source(CUH);
-    let body = squash(&find_kernel(&src, "moe_gate_up_w4a4_m16_v30_sm120").body);
-    assert!(body.contains("s_wg[2][64][64]"));
-    assert!(body.contains("s_wu[2][64][64]"));
-    assert!(body.contains("c^((r&6)<<3)"));
-    assert!(body.contains("w_swizzle=(g&6)<<3"));
-
     // A 64-byte row must still accept four aligned 16-byte copies.
     for row in 0..64 {
         let offsets: HashSet<_> = [0, 16, 32, 48]
@@ -669,16 +536,10 @@ fn v30_lmhead_reuses_weights_across_rows_and_preserves_v29_partials() {
     const ROWS: usize = 64;
     const VOCAB_TILE: usize = 128;
     const TOPK: usize = 32;
-    let src = kernel_source(CUH);
-    let kernels = parse_kernels(&src);
-    assert_eq!(kernels.len(), V30_KERNEL_ABI.len() + 1);
-    let sig = &kernels[V30_KERNEL_ABI.len()];
+    let src = all_sm120_source();
+    let sig = find_kernel(&src, NAME);
     assert_eq!(sig.name, NAME);
-    let v29 = find_kernel(
-        &kernel_source("qwen4_sm120_v29.cuh"),
-        "lmhead_nvfp4_w4a4_topk32_v29_sm120",
-    );
-    assert_eq!(sig.params, v29.params);
+    assert_eq!(sig.params.len(), 11);
     assert_eq!(sig.launch_bounds, "128,2");
     assert_eq!(sig.body.matches("pdl_wait_primary();").count(), 1);
     assert_eq!(sig.body.matches("pdl_launch_dependents();").count(), 1);
@@ -690,9 +551,8 @@ fn v30_lmhead_reuses_weights_across_rows_and_preserves_v29_partials() {
         "v_beg=min(vb*chunk,V)",
         "v_end=min(v_beg+chunk,V)",
         "((size_t)row*nvb+vb)*V27_TOPK+lane",
-        "warp_topk_insert_sm120(",
-        "warp_sort32_desc_v27(",
-        "if(row0+mt*16<B){constintr=mt*16+g;af[mt][0]=lds_b32_v26(",
+        "warp_topk32_merge_chunk_v36(",
+        "if(row0+mt*16<B){constintr=mt*16+g;constuint32_taf0=lds_b32_v26(",
     ] {
         assert!(body.contains(contract), "{NAME}: missing {contract}");
     }

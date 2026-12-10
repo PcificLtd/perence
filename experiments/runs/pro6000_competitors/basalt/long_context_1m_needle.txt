@@ -1,0 +1,13 @@
+=== Long-Context Ladder (basalt-pro6000-needle): [262144, 524288, 1000000] ===
+Calibrated tokens/line = 46.02
+
+--- Testing target=262144 tokens (prompt_chars=563,803) ---
+  OK target=262144 actual_ptok=256,231 cached=0 TTFT=7.35s prefill=34869 tok/s dec=369.8 tok/s (TPOT=2.73ms) needle=PASS peak_vram=29101.0MiB pwr=471.86/538.99W sm=2382.71MHz temp=52.0C
+
+--- Testing target=524288 tokens (prompt_chars=1,127,806) ---
+  OK target=524288 actual_ptok=512,596 cached=0 TTFT=16.54s prefill=30991 tok/s dec=332.8 tok/s (TPOT=3.03ms) needle=PASS peak_vram=35037.0MiB pwr=523.4/546.68W sm=2393.19MHz temp=59.0C
+
+--- Testing target=1000000 tokens (prompt_chars=2,172,996) ---
+  OK target=1000000 actual_ptok=999,534 cached=0 TTFT=40.01s prefill=24982 tok/s dec=335.5 tok/s (TPOT=3.00ms) needle=PASS peak_vram=46475.0MiB pwr=536.67/555.24W sm=2381.72MHz temp=67.0C
+
+Saved /workspace/results/basalt/long_context_1m_needle.json (max_working_prompt_tokens=999534)

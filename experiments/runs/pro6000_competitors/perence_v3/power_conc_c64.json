@@ -1,0 +1,53 @@
+{
+  "16": {
+    "agg_tps_median": 1367.38,
+    "agg_tps_values": [
+      1344.84,
+      1389.92
+    ],
+    "per_req_tps": 85.46,
+    "ttft_p50_ms": 120.4,
+    "ttft_p95_ms": 125.8,
+    "itl_p50_ms": 0.05,
+    "itl_p95_ms": 23.9,
+    "avg_power_w": 279.12,
+    "peak_power_w": 394.58,
+    "tok_per_w": 4.899,
+    "avg_sm_mhz": 2420.8,
+    "errors": 0
+  },
+  "32": {
+    "agg_tps_median": 1966.79,
+    "agg_tps_values": [
+      2060.24,
+      1873.35
+    ],
+    "per_req_tps": 61.46,
+    "ttft_p50_ms": 195.5,
+    "ttft_p95_ms": 221.6,
+    "itl_p50_ms": 0.04,
+    "itl_p95_ms": 31.32,
+    "avg_power_w": 273.28,
+    "peak_power_w": 294.42,
+    "tok_per_w": 7.197,
+    "avg_sm_mhz": 2420.1,
+    "errors": 0
+  },
+  "64": {
+    "agg_tps_median": 2853.52,
+    "agg_tps_values": [
+      2844.71,
+      2862.32
+    ],
+    "per_req_tps": 44.59,
+    "ttft_p50_ms": 424.2,
+    "ttft_p95_ms": 452.9,
+    "itl_p50_ms": 0.04,
+    "itl_p95_ms": 42.11,
+    "avg_power_w": 286.37,
+    "peak_power_w": 342.24,
+    "tok_per_w": 9.964,
+    "avg_sm_mhz": 2416.8,
+    "errors": 0
+  }
+}

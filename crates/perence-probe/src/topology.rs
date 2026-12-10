@@ -74,6 +74,22 @@ pub fn lookup_chip_spec(chip_name: &str) -> ChipSpec {
             peak_bandwidth_gbps: 2039.0,
         };
     }
+    if lower.contains("pro 6000") || (lower.contains("6000") && lower.contains("blackwell")) {
+        let peak_bandwidth_gbps = if lower.contains("server") {
+            1597.6
+        } else {
+            1792.0
+        };
+        return ChipSpec {
+            vendor: "NVIDIA".into(),
+            gpu_arch: "Blackwell sm_120".into(),
+            sm_count: 188,
+            l2_cache_bytes: 128 * MIB,
+            memory_type: "GDDR7 ECC".into(),
+            unified_memory: false,
+            peak_bandwidth_gbps,
+        };
+    }
     if lower.contains("5090") {
         return ChipSpec {
             vendor: "NVIDIA".into(),
@@ -392,4 +408,25 @@ fn detect_macos_gpu_cores() -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chip_spec_detects_rtx_pro_6000_blackwell_server_and_workstation() {
+        let srv = lookup_chip_spec("NVIDIA RTX PRO 6000 Blackwell Server Edition");
+        assert_eq!(srv.gpu_arch, "Blackwell sm_120");
+        assert_eq!(srv.sm_count, 188);
+        assert_eq!(srv.l2_cache_bytes, 128 * MIB);
+        assert_eq!(srv.memory_type, "GDDR7 ECC");
+        assert!(!srv.unified_memory);
+        assert!((srv.peak_bandwidth_gbps - 1597.6).abs() < 1e-6);
+
+        let ws = lookup_chip_spec("NVIDIA RTX PRO 6000 Blackwell Workstation Edition");
+        assert_eq!(ws.sm_count, 188);
+        assert_eq!(ws.l2_cache_bytes, 128 * MIB);
+        assert!((ws.peak_bandwidth_gbps - 1792.0).abs() < 1e-6);
+    }
 }

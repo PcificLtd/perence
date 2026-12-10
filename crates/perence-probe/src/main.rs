@@ -93,6 +93,10 @@ fn main() -> Result<()> {
             decode_tok_per_s: 0.0,
             prefill_tokens_in_flight: 0,
             active_kernel: String::new(),
+            cuda_graph_hits: 0,
+            cuda_graph_breaks: 0,
+            cuda_graph_recaptures: 0,
+            cuda_graph_break_reason: String::new(),
         };
         writer.write(&sample)?;
         println!("wrote 4 KiB demo SHM frame to {}", path.display());

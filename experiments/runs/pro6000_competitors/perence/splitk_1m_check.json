@@ -1,0 +1,37 @@
+{
+  "label": "splitk_1m_check",
+  "model": "Qwen4-35B-A3B-NVFP4",
+  "toks_per_line": 46.016,
+  "levels": {
+    "1000000": {
+      "status": "ok",
+      "needle_expected": "PRO6000-BLACKWELL-1000000-SIGMA9",
+      "needle_pass": true,
+      "prompt_tokens": 999534,
+      "cached_tokens": 0,
+      "completion_tokens": 128,
+      "ttft_s": 62.742,
+      "wall_s": 63.862,
+      "prefill_tps": 15930.9,
+      "decode_tps": 114.25,
+      "tpot_ms": 8.82,
+      "output_preview": "The exact warehouse shipment manifest ID logged at bay 42B is **PRO6000-BLACKWELL-1000000-SIGMA9**.\n\nSparse attention scales to 1M tokens by reducing computational complexity from O(n\u00b2) to O(n\u00b7k), where k is the number of attended positions per query. Instead of computing attention over all tokens, ",
+      "telemetry": {
+        "samples_count": 59,
+        "peak_vram_mib": 70081.0,
+        "avg_power_w": 336.18,
+        "peak_power_w": 396.82,
+        "avg_sm_mhz": 2415.36,
+        "peak_sm_mhz": 2422.0,
+        "avg_mem_mhz": 12481.0,
+        "peak_gpu_temp_c": 53.0,
+        "peak_mem_temp_c": null,
+        "avg_sm_util_pct": 99.12,
+        "avg_mem_util_pct": 34.69,
+        "peak_pid_rss_gib": 1.8,
+        "peak_cg_cur_gib": 132.56
+      }
+    }
+  },
+  "max_working_prompt_tokens": 999534
+}

@@ -1,0 +1,36 @@
+=== Stage 3 H2H Suite: perence-pro6000 (http://127.0.0.1:18600, model=Qwen4-35B-A3B-NVFP4) ===
+--- [1/9] TTFT Ladder (128, 1024, 4096, 16384 tok x 3 reps) ---
+  TTFT ~  128 tok (actual [308, 308, 308]): median=   35.9 ms [34.95..63.93]
+  TTFT ~ 1024 tok (actual [2386, 2386, 2386]): median=   73.8 ms [70.22..82.16]
+  TTFT ~ 4096 tok (actual [9646, 9646, 9646]): median=  244.0 ms [243.26..244.21]
+  TTFT ~16384 tok (actual [39878, 39878, 39878]): median= 1013.0 ms [1012.85..1104.53]
+--- [2/9] Single-Stream Decode (256 tok x 3 reps) ---
+  Single (t02): dec=499.6 tok/s [411.79..500.73] | e2e=484.6 | ITL p50=0.0ms p95=6.0ms
+  Single (t00): dec=452.0 tok/s [402.11..518.27] | e2e=439.6 | ITL p50=0.0ms p95=5.8ms
+--- [3/9] Concurrency Ladder C=1, 4, 8, 16, 32 (128 tok x 3 reps) ---
+  C= 1: agg= 438.6 tok/s [391.59..458.65] (438.6/req) | TTFT p50/p95=17/17ms | ITL p50/p95=0.0/5.9ms | {'temp_c': 44.0, 'sm_mhz': 2415.0, 'power_w': 283.21}
+  C= 4: agg= 794.0 tok/s [785.69..794.74] (198.5/req) | TTFT p50/p95=38/38ms | ITL p50/p95=4.8/5.0ms | {'temp_c': 44.0, 'sm_mhz': 2415.0, 'power_w': 291.42}
+  C= 8: agg=1213.9 tok/s [1163.93..1215.8] (151.7/req) | TTFT p50/p95=49/51ms | ITL p50/p95=6.2/6.7ms | {'temp_c': 46.0, 'sm_mhz': 2407.0, 'power_w': 325.37}
+  C=16: agg=1674.1 tok/s [1671.9..1784.21] (104.6/req) | TTFT p50/p95=75/79ms | ITL p50/p95=0.0/19.6ms | {'temp_c': 44.0, 'sm_mhz': 2422.0, 'power_w': 289.54}
+  C=32: agg=2510.3 tok/s [2358.41..2614.32] ( 78.5/req) | TTFT p50/p95=110/119ms | ITL p50/p95=0.0/26.2ms | {'temp_c': 42.0, 'sm_mhz': 2310.0, 'power_w': 212.68}
+--- [4/9] Mixed (Short + 4K Prefill) & Bursty Traffic (x 3 reps) ---
+  Mixed short+4K: ITL p50=2.7 p95=9.5 max=25.4ms | long TTFT=267ms
+  Bursty 16-req: agg=754.2 tok/s | TTFT p95=994ms | ITL p95=21.4ms
+--- [5/9] Long Multi-Turn Chat (4 turns x 3 reps) ---
+  Turn 1: TTFT= 108.4ms [107.51..109.14] | dec=517.2 tok/s | cached=0
+  Turn 2: TTFT=  33.4ms [30.6..76.85] | dec=578.0 tok/s | cached=4109
+  Turn 3: TTFT=  72.5ms [72.27..73.14] | dec=630.5 tok/s | cached=4230
+  Turn 4: TTFT=  72.0ms [70.61..73.47] | dec=482.5 tok/s | cached=4309
+--- [6/9] Strict JSON Schema & Tool Calls (C=1, C=8 x 3 reps) ---
+  Strict JSON C=1: median=423.4 tok/s [420.47..470.76] valid=3/3
+  Strict JSON C=8: median=879.6 tok/s [877.28..1059.07] valid=24/24
+  Tool Calls  C=1: median=481.8 tok/s [433.8..533.26] valid=3/3
+  Tool Calls  C=8: median=973.6 tok/s [971.39..1113.24] valid=24/24
+--- [7/9] Cancellations (Mid-Prefill 8K & Mid-Decode x 3 reps) ---
+  Cancel recovery TTFT: post-8K-prefill=222.7ms | post-decode=18.2ms
+--- [8/9] WebSocket /v1/realtime Probe (x 3 reps) ---
+  WS /v1/realtime: supported=True status=HTTP/1.1 101 Switching Protocols hs=0.26ms
+--- [9/9] Sustained Soak (180s, C=4 continuous) ---
+  Soak (180s): win_tps=[687.8, 680.4, 707.5] reqs=1377 errs=0 | TTFT p50/p95=20.2/136.4ms | ITL p50/p95=4.8/6.4ms | {'temp_c': 49.0, 'sm_mhz': 2422.0, 'power_w': 304.13}
+Saved /workspace/results/perence_v4/stage3_h2h.json
+PERENCE_METRICS_JSON:{"c1_tps": 438.57, "c4_tps": 794.03, "c8_tps": 1213.86, "c16_tps": 1674.13, "c32_tps": 2510.26, "ttft_16k_ms": 1012.99, "ttft_4k_ms": 244.03, "single_t0_tps": 439.65, "mixed_short_max_itl_ms": 25.43, "soak_tps": 687.8}

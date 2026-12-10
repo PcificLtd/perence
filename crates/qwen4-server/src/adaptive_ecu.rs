@@ -635,8 +635,30 @@ impl BlackwellCostModel {
         kv_bytes_per_token: usize,
     ) -> f64 {
         let moe_bytes = self.moe_weight_bytes(b_rows);
+        // Wide-SM discrete Server Blackwell (RTX PRO 6000: 188 SMs, 128 MiB L2): calibrated to
+        // measured silicon (`B=4` 4.9ms, `B=8` 6.5ms, `B=16..256` W4A4 TC compute scaling).
+        if !self.unified_memory && self.sm_count >= 180 {
+            let eff = if b_rows <= 32 { 0.88 } else { 0.90 };
+            let dense_floor_ms = if b_rows == 0 {
+                0.0
+            } else if b_rows <= 8 {
+                2.6
+            } else {
+                2.8
+            };
+            let moe_ms = (moe_bytes / (self.sustained_bw_gbps * eff * 1e9)) * 1000.0;
+            let compute_ms = if b_rows > 32 {
+                ((b_rows - 32) as f64) * self.prefill_ms_per_tok * 0.40
+            } else {
+                0.0
+            };
+            let kv_ms =
+                ((sum_kv_tokens * kv_bytes_per_token) as f64 / (self.sustained_bw_gbps * 1e9))
+                    * 1000.0;
+            return dense_floor_ms + moe_ms + compute_ms + kv_ms;
+        }
         // Direct union path reaches ~47% effective bus efficiency on GB10 UMA (grouped ~100%).
-        // Discrete Blackwell GPUs (`RTX 5090`, `RTX PRO 6000`) hit ~85% on L2-pinned B<=8 decode,
+        // Discrete Blackwell GPUs (`RTX 5090`) hit ~85% on L2-pinned B<=8 decode,
         // ~50% on sparse-padded M16 TMA MoE at B=9..=32, and ~90% on dense B>32 TMA MoE.
         let eff = if self.unified_memory {
             if b_rows <= self.moe_direct_b_cliff {
@@ -2348,5 +2370,19 @@ mod tests {
         // and still prefers NVML GPU temp when present.
         assert_eq!(select_gpu_clock_temp_c(true, None, 86), 86);
         assert_eq!(select_gpu_clock_temp_c(true, Some(74), 86), 74);
+    }
+
+    #[test]
+    fn pro6000_cost_model_unlocks_c4_c8_c16_c32_c64_spec_without_cold_prior_veto() {
+        let pro6000_prof = HardwareProfile::rtx_pro_6000();
+        let pro6000 = BlackwellCostModel::from_profile_with_bw(&pro6000_prof, 8, Some(1597.0));
+        let cold = OnlineStepTimers::default();
+        for (c, k) in [(4, 4), (8, 4), (16, 4), (32, 4), (64, 4)] {
+            let prior = cold.online_breakeven_emit(c, k, &pro6000);
+            assert!(
+                prior <= 2.60,
+                "PRO 6000 cold prior for C={c} K={k} must allow spec (<=2.60), got {prior}"
+            );
+        }
     }
 }

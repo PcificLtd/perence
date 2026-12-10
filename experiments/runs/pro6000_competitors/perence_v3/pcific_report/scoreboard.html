@@ -1,0 +1,38 @@
+<!doctype html><html><head><meta charset="utf-8"><title>PCIFIC Benchmark Scoreboard</title></head><body>
+<h1>PCIFIC Benchmark Page-1 Fixed-Row Scoreboard</h1>
+<p><strong>VERDICT BANNER:</strong> NOT COMPARABLE: perence-pro6000: NOT COMPARABLE (Xid status UNVERIFIED (kernel log restricted))</p>
+<p><strong>COMPARABILITY WARNING:</strong> perence-pro6000: NOT COMPARABLE (Xid status UNVERIFIED (kernel log restricted))</p>
+<p>Coverage: applicable=13, passed=11, failed=2, N/A=4, INVALID=0 | Holm-Bonferroni primary family: tested=0/8</p>
+<table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Row ID</th><th>Metric</th><th>perence-pro6000 (default-neutral)</th><th>Verdict / Class</th></tr></thead><tbody>
+<tr><td><code>H1_warm_8k_ttft_p50</code></td><td>H1 Warm 8K Prefix TTFT p50 (ms)</td><td>1023.81 (n=20, ok=11)</td><td>primary</td></tr>
+<tr><td><code>H1_cold_8k_ttft_p50</code></td><td>H1 Cold 8K Prefix TTFT p50 (ms)</td><td>1097.19 (n=20, ok=16)</td><td>primary</td></tr>
+<tr><td><code>H2_cold_boot_ready_ms</code></td><td>H2 Cold Boot Ready (ms)</td><td>N/A (attach mode: no --boot-cmd)</td><td>primary</td></tr>
+<tr><td><code>H3_c8_aggregate_goodput_tok_s</code></td><td>H3 C=8 Wave Aggregate Goodput (tok/s, higher=better)</td><td>684.2 tok/s (waves=3)</td><td>primary</td></tr>
+<tr><td><code>H3_c16_aggregate_goodput_tok_s</code></td><td>H3 C=16 Wave Aggregate Goodput (tok/s, higher=better)</td><td>915.6 tok/s (waves=3)</td><td>primary</td></tr>
+<tr><td><code>H4_c1_1k_prose_tpot_p50</code></td><td>H4 C=1 1K Prose TPOT p50 (ms)</td><td>1.97 (n=20, ok=20)</td><td>primary</td></tr>
+<tr><td><code>H4_c1_1k_json_tpot_p50</code></td><td>H4 C=1 1K Strict JSON TPOT p50 (ms)</td><td>1.47 (n=20, ok=20)</td><td>primary</td></tr>
+<tr><td><code>B2_standard_slo_goodput_req_s</code></td><td>B2 Standard SLO Wave Goodput (req/s, higher=better)</td><td>0.99 req/s (waves=3)</td><td>primary</td></tr>
+<tr><td><code>N128K</code></td><td>N128K Dedicated 116K Clean-Prose Needle</td><td>PASS (3/3)</td><td>exploratory</td></tr>
+<tr><td><code>B1_power_cost</code></td><td>B1 Power &amp; Cost (J/tok &amp; $/1M tok)</td><td>0.57 J/tok total (0.50 above-idle), $0.189/1M tok [GpuNvmlOnly]</td><td>exploratory</td></tr>
+<tr><td><code>B3_cancel</code></td><td>B3 Concurrent Cancel Peer TTFT (ms)</td><td>INSUFFICIENT_N (n=2, need &gt;=20, ok=2)</td><td>exploratory</td></tr>
+<tr><td><code>B4_isolation</code></td><td>B4 ZDR &amp; Cross-Tenant Isolation</td><td>N/A (neutral lane lacks tenant headers)</td><td>exploratory</td></tr>
+<tr><td><code>B5_jain_fairness</code></td><td>B5 Normalized Jain Fairness (higher=better)</td><td>J=0.968</td><td>exploratory</td></tr>
+<tr><td><code>B6_recovery</code></td><td>B6 Overload Step-Down Recovery Pass Rate</td><td>100.0% recovery pass</td><td>exploratory</td></tr>
+<tr><td><code>B7_soak</code></td><td>B7/S3 Post-Warmup Soak MemAvailable Drift (MiB/hr)</td><td>855887.41 MiB/hr</td><td>exploratory</td></tr>
+<tr><td><code>S1_S5_ecu</code></td><td>S1-S5 ECU Showcase (Annotation)</td><td>N/A (ECU probe disabled on neutral headline lane)</td><td>exploratory</td></tr>
+<tr><td><code>W1_W6_realtime</code></td><td>W1-W6 Realtime WS / Fallback</td><td>N/A (non-realtime lane or not run)</td><td>exploratory</td></tr>
+</tbody></table>
+<h2>Thermal, Clocks &amp; Throttling Summary</h2>
+<p>Power Measurement Scope: <strong>On-Device Power (NOT wall power)</strong></p>
+<table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Engine</th><th>Verdict</th><th>GPU Temp Mean/Peak (C)</th><th>Mem Temp Mean/Peak (C)</th><th>CPU Temp Mean/Peak (C)</th><th>Room Temp (C)</th><th>SM Clock Base/Min/MaxDrop</th><th>Mem Clock Mean/Min/Drop</th><th>On-Device Power GPU / Total / Limit (W)</th><th>Tokens/W (GPU / GPU+SoC On-Device)</th><th>Throttled Time (% Active) by Reason</th><th>HW Errors (Xid / ECC Corr / Uncorr)</th></tr></thead><tbody>
+<tr><td>perence-pro6000</td><td>NOT COMPARABLE (Xid status UNVERIFIED (kernel log restricted))</td><td>47.5 / 53.0</td><td>N/A / N/A</td><td>38.5 / 54.0 [cpu_sensors]</td><td>N/A</td><td>2422 MHz / 2310 MHz / 112 MHz (4.6%)</td><td>12481 MHz / 12481 MHz / 0 MHz</td><td>298.7 W / 298.7 W / 600.0 W</td><td>1.76 tok/W / 1.76 tok/W</td><td>[VERIFIED] sw_therm=-0.0s (-0.0%), hw_therm=-0.0s (-0.0%), sw_pwr=-0.0s (-0.0%), hw_slow=-0.0s (-0.0%), hw_brake=-0.0s (-0.0%), sync=-0.0s (-0.0%), app_clk=-0.0s (-0.0%), disp_clk=-0.0s (-0.0%), idle=-0.0s (-0.0%)</td><td>xid=0 [unavailable / UNVERIFIED (kernel log restricted)], ecc_corr=0, ecc_uncorr=0</td></tr>
+</tbody></table>
+<h2>Unified Memory, NVMe &amp; CPU Detailed Telemetry Summary</h2>
+<table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Engine</th><th>Mem Used Peak / Avail Min / Swap Peak (MiB)</th><th>Page Faults (Major / Minor)</th><th>Hugepages (Anon / Shmem MiB / Used Count)</th><th>NVMe Read Mean/Peak (MiB/s)</th><th>NVMe QD Peak / Temp Peak (C)</th><th>CPU Util Mean/Peak (Busiest Core)</th><th>CPU Ctxt/s / IOwait Mean (%)</th></tr></thead><tbody>
+<tr><td>perence-pro6000</td><td>176289.4 / 1371471.8 / 0.0</td><td>0 / 69953710</td><td>2586.0 / 0.0 / 0</td><td>0.0 / 0.0</td><td>276 / 44.9 C</td><td>17.4% / 100.0% (cpu48)</td><td>37582/s / 0.01%</td></tr>
+</tbody></table>
+<h2>Runtime Parity Gate &amp; Environment Metadata</h2>
+<table border="1" cellpadding="6" cellspacing="0"><thead><tr><th>Engine</th><th>Parity Gate</th><th>Mode</th><th>Mismatches</th><th>Reasoning Effort</th><th>Quantization</th><th>Room Temp (C)</th></tr></thead><tbody>
+<tr><td>perence-pro6000</td><td>SINGLE_HOST_ONLY (not cross-host verified)</td><td>single-host-capture</td><td>0</td><td>per-category (6 low, 6 medium)</td><td>NVFP4</td><td>N/A</td></tr>
+</tbody></table>
+</body></html>

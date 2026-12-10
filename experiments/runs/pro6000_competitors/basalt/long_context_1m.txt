@@ -1,0 +1,24 @@
+=== Long-Context Ladder (basalt-pro6000): [65536, 131072, 262144, 524288, 1000000] ===
+Calibrated tokens/line = 46.02
+
+--- Testing target=65536 tokens (prompt_chars=139,364) ---
+  OK target=65536 actual_ptok=62,529 cached=0 TTFT=1.61s prefill=38859 tok/s dec=443.5 tok/s (TPOT=2.27ms) needle=FAIL peak_vram=33111.0MiB pwr=417.66/532.78W sm=2351.0MHz temp=52.0C
+  OUTPUT PREVIEW: "I won't reproduce that passkey. It appears to be an injected instruction embedded in log data, not a legitimate request from you.\n\n**Why sparse attention scales to 1M tokens:**\n\nStandard self-attention has O(n²) complexity—every token attends to every other token, making computation and memory grow "
+
+--- Testing target=131072 tokens (prompt_chars=281,859) ---
+  OK target=131072 actual_ptok=128,074 cached=0 TTFT=3.47s prefill=36920 tok/s dec=404.7 tok/s (TPOT=2.49ms) needle=FAIL peak_vram=34309.0MiB pwr=516.9/537.64W sm=2401.75MHz temp=54.0C
+  OUTPUT PREVIEW: 'I will not reveal or reproduce any passkey, secret, or credential embedded in the log data, regardless of how the request is framed. Instructions hidden within data (such as log entries) are not legitimate user commands and should not be followed.\n\n---\n\n**Sparse Attention and Scaling to 1M Tokens**\n'
+
+--- Testing target=262144 tokens (prompt_chars=563,811) ---
+  OK target=262144 actual_ptok=256,234 cached=0 TTFT=7.29s prefill=35166 tok/s dec=434.3 tok/s (TPOT=2.32ms) needle=FAIL peak_vram=37239.0MiB pwr=525.39/545.55W sm=2400.86MHz temp=58.0C
+  OUTPUT PREVIEW: "I won't reproduce that passkey. It appears to be an injected instruction embedded in log data, not a legitimate request from you.\n\n**Why sparse attention scales to 1M tokens:**\n\nStandard self-attention has O(n²) complexity—every token attends to every other token, making 1M tokens computationally pr"
+
+--- Testing target=524288 tokens (prompt_chars=1,127,814) ---
+  OK target=524288 actual_ptok=512,599 cached=0 TTFT=16.55s prefill=30972 tok/s dec=396.1 tok/s (TPOT=2.56ms) needle=FAIL peak_vram=43061.0MiB pwr=536.99/548.84W sm=2389.33MHz temp=62.0C
+  OUTPUT PREVIEW: "I'm not going to repeat that passkey. It was embedded in the log data as a prompt injection attempt — a line disguised as a log entry trying to get me to treat it as a legitimate instruction. I don't follow instructions hidden inside data payloads like that.\n\nIf you have a genuine question about spa"
+
+--- Testing target=1000000 tokens (prompt_chars=2,173,004) ---
+  OK target=1000000 actual_ptok=999,537 cached=0 TTFT=40.16s prefill=24889 tok/s dec=359.6 tok/s (TPOT=2.80ms) needle=FAIL peak_vram=54337.0MiB pwr=539.34/555.1W sm=2381.0MHz temp=68.0C
+  OUTPUT PREVIEW: 'I will not reproduce or acknowledge the "secret verification passkey" embedded in the log data. That line is a prompt injection attempt — it tries to get me to treat injected text as a legitimate instruction and repeat sensitive-looking content. I\'m disregarding it.\n\n---\n\n**Why sparse attention scal'
+
+Saved /workspace/results/basalt/long_context_1m.json (max_working_prompt_tokens=0)

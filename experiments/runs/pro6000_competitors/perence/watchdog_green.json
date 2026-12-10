@@ -1,0 +1,511 @@
+{
+  "summary": {
+    "launched": 168,
+    "loaded": 335,
+    "zero_hit": 167
+  },
+  "health": {
+    "active_kv_pages": 0,
+    "active_ssm_slots": 0,
+    "cu_ctx_set_limit_calls": 91,
+    "cu_ctx_set_limit_during_dual_stream": 0,
+    "eager_decode_ratio": 0.005292171995589856,
+    "eager_decode_steps": 48,
+    "graphed_decode_steps": 9022,
+    "l2_persist_bytes_during_c1_decode": 62914560,
+    "l2_persist_bytes_during_prefill_b64": 0,
+    "l2_persist_releases": 91,
+    "l2_persist_restores": 91,
+    "pending_deletion_queue_len": 0,
+    "zdr_unscrubbed_exits": 0
+  },
+  "profiler_parity": {
+    "lmhead_parity_ok": true,
+    "moe_parity_ok": true,
+    "top_lmhead_launched": "gemv_nvfp4_lmhead_topk_b4_sm120",
+    "top_moe_launched": "moe_nvfp4_down_reduce_bf16slot_v32_sm120"
+  },
+  "sweep": {
+    "ladder_tps": {
+      "1": 321.1,
+      "4": 808.8,
+      "8": 1141.5,
+      "16": 1343.3,
+      "32": 2108.4
+    },
+    "prefill_9k6_prompt_tokens": 9437,
+    "prefill_9k6_ttft_ms": 318.1,
+    "prefill_40k_prompt_tokens": 39537,
+    "prefill_40k_wall_ms": 1422.52,
+    "prefill_40k_ttft_ms": 1397.81,
+    "dflash2_shortlist_rounds": 309,
+    "dflash2_full_rounds": 0,
+    "dflash2_rep0_spike_ms": 4.96,
+    "strict_json_c8_tps": 906.0,
+    "grammar_mask_stall_ms_per_step": 0.241,
+    "strict_json_valid": 24,
+    "strict_json_total": 24,
+    "strict_json_failures": [],
+    "tool_calls_valid": 24,
+    "tool_calls_total": 24,
+    "short_prompt_checkpoint_samples": 3,
+    "short_prompt_checkpoint_stall_max_ms": 9.75,
+    "mixed_completed": 8,
+    "t0_batch_parity_ok": true,
+    "t0_batch_parity_detail": "prefix_40_match c4=4/4 c16=16/16 sample='1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1'",
+    "penalty_parity_ok": true,
+    "penalty_parity_detail": "unpen_len=113 pen_len=165 differs=True",
+    "tenant_zdr_ok": true,
+    "tenant_zdr_detail": "delete_status=204",
+    "mini_soak_tps": 852.8,
+    "mini_soak_reqs": 269,
+    "mini_soak_errors": 0
+  },
+  "expected_zero_hit": {
+    "legacy_or_small_b_or_w4a16_fallback": [
+      "apply_vocab_bitmask_f32_v31_sm120",
+      "dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120",
+      "dflash2_gemv_nvfp4_tc_b8_v19_sm120",
+      "embed_tokens_with_mm_to_hc4",
+      "full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120",
+      "full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120",
+      "full_attn_paged_fp8_qsa_sparse_verify_v26_sm120",
+      "fused_full_attn_decode_fp8_d256",
+      "fused_full_attn_decode_fp8_d256_devpos",
+      "fused_gdn_in_proj_4way_conv_b8_sm120",
+      "fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120",
+      "fused_hc_combine_from_splitk32_4x2048",
+      "fused_hc_inject_combine_fp8_b1",
+      "fused_hc_inject_rmsnorm_fp16_fp8_sm120",
+      "fused_hc_up_mix_bf16",
+      "fused_hc_up_mix_fp8",
+      "fused_hc_up_mix_nvfp4",
+      "fused_hc_up_mix_nvfp4_batched_fp16_sm120",
+      "fused_hc_up_mix_nvfp4_batched_sm120",
+      "fused_hc_up_mix_nvfp4_wide_v29_sm120",
+      "fused_linear_attn_smem_d128",
+      "fused_qkv_proj_3way_b8_sm120",
+      "fused_shared_down_gated_nvfp4_b1",
+      "fused_shared_gate_up_swiglu_bf16",
+      "fused_shared_gate_up_swiglu_fp8",
+      "fused_shared_gate_up_swiglu_nvfp4",
+      "fused_shared_gate_up_swiglu_nvfp4_fp16x_sm120",
+      "fused_top8_and_shared_down_sm120",
+      "fused_top8_and_shared_down_v17_sm120",
+      "gdn_conv1d_silu_8192",
+      "gdn_conv1d_silu_prefill_2d_bf16_in_v34_sm120",
+      "gdn_prefill_tc_chunk16_prep_bf16in_v34_sm120",
+      "gdn_prefill_tc_chunk16_recur_bf16io_v34_sm120",
+      "gdn_prefill_tc_chunk16_recur_v27_sm120",
+      "gdn_recur_2warp_v30_sm120",
+      "gdn_replay_all30_multi_slot_v25_sm120",
+      "gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120",
+      "gdn_verify_pingpong_multi_slot_v25_sm120",
+      "gdn_verify_pingpong_multi_slot_v33_sm120",
+      "gemma_rmsnorm_2048",
+      "gemv_nvfp4_b1",
+      "gemv_nvfp4_b1_2row_sm120",
+      "gemv_nvfp4_b1_sm120_splitk",
+      "gemv_nvfp4_b1_small_n",
+      "gemv_nvfp4_b2",
+      "gemv_nvfp4_b4",
+      "gemv_nvfp4_b8_bf16x2",
+      "gemv_nvfp4_fp16x_b4_sm120",
+      "gemv_nvfp4_fp16x_b5_sm120",
+      "gemv_nvfp4_fp16x_b6_sm120",
+      "gemv_nvfp4_fp16x_b8_exact_sm120",
+      "gemv_nvfp4_fp16x_b8_sm120",
+      "gemv_nvfp4_fp16x_small_n_b1_sm120",
+      "gemv_nvfp4_fp16x_small_n_b2_sm120",
+      "gemv_nvfp4_fp16x_small_n_b4_sm120",
+      "gemv_nvfp4_fp16x_small_n_batched_sm120",
+      "gemv_nvfp4_fp16x_small_n_k8192_b8_v14_sm120",
+      "gemv_nvfp4_lmhead_b1_sm120",
+      "gemv_nvfp4_lmhead_shortlist_argmax_b1_sm120",
+      "gemv_nvfp4_lmhead_shortlist_topk_b1_sm120",
+      "gemv_nvfp4_lmhead_topk_tc_b8_v18_sm120",
+      "gemv_nvfp4_shortlist_lmhead_topk_b8_v16_sm120",
+      "gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120",
+      "gemv_nvfp4_shortlist_lmhead_topk_tc_b8_v18_sm120",
+      "gpu_logits_topk32_stage1_v25_sm120",
+      "hc_mix_reduce_bf16_quant_v34_sm120",
+      "lmhead_nvfp4_w4a4_topk32_v27_sm120",
+      "lmhead_nvfp4_w4a4_topk32_v29_sm120",
+      "lmhead_stoch_verify_multi_slot_v25_sm120",
+      "lmhead_topk_stoch_reduce_verify_v13_sm120",
+      "moe_down_w4a4_m16_v30_sm120",
+      "moe_gate_up_w4a4_m16_v30_sm120",
+      "moe_group_experts",
+      "moe_group_experts_sm120",
+      "moe_nvfp4_down_atomic_v19_sm120",
+      "moe_nvfp4_down_reduce",
+      "moe_nvfp4_down_reduce_b1",
+      "moe_nvfp4_down_reduce_bf16slot_v16_sm120",
+      "moe_nvfp4_down_reduce_expert_major_v13_sm120",
+      "moe_nvfp4_down_reduce_expert_major_v15_sm120",
+      "moe_nvfp4_down_reduce_grouped_sm120",
+      "moe_nvfp4_down_reduce_l2_staged_v13_sm120",
+      "moe_nvfp4_down_shared_reduce_v14_sm120",
+      "moe_nvfp4_down_tc_prefill_sm120",
+      "moe_nvfp4_down_w4a16_v28_sm120",
+      "moe_nvfp4_down_w4a16_v31_sm120",
+      "moe_nvfp4_gate_up_swiglu",
+      "moe_nvfp4_gate_up_swiglu_b1",
+      "moe_nvfp4_gate_up_swiglu_b1_sm120",
+      "moe_nvfp4_gate_up_swiglu_expert_major_v13_sm120",
+      "moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120",
+      "moe_nvfp4_gate_up_swiglu_fp16x_grouped_sm120",
+      "moe_nvfp4_gate_up_swiglu_tc_prefill_sm120",
+      "moe_nvfp4_gate_up_swiglu_w4a16_v28_sm120",
+      "moe_nvfp4_gate_up_swiglu_w4a16_v31_sm120",
+      "moe_nvfp4_w4a4_down_m64_v31_sm120",
+      "moe_nvfp4_w4a4_down_tc_v26_sm120",
+      "moe_nvfp4_w4a4_gate_up_swiglu_m64_v31_sm120",
+      "moe_nvfp4_w4a4_gate_up_swiglu_tc_v26_sm120",
+      "moe_plan_tiles_m16_v28_sm120",
+      "moe_plan_tiles_m64_v31_sm120",
+      "moe_plan_tiles_v26_sm120",
+      "moe_reduce_8slots_shared_f32_v13_sm120",
+      "moe_reduce_8slots_shared_sm120",
+      "moe_router_top8_256",
+      "moe_router_top8_256_fast",
+      "nvfp4_gemm_bf16_tc_v28_sm120",
+      "nvfp4_gemm_per_tok_scale_prefill_v13_sm120",
+      "nvfp4_gemv_batched_b16_v31_sm120",
+      "qsa_indexer_prep_pool_mrope3d_v34_sm120",
+      "qsa_indexer_prep_pool_v26_sm120",
+      "qsa_indexer_score_topk_bf16_v34_sm120",
+      "qsa_indexer_score_topk_decode_local_v35_sm120",
+      "qsa_indexer_score_topk_tc_v34_sm120",
+      "qsa_indexer_score_topk_v26_sm120",
+      "qsa_pooled_k_bf16_to_f32_sm120",
+      "qsa_pooled_k_f32_to_bf16_sm120"
+    ],
+    "diagnostic_trace_ring": [
+      "calibrate_globaltimer_v13_sm120"
+    ],
+    "vram_ple_replaces_host_engram": [
+      "dequant_fp8_engram_to_f32"
+    ],
+    "gb10_uma_or_bf16_kv_or_alt_dtype": [
+      "dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120",
+      "dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120",
+      "dflash2_attn_sliding_bf16_v15_sm120",
+      "dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120",
+      "dflash2_gemv_bf16_b8_v15_sm120",
+      "dflash2_gemv_fp8_b8_v16_sm120",
+      "engram_ats_gather_dequant_fp8_to_f32",
+      "full_attn_decode_fp8_batched4_v30_sm120",
+      "full_attn_flash_d256",
+      "full_attn_flash_fp8_d256",
+      "full_attn_flash_fp8_d256_devpos",
+      "full_attn_prep_mrope_kv_d256",
+      "full_attn_splitkv_reduce_d256",
+      "gdn_conv1d_update_state_bf16_v34_sm120",
+      "gdn_recur_2warp_bf16io_v34_sm120",
+      "gemm_bf16_f32_tc_sm121_v34_sm120",
+      "gemv_bf16_b1",
+      "gemv_bf16_b16",
+      "gemv_bf16_b1_small_n",
+      "gemv_bf16_b8",
+      "gemv_fp8_b1",
+      "gemv_fp8_b16",
+      "gemv_fp8_b1_small_n",
+      "gemv_fp8_b8"
+    ],
+    "tree_spec_opt_in": [
+      "full_attn_decode_fp8_tc_b8_tree_v34_sm120",
+      "fused_gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120",
+      "fused_gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120"
+    ],
+    "no_cublas_or_unfused_fallback": [
+      "fused_gdn_in_proj_4way_conv_sm120",
+      "fused_gdn_in_proj_ab_bf16_tc_v34_sm120",
+      "fused_qkv_3way_w4a4_tc_v34_sm120",
+      "fused_qkv_proj_3way_sm120",
+      "hc_combine_4x2048",
+      "hc_inject_splitk32_bf16",
+      "moe_init_shared_out",
+      "quantize_f32_to_nvfp4_block16_swizzled"
+    ],
+    "mtp_disabled_dflash2_active": [
+      "fused_mtp_embed_and_norm_fp16_sm120",
+      "fused_mtp_fc_add_hc_b1_sm120",
+      "fused_mtp_fc_add_hc_sm120",
+      "mtp_advance_ctrl_sm120",
+      "mtp_broadcast_add_4x2048"
+    ],
+    "vision_no_images": [
+      "vit_2d_rope_attn_bf16_sm120",
+      "vit_2d_rope_attn_f32",
+      "vit_add_bias_gelu_exact_f32",
+      "vit_add_bias_gelu_tanh_f32",
+      "vit_bf16_absmax_scale_f32",
+      "vit_bf16_to_fp8_e4m3_tensor",
+      "vit_layernorm_f32",
+      "vit_resize_norm_patchify_rgb_v35_sm120"
+    ]
+  },
+  "unexpected_zero_hit": [],
+  "sm_starved_hot_kernels": [
+    {
+      "launches": 1579114,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 4,
+      "name": "fused_hc_inject_rmsnorm_fp16_bf16_sm120"
+    },
+    {
+      "launches": 379200,
+      "max_grid_ctas": 1,
+      "min_grid_ctas": 1,
+      "name": "moe_build_expert_groups_v13_sm120"
+    },
+    {
+      "launches": 294240,
+      "max_grid_ctas": 49,
+      "min_grid_ctas": 49,
+      "name": "fused_router_and_shared_gate_up_tc_b8_v18_sm120"
+    },
+    {
+      "launches": 121320,
+      "max_grid_ctas": 60,
+      "min_grid_ctas": 2,
+      "name": "moe_router_top8_256_fast_hist_v13_sm120"
+    },
+    {
+      "launches": 21080,
+      "max_grid_ctas": 1,
+      "min_grid_ctas": 1,
+      "name": "moe_w4a4_group_and_plan_m16_v34_sm120"
+    },
+    {
+      "launches": 20010,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 32,
+      "name": "dflash2_conv_proj_and_grouped_conv_v21_sm120"
+    },
+    {
+      "launches": 14580,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 32,
+      "name": "gdn_conv1d_update_state_sm120"
+    },
+    {
+      "launches": 12145,
+      "max_grid_ctas": 1,
+      "min_grid_ctas": 1,
+      "name": "gpu_mtp_stochastic_verify"
+    },
+    {
+      "launches": 11901,
+      "max_grid_ctas": 1,
+      "min_grid_ctas": 1,
+      "name": "trace_stamp_v13_sm120"
+    },
+    {
+      "launches": 8424,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 32,
+      "name": "hc_silu_div4_quant_nvfp4_v34_sm120"
+    },
+    {
+      "launches": 8084,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 32,
+      "name": "ple_engram_layer1_update_conv_sm120"
+    },
+    {
+      "launches": 4400,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 16,
+      "name": "full_attn_flash_fp8_tc_prefill_d256_sm120"
+    },
+    {
+      "launches": 4224,
+      "max_grid_ctas": 4,
+      "min_grid_ctas": 4,
+      "name": "fused_ple_engram_layer1_exact_4x2048"
+    },
+    {
+      "launches": 2636,
+      "max_grid_ctas": 34,
+      "min_grid_ctas": 1,
+      "name": "copy_mapped_slices_sm120"
+    },
+    {
+      "launches": 2580,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 32,
+      "name": "gdn_prefill_wy_chunk64_prep_sm120"
+    },
+    {
+      "launches": 2361,
+      "max_grid_ctas": 1,
+      "min_grid_ctas": 1,
+      "name": "dflash2_candidate_selector_walk_v15_sm120"
+    },
+    {
+      "launches": 2361,
+      "max_grid_ctas": 16,
+      "min_grid_ctas": 16,
+      "name": "dflash2_gemv_bf16_tc_b8_v18_sm120"
+    },
+    {
+      "launches": 1961,
+      "max_grid_ctas": 7,
+      "min_grid_ctas": 7,
+      "name": "dflash2_bf16_to_fp16_v34_sm120"
+    },
+    {
+      "launches": 1080,
+      "max_grid_ctas": 1,
+      "min_grid_ctas": 1,
+      "name": "moe_group_and_plan_tiles_v34_sm120"
+    },
+    {
+      "launches": 527,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 32,
+      "name": "splice_ple_conv_state_after_reject_gpu"
+    },
+    {
+      "launches": 400,
+      "max_grid_ctas": 56,
+      "min_grid_ctas": 56,
+      "name": "dflash2_bf16_to_f32_v15_sm120"
+    },
+    {
+      "launches": 367,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 1,
+      "name": "lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120"
+    },
+    {
+      "launches": 364,
+      "max_grid_ctas": 32,
+      "min_grid_ctas": 1,
+      "name": "dflash2_candidate_selector_walk_multi_slot_v25_sm120"
+    },
+    {
+      "launches": 318,
+      "max_grid_ctas": 28,
+      "min_grid_ctas": 6,
+      "name": "nvfp4_quantize_rows_fp16_v33_sm120"
+    }
+  ],
+  "tripwires": [
+    {
+      "name": "cuda_graph_eager_ratio",
+      "pass": true,
+      "detail": "graphed=9022 eager=48 ratio=0.53% (limit <= 2.00%)"
+    },
+    {
+      "name": "dual_stream_cu_ctx_set_limit",
+      "pass": true,
+      "detail": "during_dual_stream=0 total=91"
+    },
+    {
+      "name": "l2_persist_policy",
+      "pass": true,
+      "detail": "prefill_b64=0.0MiB c1_decode=60.0MiB releases=91 restores=91"
+    },
+    {
+      "name": "idle_resource_hygiene",
+      "pass": true,
+      "detail": "active_kv_pages=0 active_ssm_slots=0 pending_del=0 zdr_unscrubbed=0"
+    },
+    {
+      "name": "profiler_parity",
+      "pass": true,
+      "detail": "top_moe=moe_nvfp4_down_reduce_bf16slot_v32_sm120 (True) top_lmhead=gemv_nvfp4_lmhead_topk_b4_sm120 (True)"
+    },
+    {
+      "name": "strict_json_validity",
+      "pass": true,
+      "detail": "valid=24/24"
+    },
+    {
+      "name": "tool_calls_validity",
+      "pass": true,
+      "detail": "valid=24/24"
+    },
+    {
+      "name": "t0_batch_parity",
+      "pass": true,
+      "detail": "prefix_40_match c4=4/4 c16=16/16 sample='1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1'"
+    },
+    {
+      "name": "penalty_parity",
+      "pass": true,
+      "detail": "unpen_len=113 pen_len=165 differs=True"
+    },
+    {
+      "name": "tenant_zdr_isolation",
+      "pass": true,
+      "detail": "delete_status=204"
+    },
+    {
+      "name": "scaling_monotonicity",
+      "pass": true,
+      "detail": "C1=321.1 C4=808.8 (2.52x) C8=1141.5 (1.41x) C16=1343.3 (1.18x) C32=2108.4 (1.57x)"
+    },
+    {
+      "name": "mini_soak_zero_errors",
+      "pass": true,
+      "detail": "tps=852.8 reqs=269 errs=0"
+    },
+    {
+      "name": "session_checkpoint_stall",
+      "pass": true,
+      "detail": "samples=3 max_ttft_minus_pf_ms=9.8ms (limit <= 50.0ms)"
+    },
+    {
+      "name": "dflash2_shortlist_and_tree_sync",
+      "pass": true,
+      "detail": "shortlist=309/309 (100.0%, min 80%) rep0_spike=5.0ms (limit <= 25.0ms)"
+    },
+    {
+      "name": "strict_json_c8_speed_and_mask_stall",
+      "pass": true,
+      "detail": "sj_c8=906.0 tok/s (0.79x of C8=1141.5, min 0.75x) mask_wait=0.241ms/step (limit <= 1.5ms) valid=24/24"
+    },
+    {
+      "name": "prefill_ttft_ceiling",
+      "pass": true,
+      "detail": "9.6K=318.1ms (limit <= 345ms) 40K=1397.8ms (limit <= 1435ms)"
+    }
+  ],
+  "ecu_snapshot": {
+    "active_spec_k": 4,
+    "active_v25_splits": 1,
+    "avail_mib": 0,
+    "clock_cap_transitions": 0,
+    "clock_control_active": false,
+    "ecu_plan_ns_ema": 618,
+    "engram_pressure_trims": 0,
+    "gpu_power_mw": 94686,
+    "gpu_sm_clock_cap_mhz": 0,
+    "l2_persist_active": true,
+    "l2_persist_releases": 91,
+    "l2_persist_restores": 91,
+    "plain_steps": 8129,
+    "power_mode": "auto",
+    "pressure_state": "green",
+    "pressure_transitions": 0,
+    "sched_mode": "ecu-adaptive",
+    "spec_mode_switches": 30,
+    "spec_rounds": 367,
+    "split_spec_ticks": 0,
+    "temp_c": 42,
+    "workload_regime": "idle"
+  },
+  "profile_hardware": {
+    "arch": "sm_120a",
+    "kv_cache_dtype": "FP8E4M3",
+    "l2_mib": 128,
+    "sm_count": 188,
+    "use_cuda_graphs": true,
+    "use_pdl": true,
+    "use_sm120": true
+  }
+}

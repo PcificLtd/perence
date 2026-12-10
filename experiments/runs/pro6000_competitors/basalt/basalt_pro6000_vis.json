@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/workspace/models/basalt/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "Qwen4-35B-A3B-NVFP4",
+      "kv": "int8",
+      "max-context": 1048576,
+      "ple-io": "ram",
+      "max-running": 32,
+      "vision": "dynamic"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18600
+  }
+}

@@ -1,0 +1,9 @@
+--- Mixed Stress: 4 Active Decoders + 4x 8K Prefills ---
+  Mixed Stress: dec_itl_p50=5.4 p95=20.86 p99=30.39 max=65.24ms | dec_ttft=132.96ms | pf8k_ttft=1027.33ms (toks=[7128, 7128, 7128, 7128])
+--- Power-Profiled Concurrency C=16 (128 tok x 2 reps) ---
+  C=16: agg= 1372.8 tok/s | TTFT p50/p95=90.0/135.0ms | avg/peak=276.3/384.87W (4.97 tok/W) | sm=2422.0MHz | errs=0
+--- Power-Profiled Concurrency C=32 (128 tok x 2 reps) ---
+  C=32: agg= 2011.7 tok/s | TTFT p50/p95=156.1/255.5ms | avg/peak=271.93/295.24W (7.40 tok/W) | sm=2422.0MHz | errs=0
+--- Power-Profiled Concurrency C=64 (128 tok x 2 reps) ---
+  C=64: agg= 2798.9 tok/s | TTFT p50/p95=308.1/531.3ms | avg/peak=296.69/340.44W (9.43 tok/W) | sm=2416.0MHz | errs=0
+Saved /workspace/results/perence_v2/mixed_stress.json and /workspace/results/perence_v2/power_conc_c64.json

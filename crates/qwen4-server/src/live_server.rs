@@ -428,6 +428,12 @@ mod protocol {
                 .map_err(|_| format!("invalid MAX_SEQ_LEN env var: {v:?}"))?;
             cfg.max_seq_len_auto = false;
         }
+        if let Some(v) = env("VIT_MAX_PIXELS").filter(|s| !s.trim().is_empty()) {
+            cfg.max_image_pixels = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid VIT_MAX_PIXELS env var: {v:?}"))?;
+        }
         if let Some(v) = env("QWEN4_MTP_STEPS").filter(|s| !s.trim().is_empty()) {
             let steps = crate::gpu_engine::parse_mtp_steps_env(Some(&v));
             cfg.mtp_steps = steps;
@@ -639,6 +645,40 @@ mod protocol {
         method == "GET" && path == "/debug/profile"
     }
 
+    /// How a `GET /debug/profile` read is served.
+    ///
+    /// `Counters` is the `?counters=1` query live pollers (such as `scripts/watchdog_verify.py`)
+    /// use: the same counter and capability fields, but none of the GPU microbenchmarks and no
+    /// request-state reset, which otherwise stall live traffic for tens of seconds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DebugProfileQuery {
+        Full,
+        Counters,
+    }
+
+    impl DebugProfileQuery {
+        /// Parses the `/debug/profile` query string; every value but `counters=1` keeps `Full`.
+        pub fn from_raw_path(raw_path: &str) -> Self {
+            let query = raw_path.split_once('?').map_or("", |(_, query)| query);
+            if query.split('&').any(|param| param == "counters=1") {
+                Self::Counters
+            } else {
+                Self::Full
+            }
+        }
+
+        /// Returns `true` for the counter read, which touches only host-side bookkeeping and can
+        /// run between decode ticks of a live batch.
+        pub fn runs_inline_between_ticks(self) -> bool {
+            matches!(self, Self::Counters)
+        }
+
+        /// Returns `true` when the read resets request state, so active batches must drain first.
+        pub fn needs_batch_drain(self) -> bool {
+            matches!(self, Self::Full)
+        }
+    }
+
     /// Formats the `HTTP/1.1 200 OK` JSON response for `GET /debug/profile`.
     pub fn format_debug_profile_response(payload: &Value) -> String {
         let body = serde_json::to_string_pretty(payload).expect("serialize debug profile payload");
@@ -651,6 +691,108 @@ mod protocol {
              {body}",
             body.len()
         )
+    }
+
+    /// Classification of non-`Generate` GPU worker control jobs for scheduling tests and runtime
+    /// admission logic.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WsControlKind {
+        Prewarm,
+        PrefillPrefix,
+        RecentTraces,
+        PurgeDeviceCaches,
+        Hibernate,
+        DebugProfile,
+    }
+
+    /// Returns `true` for control jobs safe to execute inline between concurrent decode ticks
+    /// without draining active slots. `PrefillPrefix` and `Hibernate` MUST be inline so typing
+    /// drafts and scale-to-zero flushes never starve behind continuous `Generate` traffic.
+    pub fn is_ws_inline_control_kind(kind: WsControlKind) -> bool {
+        !matches!(kind, WsControlKind::DebugProfile)
+    }
+
+    /// Two-stage serverless readiness gate (`Booting -> PrefillReady -> DecodeReady -> Closed`).
+    ///
+    /// - `/ping` flips from `204 No Content` to `200 OK` at `PrefillReady` so serverless load
+    ///   balancers route incoming WebSocket connections ~200-300 ms earlier while decode CUDA
+    ///   graphs finish capturing in idle gaps between keystrokes.
+    /// - Direct WebSocket clients arriving before `PrefillReady` call [`Self::wait_prefill_ready`]
+    ///   while buffering `system` / `image` / `draft` frames instead of receiving HTTP `503`.
+    pub struct ReadinessGate<T: Clone> {
+        tx: tokio::sync::watch::Sender<ReadinessState<T>>,
+        decode_ready: std::sync::atomic::AtomicBool,
+    }
+
+    #[derive(Clone)]
+    enum ReadinessState<T: Clone> {
+        Booting,
+        Ready(T),
+        Closed,
+    }
+
+    impl<T: Clone> Default for ReadinessGate<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<T: Clone> ReadinessGate<T> {
+        pub fn new() -> Self {
+            let (tx, _rx) = tokio::sync::watch::channel(ReadinessState::Booting);
+            Self {
+                tx,
+                decode_ready: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        pub fn get_ready(&self) -> Option<T> {
+            match &*self.tx.borrow() {
+                ReadinessState::Ready(v) => Some(v.clone()),
+                ReadinessState::Booting | ReadinessState::Closed => None,
+            }
+        }
+
+        pub fn is_prefill_ready(&self) -> bool {
+            matches!(&*self.tx.borrow(), ReadinessState::Ready(_))
+        }
+
+        pub fn is_decode_ready(&self) -> bool {
+            self.decode_ready.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        pub fn set_prefill_ready(&self, value: T) {
+            self.tx.send_replace(ReadinessState::Ready(value));
+        }
+
+        pub fn set_decode_ready(&self) {
+            self.decode_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        pub fn close(&self) {
+            self.decode_ready
+                .store(false, std::sync::atomic::Ordering::Release);
+            self.tx.send_replace(ReadinessState::Closed);
+        }
+
+        /// Awaits until the engine reaches `PrefillReady` (`Some(value)`) or shuts down (`None`).
+        pub async fn wait_prefill_ready(&self) -> Option<T> {
+            let mut rx = self.tx.subscribe();
+            loop {
+                {
+                    let state = rx.borrow_and_update();
+                    match &*state {
+                        ReadinessState::Ready(v) => return Some(v.clone()),
+                        ReadinessState::Closed => return None,
+                        ReadinessState::Booting => {}
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return None;
+                }
+            }
+        }
     }
 
     /// Formats the Cloud Load Balancer Serverless `GET /ping` HTTP response:
@@ -1434,6 +1576,52 @@ mod protocol {
         )
     }
 
+    /// Headroom-aware default thinking budget clamping for both structured and prose requests:
+    /// - Explicit user `thinking_budget` overrides are never modified.
+    /// - Structured outputs (`json_schema` / `tools`) reserve `62.5%` of `max_tokens`.
+    /// - Prose requests with `max_tokens <= 1024` (and `>= 128`) reserve at least `45%` of
+    ///   `max_tokens` for the final answer so default reasoning budgets never truncate answers
+    ///   with `finish_reason="length"` (e.g. `H1 Warm/Cold 8K`).
+    pub fn clamp_default_thinking_budget_for_request(
+        budget: Option<ThinkingBudget>,
+        max_tokens: usize,
+        has_json_schema: bool,
+        has_tools: bool,
+        has_explicit_budget_override: bool,
+    ) -> Option<ThinkingBudget> {
+        if has_explicit_budget_override {
+            return budget;
+        }
+        if has_json_schema || has_tools {
+            return clamp_default_thinking_budget_for_structured_output(
+                budget,
+                max_tokens,
+                has_json_schema,
+                has_tools,
+                false,
+            );
+        }
+        let b = budget?;
+        if !(128..=1024).contains(&max_tokens) {
+            return Some(b);
+        }
+        let max_think_hard = (max_tokens * 55 / 100).max(64);
+        if b.hard_tokens <= max_think_hard {
+            return Some(b);
+        }
+        ThinkingBudget::from_hard_cap(max_think_hard)
+    }
+
+    /// Returns `true` when `req_path` (with optional query string) targets a WebSocket upgrade
+    /// endpoint (`/v1/ws`, `/v1/ws/prefill`, `/v1/ws/session`, or OpenAI `/v1/realtime`).
+    pub fn is_ws_upgrade_path(req_path: &str) -> bool {
+        let path = req_path.split('?').next().unwrap_or(req_path);
+        matches!(
+            path,
+            "/v1/ws/prefill" | "/v1/ws" | "/v1/ws/session" | "/v1/realtime"
+        )
+    }
+
     /// A cached image's `(grid_t, grid_h, grid_w)` patch grid.
     pub type VisionGrid = (usize, usize, usize);
 
@@ -1727,6 +1915,93 @@ mod protocol {
                 )),
             })
             .collect()
+    }
+
+    /// Spliced prompt tokens, 3D mRoPE positions, decoded images, and hash refs produced for a
+    /// WebSocket `commit` frame that carries attached images.
+    pub struct WsCommitVisionSpliced {
+        pub prompt_tokens: Vec<i32>,
+        pub pos_t: Vec<i32>,
+        pub pos_h: Vec<i32>,
+        pub pos_w: Vec<i32>,
+        pub images: Vec<PreprocessedImage>,
+        pub image_hashes: Vec<VisionImageInput>,
+        pub fresh_grids: Vec<([u8; 32], VisionGrid)>,
+    }
+
+    /// Resolves WebSocket attached image URLs / `perence-sha256:` references to raw bytes + SHA-256
+    /// without decoding pixels yet.
+    pub fn resolve_image_urls_for_ws<'a>(
+        urls: impl Iterator<Item = &'a str>,
+        policy: &crate::qwen4_vision::VisionUrlPolicy,
+        ext: &dyn crate::extension::RequestExtension,
+    ) -> anyhow::Result<Vec<VisionImageInput>> {
+        use anyhow::Context as _;
+        let aliases = ext.vision_hash_prefix_aliases();
+        urls.enumerate()
+            .map(|(idx, url)| {
+                crate::qwen4_vision::resolve_image_input_with_aliases(url, policy, aliases)
+                    .with_context(|| format!("failed to load WS image {idx} URL"))
+            })
+            .collect()
+    }
+
+    /// Decodes uncached attached WebSocket images, expands `<|image_pad|>` markers inside
+    /// `prompt_tokens` to match each image's `(T, H, W)` grid, checks `max_seq_len`, and computes
+    /// 3D mRoPE `(pos_t, pos_h, pos_w)` coordinates.
+    pub fn splice_ws_commit_images(
+        prompt_tokens: Vec<i32>,
+        inputs: &[VisionImageInput],
+        claims: &[Option<VisionClaim>],
+        max_image_pixels: u64,
+        max_seq_len: usize,
+    ) -> anyhow::Result<WsCommitVisionSpliced> {
+        let images = prepare_images(inputs, claims, max_image_pixels)?;
+        let grids: Vec<(usize, usize, usize)> = images.iter().map(|im| im.grid_thw).collect();
+        let prompt_tokens = if grids.is_empty() {
+            prompt_tokens
+        } else {
+            crate::qwen4_chat::expand_image_pad_tokens(
+                &prompt_tokens,
+                &grids,
+                crate::qwen4_tokenizer::IMAGE_PAD_ID,
+                2,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?
+        };
+        if prompt_tokens.len() >= max_seq_len {
+            anyhow::bail!(
+                "commit prompt length {} reaches or exceeds max_seq_len {}",
+                prompt_tokens.len(),
+                max_seq_len
+            );
+        }
+        let (pos_t, pos_h, pos_w) = crate::qwen4_chat::compute_mrope_positions(
+            &prompt_tokens,
+            &grids,
+            crate::qwen4_tokenizer::IMAGE_PAD_ID,
+            2,
+        );
+        let image_hashes: Vec<VisionImageInput> = inputs
+            .iter()
+            .map(|v| VisionImageInput::HashRef(v.sha256()))
+            .collect();
+        let fresh_grids: Vec<([u8; 32], VisionGrid)> = inputs
+            .iter()
+            .zip(&grids)
+            .zip(claims)
+            .filter(|(_, claim)| claim.is_none())
+            .map(|((v, grid), _)| (v.sha256(), *grid))
+            .collect();
+        Ok(WsCommitVisionSpliced {
+            prompt_tokens,
+            pos_t,
+            pos_h,
+            pos_w,
+            images,
+            image_hashes,
+            fresh_grids,
+        })
     }
 
     /// The cache side of `DELETE /v1/cache/run/{run_id}`: advances the run's deletion fence (every
@@ -3028,8 +3303,9 @@ mod server_impl {
     use anyhow::{Context, Result, anyhow};
     use crate::gpu_engine::{
         CheckpointEviction, ConcurrentJob, EngineSessionCaches, FinalTurnFinalizer, GenerateInput,
-        GenerateRequestExt, GenerateSummary, LiveEngineConfig, LiveQwen4Engine, PrewarmStats,
-        RunScopedCacheHandles, SharedBlindCache, unix_now_secs,
+        GenerateRequestExt, GenerateSummary, HibernateStats, LiveEngineConfig, LiveQwen4Engine,
+        PrefixPrefillStats, PrewarmStats, RunScopedCacheHandles, SharedBlindCache,
+        WsPrefillEngineRequest, unix_now_secs,
     };
     use crate::qwen4_chat::{
         ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort, ThinkingBudget, ToolDefinition,
@@ -3043,12 +3319,13 @@ mod server_impl {
     use serde::Serialize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::{RwLock, mpsc, oneshot};
+    use tokio::sync::{mpsc, oneshot};
     use tracing::{debug, error, info, warn};
 
     use super::protocol::{
         AssistantMessagePayload, BakeStateSpec, CORS_HEADERS, CompletionChoicePayload,
-        CompletionResponsePayload, EngineAdmission, HttpPrepTiming, OpenAiChatRequest,
+        CompletionResponsePayload, DebugProfileQuery, EngineAdmission, HttpPrepTiming,
+        OpenAiChatRequest,
         PrewarmRequest, PriorityLanes, StreamChoicePayload, StreamChunkPayload,
         StreamDeltaPayload, StreamToolCallDelta, GPU_JOB_CHANNEL_CAPACITY,
         TELEMETRY_CHANNEL_CAPACITY, TokenStreamConsumer,
@@ -3115,6 +3392,7 @@ mod server_impl {
     enum GpuJob {
         Generate(Box<GenerateJob>),
         DebugProfile {
+            query: DebugProfileQuery,
             reply_tx: oneshot::Sender<Result<serde_json::Value>>,
         },
         Prewarm {
@@ -3124,6 +3402,26 @@ mod server_impl {
             /// Exact L1 tool-prompt prefix from `bake_l1`, rendered off the GPU worker.
             bake_l1_tokens: Option<Vec<i32>>,
             reply_tx: oneshot::Sender<Result<PrewarmStats>>,
+        },
+        /// Incremental prefix-only prefill driven by `/v1/ws/prefill` / `/v1/ws/session` (`system`
+        /// and live `draft` frames). Runs inline between concurrent decode ticks so typing drafts
+        /// never starve behind active `Generate` batches.
+        PrefillPrefix {
+            session_id: Option<String>,
+            tokens: Vec<i32>,
+            tenant_id: Option<String>,
+            run_id: Option<String>,
+            run_generation: qwen4_cache::RunGeneration,
+            contract: Option<String>,
+            cache_key: Option<String>,
+            no_store: bool,
+            ttl_secs: u64,
+            cache_snapshot: bool,
+            reply_tx: oneshot::Sender<Result<PrefixPrefillStats>>,
+        },
+        /// Flushes unexpired shared static prefix snapshots to `--state-dir` before scale-to-zero.
+        Hibernate {
+            reply_tx: oneshot::Sender<HibernateStats>,
         },
         RecentTraces {
             reply_tx: oneshot::Sender<serde_json::Value>,
@@ -3189,28 +3487,45 @@ mod server_impl {
     }
 
     struct ServerReadiness {
-        ready: RwLock<Option<Arc<AppState>>>,
+        gate: super::protocol::ReadinessGate<Arc<AppState>>,
     }
 
     impl ServerReadiness {
         fn new() -> Self {
             Self {
-                ready: RwLock::new(None),
+                gate: super::protocol::ReadinessGate::new(),
             }
         }
 
         async fn get_ready(&self) -> Option<Arc<AppState>> {
-            self.ready.read().await.clone()
+            self.gate.get_ready()
         }
 
         async fn set_ready(&self, state: Arc<AppState>) {
-            *self.ready.write().await = Some(state);
+            self.gate.set_prefill_ready(state);
+        }
+
+        fn is_decode_ready(&self) -> bool {
+            self.gate.is_decode_ready()
+        }
+
+        fn set_decode_ready(&self) {
+            self.gate.set_decode_ready();
+        }
+
+        fn close(&self) {
+            self.gate.close();
+        }
+
+        async fn wait_prefill_ready(&self) -> Option<Arc<AppState>> {
+            self.gate.wait_prefill_ready().await
         }
     }
 
     #[derive(Serialize)]
     struct HealthPayload<'a> {
         status: &'static str,
+        decode_ready: bool,
         model: &'a str,
         vision: bool,
         mtp: bool,
@@ -3397,6 +3712,7 @@ mod server_impl {
         let worker_ext = Arc::clone(&extension);
         let pending_device_purge = Arc::new(AtomicBool::new(false));
         let worker_pending_purge = Arc::clone(&pending_device_purge);
+        let worker_readiness = Arc::clone(&readiness);
         let worker_handle = std::thread::Builder::new()
             .name("qwen4-gpu-worker".to_string())
             .spawn(move || {
@@ -3405,6 +3721,7 @@ mod server_impl {
                     max_concurrent_slots_override,
                     worker_ext,
                     worker_pending_purge,
+                    worker_readiness,
                     ready_tx,
                     job_rx,
                 )
@@ -3493,8 +3810,15 @@ mod server_impl {
             }
         }
 
+        // Graceful hibernation flush on shutdown so warm shared static prefixes survive scale-to-zero.
+        if readiness.get_ready().await.is_some() {
+            let (hib_tx, hib_rx) = oneshot::channel();
+            if job_tx.try_send(GpuJob::Hibernate { reply_tx: hib_tx }).is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), hib_rx).await;
+            }
+        }
         drop(job_tx);
-        *readiness.ready.write().await = None;
+        readiness.close();
         let _ = worker_handle.join();
         if let Some(err) = startup_err {
             return Err(err);
@@ -3506,15 +3830,19 @@ mod server_impl {
     /// The sweep reaches the caches directly, never through the GPU job queue, so expiry keeps
     /// its deadline under continuous load.
     fn spawn_cache_expiry(state: Arc<AppState>) {
+        // A sleeping timer must not keep the GPU job sender alive after readiness closes.
+        let state = Arc::downgrade(&state);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(CACHE_EVICTION_INTERVAL);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if state.job_tx.is_closed() {
+                let Some(sweep_state) = state.upgrade() else {
+                    break;
+                };
+                if sweep_state.job_tx.is_closed() {
                     break;
                 }
-                let sweep_state = Arc::clone(&state);
                 if tokio::task::spawn_blocking(move || sweep_expired_caches(&sweep_state))
                     .await
                     .is_err()
@@ -3621,6 +3949,7 @@ mod server_impl {
         max_concurrent_slots_override: Option<usize>,
         extension: Arc<dyn crate::extension::RequestExtension>,
         pending_device_purge: Arc<AtomicBool>,
+        readiness: Arc<ServerReadiness>,
         ready_tx: oneshot::Sender<Result<WorkerReady>>,
         job_rx: mpsc::Receiver<GpuJob>,
     ) {
@@ -3635,10 +3964,11 @@ mod server_impl {
             }
         };
 
-        // Warm the tool-state bank, cuBLASLt plans and the `T = 0.2` `B = 1` / `B = 4` decode
-        // graphs BEFORE `/ping` reports 200, so the first request does not pay ~300 ms of lazy
-        // setup. The rest of the plan resumes below in idle gaps.
-        let next_step = engine.prewarm_critical();
+        // Two-stage readiness: warm the tool-state VRAM bank and cuBLASLt prefill plans BEFORE
+        // `/ping` reports 200 so Wake-on-Type WebSocket prefills start ~200-300 ms sooner; decode
+        // CUDA graphs (`B = 1` / `B = 4`) capture immediately afterward in idle gaps between
+        // keystrokes and flip `decode_ready`.
+        let next_step = engine.prewarm_prefill_ready();
 
         let max_concurrent_slots = if max_concurrent_slots_override == Some(1) {
             1
@@ -3746,8 +4076,12 @@ mod server_impl {
                 if !warmup_done {
                     if !engine.prewarm_next_step(warmup_step) {
                         warmup_done = true;
+                        readiness.set_decode_ready();
                     }
                     warmup_step = warmup_step.saturating_add(1);
+                    if warmup_step >= crate::gpu_engine::CRITICAL_PREWARM_TASKS {
+                        readiness.set_decode_ready();
+                    }
                 } else {
                     engine.set_workload_regime(crate::adaptive_ecu::WorkloadRegime::Idle);
                     let next_incoming = {
@@ -3868,6 +4202,7 @@ mod server_impl {
             GpuJob::Prewarm { contract, .. } => contract
                 .as_deref()
                 .is_some_and(RequestContract::interactive_priority),
+            GpuJob::PrefillPrefix { .. } | GpuJob::Hibernate { .. } => false,
             GpuJob::DebugProfile { .. }
             | GpuJob::RecentTraces { .. }
             | GpuJob::PurgeDeviceCaches => true,
@@ -3885,17 +4220,52 @@ mod server_impl {
 
     /// Control jobs that do not touch `engine.concurrent` and can run safely between decode ticks.
     fn is_inline_control_job(job: &GpuJob) -> bool {
-        matches!(
-            job,
-            GpuJob::Prewarm { .. }
-            | GpuJob::RecentTraces { .. }
-            | GpuJob::PurgeDeviceCaches
-        )
+        let kind = match job {
+            GpuJob::Prewarm { .. } => super::protocol::WsControlKind::Prewarm,
+            GpuJob::PrefillPrefix { .. } => super::protocol::WsControlKind::PrefillPrefix,
+            GpuJob::Hibernate { .. } => super::protocol::WsControlKind::Hibernate,
+            GpuJob::RecentTraces { .. } => super::protocol::WsControlKind::RecentTraces,
+            GpuJob::PurgeDeviceCaches => super::protocol::WsControlKind::PurgeDeviceCaches,
+            GpuJob::DebugProfile { query, .. } => {
+                if query.runs_inline_between_ticks() {
+                    return true;
+                }
+                super::protocol::WsControlKind::DebugProfile
+            }
+            GpuJob::Generate(_) => return false,
+        };
+        super::protocol::is_ws_inline_control_kind(kind)
     }
 
     /// Control jobs that require `engine.concurrent` to be restored before running.
     fn is_drain_control_job(job: &GpuJob) -> bool {
-        matches!(job, GpuJob::DebugProfile { .. })
+        match job {
+            GpuJob::DebugProfile { query, .. } => query.needs_batch_drain(),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    mod debug_profile_dispatch_tests {
+        use super::{GpuJob, is_drain_control_job, is_inline_control_job};
+        use crate::live_server::protocol::DebugProfileQuery;
+
+        fn profile_job(query: DebugProfileQuery) -> GpuJob {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            std::mem::drop(reply_rx);
+            GpuJob::DebugProfile { query, reply_tx }
+        }
+
+        #[test]
+        fn counters_only_profile_query_runs_inline_without_draining_batches() {
+            let counters = profile_job(DebugProfileQuery::Counters);
+            assert!(is_inline_control_job(&counters));
+            assert!(!is_drain_control_job(&counters));
+
+            let full = profile_job(DebugProfileQuery::Full);
+            assert!(!is_inline_control_job(&full));
+            assert!(is_drain_control_job(&full));
+        }
     }
 
     fn take_job_id(next_job_id: &mut u64) -> u64 {
@@ -3962,8 +4332,12 @@ mod server_impl {
 
     fn process_gpu_job(engine: &mut LiveQwen4Engine, job: GpuJob) {
         match job {
-            GpuJob::DebugProfile { reply_tx } => {
-                let res = engine.profile_decode_breakdown();
+            GpuJob::DebugProfile { query, reply_tx } => {
+                let res = if query.runs_inline_between_ticks() {
+                    engine.profile_counters()
+                } else {
+                    engine.profile_decode_breakdown()
+                };
                 let _ = reply_tx.send(res);
             }
             GpuJob::Generate(job) => process_generate_job(engine, *job),
@@ -3986,6 +4360,37 @@ mod server_impl {
                     engine.prewarm_request_with_policy(contract.as_deref(), &vision_policy, &images)
                 });
                 let _ = reply_tx.send(result);
+            }
+            GpuJob::PrefillPrefix {
+                session_id,
+                tokens,
+                tenant_id,
+                run_id,
+                run_generation,
+                contract,
+                cache_key,
+                no_store,
+                ttl_secs,
+                cache_snapshot,
+                reply_tx,
+            } => {
+                let res = engine.prefill_prefix_only_ext(&WsPrefillEngineRequest {
+                    tokens: &tokens,
+                    session_id: session_id.as_deref(),
+                    tenant_id: tenant_id.as_deref(),
+                    run_id: run_id.as_deref(),
+                    run_generation,
+                    contract: contract.as_deref(),
+                    cache_key: cache_key.as_deref(),
+                    no_store,
+                    ttl_secs,
+                    cache_snapshot,
+                });
+                let _ = reply_tx.send(res);
+            }
+            GpuJob::Hibernate { reply_tx } => {
+                let stats = engine.hibernate_caches();
+                let _ = reply_tx.send(stats);
             }
             GpuJob::RecentTraces { reply_tx } => {
                 let _ = reply_tx.send(engine.recent_traces_json());
@@ -4054,9 +4459,10 @@ mod server_impl {
                 return Ok(());
             };
             let (reply_tx, reply_rx) = oneshot::channel();
+            let query = DebugProfileQuery::from_raw_path(&req.path);
             if state
                 .job_tx
-                .send(GpuJob::DebugProfile { reply_tx })
+                .send(GpuJob::DebugProfile { query, reply_tx })
                 .await
                 .is_err()
             {
@@ -4118,7 +4524,7 @@ mod server_impl {
                 stream.flush().await?;
             }
             ("GET", "/ping") => {
-                let is_ready = readiness.get_ready().await.is_some();
+                let is_ready = readiness.gate.is_prefill_ready();
                 let resp = format_ping_response(is_ready);
                 stream.write_all(resp.as_bytes()).await?;
                 stream.flush().await?;
@@ -4136,6 +4542,7 @@ mod server_impl {
                 };
                 let body = serde_json::to_string(&HealthPayload {
                     status: "ok",
+                    decode_ready: readiness.is_decode_ready(),
                     model: &state.served_model_name,
                     vision: state.vision_enabled,
                     mtp: state.mtp_enabled,
@@ -4204,6 +4611,81 @@ mod server_impl {
                 };
                 keep_alive = false;
                 handle_prewarm(&mut stream, &state, &req.headers, &req.body).await?;
+            }
+            ("POST", "/v1/admin/hibernate") => {
+                let Some(state) = readiness.get_ready().await else {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "model is still loading",
+                    )
+                    .await?;
+                    return Ok(());
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if state
+                    .job_tx
+                    .send(GpuJob::Hibernate { reply_tx })
+                    .await
+                    .is_err()
+                {
+                    write_error_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "GPU worker is not accepting requests",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                match reply_rx.await {
+                    Ok(stats) => {
+                        let body =
+                            serde_json::to_string(&stats).expect("serialize HibernateStats");
+                        write_json_response(&mut stream, 200, "OK", &body).await?;
+                    }
+                    Err(_) => {
+                        write_error_json(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            "GPU worker dropped hibernate channel",
+                        )
+                        .await?;
+                    }
+                }
+            }
+            ("GET", p) if super::protocol::is_ws_upgrade_path(p) => {
+                // Always upgrade immediately (never HTTP 503 during cold boot): if the GPU is
+                // still waking, `serve_ws_session_stream` announces `session_state: "waking"`,
+                // buffers incoming `system` / `image` / latest-wins `draft` frames, and flushes
+                // them the millisecond `prefill_ready` fires.
+                let upgrade_resp =
+                    match crate::ws_prefill::build_ws_upgrade_response(&req.headers.entries) {
+                        Ok(resp) => resp,
+                        Err(msg) => {
+                            write_error_json(&mut stream, 400, "Bad Request", msg).await?;
+                            return Ok(());
+                        }
+                    };
+                stream.write_all(upgrade_resp.as_bytes()).await?;
+                stream.flush().await?;
+                let readiness_for_ws = Arc::clone(&readiness);
+                crate::ws_prefill::serve_ws_session_stream(stream, async move {
+                    let state = readiness_for_ws.wait_prefill_ready().await?;
+                    let info = crate::ws_prefill::WsReadyInfo {
+                        tokenizer: Arc::clone(&state.tokenizer),
+                        model_name: state.served_model_name.clone(),
+                        max_seq_len: state.max_seq_len,
+                        vision_enabled: state.vision_enabled,
+                    };
+                    let backend: Arc<dyn crate::ws_prefill::WsSessionBackend> =
+                        Arc::new(LiveWsSessionBackend { state });
+                    Some((info, backend))
+                })
+                .await;
+                return Ok(());
             }
             ("GET", "/debug/ecu") => {
                 let Some(state) = readiness.get_ready().await else {
@@ -4730,7 +5212,7 @@ mod server_impl {
             }
         };
 
-        let resolved_thinking_budget = super::protocol::clamp_default_thinking_budget_for_structured_output(
+        let resolved_thinking_budget = super::protocol::clamp_default_thinking_budget_for_request(
             resolve_thinking_budget(effective_effort, req.thinking_budget, header_thinking_budget),
             gen_input.max_tokens,
             gen_input.json_schema.is_some(),
@@ -4902,8 +5384,10 @@ mod server_impl {
                         }
                     }
                 }
-                let mut combined_reasoning = String::new();
-                let mut combined_content = String::new();
+                // Emit one SSE `data:` frame per accepted token inside a single `wire_buf` write
+                // (zero extra syscalls) so clients observe per-token inter-token latency (~0.1 ms
+                // for speculative burst tokens 2..N instead of whole-round 6.5 ms bursts).
+                let mut token_frames: Vec<(String, String)> = Vec::with_capacity(batch.len());
                 let mut combined_tool_deltas = Vec::new();
                 let mut combined_tool_calls = Vec::new();
                 let mut first_tool_err: Option<String> = None;
@@ -4918,8 +5402,9 @@ mod server_impl {
                             if first_tool_err.is_none() {
                                 first_tool_err = parsed.tool_call_errors.into_iter().next();
                             }
-                            combined_reasoning.push_str(&parsed.reasoning_content);
-                            combined_content.push_str(&parsed.content);
+                            if !parsed.reasoning_content.is_empty() || !parsed.content.is_empty() {
+                                token_frames.push((parsed.reasoning_content, parsed.content));
+                            }
                             combined_tool_deltas.extend(parsed.tool_call_deltas);
                             combined_tool_calls.extend(parsed.tool_calls);
                         }
@@ -4931,8 +5416,9 @@ mod server_impl {
                             if first_tool_err.is_none() {
                                 first_tool_err = tail.tool_call_errors.into_iter().next();
                             }
-                            combined_reasoning.push_str(&tail.reasoning_content);
-                            combined_content.push_str(&tail.content);
+                            if !tail.reasoning_content.is_empty() || !tail.content.is_empty() {
+                                token_frames.push((tail.reasoning_content, tail.content));
+                            }
                             combined_tool_deltas.extend(tail.tool_call_deltas);
                             combined_tool_calls.extend(tail.tool_calls);
                             finished = Some((finish_reason, summary, queue_wait_us));
@@ -4962,7 +5448,7 @@ mod server_impl {
                 }
                 let mut wire_buf = Vec::new();
                 ensure_headers_and_role(&mut wire_buf, &mut headers_sent, *keep_alive);
-                if !combined_reasoning.is_empty() || !combined_content.is_empty() {
+                for (reasoning, content) in token_frames {
                     let chunk = StreamChunkPayload {
                         id: completion_id.clone(),
                         object: "chat.completion.chunk",
@@ -4972,9 +5458,8 @@ mod server_impl {
                             index: 0,
                             delta: StreamDeltaPayload {
                                 role: None,
-                                reasoning_content: (!combined_reasoning.is_empty())
-                                    .then_some(combined_reasoning),
-                                content: (!combined_content.is_empty()).then_some(combined_content),
+                                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                                content: (!content.is_empty()).then_some(content),
                                 tool_calls: None,
                             },
                             finish_reason: None,
@@ -5212,6 +5697,531 @@ mod server_impl {
         }
 
         Ok(())
+    }
+
+    fn format_sha256_hex(bytes: &[u8; 32]) -> String {
+        let mut out = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Production [`crate::ws_prefill::WsSessionBackend`] backing `/v1/ws`, `/v1/ws/prefill`,
+    /// and `/v1/ws/session` on top of `qwen4_live_server`'s GPU worker queue.
+    struct LiveWsSessionBackend {
+        state: Arc<AppState>,
+    }
+
+    impl crate::ws_prefill::WsSessionBackend for LiveWsSessionBackend {
+        fn prefill(
+            &self,
+            req: crate::ws_prefill::WsPrefillDispatch,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<PrefixPrefillStats, String>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                let tenant_scope = req.tenant_id.as_deref().unwrap_or("__generic__");
+                let run_scope = req.run_id.as_deref().unwrap_or("__generic_turns__");
+                let run_admission =
+                    self.state
+                        .run_fence
+                        .admit(tenant_scope, run_scope, Instant::now());
+                let deleted_run = run_admission == qwen4_cache::RunAdmission::Deleted;
+                let run_generation = match run_admission {
+                    qwen4_cache::RunAdmission::Live(generation) => generation,
+                    qwen4_cache::RunAdmission::Deleted => qwen4_cache::RunGeneration::default(),
+                };
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let job = GpuJob::PrefillPrefix {
+                    session_id: req.session_id,
+                    tokens: req.tokens,
+                    tenant_id: req.tenant_id,
+                    run_id: req.run_id,
+                    run_generation,
+                    contract: req.contract,
+                    cache_key: req.cache_key,
+                    no_store: req.no_store || deleted_run,
+                    ttl_secs: req.ttl_secs,
+                    cache_snapshot: req.cache_snapshot && !deleted_run,
+                    reply_tx,
+                };
+                if self.state.job_tx.send(job).await.is_err() {
+                    return Err("GPU worker is not accepting requests".to_string());
+                }
+                match reply_rx.await {
+                    Ok(Ok(stats)) => Ok(stats),
+                    Ok(Err(err)) => Err(format!("{err:#}")),
+                    Err(_) => Err("GPU worker dropped prefill channel".to_string()),
+                }
+            })
+        }
+
+        fn prewarm_image(
+            &self,
+            req: crate::ws_prefill::WsImageDispatch,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<crate::ws_prefill::WsImageAckStats, String>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                if !self.state.vision_enabled {
+                    return Err("server was started without vision support".to_string());
+                }
+                if req.no_store {
+                    return Err("image prewarm is forbidden when no_store is enabled".to_string());
+                }
+                let url = match (req.url.as_deref(), req.sha256.as_deref()) {
+                    (Some(u), _) if !u.trim().is_empty() => u.trim().to_string(),
+                    (_, Some(h)) if !h.trim().is_empty() => {
+                        let clean = h.trim();
+                        if clean.starts_with("perence-sha256:") {
+                            clean.to_string()
+                        } else {
+                            format!("perence-sha256:{clean}")
+                        }
+                    }
+                    _ => return Err("image frame requires either `url` or `sha256`".to_string()),
+                };
+
+                let url_policy = self.state.url_policy.clone();
+                let ext = Arc::clone(&self.state.extension);
+                let max_image_pixels = self.state.max_image_pixels;
+                let inputs = tokio::task::spawn_blocking(move || {
+                    resolve_image_urls(std::iter::once(url.as_str()), &url_policy, &*ext)
+                })
+                .await
+                .map_err(|e| format!("image resolve join error: {e}"))?
+                .map_err(|e| format!("{e:#}"))?;
+                let first = inputs
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "no image resolved".to_string())?;
+                let sha = first.sha256();
+                let sha_hex = format_sha256_hex(&sha);
+
+                let cached = self
+                    .state
+                    .vision_index
+                    .read()
+                    .expect("vision index read")
+                    .lookup(req.tenant_id.as_deref(), &sha, Instant::now())
+                    .is_some();
+                if cached {
+                    return Ok(crate::ws_prefill::WsImageAckStats {
+                        sha256: sha_hex,
+                        cached: true,
+                        encode_ms: 0.0,
+                    });
+                }
+
+                let decoded = tokio::task::spawn_blocking(move || {
+                    prepare_images(&[first], &[None], max_image_pixels)
+                })
+                .await
+                .map_err(|e| format!("image decode join error: {e}"))?
+                .map_err(|e| format!("{e:#}"))?;
+                let img = decoded
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "failed to decode image".to_string())?;
+                let grid = img.grid_thw;
+
+                let tenant_scope = req.tenant_id.as_deref().unwrap_or("__generic__");
+                let run_scope = req.run_id.as_deref().unwrap_or("__generic_turns__");
+                let run_generation = match self.state.run_fence.admit(
+                    tenant_scope,
+                    run_scope,
+                    Instant::now(),
+                ) {
+                    qwen4_cache::RunAdmission::Live(generation) => generation,
+                    qwen4_cache::RunAdmission::Deleted => {
+                        return Err("run has been deleted".to_string());
+                    }
+                };
+                let vision_policy = crate::gpu_engine::VisionCachePolicy::for_prewarm_scoped(
+                    None,
+                    req.tenant_id.as_deref(),
+                    req.run_id.as_deref(),
+                    Some(req.ttl_secs.max(1)),
+                    run_generation,
+                    req.cache_key.is_some(),
+                );
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let job = GpuJob::Prewarm {
+                    contract: None,
+                    vision_policy,
+                    images: vec![(sha, img)],
+                    bake_l1_tokens: None,
+                    reply_tx,
+                };
+                if self.state.job_tx.send(job).await.is_err() {
+                    return Err("GPU worker is not accepting requests".to_string());
+                }
+                let stats = match reply_rx.await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => return Err(format!("{err:#}")),
+                    Err(_) => return Err("GPU worker dropped prewarm channel".to_string()),
+                };
+                if stats.images_stored > 0 || stats.images_already_cached > 0 {
+                    let expires_at = Instant::now() + Duration::from_secs(req.ttl_secs.max(1));
+                    let mut idx = self.state.vision_index.write().expect("vision index write");
+                    idx.insert(
+                        req.tenant_id.as_deref(),
+                        sha,
+                        grid,
+                        req.run_id.as_deref(),
+                        expires_at,
+                    );
+                }
+                Ok(crate::ws_prefill::WsImageAckStats {
+                    sha256: sha_hex,
+                    cached: stats.images_already_cached > 0 && stats.images_encoded == 0,
+                    encode_ms: stats.vision_ms,
+                })
+            })
+        }
+
+        fn commit(
+            &self,
+            req: crate::ws_prefill::WsCommitDispatch,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            mpsc::UnboundedReceiver<crate::ws_prefill::WsCommitEvent>,
+                            String,
+                        >,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async move {
+                let started = Instant::now();
+                let mut sampling = crate::qwen4_sampler::SamplingParams::default();
+                if let Some(t) = req.temperature {
+                    sampling.temperature = t;
+                }
+                if let Some(p) = req.top_p {
+                    sampling.top_p = p;
+                }
+                if let Some(k) = req.top_k {
+                    sampling.top_k = k.max(0) as usize;
+                }
+                if let Some(m) = req.min_p {
+                    sampling.min_p = m;
+                }
+                if let Some(rp) = req.repetition_penalty {
+                    sampling.repetition_penalty = rp;
+                }
+                if let Some(pp) = req.presence_penalty {
+                    sampling.presence_penalty = pp;
+                }
+                if let Some(seed) = req.seed {
+                    sampling.seed = seed;
+                }
+
+                let json_schema =
+                    super::protocol::extract_response_format_schema(req.response_format.as_ref());
+                let active_tools = req.tools.unwrap_or_default();
+                let response_tools = if json_schema.is_some() {
+                    Vec::new()
+                } else {
+                    active_tools.clone()
+                };
+                let tools_json = (!active_tools.is_empty())
+                    .then(|| serde_json::to_string(&active_tools).expect("serialize WS tools"));
+
+                let effective_effort = req.effective_effort;
+                let max_tokens = req.max_tokens.unwrap_or(2048);
+                let explicit_budget: Option<usize> = match req.thinking_budget.as_deref() {
+                    Some(raw) => Some(raw.trim().parse::<usize>().map_err(|_| {
+                        format!(
+                            "thinking_budget must be a non-negative integer, got {raw:?}"
+                        )
+                    })?),
+                    None => None,
+                };
+                let resolved_thinking_budget =
+                    super::protocol::clamp_default_thinking_budget_for_request(
+                        resolve_thinking_budget(effective_effort, explicit_budget, None),
+                        max_tokens,
+                        json_schema.is_some(),
+                        tools_json.is_some(),
+                        explicit_budget.is_some(),
+                    );
+
+                let blind_cache_key = match req.cache_key.as_deref() {
+                    Some(raw) => Some(
+                        crate::tool_routing::BlindCacheKey::parse(raw)
+                            .ok_or_else(|| "invalid cache_key: expected 44-char base64".to_string())?,
+                    ),
+                    None => None,
+                };
+                let tenant_scope = req.tenant_id.as_deref().unwrap_or("__generic__");
+                let run_scope = req.run_id.as_deref().unwrap_or("__generic_turns__");
+                let run_admission =
+                    self.state
+                        .run_fence
+                        .admit(tenant_scope, run_scope, Instant::now());
+                let deleted_run = run_admission == qwen4_cache::RunAdmission::Deleted;
+                let run_generation = match run_admission {
+                    qwen4_cache::RunAdmission::Live(generation) => generation,
+                    qwen4_cache::RunAdmission::Deleted => qwen4_cache::RunGeneration::default(),
+                };
+                let allow_cache_read = !req.no_store && !deleted_run;
+                let allow_cache_write = allow_cache_read && blind_cache_key.is_none();
+                let json_lookahead = req.response_format.as_ref().and_then(|rf| {
+                    crate::JsonSchemaLookahead::from_response_format_with_ext(
+                        rf,
+                        &*self.state.extension,
+                    )
+                });
+
+                let (prompt_tokens, pos_t, pos_h, pos_w, images, vision_inputs, vision_claims) =
+                    if req.image_urls.is_empty() {
+                        let (pos_t, pos_h, pos_w) =
+                            compute_mrope_positions(&req.prompt_tokens, &[], IMAGE_PAD_ID, 2);
+                        (
+                            req.prompt_tokens,
+                            pos_t,
+                            pos_h,
+                            pos_w,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                        )
+                    } else {
+                        if !self.state.vision_enabled {
+                            return Err("commit contains attached images, but server was started without vision support".to_string());
+                        }
+                        let image_urls = req.image_urls;
+                        let url_policy = self.state.url_policy.clone();
+                        let ext_for_images = Arc::clone(&self.state.extension);
+                        let resolved_inputs = tokio::task::spawn_blocking(move || {
+                            super::protocol::resolve_image_urls_for_ws(
+                                image_urls.iter().map(String::as_str),
+                                &url_policy,
+                                &*ext_for_images,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("WS image resolve join error: {e}"))?
+                        .map_err(|e| format!("{e:#}"))?;
+
+                        let plaintext_vision_read = allow_cache_read && blind_cache_key.is_none();
+                        let claims = super::protocol::claim_vision_embeddings(
+                            &mut self.state.vision_index.write().expect("vision index lock"),
+                            &mut crate::gpu_engine::lock_run_scoped(&self.state.run_scoped.vision),
+                            req.tenant_id.as_deref(),
+                            &resolved_inputs,
+                            plaintext_vision_read,
+                            Instant::now(),
+                            SystemTime::now(),
+                        )
+                        .map_err(|missing| {
+                            format!(
+                                "attached image cache miss for {} hash reference(s); resend bytes",
+                                missing.len()
+                            )
+                        })?;
+
+                        let max_image_pixels = self.state.max_image_pixels;
+                        let max_seq_len = self.state.max_seq_len;
+                        let raw_prompt_tokens = req.prompt_tokens;
+                        let spliced = tokio::task::spawn_blocking(move || {
+                            let res = super::protocol::splice_ws_commit_images(
+                                raw_prompt_tokens,
+                                &resolved_inputs,
+                                &claims,
+                                max_image_pixels,
+                                max_seq_len,
+                            )?;
+                            Ok::<_, anyhow::Error>((res, claims))
+                        })
+                        .await
+                        .map_err(|e| format!("WS image decode join error: {e}"))?
+                        .map_err(|e| format!("{e:#}"))?;
+
+                        let (spliced, claims) = spliced;
+                        if allow_cache_write && !spliced.fresh_grids.is_empty() {
+                            let expires_at =
+                                Instant::now() + Duration::from_secs(req.ttl_secs.max(1));
+                            let mut idx =
+                                self.state.vision_index.write().expect("vision index write");
+                            for (sha, grid) in &spliced.fresh_grids {
+                                idx.insert(
+                                    req.tenant_id.as_deref(),
+                                    *sha,
+                                    *grid,
+                                    req.run_id.as_deref(),
+                                    expires_at,
+                                );
+                            }
+                        }
+                        let vision_inputs = (!spliced.image_hashes.is_empty()
+                            && plaintext_vision_read)
+                            .then_some(spliced.image_hashes);
+                        (
+                            spliced.prompt_tokens,
+                            spliced.pos_t,
+                            spliced.pos_h,
+                            spliced.pos_w,
+                            spliced.images,
+                            vision_inputs,
+                            claims,
+                        )
+                    };
+                let req_num = self.state.next_req_id.fetch_add(1, Ordering::Relaxed);
+                let completion_id = format!("ws-chatcmpl-{req_num}");
+
+                let (event_tx, mut event_rx) = mpsc::unbounded_channel::<StreamEvent>();
+                let stop_flag = Arc::clone(&req.stop_flag);
+                let job = GpuJob::Generate(Box::new(GenerateJob {
+                    input: GenerateInput {
+                        prompt_tokens,
+                        pos_t,
+                        pos_h,
+                        pos_w,
+                        images,
+                        sampling,
+                        max_tokens,
+                        tool_hint: None,
+                        json_lookahead,
+                        json_schema,
+                    },
+                    ext: GenerateRequestExt {
+                        contract: None,
+                        priority: Some(if req.interactive {
+                            crate::tool_routing::RequestPriority::Interactive
+                        } else {
+                            crate::tool_routing::RequestPriority::Background
+                        }),
+                        tools_json,
+                        vision_inputs,
+                        request_id: Some(completion_id),
+                        blind_cache_key,
+                        cache_turn: None,
+                        final_turn: false,
+                        thinking_budget_soft: resolved_thinking_budget.map(|b| b.soft_tokens),
+                        thinking_budget_hard: resolved_thinking_budget.map(|b| b.hard_tokens),
+                        generic_prefix_cache_ttl_secs: (allow_cache_read && allow_cache_write)
+                            .then_some(req.ttl_secs.max(1)),
+                        generic_prefix_cache_write: allow_cache_write,
+                        generic_prefix_cache_tenant: req.tenant_id,
+                        generic_run_id: req.run_id,
+                        run_generation,
+                        vision_claims,
+                    },
+                    enqueued_at: Instant::now(),
+                    event_tx,
+                    stop_flag: Arc::clone(&stop_flag),
+                    interactive: req.interactive,
+                    resolved_thinking_budget,
+                }));
+
+                if self.state.job_tx.send(job).await.is_err() {
+                    return Err("GPU worker is not accepting requests".to_string());
+                }
+
+                let (ws_tx, ws_rx) = mpsc::unbounded_channel();
+                let tok = Arc::clone(&self.state.tokenizer);
+                let stop_sequences = req.stop;
+                let thinking_open = effective_effort != ReasoningEffort::Off;
+                tokio::spawn(async move {
+                    let mut consumer = TokenStreamConsumer::new(
+                        tok,
+                        stop_sequences,
+                        thinking_open,
+                        &response_tools,
+                    );
+                    let mut all_tool_calls: Vec<ToolCallPayload> = Vec::new();
+                    while let Some(ev) = event_rx.recv().await {
+                        match ev {
+                            StreamEvent::Token(tok_id) => {
+                                let (parsed, hit_stop) = consumer.push_token(tok_id);
+                                if hit_stop {
+                                    stop_flag.store(true, Ordering::Relaxed);
+                                }
+                                for tc in parsed.tool_calls {
+                                    let idx = all_tool_calls.len();
+                                    all_tool_calls.push(ToolCallPayload {
+                                        id: format!("call_ws_{idx}"),
+                                        kind: "function",
+                                        function: ToolCallFunctionPayload {
+                                            name: tc.name,
+                                            arguments: tc.arguments_json,
+                                        },
+                                    });
+                                }
+                                if !parsed.content.is_empty() || !parsed.reasoning_content.is_empty()
+                                {
+                                    let reasoning_delta = (!parsed.reasoning_content.is_empty())
+                                        .then_some(parsed.reasoning_content);
+                                    if ws_tx
+                                        .send(crate::ws_prefill::WsCommitEvent::Token {
+                                            delta: parsed.content,
+                                            reasoning_delta,
+                                        })
+                                        .is_err()
+                                    {
+                                        stop_flag.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                            StreamEvent::Done { summary, .. } => {
+                                let (tail, finish_reason) = consumer.finish(summary.finish_reason);
+                                for tc in tail.tool_calls {
+                                    let idx = all_tool_calls.len();
+                                    all_tool_calls.push(ToolCallPayload {
+                                        id: format!("call_ws_{idx}"),
+                                        kind: "function",
+                                        function: ToolCallFunctionPayload {
+                                            name: tc.name,
+                                            arguments: tc.arguments_json,
+                                        },
+                                    });
+                                }
+                                if !tail.content.is_empty() || !tail.reasoning_content.is_empty() {
+                                    let reasoning_delta = (!tail.reasoning_content.is_empty())
+                                        .then_some(tail.reasoning_content);
+                                    let _ = ws_tx.send(crate::ws_prefill::WsCommitEvent::Token {
+                                        delta: tail.content,
+                                        reasoning_delta,
+                                    });
+                                }
+                                let tool_calls = (!all_tool_calls.is_empty()).then(|| {
+                                    serde_json::to_value(&all_tool_calls)
+                                        .expect("serialize WS tool_calls")
+                                });
+                                let _ = ws_tx.send(crate::ws_prefill::WsCommitEvent::Done {
+                                    finish_reason: finish_reason.to_string(),
+                                    prompt_tokens: summary.prompt_tokens,
+                                    completion_tokens: summary.completion_tokens,
+                                    reused_tokens: summary.prefix_reused_tokens
+                                        + summary.session_cache_reused_tokens,
+                                    ttft_ms: summary.ttft_ms,
+                                    total_ms: started.elapsed().as_secs_f64() * 1000.0,
+                                    tool_calls,
+                                });
+                                break;
+                            }
+                            StreamEvent::Error(msg) => {
+                                let _ = ws_tx.send(crate::ws_prefill::WsCommitEvent::Error(msg));
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                Ok(ws_rx)
+            })
+        }
     }
 
     /// `POST /v1/prewarm`: loads the contract's `.q4state` into VRAM and ViT-encodes any images
@@ -5825,6 +6835,22 @@ mod server_impl {
                 extension: Arc::new(crate::extension::DefaultRequestExtension),
                 pending_device_purge: Arc::new(AtomicBool::new(false)),
             })
+        }
+
+        #[tokio::test]
+        async fn cache_expiry_does_not_keep_the_gpu_queue_open_after_shutdown() {
+            let (job_tx, mut jobs) = mpsc::channel(1);
+            let state = review_state(job_tx, review_caches(None), None);
+            let readiness = ServerReadiness::new();
+            readiness.set_ready(Arc::clone(&state)).await;
+            spawn_cache_expiry(state);
+            readiness.close();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), jobs.recv())
+                    .await
+                    .expect("the idle GPU worker must not wait for the expiry timer")
+                    .is_none()
+            );
         }
 
         fn chat_request(headers: &str, body: &serde_json::Value) -> String {
@@ -7448,6 +8474,43 @@ mod tests {
     }
 
     #[test]
+    fn debug_profile_counters_query_is_parsed_on_the_same_route() {
+        use super::protocol::{DebugProfileQuery, is_debug_profile_route};
+
+        assert!(is_debug_profile_route("GET", "/debug/profile?counters=1"));
+        assert_eq!(
+            DebugProfileQuery::from_raw_path("/debug/profile"),
+            DebugProfileQuery::Full
+        );
+        assert_eq!(
+            DebugProfileQuery::from_raw_path("/debug/profile?foo=1"),
+            DebugProfileQuery::Full
+        );
+        assert_eq!(
+            DebugProfileQuery::from_raw_path("/debug/profile?counters=1"),
+            DebugProfileQuery::Counters
+        );
+        assert_eq!(
+            DebugProfileQuery::from_raw_path("/debug/profile?foo=1&counters=1"),
+            DebugProfileQuery::Counters
+        );
+        assert_eq!(
+            DebugProfileQuery::from_raw_path("/debug/profile?counters=0"),
+            DebugProfileQuery::Full
+        );
+        assert_eq!(
+            DebugProfileQuery::from_raw_path("/debug/profile?counters"),
+            DebugProfileQuery::Full
+        );
+
+        // Only the full profile resets request state, so only it may stop batch admissions.
+        assert!(!DebugProfileQuery::Full.runs_inline_between_ticks());
+        assert!(DebugProfileQuery::Full.needs_batch_drain());
+        assert!(DebugProfileQuery::Counters.runs_inline_between_ticks());
+        assert!(!DebugProfileQuery::Counters.needs_batch_drain());
+    }
+
+    #[test]
     fn v12_cli_parses_qwen4_mtp_steps_env_and_defaults_enable_mtp_to_3() {
         use std::collections::HashMap;
 
@@ -7628,6 +8691,36 @@ mod tests {
         assert!(!from_flag.max_seq_len_auto);
 
         let bad_env: HashMap<&str, &str> = HashMap::from([("MAX_SEQ_LEN", "lots")]);
+        assert!(
+            super::protocol::parse_cli_with_env(&[], |k| bad_env.get(k).map(|v| (*v).to_string()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pro6000_vit_max_pixels_env_var_and_cli_override() {
+        use std::collections::HashMap;
+
+        let default_cfg = super::protocol::parse_cli_with_env(&[], |_| None)
+            .expect("default CLI")
+            .expect("not help");
+        assert_eq!(default_cfg.max_image_pixels, 1_048_576);
+
+        // 1080p aligned to 32px merge factor: 1920 * 1088 = 2_088_960
+        let env_map: HashMap<&str, &str> = HashMap::from([("VIT_MAX_PIXELS", "2088960")]);
+        let env_lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
+        let from_env = super::protocol::parse_cli_with_env(&[], env_lookup)
+            .expect("parse VIT_MAX_PIXELS")
+            .expect("not help");
+        assert_eq!(from_env.max_image_pixels, 2_088_960);
+
+        let flag = vec!["--max-image-pixels".to_string(), "1048576".to_string()];
+        let from_flag = super::protocol::parse_cli_with_env(&flag, env_lookup)
+            .expect("flag overrides env")
+            .expect("not help");
+        assert_eq!(from_flag.max_image_pixels, 1_048_576);
+
+        let bad_env: HashMap<&str, &str> = HashMap::from([("VIT_MAX_PIXELS", "huge")]);
         assert!(
             super::protocol::parse_cli_with_env(&[], |k| bad_env.get(k).map(|v| (*v).to_string()))
                 .is_err()
@@ -9183,6 +10276,40 @@ mod tests {
     }
 
     #[test]
+    fn pro6000_pass1_prose_thinking_budget_clamp_and_realtime_ws_route() {
+        use super::protocol::{clamp_default_thinking_budget_for_request, is_ws_upgrade_path};
+        use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
+
+        let low = ReasoningEffort::Low.default_thinking_budget();
+        // Prose max_tokens=512 clamps Low (1024) down to 281 (55%) so 45% stays for visible answer.
+        assert_eq!(
+            clamp_default_thinking_budget_for_request(low, 512, false, false, false),
+            ThinkingBudget::from_hard_cap(281)
+        );
+        // Prose max_tokens=1024 clamps Low (1024) down to 563 (55%).
+        assert_eq!(
+            clamp_default_thinking_budget_for_request(low, 1024, false, false, false),
+            ThinkingBudget::from_hard_cap(563)
+        );
+        // Prose max_tokens=2048 leaves Low untouched.
+        assert_eq!(
+            clamp_default_thinking_budget_for_request(low, 2048, false, false, false),
+            low
+        );
+        // Explicit override is never clamped.
+        let explicit = ThinkingBudget::from_hard_cap(800);
+        assert_eq!(
+            clamp_default_thinking_budget_for_request(explicit, 512, false, false, true),
+            explicit
+        );
+        // /v1/realtime and query-string variants match WebSocket upgrade paths.
+        assert!(is_ws_upgrade_path("/v1/realtime"));
+        assert!(is_ws_upgrade_path("/v1/realtime?model=Qwen4-35B-A3B-NVFP4"));
+        assert!(is_ws_upgrade_path("/v1/ws/session"));
+        assert!(!is_ws_upgrade_path("/v1/chat/completions"));
+    }
+
+    #[test]
     fn w7_resolve_thinking_budget_body_over_header_over_effort_default() {
         use super::protocol::{parse_thinking_budget_header, resolve_thinking_budget};
         use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
@@ -10012,5 +11139,162 @@ mod tests {
             !line.contains("256 on GB10"),
             "CLI --help must not retain stale '256 on GB10' default, got: {line}"
         );
+    }
+
+    #[tokio::test]
+    async fn tdd_two_stage_readiness_wakes_waiters_and_tracks_decode_ready() {
+        use super::protocol::{ReadinessGate, format_ping_response};
+
+        let gate = std::sync::Arc::new(ReadinessGate::<String>::new());
+        assert_eq!(gate.get_ready(), None);
+        assert!(!gate.is_prefill_ready());
+        assert!(!gate.is_decode_ready());
+        assert!(format_ping_response(gate.is_prefill_ready()).starts_with("HTTP/1.1 204"));
+
+        let waiter_gate = std::sync::Arc::clone(&gate);
+        let waiter = tokio::spawn(async move { waiter_gate.wait_prefill_ready().await });
+
+        tokio::task::yield_now().await;
+        gate.set_prefill_ready("engine-ready".to_string());
+
+        let got = waiter.await.expect("waiter task join");
+        assert_eq!(got.as_deref(), Some("engine-ready"));
+        assert_eq!(gate.get_ready().as_deref(), Some("engine-ready"));
+        assert!(gate.is_prefill_ready());
+        assert!(!gate.is_decode_ready());
+        assert!(format_ping_response(gate.is_prefill_ready()).starts_with("HTTP/1.1 200"));
+
+        gate.set_decode_ready();
+        assert!(gate.is_decode_ready());
+
+        // Closing a fresh gate wakes waiters with None.
+        let closing_gate = std::sync::Arc::new(ReadinessGate::<String>::new());
+        let w2_gate = std::sync::Arc::clone(&closing_gate);
+        let w2 = tokio::spawn(async move { w2_gate.wait_prefill_ready().await });
+        tokio::task::yield_now().await;
+        closing_gate.close();
+        assert_eq!(w2.await.expect("w2 join"), None);
+    }
+
+    #[test]
+    fn tdd_readiness_gate_transitions_without_active_subscribers() {
+        use super::protocol::ReadinessGate;
+
+        let gate = ReadinessGate::<String>::new();
+        assert_eq!(gate.get_ready(), None);
+        gate.set_prefill_ready("engine-ready".to_string());
+        assert_eq!(gate.get_ready().as_deref(), Some("engine-ready"));
+        assert!(gate.is_prefill_ready());
+        gate.close();
+        assert_eq!(gate.get_ready(), None);
+        assert!(!gate.is_prefill_ready());
+    }
+
+    #[test]
+    fn tdd_ws_prefill_prefix_runs_inline_between_active_generate_ticks_without_starvation() {
+        use super::protocol::{PriorityLanes, WsControlKind, is_ws_inline_control_kind};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum FakeJob {
+            Generate(&'static str),
+            PrefillPrefix(&'static str),
+            Hibernate,
+            DebugProfile,
+        }
+
+        let kind_of = |j: &FakeJob| match j {
+            FakeJob::Generate(_) => None,
+            FakeJob::PrefillPrefix(_) => Some(WsControlKind::PrefillPrefix),
+            FakeJob::Hibernate => Some(WsControlKind::Hibernate),
+            FakeJob::DebugProfile => Some(WsControlKind::DebugProfile),
+        };
+        let is_control = |j: &FakeJob| kind_of(j).is_some();
+        let is_inline = |j: &FakeJob| kind_of(j).is_some_and(is_ws_inline_control_kind);
+        let is_drain = |j: &FakeJob| matches!(kind_of(j), Some(WsControlKind::DebugProfile));
+        let never_cancelled = |_: &FakeJob| false;
+
+        let mut lanes = PriorityLanes::<FakeJob>::default();
+        lanes.push(FakeJob::Generate("gen-1"), true);
+        lanes.push(FakeJob::PrefillPrefix("ws-draft-1"), false);
+        lanes.push(FakeJob::Generate("gen-2"), true);
+        lanes.push(FakeJob::Hibernate, false);
+
+        // Active Generate admissions are NEVER blocked by PrefillPrefix or Hibernate.
+        assert_eq!(
+            lanes.pop_batch_admission(never_cancelled, is_control, is_drain),
+            Some(FakeJob::Generate("gen-1"))
+        );
+        // Between decode ticks, `pop_control_only` pops PrefillPrefix immediately (no starvation!).
+        assert_eq!(
+            lanes.pop_control_only(never_cancelled, is_inline),
+            Some(FakeJob::PrefillPrefix("ws-draft-1"))
+        );
+        // Next Generate still admits cleanly, and Hibernate also runs inline when queued.
+        assert_eq!(
+            lanes.pop_batch_admission(never_cancelled, is_control, is_drain),
+            Some(FakeJob::Generate("gen-2"))
+        );
+        assert_eq!(
+            lanes.pop_control_only(never_cancelled, is_inline),
+            Some(FakeJob::Hibernate)
+        );
+        // DebugProfile still drains batches as before.
+        assert!(is_ws_inline_control_kind(WsControlKind::Prewarm));
+        assert!(is_ws_inline_control_kind(WsControlKind::RecentTraces));
+        assert!(is_ws_inline_control_kind(WsControlKind::PurgeDeviceCaches));
+        lanes.push(FakeJob::DebugProfile, true);
+        lanes.push(FakeJob::Generate("gen-3"), true);
+        assert_eq!(
+            lanes.pop_batch_admission(never_cancelled, is_control, is_drain),
+            None
+        );
+    }
+
+    #[test]
+    fn tdd_codex_4_ws_commit_vision_splice_expands_image_pads_and_builds_3d_mrope() {
+        use crate::qwen4_tokenizer::{IMAGE_PAD_ID, VISION_END_ID, VISION_START_ID};
+
+        // Tiny valid 28x28 RGB PNG as a data URL.
+        let img = image::RgbImage::from_pixel(28, 28, image::Rgb([12, 34, 56]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        use base64::Engine as _;
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+
+        let raw_prompt = vec![10, 20, VISION_START_ID, IMAGE_PAD_ID, VISION_END_ID, 30, 40];
+        let ext = crate::extension::DefaultRequestExtension;
+        let policy = crate::qwen4_vision::VisionUrlPolicy::default();
+        let inputs =
+            super::protocol::resolve_image_urls_for_ws(std::iter::once(url.as_str()), &policy, &ext)
+                .expect("resolve ws image");
+        let claims = vec![None];
+        let spliced = super::protocol::splice_ws_commit_images(
+            raw_prompt,
+            &inputs,
+            &claims,
+            1_048_576,
+            4096,
+        )
+        .expect("splice ws commit images");
+
+        assert_eq!(spliced.images.len(), 1);
+        assert_eq!(spliced.image_hashes.len(), 1);
+        assert_eq!(spliced.fresh_grids.len(), 1);
+        let grid = spliced.images[0].grid_thw;
+        let expected_pads = grid.0 * (grid.1 / 2) * (grid.2 / 2);
+        let actual_pads = spliced
+            .prompt_tokens
+            .iter()
+            .filter(|&&t| t == IMAGE_PAD_ID)
+            .count();
+        assert_eq!(actual_pads, expected_pads);
+        assert_eq!(spliced.pos_t.len(), spliced.prompt_tokens.len());
+        assert_eq!(spliced.pos_h.len(), spliced.prompt_tokens.len());
+        assert_eq!(spliced.pos_w.len(), spliced.prompt_tokens.len());
     }
 }

@@ -104,11 +104,118 @@ class WatchdogStaticTests(unittest.TestCase):
                 f"Expected Tripwire 16 static failure, got: {res.errors}",
             )
 
+    def test_catches_sm120a_cubin_built_from_base_cu_without_wide_sm_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            al = make_fixture(
+                root,
+                cu="",
+                rs="fn noop() {}\n",
+                sh=(
+                    "nvcc -O3 -gencode arch=compute_120a,code=sm_120a -cubin "
+                    "crates/qwen4-kernels/kernels/qwen4_sm120.cu -o target/qwen4_sm120a.cubin\n"
+                ),
+            )
+            res = watchdog_static.audit_repo(root, al)
+            self.assertTrue(
+                any("MISSING WIDE-SM120A OVERLAY" in e for e in res.errors),
+                f"Expected missing wide-SM120A overlay error, got: {res.errors}",
+            )
+
+    def test_split_gpu_engine_directory_scanned_and_tests_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "crates/qwen4-kernels/kernels").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-server/src/gpu_engine/tests").mkdir(parents=True, exist_ok=True)
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-kernels/kernels/test.cu").write_text(
+                'extern "C" __global__ void split_live_k(int n) {}\n'
+                'extern "C" __global__ void split_unlaunched_k(int n) {}\n',
+                encoding="utf-8",
+            )
+            (root / "crates/qwen4-server/src/gpu_engine/config_and_types.rs").write_text(
+                "pub(in crate::gpu_engine) struct Kernels {\n"
+                "    pub(in crate::gpu_engine) split_live_k: Option<CudaFunction>,\n"
+                "    pub(in crate::gpu_engine) split_unlaunched_k: Option<CudaFunction>,\n"
+                "}\n"
+                'fn load() { let split_live_k = opt("split_live_k"); let split_unlaunched_k = opt("split_unlaunched_k"); }\n',
+                encoding="utf-8",
+            )
+            (root / "crates/qwen4-server/src/gpu_engine/moe_and_layers.rs").write_text(
+                "fn run(k: &Kernels) { let _ = k.split_live_k.as_ref(); }\n",
+                encoding="utf-8",
+            )
+            # Test subdir must NOT count as a production launch site or trigger hot-path sync hazard.
+            (root / "crates/qwen4-server/src/gpu_engine/tests/mod.rs").write_text(
+                "fn test_only(k: &Kernels) { let _ = k.split_unlaunched_k; cuCtxSynchronize(); }\n",
+                encoding="utf-8",
+            )
+            al = root / "scripts/watchdog_allowlist.toml"
+            al.write_text("[dead_kernel_allowlist]\n", encoding="utf-8")
+            res = watchdog_static.audit_repo(root, al)
+            self.assertEqual(res.total_kernels, 2)
+            self.assertEqual(res.referenced_kernels, 2)
+            self.assertTrue(
+                any("UNLAUNCHED KERNEL HANDLE" in e and "split_unlaunched_k" in e for e in res.errors),
+                f"Expected unlaunched handle error for split_unlaunched_k, got: {res.errors}",
+            )
+            self.assertFalse(
+                any("split_live_k" in e for e in res.errors),
+                f"Did not expect error for split_live_k: {res.errors}",
+            )
+            self.assertFalse(
+                any("HOT-PATH SYNC HAZARD" in e for e in res.errors),
+                f"tests/ subdir should be excluded from prod scan: {res.errors}",
+            )
+
+    def test_nested_sm120_domain_headers_are_scanned_recursively(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "crates/qwen4-kernels/kernels/sm120").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-server/src").mkdir(parents=True, exist_ok=True)
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-kernels/kernels/qwen4_sm120.cu").write_text(
+                '#include "sm120/moe.cuh"\n', encoding="utf-8"
+            )
+            (root / "crates/qwen4-kernels/kernels/sm120/moe.cuh").write_text(
+                'extern "C" __global__ void nested_live_kernel(int n) {}\n'
+                'extern "C" __global__ void nested_dead_kernel(int n) {}\n',
+                encoding="utf-8",
+            )
+            (root / "crates/qwen4-server/src/gpu_engine.rs").write_text(
+                'fn load() { let _ = opt("nested_live_kernel"); }\n', encoding="utf-8"
+            )
+            al = root / "scripts/watchdog_allowlist.toml"
+            al.write_text("[dead_kernel_allowlist]\n", encoding="utf-8")
+            res = watchdog_static.audit_repo(root, al)
+            self.assertEqual(res.total_kernels, 2)
+            self.assertEqual(res.referenced_kernels, 1)
+            self.assertTrue(
+                any("DEAD KERNEL" in e and "nested_dead_kernel" in e for e in res.errors),
+                f"Expected DEAD KERNEL error for nested header kernel, got: {res.errors}",
+            )
+
     def test_real_repo_passes_cleanly(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         res = watchdog_static.audit_repo(repo_root, repo_root / "scripts/watchdog_allowlist.toml")
         self.assertEqual(res.errors, [], f"Repo watchdog failed: {res.errors}")
-        self.assertGreaterEqual(res.total_kernels, 340)
+        self.assertGreaterEqual(res.total_kernels, 200)
+        self.assertLessEqual(res.total_kernels, 225)
+        self.assertEqual(res.allowlisted_kernels, [])
+        cuda_syms = watchdog_static.collect_cuda_kernels(repo_root)
+        for dead in (
+            "moe_down_w4a4_m16_v30_sm120",
+            "moe_nvfp4_down_w4a16_v28_sm120",
+            "moe_nvfp4_w4a4_down_m64_v31_sm120",
+            "gemv_nvfp4_b8_bf16x2",
+            "lmhead_nvfp4_w4a4_topk32_v27_sm120",
+            "dflash2_gemv_bf16_b8_v15_sm120",
+            "fused_top8_and_shared_down_v17_sm120",
+            "engram_ats_gather_dequant_fp8_to_f32",
+            "qsa_indexer_prep_pool_v26_sm120",
+            "vit_layernorm_f32",
+        ):
+            self.assertNotIn(dead, cuda_syms, f"Pruned dead kernel `{dead}` must not remain in CUDA sources")
 
 
 if __name__ == "__main__":

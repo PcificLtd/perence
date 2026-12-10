@@ -2,16 +2,14 @@
 //! (Items A-H plus GDN replay, SMEM bank conflicts, DFlash2, masked LM-head, GPU penalties,
 //! edge-case safety, and naming/comment consistency).
 
+mod common;
+
 use std::path::PathBuf;
 
 use qwen4_kernels::all_kernel_specs;
 
-fn kernel_file(name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("kernels")
-        .join(name);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+fn kernel_file(_name: &str) -> String {
+    common::load_all_sm120_sources()
 }
 
 fn src_file(name: &str) -> String {
@@ -112,14 +110,16 @@ fn item_f_dead_kernels_deleted_and_pdl_excludes_sm1210() {
     }
 
     // PDL macro must exclude __CUDA_ARCH__ == 1210 (GB10 sm_121a).
-    let pdl_region = &sm120[..sm120.find("mid_swz_v13_sm120").unwrap_or(1500)];
+    let manifest = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels/qwen4_sm120.cu"),
+    )
+    .expect("read qwen4_sm120.cu");
     assert!(
-        pdl_region.contains("__CUDA_ARCH__ != 1210"),
-        "PDL macros in qwen4_sm120.cu must exclude __CUDA_ARCH__ == 1210"
+        sm120.contains("__CUDA_ARCH__ != 1210"),
+        "PDL macros in sm120/common.cuh must exclude __CUDA_ARCH__ == 1210"
     );
     assert!(
-        pdl_region.contains("-gencode arch=compute_121a,code=sm_121a")
-            || sm120[..600].contains("-gencode arch=compute_121a,code=sm_121a"),
+        manifest.contains("-gencode arch=compute_121a,code=sm_121a"),
         "qwen4_sm120.cu compile comment must document -gencode arch=compute_121a,code=sm_121a"
     );
 }
@@ -191,24 +191,15 @@ fn item_d_wave_quantisation_smem_limit_and_unspilled_kernels() {
         "gemv_nvfp4_fp16x_small_n_batched_sm120 must trim s_x below 32 KiB so total SMEM < 34 KiB at LB(256,3)"
     );
 
-    // 4. 5 stack-spilling kernels un-spilled:
+    // 4. Stack-spilling kernels un-spilled:
     assert!(
         sm120.contains("__launch_bounds__(128, 4) void fused_gdn_in_proj_4way_sm120("),
         "fused_gdn_in_proj_4way_sm120 must relax launch bounds from (128,6) to (128,4) to eliminate STACK 16"
-    );
-    assert!(
-        sm120.contains("__launch_bounds__(256, 4) void gemv_nvfp4_fp16x_small_n_b2_sm120("),
-        "gemv_nvfp4_fp16x_small_n_b2_sm120 must relax launch bounds from (256,6) to (256,4) to eliminate STACK 40"
     );
     let lm19 = extract_kernel_body(&sm120, "gemv_nvfp4_lmhead_topk_fast_v19_sm120");
     assert!(
         !lm19.contains("const uint16_t sc_pair[2]"),
         "lmhead_topk_fast_v19 must eliminate sc_pair[2] stack/reg pressure (STACK 8)"
-    );
-    let hc14 = extract_kernel_body(&sm120, "fused_hc_inject_norm_down_v14_sm120");
-    assert!(
-        !hc14.contains("uint2 wq[4];"),
-        "hc_inject_norm_down_v14 must move wq[4]/sq[4] out of live registers (STACK 80)"
     );
     let mtp = extract_kernel_body(&sm120, "fused_mtp_fc_add_hc_sm120");
     assert!(
@@ -228,10 +219,11 @@ fn item_c_strip_l2_256b_fix_l2_policies_and_hw_e2m1() {
     let v31 = kernel_file("qwen4_sm120_v31.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
 
-    // 1. Strip rejected .L2::256B prefetch from all PTX loads.
+    // 1. Strip rejected .L2::256B prefetch from ld_cs_u4_sm120 (only explicit ld_l2_256b_u4_sm120 uses it).
+    let ld_cs_pos = sm120.find("uint4 ld_cs_u4_sm120(").unwrap();
     assert!(
-        !sm120.contains(".L2::256B."),
-        "qwen4_sm120.cu must strip rejected .L2::256B prefetch from PTX load helpers"
+        !sm120[ld_cs_pos..ld_cs_pos + 500].contains(".L2::256B."),
+        "ld_cs_u4_sm120 must strip rejected .L2::256B prefetch"
     );
 
     // 2. ld_cs_u16_sm120 and ld_cs_u32_sm120 must emit L2::evict_first cache hint.
@@ -262,10 +254,9 @@ fn item_c_strip_l2_256b_fix_l2_policies_and_hw_e2m1() {
         "V33 quantizer must emit HW encode_e2m1x2_hw_sm120"
     );
 
-    // 4. V27-V31 LM-head kernels keep vocab shared in L2 whenever gridDim.y > 1.
+    // 4. Surviving V30-V31 LM-head kernels keep vocab shared in L2 whenever gridDim.y > 1.
+    let _ = (v27, v29);
     for (label, body) in [
-        ("v27", extract_kernel_body(&v27, "lmhead_nvfp4_w4a4_topk32_v27_sm120")),
-        ("v29", extract_kernel_body(&v29, "lmhead_nvfp4_w4a4_topk32_v29_sm120")),
         ("v30", extract_kernel_body(&v30, "lmhead_nvfp4_w4a4_topk32_v30_sm120")),
         ("v31", extract_kernel_body(&v31, "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120")),
     ] {
@@ -322,10 +313,9 @@ fn item_smem_bank_conflicts_resolved() {
         "SIMT attention s_wo[8][264] must use bank-free s_wo_idx_sm120(d) = d + (d >> 5)"
     );
 
-    // 5. s_kth/s_ktl in GDN prefill v27/v28/v30 use bank-conflict-free swizzle.
+    // 5. s_kth/s_ktl in GDN prefill v27/v28 use bank-conflict-free swizzle.
     assert!(v27.contains("kt_swz_v27("), "v27 GDN prefill must swizzle s_kth/s_ktl");
     assert!(v28p.contains("kt_swz_v27("), "v28 GDN prefill must swizzle s_kth/s_ktl");
-    assert!(v30.contains("kt_swz_v27("), "v30 GDN prefill must swizzle s_kth/s_ktl");
 
     // 6. Prefill FA v_T[256][34] upgraded to conflict-free swizzled layout.
     assert!(
@@ -340,41 +330,33 @@ fn item_smem_bank_conflicts_resolved() {
     );
 }
 
+fn read_gpu_engine_sources() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../qwen4-server/src/gpu_engine");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read gpu_engine dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| std::fs::read_to_string(p).expect("read gpu_engine submodule"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
     let sm120 = kernel_file("qwen4_sm120.cu");
     let v26 = kernel_file("qwen4_sm120_prefill_v26.cuh");
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
-    // Bug #4: ceil max_blocks + 3D mRoPE support in QSA indexer prep.
-    let prep = extract_kernel_body(&v26, "qsa_indexer_prep_pool_v26_sm120");
-    assert!(
-        prep.contains("(max_tokens + 3) >> 2"),
-        "qsa_indexer_prep_pool_v26_sm120 must use ceil (max_tokens + 3) >> 2 for max_blocks"
-    );
+    // Bug #4: 3D mRoPE support in QSA indexer helper.
     assert!(
         v26.contains("idx_head_norm_rope_v26(") && v26.contains("pos_h") && v26.contains("pos_w"),
         "idx_head_norm_rope_v26 must support 3D mRoPE (pos_t, pos_h, pos_w)"
-    );
-    assert!(
-        v34.contains("void qsa_indexer_prep_pool_mrope3d_v34_sm120("),
-        "V34 must provide 3D mRoPE QSA indexer prep kernel"
-    );
-
-    // Bug #5: tail block forced to +INFINITY (0x7f800000u) and !isfinite filtered to 0.
-    let score = extract_kernel_body(&v26, "qsa_indexer_score_topk_v26_sm120");
-    assert!(
-        !score.contains("1e9f"),
-        "qsa_indexer_score_topk_v26_sm120 must replace 1e9f with +INFINITY (0x7f800000u)"
-    );
-    assert!(
-        score.contains("0x7f800000u") && score.contains("isfinite"),
-        "qsa_indexer_score_topk_v26_sm120 must force tail block to 0x7f800000u and filter !isfinite"
     );
 
     // Bug #6: guard p < 0 in full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120.
@@ -384,10 +366,15 @@ fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
         "full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120 must guard p < 0 before indexing page_table"
     );
 
-    // V34 included in qwen4_sm120.cu + split-K/packed QSA sparse verify + widened 4-tok verify.
+    // Domain headers included in qwen4_sm120.cu + split-K/packed QSA sparse verify + widened 4-tok verify.
+    let manifest = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("kernels/qwen4_sm120.cu"),
+    )
+    .expect("read qwen4_sm120.cu");
     assert!(
-        sm120.contains("#include \"qwen4_sm120_v34.cuh\""),
-        "qwen4_sm120.cu must include qwen4_sm120_v34.cuh"
+        manifest.contains("#include \"sm120/qsa.cuh\"")
+            && manifest.contains("#include \"sm120/attention.cuh\""),
+        "qwen4_sm120.cu must include sm120/qsa.cuh and sm120/attention.cuh"
     );
     assert!(
         v34.contains("void full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120("),
@@ -398,14 +385,14 @@ fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
         "V34 must implement widened 4-token/CTA paged FP8 TC verify kernel"
     );
 
-    // Wire V26_QSA_SPARSE_VERIFY = 7 and V34 into gpu_engine.rs.
+    // Wire V26_QSA_SPARSE_VERIFY and V34 into gpu_engine.
     assert!(
-        engine.contains("pub const V26_QSA_SPARSE_VERIFY: usize = 7;"),
-        "gpu_engine.rs must expose V26_QSA_SPARSE_VERIFY = 7"
+        engine.contains("pub const V26_QSA_SPARSE_VERIFY: usize = 4;"),
+        "gpu_engine must expose V26_QSA_SPARSE_VERIFY = 4"
     );
     assert!(
         engine.contains("V26_QSA_SPARSE_VERIFY,"),
-        "gpu_engine.rs must dispatch V26_QSA_SPARSE_VERIFY"
+        "gpu_engine must dispatch V26_QSA_SPARSE_VERIFY"
     );
 }
 
@@ -413,11 +400,7 @@ fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
 fn item_b_persistent_tma_moe_and_v33_weight_hoist() {
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // 1. V33 MoE gate_up_swiglu keeps 16 KiB SMEM (__launch_bounds__(256, 4)) and pure streaming
     //    ld_cs_u4_sm120 (both 16 KiB SMEM weight hoist and dynamic __ldg branching regressed on GB10).
@@ -472,45 +455,27 @@ fn item_b_persistent_tma_moe_and_v33_weight_hoist() {
 #[test]
 fn item_a_eliminate_sm80_wmma_bf16_and_vit_fp8_gemm() {
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
     let vision = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../qwen4-server/src/qwen4_vision.rs"),
     )
     .expect("read qwen4_vision.rs");
 
-    // 1. Native Blackwell m16n8k16 BF16->F32 GEMM (reads F32 directly, no f32_to_bf16_vec) + fused in_proj_a+b.
-    let bf16_tc = extract_kernel_body(&v34, "gemm_bf16_f32_tc_sm121_v34_sm120");
-    assert!(
-        bf16_tc.contains("bf16_hi_lo_bits_v18_sm120(") && bf16_tc.contains("mma_m16n8k16_bf16_f32_sm120("),
-        "gemm_bf16_f32_tc_sm121_v34_sm120 must use native Blackwell m16n8k16 BF16 MMA reading F32 directly"
-    );
-    let ab_fused = extract_kernel_body(&v34, "fused_gdn_in_proj_ab_bf16_tc_v34_sm120");
-    assert!(
-        ab_fused.contains("mma_m16n8k16_bf16_f32_sm120("),
-        "fused_gdn_in_proj_ab_bf16_tc_v34_sm120 must fuse in_proj_a + in_proj_b on native BF16 TC"
-    );
-
-    // 2. Native Blackwell FP8 m16n8k32 ViT GEMM kernel.
+    // 1. Native Blackwell FP8 m16n8k32 ViT GEMM kernel.
     let vit_fp8 = extract_kernel_body(&v34, "vit_gemm_fp8_tc_v34_sm120");
     assert!(
         vit_fp8.contains("mma_m16n8k32_e4m3_f32_v34("),
         "vit_gemm_fp8_tc_v34_sm120 must execute native Blackwell FP8 m16n8k32 Tensor Cores"
     );
 
-    // 3. Engine wires V34 native BF16 TC + fused in_proj_a+b + zero-workspace cuBLASLt heuristic preference.
+    // 2. Engine keeps zero-workspace cuBLASLt heuristic preference.
     assert!(
-        engine.contains("V34_GEMM_BF16_F32_TC")
-            && engine.contains("V34_FUSED_GDN_IN_PROJ_AB")
-            && engine.contains("let zero_ws: usize = 0;"),
-        "gpu_engine.rs must wire V34 BF16 TC, fused in_proj_a+b, and zero-workspace cuBLASLt preference"
+        engine.contains("let zero_ws: usize = 0;"),
+        "gpu_engine must keep zero-workspace cuBLASLt preference"
     );
 
-    // 4. VisionEncoderGpu loads and dispatches vit_gemm_fp8_tc_v34_sm120.
+    // 3. VisionEncoderGpu loads and dispatches vit_gemm_fp8_tc_v34_sm120.
     assert!(
         vision.contains("vit_gemm_fp8_tc_v34_sm120"),
         "qwen4_vision.rs must load and dispatch native Blackwell FP8 ViT GEMM"
@@ -520,20 +485,9 @@ fn item_a_eliminate_sm80_wmma_bf16_and_vit_fp8_gemm() {
 #[test]
 fn item_h_fused_chain_and_fp8_m16n8k32_gqa8_prefill_fa() {
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
-    // 3. Fused 3-way QKV W4A4 projection (concatenated Q/K/V reading quantized X once).
-    let qkv3 = extract_kernel_body(&v34, "fused_qkv_3way_w4a4_tc_v34_sm120");
-    assert!(
-        qkv3.contains("mma_nvfp4_m16n8k64_v26("),
-        "fused_qkv_3way_w4a4_tc_v34_sm120 must fuse Q/K/V projections on native FP4 TC"
-    );
-
-    // 4. Native Blackwell FP8 m16n8k32 GQA-8 prefill FlashAttention (vectorized uint4 K/V loads).
+    // Native Blackwell FP8 m16n8k32 GQA-8 prefill FlashAttention (vectorized uint4 K/V loads).
     let fa_fp8 = extract_kernel_body(&v34, "full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120");
     assert!(
         fa_fp8.contains("mma_m16n8k32_e4m3_f32_v34(")
@@ -541,11 +495,10 @@ fn item_h_fused_chain_and_fp8_m16n8k32_gqa8_prefill_fa() {
         "V34 prefill FlashAttention must use native FP8 m16n8k32 TC + vectorized uint4 K/V loads with GQA-8 sharing"
     );
 
-    // 5. Engine wires V34 FP8 m16n8k32 GQA-8 prefill FA and fused QKV kernels.
+    // Engine wires V34 FP8 m16n8k32 GQA-8 prefill FA.
     assert!(
-        engine.contains("V34_FUSED_QKV_3WAY_W4A4")
-            && engine.contains("V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL"),
-        "gpu_engine.rs must register and wire V34 Item H fused kernels"
+        engine.contains("V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL"),
+        "gpu_engine must register and wire V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL"
     );
 }
 
@@ -553,22 +506,12 @@ fn item_h_fused_chain_and_fp8_m16n8k32_gqa8_prefill_fa() {
 fn item_gdn_replay_and_dflash2_path_fixed() {
     let sm120 = kernel_file("qwen4_sm120.cu");
     let prefill = kernel_file("qwen4_sm120_prefill.cu");
-    let v25_ver = kernel_file("qwen4_sm120_pro6000_verify.cuh");
     let v25_df = kernel_file("qwen4_sm120_pro6000_dflash2.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
-    // 1. GDN replay uses 32B full-sector coalesced loads (16 BF16 = 32 B when gridDim.y == 8) + V34 deferred replay & fused conv/norm+gate.
-    let rep25 = extract_kernel_body(&v25_ver, "gdn_replay_all30_multi_slot_v25_sm120");
-    assert!(
-        rep25.contains("gridDim.y == 8u"),
-        "gdn_replay_all30_multi_slot_v25_sm120 must support 32B full-sector coalesced loads (gridDim.y == 8)"
-    );
+    // 1. V34 deferred-replay GDN verify kernel.
     assert!(
         v34.contains("void gdn_verify_deferred_replay_v34_sm120("),
         "V34 must provide deferred-replay GDN verify kernel"
@@ -599,11 +542,12 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
         "warp_topk_insert_sm120 must reject NaN and tie-break by smaller token id (val, -row)"
     );
 
-    // 5. FP32 expf/logf/rintf/floorf in DFlash2 RoPE and ViT pos_embed (no FP64 pipe stalls).
+    // 5. FP64 double precision for DFlash2 RoPE (exact phase at 512K..1M context matching mrope_sincos_d64)
+    //    and FP32 floorf in ViT pos_embed.
     let rope25 = extract_kernel_body(&v25_df, "dflash2_qk_norm_rope_multi_slot_v25_sm120");
     assert!(
-        !rope25.contains("double inv_freq") && rope25.contains("expf(") && rope25.contains("logf("),
-        "DFlash2 RoPE must use FP32 expf/logf instead of FP64 exp/log"
+        rope25.contains("double inv_freq") && rope25.contains("rint(") && !rope25.contains("rintf("),
+        "DFlash2 RoPE must use FP64 double inv_freq and 2*pi range reduction for 512K..1M accuracy"
     );
     let vit_pos = extract_kernel_body(&prefill, "vit_pos_embed_interp_bf16_sm120");
     assert!(
@@ -611,41 +555,19 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
         "ViT pos_embed must use FP32 floorf instead of FP64 floor"
     );
 
-    // 6. V34 multi-slot DFlash2 FP8 m16n8k32, NVFP4 TC, fused gate+up+SwiGLU, and 1x QK^T sliding attn.
+    // 6. V34 multi-slot DFlash2 FP8 m16n8k32, fused gate+up+SwiGLU, and 1x QK^T sliding attn.
     assert!(
         v34.contains("void dflash2_gemm_fp8_m16n8k32_v34_sm120(")
-            && v34.contains("void dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120(")
             && v34.contains("void dflash2_gate_up_swiglu_fp8_v34_sm120(")
             && v34.contains("void dflash2_attn_sliding_1x_qkt_v34_sm120("),
-        "V34 must provide multi-slot DFlash2 FP8 m16n8k32, NVFP4 TC, fused gate+up+SwiGLU, and 1x QK^T sliding attn"
+        "V34 must provide multi-slot DFlash2 FP8 m16n8k32, fused gate+up+SwiGLU, and 1x QK^T sliding attn"
     );
 
-    // 7. Opus 5.5 P1-1 & P1-2 regression check: NVFP4 DFlash2 gate/up writes interleaved rows
-    //    (stride `out_ld = g_mat.n + u_mat.n`, up offset by `g_mat.n * 2` bytes, NOT `b * g_mat.n * 2`),
-    //    and every NVFP4/FP8 dispatch chain fails loudly when neither backend is ready.
-    let df_nv = extract_kernel_body(&v34, "dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120");
+    // 7. Engine wires V34 kernels in concurrent DFlash2.
     assert!(
-        df_nv.contains("const int ldy = (out_ld > 0) ? out_ld : N;")
-            && df_nv.contains("(size_t)r_lo * ldy + c0"),
-        "dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120 must support strided out_ld for interleaved gate+up rows"
-    );
-    assert!(
-        engine.contains("let gu_ld = g_mat.n + u_mat.n;")
-            && engine.contains("spec.blk_mlp_gu.device_ptr() + (g_mat.n * 2) as u64")
-            && !engine.contains("spec.blk_mlp_gu.device_ptr() + (b * g_mat.n * 2) as u64")
-            && engine.contains("DFlash2 concurrent draft o-proj requires FP8 weights or NVFP4")
-            && engine.contains("DFlash2 concurrent draft MLP requires FP8 weights or NVFP4")
-            && engine.contains("DFlash2 concurrent ingest KV projection requires FP8 weights or NVFP4"),
-        "gpu_engine.rs must interleave NVFP4 DFlash2 gate/up per row and fail loudly when kernel is absent"
-    );
-
-    // 7. Engine routes B=9..=15 to prequantize_x_nvfp4 (b < 9) and supports d.nvfp4 in concurrent DFlash2.
-    assert!(
-        engine.contains("if b < 9 {")
-            && engine.contains("d.fp8.is_some() || d.nvfp4.is_some()")
-            && engine.contains("V34_DFLASH2_GEMM_FP8_M16N8K32")
+        engine.contains("V34_DFLASH2_GEMM_FP8_M16N8K32")
             && engine.contains("V34_DFLASH2_GATE_UP_SWIGLU_FP8"),
-        "gpu_engine.rs must enable B=9..=15 NVFP4 TC and support d.nvfp4 + V34 kernels in concurrent DFlash2"
+        "gpu_engine must wire V34 kernels in concurrent DFlash2"
     );
 }
 
@@ -653,15 +575,10 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
 fn item_masked_lmhead_penalties_edge_cases_and_comments() {
     let sm120 = kernel_file("qwen4_sm120.cu");
     let sm121 = kernel_file("qwen4_sm121.cu");
-    let v25_df = kernel_file("qwen4_sm120_pro6000_dflash2.cuh");
     let v25_ver = kernel_file("qwen4_sm120_pro6000_verify.cuh");
     let v31 = kernel_file("qwen4_sm120_v31.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // 1. Masked V31 LM-head ported to V30 64-row slab (`V30_LM_BM`) + `V30_LM_MAX_SPLITS` (96/48).
     let lm31 = extract_kernel_body(&v31, "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120");
@@ -675,19 +592,7 @@ fn item_masked_lmhead_penalties_edge_cases_and_comments() {
     let lm_body = &engine[lm_start..lm_start + 2500];
     assert!(
         !lm_body.contains("self.wave3c.v30.lmhead && vocab_mask.is_none()"),
-        "gpu_engine.rs must enable v33_lmhead_v_blocks (96/48) and 64-row slab for masked V31 LM-head too"
-    );
-
-    // 3. Odd block_size support in V25/V31 sliding attention + safe odd-B check in V21.
-    let attn25 = extract_kernel_body(&v25_df, "dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120");
-    let attn31 = extract_kernel_body(&v31, "dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120");
-    assert!(
-        !attn25.contains("(block_size & 1) != 0") && attn25.contains("has_qb1"),
-        "V25 multi-slot sliding attn must support odd block_size instead of silent return"
-    );
-    assert!(
-        !attn31.contains("(block_size & 1) != 0") && attn31.contains("has_qb1"),
-        "V31 multi-slot sliding attn must support odd block_size instead of silent return"
+        "gpu_engine must enable v33_lmhead_v_blocks (96/48) and 64-row slab for masked V31 LM-head too"
     );
 
     // 4. gpu_mtp_stochastic_verify never emits -1 when grammar masks all tokens (falls back to EOS 248044).
@@ -769,22 +674,17 @@ fn v34_cuh_all_21_kernels_have_balanced_syntax_and_exact_param_counts() {
     assert_eq!(paren_depth, 0, "unbalanced parens in qwen4_sm120_v34.cuh");
     assert_eq!(if_depth, 0, "unbalanced #if/#endif in qwen4_sm120_v34.cuh");
 
-    // 2. Every live V34 kernel (15 in V34_KERNEL_ABI + live Vision FP8 TC kernel) exists with exact parameter counts.
-    let expected: [(&str, usize); 16] = [
-        ("qsa_indexer_prep_pool_mrope3d_v34_sm120", 13),
+    // 2. Every live V34 kernel (10 in V34_KERNEL_ABI + live Vision FP8 TC kernel) exists with exact parameter counts.
+    let expected: [(&str, usize); 11] = [
         ("full_attn_paged_fp8_qsa_sparse_verify_splitk_v34_sm120", 20),
         ("full_attn_paged_fp8_verify_tc_pack4_v34_sm120", 17),
         ("moe_group_and_plan_tiles_v34_sm120", 7),
         ("moe_w4a4_tma_gate_up_swiglu_quant_v34_sm120", 20),
         ("moe_w4a4_tma_down_reduce_v34_sm120", 12),
-        ("gemm_bf16_f32_tc_sm121_v34_sm120", 6),
-        ("fused_gdn_in_proj_ab_bf16_tc_v34_sm120", 9),
         ("vit_gemm_fp8_tc_v34_sm120", 8),
-        ("fused_qkv_3way_w4a4_tc_v34_sm120", 20),
         ("full_attn_flash_fp8_m16n8k32_gqa8_prefill_v34_sm120", 9),
         ("gdn_verify_deferred_replay_v34_sm120", 20),
         ("dflash2_gemm_fp8_m16n8k32_v34_sm120", 8),
-        ("dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120", 10),
         ("dflash2_gate_up_swiglu_fp8_v34_sm120", 7),
         ("dflash2_attn_sliding_1x_qkt_v34_sm120", 14),
     ];
@@ -824,43 +724,6 @@ fn v34_cuh_all_21_kernels_have_balanced_syntax_and_exact_param_counts() {
             "V34 kernel `{name}` param count mismatch"
         );
     }
-}
-
-#[test]
-fn p1_18_fused_full_attn_decode_d256_race_free_and_no_2048_window() {
-    let sm121 = kernel_file("qwen4_sm121.cu");
-    let body = extract_kernel_body(&sm121, "fused_full_attn_decode_d256");
-
-    // 1. No hardcoded 2048 sliding-window truncation.
-    assert!(
-        !body.contains("pos + 1 > 2048") && !body.contains("window_start"),
-        "fused_full_attn_decode_d256 must attend over full causal context [0, pos] with no 2048 cap"
-    );
-    assert!(
-        body.contains("for (int kp = warp_id; kp < start_pos; kp += 8)"),
-        "fused_full_attn_decode_d256 must scan historical KV cache [0, start_pos)"
-    );
-
-    // 2. Race-free in-batch K/V handling: historical cache is read-only, while kt=0..=t
-    //    is computed in-CTA from k_in/v_in; only leader CTA persists KV cache for future steps.
-    assert!(
-        body.contains("for (int kt = 0; kt <= t; ++kt)"),
-        "fused_full_attn_decode_d256 must compute in-batch kt=0..=t in-CTA to eliminate cross-CTA race"
-    );
-    assert!(
-        body.contains("if (kt == t && (qh & 7) == 0)"),
-        "only leader CTA at kt == t should persist k_cache[pos]/v_cache[pos]"
-    );
-
-    // 3. Bank-conflict-free SMEM output array & guarded exp_old.
-    assert!(
-        body.contains("s_wo[8][264]"),
-        "fused_full_attn_decode_d256 must pad s_wo to [8][264] to avoid SMEM bank conflicts"
-    );
-    assert!(
-        body.contains("(l_sum > 0.0f) ? __expf(m_max - new_max) : 0.0f"),
-        "fused_full_attn_decode_d256 must guard exp_old on the first softmax step"
-    );
 }
 
 

@@ -1,4 +1,4 @@
-import type { LogEntry, RunComparison, ShmEngineMetrics, TelemetryFrame } from "./types";
+import type { GpmMetrics, LogEntry, RunComparison, ShmEngineMetrics, TelemetryFrame } from "./types";
 
 export type SeverityTone = "ok" | "warn" | "bad" | "neutral";
 
@@ -169,6 +169,190 @@ export function inferNvmlPhase(smUtilPct: number, memCtrlUtilPct: number): NvmlW
     return "prefill";
   }
   return "standard";
+}
+
+export interface PowerRegimeInput {
+  powerW: number;
+  powerLimitW: number | null;
+  smUtilPct: number;
+  memCtrlUtilPct: number;
+  throttleMask: number;
+  activeBatch: number;
+  decodeTokPerS: number;
+  recentPowerW: number[];
+}
+
+export interface PowerRegimeStatus {
+  tone: SeverityTone;
+  label: string;
+  detail: string;
+  powerPct: number;
+  peakRecentPowerW: number;
+  powerDropPct: number;
+  tokPerW: number;
+  isStarved: boolean;
+}
+
+export function classifyPowerRegime(input: PowerRegimeInput): PowerRegimeStatus {
+  const limit = input.powerLimitW && input.powerLimitW > 0 ? input.powerLimitW : 0;
+  const powerPct = limit > 0 ? Math.min(100, (input.powerW / limit) * 100) : 0;
+  const peakRecentPowerW = input.recentPowerW.reduce((m, w) => (w > m ? w : m), input.powerW);
+  const powerDropPct =
+    peakRecentPowerW > 1 ? Math.max(0, ((peakRecentPowerW - input.powerW) / peakRecentPowerW) * 100) : 0;
+  const tokPerW = input.powerW > 1 && input.decodeTokPerS > 0 ? input.decodeTokPerS / input.powerW : 0;
+
+  if (input.throttleMask !== 0) {
+    return {
+      tone: "bad",
+      label: "Thermal / Power Throttle",
+      detail: `Hardware throttle active at ${input.powerW.toFixed(0)} W`,
+      powerPct,
+      peakRecentPowerW,
+      powerDropPct,
+      tokPerW,
+      isStarved: false,
+    };
+  }
+
+  const active = input.activeBatch > 0 || input.smUtilPct >= 15 || input.memCtrlUtilPct >= 15;
+  if (!active) {
+    return {
+      tone: "neutral",
+      label: "Idle",
+      detail: limit > 0 ? `${input.powerW.toFixed(0)} / ${limit.toFixed(0)} W standby` : "Idle",
+      powerPct,
+      peakRecentPowerW,
+      powerDropPct,
+      tokPerW,
+      isStarved: false,
+    };
+  }
+
+  const recentTail = input.recentPowerW.slice(-4);
+  const sustainedLowPowerHighBatch =
+    limit > 0 &&
+    input.activeBatch >= 16 &&
+    recentTail.length >= 4 &&
+    recentTail.every((w) => w < limit * 0.45) &&
+    input.memCtrlUtilPct < 45;
+
+  if (sustainedLowPowerHighBatch) {
+    return {
+      tone: "warn",
+      label: "Under-utilized TDP",
+      detail: `Sustained ${powerPct.toFixed(0)}% TDP at B=${input.activeBatch} · check batching / M16 BW`,
+      powerPct,
+      peakRecentPowerW,
+      powerDropPct,
+      tokPerW,
+      isStarved: true,
+    };
+  }
+
+  if (powerPct >= 70 && input.smUtilPct >= 85) {
+    return {
+      tone: "ok",
+      label: "Compute-Saturated",
+      detail: `${powerPct.toFixed(0)}% of ${limit.toFixed(0)} W cap · Tensor Cores fed`,
+      powerPct,
+      peakRecentPowerW,
+      powerDropPct,
+      tokPerW,
+      isStarved: false,
+    };
+  }
+
+  if (input.memCtrlUtilPct >= 55) {
+    return {
+      tone: "ok",
+      label: "Memory-Bus Bound",
+      detail: `${input.memCtrlUtilPct.toFixed(0)}% mem ctrl · ${powerPct.toFixed(0)}% TDP`,
+      powerPct,
+      peakRecentPowerW,
+      powerDropPct,
+      tokPerW,
+      isStarved: false,
+    };
+  }
+
+  return {
+    tone: "neutral",
+    label: "Nominal",
+    detail: limit > 0 ? `${powerPct.toFixed(0)}% of ${limit.toFixed(0)} W cap` : `${input.powerW.toFixed(0)} W`,
+    powerPct,
+    peakRecentPowerW,
+    powerDropPct,
+    tokPerW,
+    isStarved: false,
+  };
+}
+
+export interface CudaGraphHealthInput {
+  shm: ShmEngineMetrics | null;
+  activeBatch: number;
+  decodeStepMs: number;
+}
+
+export interface CudaGraphHealthStatus {
+  tone: SeverityTone;
+  label: string;
+  detail: string;
+  hitPct: number | null;
+  breaks: number;
+  recaptures: number;
+  reason: string;
+  hasHwCounters: boolean;
+}
+
+export function classifyCudaGraphHealth(input: CudaGraphHealthInput): CudaGraphHealthStatus {
+  const shm = input.shm;
+  if (shm && (shm.cuda_graph_hits !== undefined || shm.cuda_graph_breaks !== undefined)) {
+    const hits = Math.max(0, shm.cuda_graph_hits ?? 0);
+    const breaks = Math.max(0, shm.cuda_graph_breaks ?? 0);
+    const recaptures = Math.max(0, shm.cuda_graph_recaptures ?? 0);
+    const total = hits + breaks;
+    const hitPct = total > 0 ? (hits / total) * 100 : 100;
+    const reason = shm.cuda_graph_break_reason?.trim() || "none";
+    const hasBreak = breaks > 0 && (hitPct < 98 || reason !== "none");
+    const tone: SeverityTone =
+      total === 0 ? "neutral" : hitPct < 95 ? "bad" : hasBreak ? "warn" : "ok";
+    const label =
+      total === 0
+        ? "Graphs ready"
+        : hitPct < 95
+          ? `Graph Break · ${hitPct.toFixed(1)}% hit`
+          : hasBreak
+            ? `Minor Breaks · ${hitPct.toFixed(1)}%`
+            : `Graphed · ${hitPct.toFixed(1)}%`;
+    const detail =
+      breaks > 0
+        ? `${breaks} eager (${reason})${recaptures > 0 ? ` · ${recaptures} recaptures` : ""}`
+        : `${hits.toLocaleString()} graphed · 0 breaks`;
+    return {
+      tone,
+      label,
+      detail,
+      hitPct,
+      breaks,
+      recaptures,
+      reason,
+      hasHwCounters: true,
+    };
+  }
+
+  return {
+    tone: "neutral",
+    label: "Awaiting SHM counters",
+    detail:
+      input.activeBatch > 0 || input.decodeStepMs > 0
+        ? "Engine SHM v2 graph counters not wired yet"
+        : "Idle",
+    hitPct: null,
+    breaks: 0,
+    recaptures: 0,
+    reason: "none",
+    hasHwCounters: false,
+  };
 }
 
 export function formatSmCellMs(ms: number): string {
@@ -692,4 +876,112 @@ export function formatBenchmarkMarkdown(cmp: RunComparison): string {
     `| Avg power (W) | ${a.hardware.avg_power_w.toFixed(1)} | ${b.hardware.avg_power_w.toFixed(1)} | ${(b.hardware.avg_power_w - a.hardware.avg_power_w > 0 ? "+" : "") + (b.hardware.avg_power_w - a.hardware.avg_power_w).toFixed(1)} |`,
   );
   return lines.join("\n");
+}
+
+export interface MemoryControllerSummary {
+  headline: string;
+  barPct: number;
+  hardwareRef: string;
+  provenanceNote: string;
+}
+
+export function formatMemoryControllerSummary(input: {
+  memCtrlUtilPct: number;
+  memoryType: string;
+  peakSpecGbps: number;
+  measuredCeilingGbps: number;
+  gpuAvailable: boolean;
+  gpm?: GpmMetrics | null;
+}): MemoryControllerSummary {
+  const specRounded = Math.round(input.peakSpecGbps);
+  const measRounded = Math.round(input.measuredCeilingGbps);
+  const fmtInt = (n: number) => n.toLocaleString("en-US");
+  const hardwareRef =
+    measRounded > 0 && measRounded !== specRounded
+      ? `${input.memoryType} · ${fmtInt(measRounded)} GB/s measured (${fmtInt(specRounded)} spec)`
+      : `${input.memoryType} · ${fmtInt(specRounded)} GB/s ceiling`;
+
+  if (input.gpuAvailable && input.gpm) {
+    const barPct = Math.max(0, Math.min(100, input.gpm.dram_bw_util_pct));
+    const gbpsStr = input.gpm.dram_bw_gbps.toLocaleString("en-US", {
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
+    });
+    return {
+      headline: `${gbpsStr} GB/s (${barPct.toFixed(0)}%)`,
+      barPct,
+      hardwareRef,
+      provenanceNote: "Live NVML GPM hardware DRAM counter",
+    };
+  }
+
+  const barPct = input.gpuAvailable
+    ? Math.max(0, Math.min(100, input.memCtrlUtilPct))
+    : 0;
+
+  return {
+    headline: input.gpuAvailable ? `${barPct.toFixed(0)}% active` : "--",
+    barPct,
+    hardwareRef,
+    provenanceNote: input.gpuAvailable ? "NVML active time (not GB/s)" : "Unified host bus",
+  };
+}
+
+export interface SmGridSummary {
+  hasRealSmActive: boolean;
+  activeSms: number;
+  summaryLabel: string;
+  poolLabel: string;
+}
+
+export function formatSmGridSummary(input: {
+  smCount: number;
+  nvmlGpuBusyPct: number;
+  decodeSms: number;
+  prefillSms: number;
+  gpuAvailable: boolean;
+  gpm?: GpmMetrics | null;
+  nvmlPhase?: "decode" | "prefill" | "standard" | "idle";
+}): SmGridSummary {
+  const smCount = Math.max(1, input.smCount);
+  const hasSplit = input.decodeSms > 0 && input.prefillSms > 0;
+
+  if (input.gpuAvailable && input.gpm) {
+    const activeSms = Math.round((Math.max(0, Math.min(100, input.gpm.sm_active_pct)) / 100) * smCount);
+    const occ = Math.round(Math.max(0, Math.min(100, input.gpm.sm_occupancy_pct)));
+    const tc = Math.round(Math.max(0, Math.min(100, input.gpm.tensor_util_pct)));
+    const summaryLabel = hasSplit
+      ? `GPM · ${activeSms} / ${smCount} SMs · ${occ}% occ · ${tc}% TC (${input.decodeSms}/${input.prefillSms} split)`
+      : `GPM · ${activeSms} / ${smCount} SMs · ${occ}% occ · ${tc}% TC`;
+    const poolLabel = hasSplit
+      ? `Green Context Split · ${input.decodeSms} Decode / ${input.prefillSms} Prefill SMs (${activeSms} active)`
+      : activeSms > 0
+        ? `Live GPM · ${activeSms} / ${smCount} SMs active (${occ}% warp occupancy)`
+        : "Green Context Pool · Idle";
+    return { hasRealSmActive: true, activeSms, summaryLabel, poolLabel };
+  }
+
+  const busyPct = Math.round(Math.max(0, Math.min(100, input.nvmlGpuBusyPct)));
+  const activeSms = Math.round((busyPct / 100) * smCount);
+
+  if (hasSplit) {
+    return {
+      hasRealSmActive: false,
+      activeSms,
+      summaryLabel: `Split alloc · ${input.decodeSms} dec / ${input.prefillSms} pf (awaiting GPM)`,
+      poolLabel: `Green Context Partition · ${input.decodeSms} Decode / ${input.prefillSms} Prefill SMs`,
+    };
+  }
+
+  const summaryLabel = input.gpuAvailable
+    ? `NVML kernel busy ${busyPct}% (not per-SM fill)`
+    : `Host CPU ${busyPct}%`;
+  const poolLabel =
+    busyPct <= 2
+      ? "Green Context Pool · Idle"
+      : input.nvmlPhase === "prefill"
+        ? `Solo Prefill Pool · NVML busy ${busyPct}% (not per-SM fill)`
+        : `Solo Decode Pool · NVML busy ${busyPct}% (not per-SM fill)`;
+
+  return { hasRealSmActive: false, activeSms, summaryLabel, poolLabel };
 }

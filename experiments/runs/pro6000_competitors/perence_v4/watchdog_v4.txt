@@ -1,0 +1,101 @@
+=== Layer 3 Live Watchdog Sweep: http://127.0.0.1:18600 (model=Qwen4-35B-A3B-NVFP4) ===
+Hardware policy: pro6000
+  [ladder] C= 1: reps=[407.9, 367.3] best=407.9 tok/s
+  [ladder] C= 4: reps=[831.7, 832.4] best=832.4 tok/s
+  [ladder] C= 8: reps=[1266.5, 1253.6] best=1266.5 tok/s
+  [c4_c8_spec] rounds=0 avg_emit=0.00 tok/round
+  [ladder] C=16: reps=[1685.3, 1765.2, 1720.6] best=1765.2 tok/s
+  [ladder] C=32: reps=[2577.6, 2595.5] best=2595.5 tok/s
+  [conc_graphs] C4..32 steady-state graphed=383 eager=19
+  [prefill9.6k] prompt_tokens=9437 ttft_ms=236.62 reps=[238.95, 236.62]
+  [prefill40k] prompt_tokens=39546 ttft_ms=1006.32 wall_ms=1152.86 qsa_decode_graphed=21 eager=0
+  [dflash2_shortlist] shortlist=343 full=0 ratio=100.0% rep0_spike=14.4ms
+  [strict_json] valid=24/24 c8_median=962.3 tok/s reps=[962.3, 919.3, 963.9] spec=(488r,11.20tok/r) mask_wait=0.224ms/step failures=[]
+  [tool_calls] valid=24/24 spec=(30r,34.50tok/r) failures=[]
+  [checkpoint_stall] reps=[7.1, 7.3, 7.1] max=7.3ms
+  [mixed] completed=8/8
+  [t0_parity] prefix_40_match c4=4/4 c16=16/16 sample='1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1'
+  [penalty] unpen_len=113 pen_len=165 differs=True
+  [tenant_zdr] delete_status=204
+  [mini_soak 30s] tps=882.4 reqs=276 errs=0
+
+=== KERNEL COVERAGE SUMMARY ===
+Loaded=357  Launched(>0)=162  ZeroHit=195  UnexpectedZeroHit=0
+
+--- Expected Allowlisted Zero-Hit Kernels ---
+  [diagnostic_trace_ring] (1): calibrate_globaltimer_v13_sm120
+  [gb10_uma_or_bf16_kv_or_alt_dtype] (24): dflash2_attn_sliding_bf16_tc_multi_slot_v25_sm120, dflash2_attn_sliding_bf16_tc_multi_slot_v31_sm120, dflash2_attn_sliding_bf16_v15_sm120, dflash2_gemm_nvfp4_tc_multi_slot_v34_sm120, dflash2_gemv_bf16_b8_v15_sm120, dflash2_gemv_fp8_b8_v16_sm120, engram_ats_gather_dequant_fp8_to_f32, full_attn_decode_fp8_batched4_v30_sm120 ...
+  [legacy_or_small_b_or_w4a16_fallback] (138): apply_vocab_bitmask_f32_v31_sm120, dflash2_gate_up_swiglu_nvfp4_tc_b8_v19_sm120, dflash2_gemv_nvfp4_tc_b8_v19_sm120, dflash2_shortlist_lmhead_dynlen_v29_sm120, embed_tokens_with_mm_to_hc4, full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120, full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120, full_attn_flash_fp8_qsa_sparse_prefill_v26_sm120 ...
+  [mtp_disabled_dflash2_active] (6): fused_mtp_embed_and_norm_fp16_sm120, fused_mtp_fc_add_hc_b1_sm120, fused_mtp_fc_add_hc_sm120, gpu_mtp_greedy_verify, mtp_advance_ctrl_sm120, mtp_broadcast_add_4x2048
+  [no_cublas_or_unfused_fallback] (8): fused_gdn_in_proj_4way_conv_sm120, fused_gdn_in_proj_ab_bf16_tc_v34_sm120, fused_qkv_3way_w4a4_tc_v34_sm120, fused_qkv_proj_3way_sm120, hc_combine_4x2048, hc_inject_splitk32_bf16, moe_init_shared_out, quantize_f32_to_nvfp4_block16_swizzled
+  [tree_spec_opt_in] (3): full_attn_decode_fp8_tc_b8_tree_v34_sm120, fused_gdn_in_proj_4way_conv_tc_b8_tree_v34_sm120, fused_gdn_verify_pingpong_rmsnorm_gate_tree_v34_sm120
+  [vision_no_images] (14): vit_2d_rope_attn_bf16_sm120, vit_2d_rope_attn_f32, vit_2d_rope_attn_tc_bf16_sm120, vit_add_bias_gelu_exact_f32, vit_add_bias_gelu_tanh_f32, vit_add_bias_residual_f32, vit_bf16_absmax_scale_f32, vit_bf16_to_fp8_e4m3_tensor ...
+  [vram_ple_replaces_host_engram] (1): dequant_fp8_engram_to_f32
+
+--- UNEXPECTED ZERO-HIT / DEAD CANDIDATES ---
+  NONE (0 unexpected zero-hit kernels!)
+
+=== SM-STARVED HOT KERNELS (launches > 100, max_grid_ctas < 64) ===
+  Kernel                                                       Launches   MinCTA   MaxCTA
+  moe_router_top8_256_fast_hist_v13_sm120                        168920        2        3
+  moe_w4a4_group_and_plan_m16_v34_sm120                           38320        1        1
+  dflash2_conv_proj_and_grouped_conv_v21_sm120                    27630       32       32
+  gpu_mtp_stochastic_verify                                       17994        1        1
+  trace_stamp_v13_sm120                                           17532        1        1
+  gdn_conv1d_update_state_sm120                                   15000       32       32
+  ple_engram_layer1_update_conv_sm120                             11633       32       32
+  fused_ple_engram_layer1_exact_4x2048                             6311        4        4
+  full_attn_flash_fp8_tc_prefill_d256_sm120                        4470       16       32
+  copy_mapped_slices_sm120                                         3854        1       34
+  dflash2_candidate_selector_walk_v15_sm120                        3303        1        1
+  dflash2_gemv_bf16_tc_b8_v18_sm120                                3303       16       16
+  gdn_prefill_wy_chunk64_prep_sm120                                2730       32       32
+  dflash2_bf16_to_fp16_v34_sm120                                   2703        3        7
+  fused_hc_inject_rmsnorm_fp16_bf16_sm120                          2700        8       32
+  moe_group_and_plan_tiles_v34_sm120                               1440        1        1
+  lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120              946        1       32
+  nvfp4_quantize_rows_fp16_v33_sm120                                932        2       28
+  dflash2_candidate_selector_walk_multi_slot_v25_sm120              932        1       32
+  dflash2_bf16_to_f32_v15_sm120                                     600       56       56
+  pack_dflash2_verify_ctrl_v36_sm120                                521        1        1
+  splice_ple_conv_state_after_reject_gpu                            503       32       32
+
+=== TOP 15 HOTTEST LAUNCHED KERNELS ===
+  Kernel                                                       Launches   MinCTA   MaxCTA
+  fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a               1969549       16      128
+  fused_hc_down_up_mix_128_rtx5090_sm120a                       1470963      128      128
+  gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a                766077      512      512
+  fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a        745680      196      196
+  fused_top8_groups_and_shared_down_v20_sm120                    745680      132      136
+  moe_nvfp4_down_atomic_v32_sm120                                745680     1024     2048
+  moe_nvfp4_gate_up_swiglu_v33_sm120                             745680     2048     4096
+  fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120                    559710      832      832
+  fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a              522420      128      128
+  fused_hc_up_mix_nvfp4_v7_sm120                                 514102      256      256
+  hc_down_nvfp4_k8192_b8_v17_sm120                               501286      128      128
+  fused_router_and_shared_gate_up_v7_sm120                       254260      256      256
+  gdn_rmsnorm_silu_gate_fp16_d128                                223200       32      256
+  gdn_decode_multi_slot_v13_sm120                                223170      256     7168
+  fused_qkv_proj_3way_tc_b8_v17_sm120                            187770      576      576
+
+=== INVARIANT & CORRECTNESS TRIPWIRES ===
+  [PASS] cuda_graph_eager_ratio        : graphed=8840 eager=61 masked_eager=0 ratio=0.69% (limit <= 2.00%)
+  [PASS] dual_stream_cu_ctx_set_limit  : during_dual_stream=0 total=93
+  [PASS] l2_persist_policy             : prefill_b64=0.0MiB c1_decode=60.0MiB (expect >= 30MiB) releases=94 restores=93
+  [PASS] idle_resource_hygiene         : active_kv_pages=0 active_ssm_slots=0 pending_del=0 zdr_unscrubbed=0
+  [PASS] profiler_parity               : top_moe=moe_nvfp4_down_atomic_v32_sm120 (True) top_lmhead=gemv_nvfp4_lmhead_topk_b4_sm120 (True)
+  [PASS] strict_json_validity          : valid=24/24
+  [PASS] tool_calls_validity           : valid=24/24
+  [PASS] t0_batch_parity               : prefix_40_match c4=4/4 c16=16/16 sample='1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1'
+  [PASS] penalty_parity                : unpen_len=113 pen_len=165 differs=True
+  [PASS] tenant_zdr_isolation          : delete_status=204
+  [PASS] scaling_monotonicity          : C1=407.9 C4=832.4 (2.04x) C8=1266.5 (1.52x) C16=1765.2 (1.39x) C32=2595.5 (1.47x)
+  [PASS] mini_soak_zero_errors         : tps=882.4 reqs=276 errs=0
+  [PASS] session_checkpoint_stall      : samples=3 max_ttft_minus_pf_ms=7.3ms (limit <= 50.0ms)
+  [PASS] dflash2_shortlist_and_tree_sync: shortlist=343/343 (100.0%, min 80%) rep0_spike=14.4ms (limit <= 25.0ms)
+  [PASS] strict_json_c8_speed_and_mask_stall: sj_c8=962.3 tok/s (0.76x of C8=1266.5, min 0.75x) mask_wait=0.224ms/step (limit <= 1.5ms) valid=24/24
+  [PASS] prefill_ttft_ceiling          : 9.6K=236.6ms (limit <= 345ms) 40K=1006.3ms (limit <= 1435ms)
+  [PASS] long_ctx_and_concurrency_cuda_graphs: long_ctx(>=16K): graphed=21 eager=0 (0.0%, limit <=15%) | conc(C4..32): graphed=383 eager=19 (4.7%, limit <=8%)
+  [PASS] arch_and_spec_lockout_hygiene : missing_wide_sm120a=[] wrong_arch=[] c4_c8_spec=(0r,0.00tok/r) json_c8_spec=(488r,11.20tok/r) tools_c8_spec=(30r,34.50tok/r) l2_c1=60.0MiB/80MiB starved_heavy=[]
+
+Saved JSON audit report to /workspace/results/perence_v4/watchdog_v4.json

@@ -1,0 +1,1364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Perence-PRO6000 Architectural Report</title>
+<style>
+@font-face {
+  font-family: "Schibsted";
+  src: url("../../../films/split-sm-rtx5090/fonts/schibsted-grotesk-latin-wght-normal.woff2") format("woff2");
+  font-weight: 400 900;
+}
+@font-face {
+  font-family: "Hanken";
+  src: url("../../../films/split-sm-rtx5090/fonts/hanken-grotesk-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("../../../films/split-sm-rtx5090/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("../../../films/split-sm-rtx5090/fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2");
+  font-weight: 500;
+}
+
+:root {
+  --bg: #141412;
+  --surface: #1c1c1a;
+  --surface-elev: #242420;
+  --ink: #f2f1ed;
+  --body: #c5c4bd;
+  --muted: #9a9993;
+  --dim: #73726c;
+  --line: #2d2c28;
+  --line-strong: #42413b;
+  --win-bg: #262622;
+  --bar-primary: #f2f1ed;
+  --bar-primary-ink: #141412;
+  --bar-secondary: #87867f;
+  --bar-secondary-ink: #141412;
+  --bar-tertiary: #4e4d47;
+  --bar-tertiary-ink: #f2f1ed;
+  --bar-track: #262622;
+  --head: "Schibsted", system-ui, sans-serif;
+  --ui: "Hanken", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+:root[data-theme="light"] {
+  --bg: #f4f3ef;
+  --surface: #eae9e4;
+  --surface-elev: #e1e0da;
+  --ink: #141412;
+  --body: #3d3c37;
+  --muted: #5f5e59;
+  --dim: #76756f;
+  --line: #d6d4ce;
+  --line-strong: #bab8b0;
+  --win-bg: #ffffff;
+  --bar-primary: #141412;
+  --bar-primary-ink: #f4f3ef;
+  --bar-secondary: #828078;
+  --bar-secondary-ink: #f4f3ef;
+  --bar-tertiary: #c9c7bf;
+  --bar-tertiary-ink: #141412;
+  --bar-track: #dfddd6;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 0;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--ui);
+  -webkit-font-smoothing: antialiased;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.page {
+  width: 210mm;
+  height: 297mm;
+  padding: 15mm 16mm 14mm 16mm;
+  background: var(--bg);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  page-break-after: always;
+  break-after: page;
+  position: relative;
+  overflow: hidden;
+}
+
+.page:last-child {
+  page-break-after: auto;
+  break-after: auto;
+}
+
+.page-body {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+/* Header & Footer */
+.running-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2px;
+  font-size: 9.5px;
+  color: var(--muted);
+}
+
+.running-head .section-num {
+  font-family: var(--mono);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.page-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 9px;
+  color: var(--dim);
+}
+
+.wordmark {
+  height: 15px;
+  width: auto;
+  display: block;
+}
+
+.cover-wordmark {
+  height: 24px;
+  width: auto;
+  display: block;
+}
+
+/* Typography */
+h1 {
+  font-family: var(--head);
+  font-size: 31px;
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+}
+
+h2 {
+  font-family: var(--head);
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+h3 {
+  font-family: var(--head);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+p {
+  font-size: 10.5px;
+  line-height: 1.52;
+  color: var(--body);
+}
+
+p strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.lead {
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--body);
+  max-width: 96%;
+}
+
+.mono {
+  font-family: var(--mono);
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.dim {
+  color: var(--dim);
+}
+
+/* Editorial Layout Blocks (no borders, no colored sidebars, tonal surface shifts only) */
+.cover-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.cover-meta {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--muted);
+  text-align: right;
+  line-height: 1.45;
+}
+
+.cover-hero {
+  padding: 20px 0 14px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+
+.kpi-cell {
+  background: var(--surface);
+  padding: 12px 13px;
+  border-radius: 3px;
+}
+
+.kpi-val {
+  font-family: var(--head);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  line-height: 1.1;
+}
+
+.kpi-label {
+  font-size: 9.5px;
+  color: var(--muted);
+  margin-top: 4px;
+  line-height: 1.3;
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.three-col {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 11px;
+}
+
+.tonal-block {
+  background: var(--surface);
+  padding: 13px 14px;
+  border-radius: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tonal-block.elev {
+  background: var(--surface-elev);
+}
+
+.rule-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.rule-row {
+  display: grid;
+  grid-template-columns: 150px 1fr;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.rule-row:last-child {
+  border-bottom: none;
+}
+
+.rule-key {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.rule-val {
+  color: var(--body);
+}
+
+/* Tables */
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 9.5px;
+  border-top: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+}
+
+table.data-table th {
+  text-align: left;
+  padding: 7px 8px;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--surface-elev);
+  border-bottom: 1px solid var(--line-strong);
+  vertical-align: bottom;
+}
+
+table.data-table td {
+  padding: 6.5px 8px;
+  border-bottom: 1px solid var(--line);
+  color: var(--body);
+  vertical-align: top;
+  line-height: 1.38;
+}
+
+table.data-table tr:last-child td {
+  border-bottom: none;
+}
+
+table.data-table td.strong,
+table.data-table th.strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+table.data-table td.num,
+table.data-table th.num {
+  text-align: right;
+  font-family: var(--mono);
+}
+
+/* Scorecard Table (Page 8) */
+table.scorecard {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 8.1px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+table.scorecard thead th {
+  padding: 5.5px 6px;
+  background: var(--surface-elev);
+  border-bottom: 1px solid var(--line-strong);
+  text-align: left;
+  color: var(--ink);
+  font-weight: 600;
+  line-height: 1.22;
+}
+
+table.scorecard thead th.hero-col {
+  background: var(--win-bg);
+}
+
+table.scorecard thead th .th-sub {
+  display: block;
+  font-weight: 400;
+  font-size: 7.1px;
+  color: var(--muted);
+  margin-top: 1.5px;
+}
+
+table.scorecard td {
+  padding: 4.2px 6px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  line-height: 1.22;
+}
+
+table.scorecard tr:last-child td {
+  border-bottom: none;
+}
+
+table.scorecard td.m-col {
+  width: 24%;
+}
+
+table.scorecard td.m-col .m-name {
+  font-weight: 600;
+  color: var(--ink);
+  display: block;
+}
+
+table.scorecard td.m-col .m-sub {
+  font-size: 7.0px;
+  color: var(--muted);
+  display: block;
+  margin-top: 1px;
+}
+
+table.scorecard td.win {
+  background: var(--win-bg);
+}
+
+table.scorecard td .c-val {
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--ink);
+  font-size: 8.6px;
+  display: block;
+}
+
+table.scorecard td.win .c-val {
+  font-weight: 600;
+}
+
+table.scorecard td .c-note {
+  font-size: 6.9px;
+  color: var(--muted);
+  display: block;
+  margin-top: 1px;
+}
+
+/* Visual Stacked Bars & Diagrams */
+.diagram-box {
+  background: var(--surface);
+  padding: 13px 14px;
+  border-radius: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diagram-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  font-size: 10px;
+}
+
+.diagram-head .title {
+  font-family: var(--head);
+  font-weight: 600;
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.diagram-head .stat {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.bar-row {
+  display: flex;
+  width: 100%;
+  height: 26px;
+  background: var(--bar-track);
+  border-radius: 2px;
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 8.5px;
+}
+
+.bar-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-right: 1px solid var(--bg);
+}
+
+.bar-seg:last-child {
+  border-right: none;
+}
+
+.bar-seg.p { background: var(--bar-primary); color: var(--bar-primary-ink); font-weight: 500; }
+.bar-seg.s { background: var(--bar-secondary); color: var(--bar-secondary-ink); font-weight: 500; }
+.bar-seg.t { background: var(--bar-tertiary); color: var(--bar-tertiary-ink); }
+.bar-seg.g { background: var(--bar-track); color: var(--muted); }
+
+.legend-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 8.8px;
+  color: var(--muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sw {
+  width: 9px;
+  height: 9px;
+  border-radius: 1.5px;
+  display: inline-block;
+}
+.sw.p { background: var(--bar-primary); }
+.sw.s { background: var(--bar-secondary); }
+.sw.t { background: var(--bar-tertiary); }
+.sw.g { background: var(--bar-track); border: 1px solid var(--line-strong); }
+
+.spec-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 9px;
+}
+
+.spec-cell {
+  background: var(--surface-elev);
+  padding: 9px 11px;
+  border-radius: 2px;
+}
+
+.spec-cell .sv {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.spec-cell .sl {
+  font-size: 8.8px;
+  color: var(--muted);
+  margin-top: 3px;
+  line-height: 1.35;
+}
+
+ul.clean-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+ul.clean-list li {
+  font-size: 10px;
+  line-height: 1.46;
+  color: var(--body);
+  padding-left: 11px;
+  position: relative;
+}
+
+ul.clean-list li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  width: 4px;
+  height: 4px;
+  background: var(--muted);
+  border-radius: 1px;
+}
+
+.footnote {
+  font-size: 8.2px;
+  line-height: 1.42;
+  color: var(--muted);
+}
+
+.svg-sm-wrap {
+  width: 100%;
+  display: block;
+}
+</style>
+</head>
+<body>
+
+<template id="wordmark-tpl">
+  <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-120 -860 4420 960" role="img" aria-label="Perence">
+    <g transform="translate(-83.28 -848.98) scale(2.082)" fill="currentColor">
+      <path d="M80 135H322Q331 135 329 144L319 184Q317 190 311 190H108Q94 192 97 207L124 330Q129 352 152 352H293Q312 352 317 333L370 100Q376 73 405 73H465Q474 73 472 82L464 120Q462 128 453 128H433Q418 128 414 143L361 372Q352 408 318 408H115Q85 408 78 378L40 192C33 160 50 135 80 135Z"/>
+      <rect x="200" y="404" width="36" height="28" rx="3"/>
+      <rect x="168" y="428" width="105" height="11" rx="5.5"/>
+    </g>
+    <path transform="translate(774.4 0)" fill="currentColor" d="M67 0V-697H297.2Q415 -697 475.1 -646.7Q535.2 -596.4 535.2 -495.2Q535.2 -394 474.3 -341Q413.4 -288 297.2 -288H195.4V0H67ZM195.4 -403.2H284Q341.6 -403.2 373.7 -423.4Q405.8 -443.6 405.8 -493.6Q405.8 -542 375.3 -561.7Q344.8 -581.4 284 -581.4H195.4V-403.2ZM797.2 9.8Q733.2 9.8 687 -10.9Q640.8 -31.6 611.4 -67.5Q582 -103.4 568.1 -148.9Q554.2 -194.4 554.2 -243.6Q554.2 -291.6 567.9 -337.8Q581.6 -384 609.7 -421.2Q637.8 -458.4 682.5 -480.6Q727.2 -502.8 789.2 -502.8Q846.8 -502.8 889.8 -483.3Q932.8 -463.8 961.1 -429.2Q989.4 -394.6 1003.6 -349Q1017.8 -303.4 1017.8 -251.2Q1017.8 -243.6 1017.3 -231.2Q1016.8 -218.8 1014.8 -204.8H678.4Q683.2 -152 717.7 -125.2Q752.2 -98.4 803.6 -98.4Q842.4 -98.4 878 -111.5Q913.6 -124.6 941.6 -150.2L1003.6 -65.8Q969.4 -38.6 938.2 -21.9Q907 -5.2 873.5 2.3Q840 9.8 797.2 9.8ZM895.4 -267Q897.4 -275 898.5 -283Q899.6 -291 899.6 -298.4Q899.6 -319.4 892 -337.7Q884.4 -356 870.3 -369.8Q856.2 -383.6 836.4 -391.5Q816.6 -399.4 791.8 -399.4Q754.8 -399.4 730.1 -384.2Q705.4 -369 692.6 -345.6Q679.8 -322.2 676.8 -296.6H936.6L895.4 -267ZM1098.2 0V-493H1223.4V-359.2L1203.8 -357.2Q1207.2 -400 1230.1 -432.8Q1253 -465.6 1286.7 -484.2Q1320.4 -502.8 1355 -502.8Q1379.8 -502.8 1402.3 -496.3Q1424.8 -489.8 1449.2 -474.8L1389.2 -362.8Q1378.4 -369.4 1361 -374.3Q1343.6 -379.2 1326.8 -379.2Q1307 -379.2 1288.3 -372Q1269.6 -364.8 1255.1 -349.7Q1240.6 -334.6 1232.4 -310.4Q1227.8 -296.4 1225.3 -274.5Q1222.8 -252.6 1222.8 -211.8V0H1098.2ZM1698.2 9.8Q1634.2 9.8 1588 -10.9Q1541.8 -31.6 1512.4 -67.5Q1483 -103.4 1469.1 -148.9Q1455.2 -194.4 1455.2 -243.6Q1455.2 -291.6 1468.9 -337.8Q1482.6 -384 1510.7 -421.2Q1538.8 -458.4 1583.5 -480.6Q1628.2 -502.8 1690.2 -502.8Q1747.8 -502.8 1790.8 -483.3Q1833.8 -463.8 1862.1 -429.2Q1890.4 -394.6 1904.6 -349Q1918.8 -303.4 1918.8 -251.2Q1918.8 -243.6 1918.3 -231.2Q1917.8 -218.8 1915.8 -204.8H1579.4Q1584.2 -152 1618.7 -125.2Q1653.2 -98.4 1704.6 -98.4Q1743.4 -98.4 1779 -111.5Q1814.6 -124.6 1842.6 -150.2L1904.6 -65.8Q1870.4 -38.6 1839.2 -21.9Q1808 -5.2 1774.5 2.3Q1741 9.8 1698.2 9.8ZM1796.4 -267Q1798.4 -275 1799.5 -283Q1800.6 -291 1800.6 -298.4Q1800.6 -319.4 1793 -337.7Q1785.4 -356 1771.3 -369.8Q1757.2 -383.6 1737.4 -391.5Q1717.6 -399.4 1692.8 -399.4Q1655.8 -399.4 1631.1 -384.2Q1606.4 -369 1593.6 -345.6Q1580.8 -322.2 1577.8 -296.6H1837.6L1796.4 -267ZM1999.2 0V-493H2123.8V-381.4L2103.8 -378.6Q2116.6 -423.8 2141.8 -450.9Q2167 -478 2200.1 -490.4Q2233.2 -502.8 2268.2 -502.8Q2352.2 -502.8 2399.4 -455.3Q2446.6 -407.8 2446.6 -322V0H2322V-276Q2322 -337.8 2299.9 -366.4Q2277.8 -395 2230.8 -395Q2195.2 -395 2171.5 -378.4Q2147.8 -361.8 2135.8 -326.7Q2123.8 -291.6 2123.8 -236.4V0H1999.2ZM2760.2 9.8Q2700.4 9.8 2655.5 -11.4Q2610.6 -32.6 2580.4 -69Q2550.2 -105.4 2535.2 -151.4Q2520.2 -197.4 2520.2 -247Q2520.2 -296.2 2535.2 -342.2Q2550.2 -388.2 2580.4 -424.3Q2610.6 -460.4 2655.5 -481.6Q2700.4 -502.8 2760.2 -502.8Q2835 -502.8 2890.2 -467Q2945.4 -431.2 2972.2 -357.6L2863.6 -314.8Q2852 -350.2 2827.3 -372.6Q2802.6 -395 2760.2 -395Q2719.6 -395 2693.9 -373.5Q2668.2 -352 2656.3 -318.2Q2644.4 -284.4 2644.4 -247Q2644.4 -209.6 2656.3 -175.3Q2668.2 -141 2693.9 -119.7Q2719.6 -98.4 2760.2 -98.4Q2802.6 -98.4 2827.3 -120.6Q2852 -142.8 2863.6 -178.6L2972.2 -135.8Q2945.4 -62.2 2890.2 -26.2Q2835 9.8 2760.2 9.8ZM3265.2 9.8Q3201.2 9.8 3155 -10.9Q3108.8 -31.6 3079.4 -67.5Q3050 -103.4 3036.1 -148.9Q3022.2 -194.4 3022.2 -243.6Q3022.2 -291.6 3035.9 -337.8Q3049.6 -384 3077.7 -421.2Q3105.8 -458.4 3150.5 -480.6Q3195.2 -502.8 3257.2 -502.8Q3314.8 -502.8 3357.8 -483.3Q3400.8 -463.8 3429.1 -429.2Q3457.4 -394.6 3471.6 -349Q3485.8 -303.4 3485.8 -251.2Q3485.8 -243.6 3485.3 -231.2Q3484.8 -218.8 3482.8 -204.8H3146.4Q3151.2 -152 3185.7 -125.2Q3220.2 -98.4 3271.6 -98.4Q3310.4 -98.4 3346 -111.5Q3381.6 -124.6 3409.6 -150.2L3471.6 -65.8Q3437.4 -38.6 3406.2 -21.9Q3375 -5.2 3341.5 2.3Q3308 9.8 3265.2 9.8ZM3363.4 -267Q3365.4 -275 3366.5 -283Q3367.6 -291 3367.6 -298.4Q3367.6 -319.4 3360 -337.7Q3352.4 -356 3338.3 -369.8Q3324.2 -383.6 3304.4 -391.5Q3284.6 -399.4 3259.8 -399.4Q3222.8 -399.4 3198.1 -384.2Q3173.4 -369 3160.6 -345.6Q3147.8 -322.2 3144.8 -296.6H3404.6L3363.4 -267Z"/>
+  </svg>
+</template>
+
+<!-- =========================================================================
+     PAGE 1: COVER & ARCHITECTURAL THESIS
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="cover-top">
+      <div class="wm-slot cover"></div>
+      <div class="cover-meta">
+        <div>PCIFIC Engineering Report · PRO6000-01</div>
+        <div id="coverDate">RunPod-Hosted RTX PRO 6000 Blackwell Server Edition · Live Silicon Probe</div>
+      </div>
+    </div>
+
+    <div class="cover-hero">
+      <h1>Perence-PRO6000<br>Architectural Report</h1>
+      <p class="lead">
+        Hardware specifications and engineering decisions behind <strong>perence-pro6000</strong> for <strong>Qwen4-35B-A3B-NVFP4</strong> and <strong>DFlash2</strong> on a single <strong>RunPod-hosted NVIDIA RTX PRO 6000 Blackwell Server Edition</strong> (94.97 GiB usable GDDR7 ECC, 188 SMs, 128 MiB L2, 600 W TDP), scaling to <strong>1,048,576 (1M) native context</strong> and 64 concurrent slots. Thanks to <strong>RunPod</strong> for hosting the live Server Edition silicon used to probe, debug, and benchmark every change in this report.
+      </p>
+    </div>
+
+    <div class="kpi-strip">
+      <div class="kpi-cell">
+        <div class="kpi-val">188 SMs</div>
+        <div class="kpi-label">Full 12-cluster GB202 (+10.6% more compute blocks than RTX 5090's 170)</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-val">128 / 80 MiB</div>
+        <div class="kpi-label">Total on-chip L2 cache &amp; live hardware-lockable persisting ceiling</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-val">94.97 GiB</div>
+        <div class="kpi-label">Usable ECC GDDR7 VRAM (1,597.6 GB/s nominal · 1,459.3 GB/s measured)</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-val">1,048,576</div>
+        <div class="kpi-label">Native Qwen4 context window in FP8 KV + on-GPU PLE n-gram table</div>
+      </div>
+    </div>
+
+    <div class="tonal-block">
+      <h3>Starting From the RTX 5090 Binary, Why V1 Regressed, and How V4 Fixed It</h3>
+      <p>
+        We built the original Pro 6000 engine on top of our proven <strong>perence-5090</strong> binary. On paper that made sense: both cards use the exact same <strong>GB202</strong> Blackwell chip and <strong>sm_120a</strong> instruction set, so every kernel compiles unchanged. Yet users running that original V1 Pro 6000 binary noticed it was actually <strong>slower than the 5090 build</strong> on single-stream decode, mixed 8K prefills, and heavy concurrency.
+      </p>
+      <p>
+        Live probing and Nsight Systems (nsys) timelines on RunPod exposed why. The Server Edition adds <strong>18 more compute blocks</strong> (188 vs 170 SMs), <strong>32 MiB more L2 cache</strong> (128 vs 96 MiB), and <strong>3x the VRAM</strong> (94.97 vs 31.8 GiB), while running its ECC-protected GDDR7 bus <strong>15.6% slower</strong> than a consumer 5090 (1,459.3 vs 1,730 GB/s) at a steady 2.42 GHz instead of 2.85 GHz. Worse, early Pro 6000 builds accidentally compiled the smaller DGX Spark kernel entry point (omitting all 7 wide-SM Blackwell kernels), thrashed 4.1 GiB of virtual memory slabs between bursts, fired 301 tiny 2-SM library GEMMs per round, and capped the 1M block scorer to 49 SMs. This report walks through every architectural decision in our V4 golden build and how each fix works.
+      </p>
+    </div>
+
+    <div class="rule-list">
+      <div class="rule-row">
+        <div class="rule-key">01 · Unified sm_120a Cubin</div>
+        <div class="rule-val">Builds from the wide-SM Blackwell entry point with 256-byte L2 weight prefetching (fixing 64-byte half-line eviction) and 4-block DSMEM cluster split-K GEMVs (512 vs 128 blocks), pruned in PR #7 to 216 live kernels (5.54 MiB cubin, -45.4% smaller).</div>
+      </div>
+      <div class="rule-row">
+        <div class="rule-key">02 · 60 MiB SSM L2 Policy</div>
+        <div class="rule-val">Defaults to <strong>ssm-only</strong> L2 persistence (locking both 30 MiB recurrent state banks in L2 while leaving 68 MiB unpinned for MoE experts and sparse attention), paired with always-deferred single-bank GDN replay saving 1.92 GiB/round at C=64.</div>
+      </div>
+      <div class="rule-row">
+        <div class="rule-key">03 · 160/28 Context Ladder</div>
+        <div class="rule-val">Hands a full pre-allocated 8-SM Green Context ladder up to 160 prefill / 28 decode SMs to the scheduler, cutting Mixed 8K TTFT to <strong>656.1 ms</strong> while holding worst-case decode pause to <strong>65.4 ms</strong> (#1 on both).</div>
+      </div>
+      <div class="rule-row">
+        <div class="rule-key">04 · Small-N W4A4 &amp; Bitonic Head</div>
+        <div class="rule-val">Replaces 301 tiny 2-SM cuBLASLt micro-calls with wide 188-SM custom FP4 kernels, static zero-atomic MoE grids, parallel 32-lane bitonic top-32 selection, and pinned 16-frame host rings (C=64: <strong>3,532.6 tok/s @ 10.95 tok/W</strong>).</div>
+      </div>
+      <div class="rule-row">
+        <div class="rule-key">05 · Chunk-64 &amp; 1-Pass 1M Stack</div>
+        <div class="rule-val">Upgrades GDN prefill to chunk-64, sparse attention to wide query grouping, and QSA block scoring to native FP8 Tensor Cores across 376 blocks, plus bit-exact parallel CPU tokenization (40K: <strong>1,013 ms</strong>, 512K: <strong>15.0 s</strong>, warm 1M: <strong>37.8 s</strong>).</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 01 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 2: SILICON PROFILE & 96 GB VRAM ARCHITECTURE
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">01</span> · Verified Silicon Profile &amp; 96 GiB VRAM Architecture</span>
+      <span class="mono">GB202 · sm_120a · ECC ON</span>
+    </div>
+
+    <h2>Verified Hardware Specs: RTX 5090 vs RunPod-Hosted RTX PRO 6000 Server</h2>
+    <p>
+      Every tuning decision in Perence is anchored to direct CUDA and NVML hardware probes rather than marketing datasheets. Probing the live <strong>RunPod-hosted RTX PRO 6000 Blackwell Server Edition</strong> (Driver 595.112.07, CUDA 13.2) confirmed an exact 80.0 MiB lockable L2 cache cap (out of 128.0 MiB), 94.97 GiB usable ECC VRAM, PCIe Gen 5 x16 transfers at 55.8 GB/s, and 1,459.3 GB/s sustained GDDR7 streaming bandwidth.
+    </p>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:24%;">Hardware Subsystem</th>
+          <th style="width:22%;">RTX 5090 (Measured)</th>
+          <th style="width:24%;">RTX PRO 6000 Server (Live Probe)</th>
+          <th style="width:30%;">Direct Consequence for Perence</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="strong">Streaming Multiprocessors</td>
+          <td class="mono">170 SMs (11 GPCs)</td>
+          <td class="mono strong">188 SMs (12 GPCs, +10.6%)</td>
+          <td>170-block grids wasted 18 SMs (9.6%); dynamic grids now scale to 188 / 376 / 564 CTAs.</td>
+        </tr>
+        <tr>
+          <td class="strong">On-Chip L2 &amp; Persisting Cap</td>
+          <td class="mono">96 MiB / 60 MiB</td>
+          <td class="mono strong">128 MiB / 80 MiB (+33.3%)</td>
+          <td>Fits full 60 MiB dual-bank SSM ping-pong plus 20 MiB hot payload with 48 MiB unpinned.</td>
+        </tr>
+        <tr>
+          <td class="strong">Off-Chip GDDR7 Capacity</td>
+          <td class="mono">31.8 GiB (no ECC)</td>
+          <td class="mono strong">94.97 GiB usable (ECC ON)</td>
+          <td>7x more free cache after 21.8 GiB weights; holds VRAM PLE + 1M context + 64 slots easily.</td>
+        </tr>
+        <tr>
+          <td class="strong">Memory Bus &amp; Bandwidth</td>
+          <td class="mono">1,792 nom / 1,730 meas</td>
+          <td class="mono strong">1,597.6 nom / 1,459.3 meas</td>
+          <td>15.6% slower bus with 10.6% more SMs means fewer decode SMs saturate DRAM, freeing more SMs for prefill.</td>
+        </tr>
+        <tr>
+          <td class="strong">Power Cap &amp; Clocks</td>
+          <td class="mono">575 W · ~2.85 GHz burst</td>
+          <td class="mono strong">400 to 600 W · 2.42 GHz steady</td>
+          <td>Server ECU reads live power.limit dynamically; passive chassis ran 55 C peak (0% throttle).</td>
+        </tr>
+        <tr>
+          <td class="strong">Host Interconnect &amp; Media</td>
+          <td class="mono">PCIe Gen4 (~27 GB/s)</td>
+          <td class="mono strong">PCIe Gen5 (55.8 GB/s) · 4x nvJPEG</td>
+          <td>2x faster DMA; libnvjpeg.so.13 decodes 1080p images directly in VRAM with 0 SM cycles.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="diagram-box">
+      <div class="diagram-head">
+        <span class="title">94.97 GiB ECC GDDR7 VRAM Allocation Plan (1M Context + 64 Slots + VRAM PLE)</span>
+        <span class="stat">V1 Idle: 68.2 GiB · Live V4 Verified: 52.1 GiB Idle (42.9 GiB Free)</span>
+      </div>
+      <div class="bar-row">
+        <div class="bar-seg p" style="width:23.0%;">Weights 21.8 GiB</div>
+        <div class="bar-seg s" style="width:20.1%;">VRAM PLE 19.1 GiB</div>
+        <div class="bar-seg t" style="width:11.0%;">Elastic 1M KV</div>
+        <div class="bar-seg t" style="width:6.0%;">QSA+SSM</div>
+        <div class="bar-seg g" style="width:39.9%;">Free Headroom (~38 to 43 GiB)</div>
+      </div>
+      <div class="legend-inline">
+        <span class="legend-item"><span class="sw p"></span>NVFP4 Model + FP8 ViT + DFlash2 (21.8 GiB)</span>
+        <span class="legend-item"><span class="sw s"></span>Layer-1 PLE / Engram N-Gram Table (19.1 GiB)</span>
+        <span class="legend-item"><span class="sw t"></span>Unified ElasticVMM FP8 KV + FP8 QSA Indexer + 64-Slot SSM</span>
+        <span class="legend-item"><span class="sw g"></span>Free VRAM (Multi-1M / Radix / Graphs)</span>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>Why We Moved the 19.1 GiB PLE Lookup Table into VRAM</h3>
+        <p>
+          Qwen4 uses a Layer-1 <strong>PLE</strong> (Per-Layer Embedding, a huge 19.07 GiB phrase dictionary that gives Layer 1 instant memorized facts for word pairs and triples without burning compute). It could not fit on a 32 GiB RTX 5090, forcing CPU lookups over PCIe on every token (adding 195 to 286 ms per request and locking 21 to 36 GiB of host RAM).
+        </p>
+        <p>
+          With 40+ GiB of spare VRAM on the PRO 6000, loading the full lossless FP8 dictionary straight into GDDR7 eliminates host lookup stalls, delivers <strong>+48% faster single-stream decode</strong> over host PLE (414 vs 280 tok/s in live A/B tests), and drops server Host RAM from 36.5 to 58.0 GiB (competitors) down toward <strong>2.5 to 3.5 GiB</strong> via direct DMA loading.
+        </p>
+      </div>
+      <div class="tonal-block">
+        <h3>Elastic VMM Retention &amp; Fast Parallel O_DIRECT Boot</h3>
+        <p>
+          An <strong>Elastic VMM pool</strong> (CUDA virtual memory management) reserves a fixed address range up front so CUDA Graphs never break, attaching real 2 MiB VRAM slabs on demand. Live nsys profiling revealed a hidden trap in V3: reclaiming 2,046 idle slabs (4.1 GiB) between bursts on a 96 GiB card with 45 GiB free caused a <strong>437 ms driver stall</strong> when the next 64-user burst arrived. Disabling idle reclamation on 48+ GiB discrete GPUs keeps idle VRAM at <strong>52.1 GiB</strong> (-16.1 GiB vs V1) with zero wave-boundary freezes.
+        </p>
+        <p>
+          On boot, streaming the 19.1 GiB PLE dictionary through 16 parallel O_DIRECT file handles into a 256 MiB pinned ring cut cold boot to <strong>8.38 s</strong> (including full slot/graph prewarm, 2.9x faster than Basalt) and locked peak Host RAM at <strong>4.79 GiB VmHWM</strong> (7.6x lower than Basalt's 36.5 GiB).
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 02 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 3: 128 MiB L2 CACHE & 80 MiB PERSISTING ARENA
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">02</span> · On-Chip 128 MiB L2 Cache &amp; 80 MiB Persisting Arena</span>
+      <span class="mono">~4.5 TB/s L2 vs 1.46 TB/s GDDR7</span>
+    </div>
+
+    <h2>What Actually Belongs in 128 MiB L2 (and Why Naive Weight Pinning Lost -15%)</h2>
+    <p>
+      Off-chip GDDR7 runs at 1.46 TB/s, while the on-chip L2 cache runs at roughly 4 to 5 TB/s (3x faster). Because Qwen4's 256 routed experts across 40 layers total 18.1 GB (145x larger than L2) and the full 248,320-token vocabulary table is 970 MiB (7.5x larger), L2 only pays off for state read and written repeatedly every few milliseconds, paired with evict-first streaming loads (<strong>ld.global.cs</strong>) so cold expert sweeps never evict pinned lines.
+    </p>
+
+    <div class="spec-strip">
+      <div class="spec-cell">
+        <div class="sv">30.0 MiB / bank</div>
+        <div class="sl">One full request's rolling recurrent state across all 30 linear layers in BF16.</div>
+      </div>
+      <div class="spec-cell">
+        <div class="sv">60.0 MiB pair</div>
+        <div class="sl">Ping-pong Bank 0 (read) and Bank 1 (write) touched on every speculative round.</div>
+      </div>
+      <div class="spec-cell">
+        <div class="sv">20.0 MiB tail</div>
+        <div class="sl">Leftover lockable L2 room packed with routers, shared gates, and shortlist rows.</div>
+      </div>
+      <div class="spec-cell">
+        <div class="sv">48.0 MiB free</div>
+        <div class="sl">Unpinned streaming L2 kept clear for expert weights and matrix tiles (50% over floor).</div>
+      </div>
+    </div>
+
+    <div class="diagram-box">
+      <div class="diagram-head">
+        <span class="title">Contiguous L2 Persisting Layout: Why V1 ssm-shared Regressed vs Fixed V2 80 MiB Arena</span>
+        <span class="stat">CUDA cuStreamSetAttribute locks ONE contiguous address range [base, base + 80 MiB)</span>
+      </div>
+      <div style="font-size:8.8px; color:var(--muted); margin-bottom:-2px;">V1 ssm-shared (Faulty order: Bank 1 SSM pushed past 80 MiB cap -> -15% C=1 decode regression)</div>
+      <div class="bar-row">
+        <div class="bar-seg p" style="width:23.4%;">Bank 0 SSM (30 MiB)</div>
+        <div class="bar-seg s" style="width:39.1%;">Shared Expert Slice (50 MiB)</div>
+        <div class="bar-seg t" style="width:23.4%;">Bank 1 SSM EVICTED (30 MiB)</div>
+        <div class="bar-seg g" style="width:14.1%;">18 MiB</div>
+      </div>
+      <div style="font-size:8.8px; color:var(--ink); font-weight:600; margin-top:4px; margin-bottom:-2px;">V2 Fixed 80 MiB Arena (Both ping-pong SSM banks locked + 20 MiB hot routers/shortlist + 48 MiB unpinned)</div>
+      <div class="bar-row">
+        <div class="bar-seg p" style="width:23.4%;">Bank 0 SSM (30 MiB)</div>
+        <div class="bar-seg p" style="width:23.4%; opacity:0.86;">Bank 1 SSM (30 MiB)</div>
+        <div class="bar-seg s" style="width:15.6%;">Hot 20 MiB</div>
+        <div class="bar-seg g" style="width:37.6%;">Unpinned Streaming L2 (48 MiB for MoE + GEMM)</div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>Why Recurrent SSM State Gets First Claim on L2</h3>
+        <p>
+          In 30 of Qwen4's 40 layers, standard attention is replaced by a fixed-size <strong>GDN</strong> (Gated DeltaNet) recurrent summary grid that updates in place on every token, fading older context slightly and writing in the new token's information. Whether a conversation is 100 tokens or 1,000,000 tokens long, each request's recurrent state stays fixed at 30 MiB.
+        </p>
+        <p>
+          During speculative ping-pong verification, every single round reads Bank 0 and writes Bank 1 (60 MiB total across 30 layers). On DGX Spark (24 MiB L2), even one bank spilled out to main memory. On RTX PRO 6000, pinning both banks side-by-side inside the first 60 MiB of the 80 MiB lockable window keeps all recurrent traffic on-chip at ~4.5 TB/s, leaving 20 MiB of locked tail for always-read MoE routers, shared gates, and hot shortlist rows.
+        </p>
+      </div>
+      <div class="tonal-block">
+        <h3>Two Ways 128 MiB L2 Accelerates the 256 Routed Experts</h3>
+        <ul class="clean-list">
+          <li><strong>Intra-layer batch &amp; speculative reuse (Trick 1):</strong> One NVFP4 expert is 1.69 MiB. Inside one layer, a batch or speculative verify block of 8 to 32 tokens touches 45 to 90 distinct experts. On Spark (24 MiB L2), more than 14 experts thrashed the cache immediately. On 128 MiB L2, active layer experts stay resident across parallel thread blocks, and the final MoE reduction finishes inside L2 without writing temporary partial sums back to GDDR7.</li>
+          <li><strong>Hysteresis-gated hot expert arena (Trick 2):</strong> Real prompts reuse structural grammar and code experts far more often than niche ones. A sliding-window hit tracker packs the hottest experts into the contiguous staging tail via a 0.04 ms GPU copy only when traffic shifts steadily, avoiding cache thrash when a user switches from code to biology.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="tonal-block elev">
+      <h3>Shared-Prefix KV Pinning at Higher Concurrency (4+ Active Users)</h3>
+      <p>
+        Once 4 or more requests run together (Scenario Bench, multi-turn chat, PCIFIC H1/H3), total recurrent state exceeds 80 MiB (4 slots need 120 MiB). Reassigning the 80 MiB locked window to a contiguous 10-layer FP8 shared-prefix buffer pins up to <strong>7,400 tokens of shared system prompt directly inside L2</strong>, serving shared attention keys and values at 3x GDDR7 speed across every concurrent user.
+      </p>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 03 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 4: ASYMMETRIC 188-SM GREEN CONTEXT LADDER & PERSISTENT MOE
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">03</span> · Asymmetric 188-SM Green Context Ladder &amp; Persistent MoE</span>
+      <span class="mono">188 SMs · Zero Register Spill</span>
+    </div>
+
+    <h2>Filling All 188 SMs Dynamically Without Register Spill</h2>
+    <p>
+      Reading prompts (prefill) and encoding images are compute-bound: more SMs directly finish the job faster. Generating tokens (decode) is memory-bus-bound: once enough SMs are pulling model weights over GDDR7 to fill the pipe, extra decode SMs sit idle waiting on memory. On an RTX 5090 (1,730 GB/s bus), decode needed roughly 96 to 108 SMs to fill the memory bus. Because the PRO 6000 Server Edition's ECC bus runs at <strong>1,459.3 GB/s</strong> (15.6% narrower), decode hits full bus speed with just <strong>76 to 92 SMs</strong>, freeing <strong>96 to 112 surplus SMs</strong> for compute-heavy prefill and vision (+55% more prefill cores than the 5090 could spare).
+    </p>
+
+    <div class="diagram-box">
+      <div class="diagram-head">
+        <span class="title">188-SM Scheduler-Owned 8-SM Green Context Ladder (Pre-Allocated Once at Boot)</span>
+        <span class="stat">8-SM hardware step size · 96% to 100% SM fill</span>
+      </div>
+      <div id="smLadderSvg" class="svg-sm-wrap"></div>
+      <div class="legend-inline">
+        <span class="legend-item"><span class="sw p"></span>Decode Green Context SMs (GDDR7 BW-bound + 80 MiB Persisting L2)</span>
+        <span class="legend-item"><span class="sw s"></span>Prefill / ViT Compute Green Context SMs (Tensor-Core bound + Evict-First L2)</span>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>Why V1 Mixed 8K Prefill Hit 1,038 ms (and How the Ladder Fixes It)</h3>
+        <p>
+          In V1, three legacy RTX 5090 limits capped mixed performance: (1) our dual-stream handoff stopped splitting whenever fewer than 3,072 prompt tokens remained, forcing the last 3,032 tokens of every 8K prompt back into a blocking full-GPU chunk that froze active decoders for 86.2 ms; (2) the light-mixed tier checked only active decode count, starving 4x 8K prefills down to 40 or 60 SMs and tiny 1,024-token chunks; and (3) image encoding ran synchronously on the main decode stream.
+        </p>
+        <p>
+          Giving the scheduler ownership of the full hardware-verified ladder up to <strong>160 prefill / 28 decode SMs</strong>, lowering the split cutoff, and moving vision onto the compute lane cut live Mixed 8K Prefill TTFT from 1,038 ms down to <strong>656.1 ms</strong> (-36.8%, beating both vLLM 701.8 ms and Basalt 717.7 ms) while holding worst-case decode pause to <strong>65.4 ms</strong> (3.5x better than vLLM, 8.3x better than Basalt, 14.5x better than SGLang).
+        </p>
+      </div>
+      <div class="tonal-block">
+        <h3>Why 8-SM Ladder + Persistent MoE Beats a Full Megakernel</h3>
+        <p>
+          Packing the entire model into one giant single-kernel loop could theoretically steal 1 to 3 idle SMs mid-step, but Qwen4 runs 6 very different compute engines (GDN recurrence, FP8 attention, QSA sparse indexer, W4A4 TMA MoE, W4A16 direct MoE, and output head). Cramming all 6 into one binary forces every SM to reserve worst-case register space and drops NVIDIA's tuned cuBLASLt libraries, losing <strong>15% to 35%</strong> raw speed just to recover 1% to 3% SM rounding.
+        </p>
+        <p>
+          Our hybrid design gets the best of both worlds: the <strong>8-SM Green Context Ladder</strong> keeps 96% to 100% of all 188 SMs filled across decode and prefill with zero register spill and full CUDA Graph replay, while a <strong>Persistent MoE Tile-Queue</strong> (shared work counter inside our own CUDA MoE kernels) eliminates uneven-expert stragglers and half-empty tail waves at high concurrency.
+        </p>
+      </div>
+    </div>
+
+    <div class="tonal-block elev">
+      <h3>Small-N W4A4 Kernels, Single-Bank GDN Replay &amp; C=64 Record (3,532.6 tok/s @ 10.95 tok/W)</h3>
+      <p>
+        Live nsys traces proved why V3 stalled at 273 W: 301 tiny 2-SM cuBLASLt micro-GEMMs/round, 1.92 GiB/round of wasted second-bank GDN writes, 752-block atomic MoE counter contention, and 437 ms VMM stalls. Replacing narrow library calls with wide 188-SM custom FP4 kernels (<strong>nvfp4_w4a4_small_n_v36</strong>, <strong>fused_shared_gu_swiglu_w4a4_v36</strong>), switching to always-deferred single-bank GDN replay, moving MoE M16 to zero-atomic static grid-stride, and adding a parallel 32-lane bitonic top-32 head lifted live throughput to <strong>#1 across C=1 through C=64</strong> (C=16: <strong>1,763</strong>, C=32: <strong>2,673</strong>, C=64: <strong>3,532.6 tok/s</strong>, rep 2 <strong>3,768.6</strong> at <strong>10.95 tok/W</strong>), single-stream T=0.2 to <strong>499.6 tok/s</strong>, and Tool Calls C=8 to <strong>973.6 tok/s</strong>.
+      </p>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 04 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 5: V4 HOST CPU PARALLELISM, PINNED STAGING & WIDE-SM KERNEL STACK
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">04</span> · Host CPU Cores, Pinned Staging &amp; V4 Wide-SM Kernel Stack</span>
+      <span class="mono">Portable Multi-Core CPU · Zero-Bubble Host Ring · 188-SM FP4</span>
+    </div>
+
+    <h2>Every V4 Optimization: From All Host CPU Cores to Wide-SM Blackwell Silicon</h2>
+    <p>
+      Chasing first place across 1M context and C=64 concurrency exposed bottlenecks on <strong>both</strong> sides of the PCIe bus. Before the GPU can compute a single layer, the host CPU must tokenize huge prompts and stage control buffers; once the GPU starts, narrow library kernels leave 180+ SMs idle. Every V4 decision targets one of those concrete stalls.
+    </p>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>Parallel Bit-Exact CPU Tokenizer (Any Multi-Core Host)</h3>
+        <p>
+          <strong>Problem:</strong> Converting a 1,000,000-token prompt from UTF-8 text into token IDs on a single CPU thread burned several seconds before the GPU ran a single kernel, inflating cold TTFT even with a fast GPU.
+        </p>
+        <p>
+          <strong>How it works:</strong> Instead of binding to one specific CPU vendor, <strong>qwen4_tokenizer.rs</strong> queries the OS for available logical cores and spawns up to <strong>16 portable worker threads</strong> (<strong>available_parallelism().min(16)</strong>) on any x86 or ARM host (AMD EPYC, Intel Xeon, or Grace ARM). Long prompts split cleanly on safe whitespace and pre-token boundaries, encode in parallel, and reassemble in exact order so token IDs are <strong>bit-for-bit identical</strong> to single-threaded BPE.
+        </p>
+      </div>
+      <div class="tonal-block">
+        <h3>16-Frame Pinned Host Staging Ring &amp; ElasticVMM Retention</h3>
+        <p>
+          <strong>Pinned Staging Ring:</strong> Copying per-round metadata from normal pageable OS memory forces the CUDA driver to allocate a temporary bounce buffer and synchronize. Pre-allocating a <strong>16-frame page-locked host ring</strong> (cuMemHostAlloc) lets the host prepare the next decode round's control frame while the GPU is still finishing prior frames, cutting host-to-GPU launch bubbles.
+        </p>
+        <p>
+          <strong>ElasticVMM Idle Retention:</strong> On cards with 48 GiB or more VRAM, keeping already-mapped virtual KV slabs warm between request bursts (instead of unmapping and remapping 4.1 GiB on idle) eliminates repeated 437 ms driver VMM page-table stalls.
+        </p>
+      </div>
+    </div>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:27%;">V4 Kernel / System Decision</th>
+          <th style="width:31%;">Bottleneck Replaced (Measured in V1 to V3)</th>
+          <th style="width:42%;">Mechanism &amp; Consequence on 188 SMs</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="strong">Unified Wide-SM sm_120a Cubin</td>
+          <td>V1 to V3 built bare qwen4_sm120.cu, silently omitting all 7 wide-SM Blackwell kernels.</td>
+          <td>Compiled qwen4_rtx5090_sm120a.cu with QWEN4_WIDE_L2_SM120A (256-byte L2 weight prefetching + 4-block DSMEM cluster split-K GEMVs spanning 512 blocks).</td>
+        </tr>
+        <tr>
+          <td class="strong">Custom Small-N W4A4 &amp; Shared Expert</td>
+          <td>301 tiny 2-SM cuBLASLt micro-GEMMs/round plus 80 unfused shared-expert gate/up/activation boundaries.</td>
+          <td>Replaced narrow library calls with wide 188-SM FP4 kernels (nvfp4_w4a4_small_n_v36, fused_shared_gu_swiglu_w4a4_v36, shared_down_w4a4_gated_v36, fused_hc_up_mix_bf16_wide_v36).</td>
+        </tr>
+        <tr>
+          <td class="strong">Always-Deferred Single-Bank GDN Replay</td>
+          <td>Double-buffered GDN recurrent state wrote 1.92 GiB/round of wasted second-bank copies at C=64.</td>
+          <td>Writes verified recurrent state once into a single locked L2 bank and replays only accepted tokens, cutting memory traffic and raising C=64 to 3,532.6 tok/s.</td>
+        </tr>
+        <tr>
+          <td class="strong">Zero-Atomic Static Grid-Stride MoE</td>
+          <td>752 thread blocks fought over a single global atomic work counter during M16 MoE tiles.</td>
+          <td>Static grid-stride tile scheduling eliminates atomic contention, paired with a 1-strip wide-L2 down-reduce that fits inside the 128 MiB L2 cache.</td>
+        </tr>
+        <tr>
+          <td class="strong">32-Lane Bitonic Top-32 Output Head</td>
+          <td>Sequential top-k selection stalled single-stream and C=8 output-head latency.</td>
+          <td>Warp-level parallel 32-lane bitonic merge (warp_topk32_merge_chunk_v36) collapses candidate reduction inside registers with zero global staging.</td>
+        </tr>
+        <tr>
+          <td class="strong">Chunk-64 GDN &amp; 1-Pass FP8 QSA Prefill</td>
+          <td>Chunk-32 GDN and multi-pass BF16 QSA indexer left Tensor Cores underfed from 40K to 1M.</td>
+          <td>Doubled GDN prefill chunks to 64 tokens, widened sparse flash query groups, and moved QSA prefill to 1-pass FP8xFP8 Tensor Cores across 376 blocks.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="tonal-block elev">
+      <h3>PR #7 Architecture Cleanup &amp; 3-GPU Live Hardware Certification</h3>
+      <p>
+        After locking Golden V4, we broke up the 90,374-line <strong>gpu_engine.rs</strong> monolith into <strong>12 Rust submodules</strong>, collected the exact live kernel union across <strong>RTX PRO 6000</strong>, <strong>RTX 5090</strong>, and <strong>DGX Spark GB10</strong> (201 live kernels across FP8 KV, BF16 KV opt-in, vision, JSON, tools, and needles), deleted <strong>146 dead CUDA kernels</strong> (-15,162 CUDA lines, -4,562 Rust lines, shrinking the sm_120a cubin by <strong>45.4%</strong> from 10.65 to 5.54 MiB and cutting nvcc compile time from 79 s to 43 s), split CUDA into <strong>10 sm120 domain headers</strong>, and certified zero regressions live on all three chips.
+      </p>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 05 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 5: NATIVE 1M CONTEXT & HARDWARE 1080p VISION PIPELINE
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">05</span> · Native 1,048,576-Token Context &amp; Hardware 1080p Vision</span>
+      <span class="mono">QSA Sparse Decode · FP64 RoPE · 4x nvJPEG</span>
+    </div>
+
+    <h2>Making 1,000,000-Token Context Fast and Graph-Captured</h2>
+    <p>
+      Qwen4-35B-A3B supports 1,048,576 tokens natively without context stretching by pairing 30 constant-memory GDN linear layers (30 MiB per slot at any length) with 10 <strong>QSA</strong> (Qwen Sparse Attention) full-attention layers that compress history 4-to-1 and attend only to the top 512 blocks (2,048 tokens) per step. In V1, all 5 needle depths (64K through 1M) passed 100%, but decode slowed steadily as prompts grew (245 down to 194, 162, and 111 tok/s). Fixing four bottlenecks flattens that curve:
+    </p>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:24%;">1M Bottleneck Found in V1</th>
+          <th style="width:28%;">Measured Cost at 1M Context</th>
+          <th style="width:48%;">V2 Engineering Fix &amp; Mechanism</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="strong">Missing CUDA Graph past 8K</td>
+          <td class="mono">+3.6 ms / round (64K to 1M)</td>
+          <td>When sparse attention turned on past 8,000 tokens, the engine dropped out of CUDA Graphs and relaunched every kernel from the CPU. Reading the current token position directly from GPU memory with a fixed 376-block grid keeps sparse decode inside the unbroken 40-layer CUDA Graph.</td>
+        </tr>
+        <tr>
+          <td class="strong">8-Block Sequential Top-512</td>
+          <td class="mono">+7.5 ms / round (180 SMs idle)</td>
+          <td>The original top-512 selector launched only 8 thread blocks (using 4.2% of the card) and waited through 19,540 barriers per round. V4 replaces it with a 188-SM split-K scorer and single-launch ascending top-512 sort (qsa_decode_topk_select_sort_v36) running in ~0.4 ms per round inside the CUDA Graph.</td>
+        </tr>
+        <tr>
+          <td class="strong">BF16 Indexer Keys &amp; 49-Block Cap</td>
+          <td class="mono">22.7 s of 56.6 s V3 1M prefill</td>
+          <td>Upgrading to a 1-pass native FP8xFP8 Tensor Core scorer across all 376 blocks, chunk-64 GDN prefill, wide-group sparse flash attention, 1-strip 128 MiB L2 MoE down-reduce, and parallel bit-exact CPU tokenization cut 40K TTFT to <strong>1,013 ms</strong>, 512K to <strong>15.00 s</strong> (#1), and warm 1M prefill to <strong>37.83 s</strong> (with <strong>331.3 tok/s</strong> 1M decode and 5/5 needle PASS).</td>
+        </tr>
+        <tr>
+          <td class="strong">32-Bit Position Drift at 1M</td>
+          <td class="mono">3.6 deg phase drift at 1M</td>
+          <td>Promoted DFlash2 rotary position angle math from 32-bit float to 64-bit double so token positions stay exact at 1,048,576 tokens, and widened Split-KV index counters to 64-bit integers so large offsets can never overflow.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>Why Native 1080p Beats Both 1024x1024 and 4K on Qwen4 ViT</h3>
+        <p>
+          Qwen4's 27-layer <strong>ViT</strong> (Vision Transformer) cuts images into 16x16 pixel patches and merges every 2x2 group into 1 visual token (<strong>1,024 pixels per token</strong>).
+        </p>
+        <ul class="clean-list">
+          <li><strong>Old default (1024x1024 = 1.05M pixels):</strong> shrank 1080p screenshots nearly in half to 1344x768 (~1,008 tokens), blurring IDE code and dense tables.</li>
+          <li><strong>Why 4K is wasteful (3840x2160 = 8.29M pixels):</strong> creates 32,400 raw patches (8,100 visual tokens). Because every patch compares itself against every other patch across all 27 vision layers, doubling width and height multiplies the work by <strong>16x</strong> while over-stretching the model's learned 48x48 position grid for almost zero accuracy gain.</li>
+          <li><strong>PRO 6000 sweet spot (Native 1080p = 1920x1088 = 2.09M pixels):</strong> keeps 1080p screens and PDFs sharp 1-to-1 at <strong>2,040 tokens</strong> (0.2% of a 1M context).</li>
+        </ul>
+      </div>
+      <div class="tonal-block">
+        <h3>Exploiting the 4 Dedicated Hardware JPEG Engines (nvJPEG)</h3>
+        <p>
+          Unlike consumer cards with fewer media blocks, the RTX PRO 6000 Server Edition includes <strong>4 dedicated hardware JPEG decode engines</strong> (plus 4 6th-gen NVDEC engines), with <strong>libnvjpeg.so.13</strong> ready on Linux Blackwell hosts.
+        </p>
+        <p>
+          The GPU path (<strong>NvJpegHardwareDecoder::try_load()</strong> plus fused GPU resize/patchify kernel <strong>vit_resize_norm_patchify_rgb_v35_sm120</strong>) loads and compiles cleanly at boot to ship compressed JPEGs straight into VRAM with zero SM decode cycles. Note: during PR #7 live verification we confirmed that <strong>VisionEncoderGpu::preprocess_and_patchify_on_gpu</strong> is not yet wired into the live HTTP request loop, so live vision currently executes CPU decode/resize (100% vision accuracy PASS) with GPU nvJPEG wiring queued next.
+        </p>
+      </div>
+    </div>
+
+    <div class="tonal-block elev">
+      <h3>Zero-Stall Long-Context Hygiene &amp; WebSocket Parity</h3>
+      <p>
+        Two subtle non-kernel fixes proved critical under real traffic: (1) capping anonymous post-token-0 host checkpoints at 32K tokens on discrete GPUs eliminated a hidden <strong>6.0-second synchronous PCIe freeze</strong> right after token 0 at 1M context, and (2) adding the <strong>/v1/realtime</strong> route alias alongside /v1/ws, /v1/ws/prefill, and /v1/ws/session gives full WebSocket parity with zero extra server code.
+      </p>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 06 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 6: LIVE SILICON WATCHDOG & POST-MORTEM OF REAL BUGS CAUGHT
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">06</span> · Live Silicon Watchdog &amp; Real Hardware Bugs Caught</span>
+      <span class="mono">18-Tripwire Runtime &amp; Static Audit</span>
+    </div>
+
+    <h2>Why CPU Tests Are Not Proof: Bugs Caught Only on Live Blackwell Silicon</h2>
+    <p>
+      Every single crate compiled cleanly with zero Clippy warnings and passed 1,322 CPU unit tests before touching the RunPod card. Yet live GPU bring-up and our forensic log audits caught <strong>eight real production bugs</strong> that would never appear in CPU-only builds. Permanently encoding those failure modes into our static and live watchdogs ensures they can never regress.
+    </p>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:25%;">Bug / Failure Mode</th>
+          <th style="width:27%;">How It Manifested Live</th>
+          <th style="width:48%;">Root Cause &amp; Permanent Guardrail</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="strong">ReadinessGate Watch Deadlock</td>
+          <td>/health &amp; /v1/models stuck at 503 after 10 s GPU boot.</td>
+          <td>ReadinessGate::new dropped the initial watch::Receiver so tx.send failed silently when 0 WS subscribers existed. Fixed via send_replace + unit test.</td>
+        </tr>
+        <tr>
+          <td class="strong">Raw CUDA Pointer-Order Swaps (x2)</td>
+          <td>Out-of-bounds reads in QSA decode &amp; corrupted ViT patches.</td>
+          <td>cuLaunchKernel takes untyped *mut c_void arrays; Rust swapped b_arg/local_win_blocks and dst_patches arg slot. Fixed + static ABI argument-order guards in pro6000_levers_tdd.rs.</td>
+        </tr>
+        <tr>
+          <td class="strong">6.0 s Post-Tok0 1M Checkpoint Stall</td>
+          <td>1M decode collapsed to 5.5 tok/s on first run.</td>
+          <td>Generic post-tok0 checkpoint saver had no upper token bound, synchronously copying 10.2 GiB KV over PCIe right after tok0. Capped generic saves at 32K on discrete GPUs.</td>
+        </tr>
+        <tr>
+          <td class="strong">Silent Eager Graph Break (8K+)</td>
+          <td>64K decode jumped +4.1 ms/round; 1M dropped to 111 tok/s.</td>
+          <td>Sparse decode dropped out of CUDA Graphs past 8K tokens and relaunched kernels from the CPU. Caught &amp; guarded permanently by new Watchdog Tripwire 17.</td>
+        </tr>
+        <tr>
+          <td class="strong">GB10 Unified-Memory Spec Lockout</td>
+          <td>C=4, C=8, C=64, &amp; Strict JSON C=8 stuck at 1 token/round.</td>
+          <td>Stale GB10 cost rules and unified-memory-only grammar checks silently disabled DFlash2 &amp; JSON lookahead on PRO 6000. Caught &amp; guarded permanently by Watchdog Tripwire 18.</td>
+        </tr>
+        <tr>
+          <td class="strong">Impossible K=4 to K=6 Step-Up</td>
+          <td>C=16 &amp; C=32 permanently capped at K=4 (3 draft tokens).</td>
+          <td>Adaptive speculation required more than 4.2 accepted tokens per round to leave K=4, even though K=4 can emit at most 4 tokens per round.</td>
+        </tr>
+        <tr>
+          <td class="strong">Coalesced Per-Round SSE Framing</td>
+          <td>Single-stream ITL p50 read 6.54 ms vs Basalt 0.11 ms.</td>
+          <td>live_server.rs merged all ~2.6 accepted tokens per round into 1 SSE frame instead of 1 frame per token inside the same TCP write.</td>
+        </tr>
+        <tr>
+          <td class="strong">Split-KV Double Norm &amp; HC Barrier</td>
+          <td>Intermittent C=8 tool corruption (77/80) caught by V4 watchdog.</td>
+          <td>Found missing __syncthreads() in fused_hc_up_mix_bf16_wide and pre-divided partial_out in split-KV verify (reducer already divides by g_l). Fixed under TDD -> <strong>120/120 tool calls PASS</strong> and JSON C=8 jumped 781 to 978 tok/s.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>3-Layer Watchdog Architecture (Zero Silent Regressions)</h3>
+        <ul class="clean-list">
+          <li><strong>Layer 1 (watchdog_static.py):</strong> Audits every GPU kernel across qwen4-kernels, perence-5090, and perence-pro6000 (216 surviving kernels verified, 0 allowlisted dead kernels; 146 obsolete kernels totaling 15,162 CUDA lines and 4,562 dead Rust lines deleted across a 3-GPU live union, shrinking the sm_120a cubin by 45.4% to 5.54 MiB and splitting CUDA into 10 sm120 domain headers and gpu_engine into 12 Rust modules).</li>
+          <li><strong>Layer 2 (watchdog_verify.py Tripwires 1 to 16):</strong> Live GPU sweep verifying under 2% eager fallback, zero dual-stream sync stalls, L2 lock release symmetry, zero idle leaks, 24/24 strict JSON &amp; tool validity, 100% DFlash2 shortlist coverage, and zero unexpected unused kernels.</li>
+          <li><strong>Layer 3 (New Tripwires 17 &amp; 18):</strong> Specifically enforces CUDA Graph coverage during long-context sparse decode (16K+) and C=4 to C=32 concurrency, AND blocks wrong-chip GB10/5090 fallbacks, C=4/8/64 1-token speculation lockouts, and stale 60 MiB L2 clamps on 80 MiB cards.</li>
+        </ul>
+      </div>
+      <div class="tonal-block">
+        <h3>Live PerenceUI Observability (0 MiB VRAM Overhead)</h3>
+        <p>
+          To inspect real-time silicon behavior during 1M runs on RunPod without disturbing benchmarks, <strong>perence-probe</strong> samples NVML and our 4 KiB lock-free shared-memory telemetry strip at 5 Hz with 0 MiB GPU allocation.
+        </p>
+        <p>
+          PerenceUI renders all 188 SMs live (honestly labeling NVML busy time vs real GPM occupancy, with NVML GPM hardware counters verified supported on the live RTX PRO 6000 driver), memory controller active time (never fabricating GB/s from NVML %), the 128 MiB / 80 MiB locked L2 bar, live watts vs 600 W TDP, live <strong>SHM v2 CUDA Graph hit/break/recapture counters</strong>, and live server logs over SSH tunnel.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 07 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 7: 4-WAY RTX PRO 6000 BENCHMARK SCORECARD (DATA-DRIVEN)
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">07</span> · RTX PRO 6000 Server Edition 4-Way Inference Scorecard</span>
+      <span class="mono" id="scoreStatusTag">Live Golden V4 · 18/18 Watchdog PASS</span>
+    </div>
+
+    <div>
+      <h2>RTX PRO 6000 4-Way Inference Scorecard</h2>
+      <p class="muted" style="margin-top:3px;" id="scoreSubtitle">
+        Qwen4-35B-A3B-NVFP4 on a single 94.97 GiB ECC RTX PRO 6000 Blackwell Server Edition (1M context, 64 slots). Winning cell per row highlighted; losses and PLE tradeoffs shown honestly.
+      </p>
+    </div>
+
+    <table class="scorecard" id="scorecardTable">
+      <thead>
+        <tr>
+          <th style="width:23%;">Benchmark<span class="th-sub">Stage 3 H2H · Mixed · 1M · PCIFIC</span></th>
+          <th class="hero-col" style="width:16.5%;">Perence-PRO6000 V4<span class="th-sub">Golden · 1M · 160/28 + v36</span></th>
+          <th style="width:15.5%;">Perence-PRO6000 V1<span class="th-sub">Measured · 1M · VRAM PLE</span></th>
+          <th style="width:15%;">Basalt v0.7.2+<span class="th-sub">Measured · 1M · Host PLE</span></th>
+          <th style="width:15%;">vLLM Nightly<span class="th-sub">Measured · 1M · MTP-3</span></th>
+          <th style="width:15%;">SGLang PR #55182<span class="th-sub">Measured · 1M · DFlash2</span></th>
+        </tr>
+      </thead>
+      <tbody id="scorecardBody"></tbody>
+    </table>
+
+    <div class="two-col" style="margin-top:2px;">
+      <div class="tonal-block">
+        <h3>Memory, JSON &amp; Long-Context Warnings (Full Transparency)</h3>
+        <p class="footnote">
+          <strong>PLE:</strong> Basalt (23.3 GiB VRAM / 36.5 GiB RAM) keeps 4-bit PLE in Host RAM (no VRAM mode); Perence V4 (52.1 GiB VRAM / <strong>4.79 GiB RAM</strong>) keeps full lossless 19.1 GiB FP8 PLE in VRAM. <strong>JSON C=8*:</strong> Perence injects full schema prompts (180 tok) with <strong>24/24 valid</strong> (880 med / 1,059 pk); Basalt omits schema prompt injection (44 tok), truncates thinking at 176 tok, and failed 1/24 (23/24). <strong>Full-Suite Spikes*:</strong> V4's sequential 256K (19.1s) &amp; 1M (62.8s) prefills hit transient ElasticVMM slab-growth stalls (warm V4 ran <strong>7.24s / 37.83s</strong>), and 128K decode hit 3 first-time QSA graph captures (74 tok/s; 256K/512K/1M ran graphed at <strong>391 / 390 / 331 tok/s</strong>).
+        </p>
+      </div>
+      <div class="tonal-block">
+        <h3>Hardware, PCIFIC &amp; RunPod Acknowledgment</h3>
+        <p class="footnote">
+          Thanks to <strong>RunPod</strong> for hosting the live Secure Cloud RTX PRO 6000 Blackwell Server Edition used for all probes and benchmarks (pod e9d2n8ytv8dfjg, 0 MiB VRAM verified between engines, 188 SMs, 128 MiB L2 / 80 MiB lockable, 94.97 GiB usable ECC VRAM, 1,459.3 GB/s measured GDDR7, 600 W TDP, 2,385 to 2,422 MHz steady). Perence V4 passed <strong>18/18 live watchdog tripwires</strong> (0.69% eager, 0 masked-eager, 0 wrong-arch/missing wide-SM kernels). PCIFIC container note: Docker restricts host dmesg (Xid UNVERIFIED for all 5 engines); V4 passed 12/13 checks (B7_soak flagged shared-host MemAvailable drift while server VmHWM held flat at 4.79 GiB).
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <div class="wm-slot"></div>
+    <span class="mono">Page 08 / 08 · Thanks to RunPod</span>
+  </div>
+</section>
+
+<script>
+const params = new URLSearchParams(window.location.search);
+if (params.get("theme") === "light") {
+  document.documentElement.setAttribute("data-theme", "light");
+}
+
+// Inject Perence wordmark SVG cleanly into slots
+const wmTpl = document.getElementById("wordmark-tpl");
+document.querySelectorAll(".wm-slot").forEach((slot) => {
+  const clone = wmTpl.content.cloneNode(true);
+  if (slot.classList.contains("cover")) {
+    clone.querySelector("svg").classList.add("cover-wordmark");
+  }
+  slot.appendChild(clone);
+});
+
+// Build the 188-SM Green Context Ladder SVG (Page 4)
+(function renderLadder() {
+  const ladder = [
+    { label: "FullGpu (Solo)", dec: 188, pf: 0, note: "Solo decode or solo prefill" },
+    { label: "Rung 1 (16/172)", dec: 172, pf: 16, note: "Heavy batch + background prefill" },
+    { label: "Rung 2 (32/156)", dec: 156, pf: 32, note: "High batch + incoming turns" },
+    { label: "Rung 4 (64/124)", dec: 124, pf: 64, note: "Balanced multi-user + 4K prefill" },
+    { label: "Rung 5 (80/108)", dec: 108, pf: 80, note: "Active decode + ViT / 8K prefill" },
+    { label: "Rung 6 (96/92)", dec: 92, pf: 96, note: "Balanced 92 dec / 96 pf split" },
+    { label: "Rung 8 (128/60)", dec: 60, pf: 128, note: "Balanced heavy prefill + decode" },
+    { label: "Rung 9 (160/28)", dec: 28, pf: 160, note: "Max prefill + smooth decode (656ms / 65ms)" },
+  ];
+  const w = 640, rowH = 22, gap = 6, leftW = 112, barW = 345, rightX = leftW + barW + 10;
+  const h = ladder.length * (rowH + gap) + 4;
+  let svg = `<svg viewBox="0 0 ${w} ${h}" width="100%" style="display:block;font-family:var(--mono);">`;
+  ladder.forEach((r, i) => {
+    const y = i * (rowH + gap) + 2;
+    const decW = (r.dec / 188) * barW;
+    const pfW = (r.pf / 188) * barW;
+    svg += `<text x="0" y="${y + 14.5}" fill="var(--ink)" font-size="9" font-weight="500">${r.label}</text>`;
+    svg += `<rect x="${leftW}" y="${y}" width="${decW.toFixed(1)}" height="${rowH}" rx="2" fill="var(--bar-primary)"/>`;
+    if (decW > 42) {
+      svg += `<text x="${(leftW + decW / 2).toFixed(1)}" y="${y + 14.5}" text-anchor="middle" fill="var(--bar-primary-ink)" font-size="8.5" font-weight="500">${r.dec} dec</text>`;
+    }
+    if (pfW > 0) {
+      svg += `<rect x="${(leftW + decW + 1.5).toFixed(1)}" y="${y}" width="${Math.max(0, pfW - 1.5).toFixed(1)}" height="${rowH}" rx="2" fill="var(--bar-secondary)"/>`;
+      if (pfW > 36) {
+        svg += `<text x="${(leftW + decW + pfW / 2).toFixed(1)}" y="${y + 14.5}" text-anchor="middle" fill="var(--bar-secondary-ink)" font-size="8.5" font-weight="500">${r.pf} pf</text>`;
+      }
+    }
+    svg += `<text x="${rightX}" y="${y + 14.5}" fill="var(--muted)" font-size="8.3" font-family="var(--ui)">${r.note}</text>`;
+  });
+  svg += `</svg>`;
+  document.getElementById("smLadderSvg").innerHTML = svg;
+})();
+
+// Load benchmarks.json (injected by render_pdf.mjs or fetched locally)
+function populateScorecard(data) {
+  if (!data || !data.scorecard) return;
+  const tbody = document.getElementById("scorecardBody");
+  tbody.innerHTML = data.scorecard.map((row) => {
+    const cell = (c) => `
+      <td class="${c && c.win ? "win" : ""}">
+        <span class="c-val">${c ? c.val : "--"}</span>
+        <span class="c-note">${c ? c.note : ""}</span>
+      </td>`;
+    return `
+      <tr>
+        <td class="m-col">
+          <span class="m-name">${row.metric}</span>
+          <span class="m-sub">${row.sub}</span>
+        </td>
+        ${cell(row.perence_v2)}
+        ${cell(row.perence_v1)}
+        ${cell(row.basalt)}
+        ${cell(row.vllm)}
+        ${cell(row.sglang)}
+      </tr>`;
+  }).join("");
+  window.reportReady = true;
+}
+
+window.populateScorecard = populateScorecard;
+
+if (window.__BENCHMARKS_DATA__) {
+  populateScorecard(window.__BENCHMARKS_DATA__);
+} else {
+  fetch("./benchmarks.json")
+    .then((r) => r.json())
+    .then(populateScorecard)
+    .catch(() => { window.reportReady = true; });
+}
+</script>
+</body>
+</html>

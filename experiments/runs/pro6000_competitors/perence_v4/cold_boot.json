@@ -1,0 +1,10 @@
+{
+  "engine": "perence-pro6000-v4",
+  "version": "v0.4.0",
+  "models_ready_s": 8.27,
+  "first_token_warmup_s": 8.378,
+  "boot_vm_hwm_gib": 1.152,
+  "boot_vm_rss_gib": 1.111,
+  "vram_after_boot": "52103 MiB, 45149 MiB, 97887 MiB, 2310 MHz, 95.26 W",
+  "warmup_reply": "OK."
+}

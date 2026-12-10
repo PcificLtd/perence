@@ -1,0 +1,9 @@
+--- Mixed Stress: 4 Active Decoders + 4x 8K Prefills ---
+  Mixed Stress: dec_itl_p50=13.29 p95=96.72 p99=227.92 max=228.1ms | dec_ttft=176.27ms | pf8k_ttft=701.78ms (toks=[7128, 7128, 7128, 7128])
+--- Power-Profiled Concurrency C=16 (128 tok x 2 reps) ---
+  C=16: agg= 1598.0 tok/s | TTFT p50/p95=151.6/154.2ms | avg/peak=351.91/377.57W (4.54 tok/W) | sm=2415.7MHz | errs=0
+--- Power-Profiled Concurrency C=32 (128 tok x 2 reps) ---
+  C=32: agg= 2401.4 tok/s | TTFT p50/p95=268.6/274.2ms | avg/peak=356.14/378.79W (6.74 tok/W) | sm=2415.0MHz | errs=0
+--- Power-Profiled Concurrency C=64 (128 tok x 2 reps) ---
+  C=64: agg= 3278.6 tok/s | TTFT p50/p95=370.3/377.1ms | avg/peak=369.5/394.51W (8.87 tok/W) | sm=2414.1MHz | errs=0
+Saved /workspace/results/vllm/mixed_stress.json and /workspace/results/vllm/power_conc_c64.json

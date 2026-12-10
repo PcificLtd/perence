@@ -1,0 +1,9 @@
+--- Mixed Stress: 4 Active Decoders + 4x 8K Prefills ---
+  Mixed Stress: dec_itl_p50=14.67 p95=19.07 p99=180.57 max=946.85ms | dec_ttft=287.85ms | pf8k_ttft=991.31ms (toks=[7128, 7128, 7128, 7128])
+--- Power-Profiled Concurrency C=16 (128 tok x 2 reps) ---
+  C=16: agg= 1381.6 tok/s | TTFT p50/p95=212.1/214.0ms | avg/peak=318.46/356.82W (4.34 tok/W) | sm=2414.1MHz | errs=0
+--- Power-Profiled Concurrency C=32 (128 tok x 2 reps) ---
+  C=32: agg= 2019.8 tok/s | TTFT p50/p95=223.1/225.2ms | avg/peak=363.52/386.78W (5.56 tok/W) | sm=2404.5MHz | errs=0
+--- Power-Profiled Concurrency C=64 (128 tok x 2 reps) ---
+  C=64: agg= 2471.7 tok/s | TTFT p50/p95=320.3/383.5ms | avg/peak=378.11/405.31W (6.54 tok/W) | sm=2401.7MHz | errs=0
+Saved /workspace/results/sglang/mixed_stress.json and /workspace/results/sglang/power_conc_c64.json

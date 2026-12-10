@@ -1,0 +1,9 @@
+{
+  "engine": "sglang",
+  "git_commit": "0603a611f81edc21d3d639568a9bde063f35926d",
+  "version": "sglang=0.0.0.dev20+g0603a611f torch=2.14.1+cu130 transformers=5.27.0 flashinfer=0.7.4",
+  "models_ready_s": 548.783,
+  "first_token_warmup_s": 568.161,
+  "vram_after_boot": "82579 MiB, 14674 MiB, 97887 MiB, 2317 MHz, 92.87 W",
+  "warmup_reply": "OK"
+}

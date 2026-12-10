@@ -1,0 +1,8 @@
+{
+  "engine": "vllm",
+  "version": "vllm=0.35.0rc1.dev683+g6f5c73c62 torch=2.14.0+cu130 transformers=5.27.0 flashinfer=0.7.6.post1",
+  "models_ready_s": 301.428,
+  "first_token_warmup_s": 301.502,
+  "vram_after_boot": "88951 MiB, 8302 MiB, 97887 MiB, 2317 MHz, 91.74 W",
+  "warmup_reply": "OK."
+}

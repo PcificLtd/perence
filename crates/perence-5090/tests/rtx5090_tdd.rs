@@ -286,8 +286,10 @@ fn engine_hooks_wide_l2_gdn_and_dynamic_l2_pin_and_kernel_overlay() {
     );
 
     // Kernel overlay layers cleanly on qwen4_sm120.cu and exports both wide-L2 down-reduce symbols.
-    let cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
-    assert!(cu.contains("#include \"../../qwen4-kernels/kernels/qwen4_sm120.cu\""));
+    let manifest = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    assert!(manifest.contains("#include \"../../qwen4-kernels/kernels/qwen4_sm120.cu\""));
+    assert!(manifest.contains("#include \"wide_sm120a.cuh\""));
+    let cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(cu.contains("void moe_w4a4_tma_down_reduce_rtx5090_sm120a("));
     assert!(cu.contains("void moe_w4a4_tma_down_reduce_2strip_rtx5090_sm120a("));
     assert!(cu.contains("ld_cs_u4_sm120"));
@@ -372,11 +374,16 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
         read_live_engine_shm_snapshot, LiveEngineShmSnapshot,
     };
 
-    // 1. GB10 Spark (unified memory, 48 SMs) is NEVER split by the RTX 5090 dual-stream dispatcher.
+    // 1. GB10 Spark (unified memory, 48 SMs) keeps short prefills (< 1024) on FullGpu
+    //    and uses its dedicated 32/16 LightMixed split for 4K+ concurrent prefills (exp-036).
+    let gb10_short = plan_dual_stream_green_ctx_dispatch(48, true, 4, 512, 4096);
+    assert_eq!(gb10_short.mode, DualStreamSmMode::FullGpu);
+    assert_eq!((gb10_short.decode_sms, gb10_short.prefill_sms), (48, 0));
+    assert!(!gb10_short.use_dual_stream);
     let gb10 = plan_dual_stream_green_ctx_dispatch(48, true, 4, 4096, 4096);
-    assert_eq!(gb10.mode, DualStreamSmMode::FullGpu);
-    assert_eq!((gb10.decode_sms, gb10.prefill_sms), (48, 0));
-    assert!(!gb10.use_dual_stream);
+    assert_eq!(gb10.mode, DualStreamSmMode::LightMixed);
+    assert_eq!((gb10.decode_sms, gb10.prefill_sms), (16, 32));
+    assert!(gb10.use_dual_stream);
 
     // 2. RTX 5090 solo decode or solo prefill -> FullGpu (170/0).
     let solo_dec = plan_dual_stream_green_ctx_dispatch(170, false, 8, 0, 4096);
@@ -500,14 +507,14 @@ fn batch1_l2_residency_lmhead_grids_moe_reuse_and_gdn_tiles() {
 
     // 5. Kernel source invariants for Batch 1 (V30_LM_MAX_SPLITS=340, v31 w_scales ld_cs,
     //    v33 s_mid[4][64] & multi-chunk L2 reuse, 5090 cubin cache_w = e_cnt > 64).
-    let v30 = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh");
-    assert!(v30.contains("#define V30_LM_MAX_SPLITS 340"));
-    let v31 = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v31.cuh");
-    assert!(v31.contains("ld_cs_u2_sm120"));
-    let v33 = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v33.cuh");
-    assert!(v33.contains("uint4 s_mid[4][64]"));
-    assert!(v33.contains("more_chunks"));
-    let rtx_cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    let common = include_str!("../../qwen4-kernels/kernels/sm120/common.cuh");
+    assert!(common.contains("#define V30_LM_MAX_SPLITS 340"));
+    let lmhead = include_str!("../../qwen4-kernels/kernels/sm120/lmhead.cuh");
+    assert!(lmhead.contains("ld_cs_u2_sm120"));
+    let moe = include_str!("../../qwen4-kernels/kernels/sm120/moe.cuh");
+    assert!(moe.contains("uint4 s_mid[4][64]"));
+    assert!(moe.contains("more_chunks"));
+    let rtx_cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(rtx_cu.contains("cache_w"));
 }
 
@@ -527,10 +534,11 @@ fn batch2_decode_fusions_hc128_gdn_cluster4_dflash2_conv_and_full_attn_32splits(
     //    - DFlash2 fused conv_proj+grouped_conv is group-local parallel (no single-CTA conv_done spin)
     //    - RTX 5090 overlay exports 4-CTA cluster GDN verify (DSMEM, 64B full-sector, zero threadfence)
     //      and 128-CTA single-launch fused HC down+up_mix (B=1..=8, zero dead x_low_fp16 write).
-    let sm120 = include_str!("../../qwen4-kernels/kernels/qwen4_sm120.cu");
-    assert!(sm120.contains("if (out != nullptr) {\n        out[out_idx] = val;\n    }"));
-    assert!(sm120.contains("s_coeff[8][2][8]"), "DFlash2 fused conv must use group-local SMEM");
-    let rtx_cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    let attn = include_str!("../../qwen4-kernels/kernels/sm120/attention.cuh");
+    let dflash2 = include_str!("../../qwen4-kernels/kernels/sm120/dflash2.cuh");
+    assert!(attn.contains("if (out != nullptr) {\n        out[out_idx] = val;\n    }"));
+    assert!(dflash2.contains("s_coeff[8][2][8]"), "DFlash2 fused conv must use group-local SMEM");
+    let rtx_cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(rtx_cu.contains("void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a("));
     assert!(rtx_cu.contains("__cluster_dims__(1, 4, 1)"));
     assert!(rtx_cu.contains("void fused_hc_down_up_mix_128_rtx5090_sm120a("));
@@ -540,37 +548,37 @@ fn batch2_decode_fusions_hc128_gdn_cluster4_dflash2_conv_and_full_attn_32splits(
 fn batch3_v17_u4_load_router_cluster4_coalesced_conv_and_profile_moe_parity() {
     // 1. V17 NVFP4 Tensor Core loader uses 128-bit uint4 streaming/evict-last loads + warp-broadcast
     //    scales (4x fewer weight & scale LDGs) + shared 4-shuffle unpack helper across v17/v19/v30.
-    let sm120 = include_str!("../../qwen4-kernels/kernels/qwen4_sm120.cu");
+    let common = include_str!("../../qwen4-kernels/kernels/sm120/common.cuh");
     assert!(
-        sm120.contains("nvfp4_tc_unpack_chunk_v17_sm120"),
+        common.contains("nvfp4_tc_unpack_chunk_v17_sm120"),
         "V17 NVFP4 loader must use 128-bit uint4 + 4-shuffle unpack helper"
     );
     assert!(
-        sm120.contains("ld_evict_last_u4_v18_sm120"),
+        common.contains("ld_evict_last_u4_v18_sm120"),
         "V17 NVFP4 evict-last path must use 128-bit uint4 loads"
     );
-    let v30 = include_str!("../../qwen4-kernels/kernels/qwen4_sm120_v30.cuh");
     assert!(
-        v30.contains("nvfp4_tc_unpack_chunk_v17_sm120"),
-        "V30 b16 accumulator must reuse nvfp4_tc_unpack_chunk_v17_sm120"
+        common.contains("nvfp4_tc_accum_b16_v30_sm120"),
+        "V30 b16 accumulator must live in sm120/common.cuh and reuse nvfp4_tc_unpack_chunk_v17_sm120"
     );
 
-    // 2. Coalesced SMEM-staged conv_state & conv_ckpt stores in fused_gdn_in_proj_4way_conv_tc_b8_v19_sm120.
+    // 2. Coalesced SMEM-staged conv_state & conv_ckpt stores in GDN 4-way conv.
+    let gdn = include_str!("../../qwen4-kernels/kernels/sm120/gdn.cuh");
     assert!(
-        sm120.contains("float s_conv[48]"),
-        "V19 GDN 4-way conv must stage 48-float conv_state/ckpt through coalesced SMEM"
+        gdn.contains("float s_conv[48]"),
+        "GDN 4-way conv must stage 48-float conv_state/ckpt through coalesced SMEM"
     );
 
     // 3. RTX 5090 4-CTA cluster router + shared gate/up kernel (196 CTAs = 49 x 4-CTA clusters,
     //    4x parallelism on router and parallel gate+up via Blackwell DSMEM).
-    let rtx_cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    let rtx_cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(
         rtx_cu.contains("void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a("),
         "RTX 5090 overlay must export 4-CTA cluster router+shared_gu kernel"
     );
 
     // 4. `/debug/profile` MoE parity: times live expert-major v33/v15 gate_up when v19_moe is active.
-    let gpu_engine = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let gpu_engine = read_gpu_engine_sources();
     assert!(
         gpu_engine.contains("fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a"),
         "gpu_engine must load and dispatch 4-CTA cluster router+shared_gu on RTX 5090"
@@ -579,6 +587,22 @@ fn batch3_v17_u4_load_router_cluster4_coalesced_conv_and_profile_moe_parity() {
         gpu_engine.contains("launch_v19_moe_gate_up_profile_parity"),
         "/debug/profile must time live v33/v15 expert-major gate_up when v19_moe is active"
     );
+}
+
+fn read_gpu_engine_sources() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../qwen4-server/src/gpu_engine");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read gpu_engine dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| std::fs::read_to_string(p).expect("read gpu_engine submodule"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -783,7 +807,7 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
     assert!(c16_prior <= 2.6, "RTX 5090 C=16 cold prior must allow spec (<=2.6), got {c16_prior}");
     assert_eq!(mixed_prefill_t_max_for_hw(4096, false, false), 2048);
     assert_eq!(mixed_prefill_t_max_for_hw(4096, true, false), 1024);
-    assert_eq!(mixed_prefill_t_max_for_hw(4096, false, true), 512);
+    assert_eq!(mixed_prefill_t_max_for_hw(4096, false, true), 2048);
     assert_eq!(plan_mixed_prefill_tokens_for_hw(3, 1887, 4096, 2048, false, false), 1887);
     assert_eq!(plan_mixed_prefill_tokens_for_hw(3, 1887, 4096, 512, false, true), 509);
 
@@ -810,12 +834,12 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
 
     // 5. RTX 5090 overlay exports 4-CTA Blackwell cluster deferred-replay GDN verify kernel
     //    (64B full-sector coalesced loads/stores, DSMEM RMSNorm, zero threadfence/atomicAdd).
-    let rtx_cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    let rtx_cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(
         rtx_cu.contains("void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a("),
         "RTX 5090 overlay must export 4-CTA cluster deferred-replay GDN verify kernel"
     );
-    let gpu_engine = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let gpu_engine = read_gpu_engine_sources();
     assert!(
         gpu_engine.contains("gdn_verify_deferred_replay_cluster4_rtx5090_sm120a"),
         "gpu_engine must load and dispatch 4-CTA cluster deferred-replay GDN verify on RTX 5090"
@@ -930,7 +954,7 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
 
     // 2. All 4 custom RTX 5090 kernels must invoke `pdl_launch_dependents()` AFTER global output
     //    stores (and after `done_u32` self-reset in `fused_hc_down_up_mix_128_rtx5090_sm120a`).
-    let cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    let cu = include_str!("../kernels/wide_sm120a.cuh");
     for (fn_name, must_precede) in [
         (
             "void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(",
@@ -938,7 +962,11 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
         ),
         (
             "void fused_hc_down_up_mix_128_rtx5090_sm120a(",
-            "atomicExch(&done_u32[17], 0u);",
+            "rtx5090::st_release_u32_sm120a(&done_u32[17], 0u);",
+        ),
+        (
+            "void fused_hc_down_up_mix_128_rtx5090_sm120a(",
+            "out_fp16[idx] = __float2half_rn(val);",
         ),
         (
             "void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(",
@@ -967,7 +995,7 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
 
     // 3. Single-stream graphed decode must restore L2 persistence (after b>=64 prefill unpin)
     //    and record `record_l2_persist_c1_decode`, and concurrent loop exit must publish idle `0`.
-    let engine_rs = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let engine_rs = read_gpu_engine_sources();
     let graph_launch_site = engine_rs
         .find(".expect(\"single graph captured above\")")
         .expect("single_decode_graphs launch");
@@ -992,7 +1020,7 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
     // 1. Wide-SM 4-CTA cluster `fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a` scales from
     //    (4, B) to (16, B) CTAs (64 CTAs at B=4, 128 CTAs at B=8) with DSMEM reductions and
     //    `pdl_launch_dependents()` strictly AFTER all global output stores.
-    let cu = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
+    let cu = include_str!("../kernels/wide_sm120a.cuh");
     let fn_sig = "void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(";
     let start = cu.find(fn_sig).expect("fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a present");
     let header = &cu[start.saturating_sub(100)..start + fn_sig.len()];
@@ -1084,7 +1112,7 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
         "CapturedGraph::launch_on must replay on backend.raw_stream()"
     );
 
-    let engine_rs = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let engine_rs = read_gpu_engine_sources();
     let gc_fn = engine_rs
         .find("fn decode_concurrent_step_on_green_ctx(")
         .expect("decode_concurrent_step_on_green_ctx");

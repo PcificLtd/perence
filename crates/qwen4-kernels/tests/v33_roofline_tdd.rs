@@ -143,51 +143,52 @@ fn v33_gate_up_smem_x_permutation_is_bijection_and_bank_conflict_free() {
     }
 }
 
+mod common;
+
 #[test]
 fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage_v26() {
     let dir = kernels_dir();
     let cu = std::fs::read_to_string(dir.join("qwen4_sm120.cu")).expect("qwen4_sm120.cu");
-    let v26 = std::fs::read_to_string(dir.join("qwen4_sm120_prefill_v26.cuh")).expect("v26.cuh");
-    let v30 = std::fs::read_to_string(dir.join("qwen4_sm120_v30.cuh")).expect("v30.cuh");
-    let v33 = std::fs::read_to_string(dir.join("qwen4_sm120_v33.cuh"))
-        .expect("qwen4_sm120_v33.cuh must exist");
+    let all = common::load_all_sm120_sources();
+    let gdn = std::fs::read_to_string(dir.join("sm120/gdn.cuh")).expect("gdn.cuh");
 
-    assert!(cu.contains("#include \"qwen4_sm120_v33.cuh\""));
-    assert!(v33.contains("void gdn_verify_pingpong_multi_slot_v33_sm120("));
-    assert!(v33.contains("void moe_nvfp4_down_atomic_v32_sm120("));
-    assert!(v33.contains("void nvfp4_quantize_rows_fp16_v33_sm120("));
-    assert!(v33.contains("void dflash2_shortlist_lmhead_w4a4_v33_sm120("));
-    assert!(v33.contains("void fused_hc_up_mix_nvfp4_wide_v33_sm120("));
-    assert!(v33.contains("void moe_nvfp4_gate_up_swiglu_v33_sm120("));
-
-    // V33 GDN uses 16-BF16 (32 B full-sector) state tiles instead of 8-BF16 half-sector tiles.
-    assert!(v33.contains("s_state[128][16]"));
-    assert!(v33.contains("col_tile >= 8"));
+    assert!(cu.contains("#include \"sm120/moe.cuh\""));
+    assert!(all.contains("void moe_nvfp4_down_atomic_v32_sm120("));
+    assert!(all.contains("void nvfp4_quantize_rows_fp16_v33_sm120("));
+    assert!(all.contains("void dflash2_shortlist_lmhead_w4a4_v33_sm120("));
+    assert!(all.contains("void fused_hc_up_mix_nvfp4_wide_v33_sm120("));
+    assert!(all.contains("void moe_nvfp4_gate_up_swiglu_v33_sm120("));
 
     // V33 HC up+mix uses 2-phase barrier-free sigmoid buffer and all-8-warps coalesced mix.
-    assert!(v33.contains("s_sig[V33_HC_BM][4][8]"));
-    assert!(v33.contains("for (int bi = warp_id; bi < tile; bi += 8)"));
+    assert!(all.contains("s_sig[V33_HC_BM][4][8]"));
+    assert!(all.contains("for (int bi = warp_id; bi < tile; bi += 8)"));
 
     // V33 MoE gate_up caches X_fp16 in conflict-free SMEM `s_x[4][256]` (no s_w bounce).
-    assert!(v33.contains("s_x[4][256]"));
+    assert!(all.contains("s_x[4][256]"));
 
     // V30 lm_head supports up to 96 splits for full 48-SM 2-CTA/SM utilization on GB10.
-    assert!(v30.contains("V30_LM_MAX_SPLITS"));
+    assert!(all.contains("V30_LM_MAX_SPLITS"));
 
     // V26 down_proj uses 1-shot coalesced 16B-aligned padded `s_sw_all[64][48]` (zero conflict) with 6 CTAs/SM.
-    assert!(v26.contains("s_sw_all[64][48]"));
-    assert!(v26.contains("__launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120("));
+    assert!(all.contains("s_sw_all[64][48]"));
+    assert!(all.contains("__launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120("));
 
     // gdn_decode_multi_slot_v13_sm120 uses separate s_red_y to eliminate redundant barriers while
     // keeping the pre-ticket barrier so all 4 warps finish conv reads before `atomicAdd`.
-    let v13_start = cu
+    let v13_start = gdn
         .find("void gdn_decode_multi_slot_v13_sm120(")
         .expect("gdn_decode_v13");
-    let v13_end = cu[v13_start..].find("#include \"qwen4_sm120_prefill.cu\"").unwrap() + v13_start;
-    let v13_body = &cu[v13_start..v13_end];
+    let v13_end = gdn[v13_start..]
+        .find("\nextern \"C\" __global__")
+        .map(|i| v13_start + i)
+        .unwrap_or(gdn.len());
+    let v13_body = &gdn[v13_start..v13_end];
     assert!(v13_body.contains("s_red_y[4][16]"));
     let first_sync = v13_body.find("__syncthreads()").expect("first sync in gdn_decode_v13");
-    let ticket_atomic = v13_body.find("atomicAdd(conv_tickets").expect("conv_tickets atomicAdd");
+    let ticket_atomic = v13_body
+        .find("atom.acq_rel.gpu.global.add.u32")
+        .expect("conv_tickets acq_rel atomic add");
+    assert!(v13_body.contains("conv_tickets + c * 16 + kh"));
     assert!(
         first_sync < ticket_atomic,
         "gdn_decode_v13 must call __syncthreads() before tid 0 takes conv_tickets"
@@ -199,5 +200,5 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
     );
 
     // V33 W4A4 shortlist matches V29 early-return behavior when d_short_len == 0.
-    assert!(v33.contains("if (slen <= 0) {"));
+    assert!(all.contains("if (slen <= 0) {"));
 }

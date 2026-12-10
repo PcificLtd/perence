@@ -33,6 +33,14 @@ export interface GpuProcessInfo {
   delta_major_faults: number;
 }
 
+export interface GpmMetrics {
+  sm_active_pct: number;
+  sm_occupancy_pct: number;
+  tensor_util_pct: number;
+  dram_bw_util_pct: number;
+  dram_bw_gbps: number;
+}
+
 export interface GpuMetrics {
   available: boolean;
   sm_util_pct: number;
@@ -47,6 +55,7 @@ export interface GpuMetrics {
   vram_used_bytes: number | null;
   vram_total_bytes: number | null;
   processes: GpuProcessInfo[];
+  gpm?: GpmMetrics | null;
 }
 
 export interface MemoryMetrics {
@@ -109,6 +118,10 @@ export interface ShmEngineMetrics {
   decode_tok_per_s?: number;
   prefill_tokens_in_flight?: number;
   active_kernel?: string;
+  cuda_graph_hits?: number;
+  cuda_graph_breaks?: number;
+  cuda_graph_recaptures?: number;
+  cuda_graph_break_reason?: string;
 }
 
 export interface TelemetryFrame {

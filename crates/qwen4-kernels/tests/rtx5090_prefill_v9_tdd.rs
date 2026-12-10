@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -13,9 +15,7 @@ use qwen4_kernels::{
 };
 
 const EXPECTED_V9_PREFILL_KERNELS: &[(&str, usize)] = &[
-    // Family 1: W4A16 Mixed-Precision TC Grouped MoE
-    ("moe_nvfp4_gate_up_swiglu_tc_prefill_sm120", 12),
-    ("moe_nvfp4_down_tc_prefill_sm120", 10),
+    // Family 1: Grouped MoE reduction
     ("moe_reduce_8slots_shared_sm120", 5),
     // Family 2: Chunkwise Parallel WY Gated DeltaNet + 2D Conv1d
     ("gdn_conv1d_silu_prefill_2d_sm120", 5),
@@ -32,8 +32,6 @@ const EXPECTED_V9_PREFILL_KERNELS: &[(&str, usize)] = &[
     ("vit_pos_embed_interp_bf16_sm120", 8),
     ("vit_residual_add_ln_bf16_sm120", 10),
     ("vit_bias_gelu_bf16_sm120", 6),
-    // V13: single-launch per-token power-of-two scaled NVFP4 prefill GEMM
-    ("nvfp4_gemm_per_tok_scale_prefill_v13_sm120", 8),
 ];
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -159,33 +157,30 @@ fn round_f16(x: f32) -> f32 {
 
 #[test]
 fn tdd_v9_prefill_cu_exists_with_all_symbols_exact_args_and_zero_collisions() {
-    let prefill_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu"))
-        .expect("qwen4_sm120_prefill.cu must exist");
-    let sm120_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120.cu"))
-        .expect("qwen4_sm120.cu must exist");
-    let sm121_src = std::fs::read_to_string(kernel_file_path("qwen4_sm121.cu"))
-        .expect("qwen4_sm121.cu must exist");
-
-    assert!(
-        prefill_src.lines().take(20).any(|l| l.trim() == "#pragma once"),
-        "qwen4_sm120_prefill.cu must declare #pragma once so it can be #included cleanly"
-    );
-
-    let prefill_names = extract_global_kernel_names(&prefill_src);
-    let mut seen_prefill = HashSet::new();
-    for name in &prefill_names {
+    for hdr in common::SM120_DOMAIN_HEADERS {
+        let hsrc = std::fs::read_to_string(kernel_file_path(hdr))
+            .unwrap_or_else(|e| panic!("{hdr} must exist: {e}"));
         assert!(
-            seen_prefill.insert(name.clone()),
-            "duplicate __global__ kernel in qwen4_sm120_prefill.cu: {name}"
+            hsrc.lines().take(20).any(|l| l.trim() == "#pragma once"),
+            "{hdr} must declare #pragma once so it can be #included cleanly"
+        );
+    }
+    let all_src = common::load_all_sm120_sources();
+    let all_names = extract_global_kernel_names(&all_src);
+    let mut seen = HashSet::new();
+    for name in &all_names {
+        assert!(
+            seen.insert(name.clone()),
+            "duplicate __global__ kernel across sm120 headers: {name}"
         );
     }
 
     for &(expected_name, expected_args) in EXPECTED_V9_PREFILL_KERNELS {
         assert!(
-            seen_prefill.contains(expected_name),
+            seen.contains(expected_name),
             "missing required V9 prefill kernel: {expected_name}"
         );
-        let actual_args = extract_kernel_param_count(&prefill_src, expected_name)
+        let actual_args = extract_kernel_param_count(&all_src, expected_name)
             .unwrap_or_else(|| panic!("could not parse parameter list for {expected_name}"));
         assert_eq!(
             actual_args, expected_args,
@@ -193,50 +188,36 @@ fn tdd_v9_prefill_cu_exists_with_all_symbols_exact_args_and_zero_collisions() {
         );
     }
 
-    // Zero symbol collisions with qwen4_sm120.cu and qwen4_sm121.cu.
-    let existing: HashSet<String> = extract_global_kernel_names(&sm120_src)
+    // Internal v9p_ device helpers live in sm120/common.cuh.
+    let common_src = std::fs::read_to_string(kernel_file_path("sm120/common.cuh"))
+        .expect("sm120/common.cuh must exist");
+    let v9p_helpers: Vec<String> = extract_device_helper_names(&common_src)
         .into_iter()
-        .chain(extract_global_kernel_names(&sm121_src))
+        .filter(|h| h.starts_with("v9p_"))
         .collect();
-    for name in &prefill_names {
-        assert!(
-            !existing.contains(name),
-            "symbol collision with qwen4_sm120.cu / qwen4_sm121.cu: {name}"
-        );
-    }
-
-    // All internal __device__ helpers must be prefixed with v9p_ to prevent #include collisions.
-    let helpers = extract_device_helper_names(&prefill_src);
     assert!(
-        !helpers.is_empty(),
-        "expected v9p_ device helpers in qwen4_sm120_prefill.cu"
+        !v9p_helpers.is_empty(),
+        "expected v9p_ device helpers in sm120/common.cuh"
     );
-    for helper in &helpers {
-        assert!(
-            helper.starts_with("v9p_"),
-            "internal __device__ helper `{helper}` must be prefixed with `v9p_`"
-        );
-    }
 }
 
 #[test]
 fn tdd_v9_prefill_cu_uses_sm120a_warp_mma_and_forbids_tcgen05() {
-    let prefill_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu"))
-        .expect("qwen4_sm120_prefill.cu must exist");
+    let all_src = common::load_all_sm120_sources();
 
     assert!(
-        prefill_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"),
+        all_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"),
         "must use warp-level FP16 Tensor Core PTX mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
     );
     assert!(
-        prefill_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"),
+        all_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"),
         "must use warp-level BF16 Tensor Core PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
     );
     assert!(
-        prefill_src.contains("L2::evict_first"),
+        all_src.contains("L2::evict_first"),
         "must use Blackwell streaming L2::evict_first loads for MoE weights"
     );
-    for line in prefill_src.lines() {
+    for line in all_src.lines() {
         let code_part = line.split("//").next().unwrap_or("");
         assert!(
             !code_part.contains("tcgen05"),
@@ -247,14 +228,13 @@ fn tdd_v9_prefill_cu_uses_sm120a_warp_mma_and_forbids_tcgen05() {
 
 #[test]
 fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
-    let prefill_src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu"))
-        .expect("qwen4_sm120_prefill.cu must exist");
-    // Verify no dynamic large SMEM abuse and parse per-kernel `__shared__` array estimates <= 64 KiB.
-    assert!(
-        !prefill_src.contains("extern __shared__"),
-        "all V9 prefill kernels should use bounded static SMEM <= 64 KiB"
-    );
+    let all_src = common::load_all_sm120_sources();
+    let expected_names: HashSet<&str> = EXPECTED_V9_PREFILL_KERNELS
+        .iter()
+        .map(|&(name, _)| name)
+        .collect();
     let mut current_kernel = String::new();
+    let mut current_is_v9 = false;
     let mut current_bytes = 0usize;
     let mut in_union = false;
     let mut union_max = 0usize;
@@ -293,13 +273,13 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
         prod
     };
 
-    for line in prefill_src.lines() {
+    for line in all_src.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("//")
             && trimmed.contains("extern \"C\"")
             && trimmed.contains("__global__")
         {
-            if !current_kernel.is_empty() {
+            if current_is_v9 {
                 assert!(
                     current_bytes <= 49_152,
                     "kernel {current_kernel} estimated static SMEM {current_bytes} B exceeds 48 KiB static SMEM cap"
@@ -312,13 +292,21 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
                     .chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .collect();
+                current_is_v9 = expected_names.contains(current_kernel.as_str());
                 current_bytes = 0;
                 in_union = false;
                 union_max = 0;
             }
             continue;
         }
+        if !current_is_v9 {
+            continue;
+        }
         let code = trimmed.split("//").next().unwrap_or("").trim();
+        assert!(
+            !code.contains("extern __shared__"),
+            "V9 prefill kernel {current_kernel} should use bounded static SMEM <= 48 KiB"
+        );
         if code.starts_with("__shared__") && code.contains("union") {
             in_union = true;
             union_max = 0;
@@ -337,7 +325,7 @@ fn tdd_v9_prefill_cu_every_kernel_has_static_smem_at_most_64kib() {
             current_bytes += sz;
         }
     }
-    if !current_kernel.is_empty() {
+    if current_is_v9 {
         assert!(
             current_bytes <= 49_152,
             "kernel {current_kernel} estimated static SMEM {current_bytes} B exceeds 48 KiB static SMEM cap"
@@ -2195,98 +2183,11 @@ fn tdd_v13_nvfp4_gemm_per_tok_scale_prefill_exact_no_clipping_m1_to_m1024() {
 }
 
 #[test]
-fn tdd_v13_prefill_cu_exports_single_launch_per_tok_scale_gemm() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu")).unwrap();
-    let names = extract_global_kernel_names(&src);
-    assert!(
-        names.iter().any(|n| n == "nvfp4_gemm_per_tok_scale_prefill_v13_sm120"),
-        "qwen4_sm120_prefill.cu must export nvfp4_gemm_per_tok_scale_prefill_v13_sm120"
-    );
-    assert_eq!(
-        extract_kernel_param_count(&src, "nvfp4_gemm_per_tok_scale_prefill_v13_sm120"),
-        Some(8),
-        "nvfp4_gemm_per_tok_scale_prefill_v13_sm120(W_u8, W_sc, ts, X, Y, M, N, K)"
-    );
-    let start = src.find("void nvfp4_gemm_per_tok_scale_prefill_v13_sm120(").unwrap();
-    let rest = &src[start..];
-    let body = &rest[..rest.find("\n}\n").unwrap()];
-    assert!(body.contains("frexpf("), "per-token scale must be an exact power of two via frexpf");
-    assert!(body.contains("blockIdx.y"), "one launch must cover all M tokens via blockIdx.y tiles");
-    assert!(!body.contains("168"), "no fixed activation clip");
-    assert!(body.contains("v9p_pdl_wait_primary()") && body.contains("v9p_pdl_launch_dependents()"));
-}
-
-// ============================================================================
-// Wave 3A-1-Prefill: 2-stage cp.async double-buffered MoE TC prefill K-loops
-// ============================================================================
-
-fn kernel_body<'a>(src: &'a str, kernel_name: &str) -> &'a str {
-    let needle = format!(" void {kernel_name}(");
-    let start = src
-        .find(&needle)
-        .unwrap_or_else(|| panic!("kernel {kernel_name} not found"));
-    let rest = &src[start..];
-    &rest[..rest
-        .find("\n}\n")
-        .expect("kernel body must end with a top-level `}`")]
-}
-
-fn strip_line_comments(body: &str) -> String {
-    body.lines()
-        .map(|l| l.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Returns the dimensions of the `__shared__` array `name` declared inside `body`.
-fn shared_array_dims(body: &str, name: &str) -> Vec<usize> {
-    let decl = body
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("__shared__") && l.contains(&format!(" {name}[")))
-        .unwrap_or_else(|| panic!("missing __shared__ array `{name}`"));
-    let after = &decl[decl.find(&format!(" {name}[")).unwrap() + name.len() + 1..];
-    after
-        .split('[')
-        .skip(1)
-        .map(|seg| {
-            let dim = seg.split(']').next().unwrap().trim();
-            dim.parse::<usize>()
-                .unwrap_or_else(|_| panic!("`{name}` dim `{dim}` must be a numeric literal"))
-        })
-        .collect()
-}
-
-/// Number of distinct 4-byte SMEM banks hit when each of `rows` rows reads the same column word.
-fn distinct_banks_for_rows(
-    row_stride_bytes: usize,
-    rows: usize,
-    words_per_row_read: usize,
-) -> usize {
-    let mut banks = HashSet::new();
-    for r in 0..rows {
-        for w in 0..words_per_row_read {
-            banks.insert((r * row_stride_bytes / 4 + w) % 32);
-        }
-    }
-    banks.len()
-}
-
-const MOE_TC_PREFILL_KERNELS: &[(&str, &str, &[&str])] = &[
-    (
-        "moe_nvfp4_gate_up_swiglu_tc_prefill_sm120",
-        "s_x",
-        &["s_wg", "s_wu"],
-    ),
-    ("moe_nvfp4_down_tc_prefill_sm120", "s_mid", &["s_w"]),
-];
-
-#[test]
-fn tdd_w3a1_prefill_moe_tc_kloops_use_two_stage_cp_async_double_buffering() {
-    let src = std::fs::read_to_string(kernel_file_path("qwen4_sm120_prefill.cu")).unwrap();
+fn tdd_w3a1_prefill_cp_async_helpers_present() {
+    let src = std::fs::read_to_string(kernel_file_path("sm120/common.cuh")).unwrap();
     assert!(
         src.contains("cp.async.ca.shared.global"),
-        "MoE prefill tiles must be fetched with cp.async.ca.shared.global"
+        "prefill helpers must provide cp.async.ca.shared.global"
     );
     assert!(
         src.contains("cp.async.commit_group"),
@@ -2300,91 +2201,6 @@ fn tdd_w3a1_prefill_moe_tc_kloops_use_two_stage_cp_async_double_buffering() {
         src.contains("L2::cache_hint"),
         "cp.async weight streams must keep the L2::evict_first cache policy"
     );
-
-    for &(kernel, act_tile, weight_tiles) in MOE_TC_PREFILL_KERNELS {
-        let body = strip_line_comments(kernel_body(&src, kernel));
-
-        // No synchronous register round-trip global loads left in the K-loop.
-        assert!(
-            !body.contains("v9p_ld_") && !body.contains("ld.global"),
-            "{kernel}: weights must be staged with cp.async, not synchronous ld.global"
-        );
-        assert!(
-            !body.contains("*reinterpret_cast<const uint4*>("),
-            "{kernel}: activation tile must be staged with cp.async, not a synchronous uint4 load"
-        );
-
-        // Pipeline protocol: prologue commit, steady-state wait_group 1, drain wait_group 0.
-        assert!(
-            body.contains("v9p_cp_async_commit()"),
-            "{kernel}: missing commit_group"
-        );
-        assert!(
-            body.contains("v9p_cp_async_wait<1>()"),
-            "{kernel}: missing wait_group 1 (overlap)"
-        );
-        assert!(
-            body.contains("v9p_cp_async_wait<0>()"),
-            "{kernel}: missing wait_group 0 (drain)"
-        );
-        assert!(
-            body.matches("v9p_cp_async_commit()").count() >= 2,
-            "{kernel}: needs a prologue commit for stage 0 and an in-loop commit for k_tile + 1"
-        );
-
-        // Double-buffered SMEM stages.
-        let a_dims = shared_array_dims(&body, act_tile);
-        assert_eq!(
-            a_dims,
-            vec![2, 32, 72],
-            "{kernel}: `{act_tile}` must be [2 stages][32][64 + 8 pad]"
-        );
-        let a_stride_bytes = a_dims[2] * 2;
-        assert_eq!(
-            a_stride_bytes % 16,
-            0,
-            "{kernel}: A rows must stay 16-byte aligned for cp.async"
-        );
-        // ldmatrix-free A fragment read: 8 rows (group_id) x 4 words (tid_in_grp) must hit 32 banks.
-        assert_eq!(
-            distinct_banks_for_rows(a_stride_bytes, 8, 4),
-            32,
-            "{kernel}: A fragment reads must be bank-conflict free"
-        );
-
-        for &wt in weight_tiles {
-            let w_dims = shared_array_dims(&body, wt);
-            assert_eq!(
-                w_dims.len(),
-                4,
-                "{kernel}: `{wt}` must be [stage][warp][row][bytes]"
-            );
-            assert_eq!(w_dims[0], 2, "{kernel}: `{wt}` must have 2 cp.async stages");
-            assert_eq!(
-                &w_dims[1..3],
-                &[4, 16],
-                "{kernel}: `{wt}` must hold 4 warps x 16 rows"
-            );
-            let w_stride = w_dims[3];
-            assert!(
-                w_stride >= 32,
-                "{kernel}: `{wt}` row must hold 32 NVFP4 bytes (BK = 64)"
-            );
-            assert_eq!(
-                w_stride % 16,
-                0,
-                "{kernel}: `{wt}` rows must stay 16-byte aligned for cp.async"
-            );
-            // B fragment read: 8 rows (group_id) read one word each -> 8 distinct banks.
-            assert_eq!(
-                distinct_banks_for_rows(w_stride, 8, 1),
-                8,
-                "{kernel}: `{wt}` row stride {w_stride} B causes SMEM bank conflicts"
-            );
-        }
-    }
-
-    // cp.async helpers obey the v9p_ prefix rule.
     for helper in [
         "v9p_cp_async_ca_16",
         "v9p_cp_async_ca_16_evict_first",

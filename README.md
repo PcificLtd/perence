@@ -38,6 +38,32 @@ The mission is straightforward: build the fastest, most predictable inference en
 
 > **Project maturity:** Perence is new, fast-moving bare-metal software under active development. Expect rough edges and bugs as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are very welcome in GitHub Issues, and you will be credited in the PR when we land the fix. If you want a feature, model, or GPU target added, let us know in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
 
+## Benchmarks: RTX PRO 6000 Blackwell (1M context x 64 slots) 4-way shootout
+
+Measured sequentially on the **exact same RunPod Secure Cloud 94.97 GiB ECC NVIDIA RTX PRO 6000 Blackwell Server Edition** (`188 SMs`, `128 MiB` L2 / `80 MiB` lockable, `1,459.3 GB/s` measured GDDR7, `600 W` TDP, `0 MiB` VRAM verified between runs) running `Qwen4-35B-A3B-NVFP4` against **Basalt v0.7.2+**, **vLLM Nightly**, and **SGLang PR #55182** across Stage 3 H2H, Mixed, `64K` to `1M` Needle Ladder, PCIFIC-Bench, and Scenario Bench. Winning cells are highlighted; losses and PLE placement tradeoffs are shown honestly.
+
+<p align="center">
+  <a href="assets/benchmarks/pro6000-scorecard-dark.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/pro6000-scorecard-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/pro6000-scorecard-light.png">
+      <img src="assets/benchmarks/pro6000-scorecard-dark.png" alt="RTX PRO 6000 4-Way Inference Scorecard comparing Perence-PRO6000 V4 and V1 against Basalt v0.7.2+, vLLM Nightly, and SGLang PR #55182 at 1M context and 64 slots" width="100%">
+    </picture>
+  </a>
+</p>
+
+**Headline results (`Perence-PRO6000 V4`, `18/18` live silicon watchdog PASS, `0.69%` eager ratio, `0` masked-eager steps):**
+
+- **Cold boot to first token:** `8.38 s` (`O_DIRECT` `.q4bin` + VRAM PLE + graph prewarm) vs `24.50 s` Basalt (`2.9x`), `301.50 s` vLLM (`36.0x`), and `568.16 s` SGLang (`67.8x`).
+- **#1 throughput AND #1 perf/W across every concurrency tier (`C = 1` through `C = 64`):** `C = 4`: `794 tok/s`, `C = 8`: `1,214 tok/s` (`+15%` vs vLLM), `C = 16`: `1,763 tok/s` (`5.86 tok/W`), `C = 32`: `2,673 tok/s` (`8.73 tok/W`), and `C = 64`: **`3,532.6 tok/s`** (`rep 2: 3,768.6 tok/s`) at **`10.95 tok/W`** vs `3,278.6 tok/s` vLLM (`8.87 tok/W`), `2,471.7 tok/s` SGLang (`6.54 tok/W`), and `1,650.7 tok/s` Basalt (`4.77 tok/W`).
+- **#1 single-stream `T = 0.2` and cold TTFT (`2.4K / 9.6K / 40K`):** **`499.6 tok/s`** (`0.04 ms` ITL p50, `T = 0.0` peak `518.3 tok/s`) and **`73.8 / 244.0 / 1,013.0 ms`** cold TTFT (beating Basalt by `-85 ms` at `40K`, vLLM by `-266 ms`, and SGLang by `-626 ms`).
+- **#1 mixed traffic (`4 decoders + 4x 8K prefills`) on BOTH decode smoothness and prefill speed:** **`65.4 ms`** max decode pause (`3.5x` better than vLLM `228.1 ms`, `8.3x` better than Basalt `542.9 ms`, `14.5x` better than SGLang `946.9 ms`) and **`656.1 ms`** `8K` TTFT (`160/28` Green Context SM ladder).
+- **1,048,576-token native context (`5/5` needles + `N128K 3/3` PASS):** #1 `512K` prefill (`15.00 s`) and passing decode at `256K` (`391 tok/s`), `512K` (`390 tok/s`), and `1M` (`331 tok/s`; warm `1M` prefill **`37.83 s`**, certified at **`37.51 s / 349.0 tok/s`** after PR #7 kernel pruning). Sequential full-suite `256K` (`19.14 s`) and `1M` (`62.82 s`) hit transient ElasticVMM slab-growth stalls disclosed honestly in the report.
+- **100% schema-valid agentic serving & lowest host RAM:** #1 Tool Calls `C = 1 / C = 8` (`482 / 974 tok/s`, peak `1,113`, `24/24` valid), #1 Strict JSON `C = 8` at 100% validity (`880` med / `1,059` peak, `24/24` valid), #1 Scenario Bench TTFT (`61.8 ms`) & PCIFIC H4 JSON (`1.26 ms`), WebSocket `/v1/realtime` `101` in `0.26 ms`, and **`4.79 GiB`** peak Host RAM (`7.6x` to `12.1x` lower than Basalt `36.5 GiB`, vLLM `41.0 GiB`, and SGLang `58.0 GiB`).
+- **Where competitors win (full transparency):** Basalt leads raw `T = 0.0` single-stream median (`490` vs `452 tok/s`), Scenario Bench E2E (`476` vs `531 ms`), and idle VRAM (`23.3 GiB` vs Perence's `52.1 GiB`) because Basalt offloads 4-bit PLE (`10.7 GiB IQ4_NL`) to Host RAM (`36.5 GiB` RAM) while Perence keeps the full lossless `19.07 GiB` FP8 PLE dictionary in VRAM. Basalt also passed benign `256K/512K/1M` needles (`40.0 s` `1M` prefill) while failing `64K` and `128K`; on JSON `C = 8`, Basalt omits full schema prompt injection (`44` vs `180` tok) and failed `1/24`.
+
+**View the architecture report here:** [Perence-PRO6000 Architectural Report (Dark PDF)](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) (8 pages covering every V4 and PR #7 hardware, kernel, L2, Green Context, and host CPU decision). Standalone 1-page 4-way benchmark scorecard: [Dark PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf).
+
 ## Benchmarks: RTX 5090 4-way inference shootout
 
 Measured head-to-head on a single **32 GiB NVIDIA RTX 5090** running `Qwen4-35B-A3B-NVFP4` against **Basalt v0.7.2**, **SGLang PR #55182**, and **vLLM Nightly** (Stage 3 H2H, Mixed, and PCIFIC suites). Winning cells are highlighted; losses are shown honestly.
@@ -91,20 +117,21 @@ Reproducible benchmark methodology, raw run artifacts (`experiments/runs/rtx5090
 | --- | --- | --- | --- |
 | **NVIDIA DGX Spark (GB10)** | Blackwell `sm_121a` | **Production (optimized)** | Primary tuned target; unified memory (`128 GiB`), `--profile gb10`, continuous batching + `DFlash2` verified up to `C = 128`. |
 | **NVIDIA RTX 5090** | Blackwell `sm_120a` | **Production (optimized)** | Primary tuned target; PDL kernel overlap, `60 MiB` L2 persistence, `perence-5090` Green Context SM partitions, adaptive ECU. |
-| **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `sm_120a` | **Supported (early tuning)** | Runs on the `sm_120a` cubin with `96 MiB` L2 persistence and `128K` default context; not yet as deeply tuned as GB10 and RTX 5090. |
+| **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `sm_120a` | **Production (optimized)** | `perence-pro6000`: `188 SMs`, `128 MiB` L2 (`60 MiB` `ssm-only` lock), `1M` context x `64` slots, `160/28` 8-SM Green Context ladder, on-GPU FP8 PLE (`4.79 GiB` Host RAM), `18/18` live watchdog PASS. |
 | **NVIDIA B200 / GB200 & future architectures** | Blackwell `sm_100a`+ | **Roadmap** | Datacenter Blackwell (`sm_100a`), multi-node tensor/pipeline scaling, and additional model families beyond `Qwen4-35B-A3B` as compute and time allow. |
 | **NVIDIA Hopper & Ada Lovelace (H100 / H200 / RTX 4090 / L40S)** | `sm_90` / `sm_89` | **Exploring** | We may also optimize for previous NVIDIA generations where feasible and as we get access to the compute needed to tune and verify them. |
 
 ## Engineering highlights
 
 - **Pure Rust + CUDA Driver API (`qwen4-kernels`, `qwen4-server`):** Talks directly to `libcuda` and `cuBLASLt` with no Python interpreter, PyTorch runtime, or framework tax. Every custom kernel family has an exact CPU numerical reference in `qwen4-kernels` so the full test suite runs on any laptop or CI runner without a GPU.
-- **Custom Blackwell `sm_120a` / `sm_121a` CUDA and PTX kernels:** Unified kernel suite (`crates/qwen4-kernels/kernels/qwen4_sm120.cu`) with Programmatic Dependent Launch (PDL, Blackwell hardware overlap of dependent kernels on `sm_120a`), hardware L2 cache persistence windows (`60 MiB` on RTX 5090, `96 MiB` on RTX PRO 6000), fused Hyper-Connections, 4-way GDN input projections, multi-slot paged FP8 attention, and GPU-side Top-K sampling and verification.
+- **Custom Blackwell `sm_120a` / `sm_121a` CUDA and PTX kernels:** Pruned `216`-kernel domain suite (`crates/qwen4-kernels/kernels/sm120/*.cuh` + `crates/perence-5090/kernels/wide_sm120a.cuh`, `5.54 MiB` `sm_120a` cubin) with Programmatic Dependent Launch (PDL), `256B` L2 prefetching, `cluster4` DSMEM split-K GEMVs, custom small-N W4A4 & fused shared-expert kernels, always-deferred single-bank GDN replay, zero-atomic static grid-stride MoE M16, parallel 32-lane bitonic top-32 head, chunk-64 GDN & 1-pass FP8 QSA prefill, and single-launch ascending QSA decode sort.
+- **Portable multi-core host CPU tokenization & zero-bubble staging:** Parallel bit-exact BPE tokenizer (`available_parallelism().min(16)` across any x86 or ARM multi-core host CPU) plus a 16-frame page-locked pinned host staging ring (`cuMemHostAlloc`) and ElasticVMM idle slab retention on `>= 48 GiB` GPUs.
 - **End-to-end NVFP4 E2M1 (block-16) math + exact FP8/BF16 KV cache:** Dense layers, 256 routed MoE experts, and `lm_head` (`--nvfp4-lm-head`, cutting ~223 MB of memory traffic per token) run in NVFP4 with optional `128 x 4` swizzled scales (`--swizzle-nvfp4-scales`) for `cuBLASLt` FP4 Tensor Core prefill. KV cache defaults to `FP8E4M3` on all Blackwell GPUs (`bf16` opt-in; 4-bit KV is forbidden).
 - **Continuous batching + `DFlash2` speculative decoding:** Seamless switching between a CUDA-graphed single-stream fast path (`C = 1`) and a paged multi-slot pool (`C = 2..64`) with mixed prefill/decode, concurrent `DFlash2` block drafting and recurrent rollback, lossless JSON Schema structural lookahead for OpenAI `tools` / `response_format: json_schema`, and native `none`/`low`/`medium` thinking budgets.
 - **Fast cold boot and memory-aware Engram storage (`qwen4-weights`):** Pre-packed `.q4bin` flat weight images stream over multi-FD `O_DIRECT` readers, paired with an automatic SSD vs RAM policy (`TrimHostRss` vs `RetainInHostRam`) for the 20.48 GB PLE/Engram n-gram table that respects both host RAM and Linux cgroup v2 limits.
 - **Multi-tier prefix caching and ZDR security (`qwen4-cache`, work in progress):** Hybrid RadixAttention prefix tree with Copy-on-Write (CoW) page pinning, pre-baked `.q4state` tool snapshots, and a lock-free two-factor blind encrypted RAM cache (`HKDF-SHA256` + `AES-256-GCM`) bound to `x-perence-cache-key` with cryptographic erasure (`DELETE /v1/cache/run/{id}`) and `Cache-Control: no-store` VRAM scrubbing.
 - **Optional 1P1D RoCE v2 RDMA disaggregation (`qwen4-rdma`, work in progress):** 3-queue (`Bootstrap -> Prefill -> Transfer`) layer-wise pipelined KV and SSM page transfers over `libibverbs`, plus a loopback transport for local testing.
-- **Dedicated RTX 5090 Green Context runtime (`perence-5090`):** Partitions the RTX 5090's 170 streaming multiprocessors (SMs) into static CUDA Green Contexts (`170/0`, `40/130`, `72/98`) so heavy prefill bursts cannot starve active decode streams, paired with an adaptive thermal/power ECU (`--power-mode full|auto|eco`).
+- **Dedicated wide-SM Green Context runtimes (`perence-pro6000` & `perence-5090`):** Partitions the RTX PRO 6000's 188 SMs into a scheduler-owned 8-SM Green Context ladder up to `160/28` prefill/decode SMs (and RTX 5090's 170 SMs into `170/0`, `40/130`, `72/98`) so heavy prefill bursts cannot starve active decode streams, paired with an adaptive thermal/power ECU (`--power-mode full|auto|eco`).
 - **Zero-VRAM-overhead silicon telemetry (`PerenceUI`):** `perence-probe` + `perence-hub` stream live SM, L2 cache, and decode metrics over `/dev/shm` with `0 MiB` GPU memory overhead.
 
 Want to see how the kernels were actually built? Browse our full [experiment log](experiments/INDEX.md), including the ideas that beat our roofline targets and the failed experiments we threw away along the way.
@@ -145,7 +172,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-**2. Build binary and Blackwell cubin (do not compile the legacy `qwen4_sm121.cu` standalone):**
+**2. Build binary and Blackwell cubin:**
 
 ```bash
 cargo build --release --workspace --features cuda
@@ -155,29 +182,41 @@ nvcc -O3 -gencode arch=compute_121a,code=sm_121a --use_fast_math -DQWEN4_ENABLE_
   crates/qwen4-kernels/kernels/qwen4_sm120.cu \
   -o target/qwen4_sm121a.cubin
 
-# RTX 5090 or RTX PRO 6000 Blackwell (sm_120a)
+# RTX 5090 (sm_120a)
 nvcc -O3 -gencode arch=compute_120a,code=sm_120a --use_fast_math -DQWEN4_ENABLE_PDL -cubin \
-  crates/qwen4-kernels/kernels/qwen4_sm120.cu \
+  crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu \
+  -o target/qwen4_rtx5090_sm120a.cubin
+
+# RTX PRO 6000 Blackwell Server Edition (sm_120a + 128 MiB wide-L2)
+nvcc -O3 -gencode arch=compute_120a,code=sm_120a --use_fast_math -DQWEN4_WIDE_L2_SM120A -DQWEN4_ENABLE_PDL -cubin \
+  crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu \
   -o target/qwen4_sm120a.cubin
 ```
 
 **3. Launch the server (continuous batching + DFlash2 enabled):**
 
 ```bash
+# RTX PRO 6000 Blackwell Server Edition (1M context x 64 slots)
+./target/release/perence-pro6000 \
+  --bind 0.0.0.0:8000 \
+  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --cubin target/qwen4_sm120a.cubin \
+  --dflash2-dir /path/to/DFlash2 \
+  --max-seq-len 1048576 --max-concurrent-slots 64 --l2-arena-mode ssm-only
+
+# RTX 5090 (sm_120a)
+./target/release/perence-5090 \
+  --bind 0.0.0.0:8000 \
+  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --cubin target/qwen4_rtx5090_sm120a.cubin \
+  --dflash2-dir /path/to/DFlash2
+
 # DGX Spark GB10 (sm_121a)
 ./target/release/qwen4_live_server \
   --host 0.0.0.0 --port 8000 \
   --profile gb10 --swizzle-nvfp4-scales \
   --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
   --cubin target/qwen4_sm121a.cubin \
-  --dflash2-dir /path/to/DFlash2
-
-# RTX 5090 or RTX PRO 6000 Blackwell (sm_120a)
-./target/release/qwen4_live_server \
-  --host 0.0.0.0 --port 8000 \
-  --nvfp4-lm-head --swizzle-nvfp4-scales \
-  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
-  --cubin target/qwen4_sm120a.cubin \
   --dflash2-dir /path/to/DFlash2
 ```
 
@@ -199,7 +238,8 @@ Wrap any benchmark with `./target/release/perence-hub bench --name <run> -- <com
 
 ## Deep docs and experiments
 
-- [Architecture](docs/ARCHITECTURE.md): crate layout, V7 to V34 Blackwell kernel pipeline, memory budgets, continuous batching + `DFlash2` rollback, and ZDR prefix caching.
+- **RTX PRO 6000 Architectural Report (8 pages):** [Dark PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) · [4-Way Scorecard Dark PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf)
+- [Architecture](docs/ARCHITECTURE.md): crate layout, Blackwell kernel pipeline, memory budgets, continuous batching + `DFlash2` rollback, and ZDR prefix caching.
 - [Building and running](docs/BUILDING.md): CUDA cubin builds, hardware profiles, KV/prefill defaults, `perence-5090` Green Contexts, and HTTP endpoints.
 - [Benchmarks](docs/BENCHMARKS.md) and [PCIFIC benchmark suite](benchmarks/README.md): reproducible methodology and `perence-hub bench` workflows.
 - [Experiment log](experiments/INDEX.md): engineering notes, kernel experiments, roofline sweeps, and lessons learned along the way.

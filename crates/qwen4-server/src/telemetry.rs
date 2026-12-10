@@ -865,9 +865,9 @@ mod tests {
     fn cuda_source_declares_the_same_stamp_struct() {
         let cu = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../qwen4-kernels/kernels/qwen4_sm120.cu"),
+                .join("../qwen4-kernels/kernels/sm120/common.cuh"),
         )
-        .expect("read qwen4_sm120.cu");
+        .expect("read sm120/common.cuh");
         assert!(cu.contains("struct __align__(16) PerenceRoundStamp {"));
         assert!(cu.contains("unsigned long long tvb, tve, tdb, tde;"));
         assert!(cu.contains("float p1, margin, ent;"));

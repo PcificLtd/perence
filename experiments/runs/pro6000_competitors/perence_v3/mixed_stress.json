@@ -1,0 +1,15 @@
+{
+  "dec_ttft_median_ms": 157.65,
+  "dec_itl_p50_ms": 6.37,
+  "dec_itl_p95_ms": 19.89,
+  "dec_itl_p99_ms": 47.85,
+  "dec_itl_max_ms": 54.25,
+  "pf8k_ttft_median_ms": 816.7,
+  "pf8k_ttft_max_ms": 1301.96,
+  "pf8k_prompt_tokens": [
+    7128,
+    7128,
+    7128,
+    7128
+  ]
+}

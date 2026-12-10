@@ -335,16 +335,28 @@ fn item_smem_bank_conflicts_resolved() {
     );
 }
 
+fn read_gpu_engine_sources() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../qwen4-server/src/gpu_engine");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read gpu_engine dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| std::fs::read_to_string(p).expect("read gpu_engine submodule"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
     let sm120 = kernel_file("qwen4_sm120.cu");
     let v26 = kernel_file("qwen4_sm120_prefill_v26.cuh");
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // Bug #4: ceil max_blocks + 3D mRoPE support in QSA indexer prep.
     let prep = extract_kernel_body(&v26, "qsa_indexer_prep_pool_v26_sm120");
@@ -408,11 +420,7 @@ fn item_g_qsa_bugs_fixed_and_sparse_verify_wired() {
 fn item_b_persistent_tma_moe_and_v33_weight_hoist() {
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // 1. V33 MoE gate_up_swiglu keeps 16 KiB SMEM (__launch_bounds__(256, 4)) and pure streaming
     //    ld_cs_u4_sm120 (both 16 KiB SMEM weight hoist and dynamic __ldg branching regressed on GB10).
@@ -467,11 +475,7 @@ fn item_b_persistent_tma_moe_and_v33_weight_hoist() {
 #[test]
 fn item_a_eliminate_sm80_wmma_bf16_and_vit_fp8_gemm() {
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
     let vision = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../qwen4-server/src/qwen4_vision.rs"),
@@ -515,11 +519,7 @@ fn item_a_eliminate_sm80_wmma_bf16_and_vit_fp8_gemm() {
 #[test]
 fn item_h_fused_chain_and_fp8_m16n8k32_gqa8_prefill_fa() {
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // 3. Fused 3-way QKV W4A4 projection (concatenated Q/K/V reading quantized X once).
     let qkv3 = extract_kernel_body(&v34, "fused_qkv_3way_w4a4_tc_v34_sm120");
@@ -552,11 +552,7 @@ fn item_gdn_replay_and_dflash2_path_fixed() {
     let v25_df = kernel_file("qwen4_sm120_pro6000_dflash2.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
     let v34 = kernel_file("qwen4_sm120_v34.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // 1. GDN replay uses 32B full-sector coalesced loads (16 BF16 = 32 B when gridDim.y == 8) + V34 deferred replay & fused conv/norm+gate.
     let rep25 = extract_kernel_body(&v25_ver, "gdn_replay_all30_multi_slot_v25_sm120");
@@ -653,11 +649,7 @@ fn item_masked_lmhead_penalties_edge_cases_and_comments() {
     let v25_ver = kernel_file("qwen4_sm120_pro6000_verify.cuh");
     let v31 = kernel_file("qwen4_sm120_v31.cuh");
     let v33 = kernel_file("qwen4_sm120_v33.cuh");
-    let engine = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../qwen4-server/src/gpu_engine.rs"),
-    )
-    .expect("read gpu_engine.rs");
+    let engine = read_gpu_engine_sources();
 
     // 1. Masked V31 LM-head ported to V30 64-row slab (`V30_LM_BM`) + `V30_LM_MAX_SPLITS` (96/48).
     let lm31 = extract_kernel_body(&v31, "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120");

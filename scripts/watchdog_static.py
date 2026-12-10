@@ -115,8 +115,26 @@ def collect_prod_rust_sources(root: pathlib.Path) -> dict[pathlib.Path, str]:
         if not sdir.exists():
             continue
         for f in sorted(sdir.rglob("*.rs")):
+            if "tests" in f.relative_to(sdir).parts:
+                continue
             out[f] = strip_rust_tests_module(f.read_text(encoding="utf-8", errors="replace"))
     return out
+
+
+def collect_gpu_engine_prod_blob(root: pathlib.Path, rust_sources: dict[pathlib.Path, str]) -> str:
+    """Return concatenated production Rust source for `gpu_engine` (single file or split directory)."""
+    gpu_engine_file = root / "crates/qwen4-server/src/gpu_engine.rs"
+    gpu_engine_dir = root / "crates/qwen4-server/src/gpu_engine"
+    chunks: list[str] = []
+    if gpu_engine_file in rust_sources:
+        chunks.append(rust_sources[gpu_engine_file])
+    for fpath in sorted(rust_sources):
+        try:
+            fpath.relative_to(gpu_engine_dir)
+        except ValueError:
+            continue
+        chunks.append(rust_sources[fpath])
+    return "\n".join(chunks)
 
 
 def audit_repo(root: pathlib.Path, allowlist_path: pathlib.Path) -> AuditResult:
@@ -146,16 +164,15 @@ def audit_repo(root: pathlib.Path, allowlist_path: pathlib.Path) -> AuditResult:
         if sym not in cuda_syms:
             res.errors.append(f"STALE ALLOWLIST ENTRY: `{sym}` no longer exists in CUDA sources.")
 
-    # 2. Check struct Kernels fields in gpu_engine.rs have >= 3 hits in production code
-    #    (declaration + loader + at least 1 launch/dispatch site).
-    gpu_engine_path = root / "crates/qwen4-server/src/gpu_engine.rs"
-    if gpu_engine_path in rust_sources:
-        prod_ge = rust_sources[gpu_engine_path]
+    # 2. Check struct Kernels fields across gpu_engine (single file or split directory)
+    #    have >= 3 hits in production code (declaration + loader + at least 1 launch/dispatch site).
+    prod_ge = collect_gpu_engine_prod_blob(root, rust_sources)
+    if prod_ge:
         m_struct = re.search(r"struct Kernels\s*\{(.*?)\n\s*\}", prod_ge, re.S)
         if m_struct:
             prod_ge_no_strs = re.sub(r'"(?:\\.|[^"\\])*"', '""', strip_line_comments(prod_ge))
             fields = re.findall(
-                r"^\s+([a-z0-9_]+)\s*:\s*(?:Option<)?CudaFunction",
+                r"^\s+(?:pub(?:\([^)]*\))?\s+)?([a-z0-9_]+)\s*:\s*(?:Option<)?CudaFunction",
                 m_struct.group(1),
                 re.M,
             )
@@ -219,8 +236,8 @@ def audit_repo(root: pathlib.Path, allowlist_path: pathlib.Path) -> AuditResult:
     # 6. Batch 7 static regression guards (Tripwires 13 & 16):
     #    - GENERIC_POST_TOK0_MIN_TOKENS_DISCRETE >= 1024 (prevents 180-230ms short-prompt checkpoint stalls)
     #    - QSA_DISCRETE_PREFILL_MIN_LEN <= 4096 (prevents dense 8K Chunk-1 prefill regression)
-    if gpu_engine_path in rust_sources:
-        prod_ge_clean = strip_line_comments(rust_sources[gpu_engine_path])
+    if prod_ge:
+        prod_ge_clean = strip_line_comments(prod_ge)
         m_gen = re.search(
             r"const\s+GENERIC_POST_TOK0_MIN_TOKENS_DISCRETE\s*:\s*usize\s*=\s*([0-9_]+)\s*;",
             prod_ge_clean,

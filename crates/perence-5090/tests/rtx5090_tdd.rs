@@ -575,7 +575,7 @@ fn batch3_v17_u4_load_router_cluster4_coalesced_conv_and_profile_moe_parity() {
     );
 
     // 4. `/debug/profile` MoE parity: times live expert-major v33/v15 gate_up when v19_moe is active.
-    let gpu_engine = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let gpu_engine = read_gpu_engine_sources();
     assert!(
         gpu_engine.contains("fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a"),
         "gpu_engine must load and dispatch 4-CTA cluster router+shared_gu on RTX 5090"
@@ -584,6 +584,22 @@ fn batch3_v17_u4_load_router_cluster4_coalesced_conv_and_profile_moe_parity() {
         gpu_engine.contains("launch_v19_moe_gate_up_profile_parity"),
         "/debug/profile must time live v33/v15 expert-major gate_up when v19_moe is active"
     );
+}
+
+fn read_gpu_engine_sources() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../qwen4-server/src/gpu_engine");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read gpu_engine dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|p| std::fs::read_to_string(p).expect("read gpu_engine submodule"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -820,7 +836,7 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
         rtx_cu.contains("void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a("),
         "RTX 5090 overlay must export 4-CTA cluster deferred-replay GDN verify kernel"
     );
-    let gpu_engine = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let gpu_engine = read_gpu_engine_sources();
     assert!(
         gpu_engine.contains("gdn_verify_deferred_replay_cluster4_rtx5090_sm120a"),
         "gpu_engine must load and dispatch 4-CTA cluster deferred-replay GDN verify on RTX 5090"
@@ -976,7 +992,7 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
 
     // 3. Single-stream graphed decode must restore L2 persistence (after b>=64 prefill unpin)
     //    and record `record_l2_persist_c1_decode`, and concurrent loop exit must publish idle `0`.
-    let engine_rs = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let engine_rs = read_gpu_engine_sources();
     let graph_launch_site = engine_rs
         .find(".expect(\"single graph captured above\")")
         .expect("single_decode_graphs launch");
@@ -1093,7 +1109,7 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
         "CapturedGraph::launch_on must replay on backend.raw_stream()"
     );
 
-    let engine_rs = include_str!("../../qwen4-server/src/gpu_engine.rs");
+    let engine_rs = read_gpu_engine_sources();
     let gc_fn = engine_rs
         .find("fn decode_concurrent_step_on_green_ctx(")
         .expect("decode_concurrent_step_on_green_ctx");

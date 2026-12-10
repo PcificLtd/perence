@@ -122,6 +122,52 @@ class WatchdogStaticTests(unittest.TestCase):
                 f"Expected missing wide-SM120A overlay error, got: {res.errors}",
             )
 
+    def test_split_gpu_engine_directory_scanned_and_tests_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "crates/qwen4-kernels/kernels").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-server/src/gpu_engine/tests").mkdir(parents=True, exist_ok=True)
+            (root / "scripts").mkdir(parents=True, exist_ok=True)
+            (root / "crates/qwen4-kernels/kernels/test.cu").write_text(
+                'extern "C" __global__ void split_live_k(int n) {}\n'
+                'extern "C" __global__ void split_unlaunched_k(int n) {}\n',
+                encoding="utf-8",
+            )
+            (root / "crates/qwen4-server/src/gpu_engine/config_and_types.rs").write_text(
+                "pub(in crate::gpu_engine) struct Kernels {\n"
+                "    pub(in crate::gpu_engine) split_live_k: Option<CudaFunction>,\n"
+                "    pub(in crate::gpu_engine) split_unlaunched_k: Option<CudaFunction>,\n"
+                "}\n"
+                'fn load() { let split_live_k = opt("split_live_k"); let split_unlaunched_k = opt("split_unlaunched_k"); }\n',
+                encoding="utf-8",
+            )
+            (root / "crates/qwen4-server/src/gpu_engine/moe_and_layers.rs").write_text(
+                "fn run(k: &Kernels) { let _ = k.split_live_k.as_ref(); }\n",
+                encoding="utf-8",
+            )
+            # Test subdir must NOT count as a production launch site or trigger hot-path sync hazard.
+            (root / "crates/qwen4-server/src/gpu_engine/tests/mod.rs").write_text(
+                "fn test_only(k: &Kernels) { let _ = k.split_unlaunched_k; cuCtxSynchronize(); }\n",
+                encoding="utf-8",
+            )
+            al = root / "scripts/watchdog_allowlist.toml"
+            al.write_text("[dead_kernel_allowlist]\n", encoding="utf-8")
+            res = watchdog_static.audit_repo(root, al)
+            self.assertEqual(res.total_kernels, 2)
+            self.assertEqual(res.referenced_kernels, 2)
+            self.assertTrue(
+                any("UNLAUNCHED KERNEL HANDLE" in e and "split_unlaunched_k" in e for e in res.errors),
+                f"Expected unlaunched handle error for split_unlaunched_k, got: {res.errors}",
+            )
+            self.assertFalse(
+                any("split_live_k" in e for e in res.errors),
+                f"Did not expect error for split_live_k: {res.errors}",
+            )
+            self.assertFalse(
+                any("HOT-PATH SYNC HAZARD" in e for e in res.errors),
+                f"tests/ subdir should be excluded from prod scan: {res.errors}",
+            )
+
     def test_real_repo_passes_cleanly(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         res = watchdog_static.audit_repo(repo_root, repo_root / "scripts/watchdog_allowlist.toml")

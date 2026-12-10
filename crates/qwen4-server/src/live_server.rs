@@ -1917,6 +1917,93 @@ mod protocol {
             .collect()
     }
 
+    /// Spliced prompt tokens, 3D mRoPE positions, decoded images, and hash refs produced for a
+    /// WebSocket `commit` frame that carries attached images.
+    pub struct WsCommitVisionSpliced {
+        pub prompt_tokens: Vec<i32>,
+        pub pos_t: Vec<i32>,
+        pub pos_h: Vec<i32>,
+        pub pos_w: Vec<i32>,
+        pub images: Vec<PreprocessedImage>,
+        pub image_hashes: Vec<VisionImageInput>,
+        pub fresh_grids: Vec<([u8; 32], VisionGrid)>,
+    }
+
+    /// Resolves WebSocket attached image URLs / `perence-sha256:` references to raw bytes + SHA-256
+    /// without decoding pixels yet.
+    pub fn resolve_image_urls_for_ws<'a>(
+        urls: impl Iterator<Item = &'a str>,
+        policy: &crate::qwen4_vision::VisionUrlPolicy,
+        ext: &dyn crate::extension::RequestExtension,
+    ) -> anyhow::Result<Vec<VisionImageInput>> {
+        use anyhow::Context as _;
+        let aliases = ext.vision_hash_prefix_aliases();
+        urls.enumerate()
+            .map(|(idx, url)| {
+                crate::qwen4_vision::resolve_image_input_with_aliases(url, policy, aliases)
+                    .with_context(|| format!("failed to load WS image {idx} URL"))
+            })
+            .collect()
+    }
+
+    /// Decodes uncached attached WebSocket images, expands `<|image_pad|>` markers inside
+    /// `prompt_tokens` to match each image's `(T, H, W)` grid, checks `max_seq_len`, and computes
+    /// 3D mRoPE `(pos_t, pos_h, pos_w)` coordinates.
+    pub fn splice_ws_commit_images(
+        prompt_tokens: Vec<i32>,
+        inputs: &[VisionImageInput],
+        claims: &[Option<VisionClaim>],
+        max_image_pixels: u64,
+        max_seq_len: usize,
+    ) -> anyhow::Result<WsCommitVisionSpliced> {
+        let images = prepare_images(inputs, claims, max_image_pixels)?;
+        let grids: Vec<(usize, usize, usize)> = images.iter().map(|im| im.grid_thw).collect();
+        let prompt_tokens = if grids.is_empty() {
+            prompt_tokens
+        } else {
+            crate::qwen4_chat::expand_image_pad_tokens(
+                &prompt_tokens,
+                &grids,
+                crate::qwen4_tokenizer::IMAGE_PAD_ID,
+                2,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?
+        };
+        if prompt_tokens.len() >= max_seq_len {
+            anyhow::bail!(
+                "commit prompt length {} reaches or exceeds max_seq_len {}",
+                prompt_tokens.len(),
+                max_seq_len
+            );
+        }
+        let (pos_t, pos_h, pos_w) = crate::qwen4_chat::compute_mrope_positions(
+            &prompt_tokens,
+            &grids,
+            crate::qwen4_tokenizer::IMAGE_PAD_ID,
+            2,
+        );
+        let image_hashes: Vec<VisionImageInput> = inputs
+            .iter()
+            .map(|v| VisionImageInput::HashRef(v.sha256()))
+            .collect();
+        let fresh_grids: Vec<([u8; 32], VisionGrid)> = inputs
+            .iter()
+            .zip(&grids)
+            .zip(claims)
+            .filter(|(_, claim)| claim.is_none())
+            .map(|((v, grid), _)| (v.sha256(), *grid))
+            .collect();
+        Ok(WsCommitVisionSpliced {
+            prompt_tokens,
+            pos_t,
+            pos_h,
+            pos_w,
+            images,
+            image_hashes,
+            fresh_grids,
+        })
+    }
+
     /// The cache side of `DELETE /v1/cache/run/{run_id}`: advances the run's deletion fence (every
     /// later request of it is ZDR, and nothing admitted earlier commits again), drops its
     /// vision-index entries and host image claims, queues its device image claims and automatic
@@ -3324,6 +3411,7 @@ mod server_impl {
             tokens: Vec<i32>,
             tenant_id: Option<String>,
             run_id: Option<String>,
+            run_generation: qwen4_cache::RunGeneration,
             contract: Option<String>,
             cache_key: Option<String>,
             no_store: bool,
@@ -4278,6 +4366,7 @@ mod server_impl {
                 tokens,
                 tenant_id,
                 run_id,
+                run_generation,
                 contract,
                 cache_key,
                 no_store,
@@ -4290,6 +4379,7 @@ mod server_impl {
                     session_id: session_id.as_deref(),
                     tenant_id: tenant_id.as_deref(),
                     run_id: run_id.as_deref(),
+                    run_generation,
                     contract: contract.as_deref(),
                     cache_key: cache_key.as_deref(),
                     no_store,
@@ -5632,17 +5722,29 @@ mod server_impl {
             Box<dyn std::future::Future<Output = Result<PrefixPrefillStats, String>> + Send + '_>,
         > {
             Box::pin(async move {
+                let tenant_scope = req.tenant_id.as_deref().unwrap_or("__generic__");
+                let run_scope = req.run_id.as_deref().unwrap_or("__generic_turns__");
+                let run_admission =
+                    self.state
+                        .run_fence
+                        .admit(tenant_scope, run_scope, Instant::now());
+                let deleted_run = run_admission == qwen4_cache::RunAdmission::Deleted;
+                let run_generation = match run_admission {
+                    qwen4_cache::RunAdmission::Live(generation) => generation,
+                    qwen4_cache::RunAdmission::Deleted => qwen4_cache::RunGeneration::default(),
+                };
                 let (reply_tx, reply_rx) = oneshot::channel();
                 let job = GpuJob::PrefillPrefix {
                     session_id: req.session_id,
                     tokens: req.tokens,
                     tenant_id: req.tenant_id,
                     run_id: req.run_id,
+                    run_generation,
                     contract: req.contract,
                     cache_key: req.cache_key,
-                    no_store: req.no_store,
+                    no_store: req.no_store || deleted_run,
                     ttl_secs: req.ttl_secs,
-                    cache_snapshot: req.cache_snapshot,
+                    cache_snapshot: req.cache_snapshot && !deleted_run,
                     reply_tx,
                 };
                 if self.state.job_tx.send(job).await.is_err() {
@@ -5834,10 +5936,7 @@ mod server_impl {
                 let tools_json = (!active_tools.is_empty())
                     .then(|| serde_json::to_string(&active_tools).expect("serialize WS tools"));
 
-                let effective_effort = ReasoningEffort::parse_openai(
-                    req.enable_thinking,
-                    req.reasoning_effort.as_deref(),
-                )?;
+                let effective_effort = req.effective_effort;
                 let max_tokens = req.max_tokens.unwrap_or(2048);
                 let explicit_budget: Option<usize> = match req.thinking_budget.as_deref() {
                     Some(raw) => Some(raw.trim().parse::<usize>().map_err(|_| {
@@ -5883,8 +5982,100 @@ mod server_impl {
                     )
                 });
 
-                let (pos_t, pos_h, pos_w) =
-                    compute_mrope_positions(&req.prompt_tokens, &[], IMAGE_PAD_ID, 2);
+                let (prompt_tokens, pos_t, pos_h, pos_w, images, vision_inputs, vision_claims) =
+                    if req.image_urls.is_empty() {
+                        let (pos_t, pos_h, pos_w) =
+                            compute_mrope_positions(&req.prompt_tokens, &[], IMAGE_PAD_ID, 2);
+                        (
+                            req.prompt_tokens,
+                            pos_t,
+                            pos_h,
+                            pos_w,
+                            Vec::new(),
+                            None,
+                            Vec::new(),
+                        )
+                    } else {
+                        if !self.state.vision_enabled {
+                            return Err("commit contains attached images, but server was started without vision support".to_string());
+                        }
+                        let image_urls = req.image_urls;
+                        let url_policy = self.state.url_policy.clone();
+                        let ext_for_images = Arc::clone(&self.state.extension);
+                        let resolved_inputs = tokio::task::spawn_blocking(move || {
+                            super::protocol::resolve_image_urls_for_ws(
+                                image_urls.iter().map(String::as_str),
+                                &url_policy,
+                                &*ext_for_images,
+                            )
+                        })
+                        .await
+                        .map_err(|e| format!("WS image resolve join error: {e}"))?
+                        .map_err(|e| format!("{e:#}"))?;
+
+                        let plaintext_vision_read = allow_cache_read && blind_cache_key.is_none();
+                        let claims = super::protocol::claim_vision_embeddings(
+                            &mut self.state.vision_index.write().expect("vision index lock"),
+                            &mut crate::gpu_engine::lock_run_scoped(&self.state.run_scoped.vision),
+                            req.tenant_id.as_deref(),
+                            &resolved_inputs,
+                            plaintext_vision_read,
+                            Instant::now(),
+                            SystemTime::now(),
+                        )
+                        .map_err(|missing| {
+                            format!(
+                                "attached image cache miss for {} hash reference(s); resend bytes",
+                                missing.len()
+                            )
+                        })?;
+
+                        let max_image_pixels = self.state.max_image_pixels;
+                        let max_seq_len = self.state.max_seq_len;
+                        let raw_prompt_tokens = req.prompt_tokens;
+                        let spliced = tokio::task::spawn_blocking(move || {
+                            let res = super::protocol::splice_ws_commit_images(
+                                raw_prompt_tokens,
+                                &resolved_inputs,
+                                &claims,
+                                max_image_pixels,
+                                max_seq_len,
+                            )?;
+                            Ok::<_, anyhow::Error>((res, claims))
+                        })
+                        .await
+                        .map_err(|e| format!("WS image decode join error: {e}"))?
+                        .map_err(|e| format!("{e:#}"))?;
+
+                        let (spliced, claims) = spliced;
+                        if allow_cache_write && !spliced.fresh_grids.is_empty() {
+                            let expires_at =
+                                Instant::now() + Duration::from_secs(req.ttl_secs.max(1));
+                            let mut idx =
+                                self.state.vision_index.write().expect("vision index write");
+                            for (sha, grid) in &spliced.fresh_grids {
+                                idx.insert(
+                                    req.tenant_id.as_deref(),
+                                    *sha,
+                                    *grid,
+                                    req.run_id.as_deref(),
+                                    expires_at,
+                                );
+                            }
+                        }
+                        let vision_inputs = (!spliced.image_hashes.is_empty()
+                            && plaintext_vision_read)
+                            .then_some(spliced.image_hashes);
+                        (
+                            spliced.prompt_tokens,
+                            spliced.pos_t,
+                            spliced.pos_h,
+                            spliced.pos_w,
+                            spliced.images,
+                            vision_inputs,
+                            claims,
+                        )
+                    };
                 let req_num = self.state.next_req_id.fetch_add(1, Ordering::Relaxed);
                 let completion_id = format!("ws-chatcmpl-{req_num}");
 
@@ -5892,11 +6083,11 @@ mod server_impl {
                 let stop_flag = Arc::clone(&req.stop_flag);
                 let job = GpuJob::Generate(Box::new(GenerateJob {
                     input: GenerateInput {
-                        prompt_tokens: req.prompt_tokens,
+                        prompt_tokens,
                         pos_t,
                         pos_h,
                         pos_w,
-                        images: Vec::new(),
+                        images,
                         sampling,
                         max_tokens,
                         tool_hint: None,
@@ -5911,7 +6102,7 @@ mod server_impl {
                             crate::tool_routing::RequestPriority::Background
                         }),
                         tools_json,
-                        vision_inputs: None,
+                        vision_inputs,
                         request_id: Some(completion_id),
                         blind_cache_key,
                         cache_turn: None,
@@ -5924,7 +6115,7 @@ mod server_impl {
                         generic_prefix_cache_tenant: req.tenant_id,
                         generic_run_id: req.run_id,
                         run_generation,
-                        vision_claims: Vec::new(),
+                        vision_claims,
                     },
                     enqueued_at: Instant::now(),
                     event_tx,
@@ -11057,5 +11248,53 @@ mod tests {
             lanes.pop_batch_admission(never_cancelled, is_control, is_drain),
             None
         );
+    }
+
+    #[test]
+    fn tdd_codex_4_ws_commit_vision_splice_expands_image_pads_and_builds_3d_mrope() {
+        use crate::qwen4_tokenizer::{IMAGE_PAD_ID, VISION_END_ID, VISION_START_ID};
+
+        // Tiny valid 28x28 RGB PNG as a data URL.
+        let img = image::RgbImage::from_pixel(28, 28, image::Rgb([12, 34, 56]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+        use base64::Engine as _;
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+
+        let raw_prompt = vec![10, 20, VISION_START_ID, IMAGE_PAD_ID, VISION_END_ID, 30, 40];
+        let ext = crate::extension::DefaultRequestExtension;
+        let policy = crate::qwen4_vision::VisionUrlPolicy::default();
+        let inputs =
+            super::protocol::resolve_image_urls_for_ws(std::iter::once(url.as_str()), &policy, &ext)
+                .expect("resolve ws image");
+        let claims = vec![None];
+        let spliced = super::protocol::splice_ws_commit_images(
+            raw_prompt,
+            &inputs,
+            &claims,
+            1_048_576,
+            4096,
+        )
+        .expect("splice ws commit images");
+
+        assert_eq!(spliced.images.len(), 1);
+        assert_eq!(spliced.image_hashes.len(), 1);
+        assert_eq!(spliced.fresh_grids.len(), 1);
+        let grid = spliced.images[0].grid_thw;
+        let expected_pads = grid.0 * (grid.1 / 2) * (grid.2 / 2);
+        let actual_pads = spliced
+            .prompt_tokens
+            .iter()
+            .filter(|&&t| t == IMAGE_PAD_ID)
+            .count();
+        assert_eq!(actual_pads, expected_pads);
+        assert_eq!(spliced.pos_t.len(), spliced.prompt_tokens.len());
+        assert_eq!(spliced.pos_h.len(), spliced.prompt_tokens.len());
+        assert_eq!(spliced.pos_w.len(), spliced.prompt_tokens.len());
     }
 }

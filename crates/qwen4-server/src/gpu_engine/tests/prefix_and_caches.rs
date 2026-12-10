@@ -3653,6 +3653,61 @@ fn cache_mem_static_prefix_and_dflash2_ring_purge_deleted_runs() {
 }
 
 #[test]
+fn tdd_codex_2_ws_prefix_checkpoint_retains_run_claims_and_fences_deleted_runs() {
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let tokens: Vec<i32> = (10..42).collect();
+
+    // 1. DraftResidentPool must retain run claims and purge them on DELETE /v1/cache/run/{id}.
+    let mut drafts: DraftResidentPool<u32> = DraftResidentPool::new(4);
+    drafts.upsert_with_run((Some("acme"), Some("run-1"), "ses-a"), &tokens, 11, now, 60);
+    drafts.upsert_with_run((Some("acme"), Some("run-2"), "ses-b"), &tokens, 22, now, 60);
+    drafts.upsert_with_run((Some("other"), Some("run-1"), "ses-c"), &tokens, 33, now, 60);
+    assert_eq!(drafts.release_run("acme", "run-1"), 1);
+    assert!(drafts.lookup_longest_prefix(Some("acme"), "ses-a", &tokens, now).is_none());
+    assert!(drafts.lookup_longest_prefix(Some("acme"), "ses-b", &tokens, now).is_some());
+    assert!(drafts.lookup_longest_prefix(Some("other"), "ses-c", &tokens, now).is_some());
+
+    // 2. Run deletion fence blocks deleted runs from writing new WS prefix checkpoints.
+    let fence = qwen4_cache::RunDeletionFence::default();
+    let run_gen = match fence.admit("acme", "run-1", now) {
+        qwen4_cache::RunAdmission::Live(g) => g,
+        qwen4_cache::RunAdmission::Deleted => panic!("fresh run must admit"),
+    };
+    assert!(ws_checkpoint_run_admitted(&fence, Some("acme"), Some("run-1"), run_gen));
+    fence.delete("acme", "run-1", now + Duration::from_millis(1));
+    assert!(!ws_checkpoint_run_admitted(&fence, Some("acme"), Some("run-1"), run_gen));
+    // Unscoped/shared prefix (no run_id) remains admissible.
+    assert!(ws_checkpoint_run_admitted(&fence, Some("acme"), None, run_gen));
+
+    // 3. Run-scoped StaticPrefixStateCache entry must NOT be returned by iter_unexpired_shared
+    //    (so hibernate_static_cache_to_bank can never persist private run history to disk).
+    let mut sp: StaticPrefixStateCache<u32> = StaticPrefixStateCache::new(4);
+    sp.insert_with_run(Some("acme"), Some("run-1"), &tokens, 77, now, 60);
+    assert_eq!(sp.iter_unexpired_shared(now).count(), 0);
+    assert_eq!(sp.release_run("acme", "run-1"), 1);
+
+    // 4. Static audit: capture_ws_prefix_checkpoint must not suppress clippy, must check
+    //    ws_checkpoint_run_admitted, and must pass spec.run_id into all retained caches.
+    let src = include_str!("../prefix_and_caches.rs");
+    let fn_start = src
+        .find("fn capture_ws_prefix_checkpoint(")
+        .expect("capture_ws_prefix_checkpoint");
+    let fn_header = &src[fn_start.saturating_sub(120)..fn_start];
+    assert!(
+        !fn_header.contains("allow(clippy::"),
+        "capture_ws_prefix_checkpoint must not suppress clippy::too_many_arguments"
+    );
+    let fn_end = fn_start + src[fn_start..].find("pub fn hibernate_caches(").unwrap_or(4000);
+    let body = &src[fn_start..fn_end];
+    assert!(body.contains("ws_checkpoint_run_admitted"));
+    assert!(body.contains("insert_with_run(\n                            spec.tenant_id,\n                            spec.run_id,") || body.contains("insert_with_run(spec.tenant_id, spec.run_id"));
+    assert!(body.contains("upsert_with_run("));
+    assert!(body.contains("(spec.tenant_id, spec.run_id)"));
+}
+
+#[test]
 fn cache_mem_blind_cache_keeps_two_slots_and_skips_post_tok0_overwrite() {
     assert!(!should_skip_post_tok0_l2_save(Some(100), 0, false));
     assert!(should_skip_post_tok0_l2_save(Some(100), 0, true));
@@ -4160,6 +4215,7 @@ fn v14_u3_live_single_prefix_match_invariants_and_isolation() {
         tokens: vec![10, 20, 30, 40, 50],
         next_rope_pos: 5,
         tenant_scope: Some("tenant-a".to_string()),
+        run_id: None,
         weights_fingerprint: 0xDEAD_BEEF,
         expires_at: Some(now + std::time::Duration::from_secs(60)),
     };

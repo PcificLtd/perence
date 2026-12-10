@@ -256,6 +256,7 @@ pub const WS_DRAFT_RADIX_CHECKPOINT_MIN_TOKENS: usize = qwen4_core::DEFAULT_PAGE
 #[derive(Debug)]
 pub(in crate::gpu_engine) struct DraftResidentEntry<T> {
     pub(in crate::gpu_engine) tenant_id: Option<String>,
+    pub(in crate::gpu_engine) run_id: Option<String>,
     pub(in crate::gpu_engine) session_id: String,
     pub(in crate::gpu_engine) tokens: Vec<i32>,
     pub(in crate::gpu_engine) state: T,
@@ -299,12 +300,34 @@ impl<T> DraftResidentPool<T> {
         before - self.entries.len()
     }
 
-    /// Inserts or updates `(tenant_id, session_id)` in place. Returns any evicted LRU entry when
-    /// the pool was full so callers can spill it to L2 if desired.
+    /// Removes every draft entry belonging to `(tenant_id, run_id)` on `DELETE /v1/cache/run/{id}`.
+    pub fn release_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            !(e.tenant_id.as_deref().unwrap_or("__generic__") == tenant_id
+                && e.run_id.as_deref() == Some(run_id))
+        });
+        before - self.entries.len()
+    }
+
+    /// Inserts or updates `(tenant_id, session_id)` in place without a run claim.
     pub fn upsert(
         &mut self,
         tenant_id: Option<&str>,
         session_id: &str,
+        tokens: &[i32],
+        state: T,
+        now: std::time::Instant,
+        ttl_secs: u64,
+    ) -> Option<T> {
+        self.upsert_with_run((tenant_id, None, session_id), tokens, state, now, ttl_secs)
+    }
+
+    /// Inserts or updates `(tenant_id, run_id, session_id)` in place, retaining an optional
+    /// `run_id` deletion claim so `DELETE /v1/cache/run/{id}` purges private draft checkpoints.
+    pub fn upsert_with_run(
+        &mut self,
+        (tenant_id, run_id, session_id): (Option<&str>, Option<&str>, &str),
         tokens: &[i32],
         state: T,
         now: std::time::Instant,
@@ -321,6 +344,7 @@ impl<T> DraftResidentPool<T> {
             .iter_mut()
             .find(|e| e.tenant_id.as_deref() == tenant_id && e.session_id == session_id)
         {
+            slot.run_id = run_id.map(str::to_string);
             slot.tokens.clear();
             slot.tokens.extend_from_slice(tokens);
             slot.state = state;
@@ -341,6 +365,7 @@ impl<T> DraftResidentPool<T> {
         };
         self.entries.push(DraftResidentEntry {
             tenant_id: tenant_id.map(str::to_string),
+            run_id: run_id.map(str::to_string),
             session_id: session_id.to_string(),
             tokens: tokens.to_vec(),
             state,
@@ -4023,8 +4048,38 @@ pub struct LiveSinglePrefix {
     pub tokens: Vec<i32>,
     pub next_rope_pos: i32,
     pub tenant_scope: Option<String>,
+    pub run_id: Option<String>,
     pub weights_fingerprint: u64,
     pub expires_at: Option<std::time::Instant>,
+}
+
+/// Returns `true` when a WebSocket prefix checkpoint is still allowed to write under `fence`:
+/// unscoped/shared prefixes (`run_id.is_none()`) are always admitted, whereas run-scoped prefixes
+/// must match a live, non-deleted admission generation.
+pub fn ws_checkpoint_run_admitted(
+    fence: &qwen4_cache::RunDeletionFence,
+    tenant_id: Option<&str>,
+    run_id: Option<&str>,
+    run_generation: qwen4_cache::RunGeneration,
+) -> bool {
+    match run_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rid) => fence.admits(tenant_id.unwrap_or("__generic__"), rid, run_generation),
+        None => true,
+    }
+}
+
+/// Parameters for [`LiveQwen4Engine::capture_ws_prefix_checkpoint`].
+#[cfg(feature = "cuda")]
+pub(in crate::gpu_engine) struct WsPrefixCheckpointSpec<'a> {
+    pub tenant_id: Option<&'a str>,
+    pub run_id: Option<&'a str>,
+    pub run_generation: qwen4_cache::RunGeneration,
+    pub session_id: Option<&'a str>,
+    pub tokens: &'a [i32],
+    pub ttl_secs: u64,
+    pub save_static: bool,
+    pub save_radix: bool,
+    pub save_draft_resident: bool,
 }
 
 /// Resolves the tenant isolation scope for [`LiveSinglePrefix`] so cross-tenant reuse is
@@ -4498,6 +4553,14 @@ mod cuda_part {
             for (tenant_id, run_id) in &deleted_static {
                 static_purged += self.static_prefix_cache.release_run(tenant_id, run_id);
                 static_purged += self.unified_radix_cache.release_run(tenant_id, run_id).len();
+                static_purged += self.draft_resident_pool.release_run(tenant_id, run_id);
+                if self.live_single_prefix.as_ref().is_some_and(|live| {
+                    live.tenant_scope.as_deref().unwrap_or("__generic__") == tenant_id
+                        && live.run_id.as_deref() == Some(run_id.as_str())
+                }) {
+                    self.live_single_prefix = None;
+                    static_purged += 1;
+                }
             }
             static_purged += self.static_prefix_cache.prune_expired(now);
             static_purged += self.unified_radix_cache.prune_expired(now).len();
@@ -6201,36 +6264,45 @@ mod cuda_part {
             );
         }
 
-        /// Captures the live single-stream continuation state at `tokens.len()` into
+        /// Captures the live single-stream continuation state at `spec.tokens.len()` into
         /// `static_prefix_cache` (when `save_static`), `unified_radix_cache` (when `save_radix`
         /// and `tokens.len()` is a multiple of 16 tokens), and `draft_resident_pool` (when
-        /// `session_id` is present so concurrent typing sessions never wipe each other).
-        #[allow(clippy::too_many_arguments)]
+        /// `session_id` is present so concurrent typing sessions never wipe each other), while
+        /// retaining `spec.run_id` deletion claims and blocking writes for deleted runs.
         pub(in crate::gpu_engine) fn capture_ws_prefix_checkpoint(
             &mut self,
-            tenant_id: Option<&str>,
-            session_id: Option<&str>,
-            tokens: &[i32],
-            ttl_secs: u64,
-            save_static: bool,
-            save_radix: bool,
-            save_draft_resident: bool,
+            spec: &super::WsPrefixCheckpointSpec<'_>,
         ) -> bool {
-            if tokens.is_empty() || ttl_secs == 0 {
+            if spec.tokens.is_empty() || spec.ttl_secs == 0 {
                 return false;
             }
-            let (buf, spans) = match self.capture_live_state_pinned_raw(tokens.len(), false) {
+            if !super::ws_checkpoint_run_admitted(
+                &self.run_fence,
+                spec.tenant_id,
+                spec.run_id,
+                spec.run_generation,
+            ) {
+                return false;
+            }
+            let (buf, spans) = match self.capture_live_state_pinned_raw(spec.tokens.len(), false) {
                 Ok(captured) => captured,
                 Err(err) => {
                     warn!(error = %err, "failed to capture WS prefix checkpoint");
                     return false;
                 }
             };
+            let run_claims: Vec<String> = spec
+                .run_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .into_iter()
+                .collect();
             let write = Dflash2RingWrite {
-                id: dflash2_static_prefix_ring_id(tenant_id, tokens),
+                id: dflash2_static_prefix_ring_id(spec.tenant_id, spec.tokens),
                 allow_host_spill: true,
-                expires_at: Some(Instant::now() + std::time::Duration::from_secs(ttl_secs)),
-                run_claims: Vec::new(),
+                expires_at: Some(Instant::now() + std::time::Duration::from_secs(spec.ttl_secs)),
+                run_claims,
             };
             if let Err(err) = self.dflash2_snapshot_ring(write) {
                 warn!(error = %err, "failed to snapshot DFlash2 ring for WS prefix");
@@ -6245,8 +6317,8 @@ mod cuda_part {
                 spans,
                 tool_id: "ws_prefill".to_string(),
                 release: "runtime".to_string(),
-                prompt_tokens: tokens.to_vec(),
-                next_rope_pos: tokens.len() as i32,
+                prompt_tokens: spec.tokens.to_vec(),
+                next_rope_pos: spec.tokens.len() as i32,
                 kv_dtype: self.kv_cache_dtype,
                 num_full_layers,
                 num_linear_layers: self.layers.len() - num_full_layers,
@@ -6257,43 +6329,42 @@ mod cuda_part {
                 Ok(state) => {
                     let state = Arc::new(state);
                     let now = Instant::now();
-                    if save_static {
+                    if spec.save_static {
                         self.static_prefix_cache.insert_with_run(
-                            tenant_id,
-                            None,
-                            tokens,
+                            spec.tenant_id,
+                            spec.run_id,
+                            spec.tokens,
                             Arc::clone(&state),
                             now,
-                            ttl_secs,
+                            spec.ttl_secs,
                         );
                         saved = true;
                     }
-                    if save_draft_resident
-                        && let Some(sid) = session_id.filter(|s| !s.is_empty())
+                    if spec.save_draft_resident
+                        && let Some(sid) = spec.session_id.filter(|s| !s.is_empty())
                     {
-                        let _evicted = self.draft_resident_pool.upsert(
-                            tenant_id,
-                            sid,
-                            tokens,
+                        let _evicted = self.draft_resident_pool.upsert_with_run(
+                            (spec.tenant_id, spec.run_id, sid),
+                            spec.tokens,
                             Arc::clone(&state),
                             now,
-                            ttl_secs,
+                            spec.ttl_secs,
                         );
                         saved = true;
                     }
-                    if save_radix
-                        && tokens.len() >= qwen4_core::DEFAULT_PAGE_SIZE
-                        && tokens.len().is_multiple_of(qwen4_core::DEFAULT_PAGE_SIZE)
+                    if spec.save_radix
+                        && spec.tokens.len() >= qwen4_core::DEFAULT_PAGE_SIZE
+                        && spec.tokens.len().is_multiple_of(qwen4_core::DEFAULT_PAGE_SIZE)
                     {
-                        let aligned_pages = tokens.len() / qwen4_core::DEFAULT_PAGE_SIZE;
+                        let aligned_pages = spec.tokens.len() / qwen4_core::DEFAULT_PAGE_SIZE;
                         let page_ids: Vec<u32> = (0..aligned_pages as u32).collect();
                         let _ = self.unified_radix_cache.insert(
-                            (tenant_id, None),
-                            tokens,
+                            (spec.tenant_id, spec.run_id),
+                            spec.tokens,
                             page_ids,
                             state,
                             now,
-                            ttl_secs,
+                            spec.ttl_secs,
                         );
                         saved = true;
                     }

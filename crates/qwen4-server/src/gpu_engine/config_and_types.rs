@@ -1447,6 +1447,7 @@ pub struct WsPrefillEngineRequest<'a> {
     pub session_id: Option<&'a str>,
     pub tenant_id: Option<&'a str>,
     pub run_id: Option<&'a str>,
+    pub run_generation: qwen4_cache::RunGeneration,
     pub contract: Option<&'a str>,
     pub cache_key: Option<&'a str>,
     pub no_store: bool,

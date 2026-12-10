@@ -2370,14 +2370,10 @@ impl LiveQwen4Engine {
     ) -> Result<super::PrefixPrefillStats> {
         self.prefill_prefix_only_ext(&super::WsPrefillEngineRequest {
             tokens,
-            session_id: None,
             tenant_id,
-            run_id: None,
-            contract: None,
-            cache_key: None,
-            no_store: false,
             ttl_secs,
             cache_snapshot,
+            ..super::WsPrefillEngineRequest::default()
         })
     }
 
@@ -2396,8 +2392,15 @@ impl LiveQwen4Engine {
         let tokens = req.tokens;
         let tenant_id = req.tenant_id;
         let session_id = req.session_id;
-        let cache_snapshot = req.cache_snapshot && !req.no_store && req.cache_key.is_none();
-        let allow_cache_write = !req.no_store && req.cache_key.is_none();
+        let run_admitted = super::ws_checkpoint_run_admitted(
+            &self.run_fence,
+            tenant_id,
+            req.run_id,
+            req.run_generation,
+        );
+        let cache_snapshot =
+            req.cache_snapshot && !req.no_store && req.cache_key.is_none() && run_admitted;
+        let allow_cache_write = !req.no_store && req.cache_key.is_none() && run_admitted;
         let total_tokens = tokens.len();
         if total_tokens == 0 {
             bail!("prefill_prefix_only requires non-empty tokens");
@@ -2444,13 +2447,17 @@ impl LiveQwen4Engine {
                     let aligned = (total_tokens / qwen4_core::DEFAULT_PAGE_SIZE)
                         * qwen4_core::DEFAULT_PAGE_SIZE;
                     cached_snapshot = self.capture_ws_prefix_checkpoint(
-                        tenant_id,
-                        session_id,
-                        tokens,
-                        ttl_secs,
-                        true,
-                        aligned == total_tokens,
-                        session_id.is_some(),
+                        &super::WsPrefixCheckpointSpec {
+                            tenant_id,
+                            run_id: req.run_id,
+                            run_generation: req.run_generation,
+                            session_id,
+                            tokens,
+                            ttl_secs,
+                            save_static: true,
+                            save_radix: aligned == total_tokens,
+                            save_draft_resident: session_id.is_some(),
+                        },
                     );
                 }
                 if let Some(ref mut live) = self.live_single_prefix {
@@ -2680,15 +2687,17 @@ impl LiveQwen4Engine {
                 radix_split = None;
                 let save_static_here = cache_snapshot && end == total_tokens;
                 let save_draft_here = allow_cache_write && session_id.is_some() && end == total_tokens;
-                if self.capture_ws_prefix_checkpoint(
+                if self.capture_ws_prefix_checkpoint(&super::WsPrefixCheckpointSpec {
                     tenant_id,
+                    run_id: req.run_id,
+                    run_generation: req.run_generation,
                     session_id,
-                    &tokens[..end],
+                    tokens: &tokens[..end],
                     ttl_secs,
-                    save_static_here,
-                    true,
-                    save_draft_here,
-                ) {
+                    save_static: save_static_here,
+                    save_radix: true,
+                    save_draft_resident: save_draft_here,
+                }) {
                     cached_snapshot = true;
                 }
             }
@@ -2704,15 +2713,17 @@ impl LiveQwen4Engine {
         if allow_cache_write
             && (cache_snapshot || (session_id.is_some() && prefilled_tokens >= super::WS_DRAFT_RADIX_CHECKPOINT_MIN_TOKENS))
             && aligned_radix_end != total_tokens
-            && self.capture_ws_prefix_checkpoint(
+            && self.capture_ws_prefix_checkpoint(&super::WsPrefixCheckpointSpec {
                 tenant_id,
+                run_id: req.run_id,
+                run_generation: req.run_generation,
                 session_id,
                 tokens,
                 ttl_secs,
-                cache_snapshot,
-                false,
-                session_id.is_some(),
-            )
+                save_static: cache_snapshot,
+                save_radix: false,
+                save_draft_resident: session_id.is_some(),
+            })
         {
             cached_snapshot = true;
         }
@@ -2722,6 +2733,7 @@ impl LiveQwen4Engine {
                 tokens: tokens.to_vec(),
                 next_rope_pos: total_tokens as i32,
                 tenant_scope: tenant_id.map(str::to_string),
+                run_id: req.run_id.map(str::to_string),
                 weights_fingerprint: self.weights_fingerprint,
                 expires_at: Instant::now().checked_add(ttl),
             });

@@ -28,8 +28,8 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 
 use crate::gpu_engine::PrefixPrefillStats;
 use crate::qwen4_chat::{
-    ChatEncodeOptions, ChatMessage, IM_END, IM_START, Qwen4ChatEncoder, ReasoningEffort,
-    THINK_CLOSE, THINK_OPEN, ToolChoice, ToolDefinition,
+    ChatEncodeOptions, ChatMessage, IMAGE_PAD, IM_END, IM_START, Qwen4ChatEncoder, ReasoningEffort,
+    THINK_CLOSE, THINK_OPEN, ToolChoice, ToolDefinition, VISION_END, VISION_START,
 };
 use crate::qwen4_tokenizer::Qwen4Tokenizer;
 
@@ -346,6 +346,41 @@ impl Default for WsPrefillSessionState {
     }
 }
 
+/// System prompt and session metadata passed to [`WsPrefillSessionState::apply_system`].
+#[derive(Debug, Clone, Default)]
+pub struct WsSystemParams {
+    pub session_id: Option<String>,
+    pub content: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    pub tools: Option<Vec<ToolDefinition>>,
+    pub reasoning_effort: Option<String>,
+    pub enable_thinking: Option<bool>,
+    pub preserve_thinking: Option<bool>,
+    pub tool_choice: Option<serde_json::Value>,
+    pub tenant_id: Option<String>,
+    pub run_id: Option<String>,
+    pub contract: Option<String>,
+    pub cache_key: Option<String>,
+    pub no_store: Option<bool>,
+    pub cache_ttl_secs: Option<u64>,
+}
+
+/// Normalizes a WebSocket `image` frame's `url` / `sha256` fields into the image reference URL
+/// understood by `resolve_image_urls`.
+pub fn normalize_ws_image_ref(url: Option<&str>, sha256: Option<&str>) -> Option<String> {
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(u.to_string());
+    }
+    if let Some(h) = sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(if h.starts_with("perence-sha256:") {
+            h.to_string()
+        } else {
+            format!("perence-sha256:{h}")
+        });
+    }
+    None
+}
+
 impl WsPrefillSessionState {
     pub fn new() -> Self {
         Self {
@@ -368,109 +403,58 @@ impl WsPrefillSessionState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn apply_system(
         &mut self,
-        session_id: Option<String>,
-        content: Option<String>,
-        mut messages: Vec<ChatMessage>,
-        tools: Option<Vec<ToolDefinition>>,
-        reasoning_effort: Option<String>,
-        enable_thinking: Option<bool>,
-        preserve_thinking: Option<bool>,
-        tool_choice: Option<serde_json::Value>,
-        tenant_id: Option<String>,
-        cache_ttl_secs: Option<u64>,
+        params: WsSystemParams,
         tok: &Qwen4Tokenizer,
     ) -> Result<Vec<i32>, String> {
-        self.apply_system_with_meta(
-            session_id,
-            content,
-            {
-                let mut m = Vec::new();
-                std::mem::swap(&mut m, &mut messages);
-                m
-            },
-            tools,
-            reasoning_effort,
-            enable_thinking,
-            preserve_thinking,
-            tool_choice,
-            tenant_id,
-            None,
-            None,
-            None,
-            None,
-            cache_ttl_secs,
-            tok,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_system_with_meta(
-        &mut self,
-        session_id: Option<String>,
-        content: Option<String>,
-        mut messages: Vec<ChatMessage>,
-        tools: Option<Vec<ToolDefinition>>,
-        reasoning_effort: Option<String>,
-        enable_thinking: Option<bool>,
-        preserve_thinking: Option<bool>,
-        tool_choice: Option<serde_json::Value>,
-        tenant_id: Option<String>,
-        run_id: Option<String>,
-        contract: Option<String>,
-        cache_key: Option<String>,
-        no_store: Option<bool>,
-        cache_ttl_secs: Option<u64>,
-        tok: &Qwen4Tokenizer,
-    ) -> Result<Vec<i32>, String> {
+        let mut messages = params.messages;
         if messages.is_empty() {
-            if let Some(sys) = content {
+            if let Some(sys) = params.content {
                 messages.push(ChatMessage::system(sys));
             } else {
                 return Err("system message requires either non-empty `content` or `messages`".into());
             }
         }
-        let parsed_tool_choice = match tool_choice.as_ref() {
+        let parsed_tool_choice = match params.tool_choice.as_ref() {
             Some(v) => parse_tool_choice_value(v)?,
             None => ToolChoice::Auto,
         };
         let opts = ChatEncodeOptions {
             add_generation_prompt: false,
-            enable_thinking,
-            reasoning_effort,
-            preserve_thinking: preserve_thinking.unwrap_or(true),
+            enable_thinking: params.enable_thinking,
+            reasoning_effort: params.reasoning_effort,
+            preserve_thinking: params.preserve_thinking.unwrap_or(true),
             tool_choice: parsed_tool_choice,
         };
-        let tools_opt = tools.as_deref().filter(|t| !t.is_empty());
+        let tools_opt = params.tools.as_deref().filter(|t| !t.is_empty());
         let encoded = Qwen4ChatEncoder::encode_segments(&messages, tools_opt, &opts)?;
         let tokens = encoded.to_tokens(tok);
         if tokens.is_empty() {
             return Err("rendered system prefix produced zero tokens".into());
         }
-        if session_id.is_some() {
-            self.session_id = session_id;
+        if params.session_id.is_some() {
+            self.session_id = params.session_id;
         }
-        if tenant_id.is_some() {
-            self.tenant_id = tenant_id;
+        if params.tenant_id.is_some() {
+            self.tenant_id = params.tenant_id;
         }
-        if run_id.is_some() {
-            self.run_id = run_id;
+        if params.run_id.is_some() {
+            self.run_id = params.run_id;
         }
-        if contract.is_some() {
-            self.contract = contract;
+        if params.contract.is_some() {
+            self.contract = params.contract;
         }
-        if cache_key.is_some() {
-            self.cache_key = cache_key;
+        if params.cache_key.is_some() {
+            self.cache_key = params.cache_key;
         }
-        if let Some(ns) = no_store {
+        if let Some(ns) = params.no_store {
             self.no_store = ns;
         }
-        if let Some(ttl) = cache_ttl_secs.filter(|&t| t > 0) {
+        if let Some(ttl) = params.cache_ttl_secs.filter(|&t| t > 0) {
             self.cache_ttl_secs = ttl;
         }
-        self.tools = tools.filter(|t| !t.is_empty());
+        self.tools = params.tools.filter(|t| !t.is_empty());
         self.effective_effort = encoded.effective_effort;
         self.base_tokens = tokens.clone();
         self.user_header_tokens = tok.tokenize_segment(&format!("{IM_START}user\n"), true);
@@ -498,18 +482,22 @@ impl WsPrefillSessionState {
         if stable == self.last_stable_text && !self.last_stable_tokens.is_empty() {
             return self.last_stable_tokens.clone();
         }
+        // `QWEN4_PAT_STR` branch 4 (` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`) merges trailing punctuation
+        // with following `\r`/`\n` bytes. Only extend incrementally when no regex piece can cross
+        // the boundary: alphanumeric -> any whitespace, or non-whitespace -> horizontal whitespace.
         let can_extend = !self.last_stable_text.is_empty()
             && !self.last_stable_tokens.is_empty()
             && stable.starts_with(&self.last_stable_text)
-            && !self
-                .last_stable_text
-                .chars()
-                .last()
-                .is_some_and(char::is_whitespace)
-            && stable[self.last_stable_text.len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace);
+            && match (
+                self.last_stable_text.chars().last(),
+                stable[self.last_stable_text.len()..].chars().next(),
+            ) {
+                (Some(prev), Some(next)) if next.is_whitespace() => {
+                    prev.is_alphanumeric()
+                        || (!prev.is_whitespace() && next != '\r' && next != '\n')
+                }
+                _ => false,
+            };
 
         let tokens = if can_extend {
             let delta = &stable[self.last_stable_text.len()..];
@@ -600,8 +588,23 @@ impl WsPrefillSessionState {
         })
     }
 
+    /// Resolves the effective [`ReasoningEffort`] for a `commit` frame, inheriting the session's
+    /// system-configured effort whenever the commit omits both overrides.
+    pub fn resolve_commit_effort(
+        &self,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> Result<ReasoningEffort, String> {
+        if reasoning_effort.is_some() || enable_thinking.is_some() {
+            ReasoningEffort::parse_openai(enable_thinking, reasoning_effort)
+        } else {
+            Ok(self.effective_effort)
+        }
+    }
+
     /// Builds the exact final prompt token sequence for `commit` (matching
-    /// `Qwen4ChatEncoder::encode_segments(..., add_generation_prompt: true)` token for token).
+    /// `Qwen4ChatEncoder::encode_segments(..., add_generation_prompt: true)` token for token,
+    /// including `<|vision_start|><|image_pad|><|vision_end|>` placeholders for attached images).
     pub fn plan_commit(
         &mut self,
         text: Option<String>,
@@ -616,16 +619,32 @@ impl WsPrefillSessionState {
         }
         self.update_draft_text(text, append);
         let final_text = self.draft_text.clone();
-        let mut full = self.tokenize_stable_incremental(&final_text, tok);
+        let mut full = if self.image_urls.is_empty() {
+            self.tokenize_stable_incremental(&final_text, tok)
+        } else {
+            let mut out = Vec::with_capacity(
+                self.base_tokens.len()
+                    + self.user_header_tokens.len()
+                    + self.image_urls.len() * 3
+                    + final_text.len() / 2
+                    + 8,
+            );
+            out.extend_from_slice(&self.base_tokens);
+            out.extend_from_slice(&self.user_header_tokens);
+            let img_marker = tok.tokenize_segment(&format!("{VISION_START}{IMAGE_PAD}{VISION_END}"), true);
+            for _ in 0..self.image_urls.len() {
+                out.extend_from_slice(&img_marker);
+            }
+            if !final_text.is_empty() {
+                out.extend(tok.tokenize_segment(&final_text, false));
+            }
+            out
+        };
         full.extend(tok.tokenize_segment(&format!("{IM_END}\n"), true));
         full.extend(tok.tokenize_segment(&format!("{IM_START}assistant\n"), true));
         full.extend(tok.tokenize_segment(THINK_OPEN, true));
 
-        let effort = if reasoning_effort.is_some() || enable_thinking.is_some() {
-            ReasoningEffort::parse_openai(enable_thinking, reasoning_effort.as_deref())?
-        } else {
-            self.effective_effort
-        };
+        let effort = self.resolve_commit_effort(enable_thinking, reasoning_effort.as_deref())?;
         if effort == ReasoningEffort::Off {
             full.extend(tok.tokenize_segment(THINK_CLOSE, true));
         }
@@ -715,6 +734,7 @@ pub struct WsCommitDispatch {
     pub thinking_budget: Option<String>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    pub effective_effort: ReasoningEffort,
     pub preserve_thinking: Option<bool>,
     pub interactive: bool,
     pub stop_flag: Arc<AtomicBool>,
@@ -765,21 +785,13 @@ where
     ws.send(WsMessage::Text(text.into())).await.is_ok()
 }
 
-struct PendingSystemFrame {
-    session_id: Option<String>,
-    content: Option<String>,
-    messages: Vec<ChatMessage>,
-    tools: Option<Vec<ToolDefinition>>,
-    reasoning_effort: Option<String>,
-    enable_thinking: Option<bool>,
-    preserve_thinking: Option<bool>,
-    tool_choice: Option<serde_json::Value>,
-    tenant_id: Option<String>,
-    run_id: Option<String>,
-    contract: Option<String>,
-    cache_key: Option<String>,
-    no_store: Option<bool>,
-    cache_ttl_secs: Option<u64>,
+#[derive(Default)]
+struct WsSessionBuffers {
+    pending_system: Option<WsSystemParams>,
+    pending_images: Vec<PendingImageFrame>,
+    pending_draft: Option<PendingDraftMeta>,
+    pending_commit: Option<PendingCommitFrame>,
+    active_commit: Option<(Arc<AtomicBool>, mpsc::UnboundedReceiver<WsCommitEvent>)>,
 }
 
 struct PendingImageFrame {
@@ -899,10 +911,7 @@ where
 {
     let mut ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
     let mut session = WsPrefillSessionState::new();
-    let mut pending_system: Option<PendingSystemFrame> = None;
-    let mut pending_images: Vec<PendingImageFrame> = Vec::new();
-    let mut pending_draft: Option<PendingDraftMeta> = None;
-    let mut pending_commit: Option<PendingCommitFrame> = None;
+    let mut buffers = WsSessionBuffers::default();
 
     tokio::pin!(wait_ready);
     let ready_pair = if let Some(immediate) = wait_ready.as_mut().now_or_never() {
@@ -931,11 +940,7 @@ where
                                 &mut ws,
                                 &mut session,
                                 *msg,
-                                &mut pending_system,
-                                &mut pending_images,
-                                &mut pending_draft,
-                                &mut pending_commit,
-                                None,
+                                &mut buffers,
                             ).await {
                                 return;
                             }
@@ -967,37 +972,21 @@ where
     }
 
     let mut inflight_prefill: Option<InflightPrefillFut> = None;
-    let mut active_commit: Option<(Arc<AtomicBool>, mpsc::UnboundedReceiver<WsCommitEvent>)> = None;
 
     loop {
         // Drive pending buffered work whenever the GPU lane for this socket is idle.
-        while inflight_prefill.is_none() && active_commit.is_none() {
-            if let Some(sys) = pending_system.take() {
+        while inflight_prefill.is_none() && buffers.active_commit.is_none() {
+            if let Some(sys) = buffers.pending_system.take() {
                 // Preserve any draft text that arrived AFTER `system` while booting or waiting for
                 // an earlier in-flight prefill (`enqueue_msg_into_buffers` already cleared stale
                 // pre-system draft text when this `system` frame arrived).
-                let post_system_draft = if pending_draft.is_some() || pending_commit.is_some() {
-                    std::mem::take(&mut session.draft_text)
-                } else {
-                    String::new()
-                };
-                let tokens = match session.apply_system_with_meta(
-                    sys.session_id,
-                    sys.content,
-                    sys.messages,
-                    sys.tools,
-                    sys.reasoning_effort,
-                    sys.enable_thinking,
-                    sys.preserve_thinking,
-                    sys.tool_choice,
-                    sys.tenant_id,
-                    sys.run_id,
-                    sys.contract,
-                    sys.cache_key,
-                    sys.no_store,
-                    sys.cache_ttl_secs,
-                    &info.tokenizer,
-                ) {
+                let post_system_draft =
+                    if buffers.pending_draft.is_some() || buffers.pending_commit.is_some() {
+                        std::mem::take(&mut session.draft_text)
+                    } else {
+                        String::new()
+                    };
+                let tokens = match session.apply_system(sys, &info.tokenizer) {
                     Ok(t) => {
                         session.draft_text = post_system_draft;
                         t
@@ -1044,14 +1033,13 @@ where
                 break;
             }
 
-            if !pending_images.is_empty() {
-                let img = pending_images.remove(0);
+            if !buffers.pending_images.is_empty() {
+                let img = buffers.pending_images.remove(0);
                 if img.session_id.is_some() {
                     session.session_id = img.session_id.clone();
                 }
-                if let Some(url) = img.url.as_ref() {
-                    session.image_urls.push(url.clone());
-                }
+                let normalized_ref =
+                    normalize_ws_image_ref(img.url.as_deref(), img.sha256.as_deref());
                 let req = WsImageDispatch {
                     session_id: session.session_id.clone(),
                     url: img.url,
@@ -1064,6 +1052,9 @@ where
                 };
                 match backend.prewarm_image(req).await {
                     Ok(stats) => {
+                        if let Some(img_ref) = normalized_ref {
+                            session.image_urls.push(img_ref);
+                        }
                         let ack = WsPrefillServerMsg::ImageAck {
                             session_id: session.session_id.clone(),
                             sha256: stats.sha256,
@@ -1083,7 +1074,7 @@ where
                 continue;
             }
 
-            if let Some(draft_meta) = pending_draft.take() {
+            if let Some(draft_meta) = buffers.pending_draft.take() {
                 let plan = match session.plan_current_draft(
                     draft_meta.finalize,
                     draft_meta.min_delta_tokens,
@@ -1156,10 +1147,22 @@ where
                 continue;
             }
 
-            if let Some(commit) = pending_commit.take() {
+            if let Some(commit) = buffers.pending_commit.take() {
                 if commit.session_id.is_some() {
                     session.session_id = commit.session_id;
                 }
+                let effective_effort = match session.resolve_commit_effort(
+                    commit.enable_thinking,
+                    commit.reasoning_effort.as_deref(),
+                ) {
+                    Ok(e) => e,
+                    Err(message) => {
+                        if !send_ws_json(&mut ws, &WsPrefillServerMsg::Error { message }).await {
+                            return;
+                        }
+                        continue;
+                    }
+                };
                 let prompt_tokens = match session.plan_commit(
                     commit.text,
                     commit.append,
@@ -1212,13 +1215,14 @@ where
                     thinking_budget: commit.thinking_budget,
                     enable_thinking: commit.enable_thinking,
                     reasoning_effort: commit.reasoning_effort,
+                    effective_effort,
                     preserve_thinking: commit.preserve_thinking,
                     interactive: commit.interactive,
                     stop_flag: Arc::clone(&stop_flag),
                 };
                 match backend.commit(dispatch).await {
                     Ok(rx) => {
-                        active_commit = Some((stop_flag, rx));
+                        buffers.active_commit = Some((stop_flag, rx));
                         break;
                     }
                     Err(message) => {
@@ -1263,7 +1267,7 @@ where
                     }
                 }
             }
-            ev = async { active_commit.as_mut().expect("guarded").1.recv().await }, if active_commit.is_some() => {
+            ev = async { buffers.active_commit.as_mut().expect("guarded").1.recv().await }, if buffers.active_commit.is_some() => {
                 match ev {
                     Some(WsCommitEvent::Token { delta, reasoning_delta }) => {
                         let msg = WsPrefillServerMsg::Token {
@@ -1272,7 +1276,7 @@ where
                             reasoning_delta,
                         };
                         if !send_ws_json(&mut ws, &msg).await {
-                            if let Some((flag, _)) = active_commit.take() {
+                            if let Some((flag, _)) = buffers.active_commit.take() {
                                 flag.store(true, Ordering::Relaxed);
                             }
                             break;
@@ -1287,7 +1291,7 @@ where
                         total_ms,
                         tool_calls,
                     }) => {
-                        active_commit = None;
+                        buffers.active_commit = None;
                         let msg = WsPrefillServerMsg::Done {
                             session_id: session.session_id.clone(),
                             finish_reason,
@@ -1303,20 +1307,20 @@ where
                         }
                     }
                     Some(WsCommitEvent::Error(message)) => {
-                        active_commit = None;
+                        buffers.active_commit = None;
                         if !send_ws_json(&mut ws, &WsPrefillServerMsg::Error { message }).await {
                             break;
                         }
                     }
                     None => {
-                        active_commit = None;
+                        buffers.active_commit = None;
                     }
                 }
             }
             frame = ws.next() => {
                 match decode_ws_frame(&mut ws, frame).await {
                     WsReadOutcome::Close => {
-                        if let Some((flag, _)) = active_commit.take() {
+                        if let Some((flag, _)) = buffers.active_commit.take() {
                             flag.store(true, Ordering::Relaxed);
                         }
                         break;
@@ -1327,11 +1331,7 @@ where
                             &mut ws,
                             &mut session,
                             *msg,
-                            &mut pending_system,
-                            &mut pending_images,
-                            &mut pending_draft,
-                            &mut pending_commit,
-                            Some(&mut active_commit),
+                            &mut buffers,
                         ).await {
                             break;
                         }
@@ -1342,16 +1342,11 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn enqueue_msg_into_buffers<S>(
     ws: &mut WebSocketStream<S>,
     session: &mut WsPrefillSessionState,
     msg: WsPrefillClientMsg,
-    pending_system: &mut Option<PendingSystemFrame>,
-    pending_images: &mut Vec<PendingImageFrame>,
-    pending_draft: &mut Option<PendingDraftMeta>,
-    pending_commit: &mut Option<PendingCommitFrame>,
-    active_commit: Option<&mut Option<(Arc<AtomicBool>, mpsc::UnboundedReceiver<WsCommitEvent>)>>,
+    buffers: &mut WsSessionBuffers,
 ) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1362,10 +1357,8 @@ where
             if session_id.is_some() {
                 session.session_id = session_id;
             }
-            *pending_commit = None;
-            if let Some(slot) = active_commit
-                && let Some((flag, _)) = slot.take()
-            {
+            buffers.pending_commit = None;
+            if let Some((flag, _)) = buffers.active_commit.take() {
                 flag.store(true, Ordering::Relaxed);
             }
             send_ws_json(
@@ -1380,9 +1373,9 @@ where
             if session_id.is_some() {
                 session.session_id = session_id;
             }
-            *pending_draft = None;
-            *pending_commit = None;
-            pending_images.clear();
+            buffers.pending_draft = None;
+            buffers.pending_commit = None;
+            buffers.pending_images.clear();
             session.reset_draft();
             send_ws_json(
                 ws,
@@ -1411,7 +1404,7 @@ where
             if session_id.is_some() {
                 session.session_id = session_id.clone();
             }
-            *pending_system = Some(PendingSystemFrame {
+            buffers.pending_system = Some(WsSystemParams {
                 session_id,
                 content,
                 messages,
@@ -1427,9 +1420,9 @@ where
                 no_store,
                 cache_ttl_secs,
             });
-            *pending_draft = None;
-            *pending_commit = None;
-            pending_images.clear();
+            buffers.pending_draft = None;
+            buffers.pending_commit = None;
+            buffers.pending_images.clear();
             session.draft_text.clear();
             true
         }
@@ -1441,7 +1434,7 @@ where
             if session_id.is_some() {
                 session.session_id = session_id.clone();
             }
-            pending_images.push(PendingImageFrame {
+            buffers.pending_images.push(PendingImageFrame {
                 session_id,
                 url,
                 sha256,
@@ -1460,8 +1453,8 @@ where
                 session.session_id = session_id;
             }
             session.update_draft_text(text, append);
-            let prev_finalize = pending_draft.as_ref().is_some_and(|d| d.finalize);
-            *pending_draft = Some(PendingDraftMeta {
+            let prev_finalize = buffers.pending_draft.as_ref().is_some_and(|d| d.finalize);
+            buffers.pending_draft = Some(PendingDraftMeta {
                 seq,
                 finalize: finalize || prev_finalize,
                 min_delta_tokens,
@@ -1492,8 +1485,8 @@ where
                 session.session_id = session_id.clone();
             }
             // Commit supersedes any pending draft update.
-            *pending_draft = None;
-            *pending_commit = Some(PendingCommitFrame {
+            buffers.pending_draft = None;
+            buffers.pending_commit = Some(PendingCommitFrame {
                 session_id,
                 text,
                 append,
@@ -1681,16 +1674,15 @@ mod tests {
 
         let sys_tokens = session
             .apply_system(
-                Some("ses_1".to_string()),
-                Some("You are a helpful coding agent.".to_string()),
-                Vec::new(),
-                Some(tools.clone()),
-                Some("high".to_string()),
-                None,
-                Some(true),
-                None,
-                None,
-                Some(600),
+                WsSystemParams {
+                    session_id: Some("ses_1".to_string()),
+                    content: Some("You are a helpful coding agent.".to_string()),
+                    tools: Some(tools.clone()),
+                    reasoning_effort: Some("high".to_string()),
+                    preserve_thinking: Some(true),
+                    cache_ttl_secs: Some(600),
+                    ..WsSystemParams::default()
+                },
                 &tok,
             )
             .expect("apply_system");
@@ -1776,16 +1768,11 @@ mod tests {
         let mut session = WsPrefillSessionState::new();
         let sys_tokens = session
             .apply_system(
-                None,
-                Some("You are a helpful coding agent.".to_string()),
-                Vec::new(),
-                None,
-                Some("high".to_string()),
-                None,
-                None,
-                None,
-                None,
-                None,
+                WsSystemParams {
+                    content: Some("You are a helpful coding agent.".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    ..WsSystemParams::default()
+                },
                 &tok,
             )
             .expect("apply_system");
@@ -2090,16 +2077,14 @@ mod tests {
         let mut session = WsPrefillSessionState::new();
         let sys = session
             .apply_system(
-                Some("ses_inc".to_string()),
-                Some("You are a helpful coding agent.".to_string()),
-                Vec::new(),
-                None,
-                Some("high".to_string()),
-                None,
-                Some(true),
-                None,
-                None,
-                Some(600),
+                WsSystemParams {
+                    session_id: Some("ses_inc".to_string()),
+                    content: Some("You are a helpful coding agent.".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    preserve_thinking: Some(true),
+                    cache_ttl_secs: Some(600),
+                    ..WsSystemParams::default()
+                },
                 &tok,
             )
             .expect("apply_system");
@@ -2644,5 +2629,347 @@ mod tests {
 
         let _ = client.close(None).await;
         server_task.await.expect("server exit");
+    }
+
+    #[test]
+    fn tdd_codex_1_ws_prefill_has_zero_clippy_allow_suppressions() {
+        let src = include_str!("ws_prefill.rs");
+        let code_only = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code_only.contains("#[allow(clippy::"),
+            "ws_prefill.rs must not suppress clippy lints; group arguments into structs instead"
+        );
+    }
+
+    #[test]
+    fn tdd_codex_5_incremental_tokenize_matches_oneshot_across_punctuation_newline_bpe_merge() {
+        use std::collections::HashMap;
+        use crate::qwen4_chat::{ChatEncodeOptions, ChatMessage, Qwen4ChatEncoder};
+        use crate::qwen4_tokenizer::{IM_END_ID, IM_START_ID, Qwen4Tokenizer};
+
+        let mut ranks = HashMap::new();
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], b as i32);
+        }
+        // Explicit multi-byte BPE merge for `!\n` that `QWEN4_PAT_STR` groups into one piece
+        // (` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`).
+        ranks.insert(b"!\n".to_vec(), 256);
+        ranks.insert(b"Hello".to_vec(), 257);
+        ranks.insert(b"world".to_vec(), 258);
+
+        let mut specials = HashMap::new();
+        specials.insert(IM_START_ID, "<|im_start|>".to_string());
+        specials.insert(IM_END_ID, "<|im_end|>".to_string());
+        specials.insert(248_068, "<think>".to_string());
+        specials.insert(248_069, "</think>".to_string());
+        let tok = Qwen4Tokenizer::from_in_memory(ranks, specials).expect("tokenizer");
+
+        let mut session = WsPrefillSessionState::new();
+        session
+            .apply_system(
+                WsSystemParams {
+                    session_id: Some("ses_punc".to_string()),
+                    content: Some("System.".to_string()),
+                    reasoning_effort: Some("high".to_string()),
+                    preserve_thinking: Some(true),
+                    cache_ttl_secs: Some(60),
+                    ..WsSystemParams::default()
+                },
+                &tok,
+            )
+            .expect("apply_system");
+
+        // Draft caches `Hello!` as the last stable prefix (followed by trailing space).
+        let _ = session
+            .plan_draft(Some("Hello! ".to_string()), None, false, Some(1), &tok)
+            .expect("draft");
+        // Commit extends `Hello!` with `\nworld`.
+        let ws_tokens = session
+            .plan_commit(
+                Some("Hello!\nworld".to_string()),
+                None,
+                None,
+                None,
+                None,
+                &tok,
+            )
+            .expect("plan_commit");
+
+        let msgs = vec![
+            ChatMessage::system("System."),
+            ChatMessage::user("Hello!\nworld"),
+        ];
+        let expected = Qwen4ChatEncoder::encode_segments(
+            &msgs,
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: None,
+                reasoning_effort: Some("high".to_string()),
+                preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
+            },
+        )
+        .expect("encode")
+        .to_tokens(&tok);
+
+        assert_eq!(
+            ws_tokens, expected,
+            "extending punctuation with newline must produce exact BPE merge parity with one-shot encoding"
+        );
+        assert!(
+            ws_tokens.contains(&256),
+            "merged `!\\n` token (256) must appear in committed prompt tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn tdd_codex_3_and_4_ws_commit_preserves_session_effort_and_splices_attached_images() {
+        use std::collections::HashMap;
+        use crate::qwen4_chat::{
+            ChatEncodeOptions, ChatMessage, ContentPart, IMAGE_PAD, MessageContent,
+            Qwen4ChatEncoder, ReasoningEffort, VISION_END, VISION_START,
+        };
+        use crate::qwen4_tokenizer::{
+            IMAGE_PAD_ID, IM_END_ID, IM_START_ID, Qwen4Tokenizer, VISION_END_ID, VISION_START_ID,
+        };
+
+        let mut ranks = HashMap::new();
+        for b in 0u8..=255u8 {
+            ranks.insert(vec![b], b as i32);
+        }
+        let mut specials = HashMap::new();
+        specials.insert(IM_START_ID, "<|im_start|>".to_string());
+        specials.insert(IM_END_ID, "<|im_end|>".to_string());
+        specials.insert(VISION_START_ID, VISION_START.to_string());
+        specials.insert(IMAGE_PAD_ID, IMAGE_PAD.to_string());
+        specials.insert(VISION_END_ID, VISION_END.to_string());
+        specials.insert(248_068, "<think>".to_string());
+        specials.insert(248_069, "</think>".to_string());
+        let tok = Arc::new(Qwen4Tokenizer::from_in_memory(ranks, specials).expect("tokenizer"));
+
+        let captured_dispatch: Arc<tokio::sync::Mutex<Option<WsCommitDispatch>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
+
+        struct CaptureBackend {
+            captured: Arc<tokio::sync::Mutex<Option<WsCommitDispatch>>>,
+        }
+        impl WsSessionBackend for CaptureBackend {
+            fn prefill(
+                &self,
+                req: WsPrefillDispatch,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<PrefixPrefillStats, String>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    Ok(PrefixPrefillStats {
+                        total_tokens: req.tokens.len(),
+                        prefilled_tokens: req.tokens.len(),
+                        ..PrefixPrefillStats::default()
+                    })
+                })
+            }
+            fn prewarm_image(
+                &self,
+                req: WsImageDispatch,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<WsImageAckStats, String>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    let sha = req.sha256.unwrap_or_else(|| "a".repeat(64));
+                    Ok(WsImageAckStats {
+                        sha256: sha,
+                        cached: false,
+                        encode_ms: 1.0,
+                    })
+                })
+            }
+            fn commit(
+                &self,
+                req: WsCommitDispatch,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<mpsc::UnboundedReceiver<WsCommitEvent>, String>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                let cap = Arc::clone(&self.captured);
+                Box::pin(async move {
+                    *cap.lock().await = Some(req);
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let _ = tx.send(WsCommitEvent::Done {
+                        finish_reason: "stop".to_string(),
+                        prompt_tokens: 1,
+                        completion_tokens: 0,
+                        reused_tokens: 0,
+                        ttft_ms: 0.1,
+                        total_ms: 0.1,
+                        tool_calls: None,
+                    });
+                    Ok(rx)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ready = WsReadyInfo {
+            tokenizer: Arc::clone(&tok),
+            model_name: "Qwen4".to_string(),
+            max_seq_len: 4096,
+            vision_enabled: true,
+        };
+        let backend: Arc<dyn WsSessionBackend> = Arc::new(CaptureBackend {
+            captured: Arc::clone(&captured_dispatch),
+        });
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut req_buf)
+                .await
+                .unwrap();
+            let req_str = std::str::from_utf8(&req_buf[..n]).unwrap();
+            let headers: Vec<(String, String)> = req_str
+                .lines()
+                .skip(1)
+                .filter_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    Some((k.trim().to_string(), v.trim().to_string()))
+                })
+                .collect();
+            let resp = build_ws_upgrade_response(&headers).unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes())
+                .await
+                .unwrap();
+            serve_ws_session_stream(stream, std::future::ready(Some((ready, backend)))).await;
+        });
+
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws/session"))
+                .await
+                .unwrap();
+        let _ready_msg = client.next().await.unwrap().unwrap();
+
+        // System frame disables thinking (`enable_thinking: false`).
+        client
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "system",
+                    "session_id": "ses_img_eff",
+                    "content": "Describe attached images.",
+                    "enable_thinking": false
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _sys_ack = client.next().await.unwrap().unwrap();
+
+        // Attach one URL image and one sha256-only image.
+        client
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "image",
+                    "url": "data:image/png;base64,AAAA"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _img_ack1 = client.next().await.unwrap().unwrap();
+
+        client
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "image",
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _img_ack2 = client.next().await.unwrap().unwrap();
+
+        // Commit omits `enable_thinking` and `reasoning_effort` (must inherit Off!).
+        client
+            .send(WsMessage::Text(
+                serde_json::json!({
+                    "type": "commit",
+                    "text": "What is in these?"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _done = client.next().await.unwrap().unwrap();
+        let _ = client.close(None).await;
+        server_task.await.unwrap();
+
+        let dispatch = captured_dispatch
+            .lock()
+            .await
+            .take()
+            .expect("commit dispatch captured");
+        assert_eq!(
+            dispatch.effective_effort,
+            ReasoningEffort::Off,
+            "commit omitting reasoning overrides must preserve session's resolved Off effort"
+        );
+        assert_eq!(
+            dispatch.image_urls,
+            vec![
+                "data:image/png;base64,AAAA".to_string(),
+                "perence-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_string(),
+            ]
+        );
+
+        // Prompt tokens must match Qwen4ChatEncoder with 2 image parts + text + thinking off.
+        let expected_msgs = vec![
+            ChatMessage::system("Describe attached images."),
+            ChatMessage {
+                role: "user".to_string(),
+                content: Some(MessageContent::Parts(vec![
+                    ContentPart::ImageUrl {
+                        image_url: crate::qwen4_chat::ImageUrlValue::Url(
+                            "data:image/png;base64,AAAA".to_string(),
+                        ),
+                    },
+                    ContentPart::ImageUrl {
+                        image_url: crate::qwen4_chat::ImageUrlValue::Url(
+                            "perence-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                                .to_string(),
+                        ),
+                    },
+                    ContentPart::Text {
+                        text: "What is in these?".to_string(),
+                    },
+                ])),
+                ..ChatMessage::user("")
+            },
+        ];
+        let expected = Qwen4ChatEncoder::encode_segments(
+            &expected_msgs,
+            None,
+            &ChatEncodeOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                reasoning_effort: None,
+                preserve_thinking: true,
+                tool_choice: crate::qwen4_chat::ToolChoice::Auto,
+            },
+        )
+        .expect("encode")
+        .to_tokens(&tok);
+        assert_eq!(
+            dispatch.prompt_tokens, expected,
+            "WS commit prompt must splice vision start/pad/end markers for attached images"
+        );
     }
 }

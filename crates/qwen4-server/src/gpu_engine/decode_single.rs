@@ -5631,6 +5631,9 @@ impl LiveQwen4Engine {
                 tokens: full_history,
                 next_rope_pos: self.next_rope_pos,
                 tenant_scope: live_tenant,
+                run_id: ext.generic_run_id.clone().or_else(|| {
+                    ext.contract.as_ref().and_then(|c| c.run_id.clone())
+                }),
                 weights_fingerprint: self.weights_fingerprint,
                 expires_at: Instant::now().checked_add(ttl),
             });

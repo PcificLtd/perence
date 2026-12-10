@@ -89,14 +89,36 @@ try {
       mobile: false,
     });
     await new Promise((r) => setTimeout(r, 100));
-    const { data } = await send("Page.captureScreenshot", {
+
+    // 1. High-DPI PNG (2x)
+    const { data: pngData } = await send("Page.captureScreenshot", {
       format: "png",
       clip: { x: 0, y: 0, width: dims.width, height: dims.height, scale: 1 },
     });
-    const file = theme === "dark" ? "pro6000_4way_scorecard_dark.png" : "pro6000_4way_scorecard_light.png";
-    const dest = join(OUT_DIR, file);
-    writeFileSync(dest, Buffer.from(data, "base64"));
-    console.log(`Rendered ${dest} (${dims.width * 2}x${dims.height * 2})`);
+    const pngFile = theme === "dark" ? "pro6000_4way_scorecard_dark.png" : "pro6000_4way_scorecard_light.png";
+    const pngDest = join(OUT_DIR, pngFile);
+    writeFileSync(pngDest, Buffer.from(pngData, "base64"));
+    console.log(`Rendered ${pngDest} (${dims.width * 2}x${dims.height * 2})`);
+
+    // 2. Single-page exact-fit vector PDF (96 CSS px = 1 inch)
+    const paperWidth = +(dims.width / 96).toFixed(4);
+    const paperHeight = +(dims.height / 96).toFixed(4);
+    const { data: pdfData } = await send("Page.printToPDF", {
+      printBackground: true,
+      preferCSSPageSize: false,
+      paperWidth,
+      paperHeight,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: 0,
+      marginRight: 0,
+      scale: 1,
+      pageRanges: "1",
+    });
+    const suffix = theme === "dark" ? "Dark" : "Light";
+    const pdfDest = join(OUT_DIR, `Perence_PRO6000_4Way_Benchmark_${suffix}.pdf`);
+    writeFileSync(pdfDest, Buffer.from(pdfData, "base64"));
+    console.log(`Rendered ${pdfDest} (${paperWidth}x${paperHeight} in, 1 page)`);
   }
 } finally {
   if (ws) ws.close();

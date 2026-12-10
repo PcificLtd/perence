@@ -360,23 +360,23 @@ table.data-table th.num {
   font-family: var(--mono);
 }
 
-/* Scorecard Table (Page 7) */
+/* Scorecard Table (Page 8) */
 table.scorecard {
   width: 100%;
   border-collapse: collapse;
-  font-size: 8.6px;
+  font-size: 8.1px;
   border: 1px solid var(--line);
   background: var(--surface);
 }
 
 table.scorecard thead th {
-  padding: 7px 7px;
+  padding: 5.5px 6px;
   background: var(--surface-elev);
   border-bottom: 1px solid var(--line-strong);
   text-align: left;
   color: var(--ink);
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 1.22;
 }
 
 table.scorecard thead th.hero-col {
@@ -386,16 +386,16 @@ table.scorecard thead th.hero-col {
 table.scorecard thead th .th-sub {
   display: block;
   font-weight: 400;
-  font-size: 7.5px;
+  font-size: 7.1px;
   color: var(--muted);
-  margin-top: 2px;
+  margin-top: 1.5px;
 }
 
 table.scorecard td {
-  padding: 6px 7px;
+  padding: 4.2px 6px;
   border-bottom: 1px solid var(--line);
   vertical-align: top;
-  line-height: 1.28;
+  line-height: 1.22;
 }
 
 table.scorecard tr:last-child td {
@@ -413,7 +413,7 @@ table.scorecard td.m-col .m-name {
 }
 
 table.scorecard td.m-col .m-sub {
-  font-size: 7.5px;
+  font-size: 7.0px;
   color: var(--muted);
   display: block;
   margin-top: 1px;
@@ -427,7 +427,7 @@ table.scorecard td .c-val {
   font-family: var(--mono);
   font-weight: 500;
   color: var(--ink);
-  font-size: 9.2px;
+  font-size: 8.6px;
   display: block;
 }
 
@@ -436,10 +436,10 @@ table.scorecard td.win .c-val {
 }
 
 table.scorecard td .c-note {
-  font-size: 7.4px;
+  font-size: 6.9px;
   color: var(--muted);
   display: block;
-  margin-top: 1.5px;
+  margin-top: 1px;
 }
 
 /* Visual Stacked Bars & Diagrams */
@@ -659,7 +659,7 @@ ul.clean-list li::before {
     <div class="rule-list">
       <div class="rule-row">
         <div class="rule-key">01 · Unified sm_120a Cubin</div>
-        <div class="rule-val">Builds from the wide-SM Blackwell entry point with 256-byte L2 weight prefetching (fixing 64-byte half-line eviction), 4-block DSMEM cluster split-K GEMVs (512 vs 128 blocks), and zero stack spills across all 362 kernels.</div>
+        <div class="rule-val">Builds from the wide-SM Blackwell entry point with 256-byte L2 weight prefetching (fixing 64-byte half-line eviction) and 4-block DSMEM cluster split-K GEMVs (512 vs 128 blocks), pruned in PR #7 to 216 live kernels (5.54 MiB cubin, -45.4% smaller).</div>
       </div>
       <div class="rule-row">
         <div class="rule-key">02 · 60 MiB SSM L2 Policy</div>
@@ -682,7 +682,7 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
-    <span class="mono">Page 01 / 07</span>
+    <span class="mono">Page 01 / 08</span>
   </div>
 </section>
 
@@ -794,7 +794,7 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
-    <span class="mono">Page 02 / 07</span>
+    <span class="mono">Page 02 / 08</span>
   </div>
 </section>
 
@@ -882,7 +882,7 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
-    <span class="mono">Page 03 / 07</span>
+    <span class="mono">Page 03 / 08</span>
   </div>
 </section>
 
@@ -944,7 +944,99 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
-    <span class="mono">Page 04 / 07</span>
+    <span class="mono">Page 04 / 08</span>
+  </div>
+</section>
+
+<!-- =========================================================================
+     PAGE 5: V4 HOST CPU PARALLELISM, PINNED STAGING & WIDE-SM KERNEL STACK
+     ========================================================================= -->
+<section class="page">
+  <div class="page-body">
+    <div class="running-head">
+      <span><span class="section-num">04</span> · Host CPU Cores, Pinned Staging &amp; V4 Wide-SM Kernel Stack</span>
+      <span class="mono">Portable Multi-Core CPU · Zero-Bubble Host Ring · 188-SM FP4</span>
+    </div>
+
+    <h2>Every V4 Optimization: From All Host CPU Cores to Wide-SM Blackwell Silicon</h2>
+    <p>
+      Chasing first place across 1M context and C=64 concurrency exposed bottlenecks on <strong>both</strong> sides of the PCIe bus. Before the GPU can compute a single layer, the host CPU must tokenize huge prompts and stage control buffers; once the GPU starts, narrow library kernels leave 180+ SMs idle. Every V4 decision targets one of those concrete stalls.
+    </p>
+
+    <div class="two-col">
+      <div class="tonal-block">
+        <h3>Parallel Bit-Exact CPU Tokenizer (Any Multi-Core Host)</h3>
+        <p>
+          <strong>Problem:</strong> Converting a 1,000,000-token prompt from UTF-8 text into token IDs on a single CPU thread burned several seconds before the GPU ran a single kernel, inflating cold TTFT even with a fast GPU.
+        </p>
+        <p>
+          <strong>How it works:</strong> Instead of binding to one specific CPU vendor, <strong>qwen4_tokenizer.rs</strong> queries the OS for available logical cores and spawns up to <strong>16 portable worker threads</strong> (<strong>available_parallelism().min(16)</strong>) on any x86 or ARM host (AMD EPYC, Intel Xeon, or Grace ARM). Long prompts split cleanly on safe whitespace and pre-token boundaries, encode in parallel, and reassemble in exact order so token IDs are <strong>bit-for-bit identical</strong> to single-threaded BPE.
+        </p>
+      </div>
+      <div class="tonal-block">
+        <h3>16-Frame Pinned Host Staging Ring &amp; ElasticVMM Retention</h3>
+        <p>
+          <strong>Pinned Staging Ring:</strong> Copying per-round metadata from normal pageable OS memory forces the CUDA driver to allocate a temporary bounce buffer and synchronize. Pre-allocating a <strong>16-frame page-locked host ring</strong> (cuMemHostAlloc) lets the host prepare the next decode round's control frame while the GPU is still finishing prior frames, cutting host-to-GPU launch bubbles.
+        </p>
+        <p>
+          <strong>ElasticVMM Idle Retention:</strong> On cards with 48 GiB or more VRAM, keeping already-mapped virtual KV slabs warm between request bursts (instead of unmapping and remapping 4.1 GiB on idle) eliminates repeated 437 ms driver VMM page-table stalls.
+        </p>
+      </div>
+    </div>
+
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:27%;">V4 Kernel / System Decision</th>
+          <th style="width:31%;">Bottleneck Replaced (Measured in V1 to V3)</th>
+          <th style="width:42%;">Mechanism &amp; Consequence on 188 SMs</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="strong">Unified Wide-SM sm_120a Cubin</td>
+          <td>V1 to V3 built bare qwen4_sm120.cu, silently omitting all 7 wide-SM Blackwell kernels.</td>
+          <td>Compiled qwen4_rtx5090_sm120a.cu with QWEN4_WIDE_L2_SM120A (256-byte L2 weight prefetching + 4-block DSMEM cluster split-K GEMVs spanning 512 blocks).</td>
+        </tr>
+        <tr>
+          <td class="strong">Custom Small-N W4A4 &amp; Shared Expert</td>
+          <td>301 tiny 2-SM cuBLASLt micro-GEMMs/round plus 80 unfused shared-expert gate/up/activation boundaries.</td>
+          <td>Replaced narrow library calls with wide 188-SM FP4 kernels (nvfp4_w4a4_small_n_v36, fused_shared_gu_swiglu_w4a4_v36, shared_down_w4a4_gated_v36, fused_hc_up_mix_bf16_wide_v36).</td>
+        </tr>
+        <tr>
+          <td class="strong">Always-Deferred Single-Bank GDN Replay</td>
+          <td>Double-buffered GDN recurrent state wrote 1.92 GiB/round of wasted second-bank copies at C=64.</td>
+          <td>Writes verified recurrent state once into a single locked L2 bank and replays only accepted tokens, cutting memory traffic and raising C=64 to 3,532.6 tok/s.</td>
+        </tr>
+        <tr>
+          <td class="strong">Zero-Atomic Static Grid-Stride MoE</td>
+          <td>752 thread blocks fought over a single global atomic work counter during M16 MoE tiles.</td>
+          <td>Static grid-stride tile scheduling eliminates atomic contention, paired with a 1-strip wide-L2 down-reduce that fits inside the 128 MiB L2 cache.</td>
+        </tr>
+        <tr>
+          <td class="strong">32-Lane Bitonic Top-32 Output Head</td>
+          <td>Sequential top-k selection stalled single-stream and C=8 output-head latency.</td>
+          <td>Warp-level parallel 32-lane bitonic merge (warp_topk32_merge_chunk_v36) collapses candidate reduction inside registers with zero global staging.</td>
+        </tr>
+        <tr>
+          <td class="strong">Chunk-64 GDN &amp; 1-Pass FP8 QSA Prefill</td>
+          <td>Chunk-32 GDN and multi-pass BF16 QSA indexer left Tensor Cores underfed from 40K to 1M.</td>
+          <td>Doubled GDN prefill chunks to 64 tokens, widened sparse flash query groups, and moved QSA prefill to 1-pass FP8xFP8 Tensor Cores across 376 blocks.</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="tonal-block elev">
+      <h3>PR #7 Architecture Cleanup &amp; 3-GPU Live Hardware Certification</h3>
+      <p>
+        After locking Golden V4, we broke up the 90,374-line <strong>gpu_engine.rs</strong> monolith into <strong>12 Rust submodules</strong>, collected the exact live kernel union across <strong>RTX PRO 6000</strong>, <strong>RTX 5090</strong>, and <strong>DGX Spark GB10</strong> (201 live kernels across FP8 KV, BF16 KV opt-in, vision, JSON, tools, and needles), deleted <strong>146 dead CUDA kernels</strong> (-15,162 CUDA lines, -4,562 Rust lines, shrinking the sm_120a cubin by <strong>45.4%</strong> from 10.65 to 5.54 MiB and cutting nvcc compile time from 79 s to 43 s), split CUDA into <strong>10 sm120 domain headers</strong>, and certified zero regressions live on all three chips.
+      </p>
+    </div>
+  </div>
+
+  <div class="page-foot">
+    <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
+    <span class="mono">Page 05 / 08</span>
   </div>
 </section>
 
@@ -954,7 +1046,7 @@ ul.clean-list li::before {
 <section class="page">
   <div class="page-body">
     <div class="running-head">
-      <span><span class="section-num">04</span> · Native 1,048,576-Token Context &amp; Hardware 1080p Vision</span>
+      <span><span class="section-num">05</span> · Native 1,048,576-Token Context &amp; Hardware 1080p Vision</span>
       <span class="mono">QSA Sparse Decode · FP64 RoPE · 4x nvJPEG</span>
     </div>
 
@@ -980,7 +1072,7 @@ ul.clean-list li::before {
         <tr>
           <td class="strong">8-Block Sequential Top-512</td>
           <td class="mono">+7.5 ms / round (180 SMs idle)</td>
-          <td>The top-512 selector launched only 8 thread blocks (using 4.2% of the card) and waited through 19,540 barriers per round. Replacing it with a parallel two-stage selector puts all 188 SMs to work (~0.4 ms per round).</td>
+          <td>The original top-512 selector launched only 8 thread blocks (using 4.2% of the card) and waited through 19,540 barriers per round. V4 replaces it with a 188-SM split-K scorer and single-launch ascending top-512 sort (qsa_decode_topk_select_sort_v36) running in ~0.4 ms per round inside the CUDA Graph.</td>
         </tr>
         <tr>
           <td class="strong">BF16 Indexer Keys &amp; 49-Block Cap</td>
@@ -1013,7 +1105,7 @@ ul.clean-list li::before {
           Unlike consumer cards with fewer media blocks, the RTX PRO 6000 Server Edition includes <strong>4 dedicated hardware JPEG decode engines</strong> (plus 4 6th-gen NVDEC engines), with <strong>libnvjpeg.so.13</strong> ready on Linux Blackwell hosts.
         </p>
         <p>
-          Instead of burning CPU cores decoding JPEGs, resizing on CPU, and shipping 25 to 75 MB of uncompressed pixel buffers across PCIe, <strong>perence-pro6000</strong> ships the compressed JPEG (0.2 to 2 MB) straight to VRAM, decodes on dedicated JPEG silicon (<strong>zero SM compute cycles</strong>), and runs one fused GPU kernel (bicubic 1080p resize + normalization + patch layout in one launch) directly into the FP8 vision encoder on the compute lane.
+          The GPU path (<strong>NvJpegHardwareDecoder::try_load()</strong> plus fused GPU resize/patchify kernel <strong>vit_resize_norm_patchify_rgb_v35_sm120</strong>) loads and compiles cleanly at boot to ship compressed JPEGs straight into VRAM with zero SM decode cycles. Note: during PR #7 live verification we confirmed that <strong>VisionEncoderGpu::preprocess_and_patchify_on_gpu</strong> is not yet wired into the live HTTP request loop, so live vision currently executes CPU decode/resize (100% vision accuracy PASS) with GPU nvJPEG wiring queued next.
         </p>
       </div>
     </div>
@@ -1028,7 +1120,7 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
-    <span class="mono">Page 05 / 07</span>
+    <span class="mono">Page 06 / 08</span>
   </div>
 </section>
 
@@ -1038,13 +1130,13 @@ ul.clean-list li::before {
 <section class="page">
   <div class="page-body">
     <div class="running-head">
-      <span><span class="section-num">05</span> · Live Silicon Watchdog &amp; Real Hardware Bugs Caught</span>
+      <span><span class="section-num">06</span> · Live Silicon Watchdog &amp; Real Hardware Bugs Caught</span>
       <span class="mono">18-Tripwire Runtime &amp; Static Audit</span>
     </div>
 
     <h2>Why CPU Tests Are Not Proof: Bugs Caught Only on Live Blackwell Silicon</h2>
     <p>
-      Every single crate compiled cleanly with zero Clippy warnings and passed 1,307 CPU unit tests before touching the RunPod card. Yet live GPU bring-up and our forensic log audits caught <strong>eight real production bugs</strong> that would never appear in CPU-only builds. Permanently encoding those failure modes into our static and live watchdogs ensures they can never regress.
+      Every single crate compiled cleanly with zero Clippy warnings and passed 1,322 CPU unit tests before touching the RunPod card. Yet live GPU bring-up and our forensic log audits caught <strong>eight real production bugs</strong> that would never appear in CPU-only builds. Permanently encoding those failure modes into our static and live watchdogs ensures they can never regress.
     </p>
 
     <table class="data-table">
@@ -1103,7 +1195,7 @@ ul.clean-list li::before {
       <div class="tonal-block">
         <h3>3-Layer Watchdog Architecture (Zero Silent Regressions)</h3>
         <ul class="clean-list">
-          <li><strong>Layer 1 (watchdog_static.py):</strong> Audits every GPU kernel across qwen4-kernels, perence-5090, and perence-pro6000 (345 kernels verified, 0 unreferenced orphans; 4 obsolete sm_120 kernels totaling 662 lines deleted cleanly).</li>
+          <li><strong>Layer 1 (watchdog_static.py):</strong> Audits every GPU kernel across qwen4-kernels, perence-5090, and perence-pro6000 (216 surviving kernels verified, 0 allowlisted dead kernels; 146 obsolete kernels totaling 15,162 CUDA lines and 4,562 dead Rust lines deleted across a 3-GPU live union, shrinking the sm_120a cubin by 45.4% to 5.54 MiB and splitting CUDA into 10 sm120 domain headers and gpu_engine into 12 Rust modules).</li>
           <li><strong>Layer 2 (watchdog_verify.py Tripwires 1 to 16):</strong> Live GPU sweep verifying under 2% eager fallback, zero dual-stream sync stalls, L2 lock release symmetry, zero idle leaks, 24/24 strict JSON &amp; tool validity, 100% DFlash2 shortlist coverage, and zero unexpected unused kernels.</li>
           <li><strong>Layer 3 (New Tripwires 17 &amp; 18):</strong> Specifically enforces CUDA Graph coverage during long-context sparse decode (16K+) and C=4 to C=32 concurrency, AND blocks wrong-chip GB10/5090 fallbacks, C=4/8/64 1-token speculation lockouts, and stale 60 MiB L2 clamps on 80 MiB cards.</li>
         </ul>
@@ -1114,7 +1206,7 @@ ul.clean-list li::before {
           To inspect real-time silicon behavior during 1M runs on RunPod without disturbing benchmarks, <strong>perence-probe</strong> samples NVML and our 4 KiB lock-free shared-memory telemetry strip at 5 Hz with 0 MiB GPU allocation.
         </p>
         <p>
-          PerenceUI renders all 188 SMs live (honestly labeling NVML busy time vs real GPM occupancy), memory controller active time (never fabricating GB/s from NVML %), the 128 MiB / 80 MiB locked L2 bar, live watts vs 600 W TDP, live <strong>SHM v2 CUDA Graph hit/break/recapture counters</strong>, and live server logs over SSH tunnel.
+          PerenceUI renders all 188 SMs live (honestly labeling NVML busy time vs real GPM occupancy, with NVML GPM hardware counters verified supported on the live RTX PRO 6000 driver), memory controller active time (never fabricating GB/s from NVML %), the 128 MiB / 80 MiB locked L2 bar, live watts vs 600 W TDP, live <strong>SHM v2 CUDA Graph hit/break/recapture counters</strong>, and live server logs over SSH tunnel.
         </p>
       </div>
     </div>
@@ -1122,7 +1214,7 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <span>PCIFIC Marketplaces Ltd · RunPod-Hosted RTX PRO 6000 Architectural Report</span>
-    <span class="mono">Page 06 / 07</span>
+    <span class="mono">Page 07 / 08</span>
   </div>
 </section>
 
@@ -1132,7 +1224,7 @@ ul.clean-list li::before {
 <section class="page">
   <div class="page-body">
     <div class="running-head">
-      <span><span class="section-num">06</span> · RTX PRO 6000 Server Edition 4-Way Inference Scorecard</span>
+      <span><span class="section-num">07</span> · RTX PRO 6000 Server Edition 4-Way Inference Scorecard</span>
       <span class="mono" id="scoreStatusTag">Live Golden V4 · 18/18 Watchdog PASS</span>
     </div>
 
@@ -1175,7 +1267,7 @@ ul.clean-list li::before {
 
   <div class="page-foot">
     <div class="wm-slot"></div>
-    <span class="mono">Page 07 / 07 · Thanks to RunPod · Re-renderable via render_pdf.mjs</span>
+    <span class="mono">Page 08 / 08 · Thanks to RunPod</span>
   </div>
 </section>
 

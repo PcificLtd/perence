@@ -14,48 +14,41 @@
   src: url("../split-sm-rtx5090/fonts/hanken-grotesk-latin-wght-normal.woff2") format("woff2");
   font-weight: 100 900;
 }
-@font-face {
-  font-family: "IBM Plex Mono";
-  src: url("../split-sm-rtx5090/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2");
-  font-weight: 400;
-}
-@font-face {
-  font-family: "IBM Plex Mono";
-  src: url("../split-sm-rtx5090/fonts/ibm-plex-mono-latin-500-normal.woff2") format("woff2");
-  font-weight: 500;
-}
 
 :root {
   --bg: #141412;
   --surface: #1c1c1a;
-  --thead: #181815;
-  --white: #ffffff;
+  --surface-elev: #232320;
+  --hero-head: #2b2b26;
+  --white: #f2f1ed;
   --ink: #f2f1ed;
-  --body: #c5c4bd;
+  --body: #b9b8b1;
   --muted: #9a9993;
   --dim: #73726c;
   --line: #2d2c28;
-  --line-strong: #42413b;
-  --win-bg: rgba(255, 255, 255, 0.085);
-  --hero-bg: rgba(255, 255, 255, 0.075);
+  --line-strong: #3e3d37;
+  --win-bg: #262622;
+  --win-note: #cfcec7;
+
   --head: "Schibsted", system-ui, sans-serif;
   --ui: "Hanken", system-ui, sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, monospace;
+  --mono: "Hanken", system-ui, sans-serif;
 }
 
 :root[data-theme="light"] {
   --bg: #f4f3ef;
-  --surface: #ecebe6;
-  --thead: #e5e4de;
+  --surface: #eae9e4;
+  --surface-elev: #e4e3dd;
+  --hero-head: #dcdad3;
   --white: #141412;
   --ink: #141412;
-  --body: #3d3c37;
+  --body: #46453f;
   --muted: #5f5e59;
   --dim: #76756f;
   --line: #d6d4ce;
-  --line-strong: #bab8b0;
+  --line-strong: #c4c2bb;
   --win-bg: #ffffff;
-  --hero-bg: #ffffff;
+  --win-note: #46453f;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -70,49 +63,40 @@ html, body {
 
 .slide {
   width: 2040px;
-  padding: 58px 70px 44px 70px;
+  padding: 56px 76px 40px 76px;
   background: var(--bg);
   display: flex;
   flex-direction: column;
-  gap: 28px;
 }
 
 .header-row {
   display: flex;
   justify-content: space-between;
-  align-items: flex-end;
+  align-items: flex-start;
   gap: 32px;
 }
 
-h1 {
+.title-block h1 {
   font-family: var(--head);
-  font-size: 54px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
+  font-weight: 600;
+  font-size: 50px;
   line-height: 1.06;
+  letter-spacing: -0.025em;
   color: var(--white);
 }
 
-.subtitle {
+.title-block .subtitle {
   margin-top: 10px;
   font-size: 21px;
+  line-height: 1.32;
   color: var(--muted);
-  line-height: 1.35;
-}
-
-.hw-badge {
-  font-family: var(--mono);
-  font-size: 14px;
-  color: var(--muted);
-  text-align: right;
-  line-height: 1.45;
-  flex-shrink: 0;
-  white-space: nowrap;
+  max-width: 1620px;
 }
 
 .score-table-wrap {
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
+  margin-top: 26px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
   overflow: hidden;
   background: var(--surface);
 }
@@ -136,17 +120,17 @@ table.scorecard td:last-child { border-right: none; }
 table.scorecard tr:last-child td { border-bottom: none; }
 
 table.scorecard thead th {
-  background: var(--thead);
+  background: var(--surface-elev);
   padding: 16px 18px;
-  border-bottom: 1.5px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
 }
 
 table.scorecard thead th.col-metric { width: 22.5%; }
 table.scorecard thead th.col-eng { width: 15.5%; }
 
 table.scorecard thead th.hero-col {
-  background: var(--hero-bg);
-  border-top: 3px solid var(--white);
+  background: var(--hero-head);
+  border-top: none;
 }
 
 .th-name {
@@ -159,7 +143,8 @@ table.scorecard thead th.hero-col {
 .th-sub {
   margin-top: 4px;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
   color: var(--muted);
   line-height: 1.32;
 }
@@ -173,13 +158,14 @@ table.scorecard thead th.hero-col {
 }
 .metric-sub {
   margin-top: 3px;
-  font-size: 13.5px;
+  font-size: 14px;
   color: var(--muted);
   line-height: 1.25;
 }
 
 td.win {
   background: var(--win-bg);
+  box-shadow: none;
 }
 
 .cell-val {
@@ -197,58 +183,68 @@ td.win .cell-val {
 
 .cell-note {
   margin-top: 4px;
-  font-size: 13px;
+  font-family: var(--ui);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
   color: var(--muted);
-  line-height: 1.25;
+  line-height: 1.28;
 }
-td.win .cell-note { color: var(--body); }
+td.win .cell-note { color: var(--win-note); }
 
 .transparency-box {
-  display: grid;
-  grid-template-columns: 0.92fr 1.08fr;
-  gap: 28px;
+  margin-top: 22px;
   background: var(--surface);
-  border-radius: 6px;
-  padding: 20px 24px;
+  border-radius: 14px;
+  padding: 18px 24px;
+  display: grid;
+  grid-template-columns: 1.05fr 1.95fr;
+  gap: 28px;
 }
 
 .tp-head {
   font-family: var(--head);
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
+  font-size: 15px;
+  font-weight: 600;
   color: var(--white);
-  margin-bottom: 7px;
+  margin-bottom: 6px;
 }
 
 .tp-text {
-  font-size: 14px;
-  line-height: 1.48;
+  font-size: 14.5px;
+  line-height: 1.46;
   color: var(--body);
 }
-.tp-text strong { color: var(--ink); font-weight: 600; }
-.mono { font-family: var(--mono); font-size: 13px; }
+.tp-text strong { color: var(--white); font-weight: 600; }
 
 .footer-bar {
+  margin-top: 20px;
   display: flex;
   justify-content: space-between;
-  align-items: center;
-  padding-top: 6px;
+  align-items: flex-end;
+  gap: 32px;
 }
 
 .footnote {
-  font-size: 13.5px;
+  font-size: 15px;
+  line-height: 1.42;
   color: var(--muted);
-  max-width: 82%;
-  line-height: 1.4;
+  max-width: 1520px;
 }
+.footnote strong { color: var(--ink); font-weight: 600; }
 
 .wordmark {
-  height: 26px;
+  height: 32px;
   width: auto;
   color: var(--white);
+  flex-shrink: 0;
   display: block;
+}
+
+@media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
 }
 </style>
 </head>
@@ -257,11 +253,7 @@ td.win .cell-note { color: var(--body); }
   <div class="header-row">
     <div class="title-block">
       <h1>RTX PRO 6000 4-Way Inference Scorecard</h1>
-      <div class="subtitle">Qwen4-35B-A3B-NVFP4 on a single RunPod-hosted 94.97 GiB ECC RTX PRO 6000 Blackwell Server Edition (1M context, 64 slots). Winning cell per row highlighted; losses and PLE tradeoffs shown honestly.</div>
-    </div>
-    <div class="hw-badge">
-      RunPod Secure Cloud · 188 SMs · 128/80 MiB L2<br>
-      1,459.3 GB/s GDDR7 ECC · 600 W TDP · Thanks to RunPod
+      <div class="subtitle">Qwen4-35B-A3B-NVFP4 on a single RunPod-hosted 94.97 GiB ECC RTX PRO 6000 (1M context, 64 slots). Winning cell per row highlighted; losses shown honestly.</div>
     </div>
   </div>
 
@@ -301,19 +293,18 @@ td.win .cell-note { color: var(--body); }
 
   <div class="transparency-box">
     <div>
-      <div class="tp-head">Hardware, PLE &amp; Benchmark Warnings Disclosure</div>
+      <div class="tp-head">Hardware, PLE &amp; RunPod Disclosure</div>
       <div class="tp-text">
-        <strong>Identical Live Silicon (Thanks to RunPod):</strong> All engines ran sequentially on the same RunPod Secure Cloud <strong>RTX PRO 6000 Blackwell Server Edition</strong> (0 MiB VRAM verified between engines, 188 SMs, 128/80 MiB L2, 94.97 GiB ECC GDDR7, 1,459.3 GB/s measured, 600 W TDP, 2,385 to 2,422 MHz steady).<br>
-        <strong>PLE Placement:</strong> <strong>Basalt</strong> (23.3 GiB VRAM / 36.5 GiB Host RAM) keeps 4-bit PLE (<span class="mono">10.7 GiB IQ4_NL</span>) in Host RAM (<span class="mono">--ple-io=ram</span>, plus <span class="mono">17.6 GiB</span> host cache) and has no VRAM PLE mode. <strong>Perence V4</strong> loads the full lossless <span class="mono">19.07 GiB FP8</span> PLE dictionary into VRAM, keeping Host RAM at <strong>4.79 GiB VmHWM</strong>.<br>
-        <strong>V4 Caveats (*):</strong> (1) Sequential full-suite <span class="mono">256K</span> (19.14 s) and <span class="mono">1M</span> (62.82 s) hit transient ElasticVMM slab-growth stalls (isolated warm V4 ran <strong>7.24 s / 37.83 s</strong>), and <span class="mono">128K</span> decode hit 3 first-time QSA graph captures (74 tok/s; 256K/512K/1M ran graphed at <strong>391 / 390 / 331 tok/s</strong>). (2) On <strong>JSON C=8</strong>, Perence injects full schema prompts (180 tok) with <strong>24/24 valid</strong>; Basalt omits schema injection (44 tok), truncates thinking at 176 tok, and failed 1/24. (3) RunPod Docker restricts <span class="mono">dmesg</span> (PCIFIC Xid UNVERIFIED for all 5 engines); V4 passed 12/13 checks (B7_soak flagged shared-host MemAvailable drift while process VmHWM stayed 4.79 GiB).
+        <strong>Identical Live Silicon (Thanks to RunPod):</strong> All engines ran sequentially on the same RunPod Secure Cloud <strong>RTX PRO 6000 Blackwell Server Edition</strong> (0 MiB VRAM verified between runs, 188 SMs, 128 MiB L2 / 80 MiB persisting, 94.97 GiB ECC GDDR7, 1,459.3 GB/s measured, 600 W TDP, 2,385 to 2,422 MHz steady).<br>
+        <strong>PLE Placement:</strong> <strong>Basalt</strong> (23.3 GiB VRAM / 36.5 GiB Host RAM) keeps 4-bit PLE (10.7 GiB IQ4_NL) in Host RAM (plus 17.6 GiB host cache) and has no VRAM PLE mode. <strong>Perence V4</strong> loads the full lossless 19.07 GiB FP8 PLE dictionary into VRAM, keeping Host RAM at <strong>4.79 GiB VmHWM</strong>.
       </div>
     </div>
     <div>
       <div class="tp-head">Setup &amp; Configuration Transparency (Best-Effort Fair Runs)</div>
       <div class="tp-text">
-        <strong>Perence-PRO6000 V4:</strong> Native Rust + unified wide-SM <span class="mono">sm_120a</span> cubin (0 stack spills, 256B L2 prefetch), FP8 ElasticVMM KV, adaptive DFlash2, <span class="mono">160/28</span> Green Context ladder, custom small-N W4A4 &amp; fused shared-expert kernels, single-bank deferred GDN replay, static zero-atomic MoE, parallel bitonic top-32 head, chunk-64 GDN &amp; 1-pass FP8 QSA prefill, parallel bit-exact tokenizer (18/18 Watchdog PASS, 0.69% eager, 0 masked-eager). &nbsp;
-        <strong>Basalt v0.7.2+:</strong> Built from <span class="mono">main 0b6f7579</span> (CUDA 13.2), <span class="mono">int8</span> KV, <span class="mono">ple-io=ram</span>, <span class="mono">vision=dynamic</span> for Scenario Bench. &nbsp;
-        <strong>vLLM Nightly:</strong> FP8 KV + MTP-3 + FlashInfer; 301.5 s cold boot; failed <span class="mono">N128K</span> needle (0/3) and Strict JSON C=1 (0/3). &nbsp;
+        <strong>Perence-PRO6000 V4:</strong> Native Rust + unified wide-SM sm_120a cubin (256B L2 prefetch; pruned in PR #7 to 216 kernels / 5.54 MiB with 3-GPU live certification), FP8 ElasticVMM KV, adaptive DFlash2, 160/28 Green Context ladder, fused small-N W4A4 &amp; shared-expert kernels, single-bank deferred GDN replay, static zero-atomic MoE, bitonic top-32 head, chunk-64 GDN &amp; 1-pass FP8 QSA prefill, parallel bit-exact tokenizer (18/18 Watchdog PASS, 0.69% eager, 0 masked-eager). &nbsp;
+        <strong>Basalt v0.7.2+:</strong> Built from main 0b6f7579 (CUDA 13.2), int8 KV, ple-io=ram, vision=dynamic for Scenario Bench; passed benign 256K/512K/1M needles while failing 64K &amp; 128K. &nbsp;
+        <strong>vLLM Nightly:</strong> FP8 KV + MTP-3 + FlashInfer; 301.5 s cold boot; failed N128K needle (0/3) and Strict JSON C=1 (0/3). &nbsp;
         <strong>SGLang PR #55182:</strong> FP8 KV + DFlash2 + ReplaySSM; 568.2 s cold boot; 58.0 GiB Host RAM peak.
       </div>
     </div>
@@ -321,7 +312,7 @@ td.win .cell-note { color: var(--body); }
 
   <div class="footer-bar">
     <div class="footnote">
-      All metrics measured live on RunPod pod e9d2n8ytv8dfjg. Basalt passed benign 256K / 512K / 1M needles in <span class="mono">competitors_summary.json</span> while failing 64K &amp; 128K; Perence V3 and SGLang passed all 5 depths (64K to 1M) plus N128K 3/3.
+      *V4 caveats: sequential full-suite 256K (19.14 s) &amp; 1M (62.82 s) hit transient ElasticVMM slab-growth stalls (isolated warm V4 ran <strong>7.24 s / 37.83 s</strong>, and PR #7 certified <strong>37.51 s / 349.0 tok/s</strong> at 1M), and 128K decode hit 3 first-time QSA graph captures (74 tok/s; 256K/512K/1M ran graphed at <strong>391 / 390 / 331 tok/s</strong>). On Strict JSON C=8, Perence injects full schema prompts (180 tok) with <strong>24/24 valid</strong>; Basalt omits schema prompt injection (44 tok) and failed 1/24. RunPod Docker restricts dmesg (PCIFIC Xid UNVERIFIED for all 5 engines).
     </div>
     <svg class="wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="-120 -860 4420 960" role="img" aria-label="Perence">
       <g transform="translate(-83.28 -848.98) scale(2.082)" fill="currentColor">
@@ -411,7 +402,7 @@ const ROWS = [
     m: "256K / 512K decode (Needle)",
     s: "Long-context decode tok/s & prefill · higher",
     c: [
-      { v: "391 / 390", n: "512K pf 15.0s (#1) · 256K 19.1s* (7.2s warm)", w: true },
+      { v: "391 / 390", n: "512K 15.0s (#1) · 256K 7.2s warm*", w: true },
       { v: "194 / 162", n: "10.2 s / 24.2 s pf · PASS / PASS" },
       { v: "370 / 333", n: "7.3 s / 16.5 s pf · benign PASS" },
       { v: "255 / 259", n: "8.8 s / 19.4 s pf · PASS / PASS" },

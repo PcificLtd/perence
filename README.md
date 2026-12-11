@@ -13,6 +13,13 @@
 </p>
 
 <p align="center">
+  <a href="https://business.pcific.ai/perence"><strong>Perence Page</strong></a> &middot;
+  <a href="https://business.pcific.ai/blogs/perence"><strong>V1 to V24 Engineering Blog</strong></a> &middot;
+  <a href="https://business.pcific.ai/blogs/nvidia-inception"><strong>PCIFIC Joins NVIDIA Inception</strong></a> &middot;
+  <a href="https://business.pcific.ai/"><strong>PCIFIC Business</strong></a>
+</p>
+
+<p align="center">
   <img src="assets/perence-ui-live.gif" alt="PerenceUI live RTX 5090 silicon telemetry showing 170 SMs transitioning between blue Decode and orange Prefill alongside tok/s, GDDR7 memory flow, and 60 MiB L2 persistence" width="100%">
   <br>
   <sub>Live <code>PerenceUI</code> silicon telemetry on an RTX 5090 (<code>0 MiB</code> VRAM overhead): 170-SM grid switching in real time between Decode (blue) and Prefill (orange), GDDR7 bus flow, <code>60.0 MiB</code> L2 Persist Arena, and live token throughput.</sub>
@@ -238,6 +245,7 @@ Wrap any benchmark with `./target/release/perence-hub bench --name <run> -- <com
 
 ## Deep docs and experiments
 
+- **Public pages and announcements:** [Perence overview](https://business.pcific.ai/perence) · [V1 to V24 engineering blog](https://business.pcific.ai/blogs/perence) · [PCIFIC joins NVIDIA Inception](https://business.pcific.ai/blogs/nvidia-inception) · [PCIFIC Business](https://business.pcific.ai/)
 - **RTX PRO 6000 Architectural Report (8 pages):** [Dark PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) · [4-Way Scorecard Dark PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf)
 - [Architecture](docs/ARCHITECTURE.md): crate layout, Blackwell kernel pipeline, memory budgets, continuous batching + `DFlash2` rollback, and ZDR prefix caching.
 - [Building and running](docs/BUILDING.md): CUDA cubin builds, hardware profiles, KV/prefill defaults, `perence-5090` Green Contexts, and HTTP endpoints.

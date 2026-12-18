@@ -1272,12 +1272,6 @@ pro6000_gemm_w4a16_reg_bn_sm120a(
     for (int m = 0; m < BN; ++m) acc[m] = 0.0f;
 
     const int k_u4_tot = k_dim >> 3;
-    uint4x2_sm120 raw_cur{};
-    uint32_t sc_cur = 0u;
-    if (valid && k_u4_tot > 0 && lane_r < (min(K_TILE_U4, k_u4_tot) >> 3)) {
-        raw_cur = ld_cs_u8_v8(w_row + (lane_r << 1));
-        sc_cur = ld_cs_u32(s_row + lane_r);
-    }
     for (int kt_u4 = 0; kt_u4 < k_u4_tot; kt_u4 += K_TILE_U4) {
         const int tile_u4 = min(K_TILE_U4, k_u4_tot - kt_u4);
         #pragma unroll
@@ -1286,29 +1280,25 @@ pro6000_gemm_w4a16_reg_bn_sm120a(
             for (int u = tid; u < tile_u4; u += 128) s_x[m][smem_pad_u4(u)] = xm[u];
         }
         __syncthreads();
-        const int kt_next = kt_u4 + K_TILE_U4;
-        uint4x2_sm120 raw_next{};
-        uint32_t sc_next = 0u;
-        if (valid && kt_next < k_u4_tot && lane_r < (min(K_TILE_U4, k_u4_tot - kt_next) >> 3)) {
-            const int v8_next = (kt_next >> 3) + lane_r;
-            raw_next = ld_cs_u8_v8(w_row + (v8_next << 1));
-            sc_next = ld_cs_u32(s_row + v8_next);
+        if (valid) {
+            const int v8_base = kt_u4 >> 3;
+            const int v8_cnt = tile_u4 >> 3;
+            for (int c2 = lane_r; c2 < v8_cnt; c2 += LANES_PER_ROW) {
+                const uint4x2_sm120 raw = ld_cs_u8_v8(w_row + ((v8_base + c2) << 1));
+                const uint32_t sc = ld_cs_u32(s_row + v8_base + c2);
+                const float2 sc_lo = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc & 0xFFFFu)));
+                const float2 sc_hi = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc >> 16)));
+                const uint8_t* b_lo = reinterpret_cast<const uint8_t*>(&raw.lo);
+                const uint8_t* b_hi = reinterpret_cast<const uint8_t*>(&raw.hi);
+                const int xb0 = c2 << 3;
+                const int xb1 = xb0 + 4;
+                dot16_direct_bn<BN>(b_lo,     sc_lo.x, s_x, xb0,     acc);
+                dot16_direct_bn<BN>(b_lo + 8, sc_lo.y, s_x, xb0 + 2, acc);
+                dot16_direct_bn<BN>(b_hi,     sc_hi.x, s_x, xb1,     acc);
+                dot16_direct_bn<BN>(b_hi + 8, sc_hi.y, s_x, xb1 + 2, acc);
+            }
         }
-        if (valid && lane_r < (tile_u4 >> 3)) {
-            const float2 sc_lo = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc_cur & 0xFFFFu)));
-            const float2 sc_hi = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc_cur >> 16)));
-            const uint8_t* b_lo = reinterpret_cast<const uint8_t*>(&raw_cur.lo);
-            const uint8_t* b_hi = reinterpret_cast<const uint8_t*>(&raw_cur.hi);
-            const int xb0 = lane_r << 3;
-            const int xb1 = xb0 + 4;
-            dot16_direct_bn<BN>(b_lo,     sc_lo.x, s_x, xb0,     acc);
-            dot16_direct_bn<BN>(b_lo + 8, sc_lo.y, s_x, xb0 + 2, acc);
-            dot16_direct_bn<BN>(b_hi,     sc_hi.x, s_x, xb1,     acc);
-            dot16_direct_bn<BN>(b_hi + 8, sc_hi.y, s_x, xb1 + 2, acc);
-        }
-        raw_cur = raw_next;
-        sc_cur = sc_next;
-        if (kt_next < k_u4_tot) __syncthreads();
+        if (kt_u4 + K_TILE_U4 < k_u4_tot) __syncthreads();
     }
     if (valid) {
         #pragma unroll
@@ -2468,9 +2458,6 @@ __device__ __forceinline__ void moe_w2_reg_bn_body(
     #pragma unroll
     for (int m = 0; m < BN; ++m) acc[m] = 0.0f;
 
-    uint4x2_sm120 rc_cur = ld_cs_u8_v8(wr + (lane16 << 1));
-    uint32_t sc_cur = ld_cs_u32(srow + lane16);
-    #pragma unroll
     for (int kt = 0; kt < 512; kt += 128) {
         #pragma unroll
         for (int m = 0; m < BN; ++m) {
@@ -2478,25 +2465,19 @@ __device__ __forceinline__ void moe_w2_reg_bn_body(
                 mid_fp16_pairs + (size_t)s_pairs[m] * 4096)[kt + tid];
         }
         __syncthreads();
-        uint4x2_sm120 rc_next{};
-        uint32_t sc_next = 0u;
-        if (kt + 128 < 512) {
-            const int v8_next = ((kt + 128) >> 3) + lane16;
-            rc_next = ld_cs_u8_v8(wr + (v8_next << 1));
-            sc_next = ld_cs_u32(srow + v8_next);
-        }
-        const float2 sc_lo = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc_cur & 0xFFFFu)));
-        const float2 sc_hi = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc_cur >> 16)));
-        const uint8_t* bl = reinterpret_cast<const uint8_t*>(&rc_cur.lo);
-        const uint8_t* bh = reinterpret_cast<const uint8_t*>(&rc_cur.hi);
+        const int v8_base = kt >> 3;
+        const uint4x2_sm120 rc = ld_cs_u8_v8(wr + ((v8_base + lane16) << 1));
+        const uint32_t sc = ld_cs_u32(srow + v8_base + lane16);
+        const float2 sc_lo = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc & 0xFFFFu)));
+        const float2 sc_hi = __half22float2(unpack_fp8x2_h2(static_cast<uint16_t>(sc >> 16)));
+        const uint8_t* bl = reinterpret_cast<const uint8_t*>(&rc.lo);
+        const uint8_t* bh = reinterpret_cast<const uint8_t*>(&rc.hi);
         const int xb0 = lane16 << 3;
         const int xb1 = xb0 + 4;
         dot16_direct_bn<BN>(bl,     sc_lo.x, s_x, xb0,     acc);
         dot16_direct_bn<BN>(bl + 8, sc_lo.y, s_x, xb0 + 2, acc);
         dot16_direct_bn<BN>(bh,     sc_hi.x, s_x, xb1,     acc);
         dot16_direct_bn<BN>(bh + 8, sc_hi.y, s_x, xb1 + 2, acc);
-        rc_cur = rc_next;
-        sc_cur = sc_next;
         if (kt + 128 < 512) __syncthreads();
     }
     #pragma unroll
@@ -6736,30 +6717,21 @@ pro6000_draft_lmhead_nvfp4_logits_sm120a(
         const uint4* wn_row = reinterpret_cast<const uint4*>(w_nv_u8 + (size_t)v * 1536);
         const uint32_t* sn_row = reinterpret_cast<const uint32_t*>(w_nv_sc + (size_t)v * 192);
         float acc = 0.0f;
-        uint4x2_sm120 raw_cur = ld_cs_u8_v8(wn_row + (lane16 << 1));
-        uint32_t sc_cur = ld_cs_u32(sn_row + lane16);
         #pragma unroll
         for (int iter = 0; iter < 3; ++iter) {
             const int c2 = lane16 + iter * 16;
-            uint4x2_sm120 raw_next{};
-            uint32_t sc_next = 0u;
-            if (iter < 2) {
-                const int nc2 = c2 + 16;
-                raw_next = ld_cs_u8_v8(wn_row + (nc2 << 1));
-                sc_next = ld_cs_u32(sn_row + nc2);
-            }
+            const uint4x2_sm120 raw = ld_cs_u8_v8(wn_row + (c2 << 1));
+            const uint32_t sc = ld_cs_u32(sn_row + c2);
             const int xb0 = c2 << 3;
             const int xb1 = xb0 + 4;
             acc += dot32_nvfp4_smem_h2(
-                raw_cur.lo, static_cast<uint16_t>(sc_cur & 0xFFFFu),
+                raw.lo, static_cast<uint16_t>(sc & 0xFFFFu),
                 s_x[smem_pad_u4(xb0)], s_x[smem_pad_u4(xb0 + 1)],
                 s_x[smem_pad_u4(xb0 + 2)], s_x[smem_pad_u4(xb0 + 3)]);
             acc += dot32_nvfp4_smem_h2(
-                raw_cur.hi, static_cast<uint16_t>(sc_cur >> 16),
+                raw.hi, static_cast<uint16_t>(sc >> 16),
                 s_x[smem_pad_u4(xb1)], s_x[smem_pad_u4(xb1 + 1)],
                 s_x[smem_pad_u4(xb1 + 2)], s_x[smem_pad_u4(xb1 + 3)]);
-            raw_cur = raw_next;
-            sc_cur = sc_next;
         }
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor_sync(half_mask, acc, off);

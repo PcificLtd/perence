@@ -805,11 +805,15 @@ __global__ void pro6000_wide_read_chunk_kernel(
             reinterpret_cast<uint4*>(out_fp16_m + (size_t)t * kDim)[u] = ho;
         }
         if (out_bf16_m != nullptr) {
+            const __nv_bfloat162 b0p = __floats2bfloat162_rn(y0, y1);
+            const __nv_bfloat162 b1p = __floats2bfloat162_rn(y2, y3);
+            const __nv_bfloat162 b2p = __floats2bfloat162_rn(y4, y5);
+            const __nv_bfloat162 b3p = __floats2bfloat162_rn(y6, y7);
             uint4 bo;
-            bo.x = pack_bf16x2_sm120a(y0, y1);
-            bo.y = pack_bf16x2_sm120a(y2, y3);
-            bo.z = pack_bf16x2_sm120a(y4, y5);
-            bo.w = pack_bf16x2_sm120a(y6, y7);
+            bo.x = *reinterpret_cast<const uint32_t*>(&b0p);
+            bo.y = *reinterpret_cast<const uint32_t*>(&b1p);
+            bo.z = *reinterpret_cast<const uint32_t*>(&b2p);
+            bo.w = *reinterpret_cast<const uint32_t*>(&b3p);
             reinterpret_cast<uint4*>(out_bf16_m + (size_t)t * kDim)[u] = bo;
         }
         if (out_l2_norms_m != nullptr) {

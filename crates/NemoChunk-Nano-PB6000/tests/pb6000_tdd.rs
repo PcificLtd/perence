@@ -791,6 +791,23 @@ fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
         assert!(live_cu.contains(sym), "missing CUDA symbol {sym}");
     }
     assert!(!live_cu.contains("snapshot_gpu_sync"));
+    assert!(!live_cu.contains("mtp_tail_kv_host"));
+    assert!(!live_cu.contains("mtp_tail_ik_host"));
+    assert!(!live_cu.contains("pro6000_moe_grouped_w1_tile8_sm120a"));
+    assert!(!live_cu.contains("pro6000_moe_grouped_w2_tile8_sm120a"));
+    assert!(!live_cu.contains("int pro6000_engine_snapshot_prefix("));
+
+    for sym in [
+        "pro6000_gemm_w4a4_128x128_nvfp4_tc_sm120a",
+        "pro6000_moe_grouped_w1_db64_sm120a",
+        "pro6000_moe_grouped_w2_db64_sm120a",
+        "pro6000_gdp_wy_prep_bf16_kernel",
+        "pro6000_gdp_wy_scan_bf16_v16_kernel",
+        "d_pf_wy_chunks",
+        "d_pf_wy_gend",
+    ] {
+        assert!(live_cu.contains(sym), "missing max-perf CUDA symbol {sym}");
+    }
 
     assert!(ffi_rs.contains("GreenCtxSchedulerBank"));
     assert!(ffi_rs.contains("set_green_profile"));

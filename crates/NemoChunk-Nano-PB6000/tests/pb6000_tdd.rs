@@ -1172,3 +1172,73 @@ fn tdd_boot_ring_64thr_4buf_overlapped_malloc_invariants() {
         "boot ring reclaim must guard SLOT_DMA so SLOT_READY is never clobbered"
     );
 }
+
+#[test]
+fn tdd_blackwell_batch_a_fp8x2_ldmatrix_redux_wideread_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. Hardware paired FP8 conversion replaces scalar clamps.
+    assert!(
+        live_cu.contains("__nv_cvt_float2_to_fp8x2("),
+        "pack_fp8x2_f32 must use hardware cvt.rn.satfinite.e4m3x2.f32"
+    );
+    assert!(
+        live_cu.contains("const uint16_t lo = pack_fp8x2_f32(v0, v1);")
+            && live_cu.contains("const uint16_t hi = pack_fp8x2_f32(v2, v3);"),
+        "pack_fp8x4_f32 must delegate to paired hardware FP8 conversion"
+    );
+    assert!(
+        live_cu.contains("pack_fp8x2_f32(p0 * i0, p1 * i1)"),
+        "dsa_mqa_flash_prefill_fp8 should pack p0/p1 via paired hardware FP8 conversion"
+    );
+
+    // 2. Native ldmatrix / ldmatrix.trans helpers wired into top 6 prefill TC kernels.
+    assert!(
+        live_cu.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"),
+        "missing ldmatrix.m8n8.x4 helper"
+    );
+    assert!(
+        live_cu.contains("ldmatrix.sync.aligned.m8n8.x2.shared.b16"),
+        "missing ldmatrix.m8n8.x2 helper"
+    );
+    assert!(
+        live_cu.contains("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16"),
+        "missing ldmatrix.m8n8.x2.trans helper"
+    );
+    assert!(
+        live_cu.matches("ldmatrix_m8n8_x4(").count() >= 10,
+        "expected ldmatrix_m8n8_x4 wired across wy_prep, wy_scan, dsa_idx, dsa_mqa, and moe_db64"
+    );
+    assert!(
+        live_cu.matches("ldmatrix_m8n8_x2_trans(").count() >= 3,
+        "expected ldmatrix_m8n8_x2_trans wired for s_v and s_k transposes in wy_prep"
+    );
+
+    // 3. Hardware redux.sync helper + parallel moe_group_gpu scan (no serial 512 loop).
+    assert!(
+        live_cu.contains("redux.sync.add.u32"),
+        "missing redux.sync.add.u32 helper"
+    );
+    let grp_start = live_cu.find("pro6000_moe_group_gpu_kernel(").unwrap();
+    let grp_slice = &live_cu[grp_start..grp_start + 2200];
+    assert!(
+        !grp_slice.contains("for (int e = 0; e < 512; ++e)"),
+        "moe_group_gpu_kernel must replace the serial 512-expert thread-0 loop with a parallel scan"
+    );
+    assert!(
+        grp_slice.contains("__ballot_sync(") && grp_slice.contains("__popc("),
+        "moe_group_gpu_kernel should use warp ballot + popc prefix scan"
+    );
+
+    // 4. wide_read_chunk_kernel vectorized with uint4 loads.
+    let wr_start = live_cu.find("pro6000_wide_read_chunk_kernel(").unwrap();
+    let wr_slice = &live_cu[wr_start..wr_start + 2600];
+    assert!(
+        wr_slice.contains("reinterpret_cast<const uint4*>"),
+        "wide_read_chunk_kernel should vectorize stream reads with uint4"
+    );
+}

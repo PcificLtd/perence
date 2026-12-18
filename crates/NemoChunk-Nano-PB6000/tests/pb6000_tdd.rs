@@ -1242,3 +1242,50 @@ fn tdd_blackwell_batch_a_fp8x2_ldmatrix_redux_wideread_invariants() {
         "wide_read_chunk_kernel should vectorize stream reads with uint4"
     );
 }
+
+#[test]
+fn tdd_blackwell_batch_b_tma_mbarrier_and_cluster_multicast_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. Hardware TMA mbarrier fence + cluster multicast PTX helpers.
+    assert!(
+        live_cu.contains("fence.proxy.async.shared::cta;"),
+        "mbar_fence_init must emit fence.proxy.async.shared::cta before TMA uses mbarrier"
+    );
+    assert!(
+        live_cu.contains("multicast::cluster"),
+        "missing cp.async.bulk TMA multicast::cluster helper"
+    );
+    assert!(
+        live_cu.contains("barrier.cluster.arrive.aligned;"),
+        "missing cluster_sync PTX barrier"
+    );
+
+    // 2. TMA bulk 1D wired into wy_scan, dsa_indexer, and dsa_mqa (no longer dead helper).
+    assert!(
+        live_cu.matches("tma_load_bulk_1d(").count() >= 7,
+        "expected tma_load_bulk_1d called across wy_scan, dsa_indexer, and dsa_mqa"
+    );
+    assert!(
+        live_cu.matches("mbar_wait_parity(").count() >= 5,
+        "expected mbar_wait_parity waiting on TMA completions across wy_scan, dsa_indexer, and dsa_mqa"
+    );
+
+    // 3. Thread Block Cluster kernels for wy_scan (CLUSTER_N=2 and CLUSTER_N=4) + runtime selector.
+    assert!(
+        live_cu.contains("__cluster_dims__(2, 1, 1)"),
+        "missing 2-CTA cluster wy_scan kernel"
+    );
+    assert!(
+        live_cu.contains("__cluster_dims__(4, 1, 1)"),
+        "missing 4-CTA cluster wy_scan kernel"
+    );
+    assert!(
+        live_cu.contains("PRO6000_WY_MODE"),
+        "missing PRO6000_WY_MODE selector for A/B benchmarking TMA vs Cluster2 vs Cluster4"
+    );
+}

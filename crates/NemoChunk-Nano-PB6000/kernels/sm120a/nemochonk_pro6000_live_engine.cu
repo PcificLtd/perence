@@ -9336,18 +9336,18 @@ void* pro6000_engine_create(
                     }
                     cudaEventRecord(ev[s], eng->stream);
                     ev_rec[s] = true;
-                    // Reclaim the oldest in-flight slot once DMA finishes (or when next wrap needs it).
+                    // Reclaim the oldest in-flight slot only if it is still owned by DMA (never clobber SLOT_READY).
                     if (ci + 1 >= (uint64_t)stage_slots) {
                         const int old_s = (int)((ci + 1) % (uint64_t)stage_slots);
                         if (ev_rec[old_s]) {
                             cudaEventSynchronize(ev[old_s]);
                             ev_rec[old_s] = false;
+                            {
+                                std::lock_guard<std::mutex> lk(ring.m);
+                                if (ring.state[old_s] == SLOT_DMA) ring.state[old_s] = SLOT_EMPTY;
+                            }
+                            ring.cv_ring.notify_all();
                         }
-                        {
-                            std::lock_guard<std::mutex> lk(ring.m);
-                            ring.state[old_s] = SLOT_EMPTY;
-                        }
-                        ring.cv_ring.notify_all();
                     }
                     // Also non-blockingly reclaim any earlier finished slot so readers never stall.
                     for (int k = 0; k < stage_slots; ++k) {

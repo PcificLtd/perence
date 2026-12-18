@@ -1167,4 +1167,8 @@ fn tdd_boot_ring_64thr_4buf_overlapped_malloc_invariants() {
         live_cu.contains("std::thread alloc_thread"),
         "cudaMalloc should overlap concurrently with initial boot reads"
     );
+    assert!(
+        live_cu.contains("if (ring.state[old_s] == SLOT_DMA) ring.state[old_s] = SLOT_EMPTY;"),
+        "boot ring reclaim must guard SLOT_DMA so SLOT_READY is never clobbered"
+    );
 }

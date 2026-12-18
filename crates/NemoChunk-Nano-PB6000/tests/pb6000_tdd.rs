@@ -989,3 +989,51 @@ fn tdd_phase1_prefill_kernel_invariants() {
         "gdp_prep_batched should use uint2 BF16 loads and float4 FP32 stores"
     );
 }
+
+#[test]
+fn tdd_phase2_decode_kernel_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. argmax_f32_stage1 always runs (no temp > 1e-5f early exit) so sample_exact skips scalar scan.
+    let am_start = live_cu.find("pro6000_argmax_f32_stage1_kernel(").unwrap();
+    let am_end = live_cu[am_start..]
+        .find("pro6000_sample_exact_fp32_parallel_kernel")
+        .unwrap();
+    let am_slice = &live_cu[am_start..am_start + am_end];
+    assert!(
+        !am_slice.contains("if (temp > 1e-5f)"),
+        "argmax_f32_stage1 should run for all temperatures"
+    );
+
+    // 2. sample_exact reuses argmax_p_val/idx for all temperatures and vectorizes T=1.0 top_p=1.0 sum-exp with float4.
+    let sp_start = live_cu
+        .find("pro6000_sample_exact_fp32_parallel_kernel(")
+        .unwrap();
+    let sp_slice = &live_cu[sp_start..sp_start + 5600];
+    assert!(
+        sp_slice.contains("const float4* fl4 = reinterpret_cast<const float4*>(fl);"),
+        "sample_exact tp >= 0.9999f sum-exp loop should use float4 vectorized loads"
+    );
+    assert!(
+        sp_slice.contains("if (argmax_p_val != nullptr && argmax_p_idx != nullptr)"),
+        "sample_exact should reduce parallel stage1 argmax for all temperatures"
+    );
+
+    // 3. refresh_mtp_kv_locked uses mtp_refresh_graphs[5] (destroyed on engine destroy).
+    assert!(
+        live_cu.contains("cudaGraphExec_t mtp_refresh_graphs[5]"),
+        "missing mtp_refresh_graphs[5] field"
+    );
+    assert!(
+        live_cu.contains("cudaGraphExecDestroy(eng->mtp_refresh_graphs[d])"),
+        "mtp_refresh_graphs must be destroyed in pro6000_engine_destroy"
+    );
+    assert!(
+        live_cu.contains("h_mtp_ref_pinned"),
+        "missing pinned host staging struct for mtp_refresh_graphs"
+    );
+}

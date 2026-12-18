@@ -5689,14 +5689,11 @@ __global__ void pro6000_argmax_f32_stage1_kernel(
     int32_t* __restrict__ p_idx_b) {
     pdl_wait_prior();
     const int b = blockIdx.y;
-    const float temp = (c1_args != nullptr) ? c1_args->raw_temp
-                     : ((batch_args != nullptr) ? batch_args->temps[b] : direct_temps[b]);
+    (void)c1_args;
+    (void)batch_args;
+    (void)direct_temps;
     (void)direct_top_ps;
     (void)is_draft_sample;
-    if (temp > 1e-5f) {
-        pdl_launch_dependents();
-        return;
-    }
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -5796,7 +5793,7 @@ __global__ void pro6000_sample_exact_fp32_parallel_kernel(
         if (out_tok_mirror_b != nullptr) out_tok_mirror_b[b] = tok;
     };
 
-    if (temp <= 1e-5f && argmax_p_val != nullptr && argmax_p_idx != nullptr) {
+    if (argmax_p_val != nullptr && argmax_p_idx != nullptr) {
         if (warp == 0) {
             float mv = -3.402823466e+38f;
             int32_t mi = 0;
@@ -5815,55 +5812,55 @@ __global__ void pro6000_sample_exact_fp32_parallel_kernel(
                 if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
             }
             if (lane == 0) {
-                if (is_draft_sample && mtp_draft_meta_b != nullptr) {
-                    mtp_draft_meta_b[b] = make_float4(mv, 0.0f, mv, 1.0f);
+                s_max_l = mv;
+                s_argmax = mi;
+                s_n = 0;
+                s_reject_id = -1;
+                s_need_res = 0;
+            }
+        }
+        __syncthreads();
+    } else {
+        float mv = -3.402823466e+38f;
+        int32_t mi = 0;
+        for (int i = tid; i < kVocab; i += 256) {
+            const float v = fl[i];
+            if (isfinite(v) && (v > mv || (v == mv && i < mi))) {
+                mv = v;
+                mi = i;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, mv, off);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, mi, off);
+            if (ov > mv || (ov == mv && oi < mi)) {
+                mv = ov;
+                mi = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wmax[warp] = mv;
+            s_wid[warp] = mi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = s_wmax[0];
+            int32_t bi = s_wid[0];
+            for (int w = 1; w < 8; ++w) {
+                if (s_wmax[w] > bv || (s_wmax[w] == bv && s_wid[w] < bi)) {
+                    bv = s_wmax[w];
+                    bi = s_wid[w];
                 }
-                write_out((uint32_t)mi);
             }
+            s_max_l = bv;
+            s_argmax = bi;
+            s_n = 0;
+            s_reject_id = -1;
+            s_need_res = 0;
         }
-        pdl_launch_dependents();
-        return;
+        __syncthreads();
     }
-
-    float mv = -3.402823466e+38f;
-    int32_t mi = 0;
-    for (int i = tid; i < kVocab; i += 256) {
-        const float v = fl[i];
-        if (isfinite(v) && (v > mv || (v == mv && i < mi))) {
-            mv = v;
-            mi = i;
-        }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, mv, off);
-        const int32_t oi = __shfl_xor_sync(0xffffffffu, mi, off);
-        if (ov > mv || (ov == mv && oi < mi)) {
-            mv = ov;
-            mi = oi;
-        }
-    }
-    if (lane == 0) {
-        s_wmax[warp] = mv;
-        s_wid[warp] = mi;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float bv = s_wmax[0];
-        int32_t bi = s_wid[0];
-        for (int w = 1; w < 8; ++w) {
-            if (s_wmax[w] > bv || (s_wmax[w] == bv && s_wid[w] < bi)) {
-                bv = s_wmax[w];
-                bi = s_wid[w];
-            }
-        }
-        s_max_l = bv;
-        s_argmax = bi;
-        s_n = 0;
-        s_reject_id = -1;
-        s_need_res = 0;
-    }
-    __syncthreads();
 
     const float tp = fminf(fmaxf(top_p, 1e-4f), 1.0f);
     if (temp <= 1e-5f || !isfinite(s_max_l)) {
@@ -5882,14 +5879,20 @@ __global__ void pro6000_sample_exact_fp32_parallel_kernel(
     const float cut = (min_p > 0.0f) ? (max_l + logf(min_p) * temp) : -3.402823466e+38f;
 
     if (tp >= 0.9999f) {
+        const float4* fl4 = reinterpret_cast<const float4*>(fl);
         float my_sum = 0.0f;
-        for (int i = tid; i < kVocab; i += 256) {
-            const float v = fl[i];
-            if (isfinite(v) && v >= cut) {
-                my_sum += __expf((v - max_l) * inv_t);
-            }
+        for (int j = tid; j < (kVocab >> 2); j += 256) {
+            const float4 v = fl4[j];
+            if (isfinite(v.x) && v.x >= cut) my_sum += __expf((v.x - max_l) * inv_t);
+            if (isfinite(v.y) && v.y >= cut) my_sum += __expf((v.y - max_l) * inv_t);
+            if (isfinite(v.z) && v.z >= cut) my_sum += __expf((v.z - max_l) * inv_t);
+            if (isfinite(v.w) && v.w >= cut) my_sum += __expf((v.w - max_l) * inv_t);
         }
-        s_tsum[tid] = my_sum;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            my_sum += __shfl_xor_sync(0xffffffffu, my_sum, off);
+        }
+        if (lane == 0) s_tsum[warp] = my_sum;
         __syncthreads();
 
         const bool use_stoch_draft = use_mtp_rej && (mtp_draft_logits_b != nullptr) && (mtp_draft_meta_b != nullptr)
@@ -5898,7 +5901,8 @@ __global__ void pro6000_sample_exact_fp32_parallel_kernel(
 
         if (tid == 0) {
             float tot = 0.0f;
-            for (int t = 0; t < 256; ++t) tot += s_tsum[t];
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_tsum[w];
             if (is_draft_sample && mtp_draft_meta_b != nullptr) {
                 mtp_draft_meta_b[b] = make_float4(
                     max_l, (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f, -3.402823466e+38f, 0.0f);
@@ -6809,6 +6813,13 @@ struct Pro6000LiveEngine {
     uint32_t* h_pf_out_tok_pinned = nullptr;
     int h_page_ids_cap = 0;
 
+    struct MtpRefreshPinned {
+        uint32_t toks[kMaxMtpVerify];
+        int32_t* pt_ptr;
+        int32_t pos;
+    };
+    MtpRefreshPinned* h_mtp_ref_pinned = nullptr;
+    cudaGraphExec_t mtp_refresh_graphs[5] = {};
     cudaGraphExec_t c1_dense_graph = nullptr;
     cudaGraphExec_t c1_sparse_graph = nullptr;
     cudaGraphExec_t mtp_round_graphs[5][2] = {};
@@ -7873,6 +7884,24 @@ struct Pro6000LiveEngine {
         return decode_c1_graph_on(slot_idx, last_tok, temperature, top_p, min_p, seed, out_next_tok, stream);
     }
 
+    void emit_mtp_refresh_kernels(const __nv_bfloat16* d_target_h_m, int n_tok, cudaStream_t s) {
+        launch_pdl(s, dim3(n_tok, 1, 1), dim3(256, 1, 1),
+            pro6000_mtp_fuse_eh_batched_kernel,
+            tok_embeddings, d_pf_mtp_toks, d_target_h_m, mtp.norm_e, mtp.norm_h, d_pf_mtp_eh);
+        launch_w4a16_gemm_on(s, mtp.linear_u8, mtp.linear_sc, mtp.linear_ts,
+            d_pf_mtp_eh, d_pf_mtp_res, nullptr, n_tok, kDim, 6144, 0, mtp.linear_sc_swz, 0);
+        launch_pdl(s, dim3(n_tok, 1, 1), dim3(256, 1, 1),
+            pro6000_rmsnorm_bf16_dual_batched_kernel,
+            d_pf_mtp_res, mtp.attn_norm, d_pf_x_fp16, d_pf_x_bf16);
+        launch_w4a16_gemm_on(s, mtp.dsa_wqkv_u8, mtp.dsa_wqkv_sc, mtp.dsa_wqkv_ts,
+            d_pf_x_fp16, d_pf_qkv, nullptr, n_tok, 4608, kDim, 0, mtp.dsa_wqkv_sc_swz, 0);
+        launch_bf16_gemm_on(s, mtp.dsa_idx_wk_wproj, d_pf_x_bf16, d_pf_db, n_tok, 132, kDim);
+        launch_pdl(s, dim3(n_tok, 1, 1), dim3(256, 1, 1),
+            pro6000_dsa_write_kv_and_idxk_kernel,
+            d_pf_qkv, d_pf_db, mtp.dsa_idx_k_nw, mtp.dsa_idx_k_nb,
+            d_pf_pt_arr, d_pf_pos_arr, d_mtp_kv_pool, d_mtp_ik_pool, (float*)nullptr, 0, 1);
+    }
+
     int refresh_mtp_kv_on(
         int slot_idx,
         const uint32_t* next_tokens,
@@ -7889,25 +7918,44 @@ struct Pro6000LiveEngine {
             std::lock_guard<std::mutex> mlk(meta_mu);
             mpt = slots[slot_idx].d_mtp_page_table;
         }
-        cudaMemcpyAsync(d_pf_mtp_toks, next_tokens, (size_t)n_tok * sizeof(uint32_t), cudaMemcpyHostToDevice, s);
-        launch_pdl(s, dim3(n_tok, 1, 1), dim3(256, 1, 1),
-            pro6000_mtp_fuse_eh_batched_kernel,
-            tok_embeddings, d_pf_mtp_toks, d_target_h_m, mtp.norm_e, mtp.norm_h, d_pf_mtp_eh);
-        launch_w4a16_gemm_on(s, mtp.linear_u8, mtp.linear_sc, mtp.linear_ts,
-            d_pf_mtp_eh, d_pf_mtp_res, nullptr, n_tok, kDim, 6144, 0, mtp.linear_sc_swz, 0);
-        launch_pdl(s, dim3(n_tok, 1, 1), dim3(256, 1, 1),
-            pro6000_rmsnorm_bf16_dual_batched_kernel,
-            d_pf_mtp_res, mtp.attn_norm, d_pf_x_fp16, d_pf_x_bf16);
-        launch_w4a16_gemm_on(s, mtp.dsa_wqkv_u8, mtp.dsa_wqkv_sc, mtp.dsa_wqkv_ts,
-            d_pf_x_fp16, d_pf_qkv, nullptr, n_tok, 4608, kDim, 0, mtp.dsa_wqkv_sc_swz, 0);
-        launch_bf16_gemm_on(s, mtp.dsa_idx_wk_wproj, d_pf_x_bf16, d_pf_db, n_tok, 132, kDim);
-
-        cudaMemcpyAsync(d_pf_pt_arr, &mpt, sizeof(int32_t*), cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(d_pf_pos_arr, &start_mtp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, s);
-        launch_pdl(s, dim3(n_tok, 1, 1), dim3(256, 1, 1),
-            pro6000_dsa_write_kv_and_idxk_kernel,
-            d_pf_qkv, d_pf_db, mtp.dsa_idx_k_nw, mtp.dsa_idx_k_nb,
-            d_pf_pt_arr, d_pf_pos_arr, d_mtp_kv_pool, d_mtp_ik_pool, (float*)nullptr, 0, 1);
+        const bool can_graph = (s == stream && d_target_h_m == d_pf_x_bf16 && n_tok >= 1 && n_tok <= 5 && h_mtp_ref_pinned != nullptr);
+        if (can_graph) {
+            std::memcpy(h_mtp_ref_pinned->toks, next_tokens, (size_t)n_tok * sizeof(uint32_t));
+            h_mtp_ref_pinned->pt_ptr = mpt;
+            h_mtp_ref_pinned->pos = start_mtp_pos;
+            cudaMemcpyAsync(d_pf_mtp_toks, h_mtp_ref_pinned->toks, (size_t)n_tok * sizeof(uint32_t), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(d_pf_pt_arr, &h_mtp_ref_pinned->pt_ptr, sizeof(int32_t*), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(d_pf_pos_arr, &h_mtp_ref_pinned->pos, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+            const int gi = n_tok - 1;
+            if (mtp_refresh_graphs[gi] == nullptr) {
+                cudaGraph_t gr = nullptr;
+                if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
+                    emit_mtp_refresh_kernels(d_target_h_m, n_tok, s);
+                    if (cudaStreamEndCapture(s, &gr) == cudaSuccess && gr != nullptr) {
+                        if (cudaGraphInstantiate(&mtp_refresh_graphs[gi], gr, nullptr, nullptr, 0) != cudaSuccess) {
+                            mtp_refresh_graphs[gi] = nullptr;
+                        }
+                        cudaGraphDestroy(gr);
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            if (mtp_refresh_graphs[gi] != nullptr) {
+                if (!check_cuda(cudaGraphLaunch(mtp_refresh_graphs[gi], s), "mtp_refresh_graph_launch")) {
+                    return -5;
+                }
+            } else {
+                emit_mtp_refresh_kernels(d_target_h_m, n_tok, s);
+            }
+        } else {
+            cudaMemcpyAsync(d_pf_mtp_toks, next_tokens, (size_t)n_tok * sizeof(uint32_t), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(d_pf_pt_arr, &mpt, sizeof(int32_t*), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(d_pf_pos_arr, &start_mtp_pos, sizeof(int32_t), cudaMemcpyHostToDevice, s);
+            emit_mtp_refresh_kernels(d_target_h_m, n_tok, s);
+        }
 
         {
             std::lock_guard<std::mutex> mlk(meta_mu);
@@ -9502,6 +9550,7 @@ void* pro6000_engine_create(
     eng->check_cuda(cudaMallocHost(&eng->h_pf_page_ids_pinned, (size_t)eng->h_page_ids_cap * sizeof(int32_t)), "pin_pf_page_ids");
     eng->check_cuda(cudaMallocHost(&eng->h_dec_page_ids_pinned, (size_t)eng->h_page_ids_cap * sizeof(int32_t)), "pin_dec_page_ids");
     eng->check_cuda(cudaMallocHost(&eng->h_pf_out_tok_pinned, sizeof(uint32_t)), "pin_pf_out_tok");
+    eng->check_cuda(cudaMallocHost(&eng->h_mtp_ref_pinned, sizeof(Pro6000LiveEngine::MtpRefreshPinned)), "pin_mtp_ref");
 
     // Dedicated non-blocking DMA Copy Engine stream + 2-slot device bounce buffer for zero-stall snapshots.
     const size_t snap_fixed_bytes = (size_t)kGdpLayers * 24 * 64 * 128 * sizeof(float)
@@ -9605,6 +9654,7 @@ void pro6000_engine_destroy(void* handle) {
         if (eng->c1_dense_graph) cudaGraphExecDestroy(eng->c1_dense_graph);
         if (eng->c1_sparse_graph) cudaGraphExecDestroy(eng->c1_sparse_graph);
         for (int d = 0; d < 5; ++d) {
+            if (eng->mtp_refresh_graphs[d]) cudaGraphExecDestroy(eng->mtp_refresh_graphs[d]);
             for (int s = 0; s < 2; ++s) {
                 if (eng->mtp_round_graphs[d][s]) cudaGraphExecDestroy(eng->mtp_round_graphs[d][s]);
             }
@@ -9622,6 +9672,7 @@ void pro6000_engine_destroy(void* handle) {
         if (eng->h_pf_page_ids_pinned) cudaFreeHost(eng->h_pf_page_ids_pinned);
         if (eng->h_dec_page_ids_pinned) cudaFreeHost(eng->h_dec_page_ids_pinned);
         if (eng->h_pf_out_tok_pinned) cudaFreeHost(eng->h_pf_out_tok_pinned);
+        if (eng->h_mtp_ref_pinned) cudaFreeHost(eng->h_mtp_ref_pinned);
         cudaFree(eng->d_graph_args);
         cudaFree(eng->d_batch_args);
         cudaFree(eng->d_mtp_args);

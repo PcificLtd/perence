@@ -1,0 +1,28 @@
+pub mod cpu_ref;
+pub mod cuda_backend;
+pub mod green_ctx_scheduler;
+pub mod l2_arena;
+pub mod live_gpu_ffi;
+pub mod long_context_watchdog;
+pub mod model_config;
+pub mod moe_dispatch;
+pub mod mtp_speculator;
+pub mod ncbin_format;
+pub mod ncbin_loader;
+pub mod prompt_cache;
+pub mod scheduler;
+pub mod server;
+pub mod vram_planner;
+pub mod ws_wire;
+
+pub const PRO6000_TOTAL_VRAM_BYTES: usize = 96 * 1024 * 1024 * 1024;
+pub const PRO6000_USABLE_VRAM_BYTES: usize = 101_975_851_008;
+pub const PRO6000_SM_COUNT: usize = 188;
+pub const PRO6000_L2_BYTES: usize = 128 * 1024 * 1024;
+pub const PRO6000_MAX_PERSISTING_L2_BYTES: usize = 80 * 1024 * 1024;
+pub const PRO6000_SMEM_PER_SM_BYTES: usize = 100 * 1024;
+pub const PRO6000_MAX_SMEM_PER_BLOCK_OPTIN: usize = 101_376;
+pub const PRO6000_RATED_BW_GBS: f64 = 1597.0;
+pub const PRO6000_SUSTAINED_ECC_BW_GBS: f64 = 1459.29;
+pub const PRO6000_MIN_POWER_LIMIT_W: f64 = 300.0;
+pub const PRO6000_DEFAULT_POWER_LIMIT_W: f64 = 600.0;

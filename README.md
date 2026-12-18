@@ -41,35 +41,32 @@ The mission is straightforward: build the fastest, most predictable inference en
 - **High-concurrency stability:** paged continuous batching (`1..=64` slots), mixed prefill/decode without starving active streams, and adaptive thermal/power control.
 - **RAM and VRAM efficiency:** exact FP8 E4M3 / BF16 KV cache (never quantized to 4-bit), memory-aware SSD vs RAM offload, and zero-overhead observability.
 
-**Current flagship target:** We are starting with `Qwen4-35B-A3B-NVFP4` (40-layer hybrid Gated Delta-Net + Qwen Sparse Attention + 256-expert MoE + Layer-1 PLE/Engram + Qwen3-VL vision) paired with `DFlash2` block speculative decoding to nail down the architecture and how we run inference end to end. This model exercises every hard system problem in modern serving (recurrent state + sparse attention + MoE routing + external lookup tables + speculative rollback). We plan to add more models as we get more compute and time.
+**Current flagship targets:** Our newest release is **NemoChonk 5 Nano** (`NemoChonk-Nano-5-NVFP4`) on a single NVIDIA RTX PRO 6000 Blackwell (72-sublayer hybrid Gated Delta-Product + Dynamic Sparse Attention + 512-expert MoE + 30-layer Pixtral vision + exact Leviathan stochastic 3-token MTP + native WebSockets), with **NemoChonk 5 Small** coming soon for DGX Spark and additional GPUs. Perence also ships our full `Qwen4-35B-A3B-NVFP4` + `DFlash2` stack across RTX PRO 6000, RTX 5090, and DGX Spark GB10.
 
 > **Project maturity:** Perence is new, fast-moving bare-metal software under active development. Expect rough edges and bugs as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are very welcome in GitHub Issues, and you will be credited in the PR when we land the fix. If you want a feature, model, or GPU target added, let us know in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
 
-## Benchmarks: RTX PRO 6000 Blackwell (1M context x 64 slots) 4-way shootout
+## Benchmarks: NemoChonk 5 Nano (NVFP4) on RTX PRO 6000 Blackwell
 
-Measured sequentially on the **exact same RunPod Secure Cloud 94.97 GiB ECC NVIDIA RTX PRO 6000 Blackwell Server Edition** (`188 SMs`, `128 MiB` L2 / `80 MiB` lockable, `1,459.3 GB/s` measured GDDR7, `600 W` TDP, `0 MiB` VRAM verified between runs) running `Qwen4-35B-A3B-NVFP4` against **Basalt v0.7.2+**, **vLLM Nightly**, and **SGLang PR #55182** across Stage 3 H2H, Mixed, `64K` to `1M` Needle Ladder, PCIFIC-Bench, and Scenario Bench. Winning cells are highlighted; losses and PLE placement tradeoffs are shown honestly.
+Measured across the full **PCIFIC-Bench** `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v1/realtime`) suites on a single **94.97 GiB ECC NVIDIA RTX PRO 6000 Blackwell** (developed and tested on the Server Edition: `188 SMs`, `128 MiB` L2, `600 W` TDP) running `PCIFIC/NemoChonk-Nano-5-NVFP4` (72-sublayer hybrid Gated Delta-Product + Dynamic Sparse Attention + 512-expert MoE + 30-layer Pixtral vision + exact Leviathan stochastic 3-token MTP). Because this model was just released, this scorecard reports standalone Perence production numbers across every daily-use category.
 
 <p align="center">
-  <a href="assets/benchmarks/pro6000-scorecard-dark.png">
+  <a href="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/pro6000-scorecard-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/pro6000-scorecard-light.png">
-      <img src="assets/benchmarks/pro6000-scorecard-dark.png" alt="RTX PRO 6000 4-Way Inference Scorecard comparing Perence-PRO6000 V4 and V1 against Basalt v0.7.2+, vLLM Nightly, and SGLang PR #55182 at 1M context and 64 slots" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/nemochonk-nano-pro6000-scorecard-light.png">
+      <img src="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png" alt="NemoChonk 5 Nano (NVFP4) on RTX PRO 6000 Blackwell PCIFIC-Bench Scorecard showing 1.62s cold boot, 346.4 tok/s C=1 decode, 678.6 tok/s peak valid goodput, 85.2ms warm 16K TTFT, and 0/606 validation failures" width="100%">
     </picture>
   </a>
 </p>
 
-**Headline results (`Perence-PRO6000 V4`, `18/18` live silicon watchdog PASS, `0.69%` eager ratio, `0` masked-eager steps):**
+**Headline results (`crates/NemoChunk-Nano-PB6000`, `0` validation failures across `606` scored HTTP + WebSocket requests, `0` KV page leaks):**
 
-- **Cold boot to first token:** `8.38 s` (`O_DIRECT` `.q4bin` + VRAM PLE + graph prewarm) vs `24.50 s` Basalt (`2.9x`), `301.50 s` vLLM (`36.0x`), and `568.16 s` SGLang (`67.8x`).
-- **#1 throughput AND #1 perf/W across every concurrency tier (`C = 1` through `C = 64`):** `C = 4`: `794 tok/s`, `C = 8`: `1,214 tok/s` (`+15%` vs vLLM), `C = 16`: `1,763 tok/s` (`5.86 tok/W`), `C = 32`: `2,673 tok/s` (`8.73 tok/W`), and `C = 64`: **`3,532.6 tok/s`** (`rep 2: 3,768.6 tok/s`) at **`10.95 tok/W`** vs `3,278.6 tok/s` vLLM (`8.87 tok/W`), `2,471.7 tok/s` SGLang (`6.54 tok/W`), and `1,650.7 tok/s` Basalt (`4.77 tok/W`).
-- **#1 single-stream `T = 0.2` and cold TTFT (`2.4K / 9.6K / 40K`):** **`499.6 tok/s`** (`0.04 ms` ITL p50, `T = 0.0` peak `518.3 tok/s`) and **`73.8 / 244.0 / 1,013.0 ms`** cold TTFT (beating Basalt by `-85 ms` at `40K`, vLLM by `-266 ms`, and SGLang by `-626 ms`).
-- **#1 mixed traffic (`4 decoders + 4x 8K prefills`) on BOTH decode smoothness and prefill speed:** **`65.4 ms`** max decode pause (`3.5x` better than vLLM `228.1 ms`, `8.3x` better than Basalt `542.9 ms`, `14.5x` better than SGLang `946.9 ms`) and **`656.1 ms`** `8K` TTFT (`160/28` Green Context SM ladder).
-- **1,048,576-token native context (`5/5` needles + `N128K 3/3` PASS):** #1 `512K` prefill (`15.00 s`) and passing decode at `256K` (`391 tok/s`), `512K` (`390 tok/s`), and `1M` (`331 tok/s`; warm `1M` prefill **`37.83 s`**, certified at **`37.51 s / 349.0 tok/s`** after PR #7 kernel pruning). Sequential full-suite `256K` (`19.14 s`) and `1M` (`62.82 s`) hit transient ElasticVMM slab-growth stalls disclosed honestly in the report.
-- **100% schema-valid agentic serving & lowest host RAM:** #1 Tool Calls `C = 1 / C = 8` (`482 / 974 tok/s`, peak `1,113`, `24/24` valid), #1 Strict JSON `C = 8` at 100% validity (`880` med / `1,059` peak, `24/24` valid), #1 Scenario Bench TTFT (`61.8 ms`) & PCIFIC H4 JSON (`1.26 ms`), WebSocket `/v1/realtime` `101` in `0.26 ms`, and **`4.79 GiB`** peak Host RAM (`7.6x` to `12.1x` lower than Basalt `36.5 GiB`, vLLM `41.0 GiB`, and SGLang `58.0 GiB`).
-- **Where competitors win (full transparency):** Basalt leads raw `T = 0.0` single-stream median (`490` vs `452 tok/s`), Scenario Bench E2E (`476` vs `531 ms`), and idle VRAM (`23.3 GiB` vs Perence's `52.1 GiB`) because Basalt offloads 4-bit PLE (`10.7 GiB IQ4_NL`) to Host RAM (`36.5 GiB` RAM) while Perence keeps the full lossless `19.07 GiB` FP8 PLE dictionary in VRAM. Basalt also passed benign `256K/512K/1M` needles (`40.0 s` `1M` prefill) while failing `64K` and `128K`; on JSON `C = 8`, Basalt omits full schema prompt injection (`44` vs `180` tok) and failed `1/24`.
-
-**View the architecture report here:** [Perence-PRO6000 Architectural Report (Dark PDF)](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) (8 pages covering every V4 and PR #7 hardware, kernel, L2, Green Context, and host CPU decision). Standalone 1-page 4-way benchmark scorecard: [Dark PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf).
+- **Cold boot to live traffic:** `1.62 s` from disk to serving (`53.85 GiB` NVFP4 flat weight image + 30-layer Pixtral vision encoder streamed straight into VRAM with zero compile wait).
+- **Single-user (`C = 1`) decode:** **`346.4 tok/s`** (`2.89 ms` ITL, `H3` HTTP) and **`344.5 tok/s`** (`2.90 ms` ITL, `H3` WebSocket), with **`337.3 tok/s`** on live `T = 1.0` HTML+JS code generation, **`307.0 tok/s`** on `H4` structured JSON (`20/20`), and **`255.9 tok/s`** on `H4` prose (`20/20`) via mathematically exact Leviathan stochastic 3-token MTP (`87,556` draft tokens accepted across `58,382` steps, `1.50` accepted/step).
+- **Multi-turn prefix and vision caching:** **`85.2 ms`** warm `16K` TTFT (`45x` faster than `3.82 s` cold) with vision-aware prefix hashing and a 32-image Pixtral embedding LRU cache (`96%` to `98%` token reuse across multi-turn vision chats, `0` cross-image collisions).
+- **Concurrency, energy efficiency, and zero freeze-ups:** Peak valid goodput of **`678.6 tok/s`** at `C = 12` WebSocket (`624.1 tok/s` mean) and **`649.6 tok/s`** HTTP (`B2`), delivering **`0.684 valid tok/W`** (`1.461 J/tok`, `$0.443 / 1M` valid tokens) across the full mixed suite and up to **`2.03 tok/W`** under `C = 12` load (`334 W` avg / `406 W` peak). Chunked `128`-token prefill interleaving maintained `0.974` WebSocket / `0.940` HTTP Jain fairness with **`0` stream stalls**, **`0%` thermal throttling** (`46.3 C` avg / `52 C` peak), **`0` ECC faults**, and **`0` Xid errors**.
+- **Built for daily agent reliability:** **`100%`** Strict JSON (`82/82`), **`100%`** multi-turn tool calling (`80/80`), **`100%`** `128K` long-context needle retrieval (`6/6` at `288.4 tok/s`), **`100%`** native WebSocket `/v1/realtime` (`W1` to `W6`, `8/8`), **`100%`** prefix-cache burst (`B6`, `12/12`), and full Pixtral image input support.
+- **Previous RTX PRO 6000 `Qwen4-35B-A3B-NVFP4` 4-way shootout:** The 8-page architectural report and 4-way scorecard remain archived in [Dark PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) · [4-Way Scorecard Dark](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf).
 
 ## Benchmarks: RTX 5090 4-way inference shootout
 
@@ -122,9 +119,9 @@ Reproducible benchmark methodology, raw run artifacts (`experiments/runs/rtx5090
 
 | Hardware | Architecture | Status | Notes |
 | --- | --- | --- | --- |
-| **NVIDIA DGX Spark (GB10)** | Blackwell `sm_121a` | **Production (optimized)** | Primary tuned target; unified memory (`128 GiB`), `--profile gb10`, continuous batching + `DFlash2` verified up to `C = 128`. |
+| **NVIDIA DGX Spark (GB10)** | Blackwell `sm_121a` | **Production (optimized)** | Unified memory (`128 GiB`), `--profile gb10`, continuous batching + `DFlash2` verified up to `C = 128` for `Qwen4-35B-A3B-NVFP4`; **NemoChonk 5 Small** coming soon. |
 | **NVIDIA RTX 5090** | Blackwell `sm_120a` | **Production (optimized)** | Primary tuned target; PDL kernel overlap, `60 MiB` L2 persistence, `perence-5090` Green Context SM partitions, adaptive ECU. |
-| **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `sm_120a` | **Production (optimized)** | `perence-pro6000`: `188 SMs`, `128 MiB` L2 (`60 MiB` `ssm-only` lock), `1M` context x `64` slots, `160/28` 8-SM Green Context ladder, on-GPU FP8 PLE (`4.79 GiB` Host RAM), `18/18` live watchdog PASS. |
+| **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `sm_120a` | **Production (optimized)** | `NemoChunk-Nano-PB6000` (`NemoChonk 5 Nano`, `1.62 s` boot, `346.4 tok/s` `C = 1`, WebSockets + Pixtral vision + exact Leviathan MTP) and `perence-pro6000` (`Qwen4-35B-A3B-NVFP4`, `1M` context x `64` slots). |
 | **NVIDIA B200 / GB200 & future architectures** | Blackwell `sm_100a`+ | **Roadmap** | Datacenter Blackwell (`sm_100a`), multi-node tensor/pipeline scaling, and additional model families beyond `Qwen4-35B-A3B` as compute and time allow. |
 | **NVIDIA Hopper & Ada Lovelace (H100 / H200 / RTX 4090 / L40S)** | `sm_90` / `sm_89` | **Exploring** | We may also optimize for previous NVIDIA generations where feasible and as we get access to the compute needed to tune and verify them. |
 
@@ -153,7 +150,15 @@ Want to see how the kernels were actually built? Browse our full [experiment log
 
 ### Option A: One-command setup script (Linux Blackwell host, CUDA 12.8+ / 13.x)
 
-`scripts/quickstart.sh` detects your GPU (`sm_121a` DGX Spark GB10 or `sm_120a` RTX 5090 / RTX PRO 6000), builds `qwen4_live_server` with CUDA, compiles the matching `qwen4_sm120.cu` cubin, downloads `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2` if needed, and starts a continuous-batching OpenAI-compatible server:
+For **NemoChonk 5 Nano (`PCIFIC/NemoChonk-Nano-5-NVFP4`)** on an RTX PRO 6000 Blackwell (downloads weights from Hugging Face, compiles native `sm_120a` CUDA kernels, and launches the HTTP + WebSocket + Pixtral vision server on port `8000`):
+
+```bash
+git clone https://github.com/PcificLtd/perence.git
+cd perence
+./crates/NemoChunk-Nano-PB6000/scripts/quickstart-pro6000.sh
+```
+
+For **`Qwen4-35B-A3B-NVFP4` + `DFlash2`**, `scripts/quickstart.sh` detects your GPU (`sm_121a` DGX Spark GB10 or `sm_120a` RTX 5090 / RTX PRO 6000), builds `qwen4_live_server` with CUDA, compiles the matching `qwen4_sm120.cu` cubin, downloads `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2` if needed, and starts a continuous-batching OpenAI-compatible server:
 
 ```bash
 git clone https://github.com/PcificLtd/perence.git

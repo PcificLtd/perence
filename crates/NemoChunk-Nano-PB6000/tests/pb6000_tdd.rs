@@ -1,0 +1,655 @@
+use std::path::Path;
+
+use nemochunk_nano_pb6000::cpu_ref::{
+    CauchySubspaceIndex, GpuSamplingConfig, cpu_gpu_sample_topp_minp_ref,
+    cpu_lmhead_fp8_cauchy_exact_ref, wide_residual_read, wide_residual_write,
+};
+use nemochunk_nano_pb6000::live_gpu_ffi::{
+    MistralStreamChunk, MistralV15OutputParser, StopStringFilter, Utf8StreamDecoder,
+    VisionImageSpan, extract_openai_image_urls, hash_tenant_prefix,
+    render_multimodal_tokens_mistral_v15, render_openai_messages_mistral_v15,
+    rolling_tenant_prefix_hashes_64,
+};
+use nemochunk_nano_pb6000::long_context_watchdog::{LiveLoopGuard, LoopAction};
+use nemochunk_nano_pb6000::model_config::{
+    ARGS_TOKEN_ID, CALL_ID_TOKEN_ID, EOS_TOKEN_ID, KvCacheDType, MISTRAL_RECOMMENDED_MIN_P,
+    MISTRAL_RECOMMENDED_TEMPERATURE, MISTRAL_RECOMMENDED_TOP_P, ReasoningEffort,
+    SYSTEM_PROMPT_END_ID, SYSTEM_PROMPT_START_ID, THINK_END_TOKEN_ID, THINK_START_TOKEN_ID,
+    TOOL_CALLS_TOKEN_ID, TOOL_RESULTS_END_ID, TOOL_RESULTS_START_ID,
+};
+use nemochunk_nano_pb6000::ncbin_loader::TekkenTokenizer;
+use nemochunk_nano_pb6000::server::{ServerConfig, build_router_and_handle_http, run_server};
+use nemochunk_nano_pb6000::vram_planner::{
+    ContextPreset, Pro6000VramRequest, gdp_state_bytes_per_slot, plan_pro6000_vram,
+};
+use nemochunk_nano_pb6000::ws_wire::{WsOpcode, decode_client_frame};
+use nemochunk_nano_pb6000::PRO6000_TOTAL_VRAM_BYTES;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+fn tiny_test_tokenizer() -> TekkenTokenizer {
+    let vocab: Vec<serde_json::Value> = (0u8..128)
+        .map(|b| {
+            use base64::Engine as _;
+            json!({
+                "rank": b as usize,
+                "token_bytes": base64::engine::general_purpose::STANDARD.encode([b]),
+            })
+        })
+        .collect();
+    let doc = json!({
+        "config": {
+            "pattern": "[^\\s]+",
+            "default_num_special_tokens": 1000,
+            "default_vocab_size": 1128
+        },
+        "vocab": vocab,
+        "special_tokens": []
+    });
+    TekkenTokenizer::from_json_str(&doc.to_string()).unwrap()
+}
+
+#[test]
+fn tdd_vram_plan_and_mistral_official_sampling_defaults() {
+    assert!((MISTRAL_RECOMMENDED_TEMPERATURE - 1.0).abs() < 1e-6);
+    assert!((MISTRAL_RECOMMENDED_TOP_P - 1.0).abs() < 1e-6);
+    assert!((MISTRAL_RECOMMENDED_MIN_P - 0.005).abs() < 1e-6);
+
+    let gdp_slot = gdp_state_bytes_per_slot();
+    assert_eq!(gdp_slot, 32 * (24 * 128 * 64 * 4 + 3 * 16_896 * 2));
+
+    let plan = plan_pro6000_vram(Pro6000VramRequest {
+        total_vram_bytes: PRO6000_TOTAL_VRAM_BYTES,
+        model_weights_bytes: 54 * 1024 * 1024 * 1024,
+        max_seq_len: ContextPreset::Ctx1M.tokens(),
+        max_concurrent_slots: 64,
+        kv_dtype: KvCacheDType::Fp8E4M3,
+        enable_mtp: true,
+        enable_vision: true,
+    })
+    .unwrap();
+    assert!(plan.unified_paged_kv_only);
+    assert_eq!(plan.duplicate_single_stream_kv_bytes, 0);
+    assert_eq!(plan.dsa_covered_tokens, 1_048_576);
+}
+
+#[test]
+fn tdd_streaming_utf8_stop_strings_top_p_and_tenant_isolation() {
+    let mut dec = Utf8StreamDecoder::default();
+    assert_eq!(dec.push_bytes(&[0xF0, 0x9F]), "");
+    assert_eq!(dec.push_bytes(&[0x98, 0x80]), "😀");
+    assert_eq!(dec.push_bytes(&[0xE4]), "");
+    assert_eq!(dec.push_bytes(&[0xB8]), "");
+    assert_eq!(dec.push_bytes(&[0xAD]), "中");
+
+    let mut filter = StopStringFilter::new(vec!["STOP!".to_string()]);
+    let (e1, s1) = filter.push("Hello ST");
+    assert!(!s1);
+    assert_eq!(e1, "Hell");
+    let (e2, s2) = filter.push("OP! trailing");
+    assert!(s2);
+    assert_eq!(e2, "o ");
+    assert!(filter.is_triggered());
+    assert_eq!(filter.flush(), "");
+
+    let mut parser = MistralV15OutputParser::new();
+    assert_eq!(parser.push_token(THINK_START_TOKEN_ID, ""), MistralStreamChunk::None);
+    assert_eq!(
+        parser.push_token(1200, "plan"),
+        MistralStreamChunk::Reasoning("plan".to_string())
+    );
+    assert_eq!(parser.push_token(THINK_END_TOKEN_ID, ""), MistralStreamChunk::None);
+    assert_eq!(
+        parser.push_token(1201, "answer"),
+        MistralStreamChunk::Content("answer".to_string())
+    );
+    parser.mark_stopped();
+    let parsed = parser.finish();
+    assert_eq!(parsed.finish_reason, "stop");
+    assert_eq!(parsed.reasoning_tokens, 1);
+    assert_ne!(EOS_TOKEN_ID, 0);
+
+    let mut logits = vec![-100.0f32; 256];
+    logits[5] = 0.0;
+    logits[150] = (0.85f32 / 0.15f32).ln();
+    for seed in 0..32u64 {
+        let tok = cpu_gpu_sample_topp_minp_ref(
+            &logits,
+            GpuSamplingConfig {
+                temperature: 1.0,
+                top_p: 0.80,
+                min_p: 0.005,
+                seed,
+            },
+        );
+        assert_eq!(tok, 150);
+    }
+
+    let toks = vec![1u32, 17, 1000, 1001, 18, 3, 1002, 4];
+    assert_ne!(
+        hash_tenant_prefix("tenant-a", &toks),
+        hash_tenant_prefix("tenant-b", &toks)
+    );
+    let long_toks: Vec<u32> = (0..192u32).map(|i| i + 100).collect();
+    let rolling = rolling_tenant_prefix_hashes_64("tenant-x", &long_toks);
+    assert_eq!(rolling.len(), 3);
+    for (len, h) in rolling {
+        assert_eq!(h, hash_tenant_prefix("tenant-x", &long_toks[..len]));
+    }
+
+    let bad_rsv = [0xC1u8, 0x80, 0, 0, 0, 0];
+    assert!(decode_client_frame(&bad_rsv).is_err());
+
+    let mut huge_hdr = vec![0x81u8, 0xFF];
+    huge_hdr.extend_from_slice(&(32u64 * 1024 * 1024).to_be_bytes());
+    huge_hdr.extend_from_slice(&[0u8; 4]);
+    assert!(decode_client_frame(&huge_hdr).is_err());
+}
+
+#[test]
+fn tdd_exact_wide_residual_and_cauchy_math() {
+    let streams = vec![
+        vec![1.0f32, -2.0, 0.5, 4.0],
+        vec![-0.5, 1.5, 2.0, -1.0],
+        vec![0.25, 0.75, -1.25, 3.0],
+    ];
+    let read_logits = [0.2f32, -0.4, 0.8];
+    let write_logits = [-0.1f32, 0.6, 0.3];
+    let retention_logits = [0.5f32, 0.2, -0.3];
+    let h = wide_residual_read(&streams, &read_logits);
+    let mut out = streams;
+    wide_residual_write(&mut out, &h, &write_logits, &retention_logits, 0.2);
+    assert_eq!(out[0].len(), 4);
+
+    let vocab = 128;
+    let dim = 64;
+    let mut x = vec![0.0f32; dim];
+    for (i, v) in x.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.37).sin();
+    }
+    let mut w = vec![0.0f32; vocab * dim];
+    for r in 0..vocab {
+        for c in 0..dim {
+            w[r * dim + c] = if r == 7 {
+                x[c] * 2.5
+            } else {
+                (((r * 17 + c * 11) % 29) as f32 - 14.0) * 0.04
+            };
+        }
+    }
+    let idx = CauchySubspaceIndex::build_from_fp8_ue8m0_weights(&w, vocab, dim, 4);
+    let res = cpu_lmhead_fp8_cauchy_exact_ref(&x, &w, &idx, 8);
+    assert_eq!(res.best_token, 7);
+    assert!(res.rows_pruned > 0);
+}
+
+#[test]
+fn tdd_multimodal_pixtral_vision_and_assistant_history() {
+    let tok = tiny_test_tokenizer();
+    let msgs = vec![
+        json!({
+            "role": "system",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,IGNORED" } },
+                { "type": "text", "text": "You are helpful." }
+            ]
+        }),
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+                { "type": "text", "text": "Inspect image" }
+            ]
+        }),
+        json!({
+            "role": "assistant",
+            "reasoning_content": "I see a red box",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "log_color", "arguments": "{\"color\":\"red\"}" }
+            }]
+        }),
+        json!({ "role": "tool", "tool_call_id": "call_1", "content": "logged" }),
+    ];
+    let urls = extract_openai_image_urls(&msgs);
+    assert_eq!(urls, vec!["data:image/png;base64,AAA".to_string()]);
+    let (ids, img_pos) = render_multimodal_tokens_mistral_v15(
+        &tok,
+        &msgs,
+        None,
+        ReasoningEffort::High,
+        &[VisionImageSpan { merged_h: 2, merged_w: 2 }],
+    );
+    assert_eq!(img_pos.len(), 4);
+    assert!(ids.contains(&THINK_START_TOKEN_ID));
+    assert!(ids.contains(&THINK_END_TOKEN_ID));
+    assert!(ids.contains(&TOOL_CALLS_TOKEN_ID));
+}
+
+#[tokio::test]
+async fn tdd_standard_http_and_realtime_ws_pipelined_frames() {
+    let cfg = ServerConfig::tiny_test();
+    let ping = build_router_and_handle_http(&cfg, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(ping.starts_with("HTTP/1.1 200 OK"));
+
+    let health = build_router_and_handle_http(&cfg, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let body = health.split("\r\n\r\n").nth(1).unwrap();
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert!(v["max_seq_len"].as_u64().unwrap() >= 4096);
+    assert!(v["max_concurrent_slots"].as_u64().unwrap() >= 1);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut srv_cfg = ServerConfig::tiny_test();
+    srv_cfg.host = "127.0.0.1".to_string();
+    srv_cfg.port = port;
+    let handle = tokio::spawn(async move {
+        let _ = run_server(srv_cfg).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let req = format!(
+        "GET /v1/realtime?model=NemoChonk-Nano-5-NVFP4 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut hdr_buf = vec![0u8; 4096];
+    let n = stream.read(&mut hdr_buf).await.unwrap();
+    let hdr_str = String::from_utf8_lossy(&hdr_buf[..n]);
+    assert!(hdr_str.contains("101 Switching Protocols"));
+
+    let mask_frame = |text: &str| -> Vec<u8> {
+        let payload = text.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut out = vec![0x81u8];
+        if payload.len() < 126 {
+            out.push(0x80 | (payload.len() as u8));
+        } else {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    };
+    let mut coalesced = Vec::new();
+    coalesced.extend(mask_frame(&json!({"type": "session.update", "session": {"instructions": "Be concise."}}).to_string()));
+    coalesced.extend(mask_frame(&json!({"type": "input_text.delta", "delta": "Hello world"}).to_string()));
+    coalesced.extend(mask_frame(&json!({"type": "response.create", "response": {"max_output_tokens": 8}}).to_string()));
+    stream.write_all(&coalesced).await.unwrap();
+
+    let mut received = Vec::<serde_json::Value>::new();
+    let mut raw = Vec::<u8>::new();
+    if let Some(pos) = hdr_buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+        raw.extend_from_slice(&hdr_buf[pos + 4..n]);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        while let Ok((f, used)) = decode_client_frame(&raw) {
+            raw.drain(..used);
+            if f.opcode == WsOpcode::Text
+                && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&f.payload)
+            {
+                received.push(v);
+            }
+        }
+        if received.iter().any(|v| v["type"] == "response.done") || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let mut tmp = [0u8; 4096];
+        match tokio::time::timeout(std::time::Duration::from_millis(200), stream.read(&mut tmp)).await {
+            Ok(Ok(k)) if k > 0 => raw.extend_from_slice(&tmp[..k]),
+            _ => break,
+        }
+    }
+    let types: Vec<&str> = received.iter().filter_map(|v| v["type"].as_str()).collect();
+    assert!(types.contains(&"session.created"), "got {types:?}");
+    assert!(types.contains(&"session.updated"), "got {types:?}");
+    assert!(types.contains(&"response.created"), "got {types:?}");
+    assert!(types.contains(&"response.done"), "got {types:?}");
+    handle.abort();
+}
+
+#[test]
+fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu")).unwrap();
+    let sm_cu = std::fs::read_to_string(manifest.join("kernels/sm120a/nemochonk_pro6000_sm120a.cu")).unwrap();
+    let vis_py = std::fs::read_to_string(manifest.join("scripts/vision_encoder_worker.py")).unwrap();
+
+    for src in [&live_cu, &sm_cu] {
+        let lower = src.to_ascii_lowercase();
+        assert!(!lower.contains("sm_121") && !lower.contains("gb10"));
+    }
+    for sym in [
+        "launch_pdl",
+        "pro6000_gemm_w4a16_tc8_splitk4_sm120a",
+        "pro6000_gemm_w4a16_tc16_sm120a",
+        "pro6000_gemm_w4a16_tc_sm120a",
+        "pro6000_gemm_bf16_tc_sm120a",
+        "pro6000_gdp_conv1d_prefill_parallel_kernel",
+        "pro6000_moe_router_topk10_parallel_sm120a",
+        "pro6000_moe_group_gpu_kernel",
+        "pro6000_gdp_fused_conv_prep_h3_norm_c1_kernel",
+        "pro6000_gdp_conv1d_shift_c1_kernel",
+        "pro6000_dsa_mqa_c1_short_fp8_kernel",
+        "pro6000_gdp_h3_batch_decode_kernel",
+        "pro6000_dsa_indexer_score_batched_kernel",
+        "pro6000_dsa_topk2048_parallel_kernel",
+        "pro6000_dsa_mqa_flash_decode_fp8_kernel",
+        "pro6000_dsa_mqa_flash_prefill_fp8_kernel",
+        "pro6000_lmhead_exact_fp8_fp32acc_sm120a",
+        "pro6000_sample_exact_fp32_parallel_kernel",
+        "pro6000_engine_is_poisoned",
+        "cudaStreamBeginCapture",
+        "pro6000_engine_release_slot",
+        "pro6000_engine_prefill_chunk",
+        "pro6000_engine_decode_mtp_step",
+        "pro6000_engine_decode_batch_step",
+        "pro6000_engine_prefill_with_embeds",
+        "pro6000_engine_clear_prefix_cache",
+    ] {
+        assert!(live_cu.contains(sym), "missing live CUDA symbol {sym}");
+    }
+    assert!(!live_cu.contains("pro6000_dsa_mqa_fused16_splitkv_fp8_kernel"));
+    assert!(!live_cu.contains("pro6000_dsa_topk2048_gpu_kernel"));
+    assert!(!live_cu.contains("pro6000_lmhead_nvfp4_ub_pass1_c1_sm120a"));
+    assert!(!live_cu.contains("pro6000_lmhead_compact_ub_cands_kernel"));
+    assert!(!live_cu.contains("pro6000_lmhead_verify_fp8_cands_kernel"));
+    assert!(!live_cu.contains("pro6000_sample_verified_parallel_kernel"));
+    assert!(!live_cu.contains("h_page_id_pinned"));
+
+    assert!(!sm_cu.contains("nemochonk_mxf4nvf4_gemm_prefill_sm120a"));
+    for sym in [
+        "nemochonk_wide_res_read_rmsnorm_gemv_nvfp4_sm120a",
+        "nemochonk_gemv_nvfp4_wide_write_bf16_sm120a",
+        "nemochonk_moe_prologue_dual_input_sm120a",
+        "nemochonk_moe_epilogue_reduce10_latent_up_wide_write_sm120a",
+        "nemochonk_gemv_nvfp4_k1536_onorm_wide_write_bf16_sm120a",
+        "nemochonk_moe_w1_c1_sm120a",
+        "nemochonk_moe_w2_c1_sm120a",
+    ] {
+        assert!(sm_cu.contains(sym), "missing fused sm_120a kernel {sym}");
+    }
+
+    assert!(vis_py.contains("F.unfold"));
+    assert!(vis_py.contains("encoder.warmup()"));
+    assert!(vis_py.contains("PIXTRAL_VISION_READY:"));
+    assert!(vis_py.contains("is_private"));
+    assert!(vis_py.contains("_NoRedirectHandler"));
+    assert!(vis_py.contains("exif_transpose"));
+    assert!(vis_py.contains("MAX_DOWNLOAD_BYTES"));
+    assert!(vis_py.contains("MAX_DECODED_PIXELS"));
+}
+
+#[test]
+fn tdd_unique_tool_call_ids_and_live_loop_guard() {
+    let mut p1 = MistralV15OutputParser::new();
+    assert_eq!(p1.push_token(TOOL_CALLS_TOKEN_ID, ""), MistralStreamChunk::None);
+    assert_eq!(p1.push_token(1200, "read"), MistralStreamChunk::None);
+    let id1 = match p1.push_token(ARGS_TOKEN_ID, "") {
+        MistralStreamChunk::ToolCallStart { id, name, .. } => {
+            assert_eq!(name, "read");
+            id
+        }
+        other => panic!("expected ToolCallStart, got {other:?}"),
+    };
+    assert_eq!(p1.push_token(ARGS_TOKEN_ID, ""), MistralStreamChunk::None);
+    assert_eq!(
+        p1.push_token(1201, r#"{"path":"a"}"#),
+        MistralStreamChunk::ToolCallArgsDelta {
+            index: 0,
+            delta: r#"{"path":"a"}"#.to_string(),
+        }
+    );
+    let out1 = p1.finish();
+    assert_eq!(out1.tool_calls.len(), 1);
+    assert_eq!(out1.tool_calls[0].id, id1);
+
+    let mut p2 = MistralV15OutputParser::new();
+    assert_eq!(p2.push_token(TOOL_CALLS_TOKEN_ID, ""), MistralStreamChunk::None);
+    assert_eq!(p2.push_token(1200, "write"), MistralStreamChunk::None);
+    let id2 = match p2.push_token(ARGS_TOKEN_ID, "") {
+        MistralStreamChunk::ToolCallStart { id, name, .. } => {
+            assert_eq!(name, "write");
+            id
+        }
+        other => panic!("expected ToolCallStart, got {other:?}"),
+    };
+    let out2 = p2.finish();
+    assert_eq!(out2.tool_calls.len(), 1);
+    assert_eq!(out2.tool_calls[0].id, id2);
+    assert_ne!(id1, id2);
+
+    let mut guard = LiveLoopGuard::new();
+    for tok in 1000..1120u32 {
+        assert_eq!(guard.push(tok), LoopAction::Continue);
+    }
+    for _ in 0..16 {
+        assert_eq!(guard.push(2000), LoopAction::Continue);
+    }
+
+    let mut periodic_guard = LiveLoopGuard::new();
+    let cycle: Vec<u32> = (3000..3020u32).collect();
+    let mut saw_soft = false;
+    let mut saw_hard = false;
+    for _ in 0..6 {
+        for &t in &cycle {
+            match periodic_guard.push(t) {
+                LoopAction::Continue => {}
+                LoopAction::SoftBreak => saw_soft = true,
+                LoopAction::HardStop => saw_hard = true,
+            }
+        }
+    }
+    assert!(saw_soft);
+    assert!(saw_hard);
+
+    let mut stutter_guard = LiveLoopGuard::new();
+    let mut stutter_soft = false;
+    let mut stutter_hard = false;
+    for _ in 0..52 {
+        match stutter_guard.push(4242) {
+            LoopAction::Continue => {}
+            LoopAction::SoftBreak => stutter_soft = true,
+            LoopAction::HardStop => stutter_hard = true,
+        }
+    }
+    assert!(stutter_soft);
+    assert!(stutter_hard);
+}
+
+#[test]
+fn tdd_official_mistral_v15_tool_encoding_no_call_id_or_tool_content() {
+    let tok = tiny_test_tokenizer();
+    let msgs = vec![
+        json!({ "role": "system", "content": "Be helpful." }),
+        json!({ "role": "user", "content": "Check pwd" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_nc_99999_1_0",
+                "type": "function",
+                "function": { "name": "bash", "arguments": "{\"cmd\":\"pwd\"}" }
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_nc_99999_1_0",
+            "content": "/tmp/ok"
+        }),
+        json!({ "role": "developer", "content": "Reminder" }),
+    ];
+    let ids = render_openai_messages_mistral_v15(&tok, &msgs, None, ReasoningEffort::High, false);
+    assert!(ids.contains(&TOOL_CALLS_TOKEN_ID));
+    assert!(ids.contains(&ARGS_TOKEN_ID));
+    assert!(ids.contains(&TOOL_RESULTS_START_ID));
+    assert!(ids.contains(&TOOL_RESULTS_END_ID));
+    assert!(!ids.contains(&CALL_ID_TOKEN_ID));
+    assert!(!ids.contains(&19u32));
+    let call_id_toks = tok.encode("call_nc_99999_1_0");
+    assert!(!ids.windows(call_id_toks.len()).any(|w| w == call_id_toks.as_slice()));
+    let sys_starts = ids.iter().filter(|&&t| t == SYSTEM_PROMPT_START_ID).count();
+    let sys_ends = ids.iter().filter(|&&t| t == SYSTEM_PROMPT_END_ID).count();
+    assert_eq!(sys_starts, 2);
+    assert_eq!(sys_ends, 2);
+
+    let (mm_ids, _) = render_multimodal_tokens_mistral_v15(
+        &tok,
+        &msgs,
+        None,
+        ReasoningEffort::High,
+        &[],
+    );
+    assert_eq!(mm_ids, ids);
+
+    let mm_msgs = vec![
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA" } },
+                { "type": "text", "text": "Inspect" }
+            ]
+        }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_nc_888_1_0",
+                "type": "function",
+                "function": { "name": "bash", "arguments": "{}" }
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_nc_888_1_0",
+            "content": "done"
+        }),
+    ];
+    let (mm_vis_ids, _) = render_multimodal_tokens_mistral_v15(
+        &tok,
+        &mm_msgs,
+        None,
+        ReasoningEffort::High,
+        &[VisionImageSpan { merged_h: 1, merged_w: 1 }],
+    );
+    assert!(!mm_vis_ids.contains(&CALL_ID_TOKEN_ID));
+    assert!(!mm_vis_ids.contains(&19u32));
+
+    let tools_a = vec![json!({
+        "type": "function",
+        "function": { "name": "bash", "description": "run", "parameters": { "b": 2, "a": 1 } }
+    })];
+    let tools_b = vec![json!({
+        "function": { "parameters": { "a": 1, "b": 2 }, "description": "run", "name": "bash" },
+        "type": "function"
+    })];
+    let simple = vec![json!({ "role": "user", "content": "hi" })];
+    assert_eq!(
+        render_openai_messages_mistral_v15(&tok, &simple, Some(&tools_a), ReasoningEffort::High, false),
+        render_openai_messages_mistral_v15(&tok, &simple, Some(&tools_b), ReasoningEffort::High, false),
+    );
+
+    let obj_arg_msgs = vec![
+        json!({ "role": "user", "content": "hi" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_obj",
+                "type": "function",
+                "function": { "name": "read", "arguments": { "z": 1, "a": 2 } }
+            }]
+        }),
+    ];
+    let obj_ids = render_openai_messages_mistral_v15(&tok, &obj_arg_msgs, None, ReasoningEffort::High, false);
+    let expected_arg = tok.encode(r#"{"a":2,"z":1}"#);
+    assert!(obj_ids.windows(expected_arg.len()).any(|w| w == expected_arg.as_slice()));
+
+    let long_run = "a".repeat(2000);
+    let encoded_long = tok.encode(&long_run);
+    assert_eq!(tok.decode(&encoded_long), long_run);
+}
+
+#[test]
+fn test_rolling_prefix_hashes_vision_isolation_and_reuse() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::{
+        rolling_tenant_prefix_hashes_64, rolling_tenant_prefix_hashes_64_vision,
+    };
+
+    let mut turn1: Vec<u32> = (100..228).collect();
+    turn1[80] = 10;
+    turn1[81] = 10;
+    let mut turn2 = turn1.clone();
+    turn2.extend(300..428);
+
+    let plain = rolling_tenant_prefix_hashes_64("tenant-a", &turn1);
+    let no_img = rolling_tenant_prefix_hashes_64_vision("tenant-a", &turn1, &[], &[]);
+    assert_eq!(plain.len(), no_img.len());
+    for ((l1, h1), (l2, h2, vd)) in plain.iter().zip(no_img.iter()) {
+        assert_eq!(l1, l2);
+        assert_eq!(h1, h2);
+        assert_eq!(*vd, 0);
+    }
+
+    let img_pos = vec![80usize, 81usize];
+    let img_a: Vec<u16> = vec![0x3c00; 2 * 3072];
+    let img_b: Vec<u16> = vec![0x4000; 2 * 3072];
+
+    let r_t1_a = rolling_tenant_prefix_hashes_64_vision("tenant-a", &turn1, &img_pos, &img_a);
+    let r_t2_a = rolling_tenant_prefix_hashes_64_vision("tenant-a", &turn2, &img_pos, &img_a);
+    let r_t1_b = rolling_tenant_prefix_hashes_64_vision("tenant-a", &turn1, &img_pos, &img_b);
+
+    assert_eq!(r_t1_a[0], r_t1_b[0]);
+    assert_eq!(r_t1_a[0].2, 0);
+    assert_eq!(r_t1_a[1], r_t2_a[1]);
+    assert_ne!(r_t1_a[1].2, 0);
+    assert_ne!(r_t1_a[1].1, r_t1_b[1].1);
+    assert_ne!(r_t1_a[1].2, r_t1_b[1].2);
+    assert_ne!(r_t1_a[1].1, plain[1].1);
+}
+
+#[test]
+fn test_vision_embed_lru_cache_hits_and_evicts() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::{
+        EncodedVisionImage, VisionEmbedLruCache, VisionImageSpan,
+    };
+
+    let mut cache = VisionEmbedLruCache::new(2);
+    let mk = |tag: u16| EncodedVisionImage {
+        span: VisionImageSpan {
+            merged_h: 2,
+            merged_w: 2,
+        },
+        embeds_bf16_u16: vec![tag; 4],
+    };
+
+    assert!(cache.get("data:image/png;base64,AAA").is_none());
+    cache.insert("data:image/png;base64,AAA", mk(1));
+    cache.insert("data:image/png;base64,BBB", mk(2));
+    assert_eq!(
+        cache.get("data:image/png;base64,AAA").unwrap().embeds_bf16_u16[0],
+        1
+    );
+    cache.insert("data:image/png;base64,CCC", mk(3));
+    assert!(cache.get("data:image/png;base64,BBB").is_none());
+    assert_eq!(
+        cache.get("data:image/png;base64,AAA").unwrap().embeds_bf16_u16[0],
+        1
+    );
+    assert_eq!(
+        cache.get("data:image/png;base64,CCC").unwrap().embeds_bf16_u16[0],
+        3
+    );
+}

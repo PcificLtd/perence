@@ -1,0 +1,37 @@
+[package]
+name = "NemoChunk-Nano-PB6000"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native NVIDIA RTX PRO 6000 Blackwell (sm_120a) inference engine for NemoChonk 5 Nano (NemoChonk-Nano-5-NVFP4 + Pixtral Vision + Exact Leviathan MTP + WebSockets)"
+
+[lib]
+name = "nemochunk_nano_pb6000"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nemochunk-nano-pb6000"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytemuck = { version = "1.21", features = ["derive"] }
+fancy-regex = "0.14"
+half = { version = "2.4", features = ["bytemuck"] }
+libc = "0.2"
+perence-probe = { path = "../perence-probe" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.15"

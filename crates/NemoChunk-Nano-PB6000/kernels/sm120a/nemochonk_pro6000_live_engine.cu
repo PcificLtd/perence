@@ -3885,8 +3885,9 @@ __global__ void pro6000_gdp_wy_prep_bf16_kernel(
     pdl_launch_dependents();
 }
 
-// 192 blocks (8 v_tiles x 24 heads, 4 warps/CTA) double-buffered BF16 Tensor Core scan (VT=8).
-// Fills all 188 SMs on RTX PRO 6000 and streams only the 8 needed U columns per tile (63.25 KiB SMEM).
+// 192 blocks (8 v_tiles x 24 heads, 4 warps/CTA) ping-pong BF16 Tensor Core scan (VT=8).
+// Uses 33 KiB static SMEM so 2-3 CTAs/SM co-reside inside sm_120a's 100 KiB SMEM limit,
+// eliminating the 4-CTA Wave 2 tail while overlapping Phase 1 (W/Qg/U) and Phase 2 (Kdec_T/P) DMA.
 __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
     const WyChunkBF16* __restrict__ chunks_in,
     const float* __restrict__ gend_in,
@@ -3898,6 +3899,7 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
     int m_tok,
     int n_chunks) {
     pdl_wait_prior();
+    static_assert(offsetof(WyChunkBF16, W) == 0, "W offset mismatch");
     static_assert(offsetof(WyChunkBF16, Kdec_T) == kWyRows * 128 * 2, "Kdec_T offset mismatch");
     static_assert(offsetof(WyChunkBF16, U) == offsetof(WyChunkBF16, Kdec_T) + 128 * kWyRows * 2, "U offset mismatch");
     static_assert(offsetof(WyChunkBF16, Qg) == offsetof(WyChunkBF16, U) + kWyRows * 64 * 2, "Qg offset mismatch");
@@ -3905,12 +3907,14 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
 
     constexpr int VT = 8;
     constexpr int K_GROUPS = 2; // 4 warps x (2 * 16) = 128 K rows
-    constexpr size_t kWKBytes = kWyRows * 128 * 2 + 128 * kWyRows * 2; // 24576
+    constexpr size_t kWBytes = kWyRows * 128 * 2;          // 12288
+    constexpr size_t kKdecBytes = 128 * kWyRows * 2;       // 12288
+    constexpr size_t kQgBytes = kWyChunk * 128 * 2;        // 4096
+    constexpr size_t kPBytes = kWyChunk * kWyRows * 2;     // 1536
     constexpr size_t kKdecOff = offsetof(WyChunkBF16, Kdec_T);
     constexpr size_t kUOff = offsetof(WyChunkBF16, U);
     constexpr size_t kQgOff = offsetof(WyChunkBF16, Qg);
-    constexpr size_t kQPBytes = kWyChunk * 128 * 2 + kWyChunk * kWyRows * 2; // 5632
-    constexpr size_t kPOffRel = offsetof(WyChunkBF16, P) - kQgOff;
+    constexpr size_t kPOff = offsetof(WyChunkBF16, P);
 
     const int vt = blockIdx.x;
     const int head = blockIdx.y;
@@ -3936,45 +3940,58 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
         sv[sg][3] = gdp_state_layer[((size_t)head * 64 + vc_g + 1) * 128 + r + 8];
     }
 
-    __shared__ __align__(16) uint8_t s_wk[2][kWKBytes];
-    __shared__ __align__(16) uint8_t s_qp[2][kQPBytes];
-    __shared__ __align__(16) __nv_bfloat16 s_U[2][kWyRows][VT];
+    // Total static SMEM: 12288 + 4096 + 768 + 12288 + 1536 + 2048 + 768 = 33792 B (33 KiB).
+    __shared__ __align__(16) __nv_bfloat16 s_W[kWyRows][128];
+    __shared__ __align__(16) __nv_bfloat16 s_Qg[kWyChunk][128];
+    __shared__ __align__(16) __nv_bfloat16 s_U[kWyRows][VT];
+    __shared__ __align__(16) __nv_bfloat16 s_KdecT[128][kWyRows];
+    __shared__ __align__(16) __nv_bfloat16 s_P[kWyChunk][kWyRows];
     __shared__ __align__(16) __nv_bfloat16 s_St[VT][128];
     __shared__ __align__(16) __nv_bfloat16 s_Dt[VT][kWyRows];
 
-    auto issue_chunk = [&](int stage, int ci) {
+    auto issue_p1 = [&](int ci) {
         const uint8_t* src = reinterpret_cast<const uint8_t*>(&chunks_in[(size_t)head * n_chunks + ci]);
-        constexpr int wk_u16 = static_cast<int>(kWKBytes / 16);
-        constexpr int qp_u16 = static_cast<int>(kQPBytes / 16);
+        uint8_t* dst_w = reinterpret_cast<uint8_t*>(s_W);
+        uint8_t* dst_q = reinterpret_cast<uint8_t*>(s_Qg);
+        constexpr int w_u16 = static_cast<int>(kWBytes / 16);   // 768
+        constexpr int q_u16 = static_cast<int>(kQgBytes / 16);  // 256
         #pragma unroll
-        for (int i = tid; i < wk_u16; i += 128) {
-            cp_async_16b(&s_wk[stage][i * 16], src + i * 16);
+        for (int i = tid; i < w_u16; i += 128) {
+            cp_async_16b(dst_w + i * 16, src + i * 16);
         }
         #pragma unroll
-        for (int i = tid; i < qp_u16; i += 128) {
-            cp_async_16b(&s_qp[stage][i * 16], src + kQgOff + i * 16);
+        for (int i = tid; i < q_u16; i += 128) {
+            cp_async_16b(dst_q + i * 16, src + kQgOff + i * 16);
         }
         if (tid < kWyRows) {
-            cp_async_16b(&s_U[stage][tid][0], src + kUOff + tid * 128 + v0 * 2);
+            cp_async_16b(&s_U[tid][0], src + kUOff + tid * 128 + v0 * 2);
         }
         cp_async_commit();
     };
 
-    if (n_chunks > 0) issue_chunk(0, 0);
+    auto issue_p2 = [&](int ci) {
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(&chunks_in[(size_t)head * n_chunks + ci]);
+        uint8_t* dst_k = reinterpret_cast<uint8_t*>(s_KdecT);
+        uint8_t* dst_p = reinterpret_cast<uint8_t*>(s_P);
+        constexpr int k_u16 = static_cast<int>(kKdecBytes / 16); // 768
+        constexpr int p_u16 = static_cast<int>(kPBytes / 16);    // 96
+        #pragma unroll
+        for (int i = tid; i < k_u16; i += 128) {
+            cp_async_16b(dst_k + i * 16, src + kKdecOff + i * 16);
+        }
+        if (tid < p_u16) {
+            cp_async_16b(dst_p + tid * 16, src + kPOff + tid * 16);
+        }
+        cp_async_commit();
+    };
+
+    if (n_chunks > 0) {
+        issue_p1(0);
+        issue_p2(0);
+    }
 
     for (int ci = 0; ci < n_chunks; ++ci) {
-        const int cur = ci & 1;
-        const int nxt = cur ^ 1;
-        if (ci + 1 < n_chunks) {
-            issue_chunk(nxt, ci + 1);
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        const auto* pW = reinterpret_cast<const __nv_bfloat16 (*)[128]>(s_wk[cur]);
-        const auto* pKdecT = reinterpret_cast<const __nv_bfloat16 (*)[kWyRows]>(s_wk[cur] + kKdecOff);
-        const auto* pQg = reinterpret_cast<const __nv_bfloat16 (*)[128]>(s_qp[cur]);
-        const auto* pP = reinterpret_cast<const __nv_bfloat16 (*)[kWyRows]>(s_qp[cur] + kPOffRel);
+        cp_async_wait<1>(); // p1(ci) landed; p2(ci) stays in flight.
         const float gend = gend_in[(size_t)head * n_chunks + ci];
 
         const int vc = tg * 2;
@@ -3995,30 +4012,38 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
             #pragma unroll
             for (int k0 = 0; k0 < 128; k0 += 16) {
                 const int cl = k0 + tg * 2, ch0 = cl + 8;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&pW[r0 + gid][cl]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&pW[r0 + gid + 8][cl]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&pW[r0 + gid][ch0]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&pW[r0 + gid + 8][ch0]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_W[r0 + gid][cl]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_W[r0 + gid + 8][cl]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_W[r0 + gid][ch0]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_W[r0 + gid + 8][ch0]);
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_St[gid][cl]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_St[gid][ch0]);
                 mma_bf16_m16n8k16_sm120a(d, a0, a1, a2, a3, b0, b1);
             }
-            s_Dt[vc][r0 + gid]         = __float2bfloat16(__bfloat162float(s_U[cur][r0 + gid][vc]) - d[0]);
-            s_Dt[vc + 1][r0 + gid]     = __float2bfloat16(__bfloat162float(s_U[cur][r0 + gid][vc + 1]) - d[1]);
-            s_Dt[vc][r0 + gid + 8]     = __float2bfloat16(__bfloat162float(s_U[cur][r0 + gid + 8][vc]) - d[2]);
-            s_Dt[vc + 1][r0 + gid + 8] = __float2bfloat16(__bfloat162float(s_U[cur][r0 + gid + 8][vc + 1]) - d[3]);
+            s_Dt[vc][r0 + gid]         = __float2bfloat16(__bfloat162float(s_U[r0 + gid][vc]) - d[0]);
+            s_Dt[vc + 1][r0 + gid]     = __float2bfloat16(__bfloat162float(s_U[r0 + gid][vc + 1]) - d[1]);
+            s_Dt[vc][r0 + gid + 8]     = __float2bfloat16(__bfloat162float(s_U[r0 + gid + 8][vc]) - d[2]);
+            s_Dt[vc + 1][r0 + gid + 8] = __float2bfloat16(__bfloat162float(s_U[r0 + gid + 8][vc + 1]) - d[3]);
         } else {
             #pragma unroll
             for (int k0 = 0; k0 < 128; k0 += 16) {
                 const int cl = k0 + tg * 2, ch0 = cl + 8;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&pQg[gid][cl]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&pQg[gid + 8][cl]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&pQg[gid][ch0]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&pQg[gid + 8][ch0]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Qg[gid][cl]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Qg[gid + 8][cl]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Qg[gid][ch0]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Qg[gid + 8][ch0]);
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_St[gid][cl]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_St[gid][ch0]);
                 mma_bf16_m16n8k16_sm120a(oi, a0, a1, a2, a3, b0, b1);
             }
+        }
+        __syncthreads(); // All warps done reading s_W/s_Qg/s_U and writing s_Dt.
+
+        if (ci + 1 < n_chunks) {
+            issue_p1(ci + 1);
+            cp_async_wait<1>(); // p2(ci) landed; p1(ci+1) stays in flight.
+        } else {
+            cp_async_wait<0>(); // p2(ci) landed.
         }
         __syncthreads();
 
@@ -4034,10 +4059,10 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
             #pragma unroll
             for (int sg = 0; sg < K_GROUPS; ++sg) {
                 const int r = sr0 + sg * 16 + gid;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&pKdecT[r][cl]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&pKdecT[r + 8][cl]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&pKdecT[r][ch0]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&pKdecT[r + 8][ch0]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_KdecT[r][cl]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_KdecT[r + 8][cl]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_KdecT[r][ch0]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_KdecT[r + 8][ch0]);
                 mma_bf16_m16n8k16_sm120a(sv[sg], a0, a1, a2, a3, b0, b1);
             }
         }
@@ -4046,10 +4071,10 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
             #pragma unroll
             for (int k0 = 0; k0 < kWyRows; k0 += 16) {
                 const int cl = k0 + tg * 2, ch0 = cl + 8;
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&pP[gid][cl]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&pP[gid + 8][cl]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&pP[gid][ch0]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&pP[gid + 8][ch0]);
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_P[gid][cl]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_P[gid + 8][cl]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_P[gid][ch0]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_P[gid + 8][ch0]);
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Dt[gid][cl]);
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Dt[gid][ch0]);
                 mma_bf16_m16n8k16_sm120a(oi, a0, a1, a2, a3, b0, b1);
@@ -4066,7 +4091,10 @@ __global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
             stO(gid + 8, tg * 2,     oi[2]);
             stO(gid + 8, tg * 2 + 1, oi[3]);
         }
-        __syncthreads();
+        __syncthreads(); // All warps done reading s_KdecT/s_P and s_Dt.
+        if (ci + 1 < n_chunks) {
+            issue_p2(ci + 1);
+        }
     }
 
     #pragma unroll

@@ -909,7 +909,7 @@ fn tdd_phase1_prefill_kernel_invariants() {
     )
     .unwrap();
 
-    // 1. WY scan VT=8 fills all 188 SMs (8*24 = 192 CTAs, 4 warps/CTA) and drops v16.
+    // 1. WY scan VT=8 ping-pong (33 KiB SMEM, 2-3 CTAs/SM on sm_120a, 8*24 = 192 CTAs, 4 warps/CTA) and drops v16.
     assert!(
         live_cu.contains("pro6000_gdp_wy_scan_bf16_v8_kernel"),
         "missing VT=8 WY scan kernel"
@@ -917,6 +917,10 @@ fn tdd_phase1_prefill_kernel_invariants() {
     assert!(
         !live_cu.contains("pro6000_gdp_wy_scan_bf16_v16_kernel"),
         "dead v16 WY scan kernel should be removed"
+    );
+    assert!(
+        !live_cu.contains("s_wk[2]") && live_cu.contains("issue_p1(") && live_cu.contains("issue_p2("),
+        "WY scan VT=8 should use 33 KiB phase ping-pong SMEM to fit 2+ CTAs/SM inside sm_120a's 100 KiB limit"
     );
     assert!(
         live_cu.contains("dim3(8, 24, 1), dim3(128, 1, 1)"),

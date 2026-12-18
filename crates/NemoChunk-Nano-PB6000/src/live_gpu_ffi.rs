@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::PRO6000_SM_COUNT;
+use crate::green_ctx_scheduler::{
+    GreenCtxSchedulerBank, MixedDispatchMode, OverlapDecisionInputs, SmPartitionProfile,
+};
 use crate::long_context_watchdog::{LiveLoopGuard, LoopAction};
 
 use crate::model_config::{
@@ -260,13 +264,21 @@ unsafe extern "C" {
     fn pro6000_engine_release_slot(handle: *mut std::ffi::c_void, slot_idx: i32) -> i32;
     fn pro6000_engine_set_prefix_cache_mode(handle: *mut std::ffi::c_void, mode: i32) -> i32;
     fn pro6000_engine_clear_prefix_cache(handle: *mut std::ffi::c_void) -> i32;
-    fn pro6000_engine_snapshot_prefix(
+    fn pro6000_engine_green_ctx_ready(handle: *mut std::ffi::c_void) -> i32;
+    fn pro6000_engine_set_green_profile(
+        handle: *mut std::ffi::c_void,
+        profile: i32,
+        out_pf_sms: *mut i32,
+        out_dec_sms: *mut i32,
+    ) -> i32;
+    fn pro6000_engine_snapshot_prefix_on(
         handle: *mut std::ffi::c_void,
         slot_idx: i32,
         prefix_hash: u64,
         vision_digest: u64,
         prefix_tokens: *const u32,
         prefix_len: i32,
+        caller_is_decode: i32,
     ) -> i32;
     fn pro6000_engine_restore_prefix(
         handle: *mut std::ffi::c_void,
@@ -571,6 +583,72 @@ impl LiveGpuEngine {
         }
     }
 
+    pub fn green_ctx_ready(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            unsafe { pro6000_engine_green_ctx_ready(self.handle) != 0 }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    pub fn set_green_profile(&self, profile: i32) -> (i32, i32, i32) {
+        #[cfg(feature = "cuda")]
+        {
+            let mut pf_sms: i32 = PRO6000_SM_COUNT as i32;
+            let mut dec_sms: i32 = 0;
+            let active = unsafe {
+                pro6000_engine_set_green_profile(
+                    self.handle,
+                    profile,
+                    &mut pf_sms,
+                    &mut dec_sms,
+                )
+            };
+            (active, pf_sms, dec_sms)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = profile;
+            (0, PRO6000_SM_COUNT as i32, 0)
+        }
+    }
+
+    pub fn snapshot_prefix_on(
+        &self,
+        slot: usize,
+        prefix_hash: u64,
+        vision_digest: u64,
+        tokens: &[u32],
+        caller_is_decode: bool,
+    ) -> Result<usize> {
+        #[cfg(feature = "cuda")]
+        {
+            let n = unsafe {
+                pro6000_engine_snapshot_prefix_on(
+                    self.handle,
+                    slot as i32,
+                    prefix_hash,
+                    vision_digest,
+                    tokens.as_ptr(),
+                    tokens.len() as i32,
+                    i32::from(caller_is_decode),
+                )
+            };
+            if n < 0 {
+                bail!("pro6000_engine_snapshot_prefix_on failed");
+            }
+            Ok(n as usize)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (slot, prefix_hash, vision_digest, tokens, caller_is_decode);
+            bail!("cuda disabled")
+        }
+    }
+
     pub fn snapshot_prefix(
         &self,
         slot: usize,
@@ -578,28 +656,7 @@ impl LiveGpuEngine {
         vision_digest: u64,
         tokens: &[u32],
     ) -> Result<usize> {
-        #[cfg(feature = "cuda")]
-        {
-            let n = unsafe {
-                pro6000_engine_snapshot_prefix(
-                    self.handle,
-                    slot as i32,
-                    prefix_hash,
-                    vision_digest,
-                    tokens.as_ptr(),
-                    tokens.len() as i32,
-                )
-            };
-            if n < 0 {
-                bail!("pro6000_engine_snapshot_prefix failed");
-            }
-            Ok(n as usize)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (slot, prefix_hash, vision_digest, tokens);
-            bail!("cuda disabled")
-        }
+        self.snapshot_prefix_on(slot, prefix_hash, vision_digest, tokens, false)
     }
 
     pub fn prefill_and_sample(
@@ -1176,6 +1233,7 @@ impl LiveBatchWorker {
     }
 }
 
+const PREFILL_INTERLEAVE_CHUNK_SOLO: usize = 2048;
 const PREFILL_INTERLEAVE_CHUNK: usize = 1024;
 const PREFILL_INTERLEAVE_CHUNK_LIGHT: usize = 512;
 const PREFILL_INTERLEAVE_CHUNK_MED: usize = 256;
@@ -1188,7 +1246,11 @@ pub const fn adaptive_prefill_chunk_cap(
     remaining_prefill_tokens: usize,
 ) -> usize {
     if active_decode_slots == 0 {
-        PREFILL_INTERLEAVE_CHUNK
+        if remaining_prefill_tokens >= PREFILL_INTERLEAVE_CHUNK_SOLO {
+            PREFILL_INTERLEAVE_CHUNK_SOLO
+        } else {
+            PREFILL_INTERLEAVE_CHUNK
+        }
     } else if active_decode_slots <= 2 {
         if remaining_prefill_tokens >= 2048 {
             PREFILL_INTERLEAVE_CHUNK_LIGHT
@@ -1204,7 +1266,8 @@ pub const fn adaptive_prefill_chunk_cap(
 
 pub const fn adaptive_prefill_tick_budget(active_decode_slots: usize, chunk_cap: usize) -> usize {
     if active_decode_slots == 0 {
-        chunk_cap * 8
+        let scaled = chunk_cap * 8;
+        if scaled > 8192 { 8192 } else { scaled }
     } else {
         chunk_cap
     }
@@ -1217,7 +1280,8 @@ pub const fn adaptive_prefill_tick_budget_at_pos(
 ) -> usize {
     if active_decode_slots == 0 {
         if max_pos < 65_536 {
-            chunk_cap * 8
+            let scaled = chunk_cap * 8;
+            if scaled > 8192 { 8192 } else { scaled }
         } else if max_pos < 262_144 {
             chunk_cap * 2
         } else {
@@ -1225,6 +1289,15 @@ pub const fn adaptive_prefill_tick_budget_at_pos(
         }
     } else {
         chunk_cap
+    }
+}
+
+const fn green_profile_to_ffi(profile: SmPartitionProfile) -> i32 {
+    match profile {
+        SmPartitionProfile::LightMixed => 1,
+        SmPartitionProfile::HeavyMixed => 2,
+        SmPartitionProfile::MegaPrefillMixed => 3,
+        _ => 0,
     }
 }
 
@@ -1247,6 +1320,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
     let mut pending_warm: VecDeque<LiveWarmRequest> = VecDeque::new();
     let mut in_progress: Vec<InProgressPrefill> = Vec::new();
     let mut active: Vec<ActiveDecodeSlot> = Vec::new();
+    let mut green_ctx = GreenCtxSchedulerBank::preallocate_for_sm_count(PRO6000_SM_COUNT);
 
     loop {
         if active.is_empty()
@@ -1363,6 +1437,10 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             pf.age_ticks = pf.age_ticks.saturating_add(1);
         }
         let mut prefill_toks_this_tick = 0usize;
+        let mut overlap_decoded_this_tick = false;
+        if in_progress.is_empty() || active.is_empty() {
+            let _ = engine.set_green_profile(0);
+        }
         while prefill_toks_this_tick < tick_budget && !in_progress.is_empty() {
             let best_idx = in_progress
                 .iter()
@@ -1379,6 +1457,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             }
             let slot = pf.guard.slot();
             let prompt_len = pf.req.prompt_tokens.len();
+            let rem_prefill = prompt_len.saturating_sub(pf.next_pos);
             let rem_budget = tick_budget
                 .saturating_sub(prefill_toks_this_tick)
                 .clamp(1, chunk_cap);
@@ -1401,25 +1480,133 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 })
             };
 
-            match engine.prefill_chunk(
-                slot,
-                &pf.req.prompt_tokens,
-                pf.next_pos..target_end,
-                vision_batch,
-                is_final,
-                pf.req.sampling,
-            ) {
+            let dispatch_mode = green_ctx.decide(OverlapDecisionInputs {
+                active_decode_slots: active.len(),
+                prefill_tokens: rem_prefill,
+                has_vision_vit: !pf.req.img_positions.is_empty(),
+                is_bw_bound_prefill_moe: false,
+                kernel_has_spinlock: false,
+            });
+            let use_green_overlap = engine.green_ctx_ready()
+                && active.len() == 1
+                && rem_prefill >= PREFILL_INTERLEAVE_CHUNK
+                && matches!(dispatch_mode, MixedDispatchMode::GreenContextOverlap(_));
+
+            let pf_result = if use_green_overlap {
+                let MixedDispatchMode::GreenContextOverlap(profile) = dispatch_mode else {
+                    unreachable!()
+                };
+                let _ = engine.set_green_profile(green_profile_to_ffi(profile));
+                let pf_done = AtomicBool::new(false);
+                let mut dec_finished = false;
+                let res = std::thread::scope(|s| {
+                    let pf_tokens = &pf.req.prompt_tokens;
+                    let pf_range = pf.next_pos..target_end;
+                    let pf_sampling = pf.req.sampling;
+                    let pf_done_ref = &pf_done;
+                    let engine_ref = &engine;
+                    let pf_handle = s.spawn(move || {
+                        let r = engine_ref.prefill_chunk(
+                            slot,
+                            pf_tokens,
+                            pf_range,
+                            vision_batch,
+                            is_final,
+                            pf_sampling,
+                        );
+                        pf_done_ref.store(true, Ordering::Release);
+                        r
+                    });
+                    while !pf_done.load(Ordering::Acquire) && !dec_finished {
+                        let item = &mut active[0];
+                        if item.cancel.load(Ordering::Relaxed) || item.tx.is_closed() {
+                            dec_finished = true;
+                            break;
+                        }
+                        let gen_step = item.emitted as u64;
+                        let step_sampling = item.step_sampling(gen_step);
+                        if item.loop_escape_steps > 0 {
+                            item.loop_escape_steps -= 1;
+                        }
+                        match engine.decode_step(item.guard.slot(), item.last_tok, step_sampling) {
+                            Ok(tok) => {
+                                overlap_decoded_this_tick = true;
+                                let prev_tok = item.last_tok;
+                                if item.allow_cache {
+                                    item.slot_tokens.push(prev_tok);
+                                    item.running_hash = fnv_mix_u32(item.running_hash, prev_tok);
+                                    if item.slot_tokens.len() >= 1024
+                                        && item.slot_tokens.len().is_multiple_of(1024)
+                                    {
+                                        let _ = engine.snapshot_prefix_on(
+                                            item.guard.slot(),
+                                            item.running_hash,
+                                            item.vision_digest,
+                                            &item.slot_tokens,
+                                            true,
+                                        );
+                                    }
+                                }
+                                item.last_tok = tok;
+                                item.emitted += 1;
+                                let loop_action = item.loop_guard.push(tok);
+                                if loop_action == LoopAction::SoftBreak {
+                                    item.enable_mtp = false;
+                                    item.loop_escape_steps = 8;
+                                } else if loop_action == LoopAction::HardStop {
+                                    let _ = item.tx.send(LiveJobEvent::Stopped);
+                                    dec_finished = true;
+                                    break;
+                                }
+                                if item.tx.send(LiveJobEvent::Token(tok)).is_err()
+                                    || tok == EOS_TOKEN_ID
+                                    || item.emitted >= item.max_tokens
+                                {
+                                    let _ = item.tx.send(LiveJobEvent::Done);
+                                    dec_finished = true;
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = item.tx.send(LiveJobEvent::Error(err.to_string()));
+                                dec_finished = true;
+                                break;
+                            }
+                        }
+                    }
+                    pf_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("prefill overlap thread panicked")))
+                });
+                if dec_finished {
+                    active.clear();
+                }
+                res
+            } else {
+                let _ = engine.set_green_profile(0);
+                engine.prefill_chunk(
+                    slot,
+                    &pf.req.prompt_tokens,
+                    pf.next_pos..target_end,
+                    vision_batch,
+                    is_final,
+                    pf.req.sampling,
+                )
+            };
+
+            match pf_result {
                 Ok(tok) => {
                     prefill_toks_this_tick += target_end - pf.next_pos;
                     pf.next_pos = target_end;
                     if let Some((stop_len, h, vd)) = next_stop
                         && pf.next_pos == stop_len
                     {
-                        let _ = engine.snapshot_prefix(
+                        let _ = engine.snapshot_prefix_on(
                             slot,
                             h,
                             vd,
                             &pf.req.prompt_tokens[..stop_len],
+                            false,
                         );
                         pf.next_snap_idx += 1;
                     }
@@ -1505,9 +1692,10 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             }
         }
 
-        if active.is_empty() {
+        if active.is_empty() || overlap_decoded_this_tick {
             continue;
         }
+        let _ = engine.set_green_profile(0);
 
         if active.len() == 1 {
             let item = &mut active[0];
@@ -1551,11 +1739,12 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                                 && item.slot_tokens.len() >= 1024
                                 && item.slot_tokens.len().is_multiple_of(1024)
                             {
-                                let _ = engine.snapshot_prefix(
+                                let _ = engine.snapshot_prefix_on(
                                     item.guard.slot(),
                                     item.running_hash,
                                     item.vision_digest,
                                     &item.slot_tokens,
+                                    true,
                                 );
                             }
                         }

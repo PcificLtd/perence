@@ -663,7 +663,9 @@ fn tdd_adaptive_prefill_scheduler_and_tc_indexer_symbol() {
         adaptive_prefill_chunk_cap, adaptive_prefill_tick_budget,
     };
 
-    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 1024), 1024);
+    assert_eq!(adaptive_prefill_tick_budget(0, 2048), 8192);
     assert_eq!(adaptive_prefill_tick_budget(0, 1024), 8192);
     assert_eq!(adaptive_prefill_chunk_cap(1, 27_400), 512);
     assert_eq!(adaptive_prefill_chunk_cap(2, 2048), 512);
@@ -752,4 +754,45 @@ async fn tdd_health_exposes_prefix_cache_mode() {
         resp_off.contains(r#""prefix_cache_mode":"off""#),
         "got: {resp_off}"
     );
+}
+
+#[test]
+fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let build_rs = std::fs::read_to_string(manifest.join("build.rs")).unwrap();
+
+    assert!(build_rs.contains(r#"cargo:rustc-link-lib=dylib=cuda"#));
+
+    for sym in [
+        "kMaxChunkM = 2048",
+        "cuDeviceGetDevResource",
+        "cuDevSmResourceSplitByCount",
+        "cuDevResourceGenerateDesc",
+        "cuGreenCtxCreate",
+        "cuGreenCtxStreamCreate",
+        "pro6000_engine_set_green_profile",
+        "pro6000_engine_snapshot_prefix_on",
+        "snap_stream",
+        "d_snap_bounce",
+        "ev_bounce_staged",
+        "ev_bounce_done",
+        "ready_ev",
+        "d_c1_gout",
+        "d_pf_logits_b",
+        "pf_mu",
+        "dec_mu",
+        "meta_mu",
+    ] {
+        assert!(live_cu.contains(sym), "missing CUDA symbol {sym}");
+    }
+    assert!(!live_cu.contains("snapshot_gpu_sync"));
+
+    assert!(ffi_rs.contains("GreenCtxSchedulerBank"));
+    assert!(ffi_rs.contains("set_green_profile"));
+    assert!(ffi_rs.contains("snapshot_prefix_on"));
 }

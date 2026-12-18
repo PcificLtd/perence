@@ -1289,3 +1289,55 @@ fn tdd_blackwell_batch_b_tma_mbarrier_and_cluster_multicast_invariants() {
         "missing PRO6000_WY_MODE selector for A/B benchmarking TMA vs Cluster2 vs Cluster4"
     );
 }
+
+#[test]
+fn tdd_blackwell_batch_c_strided_cublaslt_moe_and_conditional_graphs_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. CUDA 13.2 cuBLASLt strided NVFP4 MoE path + batched boot swizzle + exact overflow sweep.
+    assert!(
+        live_cu.contains("pro6000_swizzle_sf_batched_kernel"),
+        "missing batched 512-expert scale swizzle kernel"
+    );
+    assert!(
+        live_cu.contains("CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET"),
+        "missing cuBLASLt strided batch layout for NVFP4 MoE"
+    );
+    assert!(
+        live_cu.contains("pro6000_moe_gather_strided_nvfp4_kernel")
+            && live_cu.contains("pro6000_moe_w1_relu2_quant_strided_kernel")
+            && live_cu.contains("pro6000_moe_scatter_strided_kernel")
+            && live_cu.contains("pro6000_moe_overflow_build_kernel"),
+        "missing strided MoE gather/epilogue/scatter/overflow kernels"
+    );
+    assert!(
+        live_cu.contains("PRO6000_CUBLASLT_MOE") && live_cu.contains("PRO6000_MOE_NCAP"),
+        "missing runtime env toggles for strided MoE A/B benchmarking"
+    );
+    assert!(
+        live_cu.contains("cudaFree(eng->d_moe_s_w1_bf16)")
+            && live_cu.contains("cudaFree(eng->d_moe_s_w2_bf16)"),
+        "strided MoE scratch buffers must be freed in pro6000_engine_destroy"
+    );
+
+    // 2. CUDA 13.2 Conditional Graph IF node for GPU-side dense/sparse DSA dispatch.
+    assert!(
+        live_cu.contains("cudaGraphConditionalHandleCreate")
+            && live_cu.contains("cudaGraphCondTypeIf")
+            && live_cu.contains("cudaGraphSetConditional"),
+        "missing CUDA conditional graph IF handle/node/device-setter"
+    );
+    assert!(
+        live_cu.contains("mtp_cond_round_graphs[5]")
+            && live_cu.contains("cudaGraphExecDestroy(eng->mtp_cond_round_graphs[d])"),
+        "mtp_cond_round_graphs must be declared and destroyed in pro6000_engine_destroy"
+    );
+    assert!(
+        live_cu.contains("PRO6000_COND_GRAPH"),
+        "missing PRO6000_COND_GRAPH selector for A/B benchmarking conditional graphs"
+    );
+}

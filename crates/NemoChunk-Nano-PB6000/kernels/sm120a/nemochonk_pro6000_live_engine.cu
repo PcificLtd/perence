@@ -6506,6 +6506,7 @@ struct SlotState {
     int active_mtp_depth = 2;
     double ema_plain_ms = 4.0;
     double ema_mtp_ms_by_depth[5] = {2.0, 2.0, 2.0, 2.0, 2.0};
+    uint32_t mtp_depth_hits[5] = {0, 0, 0, 0, 0};
     int mtp_cooldown = 0;
 };
 
@@ -7083,7 +7084,10 @@ struct Pro6000LiveEngine {
         st.mtp_valid_len = 0;
         st.active_mtp_depth = 2;
         st.ema_plain_ms = 4.0;
-        for (int d = 0; d < 5; ++d) st.ema_mtp_ms_by_depth[d] = 2.0;
+        for (int d = 0; d < 5; ++d) {
+            st.ema_mtp_ms_by_depth[d] = 2.0;
+            st.mtp_depth_hits[d] = 0;
+        }
         st.mtp_cooldown = 0;
         const size_t gdp_slot_elems = (size_t)kGdpLayers * 24 * 64 * 128;
         const size_t conv_slot_elems = (size_t)kGdpLayers * 3 * 16896;
@@ -10474,7 +10478,12 @@ int pro6000_engine_decode_mtp_step(
     const double round_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     const double ms_per_tok = round_ms / (double)emitted;
     const int d_idx = std::max(0, std::min(4, eff_depth - 1));
-    st.ema_mtp_ms_by_depth[d_idx] = 0.80 * st.ema_mtp_ms_by_depth[d_idx] + 0.20 * ms_per_tok;
+    if (st.mtp_depth_hits[d_idx] == 0) {
+        st.ema_mtp_ms_by_depth[d_idx] = ms_per_tok;
+    } else {
+        st.ema_mtp_ms_by_depth[d_idx] = 0.80 * st.ema_mtp_ms_by_depth[d_idx] + 0.20 * ms_per_tok;
+    }
+    st.mtp_depth_hits[d_idx] += 1;
 
     float conf0 = 1.0f;
     float last_conf = 1.0f;
@@ -10488,20 +10497,31 @@ int pro6000_engine_decode_mtp_step(
         }
     }
 
-    if (st.ema_mtp_ms_by_depth[d_idx] > st.ema_plain_ms * 1.08) {
-        if (st.active_mtp_depth > 1) {
-            st.active_mtp_depth -= 1;
-            st.ema_mtp_ms_by_depth[d_idx] = st.ema_plain_ms * 0.98;
-        } else {
-            st.mtp_cooldown = 6;
-            st.ema_mtp_ms_by_depth[0] = st.ema_plain_ms * 0.95;
+    // Compare each depth against the best measured lower MTP depth (not just plain decode)
+    // so short prose stays at depth 2-3 while structured JSON/code and 210k ramp up to 5.
+    double best_lower_ms = st.ema_plain_ms;
+    for (int j = 0; j < d_idx; ++j) {
+        if (st.mtp_depth_hits[j] >= 4 && st.ema_mtp_ms_by_depth[j] < best_lower_ms) {
+            best_lower_ms = st.ema_mtp_ms_by_depth[j];
         }
+    }
+
+    if (d_idx == 0 && st.ema_mtp_ms_by_depth[0] > st.ema_plain_ms * 1.08) {
+        st.mtp_cooldown = 6;
+        st.ema_mtp_ms_by_depth[0] = st.ema_plain_ms * 0.95;
+    } else if (d_idx > 0 && st.mtp_depth_hits[d_idx] >= 4 &&
+               st.ema_mtp_ms_by_depth[d_idx] > best_lower_ms * 1.05) {
+        st.active_mtp_depth -= 1;
+        st.ema_mtp_ms_by_depth[d_idx] = best_lower_ms * 1.01;
     } else if (accepted == 0 && conf0 < 0.35f && st.active_mtp_depth > 1) {
         st.active_mtp_depth -= 1;
     } else if (accepted >= eff_depth && st.active_mtp_depth < 5 && last_conf >= 0.50f) {
-        st.active_mtp_depth += 1;
-    } else if (accepted == eff_depth - 1 && eff_depth < 5 && last_conf >= 0.65f &&
-               st.ema_mtp_ms_by_depth[eff_depth] <= st.ema_plain_ms * 1.02) {
+        if (eff_depth < 3 || st.mtp_depth_hits[eff_depth] < 4 ||
+            st.ema_mtp_ms_by_depth[eff_depth] <= st.ema_mtp_ms_by_depth[d_idx] * 1.03) {
+            st.active_mtp_depth += 1;
+        }
+    } else if (accepted == eff_depth - 1 && eff_depth < 3 && last_conf >= 0.65f &&
+               st.ema_mtp_ms_by_depth[eff_depth] <= st.ema_mtp_ms_by_depth[d_idx] * 1.02) {
         st.active_mtp_depth += 1;
     }
 

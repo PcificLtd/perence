@@ -1251,44 +1251,48 @@ fn tdd_blackwell_batch_b_tma_mbarrier_and_cluster_multicast_invariants() {
         manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
     )
     .unwrap();
+    let sm_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_sm120a.cu"),
+    )
+    .unwrap();
 
-    // 1. Hardware TMA mbarrier fence + cluster multicast PTX helpers.
+    // 1. Hardware TMA mbarrier fence + bulk 1D wired strictly for contiguous wy_scan DMA blocks.
     assert!(
         live_cu.contains("fence.proxy.async.shared::cta;"),
         "mbar_fence_init must emit fence.proxy.async.shared::cta before TMA uses mbarrier"
     );
     assert!(
-        live_cu.contains("multicast::cluster"),
-        "missing cp.async.bulk TMA multicast::cluster helper"
+        live_cu.matches("tma_load_bulk_1d(").count() >= 5,
+        "expected tma_load_bulk_1d driving W, Qg, Kdec_T, and P in wy_scan_bf16_v8"
     );
     assert!(
-        live_cu.contains("barrier.cluster.arrive.aligned;"),
-        "missing cluster_sync PTX barrier"
+        live_cu.matches("mbar_wait_parity(").count() >= 3,
+        "expected mbar_wait_parity waiting on TMA completions in wy_scan_bf16_v8"
     );
 
-    // 2. TMA bulk 1D wired into wy_scan, dsa_indexer, and dsa_mqa (no longer dead helper).
+    // 2. Scattered sparse gathers keep parallel 128-thread cp.async (never serialized tid==0 TMA).
+    let mqa_s = live_cu.find("pro6000_dsa_mqa_flash_prefill_fp8_kernel(").unwrap();
+    let mqa_slice = &live_cu[mqa_s..mqa_s + 3500];
     assert!(
-        live_cu.matches("tma_load_bulk_1d(").count() >= 7,
-        "expected tma_load_bulk_1d called across wy_scan, dsa_indexer, and dsa_mqa"
+        mqa_slice.contains("cp_async_16b(&s_kv[stage][kk][lane * 16]")
+            && !mqa_slice.contains("tma_load_bulk_1d("),
+        "dsa_mqa sparse gather must use parallel cp_async_16b instead of serialized tid==0 TMA"
     );
+    let idx_s = live_cu.find("pro6000_dsa_indexer_score_tc_prefill_kernel(").unwrap();
+    let idx_slice = &live_cu[idx_s..idx_s + 3500];
     assert!(
-        live_cu.matches("mbar_wait_parity(").count() >= 5,
-        "expected mbar_wait_parity waiting on TMA completions across wy_scan, dsa_indexer, and dsa_mqa"
+        idx_slice.contains("cp_async_16b(&s_k_fp8[stage][k_sub][k_seg * 32]")
+            && !idx_slice.contains("tma_load_bulk_1d("),
+        "dsa_indexer sparse gather must use parallel cp_async_16b instead of serialized tid==0 TMA"
     );
 
-    // 3. Thread Block Cluster kernels for wy_scan (CLUSTER_N=2 and CLUSTER_N=4) + runtime selector.
-    assert!(
-        live_cu.contains("__cluster_dims__(2, 1, 1)"),
-        "missing 2-CTA cluster wy_scan kernel"
-    );
-    assert!(
-        live_cu.contains("__cluster_dims__(4, 1, 1)"),
-        "missing 4-CTA cluster wy_scan kernel"
-    );
-    assert!(
-        live_cu.contains("PRO6000_WY_MODE"),
-        "missing PRO6000_WY_MODE selector for A/B benchmarking TMA vs Cluster2 vs Cluster4"
-    );
+    // 3. Replaced / unsupported dead code stays removed (no cluster multicast, no duplicate mbarrier helpers).
+    assert!(!live_cu.contains("multicast::cluster"));
+    assert!(!live_cu.contains("PRO6000_WY_MODE"));
+    assert!(!live_cu.contains("reset_slot_locked"));
+    assert!(!live_cu.contains("forward_prefill_chunk_locked"));
+    assert!(!sm_cu.contains("tma_cp_async_bulk_global_to_smem"));
+    assert!(!sm_cu.contains("mbarrier_init_cta"));
 }
 
 #[test]

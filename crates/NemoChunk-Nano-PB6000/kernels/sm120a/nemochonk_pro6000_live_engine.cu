@@ -197,38 +197,6 @@ __device__ __forceinline__ void mbar_fence_init() {
 #endif
 }
 
-__device__ __forceinline__ uint32_t cluster_cta_rank() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t rank;
-    asm volatile("mov.u32 %0, %cluster_ctarank;" : "=r"(rank));
-    return rank;
-#else
-    return 0u;
-#endif
-}
-
-__device__ __forceinline__ void cluster_sync() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("barrier.cluster.arrive.aligned;\nbarrier.cluster.wait.aligned;\n" ::: "memory");
-#else
-    __syncthreads();
-#endif
-}
-
-__device__ __forceinline__ void tma_load_bulk_1d_mcast(
-    void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* mbar, uint16_t cta_mask) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile(
-        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
-        "[%0], [%1], %2, [%3], %4;"
-        :: "r"(smem_u32_addr(smem_dst)), "l"(gmem_src), "r"(bytes),
-           "r"(smem_u32_addr(mbar)), "h"(cta_mask)
-        : "memory");
-#else
-    (void)smem_dst; (void)gmem_src; (void)bytes; (void)mbar; (void)cta_mask;
-#endif
-}
-
 __device__ __forceinline__ void ldmatrix_m8n8_x4(uint32_t out[4], const void* smem_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
     asm volatile(
@@ -4260,10 +4228,8 @@ __global__ void pro6000_gdp_wy_prep_bf16_kernel(
 }
 
 // 192 blocks (8 v_tiles x 24 heads, 4 warps/CTA) ping-pong BF16 Tensor Core scan (VT=8).
-// Uses 33 KiB static SMEM so 2-3 CTAs/SM co-reside inside sm_120a's 100 KiB SMEM limit,
-// eliminating the 4-CTA Wave 2 tail while overlapping Phase 1 (W/Qg/U) and Phase 2 (Kdec_T/P) DMA.
-template <int CLUSTER_N>
-__device__ __forceinline__ void pro6000_gdp_wy_scan_bf16_v8_impl(
+// Uses 33 KiB static SMEM (3 CTAs/SM inside sm_120a's 100 KiB limit) with contiguous TMA bulk DMA + ldmatrix.
+__global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
     const WyChunkBF16* __restrict__ chunks_in,
     const float* __restrict__ gend_in,
     const float* __restrict__ gate_m,
@@ -4332,46 +4298,26 @@ __device__ __forceinline__ void pro6000_gdp_wy_scan_bf16_v8_impl(
         mbar_fence_init();
     }
     __syncthreads();
-    if constexpr (CLUSTER_N > 1) cluster_sync();
 
     uint32_t par1 = 0u, par2 = 0u;
-    constexpr uint16_t kCtaMask = static_cast<uint16_t>((1u << CLUSTER_N) - 1u);
 
     auto issue_p1 = [&](int ci) {
         const uint8_t* src = reinterpret_cast<const uint8_t*>(&chunks_in[(size_t)head * n_chunks + ci]);
         if (tid == 0) {
             mbar_expect_tx(&mbar_p1, static_cast<uint32_t>(kWBytes + kQgBytes));
+            tma_load_bulk_1d(s_W, src, static_cast<uint32_t>(kWBytes), &mbar_p1);
+            tma_load_bulk_1d(s_Qg, src + kQgOff, static_cast<uint32_t>(kQgBytes), &mbar_p1);
         }
         if (tid < kWyRows) {
             cp_async_16b(&s_U[tid][0], src + kUOff + tid * 128 + v0 * 2);
         }
         cp_async_commit();
-        if constexpr (CLUSTER_N > 1) {
-            __syncthreads();
-            cluster_sync();
-            if (cluster_cta_rank() == 0u && tid == 0) {
-                tma_load_bulk_1d_mcast(s_W, src, static_cast<uint32_t>(kWBytes), &mbar_p1, kCtaMask);
-                tma_load_bulk_1d_mcast(s_Qg, src + kQgOff, static_cast<uint32_t>(kQgBytes), &mbar_p1, kCtaMask);
-            }
-        } else if (tid == 0) {
-            tma_load_bulk_1d(s_W, src, static_cast<uint32_t>(kWBytes), &mbar_p1);
-            tma_load_bulk_1d(s_Qg, src + kQgOff, static_cast<uint32_t>(kQgBytes), &mbar_p1);
-        }
     };
 
     auto issue_p2 = [&](int ci) {
         const uint8_t* src = reinterpret_cast<const uint8_t*>(&chunks_in[(size_t)head * n_chunks + ci]);
         if (tid == 0) {
             mbar_expect_tx(&mbar_p2, static_cast<uint32_t>(kKdecBytes + kPBytes));
-        }
-        if constexpr (CLUSTER_N > 1) {
-            __syncthreads();
-            cluster_sync();
-            if (cluster_cta_rank() == 0u && tid == 0) {
-                tma_load_bulk_1d_mcast(s_KdecT, src + kKdecOff, static_cast<uint32_t>(kKdecBytes), &mbar_p2, kCtaMask);
-                tma_load_bulk_1d_mcast(s_P, src + kPOff, static_cast<uint32_t>(kPBytes), &mbar_p2, kCtaMask);
-            }
-        } else if (tid == 0) {
             tma_load_bulk_1d(s_KdecT, src + kKdecOff, static_cast<uint32_t>(kKdecBytes), &mbar_p2);
             tma_load_bulk_1d(s_P, src + kPOff, static_cast<uint32_t>(kPBytes), &mbar_p2);
         }
@@ -4485,48 +4431,6 @@ __device__ __forceinline__ void pro6000_gdp_wy_scan_bf16_v8_impl(
         gdp_state_layer[((size_t)head * 64 + vc_g + 1) * 128 + r + 8] = sv[sg][3];
     }
     pdl_launch_dependents();
-}
-
-__global__ void pro6000_gdp_wy_scan_bf16_v8_kernel(
-    const WyChunkBF16* __restrict__ chunks_in,
-    const float* __restrict__ gend_in,
-    const float* __restrict__ gate_m,
-    float* __restrict__ gdp_state_pool,
-    int slot_idx,
-    int gdp_layer_idx,
-    float* __restrict__ out_m,
-    int m_tok,
-    int n_chunks) {
-    pro6000_gdp_wy_scan_bf16_v8_impl<1>(
-        chunks_in, gend_in, gate_m, gdp_state_pool, slot_idx, gdp_layer_idx, out_m, m_tok, n_chunks);
-}
-
-__global__ void __cluster_dims__(2, 1, 1) pro6000_gdp_wy_scan_bf16_v8_cluster2_kernel(
-    const WyChunkBF16* __restrict__ chunks_in,
-    const float* __restrict__ gend_in,
-    const float* __restrict__ gate_m,
-    float* __restrict__ gdp_state_pool,
-    int slot_idx,
-    int gdp_layer_idx,
-    float* __restrict__ out_m,
-    int m_tok,
-    int n_chunks) {
-    pro6000_gdp_wy_scan_bf16_v8_impl<2>(
-        chunks_in, gend_in, gate_m, gdp_state_pool, slot_idx, gdp_layer_idx, out_m, m_tok, n_chunks);
-}
-
-__global__ void __cluster_dims__(4, 1, 1) pro6000_gdp_wy_scan_bf16_v8_cluster4_kernel(
-    const WyChunkBF16* __restrict__ chunks_in,
-    const float* __restrict__ gend_in,
-    const float* __restrict__ gate_m,
-    float* __restrict__ gdp_state_pool,
-    int slot_idx,
-    int gdp_layer_idx,
-    float* __restrict__ out_m,
-    int m_tok,
-    int n_chunks) {
-    pro6000_gdp_wy_scan_bf16_v8_impl<4>(
-        chunks_in, gend_in, gate_m, gdp_state_pool, slot_idx, gdp_layer_idx, out_m, m_tok, n_chunks);
 }
 
 __global__ void pro6000_layernorm_bf16_to_fp16_batched_kernel(
@@ -4707,14 +4611,8 @@ pro6000_dsa_indexer_score_tc_prefill_kernel(
     __shared__ float s_ksc[2][32];
     __shared__ float s_iw_sc[32][4];
     __shared__ int s_sl[32];
-    __shared__ __align__(8) uint64_t mbar_k[2];
 
     const int tid = threadIdx.x;
-    if (tid == 0) {
-        mbar_init(&mbar_k[0], 1);
-        mbar_init(&mbar_k[1], 1);
-        mbar_fence_init();
-    }
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int group_id = lane >> 2;
@@ -4760,33 +4658,22 @@ pro6000_dsa_indexer_score_tc_prefill_kernel(
     const int k_seg = tid & 3;
     const int n_iters = (blockIdx.x * 32 < max_sl) ? ((max_sl - 1 - blockIdx.x * 32) / k_stride + 1) : 0;
 
-    uint32_t k_par[2] = {0u, 0u};
-
+    // Parallel 128-thread cp.async.cg for scattered page-table key gathers (preserves full MLP).
     auto issue_k_tile = [&](int stage, int t0) {
-        const int valid_rows = max(0, min(32, max_sl - t0));
-        if (tid == 0 && valid_rows > 0) {
-            mbar_expect_tx(&mbar_k[stage], static_cast<uint32_t>(valid_rows * 128));
-            for (int rr = 0; rr < valid_rows; ++rr) {
-                const int tk_r = t0 + rr;
-                const int page = pt[tk_r >> 6];
-                const int in_p = tk_r & 63;
-                const uint8_t* krow = ik_pool + (((size_t)page * 64 + in_p) * kIdxKeyRowBytes);
-                tma_load_bulk_1d(&s_k_fp8[stage][rr][0], krow, 128u, &mbar_k[stage]);
-            }
-        }
         const int tk = t0 + k_sub;
         if (tk < max_sl) {
-            if (k_seg == 0) {
-                const int page = pt[tk >> 6];
-                const int in_p = tk & 63;
-                const uint8_t* krow = ik_pool + (((size_t)page * 64 + in_p) * kIdxKeyRowBytes);
-                s_ksc[stage][k_sub] = *reinterpret_cast<const float*>(krow + 128);
-            }
+            const int page = pt[tk >> 6];
+            const int in_p = tk & 63;
+            const uint8_t* krow = ik_pool + (((size_t)page * 64 + in_p) * kIdxKeyRowBytes);
+            cp_async_16b(&s_k_fp8[stage][k_sub][k_seg * 32],      krow + k_seg * 32);
+            cp_async_16b(&s_k_fp8[stage][k_sub][k_seg * 32 + 16], krow + k_seg * 32 + 16);
+            if (k_seg == 0) s_ksc[stage][k_sub] = *reinterpret_cast<const float*>(krow + 128);
         } else {
             *reinterpret_cast<uint4*>(&s_k_fp8[stage][k_sub][k_seg * 32]) = make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4*>(&s_k_fp8[stage][k_sub][k_seg * 32 + 16]) = make_uint4(0u, 0u, 0u, 0u);
             if (k_seg == 0) s_ksc[stage][k_sub] = 0.0f;
         }
+        cp_async_commit();
     };
 
     if (n_iters > 0) issue_k_tile(0, blockIdx.x * 32);
@@ -4797,11 +4684,9 @@ pro6000_dsa_indexer_score_tc_prefill_kernel(
         const int t0 = blockIdx.x * 32 + it * k_stride;
         if (it + 1 < n_iters) {
             issue_k_tile(nxt, t0 + k_stride);
-        }
-        const int cur_valid = max(0, min(32, max_sl - t0));
-        if (tid == 0 && cur_valid > 0) {
-            mbar_wait_parity(&mbar_k[cur], k_par[cur]);
-            k_par[cur] ^= 1u;
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -5683,12 +5568,6 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
     __shared__ float s_m[16];
     __shared__ float s_l[16];
     __shared__ float s_a[16];
-    __shared__ __align__(8) uint64_t mbar_kv[2];
-    if (tid == 0) {
-        mbar_init(&mbar_kv[0], 1);
-        mbar_init(&mbar_kv[1], 1);
-        mbar_fence_init();
-    }
 
     const __nv_bfloat16* q_src = qkv_m + (size_t)q_idx * 4608;
     for (int hh = warp; hh < 32; hh += 4) {
@@ -5715,29 +5594,34 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
         s_l[tid] = 0.0f;
         s_a[tid] = 0.0f;
     }
-    __syncthreads();
 
-    uint32_t kv_par[2] = {0u, 0u};
-
+    // Parallel 128-thread cp.async.cg for scattered sparse top-k KV gathers (full MLP).
     auto issue_kv32 = [&](int stage, int kb) {
         const int k_cnt = min(32, total_k - kb);
-        if (tid == 0 && k_cnt > 0) {
-            mbar_expect_tx(&mbar_kv[stage], static_cast<uint32_t>(k_cnt * 528));
-            for (int kk = 0; kk < k_cnt; ++kk) {
-                const int pos = use_sparse ? topk[kb + kk] : (kb + kk);
-                const uint8_t* row = kv_pool + (((size_t)page_table[pos >> 6] * 64 + (pos & 63)) * 528);
-                tma_load_bulk_1d(&s_kv[stage][kk][0], row, 528u, &mbar_kv[stage]);
-            }
-        }
-        if (k_cnt < 32) {
+        if (k_cnt == 32) {
+            #pragma unroll
             for (int rr = 0; rr < 8; ++rr) {
                 const int kk = warp * 8 + rr;
-                if (kk >= k_cnt) {
+                const int pos = use_sparse ? topk[kb + kk] : (kb + kk);
+                const uint8_t* row = kv_pool + (((size_t)page_table[pos >> 6] * 64 + (pos & 63)) * 528);
+                cp_async_16b(&s_kv[stage][kk][lane * 16], row + lane * 16);
+                if (lane == 0) cp_async_16b(&s_kv[stage][kk][512], row + 512);
+            }
+        } else {
+            for (int rr = 0; rr < 8; ++rr) {
+                const int kk = warp * 8 + rr;
+                if (kk < k_cnt) {
+                    const int pos = use_sparse ? topk[kb + kk] : (kb + kk);
+                    const uint8_t* row = kv_pool + (((size_t)page_table[pos >> 6] * 64 + (pos & 63)) * 528);
+                    cp_async_16b(&s_kv[stage][kk][lane * 16], row + lane * 16);
+                    if (lane == 0) cp_async_16b(&s_kv[stage][kk][512], row + 512);
+                } else {
                     *reinterpret_cast<uint4*>(&s_kv[stage][kk][lane * 16]) = make_uint4(0u, 0u, 0u, 0u);
                     if (lane == 0) *reinterpret_cast<uint4*>(&s_kv[stage][kk][512]) = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         }
+        cp_async_commit();
     };
 
     const int n_tiles = (total_k + 31) >> 5;
@@ -5751,10 +5635,9 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
         const int k_cnt = min(32, total_k - kb);
         if (ti + 1 < n_tiles) {
             issue_kv32(nxt, kb + 32);
-        }
-        if (tid == 0 && k_cnt > 0) {
-            mbar_wait_parity(&mbar_kv[cur], kv_par[cur]);
-            kv_par[cur] ^= 1u;
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
         }
         __syncthreads();
 
@@ -7747,10 +7630,6 @@ struct Pro6000LiveEngine {
         }
     }
 
-    void reset_slot_locked(int slot_idx) {
-        reset_slot_on(slot_idx, stream);
-    }
-
     void launch_bf16_gemm_on(
         cudaStream_t s,
         const __nv_bfloat16* w_bf16,
@@ -8544,27 +8423,10 @@ struct Pro6000LiveEngine {
                         pro6000_gdp_wy_prep_bf16_kernel,
                         d_pf_gq, d_pf_gk, d_pf_gv, d_pf_gdec, d_pf_gbeta,
                         d_pf_wy_chunks, d_pf_wy_gend, m_tok, n_chunks);
-                    static const int wy_mode = []() {
-                        const char* env = std::getenv("PRO6000_WY_MODE");
-                        if (!env) return 0;
-                        return std::max(0, std::min(2, std::atoi(env)));
-                    }();
-                    if (wy_mode == 1) {
-                        launch_pdl(pf_s, dim3(8, 24, 1), dim3(128, 1, 1),
-                            pro6000_gdp_wy_scan_bf16_v8_cluster2_kernel,
-                            d_pf_wy_chunks, d_pf_wy_gend, d_pf_ggate,
-                            d_gdp_state, slot_idx, sp.gdp_idx, d_pf_gout, m_tok, n_chunks);
-                    } else if (wy_mode == 2) {
-                        launch_pdl(pf_s, dim3(8, 24, 1), dim3(128, 1, 1),
-                            pro6000_gdp_wy_scan_bf16_v8_cluster4_kernel,
-                            d_pf_wy_chunks, d_pf_wy_gend, d_pf_ggate,
-                            d_gdp_state, slot_idx, sp.gdp_idx, d_pf_gout, m_tok, n_chunks);
-                    } else {
-                        launch_pdl(pf_s, dim3(8, 24, 1), dim3(128, 1, 1),
-                            pro6000_gdp_wy_scan_bf16_v8_kernel,
-                            d_pf_wy_chunks, d_pf_wy_gend, d_pf_ggate,
-                            d_gdp_state, slot_idx, sp.gdp_idx, d_pf_gout, m_tok, n_chunks);
-                    }
+                    launch_pdl(pf_s, dim3(8, 24, 1), dim3(128, 1, 1),
+                        pro6000_gdp_wy_scan_bf16_v8_kernel,
+                        d_pf_wy_chunks, d_pf_wy_gend, d_pf_ggate,
+                        d_gdp_state, slot_idx, sp.gdp_idx, d_pf_gout, m_tok, n_chunks);
                     launch_pdl(pf_s, dim3(24, m_tok, 1), dim3(64, 1, 1),
                         pro6000_gdp_group64_rmsnorm_batched_kernel,
                         d_pf_gout, w.gdp_o_norm, d_pf_x_fp16);
@@ -8857,22 +8719,6 @@ struct Pro6000LiveEngine {
                 kDim * 2, cudaMemcpyDeviceToDevice, pf_s);
         }
         return check_cuda(cudaGetLastError(), "forward_prefill_chunk_on") ? 0 : -5;
-    }
-
-    int forward_prefill_chunk_locked(
-        int slot_idx,
-        const uint32_t* toks,
-        int pos0,
-        int m_tok,
-        const int32_t* vis_idx_host,
-        const __nv_bfloat16* d_vis_embeds,
-        bool save_verify_ckpts,
-        bool compute_all_logits,
-        bool compute_last_logits,
-        bool populate_mtp_kv) {
-        return forward_prefill_chunk_on(
-            slot_idx, toks, pos0, m_tok, vis_idx_host, d_vis_embeds,
-            save_verify_ckpts, compute_all_logits, compute_last_logits, populate_mtp_kv, stream);
     }
 
     void emit_mtp_draft_step_graph_body(int step_offset, bool sparse) {

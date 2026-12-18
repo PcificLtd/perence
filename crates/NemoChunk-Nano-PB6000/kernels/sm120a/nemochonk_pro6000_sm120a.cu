@@ -973,65 +973,6 @@ nemochonk_moe_prologue_dual_input_sm120a(
     pdl_launch_dependents();
 }
 
-__device__ __forceinline__ void mbarrier_init_cta(uint64_t* bar, uint32_t count) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(addr), "r"(count));
-#else
-    *bar = count;
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_expect_tx_cta(uint64_t* bar, uint32_t tx_bytes) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(addr), "r"(tx_bytes));
-#else
-    (void)bar; (void)tx_bytes;
-#endif
-}
-
-__device__ __forceinline__ void tma_cp_async_bulk_global_to_smem(
-    void* smem_dst, const void* gmem_src, uint32_t bytes, uint64_t* bar) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    uint32_t bar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    asm volatile(
-        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-        :: "r"(dst_addr), "l"(gmem_src), "r"(bytes), "r"(bar_addr) : "memory");
-#else
-    const uint8_t* s = reinterpret_cast<const uint8_t*>(gmem_src);
-    uint8_t* d = reinterpret_cast<uint8_t*>(smem_dst);
-    for (uint32_t i = 0; i < bytes; ++i) d[i] = s[i];
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_wait_parity_cta(uint64_t* bar, uint32_t parity) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    asm volatile(
-        "{\n"
-        "  .reg .pred P1;\n"
-        "LAB_WAIT:\n"
-        "  mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n"
-        "  @!P1 bra LAB_WAIT;\n"
-        "}\n" :: "r"(addr), "r"(parity) : "memory");
-#else
-    (void)bar; (void)parity;
-#endif
-}
-
-__device__ __forceinline__ void mbarrier_arrive_cta(uint64_t* bar) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
-    uint64_t state = 0;
-    asm volatile("mbarrier.arrive.shared::cta.b64 %0, [%1];" : "=l"(state) : "r"(addr) : "memory");
-    if (state == 0xffffffffffffffffull) __threadfence_block();
-#else
-    (void)bar;
-#endif
-}
-
 extern "C" __global__ void __launch_bounds__(128, 8)
 nemochonk_gemv_bf16_sm120a(
     const __nv_bfloat16* __restrict__ w_bf16,

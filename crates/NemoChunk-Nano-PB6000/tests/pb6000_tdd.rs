@@ -1330,3 +1330,50 @@ fn tdd_blackwell_batch_c_conditional_graphs_and_l2_256b_invariants() {
         "missing PRO6000_COND_GRAPH selector for conditional graphs"
     );
 }
+
+#[test]
+fn tdd_blackwell_batch_d_decode_software_pipelining_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. gemm_w4a16_reg_bn (23.8% of decode) prefetches next K-tile weights before dot16.
+    let w4_s = live_cu.find("pro6000_gemm_w4a16_reg_bn_sm120a(").unwrap();
+    let w4_slice = &live_cu[w4_s..w4_s + 3200];
+    assert!(
+        w4_slice.contains("raw_next") && w4_slice.contains("sc_next"),
+        "gemm_w4a16_reg_bn must software-pipeline raw_next/sc_next across K tiles"
+    );
+
+    // 2. moe_w2_reg_bn_body (10.8% of decode) prefetches next kt-tile weights before s_x barrier + dot16.
+    let w2_s = live_cu.find("moe_w2_reg_bn_body(").unwrap();
+    let w2_slice = &live_cu[w2_s..w2_s + 2600];
+    assert!(
+        w2_slice.contains("rc_next") && w2_slice.contains("sc_next"),
+        "moe_w2_reg_bn_body must software-pipeline rc_next/sc_next across kt tiles"
+    );
+
+    // 3. draft_lmhead_nvfp4 (8.7% of decode) pipelines iter=0..2 with raw_next/sc_next.
+    let dl_s = live_cu.find("pro6000_draft_lmhead_nvfp4_logits_sm120a(").unwrap();
+    let dl_slice = &live_cu[dl_s..dl_s + 2400];
+    assert!(
+        dl_slice.contains("raw_next") && dl_slice.contains("sc_next"),
+        "draft_lmhead_nvfp4 must software-pipeline raw_next/sc_next across iter 0..2"
+    );
+
+    // 4. lmhead_exact_fp8 bn & c1 (9.3% of decode) pipeline blk=lane16..96 with f_next/sc_next.
+    let lc_s = live_cu.find("pro6000_lmhead_exact_fp8_fp32acc_c1_sm120a(").unwrap();
+    let lc_slice = &live_cu[lc_s..lc_s + 2800];
+    assert!(
+        lc_slice.contains("f_next") && lc_slice.contains("sc_next"),
+        "lmhead_exact_fp8_c1 must software-pipeline f_next/sc_next across blk steps"
+    );
+    let lb_s = live_cu.find("pro6000_lmhead_exact_fp8_fp32acc_bn_sm120a(").unwrap();
+    let lb_slice = &live_cu[lb_s..lb_s + 3000];
+    assert!(
+        lb_slice.contains("f_next") && lb_slice.contains("sc_next"),
+        "lmhead_exact_fp8_bn must software-pipeline f_next/sc_next across blk steps"
+    );
+}

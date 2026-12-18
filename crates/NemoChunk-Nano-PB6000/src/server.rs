@@ -2912,6 +2912,8 @@ async fn handle_realtime_ws(
     let mut read_buf = vec![0u8; 64 * 1024];
 
     let mut instructions = String::new();
+    let mut staged_messages: Vec<Value> = Vec::new();
+    let mut staged_tools: Option<Vec<Value>> = None;
     let mut effort = ReasoningEffort::High;
     let mut default_max_tokens = 2048usize;
     let mut default_temp = MISTRAL_RECOMMENDED_TEMPERATURE;
@@ -2919,9 +2921,18 @@ async fn handle_realtime_ws(
     let mut draft_text = String::new();
     let mut committed_text = String::new();
     let mut prefetched_tokens = 0usize;
+    let (warm_ack_tx, mut warm_ack_rx) =
+        tokio_mpsc::unbounded_channel::<crate::live_gpu_ffi::WarmPrefixAck>();
 
     loop {
-        let n = socket.read(&mut read_buf).await?;
+        let n = tokio::select! {
+            res = socket.read(&mut read_buf) => res?,
+            Some(ack) = warm_ack_rx.recv() => {
+                let frame = format_prefix_warmed_frame(&ack);
+                socket.write_all(&encode_server_text_frame(&frame)).await?;
+                continue;
+            }
+        };
         if n == 0 {
             break;
         }
@@ -2961,6 +2972,12 @@ async fn handle_realtime_ws(
                                 if let Some(ins) = s.get("instructions").and_then(|x| x.as_str()) {
                                     instructions = ins.to_string();
                                 }
+                                if let Some(msgs) = s.get("messages").and_then(|x| x.as_array()) {
+                                    staged_messages = msgs.clone();
+                                }
+                                if let Some(tools) = s.get("tools").and_then(|x| x.as_array()) {
+                                    staged_tools = Some(tools.clone());
+                                }
                                 if let Some(eff) =
                                     s.get("reasoning_effort").and_then(|x| x.as_str())
                                     && let Some(e) = ReasoningEffort::parse(eff)
@@ -2984,6 +3001,88 @@ async fn handle_realtime_ws(
                             }
                             let ack = json!({ "type": "session.updated" }).to_string();
                             socket.write_all(&encode_server_text_frame(&ack)).await?;
+                            if !zdr
+                                && (!instructions.is_empty()
+                                    || !staged_messages.is_empty()
+                                    || staged_tools.is_some())
+                                && let Some(live) = live_runtime
+                            {
+                                let msgs = build_session_prefix_messages(
+                                    &instructions,
+                                    &staged_messages,
+                                    "",
+                                );
+                                let toks = render_openai_messages_mistral_v15(
+                                    &live.tokenizer,
+                                    &msgs,
+                                    staged_tools.as_deref(),
+                                    effort,
+                                    false,
+                                );
+                                let aligned = (toks.len() / 64) * 64;
+                                if aligned > prefetched_tokens {
+                                    prefetched_tokens = aligned;
+                                }
+                                let rx = live
+                                    .worker
+                                    .warm_prefix_with_ack(tenant_id.to_string(), toks);
+                                spawn_ws_warm_ack(warm_ack_tx.clone(), rx);
+                            }
+                        }
+                        "prefix.warm" | "cache.warm" => {
+                            if let Some((msgs, tools, warm_eff)) =
+                                parse_universal_warm_payload(&v, effort)
+                            {
+                                if v.get("messages").is_some()
+                                    || v.get("system").is_some()
+                                    || v.get("instructions").is_some()
+                                {
+                                    staged_messages = msgs.clone();
+                                }
+                                if tools.is_some() {
+                                    staged_tools = tools.clone();
+                                }
+                                effort = warm_eff;
+                                if !zdr
+                                    && let Some(live) = live_runtime
+                                {
+                                    let toks = render_openai_messages_mistral_v15(
+                                        &live.tokenizer,
+                                        &msgs,
+                                        tools.as_deref(),
+                                        warm_eff,
+                                        v.get("strip_trailing_inst_end")
+                                            .and_then(|x| x.as_bool())
+                                            .unwrap_or(false),
+                                    );
+                                    let acking = json!({
+                                        "type": "prefix.warming",
+                                        "prefix_tokens": toks.len()
+                                    })
+                                    .to_string();
+                                    socket.write_all(&encode_server_text_frame(&acking)).await?;
+                                    let rx = live
+                                        .worker
+                                        .warm_prefix_with_ack(tenant_id.to_string(), toks);
+                                    spawn_ws_warm_ack(warm_ack_tx.clone(), rx);
+                                } else {
+                                    let skipped = format_prefix_warmed_frame(
+                                        &crate::live_gpu_ffi::WarmPrefixAck {
+                                            status: if zdr {
+                                                "skipped_zdr"
+                                            } else {
+                                                "skipped_no_gpu"
+                                            },
+                                            prefix_tokens: 0,
+                                            aligned_tokens: 0,
+                                            cached_tokens: 0,
+                                            cache_hit: false,
+                                            elapsed_ms: 0.0,
+                                        },
+                                    );
+                                    socket.write_all(&encode_server_text_frame(&skipped)).await?;
+                                }
+                            }
                         }
                         "input_buffer.append" | "input_text_buffer.append" => {
                             if let Some(delta) = v.get("delta").and_then(|x| x.as_str()) {
@@ -2992,18 +3091,25 @@ async fn handle_realtime_ws(
                                     && !zdr
                                     && let Some(live) = live_runtime
                                 {
-                                    let msgs = build_realtime_messages(&instructions, &draft_text);
+                                    let msgs = build_session_prefix_messages(
+                                        &instructions,
+                                        &staged_messages,
+                                        &draft_text,
+                                    );
                                     let toks = render_openai_messages_mistral_v15(
                                         &live.tokenizer,
                                         &msgs,
-                                        None,
+                                        staged_tools.as_deref(),
                                         effort,
                                         true,
                                     );
                                     let aligned = (toks.len() / 64) * 64;
                                     if aligned > prefetched_tokens {
                                         prefetched_tokens = aligned;
-                                        live.worker.warm_prefix(tenant_id.to_string(), toks);
+                                        let rx = live
+                                            .worker
+                                            .warm_prefix_with_ack(tenant_id.to_string(), toks);
+                                        spawn_ws_warm_ack(warm_ack_tx.clone(), rx);
                                     }
                                 }
                             }
@@ -3013,6 +3119,31 @@ async fn handle_realtime_ws(
                         "input_buffer.set" | "input_text_buffer.set" => {
                             if let Some(text) = v.get("text").and_then(|x| x.as_str()) {
                                 draft_text = text.to_string();
+                                if live_typing_enabled
+                                    && !zdr
+                                    && let Some(live) = live_runtime
+                                {
+                                    let msgs = build_session_prefix_messages(
+                                        &instructions,
+                                        &staged_messages,
+                                        &draft_text,
+                                    );
+                                    let toks = render_openai_messages_mistral_v15(
+                                        &live.tokenizer,
+                                        &msgs,
+                                        staged_tools.as_deref(),
+                                        effort,
+                                        true,
+                                    );
+                                    let aligned = (toks.len() / 64) * 64;
+                                    if aligned >= 64 {
+                                        prefetched_tokens = aligned;
+                                        let rx = live
+                                            .worker
+                                            .warm_prefix_with_ack(tenant_id.to_string(), toks);
+                                        spawn_ws_warm_ack(warm_ack_tx.clone(), rx);
+                                    }
+                                }
                             }
                             let ack = json!({ "type": "input_buffer.ack" }).to_string();
                             socket.write_all(&encode_server_text_frame(&ack)).await?;
@@ -3074,11 +3205,20 @@ async fn handle_realtime_ws(
                             };
 
                             if let Some(live) = live_runtime {
-                                let msgs = build_realtime_messages(&instructions, &prompt_text);
+                                let msgs = build_session_prefix_messages(
+                                    &instructions,
+                                    &staged_messages,
+                                    &prompt_text,
+                                );
+                                let tools_c = staged_tools.clone();
                                 let tok_c = Arc::clone(&live.tokenizer);
                                 let prompt_tokens = tokio::task::spawn_blocking(move || {
                                     render_openai_messages_mistral_v15(
-                                        &tok_c, &msgs, None, effort, false,
+                                        &tok_c,
+                                        &msgs,
+                                        tools_c.as_deref(),
+                                        effort,
+                                        false,
                                     )
                                 })
                                 .await?;
@@ -3287,6 +3427,92 @@ fn build_realtime_messages(instructions: &str, user_text: &str) -> Vec<Value> {
     msgs
 }
 
+fn build_session_prefix_messages(
+    instructions: &str,
+    staged_messages: &[Value],
+    user_text: &str,
+) -> Vec<Value> {
+    if staged_messages.is_empty() {
+        return build_realtime_messages(instructions, user_text);
+    }
+    let mut out = staged_messages.to_vec();
+    if !instructions.is_empty()
+        && !out
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(|r| r.as_str())
+            .is_some_and(|r| r == "system")
+    {
+        out.insert(0, json!({ "role": "system", "content": instructions }));
+    }
+    if !user_text.is_empty() {
+        out.push(json!({ "role": "user", "content": user_text }));
+    }
+    out
+}
+
+pub fn parse_universal_warm_payload(
+    v: &Value,
+    default_effort: ReasoningEffort,
+) -> Option<(Vec<Value>, Option<Vec<Value>>, ReasoningEffort)> {
+    let ev = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    if ev != "prefix.warm" && ev != "cache.warm" {
+        return None;
+    }
+    let eff = v
+        .get("reasoning_effort")
+        .and_then(|x| x.as_str())
+        .and_then(ReasoningEffort::parse)
+        .unwrap_or(default_effort);
+    let tools = v.get("tools").and_then(|x| x.as_array()).cloned();
+    let mut msgs: Vec<Value> = v
+        .get("messages")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(sys) = v
+        .get("system")
+        .or_else(|| v.get("instructions"))
+        .and_then(|x| x.as_str())
+        && !sys.is_empty()
+    {
+        msgs.insert(0, json!({ "role": "system", "content": sys }));
+    }
+    if let Some(prompt) = v.get("prompt").and_then(|x| x.as_str())
+        && !prompt.is_empty()
+    {
+        msgs.push(json!({ "role": "user", "content": prompt }));
+    }
+    if msgs.is_empty() && tools.is_none() {
+        return None;
+    }
+    Some((msgs, tools, eff))
+}
+
+pub fn format_prefix_warmed_frame(ack: &crate::live_gpu_ffi::WarmPrefixAck) -> String {
+    json!({
+        "type": "prefix.warmed",
+        "status": ack.status,
+        "prefix_tokens": ack.prefix_tokens,
+        "aligned_tokens": ack.aligned_tokens,
+        "cached_tokens": ack.cached_tokens,
+        "cache_hit": ack.cache_hit,
+        "elapsed_ms": ack.elapsed_ms,
+    })
+    .to_string()
+}
+
+fn spawn_ws_warm_ack(
+    tx_out: tokio_mpsc::UnboundedSender<crate::live_gpu_ffi::WarmPrefixAck>,
+    rx: tokio::sync::oneshot::Receiver<crate::live_gpu_ffi::WarmPrefixAck>,
+) {
+    tokio::spawn(async move {
+        if let Ok(ack) = rx.await {
+            let _ = tx_out.send(ack);
+        }
+    });
+}
+
 async fn handle_opencode_prefill_ws(
     socket: &mut TcpStream,
     cfg: &ServerConfig,
@@ -3307,9 +3533,18 @@ async fn handle_opencode_prefill_ws(
     let mut staged_messages: Vec<Value> = Vec::new();
     let mut staged_tools: Option<Vec<Value>> = None;
     let mut staged_effort = ReasoningEffort::High;
+    let (warm_ack_tx, mut warm_ack_rx) =
+        tokio_mpsc::unbounded_channel::<crate::live_gpu_ffi::WarmPrefixAck>();
 
     loop {
-        let m = socket.read(&mut read_buf).await?;
+        let m = tokio::select! {
+            res = socket.read(&mut read_buf) => res?,
+            Some(ack) = warm_ack_rx.recv() => {
+                let frame = format_prefix_warmed_frame(&ack);
+                socket.write_all(&encode_server_text_frame(&frame)).await?;
+                continue;
+            }
+        };
         if m == 0 {
             break;
         }
@@ -3377,13 +3612,68 @@ async fn handle_opencode_prefill_ws(
                                 _ => None,
                             };
                             if let Some(toks) = warm_tokens {
-                                live.worker.warm_prefix(tenant_id.to_string(), toks);
+                                let rx = live
+                                    .worker
+                                    .warm_prefix_with_ack(tenant_id.to_string(), toks);
+                                spawn_ws_warm_ack(warm_ack_tx.clone(), rx);
                             }
                         }
                         let reply_json = oc_handler.handle_message(oc_msg);
                         if !reply_json.is_empty() {
                             let out = encode_server_text_frame(&reply_json);
                             let _ = socket.write_all(&out).await;
+                        }
+                    } else if let Ok(v) = serde_json::from_slice::<Value>(&frame.payload)
+                        && let Some((msgs, tools, warm_eff)) =
+                            parse_universal_warm_payload(&v, staged_effort)
+                    {
+                        if v.get("messages").is_some()
+                            || v.get("system").is_some()
+                            || v.get("instructions").is_some()
+                        {
+                            staged_messages = msgs.clone();
+                        }
+                        if tools.is_some() {
+                            staged_tools = tools.clone();
+                        }
+                        staged_effort = warm_eff;
+                        if !zdr
+                            && let Some(live) = live_runtime
+                        {
+                            let toks = render_openai_messages_mistral_v15(
+                                &live.tokenizer,
+                                &msgs,
+                                tools.as_deref(),
+                                warm_eff,
+                                v.get("strip_trailing_inst_end")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false),
+                            );
+                            let acking = json!({
+                                "type": "prefix.warming",
+                                "prefix_tokens": toks.len()
+                            })
+                            .to_string();
+                            let _ = socket.write_all(&encode_server_text_frame(&acking)).await;
+                            let rx = live
+                                .worker
+                                .warm_prefix_with_ack(tenant_id.to_string(), toks);
+                            spawn_ws_warm_ack(warm_ack_tx.clone(), rx);
+                        } else {
+                            let skipped =
+                                format_prefix_warmed_frame(&crate::live_gpu_ffi::WarmPrefixAck {
+                                    status: if zdr {
+                                        "skipped_zdr"
+                                    } else {
+                                        "skipped_no_gpu"
+                                    },
+                                    prefix_tokens: 0,
+                                    aligned_tokens: 0,
+                                    cached_tokens: 0,
+                                    cache_hit: false,
+                                    elapsed_ms: 0.0,
+                                });
+                            let _ = socket.write_all(&encode_server_text_frame(&skipped)).await;
                         }
                     } else if let Ok(cmd) =
                         serde_json::from_slice::<WsClientCommand>(&frame.payload)

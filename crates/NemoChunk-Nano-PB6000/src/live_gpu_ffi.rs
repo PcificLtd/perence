@@ -1154,9 +1154,20 @@ pub struct LiveJobRequest {
     pub tx: tokio_mpsc::UnboundedSender<LiveJobEvent>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WarmPrefixAck {
+    pub status: &'static str,
+    pub prefix_tokens: usize,
+    pub aligned_tokens: usize,
+    pub cached_tokens: usize,
+    pub cache_hit: bool,
+    pub elapsed_ms: f64,
+}
+
 pub struct LiveWarmRequest {
     pub prompt_tokens: Vec<u32>,
     pub tenant_id: String,
+    pub ack_tx: Option<tokio::sync::oneshot::Sender<WarmPrefixAck>>,
 }
 
 enum WorkerCommand {
@@ -1220,11 +1231,18 @@ impl LiveBatchWorker {
             .map_err(|_| anyhow::anyhow!("GPU worker channel closed"))
     }
 
-    pub fn warm_prefix(&self, tenant_id: String, prompt_tokens: Vec<u32>) {
+    pub fn warm_prefix_with_ack(
+        &self,
+        tenant_id: String,
+        prompt_tokens: Vec<u32>,
+    ) -> tokio::sync::oneshot::Receiver<WarmPrefixAck> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let _ = self.cmd_tx.send(WorkerCommand::WarmPrefix(LiveWarmRequest {
             prompt_tokens,
             tenant_id,
+            ack_tx: Some(ack_tx),
         }));
+        ack_rx
     }
 
     pub fn clear_prefix_cache(&self) {
@@ -1340,6 +1358,32 @@ struct InProgressPrefill {
     cached_tokens: usize,
     restore_ms: f64,
     age_ticks: usize,
+    is_warm_only: bool,
+    orig_prefix_tokens: usize,
+    warm_started: Option<Instant>,
+    warm_ack: Option<tokio::sync::oneshot::Sender<WarmPrefixAck>>,
+}
+
+fn push_warm_dedup(pending_warm: &mut VecDeque<LiveWarmRequest>, incoming: LiveWarmRequest) {
+    let mut kept = VecDeque::with_capacity(pending_warm.len() + 1);
+    while let Some(old) = pending_warm.pop_front() {
+        if old.tenant_id == incoming.tenant_id {
+            if let Some(tx) = old.ack_tx {
+                let _ = tx.send(WarmPrefixAck {
+                    status: "superseded",
+                    prefix_tokens: old.prompt_tokens.len(),
+                    aligned_tokens: (old.prompt_tokens.len() / 64) * 64,
+                    cached_tokens: 0,
+                    cache_hit: false,
+                    elapsed_ms: 0.0,
+                });
+            }
+        } else {
+            kept.push_back(old);
+        }
+    }
+    kept.push_back(incoming);
+    *pending_warm = kept;
 }
 
 fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<WorkerCommand>) {
@@ -1357,7 +1401,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
         {
             match cmd_rx.recv() {
                 Ok(WorkerCommand::Generate(req)) => pending_gen.push_back(req),
-                Ok(WorkerCommand::WarmPrefix(w)) => pending_warm.push_back(w),
+                Ok(WorkerCommand::WarmPrefix(w)) => push_warm_dedup(&mut pending_warm, w),
                 Ok(WorkerCommand::ClearCache) => engine.clear_prefix_cache(),
                 Err(_) => break,
             }
@@ -1365,13 +1409,19 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 WorkerCommand::Generate(req) => pending_gen.push_back(req),
-                WorkerCommand::WarmPrefix(w) => pending_warm.push_back(w),
+                WorkerCommand::WarmPrefix(w) => push_warm_dedup(&mut pending_warm, w),
                 WorkerCommand::ClearCache => engine.clear_prefix_cache(),
             }
         }
 
         active.retain(|a| !a.cancel.load(Ordering::Relaxed) && !a.tx.is_closed());
-        in_progress.retain(|p| !p.req.cancel.load(Ordering::Relaxed) && !p.req.tx.is_closed());
+        in_progress.retain(|p| {
+            if p.is_warm_only {
+                p.warm_ack.as_ref().is_none_or(|tx| !tx.is_closed())
+            } else {
+                !p.req.cancel.load(Ordering::Relaxed) && !p.req.tx.is_closed()
+            }
+        });
 
         let admit_cap = 64usize;
         let mut admitted = 0usize;
@@ -1449,7 +1499,138 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 cached_tokens,
                 restore_ms,
                 age_ticks: 0,
+                is_warm_only: false,
+                orig_prefix_tokens: 0,
+                warm_started: None,
+                warm_ack: None,
             });
+        }
+
+        // Admit background WebSocket prefix-warm jobs into the chunked prefill pipeline so they
+        // yield to live requests and overlap via Green Context instead of blocking the GPU.
+        if pending_gen.is_empty() && !pending_warm.is_empty() && in_progress.len() < 64 {
+            let warm_tenant_busy = pending_warm
+                .front()
+                .is_some_and(|w| in_progress.iter().any(|p| p.is_warm_only && p.req.tenant_id == w.tenant_id));
+            if !warm_tenant_busy {
+                let warm = pending_warm.pop_front().expect("non-empty pending_warm");
+                let orig_len = warm.prompt_tokens.len();
+                let aligned = (orig_len / 64) * 64;
+                if engine.prefix_cache_mode() == PrefixCacheMode::Off {
+                    if let Some(tx) = warm.ack_tx {
+                        let _ = tx.send(WarmPrefixAck {
+                            status: "skipped_disabled",
+                            prefix_tokens: orig_len,
+                            aligned_tokens: aligned,
+                            cached_tokens: 0,
+                            cache_hit: false,
+                            elapsed_ms: 0.0,
+                        });
+                    }
+                } else if aligned < 64 {
+                    if let Some(tx) = warm.ack_tx {
+                        let _ = tx.send(WarmPrefixAck {
+                            status: "skipped_too_short",
+                            prefix_tokens: orig_len,
+                            aligned_tokens: 0,
+                            cached_tokens: 0,
+                            cache_hit: false,
+                            elapsed_ms: 0.0,
+                        });
+                    }
+                } else {
+                    let has_room = if active.is_empty() && in_progress.is_empty() {
+                        true
+                    } else {
+                        let stats = engine.stats();
+                        if stats.total_kv_pages > 0 {
+                            let needed_pages = (aligned / 64) + 2;
+                            let decode_reserve = (active.len() + in_progress.len()) * 4 + 16;
+                            let usable_pages = (stats
+                                .free_kv_pages
+                                .saturating_add(stats.reclaimable_kv_pages))
+                            .max(0) as usize;
+                            usable_pages >= needed_pages + decode_reserve
+                        } else {
+                            true
+                        }
+                    };
+                    if !has_room {
+                        pending_warm.push_front(warm);
+                    } else if let Some(guard) = engine.acquire_slot_guard() {
+                        let t_warm = Instant::now();
+                        let slot = guard.slot();
+                        let toks = warm.prompt_tokens[..aligned].to_vec();
+                        let (rolling, end_h, end_vd) =
+                            rolling_tenant_prefix_hashes_64_vision_with_end(
+                                &warm.tenant_id,
+                                &toks,
+                                &[],
+                                &[],
+                            );
+                        let restored = engine.restore_longest_prefix(slot, &rolling, &toks);
+                        if restored >= aligned {
+                            if let Some(tx) = warm.ack_tx {
+                                let _ = tx.send(WarmPrefixAck {
+                                    status: "hit",
+                                    prefix_tokens: orig_len,
+                                    aligned_tokens: aligned,
+                                    cached_tokens: restored,
+                                    cache_hit: true,
+                                    elapsed_ms: t_warm.elapsed().as_secs_f64() * 1000.0,
+                                });
+                            }
+                            drop(guard);
+                        } else {
+                            let mut snapshot_stops: Vec<(usize, u64, u64)> = Vec::new();
+                            for &(plen, h, vd) in &rolling {
+                                if plen <= restored || plen >= aligned {
+                                    continue;
+                                }
+                                if plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_TOKENS) {
+                                    snapshot_stops.push((plen, h, vd));
+                                }
+                            }
+                            let (dummy_tx, _) = tokio_mpsc::unbounded_channel();
+                            in_progress.push(InProgressPrefill {
+                                guard,
+                                req: LiveJobRequest {
+                                    prompt_tokens: toks,
+                                    img_positions: Vec::new(),
+                                    img_embeds_bf16: Vec::new(),
+                                    tenant_id: warm.tenant_id,
+                                    allow_cache: true,
+                                    sampling: LiveSamplingParams {
+                                        temperature: 0.0,
+                                        top_p: 1.0,
+                                        min_p: 0.005,
+                                        seed: 42,
+                                    },
+                                    max_tokens: 0,
+                                    enable_mtp: false,
+                                    cancel: Arc::new(AtomicBool::new(false)),
+                                    tx: dummy_tx,
+                                },
+                                next_pos: restored,
+                                aligned_prefix_len: aligned,
+                                snapshot_stops,
+                                next_snap_idx: 0,
+                                final_hash: end_h,
+                                final_vision_digest: end_vd,
+                                cached_tokens: restored,
+                                restore_ms: t_warm.elapsed().as_secs_f64() * 1000.0,
+                                age_ticks: 0,
+                                is_warm_only: true,
+                                orig_prefix_tokens: orig_len,
+                                warm_started: Some(t_warm),
+                                warm_ack: warm.ack_tx,
+                            });
+                        }
+                    } else {
+                        pending_warm.push_front(warm);
+                    }
+                }
+            }
         }
 
         let max_rem_prefill = in_progress
@@ -1475,12 +1656,19 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 .enumerate()
                 .min_by_key(|(_, pf)| {
                     let rem = pf.req.prompt_tokens.len().saturating_sub(pf.next_pos);
-                    rem.saturating_sub(pf.age_ticks.saturating_mul(256))
+                    (
+                        usize::from(pf.is_warm_only),
+                        rem.saturating_sub(pf.age_ticks.saturating_mul(256)),
+                    )
                 })
                 .map(|(idx, _)| idx)
                 .unwrap_or(0);
             let mut pf = in_progress.swap_remove(best_idx);
-            if pf.req.cancel.load(Ordering::Relaxed) || pf.req.tx.is_closed() {
+            if pf.is_warm_only {
+                if pf.warm_ack.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    continue;
+                }
+            } else if pf.req.cancel.load(Ordering::Relaxed) || pf.req.tx.is_closed() {
                 continue;
             }
             let slot = pf.guard.slot();
@@ -1499,6 +1687,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 (pf.next_pos + rem_budget).min(prompt_len)
             };
             let is_final = target_end == prompt_len;
+            let sample_last = is_final && !pf.is_warm_only;
             let vision_batch = if pf.req.img_positions.is_empty() {
                 None
             } else {
@@ -1539,7 +1728,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             pf_tokens,
                             pf_range,
                             vision_batch,
-                            is_final,
+                            sample_last,
                             pf_sampling,
                         );
                         pf_done_ref.store(true, Ordering::Release);
@@ -1617,7 +1806,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                     &pf.req.prompt_tokens,
                     pf.next_pos..target_end,
                     vision_batch,
-                    is_final,
+                    sample_last,
                     pf.req.sampling,
                 )
             };
@@ -1640,82 +1829,90 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                     }
                     let _ = pf.aligned_prefix_len;
                     if is_final {
-                        let _ = pf.req.tx.send(LiveJobEvent::PrefillReady {
-                            cached_tokens: pf.cached_tokens,
-                            restore_ms: pf.restore_ms,
-                        });
-                        if pf.req.tx.send(LiveJobEvent::Token(tok)).is_err()
-                            || tok == EOS_TOKEN_ID
-                            || pf.req.max_tokens <= 1
-                        {
-                            let _ = pf.req.tx.send(LiveJobEvent::Done);
+                        if pf.is_warm_only {
+                            let _ = engine.snapshot_prefix_on(
+                                slot,
+                                pf.final_hash,
+                                pf.final_vision_digest,
+                                &pf.req.prompt_tokens,
+                                false,
+                            );
+                            if let Some(tx) = pf.warm_ack.take() {
+                                let elapsed_ms = pf
+                                    .warm_started
+                                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                                    .unwrap_or(pf.restore_ms);
+                                let _ = tx.send(WarmPrefixAck {
+                                    status: "cached",
+                                    prefix_tokens: pf.orig_prefix_tokens,
+                                    aligned_tokens: prompt_len,
+                                    cached_tokens: pf.cached_tokens,
+                                    cache_hit: pf.cached_tokens > 0,
+                                    elapsed_ms,
+                                });
+                            }
                         } else {
-                            let mut loop_guard = LiveLoopGuard::new();
-                            let _ = loop_guard.push(tok);
-                            let slot_tokens = if pf.req.allow_cache
-                                && engine.prefix_cache_mode() != PrefixCacheMode::Off
-                            {
-                                pf.req.prompt_tokens
-                            } else {
-                                Vec::new()
-                            };
-                            let allow_cache = pf.req.allow_cache
-                                && engine.prefix_cache_mode() != PrefixCacheMode::Off;
-                            active.push(ActiveDecodeSlot {
-                                guard: pf.guard,
-                                last_tok: tok,
-                                emitted: 1,
-                                max_tokens: pf.req.max_tokens,
-                                sampling: pf.req.sampling,
-                                enable_mtp: pf.req.enable_mtp,
-                                loop_guard,
-                                loop_escape_steps: 0,
-                                slot_tokens,
-                                running_hash: pf.final_hash,
-                                vision_digest: pf.final_vision_digest,
-                                allow_cache,
-                                cancel: pf.req.cancel,
-                                tx: pf.req.tx,
+                            let _ = pf.req.tx.send(LiveJobEvent::PrefillReady {
+                                cached_tokens: pf.cached_tokens,
+                                restore_ms: pf.restore_ms,
                             });
+                            if pf.req.tx.send(LiveJobEvent::Token(tok)).is_err()
+                                || tok == EOS_TOKEN_ID
+                                || pf.req.max_tokens <= 1
+                            {
+                                let _ = pf.req.tx.send(LiveJobEvent::Done);
+                            } else {
+                                let mut loop_guard = LiveLoopGuard::new();
+                                let _ = loop_guard.push(tok);
+                                let slot_tokens = if pf.req.allow_cache
+                                    && engine.prefix_cache_mode() != PrefixCacheMode::Off
+                                {
+                                    pf.req.prompt_tokens
+                                } else {
+                                    Vec::new()
+                                };
+                                let allow_cache = pf.req.allow_cache
+                                    && engine.prefix_cache_mode() != PrefixCacheMode::Off;
+                                active.push(ActiveDecodeSlot {
+                                    guard: pf.guard,
+                                    last_tok: tok,
+                                    emitted: 1,
+                                    max_tokens: pf.req.max_tokens,
+                                    sampling: pf.req.sampling,
+                                    enable_mtp: pf.req.enable_mtp,
+                                    loop_guard,
+                                    loop_escape_steps: 0,
+                                    slot_tokens,
+                                    running_hash: pf.final_hash,
+                                    vision_digest: pf.final_vision_digest,
+                                    allow_cache,
+                                    cancel: pf.req.cancel,
+                                    tx: pf.req.tx,
+                                });
+                            }
                         }
                     } else {
                         in_progress.push(pf);
                     }
                 }
                 Err(err) => {
-                    let _ = pf.req.tx.send(LiveJobEvent::Error(err.to_string()));
-                }
-            }
-        }
-
-        if pending_gen.is_empty()
-            && in_progress.is_empty()
-            && !pending_warm.is_empty()
-            && engine.prefix_cache_mode() != PrefixCacheMode::Off
-            && let Some(guard) = engine.acquire_slot_guard()
-        {
-            let warm = pending_warm.pop_front().expect("non-empty pending_warm");
-            let aligned = (warm.prompt_tokens.len() / 64) * 64;
-            if aligned >= 64 {
-                let h = hash_tenant_prefix(&warm.tenant_id, &warm.prompt_tokens[..aligned]);
-                let slot = guard.slot();
-                if engine.restore_prefix(slot, h, 0, &warm.prompt_tokens[..aligned]) == 0
-                    && engine
-                        .prefill_and_sample(
-                            slot,
-                            &warm.prompt_tokens[..aligned],
-                            0,
-                            false,
-                            LiveSamplingParams {
-                                temperature: 0.0,
-                                top_p: 1.0,
-                                min_p: 0.005,
-                                seed: 42,
-                            },
-                        )
-                        .is_ok()
-                {
-                    let _ = engine.snapshot_prefix(slot, h, 0, &warm.prompt_tokens[..aligned]);
+                    if pf.is_warm_only {
+                        if let Some(tx) = pf.warm_ack.take() {
+                            let _ = tx.send(WarmPrefixAck {
+                                status: "error",
+                                prefix_tokens: pf.orig_prefix_tokens,
+                                aligned_tokens: prompt_len,
+                                cached_tokens: pf.cached_tokens,
+                                cache_hit: false,
+                                elapsed_ms: pf
+                                    .warm_started
+                                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                                    .unwrap_or(0.0),
+                            });
+                        }
+                    } else {
+                        let _ = pf.req.tx.send(LiveJobEvent::Error(err.to_string()));
+                    }
                 }
             }
         }

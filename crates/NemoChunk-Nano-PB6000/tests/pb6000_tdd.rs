@@ -842,3 +842,60 @@ fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
     assert!(ffi_rs.contains("let mut out = [EOS_TOKEN_ID; 6];"));
     assert!(ffi_rs.contains("(emitted as usize).clamp(1, 6)"));
 }
+
+#[test]
+fn tdd_universal_ws_prefix_warm_helpers_and_chunked_invariants() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::WarmPrefixAck;
+    use nemochunk_nano_pb6000::server::{format_prefix_warmed_frame, parse_universal_warm_payload};
+
+    let payload = json!({
+        "type": "prefix.warm",
+        "system": "You are a sharp coding assistant.",
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "prompt": "Check main.rs",
+        "reasoning_effort": "none"
+    });
+    let (msgs, tools, eff) =
+        parse_universal_warm_payload(&payload, ReasoningEffort::High).unwrap();
+    assert_eq!(eff, ReasoningEffort::None);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[1]["role"], "user");
+    assert_eq!(tools.unwrap().len(), 1);
+
+    let cache_alias = json!({
+        "type": "cache.warm",
+        "instructions": "Repo context here."
+    });
+    let (m2, _, eff2) =
+        parse_universal_warm_payload(&cache_alias, ReasoningEffort::Low).unwrap();
+    assert_eq!(eff2, ReasoningEffort::Low);
+    assert_eq!(m2[0]["content"], "Repo context here.");
+
+    assert!(parse_universal_warm_payload(&json!({"type": "other"}), ReasoningEffort::High).is_none());
+
+    let frame = format_prefix_warmed_frame(&WarmPrefixAck {
+        status: "cached",
+        prefix_tokens: 1050,
+        aligned_tokens: 1024,
+        cached_tokens: 512,
+        cache_hit: true,
+        elapsed_ms: 12.5,
+    });
+    let v: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(v["type"], "prefix.warmed");
+    assert_eq!(v["status"], "cached");
+    assert_eq!(v["aligned_tokens"], 1024);
+    assert_eq!(v["cached_tokens"], 512);
+    assert_eq!(v["cache_hit"], true);
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let srv_rs = std::fs::read_to_string(manifest.join("src/server.rs")).unwrap();
+    assert!(ffi_rs.contains("push_warm_dedup"));
+    assert!(ffi_rs.contains("is_warm_only"));
+    assert!(ffi_rs.contains("warm_prefix_with_ack"));
+    assert!(srv_rs.contains("spawn_ws_warm_ack"));
+    assert!(srv_rs.contains(r#""prefix.warm" | "cache.warm""#));
+    assert!(!srv_rs.contains(".warm_prefix("));
+}

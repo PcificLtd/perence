@@ -94,6 +94,15 @@ __device__ __forceinline__ void cp_async_16b(void* smem_ptr, const void* gmem_pt
 #endif
 }
 
+__device__ __forceinline__ void cp_async_16b_l2_256b(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t s = smem_u32_addr(smem_ptr);
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(s), "l"(gmem_ptr));
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -351,23 +360,6 @@ __global__ void pro6000_swizzle_sf_kernel(
     }
 }
 
-__global__ void pro6000_swizzle_sf_batched_kernel(
-    const uint8_t* __restrict__ src,
-    uint8_t* __restrict__ dst,
-    int rows,
-    int cols) {
-    const int num_ct4 = (cols + 3) >> 2;
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int total = rows * cols;
-    if (idx < total) {
-        const size_t e = static_cast<size_t>(blockIdx.y);
-        const size_t mat_sz = static_cast<size_t>(total);
-        const int r = idx / cols;
-        const int c = idx - r * cols;
-        dst[e * mat_sz + sf_swizzle_idx(r, c, num_ct4)] = src[e * mat_sz + idx];
-    }
-}
-
 __global__ void pro6000_quant_fp16_to_nvfp4_swz_kernel(
     const __half* __restrict__ x_fp16,
     uint8_t* __restrict__ x_pk,
@@ -485,11 +477,9 @@ struct BlockWeights {
     float moe_sh_w2_ts = 1.0f;
     const uint8_t* moe_w1_u8 = nullptr;
     const uint8_t* moe_w1_sc = nullptr;
-    const uint8_t* moe_w1_sc_swz = nullptr;
     const float* moe_w1_ts = nullptr;
     const uint8_t* moe_w2_u8 = nullptr;
     const uint8_t* moe_w2_sc = nullptr;
-    const uint8_t* moe_w2_sc_swz = nullptr;
     const float* moe_w2_ts = nullptr;
 };
 
@@ -2818,11 +2808,11 @@ pro6000_moe_grouped_w1_db64_sm120a(
                         const int c16 = (idx & 7) << 4;
                         const int sc = swz128(r, c16);
                         if (r < mt) {
-                            cp_async_16b(&s_x_pk[st][r][sc], lat_pk_m + (size_t)s_toks[r] * 384 + pk0 + c16);
+                            cp_async_16b_l2_256b(&s_x_pk[st][r][sc], lat_pk_m + (size_t)s_toks[r] * 384 + pk0 + c16);
                         } else {
                             *reinterpret_cast<uint4*>(&s_x_pk[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
                         }
-                        cp_async_16b(&s_w_pk[st][r][sc], w_base + (size_t)r * 384 + pk0 + c16);
+                        cp_async_16b_l2_256b(&s_w_pk[st][r][sc], w_base + (size_t)r * 384 + pk0 + c16);
                     }
                     if (tid < 64) {
                         if (tid < mt) {
@@ -2980,11 +2970,11 @@ pro6000_moe_grouped_w2_db64_sm120a(
                     const int c16 = (idx & 7) << 4;
                     const int sc = swz128(r, c16);
                     if (r < mt) {
-                        cp_async_16b(&s_x_pk[st][r][sc], mid_pk_pairs + (size_t)s_pairs[r] * 2048 + pk0 + c16);
+                        cp_async_16b_l2_256b(&s_x_pk[st][r][sc], mid_pk_pairs + (size_t)s_pairs[r] * 2048 + pk0 + c16);
                     } else {
                         *reinterpret_cast<uint4*>(&s_x_pk[st][r][sc]) = make_uint4(0u, 0u, 0u, 0u);
                     }
-                    cp_async_16b(&s_w_pk[st][r][sc], w_base + (size_t)r * 2048 + pk0 + c16);
+                    cp_async_16b_l2_256b(&s_w_pk[st][r][sc], w_base + (size_t)r * 2048 + pk0 + c16);
                 }
                 if (tid < 64) {
                     if (tid < mt) {
@@ -3059,172 +3049,6 @@ pro6000_moe_grouped_w2_db64_sm120a(
                 }
             }
             __syncthreads();
-        }
-    }
-    pdl_launch_dependents();
-}
-
-// ---------- Batch C: Strided cuBLASLt NVFP4 MoE Glue Kernels ----------
-
-constexpr int kMoeStridedNCapMax = 112;
-constexpr int kMoeStridedNPad = 128;
-
-__global__ void pro6000_moe_overflow_build_kernel(
-    const int32_t* __restrict__ d_num_uniq,
-    const int32_t* __restrict__ uniq_eids,
-    const int32_t* __restrict__ grp_starts,
-    const int32_t* __restrict__ grp_lens,
-    int n_cap,
-    int32_t* __restrict__ ovf_uniq_eids,
-    int32_t* __restrict__ ovf_grp_starts,
-    int32_t* __restrict__ ovf_grp_lens,
-    int32_t* __restrict__ ovf_num_uniq) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    const int n_uniq = *d_num_uniq;
-    int u = 0;
-    for (int g = 0; g < n_uniq; ++g) {
-        const int len = grp_lens[g];
-        if (len > n_cap) {
-            ovf_uniq_eids[u] = uniq_eids[g];
-            ovf_grp_starts[u] = grp_starts[g] + n_cap;
-            ovf_grp_lens[u] = len - n_cap;
-            ++u;
-        }
-    }
-    *ovf_num_uniq = u;
-}
-
-__global__ void pro6000_moe_gather_strided_nvfp4_kernel(
-    const int32_t* __restrict__ d_num_uniq,
-    const int32_t* __restrict__ uniq_eids,
-    const int32_t* __restrict__ grp_starts,
-    const int32_t* __restrict__ grp_lens,
-    const int32_t* __restrict__ sorted_pairs,
-    const uint8_t* __restrict__ lat_pk_m,
-    const uint8_t* __restrict__ lat_sc_m,
-    int n_cap,
-    uint8_t* __restrict__ dst_x_pk,
-    uint8_t* __restrict__ dst_x_sc) {
-    pdl_wait_prior();
-    const int g = blockIdx.x;
-    if (g >= *d_num_uniq) {
-        pdl_launch_dependents();
-        return;
-    }
-    const int eid = uniq_eids[g];
-    const int p0 = grp_starts[g];
-    const int cnt = min(grp_lens[g], n_cap);
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    uint8_t* dst_sc_e = dst_x_sc + (size_t)eid * (kMoeStridedNPad * 48);
-    for (int n = warp; n < cnt; n += 8) {
-        const int tok = sorted_pairs[p0 + n] / 10;
-        const uint4* src_pk = reinterpret_cast<const uint4*>(lat_pk_m + (size_t)tok * 384);
-        uint4* dst_pk = reinterpret_cast<uint4*>(dst_x_pk + ((size_t)eid * n_cap + n) * 384);
-        if (lane < 24) dst_pk[lane] = src_pk[lane];
-        const uint8_t* src_sc = lat_sc_m + (size_t)tok * 48;
-        for (int c = lane; c < 48; c += 32) {
-            dst_sc_e[sf_swizzle_idx(n, c, 12)] = src_sc[c];
-        }
-    }
-    pdl_launch_dependents();
-}
-
-__global__ void pro6000_moe_w1_relu2_quant_strided_kernel(
-    const int32_t* __restrict__ d_num_uniq,
-    const int32_t* __restrict__ uniq_eids,
-    const int32_t* __restrict__ grp_lens,
-    const float* __restrict__ w1_ts,
-    const __nv_bfloat16* __restrict__ w1_bf16,
-    int n_cap,
-    uint8_t* __restrict__ mid_pk,
-    uint8_t* __restrict__ mid_sc) {
-    pdl_wait_prior();
-    const int g = blockIdx.x;
-    if (g >= *d_num_uniq) {
-        pdl_launch_dependents();
-        return;
-    }
-    const int eid = uniq_eids[g];
-    const int cnt = min(grp_lens[g], n_cap);
-    const float ts = w1_ts[eid];
-    const int grp = threadIdx.x; // 0..255 -> exact 16-elem NVFP4 block of 4096!
-    uint8_t* mid_sc_e = mid_sc + (size_t)eid * (kMoeStridedNPad * 256);
-    for (int n = 0; n < cnt; ++n) {
-        const size_t tok_off = (size_t)eid * n_cap + n;
-        const uint4* src4 = reinterpret_cast<const uint4*>(w1_bf16 + tok_off * 4096 + grp * 16);
-        const uint4 u0 = src4[0];
-        const uint4 u1 = src4[1];
-        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
-        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
-        float vals[16];
-        float amax = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 f0 = __bfloat1622float2(b0[j]);
-            const float2 f1 = __bfloat1622float2(b1[j]);
-            const float v0 = squared_relu_clamped_f32(f0.x * ts, 16.0f);
-            const float v1 = squared_relu_clamped_f32(f0.y * ts, 16.0f);
-            const float v2 = squared_relu_clamped_f32(f1.x * ts, 16.0f);
-            const float v3 = squared_relu_clamped_f32(f1.y * ts, 16.0f);
-            vals[j * 2] = v0;
-            vals[j * 2 + 1] = v1;
-            vals[8 + j * 2] = v2;
-            vals[8 + j * 2 + 1] = v3;
-            amax = fmaxf(amax, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
-        }
-        const float raw_sc = fmaxf(amax / 6.0f, 1.0f / 512.0f);
-        const __nv_fp8_e4m3 sc_fp8(fminf(raw_sc, 448.0f));
-        const float eff_sc = float(sc_fp8);
-        const float inv_sc = (amax > 0.0f && eff_sc > 0.0f) ? (1.0f / eff_sc) : 0.0f;
-        uint8_t pk[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            pk[j] = pack_e2m1x2_f32(vals[j * 2] * inv_sc, vals[j * 2 + 1] * inv_sc);
-        }
-        *reinterpret_cast<uint2*>(mid_pk + tok_off * 2048 + grp * 8) = *reinterpret_cast<const uint2*>(pk);
-        mid_sc_e[sf_swizzle_idx(n, grp, 64)] = sc_fp8.__x;
-    }
-    pdl_launch_dependents();
-}
-
-__global__ void pro6000_moe_scatter_strided_kernel(
-    const int32_t* __restrict__ d_num_uniq,
-    const int32_t* __restrict__ uniq_eids,
-    const int32_t* __restrict__ grp_starts,
-    const int32_t* __restrict__ grp_lens,
-    const int32_t* __restrict__ sorted_pairs,
-    const float* __restrict__ top_w_m,
-    const float* __restrict__ w2_ts,
-    const __nv_bfloat16* __restrict__ w2_bf16,
-    int n_cap,
-    float* __restrict__ pair_out_f32_m) {
-    pdl_wait_prior();
-    const int g = blockIdx.x;
-    if (g >= *d_num_uniq) {
-        pdl_launch_dependents();
-        return;
-    }
-    const int eid = uniq_eids[g];
-    const int p0 = grp_starts[g];
-    const int cnt = min(grp_lens[g], n_cap);
-    const float ts = w2_ts[eid];
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    for (int n = warp; n < cnt; n += 8) {
-        const int p = sorted_pairs[p0 + n];
-        const float wt = top_w_m[p] * ts;
-        const uint4* src = reinterpret_cast<const uint4*>(w2_bf16 + ((size_t)eid * n_cap + n) * 768);
-        float4* dst = reinterpret_cast<float4*>(pair_out_f32_m + (size_t)p * 768);
-        for (int u = lane; u < 96; u += 32) {
-            const uint4 r = src[u];
-            const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&r);
-            const float2 f0 = __bfloat1622float2(bp[0]);
-            const float2 f1 = __bfloat1622float2(bp[1]);
-            const float2 f2 = __bfloat1622float2(bp[2]);
-            const float2 f3 = __bfloat1622float2(bp[3]);
-            dst[u * 2] = make_float4(f0.x * wt, f0.y * wt, f1.x * wt, f1.y * wt);
-            dst[u * 2 + 1] = make_float4(f2.x * wt, f2.y * wt, f3.x * wt, f3.y * wt);
         }
     }
     pdl_launch_dependents();
@@ -5560,7 +5384,7 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
 
     __shared__ __align__(16) uint8_t s_kv[2][32][528];
     __shared__ __align__(16) uint8_t s_q[16][256];
-    __shared__ __align__(16) uint8_t s_vt[256][36];
+    __shared__ __align__(16) uint8_t s_vt[256][32];
     __shared__ __align__(16) uint8_t s_p[2][16][32];
     __shared__ float s_qsc[16][2];
     __shared__ float s_sc[16][32];
@@ -5604,8 +5428,8 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
                 const int kk = warp * 8 + rr;
                 const int pos = use_sparse ? topk[kb + kk] : (kb + kk);
                 const uint8_t* row = kv_pool + (((size_t)page_table[pos >> 6] * 64 + (pos & 63)) * 528);
-                cp_async_16b(&s_kv[stage][kk][lane * 16], row + lane * 16);
-                if (lane == 0) cp_async_16b(&s_kv[stage][kk][512], row + 512);
+                cp_async_16b_l2_256b(&s_kv[stage][kk][lane * 16], row + lane * 16);
+                if (lane == 0) cp_async_16b_l2_256b(&s_kv[stage][kk][512], row + 512);
             }
         } else {
             for (int rr = 0; rr < 8; ++rr) {
@@ -5664,14 +5488,31 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
         s_sc[gid + 8][kn0 + tg * 2]     = sa0[2] * q1l * sc0[0] + sa1[2] * q1h * sc0[1];
         s_sc[gid + 8][kn0 + tg * 2 + 1] = sa0[3] * q1l * sc1[0] + sa1[3] * q1h * sc1[1];
 
+        // 4x4 hardware __byte_perm register transpose into conflict-free 4B-swizzled uint32_t s_vt[256][32].
         #pragma unroll
-        for (int rr = 0; rr < 8; ++rr) {
-            const int kk = warp * 8 + rr;
+        for (int grp = 0; grp < 2; ++grp) {
+            const int k0 = warp * 8 + grp * 4;
             const int d0 = lane * 8;
-            const uint2 r8 = *reinterpret_cast<const uint2*>(&s_kv[cur][kk][256 + d0]);
-            const uint8_t* vb = reinterpret_cast<const uint8_t*>(&r8);
-            #pragma unroll
-            for (int q = 0; q < 8; ++q) s_vt[d0 + q][kk] = vb[q];
+            const uint2 r0 = *reinterpret_cast<const uint2*>(&s_kv[cur][k0 + 0][256 + d0]);
+            const uint2 r1 = *reinterpret_cast<const uint2*>(&s_kv[cur][k0 + 1][256 + d0]);
+            const uint2 r2 = *reinterpret_cast<const uint2*>(&s_kv[cur][k0 + 2][256 + d0]);
+            const uint2 r3 = *reinterpret_cast<const uint2*>(&s_kv[cur][k0 + 3][256 + d0]);
+            auto store_tr4 = [&](int d_off, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+                const uint32_t ab0 = __byte_perm(a, b, 0x5140u);
+                const uint32_t ab1 = __byte_perm(a, b, 0x7362u);
+                const uint32_t cd0 = __byte_perm(c, d, 0x5140u);
+                const uint32_t cd1 = __byte_perm(c, d, 0x7362u);
+                const uint32_t o0 = __byte_perm(ab0, cd0, 0x5410u);
+                const uint32_t o1 = __byte_perm(ab0, cd0, 0x7632u);
+                const uint32_t o2 = __byte_perm(ab1, cd1, 0x5410u);
+                const uint32_t o3 = __byte_perm(ab1, cd1, 0x7632u);
+                *reinterpret_cast<uint32_t*>(&s_vt[d_off + 0][k0 ^ (((d_off + 0) & 7) << 2)]) = o0;
+                *reinterpret_cast<uint32_t*>(&s_vt[d_off + 1][k0 ^ (((d_off + 1) & 7) << 2)]) = o1;
+                *reinterpret_cast<uint32_t*>(&s_vt[d_off + 2][k0 ^ (((d_off + 2) & 7) << 2)]) = o2;
+                *reinterpret_cast<uint32_t*>(&s_vt[d_off + 3][k0 ^ (((d_off + 3) & 7) << 2)]) = o3;
+            };
+            store_tr4(d0,     r0.x, r1.x, r2.x, r3.x);
+            store_tr4(d0 + 4, r0.y, r1.y, r2.y, r3.y);
         }
         __syncthreads();
 
@@ -5725,8 +5566,9 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
         for (int c = 0; c < 8; ++c) {
             float dt[4] = {};
             const int d_col = warp * 64 + c * 8 + gid;
-            const uint32_t rb0 = *reinterpret_cast<const uint32_t*>(&s_vt[d_col][tg * 4]);
-            const uint32_t rb1 = *reinterpret_cast<const uint32_t*>(&s_vt[d_col][16 + tg * 4]);
+            const int vt_swz = (d_col & 7) << 2;
+            const uint32_t rb0 = *reinterpret_cast<const uint32_t*>(&s_vt[d_col][(tg * 4) ^ vt_swz]);
+            const uint32_t rb1 = *reinterpret_cast<const uint32_t*>(&s_vt[d_col][(16 + tg * 4) ^ vt_swz]);
             mma_fp8_m16n8k32(dt, ra[0], ra[1], ra[2], ra[3], rb0, rb1);
             o_acc[c][0] = fmaf(o_acc[c][0], a_lo, dt[0] * ps_lo);
             o_acc[c][1] = fmaf(o_acc[c][1], a_lo, dt[1] * ps_lo);
@@ -7261,23 +7103,6 @@ struct Pro6000LiveEngine {
     float* d_pf_pair_f32 = nullptr;
     int32_t *d_pf_uniq_eids = nullptr, *d_pf_grp_starts = nullptr, *d_pf_grp_lens = nullptr;
     int32_t *d_pf_sorted_pairs = nullptr, *d_pf_num_uniq = nullptr;
-    uint8_t* d_moe_s_x_pk = nullptr;
-    uint8_t* d_moe_s_x_sc = nullptr;
-    __nv_bfloat16* d_moe_s_w1_bf16 = nullptr;
-    uint8_t* d_moe_s_mid_pk = nullptr;
-    uint8_t* d_moe_s_mid_sc = nullptr;
-    __nv_bfloat16* d_moe_s_w2_bf16 = nullptr;
-    int32_t *d_ovf_uniq_eids = nullptr, *d_ovf_grp_starts = nullptr, *d_ovf_grp_lens = nullptr, *d_ovf_num_uniq = nullptr;
-    struct StridedMoePlan {
-        cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lC = nullptr, lD = nullptr;
-        cublasLtMatmulDesc_t op = nullptr;
-        cublasLtMatmulAlgo_t algo{};
-        bool valid = false;
-    };
-    std::unordered_map<int, StridedMoePlan> moe_w1_plans;
-    std::unordered_map<int, StridedMoePlan> moe_w2_plans;
-    int cublaslt_moe_enabled = 1;
-    int cublaslt_moe_ncap_override = 0;
     int cond_graph_enabled = 1;
     float* d_pf_l2_norms = nullptr;
     __nv_bfloat16* d_pf_mtp_h_in = nullptr;
@@ -8546,120 +8371,16 @@ struct Pro6000LiveEngine {
                         pro6000_quant_fp16_to_nvfp4_kernel,
                         d_pf_lat_fp16, d_pf_x_nv_pk, d_pf_x_nv_sc, g_lat, 0);
                 }
-                const bool use_strided_moe = cublaslt_moe_enabled && cublas_lt && d_cublas_ws
-                    && w.moe_w1_sc_swz && w.moe_w2_sc_swz
-                    && d_moe_s_x_pk && d_moe_s_x_sc && d_moe_s_w1_bf16
-                    && d_moe_s_mid_pk && d_moe_s_mid_sc && d_moe_s_w2_bf16
-                    && d_ovf_num_uniq && m_tok >= 512;
-                bool strided_ran = false;
-                if (use_strided_moe) {
-                    int n_cap = cublaslt_moe_ncap_override > 0
-                        ? std::max(16, std::min(kMoeStridedNCapMax, (cublaslt_moe_ncap_override + 15) & ~15))
-                        : std::min(kMoeStridedNCapMax, std::max(32, (((m_tok * 10) / 512) + 31) & ~15));
-                    auto get_plan = [&](bool is_w1) -> StridedMoePlan* {
-                        auto& map = is_w1 ? moe_w1_plans : moe_w2_plans;
-                        auto it = map.find(n_cap);
-                        if (it != map.end()) return it->second.valid ? &it->second : nullptr;
-                        StridedMoePlan pl{};
-                        const int M = is_w1 ? 4096 : 768;
-                        const int K = is_w1 ? 768 : 4096;
-                        const int B = 512;
-                        const int64_t offA = (int64_t)M * K / 2;
-                        const int64_t offB = (int64_t)n_cap * K / 2;
-                        const int64_t offD = (int64_t)M * n_cap;
-                        cublasLtMatrixLayoutCreate(&pl.lA, CUDA_R_4F_E2M1, K, M, K);
-                        cublasLtMatrixLayoutCreate(&pl.lB, CUDA_R_4F_E2M1, K, n_cap, K);
-                        cublasLtMatrixLayoutCreate(&pl.lC, CUDA_R_16BF, M, n_cap, M);
-                        cublasLtMatrixLayoutCreate(&pl.lD, CUDA_R_16BF, M, n_cap, M);
-                        cublasLtMatrixLayoutSetAttribute(pl.lA, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &B, sizeof(B));
-                        cublasLtMatrixLayoutSetAttribute(pl.lB, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &B, sizeof(B));
-                        cublasLtMatrixLayoutSetAttribute(pl.lC, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &B, sizeof(B));
-                        cublasLtMatrixLayoutSetAttribute(pl.lD, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &B, sizeof(B));
-                        cublasLtMatrixLayoutSetAttribute(pl.lA, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &offA, sizeof(offA));
-                        cublasLtMatrixLayoutSetAttribute(pl.lB, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &offB, sizeof(offB));
-                        cublasLtMatrixLayoutSetAttribute(pl.lC, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &offD, sizeof(offD));
-                        cublasLtMatrixLayoutSetAttribute(pl.lD, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &offD, sizeof(offD));
-                        cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-                        cublasOperation_t trA = CUBLAS_OP_T, trB = CUBLAS_OP_N;
-                        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &trA, sizeof(trA));
-                        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &trB, sizeof(trB));
-                        cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-                        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof(sm));
-                        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof(sm));
-                        const void* b_sc = is_w1 ? (const void*)d_moe_s_x_sc : (const void*)d_moe_s_mid_sc;
-                        const void* dummy_a = is_w1 ? (const void*)w.moe_w1_sc_swz : (const void*)w.moe_w2_sc_swz;
-                        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_a, sizeof(void*));
-                        cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sc, sizeof(void*));
-                        cublasLtMatmulPreference_t pref = nullptr;
-                        size_t ws = 32ULL << 20;
-                        cublasLtMatmulPreferenceCreate(&pref);
-                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-                        cublasLtMatmulHeuristicResult_t res{};
-                        int ret = 0;
-                        if (cublasLtMatmulAlgoGetHeuristic(cublas_lt, pl.op, pl.lA, pl.lB, pl.lC, pl.lD, pref, 1, &res, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
-                            pl.algo = res.algo;
-                            pl.valid = true;
-                        }
-                        cublasLtMatmulPreferenceDestroy(pref);
-                        auto inserted = map.emplace(n_cap, pl);
-                        return inserted.first->second.valid ? &inserted.first->second : nullptr;
-                    };
-                    StridedMoePlan* p1 = get_plan(true);
-                    StridedMoePlan* p2 = get_plan(false);
-                    if (p1 && p2) {
-                        pro6000_moe_overflow_build_kernel<<<1, 1, 0, pf_s>>>(
-                            d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, n_cap,
-                            d_ovf_uniq_eids, d_ovf_grp_starts, d_ovf_grp_lens, d_ovf_num_uniq);
-                        launch_pdl(pf_s, dim3(512, 1, 1), dim3(256, 1, 1),
-                            pro6000_moe_gather_strided_nvfp4_kernel,
-                            d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                            d_pf_x_nv_pk, d_pf_x_nv_sc, n_cap, d_moe_s_x_pk, d_moe_s_x_sc);
-                        const void* a_sc1 = w.moe_w1_sc_swz;
-                        const void* a_sc2 = w.moe_w2_sc_swz;
-                        const float alpha = 1.0f, beta = 0.0f;
-                        const size_t ws = 32ULL << 20;
-                        cublasLtMatmulDescSetAttribute(p1->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc1, sizeof(void*));
-                        if (cublasLtMatmul(cublas_lt, p1->op, &alpha, w.moe_w1_u8, p1->lA, d_moe_s_x_pk, p1->lB,
-                                &beta, d_moe_s_w1_bf16, p1->lC, d_moe_s_w1_bf16, p1->lD, &p1->algo, d_cublas_ws, ws, pf_s) == CUBLAS_STATUS_SUCCESS) {
-                            launch_pdl(pf_s, dim3(512, 1, 1), dim3(256, 1, 1),
-                                pro6000_moe_w1_relu2_quant_strided_kernel,
-                                d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_lens, w.moe_w1_ts, d_moe_s_w1_bf16,
-                                n_cap, d_moe_s_mid_pk, d_moe_s_mid_sc);
-                            cublasLtMatmulDescSetAttribute(p2->op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sc2, sizeof(void*));
-                            if (cublasLtMatmul(cublas_lt, p2->op, &alpha, w.moe_w2_u8, p2->lA, d_moe_s_mid_pk, p2->lB,
-                                    &beta, d_moe_s_w2_bf16, p2->lC, d_moe_s_w2_bf16, p2->lD, &p2->algo, d_cublas_ws, ws, pf_s) == CUBLAS_STATUS_SUCCESS) {
-                                launch_pdl(pf_s, dim3(512, 1, 1), dim3(256, 1, 1),
-                                    pro6000_moe_scatter_strided_kernel,
-                                    d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                                    d_pf_top_w, w.moe_w2_ts, d_moe_s_w2_bf16, n_cap, d_pf_pair_f32);
-                                // Exact overflow sweep (no-op exit when ovf_num_uniq == 0).
-                                launch_pdl(pf_s, dim3(188 * 2, 1, 1), dim3(256, 1, 1),
-                                    pro6000_moe_grouped_w1_db64_sm120a,
-                                    w.moe_w1_u8, w.moe_w1_sc, w.moe_w1_ts,
-                                    d_ovf_num_uniq, d_ovf_uniq_eids, d_ovf_grp_starts, d_ovf_grp_lens, d_pf_sorted_pairs,
-                                    d_pf_x_nv_pk, d_pf_x_nv_sc, d_pf_lat_fp16, d_pf_moe_pk, d_pf_moe_sc);
-                                launch_pdl(pf_s, dim3(188 * 2, 1, 1), dim3(256, 1, 1),
-                                    pro6000_moe_grouped_w2_db64_sm120a,
-                                    w.moe_w2_u8, w.moe_w2_sc, w.moe_w2_ts,
-                                    d_ovf_num_uniq, d_ovf_uniq_eids, d_ovf_grp_starts, d_ovf_grp_lens, d_pf_sorted_pairs,
-                                    d_pf_top_w, d_pf_moe_pk, d_pf_moe_sc, d_pf_pair_f32);
-                                strided_ran = true;
-                            }
-                        }
-                    }
-                }
-                if (!strided_ran) {
-                    launch_pdl(pf_s, dim3(188 * 2, 1, 1), dim3(256, 1, 1),
-                        pro6000_moe_grouped_w1_db64_sm120a,
-                        w.moe_w1_u8, w.moe_w1_sc, w.moe_w1_ts,
-                        d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                        d_pf_x_nv_pk, d_pf_x_nv_sc, d_pf_lat_fp16, d_pf_moe_pk, d_pf_moe_sc);
-                    launch_pdl(pf_s, dim3(188 * 2, 1, 1), dim3(256, 1, 1),
-                        pro6000_moe_grouped_w2_db64_sm120a,
-                        w.moe_w2_u8, w.moe_w2_sc, w.moe_w2_ts,
-                        d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                        d_pf_top_w, d_pf_moe_pk, d_pf_moe_sc, d_pf_pair_f32);
-                }
+                launch_pdl(pf_s, dim3(188 * 2, 1, 1), dim3(256, 1, 1),
+                    pro6000_moe_grouped_w1_db64_sm120a,
+                    w.moe_w1_u8, w.moe_w1_sc, w.moe_w1_ts,
+                    d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
+                    d_pf_x_nv_pk, d_pf_x_nv_sc, d_pf_lat_fp16, d_pf_moe_pk, d_pf_moe_sc);
+                launch_pdl(pf_s, dim3(188 * 2, 1, 1), dim3(256, 1, 1),
+                    pro6000_moe_grouped_w2_db64_sm120a,
+                    w.moe_w2_u8, w.moe_w2_sc, w.moe_w2_ts,
+                    d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
+                    d_pf_top_w, d_pf_moe_pk, d_pf_moe_sc, d_pf_pair_f32);
 
                 launch_pdl(pf_s, dim3(m_tok, 1, 1), dim3(256, 1, 1),
                     pro6000_latent_rmsnorm_chunk_kernel,
@@ -10070,32 +9791,9 @@ void* pro6000_engine_create(
                              + swz_bytes_for(768, kDim / 16) + swz_bytes_for(kDim, 768 / 16);
         }
     }
-    size_t moe_exp_swz_bytes = 0;
-    if (const char* cm = std::getenv("PRO6000_CUBLASLT_MOE")) {
-        eng->cublaslt_moe_enabled = (std::atoi(cm) != 0) ? 1 : 0;
-    }
-    if (const char* cn = std::getenv("PRO6000_MOE_NCAP")) {
-        eng->cublaslt_moe_ncap_override = std::atoi(cn);
-    }
     if (const char* cc = std::getenv("PRO6000_COND_GRAPH")) {
         eng->cond_graph_enabled = (std::atoi(cc) != 0) ? 1 : 0;
     }
-    if (eng->cublaslt_moe_enabled) {
-        for (int b = 0; b < kBlocks; ++b) {
-            if (eng->specs[b].is_moe) {
-                moe_exp_swz_bytes += 512ULL * swz_bytes_for(4096, 768 / 16)
-                                   + 512ULL * swz_bytes_for(768, 4096 / 16);
-            }
-        }
-    }
-    size_t free_vram_pre_swz = 0, total_vram_pre_swz = 0;
-    cudaMemGetInfo(&free_vram_pre_swz, &total_vram_pre_swz);
-    // Only allocate the 512-expert swizzle slab when plenty of VRAM headroom remains (> 10 GiB after).
-    const bool alloc_moe_exp_swz = eng->cublaslt_moe_enabled
-        && moe_exp_swz_bytes > 0
-        && free_vram_pre_swz > (total_swz_bytes + moe_exp_swz_bytes + (10ULL << 30));
-    if (alloc_moe_exp_swz) total_swz_bytes += moe_exp_swz_bytes;
-    else if (eng->cublaslt_moe_enabled) eng->cublaslt_moe_enabled = 0;
     if (eng->mtp.loaded) {
         total_swz_bytes += swz_bytes_for(kDim, 6144 / 16) + swz_bytes_for(4608, kDim / 16);
     }
@@ -10129,20 +9827,6 @@ void* pro6000_engine_create(
                 w.moe_sh_w2_sc_swz = swz_one(w.moe_sh_w2_sc, kDim, 4096 / 16);
                 w.moe_lat_down_sc_swz = swz_one(w.moe_lat_down_sc, 768, kDim / 16);
                 w.moe_lat_up_sc_swz = swz_one(w.moe_lat_up_sc, kDim, 768 / 16);
-                if (alloc_moe_exp_swz && w.moe_w1_sc && w.moe_w2_sc) {
-                    const size_t w1_sz = 512ULL * swz_bytes_for(4096, 768 / 16);
-                    uint8_t* dst1 = eng->d_swz_scales_slab + swz_off;
-                    swz_off += w1_sz;
-                    pro6000_swizzle_sf_batched_kernel<<<dim3((4096 * 48 + 255) / 256, 512, 1), 256, 0, eng->stream>>>(
-                        w.moe_w1_sc, dst1, 4096, 48);
-                    w.moe_w1_sc_swz = dst1;
-                    const size_t w2_sz = 512ULL * swz_bytes_for(768, 4096 / 16);
-                    uint8_t* dst2 = eng->d_swz_scales_slab + swz_off;
-                    swz_off += w2_sz;
-                    pro6000_swizzle_sf_batched_kernel<<<dim3((768 * 256 + 255) / 256, 512, 1), 256, 0, eng->stream>>>(
-                        w.moe_w2_sc, dst2, 768, 256);
-                    w.moe_w2_sc_swz = dst2;
-                }
             }
         }
         if (eng->mtp.loaded) {
@@ -10351,18 +10035,6 @@ void* pro6000_engine_create(
     alloc_dev(&eng->d_pf_grp_lens, 512 * sizeof(int32_t), "d_pf_grp_lens");
     alloc_dev(&eng->d_pf_sorted_pairs, (size_t)kMaxChunkM * 10 * sizeof(int32_t), "d_pf_sorted_pairs");
     alloc_dev(&eng->d_pf_num_uniq, sizeof(int32_t), "d_pf_num_uniq");
-    if (eng->cublaslt_moe_enabled) {
-        alloc_dev(&eng->d_moe_s_x_pk, (size_t)512 * kMoeStridedNCapMax * 384, "d_moe_s_x_pk");
-        alloc_dev(&eng->d_moe_s_x_sc, (size_t)512 * kMoeStridedNPad * 48, "d_moe_s_x_sc");
-        alloc_dev(&eng->d_moe_s_w1_bf16, (size_t)512 * kMoeStridedNCapMax * 4096 * 2, "d_moe_s_w1_bf16");
-        alloc_dev(&eng->d_moe_s_mid_pk, (size_t)512 * kMoeStridedNCapMax * 2048, "d_moe_s_mid_pk");
-        alloc_dev(&eng->d_moe_s_mid_sc, (size_t)512 * kMoeStridedNPad * 256, "d_moe_s_mid_sc");
-        alloc_dev(&eng->d_moe_s_w2_bf16, (size_t)512 * kMoeStridedNCapMax * 768 * 2, "d_moe_s_w2_bf16");
-        alloc_dev(&eng->d_ovf_uniq_eids, 512 * sizeof(int32_t), "d_ovf_uniq_eids");
-        alloc_dev(&eng->d_ovf_grp_starts, 512 * sizeof(int32_t), "d_ovf_grp_starts");
-        alloc_dev(&eng->d_ovf_grp_lens, 512 * sizeof(int32_t), "d_ovf_grp_lens");
-        alloc_dev(&eng->d_ovf_num_uniq, sizeof(int32_t), "d_ovf_num_uniq");
-    }
     alloc_dev(&eng->d_pf_l2_norms, (size_t)kMaxChunkM * sizeof(float), "d_pf_l2_norms");
     alloc_dev(&eng->d_c1_gout, 1536 * sizeof(float), "d_c1_gout");
     alloc_dev(&eng->d_pf_last_fp16, kDim * 2, "d_pf_last_fp16");
@@ -10555,18 +10227,6 @@ void pro6000_engine_destroy(void* handle) {
                 if (eng->mtp_round_graphs[d][s]) cudaGraphExecDestroy(eng->mtp_round_graphs[d][s]);
             }
         }
-        auto destroy_moe_plans = [](std::unordered_map<int, Pro6000LiveEngine::StridedMoePlan>& m) {
-            for (auto& kv : m) {
-                if (kv.second.op) cublasLtMatmulDescDestroy(kv.second.op);
-                if (kv.second.lA) cublasLtMatrixLayoutDestroy(kv.second.lA);
-                if (kv.second.lB) cublasLtMatrixLayoutDestroy(kv.second.lB);
-                if (kv.second.lC) cublasLtMatrixLayoutDestroy(kv.second.lC);
-                if (kv.second.lD) cublasLtMatrixLayoutDestroy(kv.second.lD);
-            }
-            m.clear();
-        };
-        destroy_moe_plans(eng->moe_w1_plans);
-        destroy_moe_plans(eng->moe_w2_plans);
         for (int k = 0; k < Pro6000LiveEngine::kNumBuckets; ++k) {
             if (eng->batch_dense_graphs[k]) cudaGraphExecDestroy(eng->batch_dense_graphs[k]);
         }
@@ -10704,16 +10364,6 @@ void pro6000_engine_destroy(void* handle) {
         cudaFree(eng->d_pf_moe_mid);
         cudaFree(eng->d_pf_moe_pk);
         cudaFree(eng->d_pf_moe_sc);
-        cudaFree(eng->d_moe_s_x_pk);
-        cudaFree(eng->d_moe_s_x_sc);
-        cudaFree(eng->d_moe_s_w1_bf16);
-        cudaFree(eng->d_moe_s_mid_pk);
-        cudaFree(eng->d_moe_s_mid_sc);
-        cudaFree(eng->d_moe_s_w2_bf16);
-        cudaFree(eng->d_ovf_uniq_eids);
-        cudaFree(eng->d_ovf_grp_starts);
-        cudaFree(eng->d_ovf_grp_lens);
-        cudaFree(eng->d_ovf_num_uniq);
         cudaFree(eng->d_pf_pair_f32);
         cudaFree(eng->d_pf_uniq_eids);
         cudaFree(eng->d_pf_grp_starts);

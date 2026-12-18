@@ -1272,11 +1272,15 @@ fn tdd_blackwell_batch_b_tma_mbarrier_and_cluster_multicast_invariants() {
 
     // 2. Scattered sparse gathers keep parallel 128-thread cp.async (never serialized tid==0 TMA).
     let mqa_s = live_cu.find("pro6000_dsa_mqa_flash_prefill_fp8_kernel(").unwrap();
-    let mqa_slice = &live_cu[mqa_s..mqa_s + 3500];
+    let mqa_slice = &live_cu[mqa_s..mqa_s + 7500];
     assert!(
-        mqa_slice.contains("cp_async_16b(&s_kv[stage][kk][lane * 16]")
+        mqa_slice.contains("cp_async_16b_l2_256b(&s_kv[stage][kk][lane * 16]")
             && !mqa_slice.contains("tma_load_bulk_1d("),
-        "dsa_mqa sparse gather must use parallel cp_async_16b instead of serialized tid==0 TMA"
+        "dsa_mqa sparse gather must use parallel cp_async_16b_l2_256b instead of serialized tid==0 TMA"
+    );
+    assert!(
+        mqa_slice.contains("uint8_t s_vt[256][32];") && mqa_slice.contains("__byte_perm("),
+        "dsa_mqa should transpose s_vt[256][32] via __byte_perm into conflict-free uint32_t stores"
     );
     let idx_s = live_cu.find("pro6000_dsa_indexer_score_tc_prefill_kernel(").unwrap();
     let idx_slice = &live_cu[idx_s..idx_s + 3500];
@@ -1296,38 +1300,18 @@ fn tdd_blackwell_batch_b_tma_mbarrier_and_cluster_multicast_invariants() {
 }
 
 #[test]
-fn tdd_blackwell_batch_c_strided_cublaslt_moe_and_conditional_graphs_invariants() {
+fn tdd_blackwell_batch_c_conditional_graphs_and_l2_256b_invariants() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let live_cu = std::fs::read_to_string(
         manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
     )
     .unwrap();
 
-    // 1. CUDA 13.2 cuBLASLt strided NVFP4 MoE path + batched boot swizzle + exact overflow sweep.
-    assert!(
-        live_cu.contains("pro6000_swizzle_sf_batched_kernel"),
-        "missing batched 512-expert scale swizzle kernel"
-    );
-    assert!(
-        live_cu.contains("CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET"),
-        "missing cuBLASLt strided batch layout for NVFP4 MoE"
-    );
-    assert!(
-        live_cu.contains("pro6000_moe_gather_strided_nvfp4_kernel")
-            && live_cu.contains("pro6000_moe_w1_relu2_quant_strided_kernel")
-            && live_cu.contains("pro6000_moe_scatter_strided_kernel")
-            && live_cu.contains("pro6000_moe_overflow_build_kernel"),
-        "missing strided MoE gather/epilogue/scatter/overflow kernels"
-    );
-    assert!(
-        live_cu.contains("PRO6000_CUBLASLT_MOE") && live_cu.contains("PRO6000_MOE_NCAP"),
-        "missing runtime env toggles for strided MoE A/B benchmarking"
-    );
-    assert!(
-        live_cu.contains("cudaFree(eng->d_moe_s_w1_bf16)")
-            && live_cu.contains("cudaFree(eng->d_moe_s_w2_bf16)"),
-        "strided MoE scratch buffers must be freed in pro6000_engine_destroy"
-    );
+    // 1. Losing strided cuBLASLt MoE path removed cleanly (saves 6.1 GiB VRAM + beats strided on real text).
+    assert!(!live_cu.contains("PRO6000_CUBLASLT_MOE"));
+    assert!(!live_cu.contains("pro6000_swizzle_sf_batched_kernel"));
+    assert!(!live_cu.contains("pro6000_moe_gather_strided_nvfp4_kernel"));
+    assert!(live_cu.contains("cp.async.cg.shared.global.L2::256B"));
 
     // 2. CUDA 13.2 Conditional Graph IF node for GPU-side dense/sparse DSA dispatch.
     assert!(
@@ -1343,6 +1327,6 @@ fn tdd_blackwell_batch_c_strided_cublaslt_moe_and_conditional_graphs_invariants(
     );
     assert!(
         live_cu.contains("PRO6000_COND_GRAPH"),
-        "missing PRO6000_COND_GRAPH selector for A/B benchmarking conditional graphs"
+        "missing PRO6000_COND_GRAPH selector for conditional graphs"
     );
 }

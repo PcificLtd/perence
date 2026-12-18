@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -276,6 +276,16 @@ unsafe extern "C" {
         prefix_tokens: *const u32,
         prefix_len: i32,
     ) -> i32;
+    fn pro6000_engine_restore_longest_prefix(
+        handle: *mut std::ffi::c_void,
+        slot_idx: i32,
+        prefix_hashes: *const u64,
+        prefix_lens: *const i32,
+        vision_digests: *const u64,
+        num_candidates: i32,
+        full_tokens: *const u32,
+        full_tokens_len: i32,
+    ) -> i32;
     fn pro6000_engine_prefill_chunk(
         handle: *mut std::ffi::c_void,
         slot_idx: i32,
@@ -514,6 +524,49 @@ impl LiveGpuEngine {
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (slot, prefix_hash, vision_digest, prefix_tokens);
+            0
+        }
+    }
+
+    pub fn restore_longest_prefix(
+        &self,
+        slot: usize,
+        rolling: &[(usize, u64, u64)],
+        prompt_tokens: &[u32],
+    ) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            let prompt_len = prompt_tokens.len();
+            let mut hashes = Vec::with_capacity(rolling.len());
+            let mut lens = Vec::with_capacity(rolling.len());
+            let mut vds = Vec::with_capacity(rolling.len());
+            for &(probe_len, h, vd) in rolling.iter().rev() {
+                if probe_len < prompt_len && probe_len > 0 {
+                    hashes.push(h);
+                    lens.push(probe_len as i32);
+                    vds.push(vd);
+                }
+            }
+            if hashes.is_empty() {
+                return 0;
+            }
+            let n = unsafe {
+                pro6000_engine_restore_longest_prefix(
+                    self.handle,
+                    slot as i32,
+                    hashes.as_ptr(),
+                    lens.as_ptr(),
+                    vds.as_ptr(),
+                    hashes.len() as i32,
+                    prompt_tokens.as_ptr(),
+                    prompt_len as i32,
+                )
+            };
+            n.max(0) as usize
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (slot, rolling, prompt_tokens);
             0
         }
     }
@@ -1261,20 +1314,10 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                     &req.img_embeds_bf16,
                 );
                 if aligned_prefix_len >= 64 {
-                    for &(probe_len, h, vd) in rolling.iter().rev() {
-                        if probe_len >= prompt_len {
-                            continue;
-                        }
-                        let restored = engine.restore_prefix(
-                            slot,
-                            h,
-                            vd,
-                            &req.prompt_tokens[..probe_len],
-                        );
-                        if restored > 0 && restored < prompt_len {
-                            cached_tokens = restored;
-                            break;
-                        }
+                    let restored =
+                        engine.restore_longest_prefix(slot, &rolling, &req.prompt_tokens);
+                    if restored > 0 && restored < prompt_len {
+                        cached_tokens = restored;
                     }
                     for &(plen, h, vd) in &rolling {
                         if plen <= cached_tokens || plen >= prompt_len {
@@ -1976,6 +2019,179 @@ pub fn extract_openai_text_content(val: &Value) -> String {
     }
 }
 
+pub struct TokenChunkCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    order: VecDeque<TokenChunkEntry>,
+}
+
+struct TokenChunkEntry {
+    vocab_size: usize,
+    hash: u64,
+    text_bytes: Vec<u8>,
+    tokens: Vec<u32>,
+}
+
+impl TokenChunkCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn get(&mut self, vocab_size: usize, hash: u64, text: &[u8]) -> Option<Vec<u32>> {
+        let pos = self.order.iter().position(|e| {
+            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_slice() == text
+        })?;
+        let entry = self.order.remove(pos)?;
+        let toks = entry.tokens.clone();
+        self.order.push_back(entry);
+        Some(toks)
+    }
+
+    pub fn get_longest_delimited_prefix(
+        &mut self,
+        vocab_size: usize,
+        text: &str,
+        delim: &str,
+    ) -> Option<(usize, Vec<u32>)> {
+        let tbytes = text.as_bytes();
+        let dbytes = delim.as_bytes();
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, e) in self.order.iter().enumerate() {
+            if e.vocab_size != vocab_size || e.text_bytes.len() <= best_len {
+                continue;
+            }
+            let plen = e.text_bytes.len();
+            if plen + dbytes.len() < tbytes.len()
+                && tbytes[..plen] == e.text_bytes[..]
+                && tbytes[plen..plen + dbytes.len()] == dbytes[..]
+                && e.text_bytes.last().is_some_and(|b| !b.is_ascii_whitespace())
+                && tbytes[plen + dbytes.len()].is_ascii_alphanumeric()
+            {
+                best_idx = Some(i);
+                best_len = plen;
+            }
+        }
+        let pos = best_idx?;
+        let entry = self.order.remove(pos)?;
+        let toks = entry.tokens.clone();
+        let out_len = entry.text_bytes.len();
+        self.order.push_back(entry);
+        Some((out_len, toks))
+    }
+
+    pub fn insert(&mut self, vocab_size: usize, hash: u64, text: &[u8], tokens: Vec<u32>) {
+        let entry_bytes = text.len() + tokens.len() * std::mem::size_of::<u32>();
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|e| {
+            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_slice() == text
+        }) {
+            let old = self.order.remove(pos).expect("existing entry");
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.text_bytes.len() + old.tokens.len() * std::mem::size_of::<u32>());
+        }
+        while (self.order.len() >= self.max_entries || self.total_bytes + entry_bytes > self.max_bytes)
+            && !self.order.is_empty()
+        {
+            if let Some(evicted) = self.order.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(
+                    evicted.text_bytes.len() + evicted.tokens.len() * std::mem::size_of::<u32>(),
+                );
+            }
+        }
+        self.total_bytes += entry_bytes;
+        self.order.push_back(TokenChunkEntry {
+            vocab_size,
+            hash,
+            text_bytes: text.to_vec(),
+            tokens,
+        });
+    }
+}
+
+static TOKEN_CHUNK_CACHE: LazyLock<Mutex<TokenChunkCache>> =
+    LazyLock::new(|| Mutex::new(TokenChunkCache::new(32, 64 * 1024 * 1024)));
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn encode_cached(tok: &TekkenTokenizer, text: &str) -> Vec<u32> {
+    if text.len() < 256 || tok.vocab_size() < 10_000 {
+        return tok.encode(text);
+    }
+    let h = fnv1a_bytes(text.as_bytes());
+    let vsz = tok.vocab_size();
+    if let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock() {
+        if let Some(hit) = cache.get(vsz, h, text.as_bytes()) {
+            return hit;
+        }
+        if text.len() >= 4096
+            && let Some((plen, mut prefix_toks)) =
+                cache.get_longest_delimited_prefix(vsz, text, "\n\n")
+        {
+            drop(cache);
+            let rest = &text[plen..];
+            let sep_end = plen + 2;
+            let mut tail = tok.encode(&text[plen..sep_end]);
+            tail.extend_from_slice(&tok.encode(&text[sep_end..]));
+            let mut combined = Vec::with_capacity(prefix_toks.len() + tail.len());
+            combined.append(&mut prefix_toks);
+            combined.extend_from_slice(&tail);
+            if rest.len() > 256
+                && let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock()
+            {
+                cache.insert(vsz, h, text.as_bytes(), combined.clone());
+            }
+            return combined;
+        }
+    }
+    if text.len() >= 4096
+        && let Some(idx) = text.rfind("\n\n")
+        && idx >= 256
+        && idx + 2 < text.len()
+        && text.as_bytes()[idx - 1] != b' '
+        && text.as_bytes()[idx - 1] != b'\t'
+        && text.as_bytes()[idx - 1] != b'\n'
+        && text.as_bytes()[idx - 1] != b'\r'
+        && text.as_bytes()[idx + 2].is_ascii_alphanumeric()
+    {
+        let prefix_str = &text[..idx];
+        let sep_str = &text[idx..idx + 2];
+        let tail_str = &text[idx + 2..];
+        let ph = fnv1a_bytes(prefix_str.as_bytes());
+        let ptoks = tok.encode(prefix_str);
+        let mut combined = Vec::with_capacity(ptoks.len() + tail_str.len() / 2 + 4);
+        combined.extend_from_slice(&ptoks);
+        combined.extend_from_slice(&tok.encode(sep_str));
+        combined.extend_from_slice(&tok.encode(tail_str));
+        if let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock() {
+            cache.insert(vsz, ph, prefix_str.as_bytes(), ptoks);
+            cache.insert(vsz, h, text.as_bytes(), combined.clone());
+        }
+        return combined;
+    }
+    let encoded = tok.encode(text);
+    if let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock() {
+        cache.insert(vsz, h, text.as_bytes(), encoded.clone());
+    }
+    encoded
+}
+
 pub fn render_openai_messages_mistral_v15(
     tok: &TekkenTokenizer,
     messages: &[Value],
@@ -2008,7 +2224,7 @@ pub fn render_openai_messages_mistral_v15(
 
     if !sys_parts.is_empty() {
         ids.push(SYSTEM_PROMPT_START_ID);
-        ids.extend_from_slice(&tok.encode(&sys_parts.join("\n\n")));
+        ids.extend_from_slice(&encode_cached(tok, &sys_parts.join("\n\n")));
         ids.push(SYSTEM_PROMPT_END_ID);
     }
 
@@ -2016,7 +2232,7 @@ pub fn render_openai_messages_mistral_v15(
         && let Some(serialized) = serialize_tool_list_canonical(tool_list)
     {
         ids.push(AVAILABLE_TOOLS_START_ID);
-        ids.extend_from_slice(&tok.encode(&serialized));
+        ids.extend_from_slice(&encode_cached(tok, &serialized));
         ids.push(AVAILABLE_TOOLS_END_ID);
     }
 
@@ -2036,7 +2252,7 @@ pub fn render_openai_messages_mistral_v15(
         match role {
             "user" => {
                 ids.push(INST_START_TOKEN_ID);
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
                 ids.push(INST_END_TOKEN_ID);
             }
             "assistant" => {
@@ -2044,11 +2260,11 @@ pub fn render_openai_messages_mistral_v15(
                     && !rc.is_empty()
                 {
                     ids.push(THINK_START_TOKEN_ID);
-                    ids.extend_from_slice(&tok.encode(rc));
+                    ids.extend_from_slice(&encode_cached(tok, rc));
                     ids.push(THINK_END_TOKEN_ID);
                 }
                 if !text.is_empty() {
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -2063,7 +2279,7 @@ pub fn render_openai_messages_mistral_v15(
                         ids.push(ARGS_TOKEN_ID);
                         if let Some(args_val) = tc.get("function").and_then(|f| f.get("arguments")) {
                             let args_str = serialize_tool_arguments(args_val);
-                            ids.extend_from_slice(&tok.encode(&args_str));
+                            ids.extend_from_slice(&encode_cached(tok, &args_str));
                         }
                     }
                 }
@@ -2071,18 +2287,18 @@ pub fn render_openai_messages_mistral_v15(
             }
             "tool" => {
                 ids.push(TOOL_RESULTS_START_ID);
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
                 ids.push(TOOL_RESULTS_END_ID);
             }
             "system" | "developer" => {
                 if !text.is_empty() {
                     ids.push(SYSTEM_PROMPT_START_ID);
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                     ids.push(SYSTEM_PROMPT_END_ID);
                 }
             }
             _ => {
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
             }
         }
     }
@@ -2158,14 +2374,14 @@ pub fn render_multimodal_tokens_mistral_v15(
 
     if !sys_parts.is_empty() {
         ids.push(SYSTEM_PROMPT_START_ID);
-        ids.extend_from_slice(&tok.encode(&sys_parts.join("\n\n")));
+        ids.extend_from_slice(&encode_cached(tok, &sys_parts.join("\n\n")));
         ids.push(SYSTEM_PROMPT_END_ID);
     }
     if let Some(tool_list) = tools
         && let Some(serialized) = serialize_tool_list_canonical(tool_list)
     {
         ids.push(AVAILABLE_TOOLS_START_ID);
-        ids.extend_from_slice(&tok.encode(&serialized));
+        ids.extend_from_slice(&encode_cached(tok, &serialized));
         ids.push(AVAILABLE_TOOLS_END_ID);
     }
     if let Some(effort_str) = reasoning_effort.as_model_setting() {
@@ -2198,7 +2414,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                                 }
                             }
                         } else if let Some(txt) = p.get("text").and_then(|v| v.as_str()) {
-                            ids.extend_from_slice(&tok.encode(txt));
+                            ids.extend_from_slice(&encode_cached(tok, txt));
                         }
                     }
                 } else {
@@ -2206,7 +2422,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                         .get("content")
                         .map(extract_openai_text_content)
                         .unwrap_or_default();
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                 }
                 ids.push(INST_END_TOKEN_ID);
             }
@@ -2215,7 +2431,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     && !rc.is_empty()
                 {
                     ids.push(THINK_START_TOKEN_ID);
-                    ids.extend_from_slice(&tok.encode(rc));
+                    ids.extend_from_slice(&encode_cached(tok, rc));
                     ids.push(THINK_END_TOKEN_ID);
                 }
                 let text = msg
@@ -2223,7 +2439,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .map(extract_openai_text_content)
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -2238,7 +2454,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                         ids.push(ARGS_TOKEN_ID);
                         if let Some(args_val) = tc.get("function").and_then(|f| f.get("arguments")) {
                             let args_str = serialize_tool_arguments(args_val);
-                            ids.extend_from_slice(&tok.encode(&args_str));
+                            ids.extend_from_slice(&encode_cached(tok, &args_str));
                         }
                     }
                 }
@@ -2250,7 +2466,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .get("content")
                     .map(extract_openai_text_content)
                     .unwrap_or_default();
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
                 ids.push(TOOL_RESULTS_END_ID);
             }
             "system" | "developer" => {
@@ -2260,7 +2476,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .unwrap_or_default();
                 if !text.is_empty() {
                     ids.push(SYSTEM_PROMPT_START_ID);
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                     ids.push(SYSTEM_PROMPT_END_ID);
                 }
             }
@@ -2269,7 +2485,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .get("content")
                     .map(extract_openai_text_content)
                     .unwrap_or_default();
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
             }
         }
     }

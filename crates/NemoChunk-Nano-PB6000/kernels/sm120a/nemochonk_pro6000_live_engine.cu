@@ -9102,8 +9102,7 @@ void* pro6000_engine_create(
         alloc_dev(&eng->d_cublas_ws, 32ULL << 20, "d_cublas_ws");
     } else {
         eng->cublas_lt = nullptr;
-        fprintf(stderr, "PRO6000: cublasLtCreate failed, falling back to swz128 W4A4 kernel
-");
+        fprintf(stderr, "PRO6000: cublasLtCreate failed, falling back to swz128 W4A4 kernel\n");
     }
 
     long phys_pages = sysconf(_SC_PHYS_PAGES);

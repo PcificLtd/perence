@@ -1999,6 +1999,7 @@ pro6000_moe_grouped_w1_tile8_sm120a(
     const int32_t* __restrict__ sorted_pairs,
     const uint8_t* __restrict__ lat_pk_m,
     const uint8_t* __restrict__ lat_sc_m,
+    const __half* __restrict__ lat_fp16_m,
     __half* __restrict__ mid_fp16_pairs) {
     pdl_wait_prior();
     const int n_uniq = *d_num_uniq;
@@ -2010,10 +2011,9 @@ pro6000_moe_grouped_w1_tile8_sm120a(
     const int group_id = lane >> 2;
     const int tid_in_grp = lane & 3;
 
-    __shared__ __align__(16) union {
-        uint4 dec[108];
-        __half tc[32][264];
-    } s_buf;
+    __shared__ __align__(16) uint4 s_dec[108];
+    __shared__ __align__(16) uint8_t s_w1_pk[32][128];
+    __shared__ __align__(16) uint8_t s_w1_sc[32][16];
     __shared__ int32_t s_pairs[32];
     __shared__ int32_t s_toks[32];
 
@@ -2030,7 +2030,7 @@ pro6000_moe_grouped_w1_tile8_sm120a(
             const int p = sorted_pairs[p0];
             const int tok = p / 10;
             const uint4* xt = reinterpret_cast<const uint4*>(lat_fp16_m + (size_t)tok * 768);
-            if (tid < 96) s_buf.dec[smem_pad_u4(tid)] = xt[tid];
+            if (tid < 96) s_dec[smem_pad_u4(tid)] = xt[tid];
             __syncthreads();
             const int sub_row = tid >> 2;
             const int lane4 = tid & 3;
@@ -2054,12 +2054,12 @@ pro6000_moe_grouped_w1_tile8_sm120a(
                 const int xb1 = xb0 + 4;
                 acc += dot32_nvfp4_smem_h2(
                     raw_cur.lo, static_cast<uint16_t>(sc_cur & 0xFFFFu),
-                    s_buf.dec[smem_pad_u4(xb0)], s_buf.dec[smem_pad_u4(xb0 + 1)],
-                    s_buf.dec[smem_pad_u4(xb0 + 2)], s_buf.dec[smem_pad_u4(xb0 + 3)]);
+                    s_dec[smem_pad_u4(xb0)], s_dec[smem_pad_u4(xb0 + 1)],
+                    s_dec[smem_pad_u4(xb0 + 2)], s_dec[smem_pad_u4(xb0 + 3)]);
                 acc += dot32_nvfp4_smem_h2(
                     raw_cur.hi, static_cast<uint16_t>(sc_cur >> 16),
-                    s_buf.dec[smem_pad_u4(xb1)], s_buf.dec[smem_pad_u4(xb1 + 1)],
-                    s_buf.dec[smem_pad_u4(xb1 + 2)], s_buf.dec[smem_pad_u4(xb1 + 3)]);
+                    s_dec[smem_pad_u4(xb1)], s_dec[smem_pad_u4(xb1 + 1)],
+                    s_dec[smem_pad_u4(xb1 + 2)], s_dec[smem_pad_u4(xb1 + 3)]);
                 raw_cur = raw_next;
                 sc_cur = sc_next;
             }
@@ -2076,19 +2076,10 @@ pro6000_moe_grouped_w1_tile8_sm120a(
             for (int pi = 0; pi < plen; pi += 32) {
                 const int mt = min(32, plen - pi);
                 const bool has_m1 = (mt > 16);
-                const int max_rep = (mt + 3) >> 2;
                 if (tid < mt) {
                     const int p = sorted_pairs[p0 + pi + tid];
                     s_pairs[tid] = p;
                     s_toks[tid] = p / 10;
-                }
-                const int tot_rep = has_m1 ? 8 : 4;
-                if (mt < tot_rep * 4) {
-                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                    for (int rep = max_rep; rep < tot_rep; ++rep) {
-                        const int idx = rep * 128 + tid;
-                        *reinterpret_cast<uint4*>(&s_buf.tc[idx >> 5][(idx & 31) * 8]) = z;
-                    }
                 }
                 __syncthreads();
                 float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2097,8 +2088,6 @@ pro6000_moe_grouped_w1_tile8_sm120a(
                 uint32_t sc_cur = ld_cs_u32(reinterpret_cast<const uint32_t*>(s_row_ptr + tid_in_grp * 4));
                 #pragma unroll
                 for (int k0 = 0; k0 < 768; k0 += 256) {
-                    __shared__ __align__(16) uint8_t s_w1_pk[32][128];
-                    __shared__ __align__(16) uint8_t s_w1_sc[32][16];
                     const int pk_reps = has_m1 ? 2 : 1;
                     for (int rep = 0; rep < pk_reps; ++rep) {
                         const int idx = rep * 128 + tid;
@@ -2195,6 +2184,7 @@ pro6000_moe_grouped_w2_tile8_sm120a(
     const float* __restrict__ top_w_m,
     const uint8_t* __restrict__ mid_pk_pairs,
     const uint8_t* __restrict__ mid_sc_pairs,
+    const __half* __restrict__ mid_fp16_pairs,
     float* __restrict__ pair_out_f32_m) {
     pdl_wait_prior();
     const int n_uniq = *d_num_uniq;
@@ -2206,10 +2196,9 @@ pro6000_moe_grouped_w2_tile8_sm120a(
     const int group_id = lane >> 2;
     const int tid_in_grp = lane & 3;
 
-    __shared__ __align__(16) union {
-        uint4 dec[576];
-        __half tc[32][264];
-    } s_buf;
+    __shared__ __align__(16) uint4 s_dec[576];
+    __shared__ __align__(16) uint8_t s_w2_pk[32][128];
+    __shared__ __align__(16) uint8_t s_w2_sc[32][16];
     __shared__ int32_t s_pairs[32];
     __shared__ float s_tw[32];
 
@@ -2227,7 +2216,7 @@ pro6000_moe_grouped_w2_tile8_sm120a(
             const float coeff = top_w_m[p] * ts;
             const uint4* xt = reinterpret_cast<const uint4*>(mid_fp16_pairs + (size_t)p * 4096);
             #pragma unroll
-            for (int u = tid; u < 512; u += 128) s_buf.dec[smem_pad_u4(u)] = xt[u];
+            for (int u = tid; u < 512; u += 128) s_dec[smem_pad_u4(u)] = xt[u];
             __syncthreads();
             const int xb0 = lane << 3;
             const int xb1 = xb0 + 4;
@@ -2244,20 +2233,20 @@ pro6000_moe_grouped_w2_tile8_sm120a(
                 const uint32_t sc1 = ld_cs_u32(s_row + (lane + 32));
                 float acc = dot32_nvfp4_smem_h2(
                     raw0.lo, static_cast<uint16_t>(sc0 & 0xFFFFu),
-                    s_buf.dec[smem_pad_u4(xb0)], s_buf.dec[smem_pad_u4(xb0 + 1)],
-                    s_buf.dec[smem_pad_u4(xb0 + 2)], s_buf.dec[smem_pad_u4(xb0 + 3)]);
+                    s_dec[smem_pad_u4(xb0)], s_dec[smem_pad_u4(xb0 + 1)],
+                    s_dec[smem_pad_u4(xb0 + 2)], s_dec[smem_pad_u4(xb0 + 3)]);
                 acc += dot32_nvfp4_smem_h2(
                     raw0.hi, static_cast<uint16_t>(sc0 >> 16),
-                    s_buf.dec[smem_pad_u4(xb1)], s_buf.dec[smem_pad_u4(xb1 + 1)],
-                    s_buf.dec[smem_pad_u4(xb1 + 2)], s_buf.dec[smem_pad_u4(xb1 + 3)]);
+                    s_dec[smem_pad_u4(xb1)], s_dec[smem_pad_u4(xb1 + 1)],
+                    s_dec[smem_pad_u4(xb1 + 2)], s_dec[smem_pad_u4(xb1 + 3)]);
                 acc += dot32_nvfp4_smem_h2(
                     raw1.lo, static_cast<uint16_t>(sc1 & 0xFFFFu),
-                    s_buf.dec[smem_pad_u4(xb2)], s_buf.dec[smem_pad_u4(xb2 + 1)],
-                    s_buf.dec[smem_pad_u4(xb2 + 2)], s_buf.dec[smem_pad_u4(xb2 + 3)]);
+                    s_dec[smem_pad_u4(xb2)], s_dec[smem_pad_u4(xb2 + 1)],
+                    s_dec[smem_pad_u4(xb2 + 2)], s_dec[smem_pad_u4(xb2 + 3)]);
                 acc += dot32_nvfp4_smem_h2(
                     raw1.hi, static_cast<uint16_t>(sc1 >> 16),
-                    s_buf.dec[smem_pad_u4(xb3)], s_buf.dec[smem_pad_u4(xb3 + 1)],
-                    s_buf.dec[smem_pad_u4(xb3 + 2)], s_buf.dec[smem_pad_u4(xb3 + 3)]);
+                    s_dec[smem_pad_u4(xb3)], s_dec[smem_pad_u4(xb3 + 1)],
+                    s_dec[smem_pad_u4(xb3 + 2)], s_dec[smem_pad_u4(xb3 + 3)]);
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
                 if (lane == 0) pair_out_f32_m[(size_t)p * 768 + row] = acc * coeff;
@@ -2270,19 +2259,10 @@ pro6000_moe_grouped_w2_tile8_sm120a(
             for (int pi = 0; pi < plen; pi += 32) {
                 const int mt = min(32, plen - pi);
                 const bool has_m1 = (mt > 16);
-                const int max_rep = (mt + 3) >> 2;
                 if (tid < mt) {
                     const int p = sorted_pairs[p0 + pi + tid];
                     s_pairs[tid] = p;
                     s_tw[tid] = top_w_m[p] * ts;
-                }
-                const int tot_rep = has_m1 ? 8 : 4;
-                if (mt < tot_rep * 4) {
-                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                    for (int rep = max_rep; rep < tot_rep; ++rep) {
-                        const int idx = rep * 128 + tid;
-                        *reinterpret_cast<uint4*>(&s_buf.tc[idx >> 5][(idx & 31) * 8]) = z;
-                    }
                 }
                 __syncthreads();
                 float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2290,8 +2270,6 @@ pro6000_moe_grouped_w2_tile8_sm120a(
                 uint4x2_sm120 w_cur = ld_cs_u8_v8(reinterpret_cast<const uint4*>(w_row_ptr + tid_in_grp * 32));
                 uint32_t sc_cur = ld_cs_u32(reinterpret_cast<const uint32_t*>(s_row_ptr + tid_in_grp * 4));
                 for (int k0 = 0; k0 < 4096; k0 += 256) {
-                    __shared__ __align__(16) uint8_t s_w2_pk[32][128];
-                    __shared__ __align__(16) uint8_t s_w2_sc[32][16];
                     const int pk_reps = has_m1 ? 2 : 1;
                     for (int rep = 0; rep < pk_reps; ++rep) {
                         const int idx = rep * 128 + tid;
@@ -6582,7 +6560,7 @@ struct Pro6000LiveEngine {
                     pro6000_moe_grouped_w1_tile8_sm120a,
                     w.moe_w1_u8, w.moe_w1_sc, w.moe_w1_ts,
                     d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                    d_pf_x_nv_pk, d_pf_x_nv_sc, d_pf_moe_mid);
+                    d_pf_x_nv_pk, d_pf_x_nv_sc, d_pf_lat_fp16, d_pf_moe_mid);
                 {
                     const int g_mid = m_tok * 10 * (4096 / 16);
                     launch_pdl(stream, dim3((g_mid + 255) / 256, 1, 1), dim3(256, 1, 1),
@@ -6593,7 +6571,7 @@ struct Pro6000LiveEngine {
                     pro6000_moe_grouped_w2_tile8_sm120a,
                     w.moe_w2_u8, w.moe_w2_sc, w.moe_w2_ts,
                     d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                    d_pf_top_w, d_pf_moe_pk, d_pf_moe_sc, d_pf_pair_f32);
+                    d_pf_top_w, d_pf_moe_pk, d_pf_moe_sc, d_pf_moe_mid, d_pf_pair_f32);
 
                 launch_pdl(stream, dim3(m_tok, 1, 1), dim3(256, 1, 1),
                     pro6000_latent_rmsnorm_chunk_kernel,
@@ -7070,16 +7048,28 @@ struct Pro6000LiveEngine {
                         d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
                         d_pf_top_w, d_pf_moe_mid, d_pf_pair_f32);
                 } else {
+                    {
+                        const int g_lat = bucket_b * (768 / 16);
+                        launch_pdl(stream, dim3((g_lat + 255) / 256, 1, 1), dim3(256, 1, 1),
+                            pro6000_quant_fp16_to_nvfp4_kernel,
+                            d_pf_lat_fp16, d_pf_x_nv_pk, d_pf_x_nv_sc, g_lat);
+                    }
                     launch_pdl(stream, dim3(188 * 6, 1, 1), dim3(128, 1, 1),
                         pro6000_moe_grouped_w1_tile8_sm120a,
                         w.moe_w1_u8, w.moe_w1_sc, w.moe_w1_ts,
                         d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                        d_pf_lat_fp16, d_pf_moe_mid);
+                        d_pf_x_nv_pk, d_pf_x_nv_sc, d_pf_lat_fp16, d_pf_moe_mid);
+                    {
+                        const int g_mid = bucket_b * 10 * (4096 / 16);
+                        launch_pdl(stream, dim3((g_mid + 255) / 256, 1, 1), dim3(256, 1, 1),
+                            pro6000_quant_fp16_to_nvfp4_kernel,
+                            d_pf_moe_mid, d_pf_moe_pk, d_pf_moe_sc, g_mid);
+                    }
                     launch_pdl(stream, dim3(188 * 6, 1, 1), dim3(128, 1, 1),
                         pro6000_moe_grouped_w2_tile8_sm120a,
                         w.moe_w2_u8, w.moe_w2_sc, w.moe_w2_ts,
                         d_pf_num_uniq, d_pf_uniq_eids, d_pf_grp_starts, d_pf_grp_lens, d_pf_sorted_pairs,
-                        d_pf_top_w, d_pf_moe_mid, d_pf_pair_f32);
+                        d_pf_top_w, d_pf_moe_pk, d_pf_moe_sc, d_pf_moe_mid, d_pf_pair_f32);
                 }
 
                 launch_pdl(stream, dim3(bucket_b, 1, 1), dim3(256, 1, 1),

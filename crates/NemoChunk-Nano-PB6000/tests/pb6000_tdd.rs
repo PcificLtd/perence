@@ -1238,8 +1238,9 @@ fn tdd_blackwell_batch_a_fp8x2_ldmatrix_redux_wideread_invariants() {
     let wr_start = live_cu.find("pro6000_wide_read_chunk_kernel(").unwrap();
     let wr_slice = &live_cu[wr_start..wr_start + 2600];
     assert!(
-        wr_slice.contains("reinterpret_cast<const uint4*>"),
-        "wide_read_chunk_kernel should vectorize stream reads with uint4"
+        wr_slice.contains("reinterpret_cast<const uint4*>")
+            && wr_slice.contains("__shared__ __align__(16) float s_buf[kDim];"),
+        "wide_read_chunk_kernel should vectorize stream reads with uint4 and 16B-align s_buf"
     );
 }
 

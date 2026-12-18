@@ -684,7 +684,7 @@ __global__ void pro6000_wide_read_rmsnorm_kernel(
     float* __restrict__ out_l2_norm) {
     pdl_wait_prior();
     __shared__ float s_w[3];
-    __shared__ float s_buf[kDim];
+    __shared__ __align__(16) float s_buf[kDim];
     __shared__ float s_red[8];
     const int tid = threadIdx.x;
     if (tid == 0) {
@@ -749,7 +749,7 @@ __global__ void pro6000_wide_read_chunk_kernel(
     const int t = blockIdx.x;
     const __nv_bfloat16* st = streams_m + (size_t)t * 3 * kDim;
     __shared__ float s_w[3];
-    __shared__ float s_buf[kDim];
+    __shared__ __align__(16) float s_buf[kDim];
     __shared__ float s_red[8];
     const int tid = threadIdx.x;
     if (tid == 0) {

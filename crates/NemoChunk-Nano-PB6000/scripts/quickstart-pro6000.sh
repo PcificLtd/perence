@@ -28,7 +28,8 @@ fi
 mkdir -p "${MODEL_DIR}"
 
 if ! python3 -c "import huggingface_hub, safetensors, PIL" >/dev/null 2>&1; then
-  python3 -m pip install -q --no-input huggingface_hub hf_xet safetensors pillow
+  python3 -m pip install -q --no-input --break-system-packages huggingface_hub hf_xet safetensors pillow 2>/dev/null \
+    || python3 -m pip install -q --no-input huggingface_hub hf_xet safetensors pillow
 fi
 
 if ! command -v cargo >/dev/null 2>&1; then

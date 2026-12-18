@@ -676,3 +676,77 @@ fn tdd_adaptive_prefill_scheduler_and_tc_indexer_symbol() {
     .unwrap();
     assert!(live_cu.contains("pro6000_dsa_indexer_score_tc_prefill_kernel"));
 }
+
+#[test]
+fn tdd_prefix_cache_mode_and_zerocopy_invariants() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::{
+        PrefixCacheMode, adaptive_prefill_tick_budget_at_pos,
+    };
+
+    assert_eq!(PrefixCacheMode::default(), PrefixCacheMode::Gpu);
+    assert_eq!(PrefixCacheMode::parse_str("gpu"), Some(PrefixCacheMode::Gpu));
+    assert_eq!(
+        PrefixCacheMode::parse_str("ZEROCOPY"),
+        Some(PrefixCacheMode::Gpu)
+    );
+    assert_eq!(
+        PrefixCacheMode::parse_str("host"),
+        Some(PrefixCacheMode::Host)
+    );
+    assert_eq!(PrefixCacheMode::parse_str("off"), Some(PrefixCacheMode::Off));
+    assert_eq!(
+        PrefixCacheMode::parse_str("none"),
+        Some(PrefixCacheMode::Off)
+    );
+    assert_eq!(
+        PrefixCacheMode::parse_str("disabled"),
+        Some(PrefixCacheMode::Off)
+    );
+    assert_eq!(PrefixCacheMode::parse_str("invalid"), None);
+    assert_eq!(PrefixCacheMode::Gpu.as_str(), "gpu");
+    assert_eq!(PrefixCacheMode::Host.as_str(), "host");
+    assert_eq!(PrefixCacheMode::Off.as_str(), "off");
+    assert_eq!(PrefixCacheMode::Gpu.to_ffi_i32(), 0);
+    assert_eq!(PrefixCacheMode::Host.to_ffi_i32(), 1);
+    assert_eq!(PrefixCacheMode::Off.to_ffi_i32(), 2);
+
+    assert_eq!(adaptive_prefill_tick_budget_at_pos(0, 1024, 16_384), 8192);
+    assert_eq!(adaptive_prefill_tick_budget_at_pos(0, 1024, 128_000), 2048);
+    assert_eq!(adaptive_prefill_tick_budget_at_pos(0, 1024, 300_000), 1024);
+    assert_eq!(adaptive_prefill_tick_budget_at_pos(4, 256, 300_000), 256);
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+    assert!(live_cu.contains("pro6000_engine_set_prefix_cache_mode"));
+    assert!(live_cu.contains("kv_page_active_refs"));
+    assert!(live_cu.contains("kv_page_cache_refs"));
+    assert!(live_cu.contains("evict_gpu_snapshots_locked"));
+    assert!(live_cu.contains("kPfIdxScoresSlabBytes"));
+    assert!(!live_cu.contains("alloc_pf_idx_scores"));
+    assert!(!live_cu.contains("alloc_batch_idx_scores"));
+    assert!(live_cu.contains("std::min(188, (pos0 + m_tok + 31) / 32)"));
+}
+
+#[tokio::test]
+async fn tdd_health_exposes_prefix_cache_mode() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::PrefixCacheMode;
+
+    let mut cfg = ServerConfig::tiny_test();
+    assert_eq!(cfg.prefix_cache_mode, PrefixCacheMode::Gpu);
+    let resp = build_router_and_handle_http(&cfg, "GET /health HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(resp.contains(r#""prefix_cache_mode":"gpu""#), "got: {resp}");
+
+    cfg.prefix_cache_mode = PrefixCacheMode::Off;
+    let resp_off = build_router_and_handle_http(&cfg, "GET /health HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    assert!(
+        resp_off.contains(r#""prefix_cache_mode":"off""#),
+        "got: {resp_off}"
+    );
+}

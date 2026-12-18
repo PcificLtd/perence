@@ -17,9 +17,10 @@ use crate::cpu_ref::{MiniNemoChonkModel, MiniNemoChonkSpec};
 use crate::cuda_backend::cuda_enabled;
 use crate::live_gpu_ffi::{
     LiveBatchWorker, LiveGpuEngine, LiveJobEvent, LiveJobRequest, LiveSamplingParams,
-    MistralStreamChunk, MistralV15OutputParser, StopStringFilter, Utf8StreamDecoder,
-    VisionEncoderClient, VisionImageSpan, extract_openai_image_urls, extract_openai_text_content,
-    render_multimodal_tokens_mistral_v15, render_openai_messages_mistral_v15,
+    MistralStreamChunk, MistralV15OutputParser, PrefixCacheMode, StopStringFilter,
+    Utf8StreamDecoder, VisionEncoderClient, VisionImageSpan, extract_openai_image_urls,
+    extract_openai_text_content, render_multimodal_tokens_mistral_v15,
+    render_openai_messages_mistral_v15,
 };
 use crate::long_context_watchdog::{Pro6000ShmPublisher, ShmSnapshot};
 use crate::model_config::{
@@ -79,6 +80,7 @@ pub struct ServerConfig {
     pub max_concurrent_slots: usize,
     pub enable_mtp: bool,
     pub kv_dtype: KvCacheDType,
+    pub prefix_cache_mode: PrefixCacheMode,
 }
 
 impl ServerConfig {
@@ -94,6 +96,7 @@ impl ServerConfig {
             max_concurrent_slots: 64,
             enable_mtp: true,
             kv_dtype: KvCacheDType::Fp8E4M3,
+            prefix_cache_mode: PrefixCacheMode::Gpu,
         }
     }
 
@@ -109,6 +112,7 @@ impl ServerConfig {
             max_concurrent_slots: 16,
             enable_mtp: true,
             kv_dtype: KvCacheDType::Fp8E4M3,
+            prefix_cache_mode: PrefixCacheMode::Gpu,
         }
     }
 }
@@ -184,6 +188,7 @@ struct HealthResponse<'a> {
     max_context: usize,
     max_seq_len: usize,
     max_concurrent_slots: usize,
+    prefix_cache_mode: &'a str,
 }
 
 struct ResponseHistoryStore {
@@ -573,6 +578,7 @@ fn handle_http_request(
                 max_context: max_ctx,
                 max_seq_len: max_ctx,
                 max_concurrent_slots: cfg.max_concurrent_slots,
+                prefix_cache_mode: cfg.prefix_cache_mode.as_str(),
             })?;
             let status = if poisoned {
                 "503 Service Unavailable"
@@ -614,6 +620,7 @@ fn handle_http_request(
                 "vram_plan": vram,
                 "roofline": roofline,
                 "gpu_stats": gpu_stats,
+                "prefix_cache_mode": cfg.prefix_cache_mode.as_str(),
                 "cuda_compiled": cuda_enabled(),
             })
             .to_string();
@@ -3432,11 +3439,13 @@ pub async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     cfg.context_preset.tokens(),
                     cfg.enable_mtp,
                 )?);
+                eng.set_prefix_cache_mode(cfg.prefix_cache_mode)?;
                 let stats = eng.stats();
                 info!(
                     boot_s = stats.boot_seconds,
                     weights_gib = stats.weights_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                     kv_pages = stats.total_kv_pages,
+                    prefix_cache_mode = cfg.prefix_cache_mode.as_str(),
                     "live 53.85 GiB RTX PRO 6000 sm_120a GPU engine online"
                 );
                 Some(eng)

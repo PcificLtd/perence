@@ -171,9 +171,8 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(
 
 __device__ __forceinline__ uint8_t pack_e2m1x2_f32(float v0, float v1) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
-    uint16_t res;
-    asm volatile("cvt.rn.satfinite.e2m1x2.f32 %0, %2, %1;" : "=h"(res) : "f"(v0), "f"(v1));
-    return static_cast<uint8_t>(res & 0xFFu);
+    return static_cast<uint8_t>(
+        __nv_cvt_float2_to_fp4x2(make_float2(v0, v1), __NV_E2M1, cudaRoundNearest));
 #else
     (void)v0; (void)v1;
     return 0u;
@@ -3674,7 +3673,6 @@ __global__ void pro6000_dsa_topk2048_f16_kernel(
     int32_t* topk_out = topk_out_m + (size_t)q * kDsaTopK;
 
     __shared__ uint32_t s_whist[8][256];
-    __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_wsum[8];
     __shared__ uint32_t s_prefix_val;
     __shared__ int32_t s_rem_k;
@@ -3711,7 +3709,6 @@ __global__ void pro6000_dsa_topk2048_f16_kernel(
         const int rev_b = 255 - tid;
         #pragma unroll
         for (int w = 0; w < 8; ++w) my_sum += s_whist[w][rev_b];
-        s_hist[rev_b] = my_sum;
         uint32_t w_scan = my_sum;
         #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {

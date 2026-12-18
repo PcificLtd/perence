@@ -895,6 +895,7 @@ fn tdd_universal_ws_prefix_warm_helpers_and_chunked_invariants() {
     assert!(ffi_rs.contains("push_warm_dedup"));
     assert!(ffi_rs.contains("is_warm_only"));
     assert!(ffi_rs.contains("warm_prefix_with_ack"));
+    assert!(ffi_rs.contains("let exact = engine.restore_prefix(slot, end_h, end_vd, &toks);"));
     assert!(srv_rs.contains("spawn_ws_warm_ack"));
     assert!(srv_rs.contains(r#""prefix.warm" | "cache.warm""#));
     assert!(!srv_rs.contains(".warm_prefix("));

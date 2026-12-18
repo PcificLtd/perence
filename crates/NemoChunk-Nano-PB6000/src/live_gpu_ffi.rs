@@ -1568,7 +1568,12 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                                 &[],
                                 &[],
                             );
-                        let restored = engine.restore_longest_prefix(slot, &rolling, &toks);
+                        let exact = engine.restore_prefix(slot, end_h, end_vd, &toks);
+                        let restored = if exact >= aligned {
+                            exact
+                        } else {
+                            engine.restore_longest_prefix(slot, &rolling, &toks)
+                        };
                         if restored >= aligned {
                             if let Some(tx) = warm.ack_tx {
                                 let _ = tx.send(WarmPrefixAck {

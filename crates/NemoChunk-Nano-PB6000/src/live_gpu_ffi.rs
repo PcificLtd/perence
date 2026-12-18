@@ -249,6 +249,8 @@ pub struct Pro6000EngineStats {
     pub gpu_cached_snapshots: i32,
     pub host_cached_snapshots: i32,
     pub prefix_cache_mode: i32,
+    pub mtp_accept_hist: [u32; 4],
+    pub mtp_avg_draft_conf: f64,
 }
 
 #[cfg(feature = "cuda")]

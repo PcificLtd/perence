@@ -333,12 +333,19 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
     }
     for sym in [
         "launch_pdl",
+        "pro6000_gemm_w4a16_reg_bn_sm120a",
         "pro6000_gemm_w4a16_tc8_splitk4_sm120a",
         "pro6000_gemm_w4a16_tc16_sm120a",
         "pro6000_quant_fp16_to_nvfp4_kernel",
         "pro6000_gemm_w4a4_nvfp4_tc_sm120a",
+        "pro6000_moe_grouped_w2_reg4_sm120a",
         "pro6000_dsa_indexer_score_batched_f16_kernel",
         "pro6000_dsa_topk2048_f16_kernel",
+        "pro6000_dsa_topk_f16_hist_pass_kernel",
+        "pro6000_dsa_topk_f16_select_bin_kernel",
+        "pro6000_dsa_topk_f16_scatter_gt_kernel",
+        "pro6000_dsa_topk_f16_scatter_eq_kernel",
+        "pro6000_argmax_f32_stage1_kernel",
         "pro6000_gemm_bf16_tc_sm120a",
         "pro6000_gdp_conv1d_prefill_parallel_kernel",
         "pro6000_moe_router_topk10_parallel_sm120a",
@@ -347,8 +354,6 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
         "pro6000_gdp_conv1d_shift_c1_kernel",
         "pro6000_dsa_mqa_c1_short_fp8_kernel",
         "pro6000_gdp_h3_batch_decode_kernel",
-        "pro6000_dsa_indexer_score_batched_kernel",
-        "pro6000_dsa_topk2048_parallel_kernel",
         "pro6000_dsa_mqa_flash_decode_fp8_kernel",
         "pro6000_dsa_mqa_flash_prefill_fp8_kernel",
         "pro6000_lmhead_exact_fp8_fp32acc_sm120a",
@@ -361,9 +366,13 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
         "pro6000_engine_decode_batch_step",
         "pro6000_engine_prefill_with_embeds",
         "pro6000_engine_clear_prefix_cache",
+        "refresh_mtp_kv_c1_on",
+        "mtp_accept_hist",
     ] {
         assert!(live_cu.contains(sym), "missing live CUDA symbol {sym}");
     }
+    assert!(!live_cu.contains("pro6000_dsa_indexer_score_batched_kernel"));
+    assert!(!live_cu.contains("pro6000_dsa_topk2048_parallel_kernel"));
     assert!(!live_cu.contains("pro6000_dsa_mqa_fused16_splitkv_fp8_kernel"));
     assert!(!live_cu.contains("pro6000_dsa_topk2048_gpu_kernel"));
     assert!(!live_cu.contains("pro6000_lmhead_nvfp4_ub_pass1_c1_sm120a"));

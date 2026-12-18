@@ -3501,7 +3501,7 @@ pub async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
             let mut ticker = tokio::time::interval(Duration::from_millis(200));
             loop {
                 ticker.tick().await;
-                let (used_pages, total_pages, step_ms, tok_s, active_b) =
+                let (used_pages, total_pages, step_ms, tok_s, active_b, accept_hist) =
                     if let Some(ref l) = live_shm {
                         let st = l.worker.engine().stats();
                         let used = st.total_kv_pages.saturating_sub(st.free_kv_pages).max(0) as u32;
@@ -3512,9 +3512,9 @@ pub async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                             .max_slots
                             .saturating_sub(l.worker.engine().free_slots() as i32)
                             .max(0) as u32;
-                        (used, tot, ms, tps, ab)
+                        (used, tot, ms, tps, ab, st.mtp_accept_hist)
                     } else {
-                        (0, (max_ctx / 64) as u32, 0.0, 0.0, 0)
+                        (0, (max_ctx / 64) as u32, 0.0, 0.0, 0, [0, 0, 0, 0])
                     };
                 let _ = pub_shm.publish_snapshot(&ShmSnapshot {
                     active_batch: active_b,
@@ -3529,7 +3529,7 @@ pub async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                     decode_tok_per_s: tok_s,
                     cuda_graph_hits: 0,
                     cuda_graph_breaks: 0,
-                    mtp_accept_hist: [0, 0, 0, 0],
+                    mtp_accept_hist: accept_hist,
                 });
             }
         });

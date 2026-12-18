@@ -1384,7 +1384,19 @@ const PREFILL_INTERLEAVE_CHUNK: usize = 1024;
 const PREFILL_INTERLEAVE_CHUNK_LIGHT: usize = 512;
 const PREFILL_INTERLEAVE_CHUNK_MED: usize = 256;
 const PREFILL_INTERLEAVE_CHUNK_ACTIVE: usize = 128;
-const PREFILL_SNAPSHOT_STRIDE_TOKENS: usize = 16_384;
+const PREFILL_SNAPSHOT_STRIDE_SHORT: usize = 4_096;
+const PREFILL_SNAPSHOT_SHORT_LIMIT: usize = 32_768;
+const PREFILL_SNAPSHOT_STRIDE_LONG: usize = 16_384;
+
+pub const fn should_snapshot_prefix_boundary(plen: usize) -> bool {
+    if plen == 0 {
+        false
+    } else if plen <= PREFILL_SNAPSHOT_SHORT_LIMIT {
+        plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_SHORT)
+    } else {
+        plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_LONG)
+    }
+}
 const STEP_SEED_MULT: u64 = 0x9e37_79b9_7f4a_7c15;
 
 pub const fn adaptive_prefill_chunk_cap(
@@ -1616,9 +1628,7 @@ fn run_gpu_worker_loop(
                         if plen <= cached_tokens || plen >= prompt_len {
                             continue;
                         }
-                        if plen == aligned_prefix_len
-                            || plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_TOKENS)
-                        {
+                        if plen == aligned_prefix_len || should_snapshot_prefix_boundary(plen) {
                             snapshot_stops.push((plen, h, vd));
                         }
                     }
@@ -1740,7 +1750,7 @@ fn run_gpu_worker_loop(
                                 if plen <= restored || plen >= aligned {
                                     continue;
                                 }
-                                if plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_TOKENS) {
+                                if should_snapshot_prefix_boundary(plen) {
                                     snapshot_stops.push((plen, h, vd));
                                 }
                             }

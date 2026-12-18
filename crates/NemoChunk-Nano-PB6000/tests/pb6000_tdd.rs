@@ -1361,3 +1361,26 @@ fn tdd_blackwell_batch_d_decode_software_pipelining_invariants() {
         "lmhead_exact_fp8_bn should keep f_next/sc_next + __ldg pipelining"
     );
 }
+
+#[test]
+fn tdd_hybrid_prefill_snapshot_stride_hits_4k_and_scales_above_32k() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::should_snapshot_prefix_boundary;
+
+    assert!(!should_snapshot_prefix_boundary(0));
+    assert!(!should_snapshot_prefix_boundary(2048));
+    assert!(should_snapshot_prefix_boundary(4096));
+    assert!(should_snapshot_prefix_boundary(8192));
+    assert!(should_snapshot_prefix_boundary(16_384));
+    assert!(should_snapshot_prefix_boundary(32_768));
+    assert!(!should_snapshot_prefix_boundary(36_864));
+    assert!(should_snapshot_prefix_boundary(49_152));
+    assert!(should_snapshot_prefix_boundary(65_536));
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let uses = ffi_rs.matches("should_snapshot_prefix_boundary(plen)").count();
+    assert!(
+        uses >= 2,
+        "should_snapshot_prefix_boundary must be wired into both live and warm-only admission (got {uses})"
+    );
+}

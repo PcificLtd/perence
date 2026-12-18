@@ -828,7 +828,7 @@ fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
         "pro6000_moe_grouped_w1_db64_sm120a",
         "pro6000_moe_grouped_w2_db64_sm120a",
         "pro6000_gdp_wy_prep_bf16_kernel",
-        "pro6000_gdp_wy_scan_bf16_v16_kernel",
+        "pro6000_gdp_wy_scan_bf16_v8_kernel",
         "d_pf_wy_chunks",
         "d_pf_wy_gend",
     ] {
@@ -899,4 +899,89 @@ fn tdd_universal_ws_prefix_warm_helpers_and_chunked_invariants() {
     assert!(srv_rs.contains("spawn_ws_warm_ack"));
     assert!(srv_rs.contains(r#""prefix.warm" | "cache.warm""#));
     assert!(!srv_rs.contains(".warm_prefix("));
+}
+
+#[test]
+fn tdd_phase1_prefill_kernel_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. WY scan VT=8 fills all 188 SMs (8*24 = 192 CTAs, 4 warps/CTA) and drops v16.
+    assert!(
+        live_cu.contains("pro6000_gdp_wy_scan_bf16_v8_kernel"),
+        "missing VT=8 WY scan kernel"
+    );
+    assert!(
+        !live_cu.contains("pro6000_gdp_wy_scan_bf16_v16_kernel"),
+        "dead v16 WY scan kernel should be removed"
+    );
+    assert!(
+        live_cu.contains("dim3(8, 24, 1), dim3(128, 1, 1)"),
+        "expected WY scan launch grid dim3(8, 24, 1) x 128 threads"
+    );
+
+    // 2. Vectorized quant_fp16x16_to_nvfp4 reused by swz kernel.
+    let quant_start = live_cu.find("quant_fp16x16_to_nvfp4(").unwrap();
+    let quant_slice = &live_cu[quant_start..quant_start + 1200];
+    assert!(
+        quant_slice.contains("uint4"),
+        "quant_fp16x16_to_nvfp4 should use uint4 vectorized loads"
+    );
+    let swz_start = live_cu
+        .find("pro6000_quant_fp16_to_nvfp4_swz_kernel(")
+        .unwrap();
+    let swz_slice = &live_cu[swz_start..swz_start + 1100];
+    assert!(
+        swz_slice.contains("quant_fp16x16_to_nvfp4("),
+        "swz quant kernel should reuse quant_fp16x16_to_nvfp4"
+    );
+
+    // 3. Vectorized wide_write_chunk kernels with hoisted sigmoid & dim3(3, m_tok, 1) x 128.
+    let ww_start = live_cu.find("pro6000_wide_write_chunk_kernel(").unwrap();
+    let ww_slice = &live_cu[ww_start..ww_start + 2400];
+    assert!(
+        ww_slice.contains("uint4"),
+        "wide_write_chunk kernels should use uint4 vectorized loads/stores"
+    );
+    assert!(
+        !live_cu.contains("dim3(kDim / 256, m_tok, 1), dim3(256, 1, 1),\n                pro6000_wide_write_chunk_kernel")
+            && !live_cu.contains("dim3(kDim / 256, m_tok, 1), dim3(256, 1, 1),\n                    pro6000_wide_write_chunk_kernel")
+            && !live_cu.contains("dim3(kDim / 256, m_tok, 1), dim3(256, 1, 1),\n                    pro6000_add_wide_write_chunk_kernel")
+            && !live_cu.contains("dim3(kDim / 256, bucket_b, 1), dim3(256, 1, 1),\n                        pro6000_wide_write_chunk_kernel"),
+        "old 256-thread scalar wide_write launch grid should be replaced"
+    );
+    assert!(
+        live_cu.contains("dim3(kDim / 1024, m_tok, 1), dim3(128, 1, 1)"),
+        "expected wide_write launch grid dim3(kDim / 1024, m_tok, 1) x 128"
+    );
+
+    // 4. Alignment-safe uint4 vectorized topk2048_f16 passes.
+    let tk_start = live_cu.find("pro6000_dsa_topk2048_f16_kernel(").unwrap();
+    let tk_end = live_cu[tk_start..]
+        .find("pro6000_dsa_topk_reset_kernel")
+        .unwrap();
+    let tk_slice = &live_cu[tk_start..tk_start + tk_end];
+    assert!(
+        tk_slice.contains("reinterpret_cast<const uint4*>")
+            && tk_slice.matches("scores_u4[vi]").count() >= 3,
+        "topk2048_f16 should use uint4 vectorized loads across histogram and gather passes"
+    );
+
+    // 5. Barrier-free warp-parallel gdp_prep_batched with uint2/float4.
+    let gp_start = live_cu.find("pro6000_gdp_prep_batched_kernel(").unwrap();
+    let gp_end = live_cu[gp_start..]
+        .find("pro6000_gdp_group64_rmsnorm_batched_kernel")
+        .unwrap();
+    let gp_slice = &live_cu[gp_start..gp_start + gp_end];
+    assert!(
+        !gp_slice.contains("__syncthreads()"),
+        "gdp_prep_batched should have zero __syncthreads()"
+    );
+    assert!(
+        gp_slice.contains("float4") && gp_slice.contains("uint2"),
+        "gdp_prep_batched should use uint2 BF16 loads and float4 FP32 stores"
+    );
 }

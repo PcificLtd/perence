@@ -1054,8 +1054,38 @@ impl LiveBatchWorker {
 }
 
 const PREFILL_INTERLEAVE_CHUNK: usize = 1024;
+const PREFILL_INTERLEAVE_CHUNK_LIGHT: usize = 512;
+const PREFILL_INTERLEAVE_CHUNK_MED: usize = 256;
 const PREFILL_INTERLEAVE_CHUNK_ACTIVE: usize = 128;
+const PREFILL_SNAPSHOT_STRIDE_TOKENS: usize = 16_384;
 const STEP_SEED_MULT: u64 = 0x9e37_79b9_7f4a_7c15;
+
+pub const fn adaptive_prefill_chunk_cap(
+    active_decode_slots: usize,
+    remaining_prefill_tokens: usize,
+) -> usize {
+    if active_decode_slots == 0 {
+        PREFILL_INTERLEAVE_CHUNK
+    } else if active_decode_slots <= 2 {
+        if remaining_prefill_tokens >= 2048 {
+            PREFILL_INTERLEAVE_CHUNK_LIGHT
+        } else {
+            PREFILL_INTERLEAVE_CHUNK_MED
+        }
+    } else if active_decode_slots <= 8 {
+        PREFILL_INTERLEAVE_CHUNK_MED
+    } else {
+        PREFILL_INTERLEAVE_CHUNK_ACTIVE
+    }
+}
+
+pub const fn adaptive_prefill_tick_budget(active_decode_slots: usize, chunk_cap: usize) -> usize {
+    if active_decode_slots == 0 {
+        chunk_cap * 8
+    } else {
+        chunk_cap
+    }
+}
 
 struct InProgressPrefill {
     guard: SlotGuard,
@@ -1157,7 +1187,9 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                         if plen <= cached_tokens || plen >= prompt_len {
                             continue;
                         }
-                        if plen == aligned_prefix_len || plen.is_multiple_of(4096) {
+                        if plen == aligned_prefix_len
+                            || plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_TOKENS)
+                        {
                             snapshot_stops.push((plen, h, vd));
                         }
                     }
@@ -1183,16 +1215,13 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             });
         }
 
-        let chunk_cap = if active.is_empty() {
-            PREFILL_INTERLEAVE_CHUNK
-        } else {
-            PREFILL_INTERLEAVE_CHUNK_ACTIVE
-        };
-        let tick_budget = if active.is_empty() {
-            PREFILL_INTERLEAVE_CHUNK * 4
-        } else {
-            PREFILL_INTERLEAVE_CHUNK_ACTIVE
-        };
+        let max_rem_prefill = in_progress
+            .iter()
+            .map(|pf| pf.req.prompt_tokens.len().saturating_sub(pf.next_pos))
+            .max()
+            .unwrap_or(0);
+        let chunk_cap = adaptive_prefill_chunk_cap(active.len(), max_rem_prefill);
+        let tick_budget = adaptive_prefill_tick_budget(active.len(), chunk_cap);
         for pf in &mut in_progress {
             pf.age_ticks = pf.age_ticks.saturating_add(1);
         }

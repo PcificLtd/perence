@@ -3187,6 +3187,165 @@ __global__ void pro6000_dsa_indexer_score_batched_kernel(
     pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(128, 2)
+pro6000_dsa_indexer_score_tc_prefill_kernel(
+    const __nv_bfloat16* __restrict__ iq_m,
+    const float* __restrict__ iw_m,
+    const uint8_t* __restrict__ ik_pool,
+    int32_t* const* __restrict__ page_tables_m,
+    const int32_t* __restrict__ seq_lens_m,
+    int m_tok,
+    int max_score_stride,
+    float* __restrict__ scores_m) {
+    pdl_wait_prior();
+    const int q_base = blockIdx.y * 32;
+    if (q_base >= m_tok) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int q_cnt = min(32, m_tok - q_base);
+    const int sl0 = seq_lens_m[0];
+    const int max_sl = sl0 + q_base + q_cnt - 1;
+    if (max_sl <= kDsaTopK) {
+        pdl_launch_dependents();
+        return;
+    }
+
+    __shared__ __align__(16) __half s_iq[4][32][136];
+    __shared__ __align__(16) __half s_k[32][136];
+    __shared__ float s_iw[32][4];
+    __shared__ int s_sl[32];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+
+    for (int q = 0; q < 32; ++q) {
+        if (q < q_cnt) {
+            const int qi = q_base + q;
+            const __nv_bfloat16* src = iq_m + (size_t)qi * 512;
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                s_iq[h][q][tid] = __float2half(__bfloat162float(src[h * 128 + tid]));
+            }
+            if (tid < 4) s_iw[q][tid] = iw_m[(size_t)qi * 4 + tid];
+            if (tid == 0) s_sl[q] = sl0 + qi;
+        } else {
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) s_iq[h][q][tid] = __float2half(0.0f);
+            if (tid < 4) s_iw[q][tid] = 0.0f;
+            if (tid == 0) s_sl[q] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int32_t* pt = page_tables_m[0];
+    const int k_stride = gridDim.x * 32;
+    const int k_sub = tid >> 2;
+    const int k_seg = tid & 3;
+
+    for (int t0 = blockIdx.x * 32; t0 < max_sl; t0 += k_stride) {
+        const int tk = t0 + k_sub;
+        if (tk < max_sl) {
+            const int page = pt[tk >> 6];
+            const int in_p = tk & 63;
+            const uint8_t* krow = ik_pool + (((size_t)page * 64 + in_p) * kIdxKeyRowBytes);
+            const float ksc = *reinterpret_cast<const float*>(krow + 128);
+            const __half2 ks2 = __float2half2_rn(ksc);
+            const uint32_t* kp32 = reinterpret_cast<const uint32_t*>(krow + k_seg * 32);
+            __half2* dst = reinterpret_cast<__half2*>(&s_k[k_sub][k_seg * 32]);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t w4 = kp32[j];
+                dst[j * 2 + 0] = __hmul2(unpack_fp8x2_h2(static_cast<uint16_t>(w4 & 0xFFFFu)), ks2);
+                dst[j * 2 + 1] = __hmul2(unpack_fp8x2_h2(static_cast<uint16_t>(w4 >> 16)), ks2);
+            }
+        } else {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            uint4* dst = reinterpret_cast<uint4*>(&s_k[k_sub][k_seg * 32]);
+            dst[0] = z; dst[1] = z; dst[2] = z; dst[3] = z;
+        }
+        __syncthreads();
+
+        float tot0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float tot1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int k_warp = warp * 8 + group_id;
+
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float d0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float d1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int c0 = 0; c0 < 128; c0 += 16) {
+                const int c_lo = c0 + tid_in_grp * 2;
+                const int c_hi = c_lo + 8;
+                const uint32_t rb0 = *reinterpret_cast<const uint32_t*>(&s_k[k_warp][c_lo]);
+                const uint32_t rb1 = *reinterpret_cast<const uint32_t*>(&s_k[k_warp][c_hi]);
+
+                const uint32_t ra0 = *reinterpret_cast<const uint32_t*>(&s_iq[h][group_id][c_lo]);
+                const uint32_t ra1 = *reinterpret_cast<const uint32_t*>(&s_iq[h][group_id + 8][c_lo]);
+                const uint32_t ra2 = *reinterpret_cast<const uint32_t*>(&s_iq[h][group_id][c_hi]);
+                const uint32_t ra3 = *reinterpret_cast<const uint32_t*>(&s_iq[h][group_id + 8][c_hi]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(d0[0]), "+f"(d0[1]), "+f"(d0[2]), "+f"(d0[3])
+                    : "r"(ra0), "r"(ra1), "r"(ra2), "r"(ra3), "r"(rb0), "r"(rb1));
+#else
+                (void)ra0; (void)ra1; (void)ra2; (void)ra3; (void)rb0; (void)rb1;
+#endif
+
+                const uint32_t qa0 = *reinterpret_cast<const uint32_t*>(&s_iq[h][16 + group_id][c_lo]);
+                const uint32_t qa1 = *reinterpret_cast<const uint32_t*>(&s_iq[h][24 + group_id][c_lo]);
+                const uint32_t qa2 = *reinterpret_cast<const uint32_t*>(&s_iq[h][16 + group_id][c_hi]);
+                const uint32_t qa3 = *reinterpret_cast<const uint32_t*>(&s_iq[h][24 + group_id][c_hi]);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(d1[0]), "+f"(d1[1]), "+f"(d1[2]), "+f"(d1[3])
+                    : "r"(qa0), "r"(qa1), "r"(qa2), "r"(qa3), "r"(rb0), "r"(rb1));
+#else
+                (void)qa0; (void)qa1; (void)qa2; (void)qa3;
+#endif
+            }
+            const float w00 = s_iw[group_id][h];
+            const float w01 = s_iw[group_id + 8][h];
+            const float w10 = s_iw[16 + group_id][h];
+            const float w11 = s_iw[24 + group_id][h];
+            tot0[0] = fmaf(fmaxf(d0[0], 0.0f), w00, tot0[0]);
+            tot0[1] = fmaf(fmaxf(d0[1], 0.0f), w00, tot0[1]);
+            tot0[2] = fmaf(fmaxf(d0[2], 0.0f), w01, tot0[2]);
+            tot0[3] = fmaf(fmaxf(d0[3], 0.0f), w01, tot0[3]);
+            tot1[0] = fmaf(fmaxf(d1[0], 0.0f), w10, tot1[0]);
+            tot1[1] = fmaf(fmaxf(d1[1], 0.0f), w10, tot1[1]);
+            tot1[2] = fmaf(fmaxf(d1[2], 0.0f), w11, tot1[2]);
+            tot1[3] = fmaf(fmaxf(d1[3], 0.0f), w11, tot1[3]);
+        }
+
+        const int tk0 = t0 + warp * 8 + tid_in_grp * 2;
+        const int tk1 = tk0 + 1;
+        auto st_sc = [&](int q_loc, int tk_col, float val) {
+            if (q_loc < q_cnt && tk_col < s_sl[q_loc] && s_sl[q_loc] > kDsaTopK) {
+                scores_m[(size_t)(q_base + q_loc) * max_score_stride + tk_col] = val;
+            }
+        };
+        st_sc(group_id,      tk0, tot0[0]);
+        st_sc(group_id,      tk1, tot0[1]);
+        st_sc(group_id + 8,  tk0, tot0[2]);
+        st_sc(group_id + 8,  tk1, tot0[3]);
+        st_sc(16 + group_id, tk0, tot1[0]);
+        st_sc(16 + group_id, tk1, tot1[1]);
+        st_sc(24 + group_id, tk0, tot1[2]);
+        st_sc(24 + group_id, tk1, tot1[3]);
+        __syncthreads();
+    }
+    pdl_launch_dependents();
+}
+
 __global__ void pro6000_dsa_topk2048_parallel_kernel(
     const float* __restrict__ scores_m,
     const int32_t* __restrict__ seq_lens_m,
@@ -3771,11 +3930,11 @@ pro6000_dsa_mqa_flash_prefill_fp8_kernel(
             }
             const float prev_m = s_m[h];
             const float new_m = fmaxf(prev_m, tm);
-            const float alpha = (prev_m > -1.0e20f) ? expf(prev_m - new_m) : 0.0f;
+            const float alpha = (prev_m > -1.0e20f) ? __expf(prev_m - new_m) : 0.0f;
             float sum_p = 0.0f;
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                const float pv = (j < k_cnt) ? expf(scv[j] - new_m) : 0.0f;
+                const float pv = (j < k_cnt) ? __expf(scv[j] - new_m) : 0.0f;
                 s_p[h][j] = __float2half(pv);
                 sum_p += pv;
             }
@@ -5101,6 +5260,23 @@ struct Pro6000LiveEngine {
     uint64_t total_mtp_accepted = 0;
     double last_decode_ms = 0.0;
     double boot_seconds = 0.0;
+    std::atomic<uint64_t> atom_prefill_tokens{0};
+    std::atomic<uint64_t> atom_decode_tokens{0};
+    std::atomic<uint64_t> atom_mtp_steps{0};
+    std::atomic<uint64_t> atom_mtp_accepted{0};
+    std::atomic<uint64_t> atom_last_decode_ms_bits{0};
+    std::atomic<int32_t> atom_free_kv_pages{0};
+
+    void publish_stats_locked() {
+        atom_prefill_tokens.store(total_prefill_tokens, std::memory_order_relaxed);
+        atom_decode_tokens.store(total_decode_tokens, std::memory_order_relaxed);
+        atom_mtp_steps.store(total_mtp_steps, std::memory_order_relaxed);
+        atom_mtp_accepted.store(total_mtp_accepted, std::memory_order_relaxed);
+        uint64_t bits = 0;
+        memcpy(&bits, &last_decode_ms, sizeof(bits));
+        atom_last_decode_ms_bits.store(bits, std::memory_order_relaxed);
+        atom_free_kv_pages.store((int32_t)free_kv_pages.size(), std::memory_order_relaxed);
+    }
 
     bool check_cuda(cudaError_t err, const char* where) {
         if (err != cudaSuccess) {
@@ -5167,6 +5343,7 @@ struct Pro6000LiveEngine {
         if (!check_cuda(cudaStreamSynchronize(stream), "ensure_kv_pages_sync")) {
             return -4;
         }
+        publish_stats_locked();
         return 0;
     }
 
@@ -5692,10 +5869,18 @@ struct Pro6000LiveEngine {
                         d_pf_x_bf16, w.dsa_idx_q_nw, w.dsa_idx_q_nb, d_pf_x_fp16, kDim, 1e-6f);
                     launch_w4a16_gemm(w.dsa_idx_wqb_u8, w.dsa_idx_wqb_sc, w.dsa_idx_wqb_ts,
                         d_pf_x_fp16, d_pf_iq, nullptr, m_tok, 512, kDim, 0);
-                    launch_pdl(stream, dim3(188, (m_tok + 3) / 4, 1), dim3(128, 1, 1),
-                        pro6000_dsa_indexer_score_batched_kernel,
-                        d_pf_iq, d_pf_iw, d_ik_pool[dl], d_pf_pt_arr, d_pf_seq_lens,
-                        0, 1, m_tok, pf_idx_score_stride, d_pf_idx_scores_m);
+                    if (m_tok >= 16) {
+                        const int tc_gx = std::max(16, std::min(64, (pos0 + m_tok + 31) / 32));
+                        launch_pdl(stream, dim3(tc_gx, (m_tok + 31) / 32, 1), dim3(128, 1, 1),
+                            pro6000_dsa_indexer_score_tc_prefill_kernel,
+                            d_pf_iq, d_pf_iw, d_ik_pool[dl], d_pf_pt_arr, d_pf_seq_lens,
+                            m_tok, pf_idx_score_stride, d_pf_idx_scores_m);
+                    } else {
+                        launch_pdl(stream, dim3(188, (m_tok + 3) / 4, 1), dim3(128, 1, 1),
+                            pro6000_dsa_indexer_score_batched_kernel,
+                            d_pf_iq, d_pf_iw, d_ik_pool[dl], d_pf_pt_arr, d_pf_seq_lens,
+                            0, 1, m_tok, pf_idx_score_stride, d_pf_idx_scores_m);
+                    }
                     launch_pdl(stream, dim3(m_tok, 1, 1), dim3(256, 1, 1),
                         pro6000_dsa_topk2048_parallel_kernel,
                         d_pf_idx_scores_m, d_pf_seq_lens, 1, pf_idx_score_stride, d_pf_topk_m);
@@ -6950,6 +7135,7 @@ void* pro6000_engine_create(
 
     auto t1 = std::chrono::steady_clock::now();
     eng->boot_seconds = std::chrono::duration<double>(t1 - t0).count();
+    eng->publish_stats_locked();
     fprintf(stderr,
         "PRO6000_LIVE_ENGINE_READY: weights=%.2f GiB | boot=%.2fs | slots=%d | kv_pages=%d (%d tok) | mtp=%s | pdl=ON | chunk=%d\n",
         data_len / (1024.0 * 1024.0 * 1024.0), eng->boot_seconds, eng->max_slots,
@@ -7106,6 +7292,7 @@ int pro6000_engine_release_slot(void* handle, int slot_idx) {
     std::lock_guard<std::mutex> lk(eng->mu);
     if (slot_idx < 0 || slot_idx >= eng->max_slots) return -1;
     eng->reset_slot_locked(slot_idx);
+    eng->publish_stats_locked();
     return 0;
 }
 
@@ -7274,6 +7461,7 @@ int pro6000_engine_restore_prefix(
     }
     eng->slots[slot_idx].seq_len = snap.seq_len;
     eng->slots[slot_idx].mtp_valid_len = restored_mtp_len;
+    eng->publish_stats_locked();
     return snap.seq_len;
 }
 
@@ -7352,6 +7540,7 @@ int pro6000_engine_prefill_chunk(
     }
 
     eng->total_prefill_tokens += (uint64_t)chunk_len;
+    eng->publish_stats_locked();
     if (sample_next && out_next_token) {
         float t1 = temperature, tp1 = top_p, mp1 = min_p;
         uint64_t s1 = seed;
@@ -7438,6 +7627,7 @@ int pro6000_engine_decode_step(
         eng->last_decode_ms = ms;
         eng->slots[slot_idx].ema_plain_ms = 0.85 * eng->slots[slot_idx].ema_plain_ms + 0.15 * ms;
         eng->total_decode_tokens += 1;
+        eng->publish_stats_locked();
     }
     return rc;
 }
@@ -7486,6 +7676,7 @@ int pro6000_engine_decode_mtp_step(
         eng->last_decode_ms = ms;
         st.ema_plain_ms = 0.80 * st.ema_plain_ms + 0.20 * ms;
         eng->total_decode_tokens += 1;
+        eng->publish_stats_locked();
         *out_num_emitted = 1;
         return 0;
     }
@@ -7596,6 +7787,7 @@ int pro6000_engine_decode_mtp_step(
     eng->total_decode_tokens += (uint64_t)emitted;
     eng->total_mtp_steps += 1;
     eng->total_mtp_accepted += (uint64_t)accepted;
+    eng->publish_stats_locked();
     *out_num_emitted = emitted;
     return 0;
 }
@@ -7620,6 +7812,7 @@ int pro6000_engine_decode_batch_step(
     if (rc == 0) {
         eng->last_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / (double)batch_size;
         eng->total_decode_tokens += (uint64_t)batch_size;
+        eng->publish_stats_locked();
     }
     return rc;
 }
@@ -7627,17 +7820,19 @@ int pro6000_engine_decode_batch_step(
 void pro6000_engine_stats(void* handle, Pro6000EngineStats* out) {
     if (!handle || !out) return;
     auto* eng = static_cast<Pro6000LiveEngine*>(handle);
-    std::lock_guard<std::mutex> lk(eng->mu);
-    out->total_prefill_tokens = eng->total_prefill_tokens;
-    out->total_decode_tokens = eng->total_decode_tokens;
-    out->total_mtp_steps = eng->total_mtp_steps;
-    out->total_mtp_accepted = eng->total_mtp_accepted;
-    out->last_decode_ms = eng->last_decode_ms;
+    out->total_prefill_tokens = eng->atom_prefill_tokens.load(std::memory_order_relaxed);
+    out->total_decode_tokens = eng->atom_decode_tokens.load(std::memory_order_relaxed);
+    out->total_mtp_steps = eng->atom_mtp_steps.load(std::memory_order_relaxed);
+    out->total_mtp_accepted = eng->atom_mtp_accepted.load(std::memory_order_relaxed);
+    uint64_t bits = eng->atom_last_decode_ms_bits.load(std::memory_order_relaxed);
+    double ldm = 0.0;
+    memcpy(&ldm, &bits, sizeof(ldm));
+    out->last_decode_ms = ldm;
     out->boot_seconds = eng->boot_seconds;
     out->weights_bytes = eng->weights_bytes;
     out->max_slots = eng->max_slots;
     out->total_kv_pages = eng->total_kv_pages;
-    out->free_kv_pages = (int32_t)eng->free_kv_pages.size();
+    out->free_kv_pages = eng->atom_free_kv_pages.load(std::memory_order_relaxed);
 }
 
 int pro6000_engine_is_poisoned(void* handle) {

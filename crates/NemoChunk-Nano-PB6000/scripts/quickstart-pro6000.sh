@@ -13,13 +13,19 @@ REPO_ROOT="$(cd "${CRATE_DIR}/../.." && pwd)"
 export PATH="/usr/local/cuda/bin:${HOME}/.cargo/bin:${PATH}"
 
 if [ -z "${PB6000_MODEL_DIR:-}" ]; then
-  SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
-  if [ "${SHM_AVAIL_KB:-0}" -ge 89128960 ]; then
+  if [ -f "/dev/shm/nemochonk-nano-5-nvfp4/nemochonk_nano_95b_nvfp4.ncbin" ]; then
     MODEL_DIR="/dev/shm/nemochonk-nano-5-nvfp4"
-  elif [ -d /workspace ] && [ -w /workspace ]; then
+  elif [ -f "/workspace/models/nemochonk-nano-5-nvfp4/nemochonk_nano_95b_nvfp4.ncbin" ]; then
     MODEL_DIR="/workspace/models/nemochonk-nano-5-nvfp4"
   else
-    MODEL_DIR="${HOME}/.cache/perence/nemochonk-nano-5-nvfp4"
+    SHM_AVAIL_KB="$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+    if [ "${SHM_AVAIL_KB:-0}" -ge 89128960 ]; then
+      MODEL_DIR="/dev/shm/nemochonk-nano-5-nvfp4"
+    elif [ -d /workspace ] && [ -w /workspace ]; then
+      MODEL_DIR="/workspace/models/nemochonk-nano-5-nvfp4"
+    else
+      MODEL_DIR="${HOME}/.cache/perence/nemochonk-nano-5-nvfp4"
+    fi
   fi
 else
   MODEL_DIR="${PB6000_MODEL_DIR}"

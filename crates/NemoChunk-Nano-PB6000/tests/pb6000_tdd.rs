@@ -653,3 +653,26 @@ fn test_vision_embed_lru_cache_hits_and_evicts() {
         3
     );
 }
+
+#[test]
+fn tdd_adaptive_prefill_scheduler_and_tc_indexer_symbol() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::{
+        adaptive_prefill_chunk_cap, adaptive_prefill_tick_budget,
+    };
+
+    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 1024);
+    assert_eq!(adaptive_prefill_tick_budget(0, 1024), 8192);
+    assert_eq!(adaptive_prefill_chunk_cap(1, 27_400), 512);
+    assert_eq!(adaptive_prefill_chunk_cap(2, 2048), 512);
+    assert_eq!(adaptive_prefill_chunk_cap(2, 1024), 256);
+    assert_eq!(adaptive_prefill_chunk_cap(6, 16_384), 256);
+    assert_eq!(adaptive_prefill_chunk_cap(12, 16_384), 128);
+    assert_eq!(adaptive_prefill_tick_budget(12, 128), 128);
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+    assert!(live_cu.contains("pro6000_dsa_indexer_score_tc_prefill_kernel"));
+}

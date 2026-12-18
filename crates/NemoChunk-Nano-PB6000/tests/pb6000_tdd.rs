@@ -338,7 +338,11 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
         "pro6000_gemm_w4a16_tc16_sm120a",
         "pro6000_quant_fp16_to_nvfp4_kernel",
         "pro6000_gemm_w4a4_nvfp4_tc_sm120a",
-        "pro6000_moe_grouped_w2_reg4_sm120a",
+        "pro6000_moe_grouped_w2_reg6_sm120a",
+        "cublasLtMatmul",
+        "pro6000_quant_fp16_to_nvfp4_swz_kernel",
+        "swz128",
+        "mtp_accept_hist6",
         "pro6000_dsa_indexer_score_batched_f16_kernel",
         "pro6000_dsa_topk2048_f16_kernel",
         "pro6000_dsa_topk_f16_hist_pass_kernel",
@@ -371,6 +375,7 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
     ] {
         assert!(live_cu.contains(sym), "missing live CUDA symbol {sym}");
     }
+    assert!(!live_cu.contains("pro6000_moe_grouped_w2_reg4_sm120a"));
     assert!(!live_cu.contains("pro6000_dsa_indexer_score_batched_kernel"));
     assert!(!live_cu.contains("pro6000_dsa_topk2048_parallel_kernel"));
     assert!(!live_cu.contains("pro6000_dsa_mqa_fused16_splitkv_fp8_kernel"));
@@ -669,11 +674,21 @@ fn test_vision_embed_lru_cache_hits_and_evicts() {
 #[test]
 fn tdd_adaptive_prefill_scheduler_and_tc_indexer_symbol() {
     use nemochunk_nano_pb6000::live_gpu_ffi::{
-        adaptive_prefill_chunk_cap, adaptive_prefill_tick_budget,
+        adaptive_prefill_chunk_cap, adaptive_prefill_chunk_cap_at_pos,
+        adaptive_prefill_tick_budget,
     };
 
-    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 4096);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 2048), 2048);
     assert_eq!(adaptive_prefill_chunk_cap(0, 1024), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 0), 4096);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 185_904), 4096);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 185_905), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 377_952), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 377_953), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 758_976), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 758_977), 512);
+    assert_eq!(adaptive_prefill_tick_budget(0, 4096), 8192);
     assert_eq!(adaptive_prefill_tick_budget(0, 2048), 8192);
     assert_eq!(adaptive_prefill_tick_budget(0, 1024), 8192);
     assert_eq!(adaptive_prefill_chunk_cap(1, 27_400), 512);
@@ -776,9 +791,11 @@ fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
     let build_rs = std::fs::read_to_string(manifest.join("build.rs")).unwrap();
 
     assert!(build_rs.contains(r#"cargo:rustc-link-lib=dylib=cuda"#));
+    assert!(build_rs.contains(r#"cargo:rustc-link-lib=dylib=cublasLt"#));
 
     for sym in [
-        "kMaxChunkM = 2048",
+        "kMaxChunkM = 4096",
+        "kMaxMtpVerify = 6",
         "cuDeviceGetDevResource",
         "cuDevSmResourceSplitByCount",
         "cuDevResourceGenerateDesc",

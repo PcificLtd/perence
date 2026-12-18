@@ -251,6 +251,7 @@ pub struct Pro6000EngineStats {
     pub prefix_cache_mode: i32,
     pub mtp_accept_hist: [u32; 4],
     pub mtp_avg_draft_conf: f64,
+    pub mtp_accept_hist6: [u32; 6],
 }
 
 #[cfg(feature = "cuda")]
@@ -1235,7 +1236,8 @@ impl LiveBatchWorker {
     }
 }
 
-const PREFILL_INTERLEAVE_CHUNK_SOLO: usize = 2048;
+const PREFILL_INTERLEAVE_CHUNK_SOLO: usize = 4096;
+const PREFILL_INTERLEAVE_CHUNK_2K: usize = 2048;
 const PREFILL_INTERLEAVE_CHUNK: usize = 1024;
 const PREFILL_INTERLEAVE_CHUNK_LIGHT: usize = 512;
 const PREFILL_INTERLEAVE_CHUNK_MED: usize = 256;
@@ -1250,6 +1252,8 @@ pub const fn adaptive_prefill_chunk_cap(
     if active_decode_slots == 0 {
         if remaining_prefill_tokens >= PREFILL_INTERLEAVE_CHUNK_SOLO {
             PREFILL_INTERLEAVE_CHUNK_SOLO
+        } else if remaining_prefill_tokens >= PREFILL_INTERLEAVE_CHUNK_2K {
+            PREFILL_INTERLEAVE_CHUNK_2K
         } else {
             PREFILL_INTERLEAVE_CHUNK
         }
@@ -1264,6 +1268,27 @@ pub const fn adaptive_prefill_chunk_cap(
     } else {
         PREFILL_INTERLEAVE_CHUNK_ACTIVE
     }
+}
+
+pub const fn adaptive_prefill_chunk_cap_at_pos(
+    active_decode_slots: usize,
+    remaining_prefill_tokens: usize,
+    max_pos: usize,
+) -> usize {
+    let base = adaptive_prefill_chunk_cap(active_decode_slots, remaining_prefill_tokens);
+    if active_decode_slots != 0 {
+        return base;
+    }
+    let pos_cap = if max_pos + 4096 <= 190_000 {
+        PREFILL_INTERLEAVE_CHUNK_SOLO
+    } else if max_pos + 2048 <= 380_000 {
+        PREFILL_INTERLEAVE_CHUNK_2K
+    } else if max_pos + 1024 <= 760_000 {
+        PREFILL_INTERLEAVE_CHUNK
+    } else {
+        PREFILL_INTERLEAVE_CHUNK_LIGHT
+    };
+    if base < pos_cap { base } else { pos_cap }
 }
 
 pub const fn adaptive_prefill_tick_budget(active_decode_slots: usize, chunk_cap: usize) -> usize {
@@ -1433,7 +1458,8 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             .max()
             .unwrap_or(0);
         let max_cur_pos = in_progress.iter().map(|pf| pf.next_pos).max().unwrap_or(0);
-        let chunk_cap = adaptive_prefill_chunk_cap(active.len(), max_rem_prefill);
+        let chunk_cap =
+            adaptive_prefill_chunk_cap_at_pos(active.len(), max_rem_prefill, max_cur_pos);
         let tick_budget = adaptive_prefill_tick_budget_at_pos(active.len(), chunk_cap, max_cur_pos);
         for pf in &mut in_progress {
             pf.age_ticks = pf.age_ticks.saturating_add(1);
@@ -1710,7 +1736,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 .max_tokens
                 .saturating_sub(item.emitted)
                 .saturating_sub(1)
-                .min(3);
+                .min(5);
             let res = if item.enable_mtp && item.loop_escape_steps == 0 && rem_extra > 0 {
                 engine.decode_mtp_step(
                     item.guard.slot(),

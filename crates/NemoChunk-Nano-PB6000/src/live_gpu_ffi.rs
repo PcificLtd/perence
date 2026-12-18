@@ -4,7 +4,7 @@ use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -184,6 +184,50 @@ impl Drop for VisionEncoderClient {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrefixCacheMode {
+    #[default]
+    Gpu,
+    Host,
+    Off,
+}
+
+impl PrefixCacheMode {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpu" | "zerocopy" => Some(Self::Gpu),
+            "host" => Some(Self::Host),
+            "off" | "none" | "disabled" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "gpu",
+            Self::Host => "host",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn to_ffi_i32(self) -> i32 {
+        match self {
+            Self::Gpu => 0,
+            Self::Host => 1,
+            Self::Off => 2,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Host,
+            2 => Self::Off,
+            _ => Self::Gpu,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Pro6000EngineStats {
@@ -197,6 +241,10 @@ pub struct Pro6000EngineStats {
     pub max_slots: i32,
     pub total_kv_pages: i32,
     pub free_kv_pages: i32,
+    pub reclaimable_kv_pages: i32,
+    pub gpu_cached_snapshots: i32,
+    pub host_cached_snapshots: i32,
+    pub prefix_cache_mode: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -210,6 +258,7 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn pro6000_engine_destroy(handle: *mut std::ffi::c_void);
     fn pro6000_engine_release_slot(handle: *mut std::ffi::c_void, slot_idx: i32) -> i32;
+    fn pro6000_engine_set_prefix_cache_mode(handle: *mut std::ffi::c_void, mode: i32) -> i32;
     fn pro6000_engine_clear_prefix_cache(handle: *mut std::ffi::c_void) -> i32;
     fn pro6000_engine_snapshot_prefix(
         handle: *mut std::ffi::c_void,
@@ -324,6 +373,7 @@ pub struct LiveGpuEngine {
     handle: *mut std::ffi::c_void,
     max_slots: usize,
     slot_pool: Mutex<Vec<usize>>,
+    prefix_cache_mode: AtomicU8,
 }
 
 #[cfg(feature = "cuda")]
@@ -374,6 +424,7 @@ impl LiveGpuEngine {
                 handle,
                 max_slots: slots,
                 slot_pool: Mutex::new(free),
+                prefix_cache_mode: AtomicU8::new(PrefixCacheMode::Gpu.to_ffi_i32() as u8),
             })
         }
         #[cfg(not(feature = "cuda"))]
@@ -411,6 +462,25 @@ impl LiveGpuEngine {
         if !pool.contains(&slot) {
             pool.push(slot);
         }
+    }
+
+    pub fn set_prefix_cache_mode(&self, mode: PrefixCacheMode) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let rc = unsafe {
+                pro6000_engine_set_prefix_cache_mode(self.handle, mode.to_ffi_i32())
+            };
+            if rc != 0 {
+                bail!("pro6000_engine_set_prefix_cache_mode failed with rc={rc}");
+            }
+        }
+        self.prefix_cache_mode
+            .store(mode.to_ffi_i32() as u8, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn prefix_cache_mode(&self) -> PrefixCacheMode {
+        PrefixCacheMode::from_u8(self.prefix_cache_mode.load(Ordering::Relaxed))
     }
 
     pub fn clear_prefix_cache(&self) {
@@ -1087,6 +1157,24 @@ pub const fn adaptive_prefill_tick_budget(active_decode_slots: usize, chunk_cap:
     }
 }
 
+pub const fn adaptive_prefill_tick_budget_at_pos(
+    active_decode_slots: usize,
+    chunk_cap: usize,
+    max_pos: usize,
+) -> usize {
+    if active_decode_slots == 0 {
+        if max_pos < 65_536 {
+            chunk_cap * 8
+        } else if max_pos < 262_144 {
+            chunk_cap * 2
+        } else {
+            chunk_cap
+        }
+    } else {
+        chunk_cap
+    }
+}
+
 struct InProgressPrefill {
     guard: SlotGuard,
     req: LiveJobRequest,
@@ -1143,7 +1231,11 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 if stats.total_kv_pages > 0 {
                     let needed_pages = (pending_gen[0].prompt_tokens.len() / 64) + 2;
                     let decode_reserve = (active.len() + in_progress.len()) * 4;
-                    if (stats.free_kv_pages as usize) < needed_pages + decode_reserve {
+                    let usable_pages = (stats
+                        .free_kv_pages
+                        .saturating_add(stats.reclaimable_kv_pages))
+                    .max(0) as usize;
+                    if usable_pages < needed_pages + decode_reserve {
                         break;
                     }
                 }
@@ -1160,7 +1252,8 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             let t_restore = Instant::now();
             let mut cached_tokens = 0usize;
             let mut snapshot_stops: Vec<(usize, u64, u64)> = Vec::new();
-            let (final_hash, final_vision_digest) = if req.allow_cache {
+            let cache_enabled = req.allow_cache && engine.prefix_cache_mode() != PrefixCacheMode::Off;
+            let (final_hash, final_vision_digest) = if cache_enabled {
                 let (rolling, end_h, end_vd) = rolling_tenant_prefix_hashes_64_vision_with_end(
                     &req.tenant_id,
                     &req.prompt_tokens,
@@ -1220,8 +1313,9 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             .map(|pf| pf.req.prompt_tokens.len().saturating_sub(pf.next_pos))
             .max()
             .unwrap_or(0);
+        let max_cur_pos = in_progress.iter().map(|pf| pf.next_pos).max().unwrap_or(0);
         let chunk_cap = adaptive_prefill_chunk_cap(active.len(), max_rem_prefill);
-        let tick_budget = adaptive_prefill_tick_budget(active.len(), chunk_cap);
+        let tick_budget = adaptive_prefill_tick_budget_at_pos(active.len(), chunk_cap, max_cur_pos);
         for pf in &mut in_progress {
             pf.age_ticks = pf.age_ticks.saturating_add(1);
         }
@@ -1300,11 +1394,15 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                         } else {
                             let mut loop_guard = LiveLoopGuard::new();
                             let _ = loop_guard.push(tok);
-                            let slot_tokens = if pf.req.allow_cache {
+                            let slot_tokens = if pf.req.allow_cache
+                                && engine.prefix_cache_mode() != PrefixCacheMode::Off
+                            {
                                 pf.req.prompt_tokens
                             } else {
                                 Vec::new()
                             };
+                            let allow_cache = pf.req.allow_cache
+                                && engine.prefix_cache_mode() != PrefixCacheMode::Off;
                             active.push(ActiveDecodeSlot {
                                 guard: pf.guard,
                                 last_tok: tok,
@@ -1317,7 +1415,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                                 slot_tokens,
                                 running_hash: pf.final_hash,
                                 vision_digest: pf.final_vision_digest,
-                                allow_cache: pf.req.allow_cache,
+                                allow_cache,
                                 cancel: pf.req.cancel,
                                 tx: pf.req.tx,
                             });
@@ -1335,6 +1433,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
         if pending_gen.is_empty()
             && in_progress.is_empty()
             && !pending_warm.is_empty()
+            && engine.prefix_cache_mode() != PrefixCacheMode::Off
             && let Some(guard) = engine.acquire_slot_guard()
         {
             let warm = pending_warm.pop_front().expect("non-empty pending_warm");

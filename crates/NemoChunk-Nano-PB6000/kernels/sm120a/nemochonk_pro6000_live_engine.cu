@@ -39,6 +39,11 @@ constexpr int kMaxMtpVerify = 4;
 constexpr int kMaxSurv = 1024;
 constexpr int kLmBlocksC1 = 188 * 6;
 constexpr int kMaxSnapshots = 64;
+constexpr int kMaxGpuSnapshots = 128;
+constexpr size_t kPfIdxScoresSlabBytes = 1536ULL * 1024 * 1024;
+constexpr int kPrefixCacheGpu = 0;
+constexpr int kPrefixCacheHost = 1;
+constexpr int kPrefixCacheOff = 2;
 constexpr size_t kMinSnapshotBytes = 2ULL * 1024 * 1024 * 1024;
 constexpr size_t kMaxSnapshotBytesCap = 16ULL * 1024 * 1024 * 1024;
 
@@ -5080,13 +5085,22 @@ struct SlotState {
     int mtp_cooldown = 0;
 };
 
+struct GdpPinnedSlot {
+    uint8_t* ptr = nullptr;
+    size_t capacity = 0;
+};
+
 struct PrefixSnapshot {
     int seq_len = 0;
     int mtp_valid_len = 0;
     uint64_t vision_digest = 0;
     uint64_t last_used_tick = 0;
     size_t approx_bytes = 0;
+    bool is_gpu_resident = false;
     std::vector<uint32_t> tokens;
+    std::vector<int32_t> kv_pages;
+    std::vector<int32_t> mtp_pages;
+    GdpPinnedSlot gdp_pinned;
     std::vector<uint8_t> gdp_state_host;
     std::vector<uint8_t> gdp_conv_host;
     std::vector<uint8_t> last_hidden_host;
@@ -5094,6 +5108,8 @@ struct PrefixSnapshot {
     std::vector<std::vector<uint8_t>> dsa_ik_host;
     std::vector<uint8_t> mtp_kv_host;
     std::vector<uint8_t> mtp_ik_host;
+    std::vector<uint8_t> mtp_tail_kv_host;
+    std::vector<uint8_t> mtp_tail_ik_host;
 };
 
 struct Pro6000LiveEngine {
@@ -5101,6 +5117,7 @@ struct Pro6000LiveEngine {
     cudaStream_t stream = nullptr;
     bool poisoned = false;
     bool mtp_enabled_flag = true;
+    int prefix_cache_mode = kPrefixCacheGpu;
     int max_slots = 64;
     int max_ctx = 1048576;
     int total_kv_pages = 0;
@@ -5109,6 +5126,7 @@ struct Pro6000LiveEngine {
     uint64_t lru_tick = 0;
     size_t total_snapshot_bytes = 0;
     size_t max_snapshot_bytes = kMinSnapshotBytes;
+    int32_t reclaimable_kv_pages = 0;
 
     uint8_t* d_weights = nullptr;
     uint64_t weights_bytes = 0;
@@ -5134,6 +5152,11 @@ struct Pro6000LiveEngine {
     uint8_t* d_mtp_ik_pool = nullptr;
     std::vector<int32_t> free_kv_pages;
     std::vector<int32_t> free_mtp_pages;
+    std::vector<uint32_t> kv_page_active_refs;
+    std::vector<uint32_t> kv_page_cache_refs;
+    std::vector<uint32_t> mtp_page_active_refs;
+    std::vector<uint32_t> mtp_page_cache_refs;
+    std::vector<GdpPinnedSlot> free_gdp_pinned;
     std::vector<SlotState> slots;
 
     DecodeGraphArgs* h_graph_args_pinned = nullptr;
@@ -5234,6 +5257,7 @@ struct Pro6000LiveEngine {
     __nv_bfloat16* d_pf_iq = nullptr;
     int32_t* d_pf_topk_m = nullptr;
     float* d_pf_idx_scores_m = nullptr;
+    size_t pf_idx_scores_cap_bytes = 0;
     int pf_idx_score_stride = 0;
     float *d_pf_gq = nullptr, *d_pf_gk = nullptr, *d_pf_gv = nullptr;
     float *d_pf_ggate = nullptr, *d_pf_gdec = nullptr, *d_pf_gbeta = nullptr, *d_pf_gout = nullptr;
@@ -5266,6 +5290,10 @@ struct Pro6000LiveEngine {
     std::atomic<uint64_t> atom_mtp_accepted{0};
     std::atomic<uint64_t> atom_last_decode_ms_bits{0};
     std::atomic<int32_t> atom_free_kv_pages{0};
+    std::atomic<int32_t> atom_reclaimable_kv_pages{0};
+    std::atomic<int32_t> atom_gpu_cached_snapshots{0};
+    std::atomic<int32_t> atom_host_cached_snapshots{0};
+    std::atomic<int32_t> atom_prefix_cache_mode{kPrefixCacheGpu};
 
     void publish_stats_locked() {
         atom_prefill_tokens.store(total_prefill_tokens, std::memory_order_relaxed);
@@ -5276,6 +5304,119 @@ struct Pro6000LiveEngine {
         memcpy(&bits, &last_decode_ms, sizeof(bits));
         atom_last_decode_ms_bits.store(bits, std::memory_order_relaxed);
         atom_free_kv_pages.store((int32_t)free_kv_pages.size(), std::memory_order_relaxed);
+        atom_reclaimable_kv_pages.store(reclaimable_kv_pages, std::memory_order_relaxed);
+        int32_t gpu_snaps = 0;
+        int32_t host_snaps = 0;
+        for (const auto& kv : snapshots) {
+            if (kv.second.is_gpu_resident) gpu_snaps += 1;
+            else host_snaps += 1;
+        }
+        atom_gpu_cached_snapshots.store(gpu_snaps, std::memory_order_relaxed);
+        atom_host_cached_snapshots.store(host_snaps, std::memory_order_relaxed);
+        atom_prefix_cache_mode.store(prefix_cache_mode, std::memory_order_relaxed);
+    }
+
+    void acquire_kv_active_ref(int32_t p) {
+        if (kv_page_active_refs[p] == 0 && kv_page_cache_refs[p] > 0) {
+            reclaimable_kv_pages -= 1;
+        }
+        kv_page_active_refs[p] += 1;
+    }
+
+    void release_kv_active_ref(int32_t p) {
+        if (kv_page_active_refs[p] > 0) kv_page_active_refs[p] -= 1;
+        if (kv_page_active_refs[p] == 0) {
+            if (kv_page_cache_refs[p] > 0) {
+                reclaimable_kv_pages += 1;
+            } else {
+                free_kv_pages.push_back(p);
+            }
+        }
+    }
+
+    void acquire_kv_cache_ref(int32_t p) {
+        if (kv_page_active_refs[p] == 0 && kv_page_cache_refs[p] == 0) {
+            reclaimable_kv_pages += 1;
+        }
+        kv_page_cache_refs[p] += 1;
+    }
+
+    void release_kv_cache_ref(int32_t p) {
+        if (kv_page_cache_refs[p] > 0) kv_page_cache_refs[p] -= 1;
+        if (kv_page_active_refs[p] == 0 && kv_page_cache_refs[p] == 0) {
+            reclaimable_kv_pages -= 1;
+            free_kv_pages.push_back(p);
+        }
+    }
+
+    void acquire_mtp_active_ref(int32_t p) {
+        mtp_page_active_refs[p] += 1;
+    }
+
+    void release_mtp_active_ref(int32_t p) {
+        if (mtp_page_active_refs[p] > 0) mtp_page_active_refs[p] -= 1;
+        if (mtp_page_active_refs[p] == 0 && mtp_page_cache_refs[p] == 0) {
+            free_mtp_pages.push_back(p);
+        }
+    }
+
+    void acquire_mtp_cache_ref(int32_t p) {
+        mtp_page_cache_refs[p] += 1;
+    }
+
+    void release_mtp_cache_ref(int32_t p) {
+        if (mtp_page_cache_refs[p] > 0) mtp_page_cache_refs[p] -= 1;
+        if (mtp_page_active_refs[p] == 0 && mtp_page_cache_refs[p] == 0) {
+            free_mtp_pages.push_back(p);
+        }
+    }
+
+    void release_snapshot_resources_locked(PrefixSnapshot& snap) {
+        if (snap.is_gpu_resident) {
+            for (int32_t p : snap.kv_pages) release_kv_cache_ref(p);
+            snap.kv_pages.clear();
+            for (int32_t p : snap.mtp_pages) release_mtp_cache_ref(p);
+            snap.mtp_pages.clear();
+            if (snap.gdp_pinned.ptr != nullptr) {
+                free_gdp_pinned.push_back(snap.gdp_pinned);
+                snap.gdp_pinned = GdpPinnedSlot{};
+            }
+        }
+        if (total_snapshot_bytes >= snap.approx_bytes) {
+            total_snapshot_bytes -= snap.approx_bytes;
+        } else {
+            total_snapshot_bytes = 0;
+        }
+        snap.approx_bytes = 0;
+    }
+
+    bool evict_one_lru_snapshot_locked(bool gpu_only, uint64_t exclude_hash, bool has_exclude) {
+        auto victim = snapshots.end();
+        for (auto it = snapshots.begin(); it != snapshots.end(); ++it) {
+            if (gpu_only && !it->second.is_gpu_resident) continue;
+            if (has_exclude && it->first == exclude_hash) continue;
+            if (victim == snapshots.end() || it->second.last_used_tick < victim->second.last_used_tick) {
+                victim = it;
+            }
+        }
+        if (victim == snapshots.end()) return false;
+        release_snapshot_resources_locked(victim->second);
+        snapshots.erase(victim);
+        return true;
+    }
+
+    void evict_gpu_snapshots_locked(int need_kv_pages, int need_mtp_pages, uint64_t exclude_hash = 0, bool has_exclude = false) {
+        while ((int)free_kv_pages.size() < need_kv_pages || (int)free_mtp_pages.size() < need_mtp_pages) {
+            if (!evict_one_lru_snapshot_locked(true, exclude_hash, has_exclude)) break;
+        }
+    }
+
+    void clear_all_snapshots_locked() {
+        for (auto& kv : snapshots) {
+            release_snapshot_resources_locked(kv.second);
+        }
+        snapshots.clear();
+        total_snapshot_bytes = 0;
     }
 
     bool check_cuda(cudaError_t err, const char* where) {
@@ -5327,11 +5468,15 @@ struct Pro6000LiveEngine {
         const int start_idx = (int)st.logical_pages.size();
         if (start_idx >= need_pages) return 0;
         const int add_cnt = need_pages - start_idx;
+        if ((int)free_kv_pages.size() < add_cnt) {
+            evict_gpu_snapshots_locked(add_cnt, 0);
+        }
         if ((int)free_kv_pages.size() < add_cnt) return -1;
         if (add_cnt > h_page_ids_cap) return -2;
         for (int k = 0; k < add_cnt; ++k) {
             const int32_t p = free_kv_pages.back();
             free_kv_pages.pop_back();
+            acquire_kv_active_ref(p);
             st.logical_pages.push_back(p);
             h_page_ids_pinned[k] = p;
         }
@@ -5355,11 +5500,15 @@ struct Pro6000LiveEngine {
         const int start_idx = (int)st.mtp_pages.size();
         if (start_idx >= need_pages) return 0;
         const int add_cnt = need_pages - start_idx;
+        if ((int)free_mtp_pages.size() < add_cnt) {
+            evict_gpu_snapshots_locked(0, add_cnt);
+        }
         if ((int)free_mtp_pages.size() < add_cnt) return -1;
         if (add_cnt > h_page_ids_cap) return -2;
         for (int k = 0; k < add_cnt; ++k) {
             const int32_t p = free_mtp_pages.back();
             free_mtp_pages.pop_back();
+            acquire_mtp_active_ref(p);
             st.mtp_pages.push_back(p);
             h_page_ids_pinned[k] = p;
         }
@@ -5376,9 +5525,9 @@ struct Pro6000LiveEngine {
 
     void reset_slot_locked(int slot_idx) {
         auto& st = slots[slot_idx];
-        for (int32_t p : st.logical_pages) free_kv_pages.push_back(p);
+        for (int32_t p : st.logical_pages) release_kv_active_ref(p);
         st.logical_pages.clear();
-        for (int32_t p : st.mtp_pages) free_mtp_pages.push_back(p);
+        for (int32_t p : st.mtp_pages) release_mtp_active_ref(p);
         st.mtp_pages.clear();
         if (st.d_page_table != nullptr) {
             cudaMemsetAsync(st.d_page_table, 0xFF, (size_t)st.max_pages * sizeof(int32_t), stream);
@@ -5851,26 +6000,19 @@ struct Pro6000LiveEngine {
                 const bool any_sparse = (pos0 + m_tok > kDsaTopK);
                 if (any_sparse) {
                     const int score_stride = pos0 + m_tok;
-                    if (score_stride > pf_idx_score_stride) {
-                        const int next_stride = std::min(max_ctx, std::max(score_stride, 65536));
-                        const size_t max_rows = std::max<size_t>(
-                            (size_t)m_tok,
-                            std::min<size_t>((size_t)kMaxChunkM, (1536ULL * 1024 * 1024) / ((size_t)next_stride * sizeof(float))));
-                        float* new_buf = nullptr;
-                        if (!check_alloc(cudaMalloc(&new_buf, max_rows * (size_t)next_stride * sizeof(float)), "alloc_pf_idx_scores")) {
-                            return -3;
-                        }
-                        cudaFree(d_pf_idx_scores_m);
-                        d_pf_idx_scores_m = new_buf;
-                        pf_idx_score_stride = next_stride;
+                    if ((size_t)m_tok * (size_t)score_stride * sizeof(float) > pf_idx_scores_cap_bytes) {
+                        fprintf(stderr, "PRO6000: pf_idx_scores slab overflow m=%d stride=%d cap=%zu\n",
+                            m_tok, score_stride, pf_idx_scores_cap_bytes);
+                        return -3;
                     }
+                    pf_idx_score_stride = score_stride;
                     launch_pdl(stream, dim3(m_tok, 1, 1), dim3(256, 1, 1),
                         pro6000_layernorm_bf16_to_fp16_batched_kernel,
                         d_pf_x_bf16, w.dsa_idx_q_nw, w.dsa_idx_q_nb, d_pf_x_fp16, kDim, 1e-6f);
                     launch_w4a16_gemm(w.dsa_idx_wqb_u8, w.dsa_idx_wqb_sc, w.dsa_idx_wqb_ts,
                         d_pf_x_fp16, d_pf_iq, nullptr, m_tok, 512, kDim, 0);
                     if (m_tok >= 16) {
-                        const int tc_gx = std::max(16, std::min(64, (pos0 + m_tok + 31) / 32));
+                        const int tc_gx = std::max(16, std::min(188, (pos0 + m_tok + 31) / 32));
                         launch_pdl(stream, dim3(tc_gx, (m_tok + 31) / 32, 1), dim3(128, 1, 1),
                             pro6000_dsa_indexer_score_tc_prefill_kernel,
                             d_pf_iq, d_pf_iw, d_ik_pool[dl], d_pf_pt_arr, d_pf_seq_lens,
@@ -6487,18 +6629,13 @@ struct Pro6000LiveEngine {
 
         update_l2_persistence(-1);
         const bool any_sparse = (max_sl > kDsaTopK);
-        if (any_sparse && max_sl > pf_idx_score_stride) {
-            const int next_stride = std::min(max_ctx, std::max(max_sl, 65536));
-            const size_t max_rows = std::max<size_t>(
-                (size_t)b_size,
-                std::min<size_t>((size_t)kMaxChunkM, (1536ULL * 1024 * 1024) / ((size_t)next_stride * sizeof(float))));
-            float* new_buf = nullptr;
-            if (!check_alloc(cudaMalloc(&new_buf, max_rows * (size_t)next_stride * sizeof(float)), "alloc_batch_idx_scores")) {
+        if (any_sparse) {
+            if ((size_t)b_size * (size_t)max_sl * sizeof(float) > pf_idx_scores_cap_bytes) {
+                fprintf(stderr, "PRO6000: batch pf_idx_scores slab overflow b=%d max_sl=%d cap=%zu\n",
+                    b_size, max_sl, pf_idx_scores_cap_bytes);
                 return -3;
             }
-            cudaFree(d_pf_idx_scores_m);
-            d_pf_idx_scores_m = new_buf;
-            pf_idx_score_stride = next_stride;
+            pf_idx_score_stride = max_sl;
         }
 
         int b_idx = -1;
@@ -6597,6 +6734,10 @@ struct Pro6000EngineStats {
     int32_t max_slots;
     int32_t total_kv_pages;
     int32_t free_kv_pages;
+    int32_t reclaimable_kv_pages;
+    int32_t gpu_cached_snapshots;
+    int32_t host_cached_snapshots;
+    int32_t prefix_cache_mode;
 };
 
 void pro6000_engine_destroy(void* handle);
@@ -6978,6 +7119,8 @@ void* pro6000_engine_create(
         alloc_dev(&eng->d_kv_pool[l], (size_t)kv_pages * kKvPageBytes, "kv_pool");
         alloc_dev(&eng->d_ik_pool[l], (size_t)kv_pages * kIdxPageBytes, "ik_pool");
     }
+    eng->kv_page_active_refs.assign(kv_pages, 0u);
+    eng->kv_page_cache_refs.assign(kv_pages, 0u);
     eng->free_kv_pages.reserve(kv_pages - 1);
     for (int p = kv_pages - 1; p >= 1; --p) eng->free_kv_pages.push_back(p);
     alloc_dev(&eng->d_dummy_page_table, sizeof(int32_t), "dummy_pt");
@@ -6991,6 +7134,8 @@ void* pro6000_engine_create(
         eng->total_mtp_pages = mtp_pages;
         alloc_dev(&eng->d_mtp_kv_pool, (size_t)mtp_pages * kKvPageBytes, "mtp_kv_pool");
         alloc_dev(&eng->d_mtp_ik_pool, (size_t)mtp_pages * kIdxPageBytes, "mtp_ik_pool");
+        eng->mtp_page_active_refs.assign(mtp_pages, 0u);
+        eng->mtp_page_cache_refs.assign(mtp_pages, 0u);
         eng->free_mtp_pages.reserve(mtp_pages);
         for (int p = mtp_pages - 1; p >= 0; --p) eng->free_mtp_pages.push_back(p);
     }
@@ -7106,6 +7251,10 @@ void* pro6000_engine_create(
     alloc_dev(&eng->d_pf_iw, (size_t)kMaxChunkM * 4 * sizeof(float), "d_pf_iw");
     alloc_dev(&eng->d_pf_iq, (size_t)kMaxChunkM * 512 * 2, "d_pf_iq");
     alloc_dev(&eng->d_pf_topk_m, (size_t)kMaxChunkM * kDsaTopK * sizeof(int32_t), "d_pf_topk_m");
+    alloc_dev(&eng->d_pf_idx_scores_m, kPfIdxScoresSlabBytes, "d_pf_idx_scores_slab");
+    if (eng->d_pf_idx_scores_m != nullptr) {
+        eng->pf_idx_scores_cap_bytes = kPfIdxScoresSlabBytes;
+    }
     alloc_dev(&eng->d_pf_gq, (size_t)kMaxChunkM * 3072 * sizeof(float), "d_pf_gq");
     alloc_dev(&eng->d_pf_gk, (size_t)kMaxChunkM * 9216 * sizeof(float), "d_pf_gk");
     alloc_dev(&eng->d_pf_gv, (size_t)kMaxChunkM * 4608 * sizeof(float), "d_pf_gv");
@@ -7137,7 +7286,7 @@ void* pro6000_engine_create(
     eng->boot_seconds = std::chrono::duration<double>(t1 - t0).count();
     eng->publish_stats_locked();
     fprintf(stderr,
-        "PRO6000_LIVE_ENGINE_READY: weights=%.2f GiB | boot=%.2fs | slots=%d | kv_pages=%d (%d tok) | mtp=%s | pdl=ON | chunk=%d\n",
+        "PRO6000_LIVE_ENGINE_READY: weights=%.2f GiB | boot=%.2fs | slots=%d | kv_pages=%d (%d tok) | mtp=%s | pdl=ON | chunk=%d | prefix_cache=gpu\n",
         data_len / (1024.0 * 1024.0 * 1024.0), eng->boot_seconds, eng->max_slots,
         kv_pages, kv_pages * kKvPageTokens, eng->mtp.loaded ? "ON" : "OFF", kMaxChunkM);
     return eng;
@@ -7281,6 +7430,11 @@ void pro6000_engine_destroy(void* handle) {
         cudaFree(eng->d_pf_sorted_pairs);
         cudaFree(eng->d_pf_num_uniq);
         cudaFree(eng->d_pf_l2_norms);
+        eng->clear_all_snapshots_locked();
+        for (auto& gslot : eng->free_gdp_pinned) {
+            if (gslot.ptr != nullptr) cudaFreeHost(gslot.ptr);
+        }
+        eng->free_gdp_pinned.clear();
         if (eng->stream) cudaStreamDestroy(eng->stream);
     }
     delete eng;
@@ -7296,13 +7450,26 @@ int pro6000_engine_release_slot(void* handle, int slot_idx) {
     return 0;
 }
 
+int pro6000_engine_set_prefix_cache_mode(void* handle, int mode) {
+    if (!handle) return -1;
+    if (mode != kPrefixCacheGpu && mode != kPrefixCacheHost && mode != kPrefixCacheOff) return -2;
+    auto* eng = static_cast<Pro6000LiveEngine*>(handle);
+    std::lock_guard<std::mutex> lk(eng->mu);
+    if (eng->prefix_cache_mode != mode) {
+        eng->clear_all_snapshots_locked();
+        eng->prefix_cache_mode = mode;
+        eng->publish_stats_locked();
+    }
+    return 0;
+}
+
 int pro6000_engine_clear_prefix_cache(void* handle) {
     if (!handle) return -1;
     auto* eng = static_cast<Pro6000LiveEngine*>(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
     const int n = (int)eng->snapshots.size();
-    eng->snapshots.clear();
-    eng->total_snapshot_bytes = 0;
+    eng->clear_all_snapshots_locked();
+    eng->publish_stats_locked();
     return n;
 }
 
@@ -7317,28 +7484,123 @@ int pro6000_engine_snapshot_prefix(
     auto* eng = static_cast<Pro6000LiveEngine*>(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
     if (eng->poisoned || slot_idx < 0 || slot_idx >= eng->max_slots) return -1;
+    if (eng->prefix_cache_mode == kPrefixCacheOff) return 0;
     if (eng->slots[slot_idx].seq_len != prefix_len) return -2;
+
+    const size_t gdp_elems = (size_t)kGdpLayers * 24 * 64 * 128;
+    const size_t gdp_bytes = gdp_elems * sizeof(float);
+    const size_t conv_elems = (size_t)kGdpLayers * 3 * 16896;
+    const size_t conv_bytes = conv_elems * 2;
+    const size_t hidden_bytes = kDim * 2;
+    const size_t fixed_state_bytes = gdp_bytes + conv_bytes + hidden_bytes;
+
+    if (eng->prefix_cache_mode == kPrefixCacheGpu) {
+        if (prefix_len % kKvPageTokens != 0) return -4;
+        const int n_pages = prefix_len / kKvPageTokens;
+        if (n_pages > (int)eng->slots[slot_idx].logical_pages.size()) return -2;
+
+        const int mtp_vlen = (eng->mtp.loaded && eng->mtp_enabled_flag && eng->slots[slot_idx].mtp_valid_len > 0)
+            ? eng->slots[slot_idx].mtp_valid_len : 0;
+        const int n_full_mtp_pages = mtp_vlen / kKvPageTokens;
+        const bool has_mtp_tail = (mtp_vlen % kKvPageTokens) != 0;
+        const int need_mtp_pages = n_full_mtp_pages + (has_mtp_tail ? 1 : 0);
+        const bool keep_mtp = (mtp_vlen > 0 && (int)eng->slots[slot_idx].mtp_pages.size() >= need_mtp_pages);
+        const size_t tail_bytes = (keep_mtp && has_mtp_tail) ? (kKvPageBytes + kIdxPageBytes) : 0;
+        const size_t approx = fixed_state_bytes + tail_bytes;
+
+        while (((int)eng->snapshots.size() >= kMaxGpuSnapshots || eng->total_snapshot_bytes + approx > eng->max_snapshot_bytes) &&
+               !eng->snapshots.empty()) {
+            if (!eng->evict_one_lru_snapshot_locked(false, prefix_hash, true)) break;
+        }
+
+        GdpPinnedSlot gslot{};
+        while (!eng->free_gdp_pinned.empty()) {
+            GdpPinnedSlot cand = eng->free_gdp_pinned.back();
+            eng->free_gdp_pinned.pop_back();
+            if (cand.capacity >= fixed_state_bytes) {
+                gslot = cand;
+                break;
+            }
+            if (cand.ptr != nullptr) cudaFreeHost(cand.ptr);
+        }
+        if (gslot.ptr == nullptr) {
+            if (!eng->check_cuda(cudaMallocHost(&gslot.ptr, fixed_state_bytes), "alloc_gdp_pinned")) {
+                return -3;
+            }
+            gslot.capacity = fixed_state_bytes;
+        }
+
+        PrefixSnapshot snap;
+        snap.seq_len = prefix_len;
+        snap.mtp_valid_len = keep_mtp ? mtp_vlen : 0;
+        snap.vision_digest = vision_digest;
+        snap.last_used_tick = ++eng->lru_tick;
+        snap.approx_bytes = approx;
+        snap.is_gpu_resident = true;
+        snap.gdp_pinned = gslot;
+        snap.tokens.assign(prefix_tokens, prefix_tokens + prefix_len);
+
+        cudaMemcpyAsync(gslot.ptr,
+            eng->d_gdp_state + (size_t)slot_idx * gdp_elems, gdp_bytes, cudaMemcpyDeviceToHost, eng->stream);
+        cudaMemcpyAsync(gslot.ptr + gdp_bytes,
+            eng->d_gdp_conv + (size_t)slot_idx * conv_elems, conv_bytes, cudaMemcpyDeviceToHost, eng->stream);
+        cudaMemcpyAsync(gslot.ptr + gdp_bytes + conv_bytes,
+            eng->d_slot_last_hidden + (size_t)slot_idx * kDim, hidden_bytes, cudaMemcpyDeviceToHost, eng->stream);
+
+        if (keep_mtp && has_mtp_tail) {
+            const int32_t tail_phys = eng->slots[slot_idx].mtp_pages[n_full_mtp_pages];
+            snap.mtp_tail_kv_host.resize(kKvPageBytes);
+            snap.mtp_tail_ik_host.resize(kIdxPageBytes);
+            cudaMemcpyAsync(snap.mtp_tail_kv_host.data(),
+                eng->d_mtp_kv_pool + (size_t)tail_phys * kKvPageBytes, kKvPageBytes, cudaMemcpyDeviceToHost, eng->stream);
+            cudaMemcpyAsync(snap.mtp_tail_ik_host.data(),
+                eng->d_mtp_ik_pool + (size_t)tail_phys * kIdxPageBytes, kIdxPageBytes, cudaMemcpyDeviceToHost, eng->stream);
+        }
+
+        if (!eng->check_cuda(cudaStreamSynchronize(eng->stream), "snapshot_gpu_sync")) {
+            eng->free_gdp_pinned.push_back(snap.gdp_pinned);
+            snap.gdp_pinned = GdpPinnedSlot{};
+            return -5;
+        }
+
+        snap.kv_pages.reserve(n_pages);
+        for (int p = 0; p < n_pages; ++p) {
+            const int32_t phys = eng->slots[slot_idx].logical_pages[p];
+            eng->acquire_kv_cache_ref(phys);
+            snap.kv_pages.push_back(phys);
+        }
+        if (keep_mtp && n_full_mtp_pages > 0) {
+            snap.mtp_pages.reserve(n_full_mtp_pages);
+            for (int p = 0; p < n_full_mtp_pages; ++p) {
+                const int32_t phys = eng->slots[slot_idx].mtp_pages[p];
+                eng->acquire_mtp_cache_ref(phys);
+                snap.mtp_pages.push_back(phys);
+            }
+        }
+
+        auto old = eng->snapshots.find(prefix_hash);
+        if (old != eng->snapshots.end()) {
+            eng->release_snapshot_resources_locked(old->second);
+            old->second = std::move(snap);
+        } else {
+            eng->snapshots.emplace(prefix_hash, std::move(snap));
+        }
+        eng->total_snapshot_bytes += approx;
+        eng->publish_stats_locked();
+        return prefix_len;
+    }
 
     const int n_pages = (prefix_len + kKvPageTokens - 1) / kKvPageTokens;
     const int mtp_vlen = (eng->mtp.loaded && eng->mtp_enabled_flag && eng->slots[slot_idx].mtp_valid_len > 0)
         ? eng->slots[slot_idx].mtp_valid_len : 0;
     const int n_mtp_pages = (mtp_vlen > 0) ? ((mtp_vlen + kKvPageTokens - 1) / kKvPageTokens) : 0;
-    const size_t gdp_elems = (size_t)kGdpLayers * 24 * 64 * 128;
-    const size_t gdp_bytes = gdp_elems * sizeof(float);
-    const size_t conv_elems = (size_t)kGdpLayers * 3 * 16896;
-    const size_t conv_bytes = conv_elems * 2;
-    const size_t approx = gdp_bytes + conv_bytes + kDim * 2
+    const size_t approx = gdp_bytes + conv_bytes + hidden_bytes
         + ((size_t)kDsaLayers * (size_t)n_pages + (size_t)n_mtp_pages) * (kKvPageBytes + kIdxPageBytes);
     if (approx > eng->max_snapshot_bytes) return -3;
 
     while ((eng->snapshots.size() >= kMaxSnapshots || eng->total_snapshot_bytes + approx > eng->max_snapshot_bytes) &&
            !eng->snapshots.empty()) {
-        auto victim = eng->snapshots.begin();
-        for (auto it = eng->snapshots.begin(); it != eng->snapshots.end(); ++it) {
-            if (it->second.last_used_tick < victim->second.last_used_tick) victim = it;
-        }
-        eng->total_snapshot_bytes -= victim->second.approx_bytes;
-        eng->snapshots.erase(victim);
+        if (!eng->evict_one_lru_snapshot_locked(false, prefix_hash, true)) break;
     }
 
     PrefixSnapshot snap;
@@ -7347,16 +7609,17 @@ int pro6000_engine_snapshot_prefix(
     snap.vision_digest = vision_digest;
     snap.last_used_tick = ++eng->lru_tick;
     snap.approx_bytes = approx;
+    snap.is_gpu_resident = false;
     snap.tokens.assign(prefix_tokens, prefix_tokens + prefix_len);
     snap.gdp_state_host.resize(gdp_bytes);
     snap.gdp_conv_host.resize(conv_bytes);
-    snap.last_hidden_host.resize(kDim * 2);
+    snap.last_hidden_host.resize(hidden_bytes);
     cudaMemcpyAsync(snap.gdp_state_host.data(),
         eng->d_gdp_state + (size_t)slot_idx * gdp_elems, gdp_bytes, cudaMemcpyDeviceToHost, eng->stream);
     cudaMemcpyAsync(snap.gdp_conv_host.data(),
         eng->d_gdp_conv + (size_t)slot_idx * conv_elems, conv_bytes, cudaMemcpyDeviceToHost, eng->stream);
     cudaMemcpyAsync(snap.last_hidden_host.data(),
-        eng->d_slot_last_hidden + (size_t)slot_idx * kDim, kDim * 2, cudaMemcpyDeviceToHost, eng->stream);
+        eng->d_slot_last_hidden + (size_t)slot_idx * kDim, hidden_bytes, cudaMemcpyDeviceToHost, eng->stream);
 
     snap.dsa_kv_host.resize(kDsaLayers);
     snap.dsa_ik_host.resize(kDsaLayers);
@@ -7386,9 +7649,14 @@ int pro6000_engine_snapshot_prefix(
     }
     if (!eng->check_cuda(cudaStreamSynchronize(eng->stream), "snapshot_sync")) return -5;
     auto old = eng->snapshots.find(prefix_hash);
-    if (old != eng->snapshots.end()) eng->total_snapshot_bytes -= old->second.approx_bytes;
+    if (old != eng->snapshots.end()) {
+        eng->release_snapshot_resources_locked(old->second);
+        old->second = std::move(snap);
+    } else {
+        eng->snapshots.emplace(prefix_hash, std::move(snap));
+    }
     eng->total_snapshot_bytes += approx;
-    eng->snapshots[prefix_hash] = std::move(snap);
+    eng->publish_stats_locked();
     return prefix_len;
 }
 
@@ -7403,6 +7671,7 @@ int pro6000_engine_restore_prefix(
     auto* eng = static_cast<Pro6000LiveEngine*>(handle);
     std::lock_guard<std::mutex> lk(eng->mu);
     if (eng->poisoned || slot_idx < 0 || slot_idx >= eng->max_slots) return 0;
+    if (eng->prefix_cache_mode == kPrefixCacheOff) return 0;
     auto it = eng->snapshots.find(prefix_hash);
     if (it == eng->snapshots.end()) return 0;
     auto& snap = it->second;
@@ -7410,6 +7679,88 @@ int pro6000_engine_restore_prefix(
         (int)snap.tokens.size() != prefix_len ||
         memcmp(snap.tokens.data(), prefix_tokens, (size_t)prefix_len * sizeof(uint32_t)) != 0) {
         return 0;
+    }
+
+    const size_t gdp_elems = (size_t)kGdpLayers * 24 * 64 * 128;
+    const size_t gdp_bytes = gdp_elems * sizeof(float);
+    const size_t conv_elems = (size_t)kGdpLayers * 3 * 16896;
+    const size_t conv_bytes = conv_elems * 2;
+    const size_t hidden_bytes = kDim * 2;
+
+    if (snap.is_gpu_resident) {
+        snap.last_used_tick = ++eng->lru_tick;
+        eng->reset_slot_locked(slot_idx);
+        auto& st = eng->slots[slot_idx];
+        const int n_pages = (int)snap.kv_pages.size();
+        if (n_pages > st.max_pages || n_pages > eng->h_page_ids_cap) {
+            return 0;
+        }
+
+        st.logical_pages.reserve(n_pages);
+        for (int p = 0; p < n_pages; ++p) {
+            const int32_t phys = snap.kv_pages[p];
+            eng->acquire_kv_active_ref(phys);
+            st.logical_pages.push_back(phys);
+            eng->h_page_ids_pinned[p] = phys;
+        }
+        cudaMemcpyAsync(st.d_page_table, eng->h_page_ids_pinned,
+            (size_t)n_pages * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream);
+
+        cudaMemcpyAsync(eng->d_gdp_state + (size_t)slot_idx * gdp_elems,
+            snap.gdp_pinned.ptr, gdp_bytes, cudaMemcpyHostToDevice, eng->stream);
+        cudaMemcpyAsync(eng->d_gdp_conv + (size_t)slot_idx * conv_elems,
+            snap.gdp_pinned.ptr + gdp_bytes, conv_bytes, cudaMemcpyHostToDevice, eng->stream);
+        cudaMemcpyAsync(eng->d_slot_last_hidden + (size_t)slot_idx * kDim,
+            snap.gdp_pinned.ptr + gdp_bytes + conv_bytes, hidden_bytes, cudaMemcpyHostToDevice, eng->stream);
+
+        int restored_mtp_len = 0;
+        if (snap.mtp_valid_len > 0 && eng->mtp.loaded && eng->mtp_enabled_flag) {
+            const int n_full_mtp = (int)snap.mtp_pages.size();
+            const bool has_tail = !snap.mtp_tail_kv_host.empty() && !snap.mtp_tail_ik_host.empty();
+            const int total_mtp_pages = n_full_mtp + (has_tail ? 1 : 0);
+            if (total_mtp_pages <= st.max_pages && total_mtp_pages <= eng->h_page_ids_cap) {
+                if (has_tail && eng->free_mtp_pages.empty()) {
+                    eng->evict_gpu_snapshots_locked(0, 1, prefix_hash, true);
+                }
+                const bool restore_tail = has_tail && !eng->free_mtp_pages.empty();
+                const int upload_cnt = n_full_mtp + (restore_tail ? 1 : 0);
+                st.mtp_pages.reserve(upload_cnt);
+                for (int p = 0; p < n_full_mtp; ++p) {
+                    const int32_t phys = snap.mtp_pages[p];
+                    eng->acquire_mtp_active_ref(phys);
+                    st.mtp_pages.push_back(phys);
+                    eng->h_page_ids_pinned[p] = phys;
+                }
+                if (restore_tail) {
+                    const int32_t tail_phys = eng->free_mtp_pages.back();
+                    eng->free_mtp_pages.pop_back();
+                    eng->acquire_mtp_active_ref(tail_phys);
+                    st.mtp_pages.push_back(tail_phys);
+                    eng->h_page_ids_pinned[n_full_mtp] = tail_phys;
+                    cudaMemcpyAsync(eng->d_mtp_kv_pool + (size_t)tail_phys * kKvPageBytes,
+                        snap.mtp_tail_kv_host.data(), kKvPageBytes, cudaMemcpyHostToDevice, eng->stream);
+                    cudaMemcpyAsync(eng->d_mtp_ik_pool + (size_t)tail_phys * kIdxPageBytes,
+                        snap.mtp_tail_ik_host.data(), kIdxPageBytes, cudaMemcpyHostToDevice, eng->stream);
+                    restored_mtp_len = snap.mtp_valid_len;
+                } else {
+                    restored_mtp_len = n_full_mtp * kKvPageTokens;
+                }
+                if (upload_cnt > 0) {
+                    cudaMemcpyAsync(st.d_mtp_page_table, eng->h_page_ids_pinned,
+                        (size_t)upload_cnt * sizeof(int32_t), cudaMemcpyHostToDevice, eng->stream);
+                }
+            }
+        }
+
+        if (!eng->check_cuda(cudaStreamSynchronize(eng->stream), "restore_gpu_sync")) {
+            eng->reset_slot_locked(slot_idx);
+            eng->publish_stats_locked();
+            return 0;
+        }
+        st.seq_len = snap.seq_len;
+        st.mtp_valid_len = restored_mtp_len;
+        eng->publish_stats_locked();
+        return snap.seq_len;
     }
 
     const int n_pages = (snap.seq_len + kKvPageTokens - 1) / kKvPageTokens;
@@ -7423,14 +7774,12 @@ int pro6000_engine_restore_prefix(
         eng->reset_slot_locked(slot_idx);
         return 0;
     }
-    const size_t gdp_elems = (size_t)kGdpLayers * 24 * 64 * 128;
-    const size_t conv_elems = (size_t)kGdpLayers * 3 * 16896;
     cudaMemcpyAsync(eng->d_gdp_state + (size_t)slot_idx * gdp_elems,
         snap.gdp_state_host.data(), snap.gdp_state_host.size(), cudaMemcpyHostToDevice, eng->stream);
     cudaMemcpyAsync(eng->d_gdp_conv + (size_t)slot_idx * conv_elems,
         snap.gdp_conv_host.data(), snap.gdp_conv_host.size(), cudaMemcpyHostToDevice, eng->stream);
     cudaMemcpyAsync(eng->d_slot_last_hidden + (size_t)slot_idx * kDim,
-        snap.last_hidden_host.data(), kDim * 2, cudaMemcpyHostToDevice, eng->stream);
+        snap.last_hidden_host.data(), hidden_bytes, cudaMemcpyHostToDevice, eng->stream);
     for (int l = 0; l < kDsaLayers; ++l) {
         for (int p = 0; p < n_pages; ++p) {
             const int32_t phys = eng->slots[slot_idx].logical_pages[p];
@@ -7525,7 +7874,7 @@ int pro6000_engine_prefill_chunk(
     int i = chunk_start;
     while (i < chunk_end) {
         const int max_step_for_scores = (i + kMaxChunkM > kDsaTopK)
-            ? std::max(64, std::min(kMaxChunkM, (int)((1536ULL * 1024 * 1024) / ((size_t)std::max(i + kMaxChunkM, 65536) * sizeof(float)))))
+            ? std::max(64, std::min(kMaxChunkM, (int)(kPfIdxScoresSlabBytes / ((size_t)std::max(i + kMaxChunkM, 65536) * sizeof(float)))))
             : kMaxChunkM;
         const int step = std::min(chunk_end - i, max_step_for_scores);
         const bool is_last = (i + step == chunk_end) && (sample_next != 0);
@@ -7833,6 +8182,10 @@ void pro6000_engine_stats(void* handle, Pro6000EngineStats* out) {
     out->max_slots = eng->max_slots;
     out->total_kv_pages = eng->total_kv_pages;
     out->free_kv_pages = eng->atom_free_kv_pages.load(std::memory_order_relaxed);
+    out->reclaimable_kv_pages = eng->atom_reclaimable_kv_pages.load(std::memory_order_relaxed);
+    out->gpu_cached_snapshots = eng->atom_gpu_cached_snapshots.load(std::memory_order_relaxed);
+    out->host_cached_snapshots = eng->atom_host_cached_snapshots.load(std::memory_order_relaxed);
+    out->prefix_cache_mode = eng->atom_prefix_cache_mode.load(std::memory_order_relaxed);
 }
 
 int pro6000_engine_is_poisoned(void* handle) {

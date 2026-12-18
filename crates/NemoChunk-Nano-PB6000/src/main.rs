@@ -1,4 +1,5 @@
 use nemochunk_nano_pb6000::PRO6000_TOTAL_VRAM_BYTES;
+use nemochunk_nano_pb6000::live_gpu_ffi::PrefixCacheMode;
 use nemochunk_nano_pb6000::model_config::KvCacheDType;
 use nemochunk_nano_pb6000::server::{ServerConfig, run_server};
 use nemochunk_nano_pb6000::vram_planner::{
@@ -50,6 +51,16 @@ async fn main() -> anyhow::Result<()> {
             }
             "--kv-bf16" => {
                 cfg.kv_dtype = KvCacheDType::Bf16;
+            }
+            "--prefix-cache" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--prefix-cache requires gpu|host|off"))?;
+                cfg.prefix_cache_mode = PrefixCacheMode::parse_str(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid --prefix-cache value '{raw}'; expected gpu, host, or off"
+                    )
+                })?;
             }
             "--plan" => {
                 dry_plan = true;

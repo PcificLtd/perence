@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(feature = "cuda")]
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -267,6 +268,7 @@ unsafe extern "C" {
     fn pro6000_engine_release_slot(handle: *mut std::ffi::c_void, slot_idx: i32) -> i32;
     fn pro6000_engine_set_prefix_cache_mode(handle: *mut std::ffi::c_void, mode: i32) -> i32;
     fn pro6000_engine_clear_prefix_cache(handle: *mut std::ffi::c_void) -> i32;
+    fn pro6000_engine_pin_current_thread_to_gpu_numa(handle: *mut std::ffi::c_void) -> i32;
     fn pro6000_engine_green_ctx_ready(handle: *mut std::ffi::c_void) -> i32;
     fn pro6000_engine_set_green_profile(
         handle: *mut std::ffi::c_void,
@@ -619,13 +621,25 @@ impl LiveGpuEngine {
         }
     }
 
-    pub fn snapshot_prefix_on(
+    pub fn pin_current_thread_to_gpu_numa(&self) -> Option<i32> {
+        #[cfg(feature = "cuda")]
+        {
+            let node = unsafe { pro6000_engine_pin_current_thread_to_gpu_numa(self.handle) };
+            (node >= 0).then_some(node)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            None
+        }
+    }
+
+    pub fn snapshot_prefix_with_mode(
         &self,
         slot: usize,
         prefix_hash: u64,
         vision_digest: u64,
         tokens: &[u32],
-        caller_is_decode: bool,
+        caller_mode: i32,
     ) -> Result<usize> {
         #[cfg(feature = "cuda")]
         {
@@ -637,7 +651,7 @@ impl LiveGpuEngine {
                     vision_digest,
                     tokens.as_ptr(),
                     tokens.len() as i32,
-                    i32::from(caller_is_decode),
+                    caller_mode,
                 )
             };
             if n < 0 {
@@ -647,9 +661,26 @@ impl LiveGpuEngine {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (slot, prefix_hash, vision_digest, tokens, caller_is_decode);
+            let _ = (slot, prefix_hash, vision_digest, tokens, caller_mode);
             bail!("cuda disabled")
         }
+    }
+
+    pub fn snapshot_prefix_on(
+        &self,
+        slot: usize,
+        prefix_hash: u64,
+        vision_digest: u64,
+        tokens: &[u32],
+        caller_is_decode: bool,
+    ) -> Result<usize> {
+        self.snapshot_prefix_with_mode(
+            slot,
+            prefix_hash,
+            vision_digest,
+            tokens,
+            i32::from(caller_is_decode),
+        )
     }
 
     pub fn snapshot_prefix(
@@ -859,14 +890,14 @@ impl LiveGpuEngine {
         }
     }
 
-    pub fn decode_mtp_step(
+    pub fn decode_mtp_step_buf(
         &self,
         slot: usize,
         last_token: u32,
         depth: usize,
         gen_step: u64,
         sampling: LiveSamplingParams,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<([u32; 6], usize)> {
         if slot >= self.max_slots {
             bail!("decode_mtp_step slot {slot} out of range");
         }
@@ -893,13 +924,25 @@ impl LiveGpuEngine {
                 bail!("pro6000_engine_decode_mtp_step failed with rc={rc}");
             }
             let n = (emitted as usize).clamp(1, 6);
-            Ok(out[..n].to_vec())
+            Ok((out, n))
         }
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (slot, last_token, depth, gen_step, sampling);
             bail!("cuda disabled")
         }
+    }
+
+    pub fn decode_mtp_step(
+        &self,
+        slot: usize,
+        last_token: u32,
+        depth: usize,
+        gen_step: u64,
+        sampling: LiveSamplingParams,
+    ) -> Result<Vec<u32>> {
+        let (out, n) = self.decode_mtp_step_buf(slot, last_token, depth, gen_step, sampling)?;
+        Ok(out[..n].to_vec())
     }
 
     pub fn decode_batch_step(
@@ -1141,12 +1184,15 @@ pub enum LiveJobEvent {
     Error(String),
 }
 
+pub type PrecomputedPrefixHashes = (Vec<(usize, u64, u64)>, u64, u64);
+
 pub struct LiveJobRequest {
     pub prompt_tokens: Vec<u32>,
     pub img_positions: Vec<usize>,
     pub img_embeds_bf16: Vec<u16>,
     pub tenant_id: String,
     pub allow_cache: bool,
+    pub precomputed_hashes: Option<PrecomputedPrefixHashes>,
     pub sampling: LiveSamplingParams,
     pub max_tokens: usize,
     pub enable_mtp: bool,
@@ -1167,7 +1213,38 @@ pub struct WarmPrefixAck {
 pub struct LiveWarmRequest {
     pub prompt_tokens: Vec<u32>,
     pub tenant_id: String,
+    pub precomputed_hashes: Option<PrecomputedPrefixHashes>,
     pub ack_tx: Option<tokio::sync::oneshot::Sender<WarmPrefixAck>>,
+}
+
+#[derive(Default)]
+struct LiveSchedulerCounters {
+    active_slots: AtomicUsize,
+    waiting_interactive: AtomicUsize,
+    waiting_warm: AtomicUsize,
+    in_progress_prefill: AtomicUsize,
+    total_admitted: AtomicU64,
+    total_completed: AtomicU64,
+    total_cancelled: AtomicU64,
+    total_warm_hits: AtomicU64,
+    total_warm_misses: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LiveSchedulerSnapshot {
+    pub active_slots: usize,
+    pub waiting_interactive: usize,
+    pub waiting_warm: usize,
+    pub in_progress_prefill: usize,
+    pub total_admitted: u64,
+    pub total_completed: u64,
+    pub total_cancelled: u64,
+    pub total_warm_hits: u64,
+    pub total_warm_misses: u64,
+    pub token_cache_entries: usize,
+    pub token_cache_bytes: usize,
+    pub token_cache_max_bytes: usize,
+    pub tokenize_workers_max: usize,
 }
 
 enum WorkerCommand {
@@ -1212,23 +1289,38 @@ impl ActiveDecodeSlot {
 pub struct LiveBatchWorker {
     cmd_tx: std_mpsc::Sender<WorkerCommand>,
     engine: Arc<LiveGpuEngine>,
+    counters: Arc<LiveSchedulerCounters>,
 }
 
 impl LiveBatchWorker {
     pub fn spawn(engine: Arc<LiveGpuEngine>) -> Self {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
         let eng_bg = Arc::clone(&engine);
+        let counters = Arc::new(LiveSchedulerCounters::default());
+        let counters_bg = Arc::clone(&counters);
         std::thread::Builder::new()
             .name("pro6000-gpu-worker".to_string())
-            .spawn(move || run_gpu_worker_loop(eng_bg, cmd_rx))
+            .spawn(move || run_gpu_worker_loop(eng_bg, cmd_rx, counters_bg))
             .expect("spawn pro6000 GPU worker thread");
-        Self { cmd_tx, engine }
+        Self {
+            cmd_tx,
+            engine,
+            counters,
+        }
     }
 
     pub fn submit(&self, req: LiveJobRequest) -> Result<()> {
+        self.counters
+            .waiting_interactive
+            .fetch_add(1, Ordering::Relaxed);
         self.cmd_tx
             .send(WorkerCommand::Generate(req))
-            .map_err(|_| anyhow::anyhow!("GPU worker channel closed"))
+            .map_err(|_| {
+                self.counters
+                    .waiting_interactive
+                    .fetch_sub(1, Ordering::Relaxed);
+                anyhow::anyhow!("GPU worker channel closed")
+            })
     }
 
     pub fn warm_prefix_with_ack(
@@ -1236,13 +1328,45 @@ impl LiveBatchWorker {
         tenant_id: String,
         prompt_tokens: Vec<u32>,
     ) -> tokio::sync::oneshot::Receiver<WarmPrefixAck> {
+        self.warm_prefix_with_hashes(tenant_id, prompt_tokens, None)
+    }
+
+    pub fn warm_prefix_with_hashes(
+        &self,
+        tenant_id: String,
+        prompt_tokens: Vec<u32>,
+        precomputed_hashes: Option<PrecomputedPrefixHashes>,
+    ) -> tokio::sync::oneshot::Receiver<WarmPrefixAck> {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let _ = self.cmd_tx.send(WorkerCommand::WarmPrefix(LiveWarmRequest {
             prompt_tokens,
             tenant_id,
+            precomputed_hashes,
             ack_tx: Some(ack_tx),
         }));
         ack_rx
+    }
+
+    pub fn scheduler_snapshot(&self) -> LiveSchedulerSnapshot {
+        let (tc_entries, tc_bytes, tc_max) = token_chunk_cache_stats();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        LiveSchedulerSnapshot {
+            active_slots: self.counters.active_slots.load(Ordering::Relaxed),
+            waiting_interactive: self.counters.waiting_interactive.load(Ordering::Relaxed),
+            waiting_warm: self.counters.waiting_warm.load(Ordering::Relaxed),
+            in_progress_prefill: self.counters.in_progress_prefill.load(Ordering::Relaxed),
+            total_admitted: self.counters.total_admitted.load(Ordering::Relaxed),
+            total_completed: self.counters.total_completed.load(Ordering::Relaxed),
+            total_cancelled: self.counters.total_cancelled.load(Ordering::Relaxed),
+            total_warm_hits: self.counters.total_warm_hits.load(Ordering::Relaxed),
+            total_warm_misses: self.counters.total_warm_misses.load(Ordering::Relaxed),
+            token_cache_entries: tc_entries,
+            token_cache_bytes: tc_bytes,
+            token_cache_max_bytes: tc_max,
+            tokenize_workers_max: crate::ncbin_loader::adaptive_tokenize_workers(usize::MAX, cores),
+        }
     }
 
     pub fn clear_prefix_cache(&self) {
@@ -1386,7 +1510,12 @@ fn push_warm_dedup(pending_warm: &mut VecDeque<LiveWarmRequest>, incoming: LiveW
     *pending_warm = kept;
 }
 
-fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<WorkerCommand>) {
+fn run_gpu_worker_loop(
+    engine: Arc<LiveGpuEngine>,
+    cmd_rx: std_mpsc::Receiver<WorkerCommand>,
+    counters: Arc<LiveSchedulerCounters>,
+) {
+    let _ = engine.pin_current_thread_to_gpu_numa();
     let mut pending_gen: VecDeque<LiveJobRequest> = VecDeque::new();
     let mut pending_warm: VecDeque<LiveWarmRequest> = VecDeque::new();
     let mut in_progress: Vec<InProgressPrefill> = Vec::new();
@@ -1394,6 +1523,16 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
     let mut green_ctx = GreenCtxSchedulerBank::preallocate_for_sm_count(PRO6000_SM_COUNT);
 
     loop {
+        counters.active_slots.store(active.len(), Ordering::Relaxed);
+        counters
+            .in_progress_prefill
+            .store(in_progress.len(), Ordering::Relaxed);
+        counters
+            .waiting_interactive
+            .store(pending_gen.len(), Ordering::Relaxed);
+        counters
+            .waiting_warm
+            .store(pending_warm.len(), Ordering::Relaxed);
         if active.is_empty()
             && in_progress.is_empty()
             && pending_gen.is_empty()
@@ -1447,8 +1586,9 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             let Some(guard) = engine.acquire_slot_guard() else {
                 break;
             };
-            let req = pending_gen.pop_front().expect("non-empty pending_gen");
+            let mut req = pending_gen.pop_front().expect("non-empty pending_gen");
             admitted += 1;
+            counters.total_admitted.fetch_add(1, Ordering::Relaxed);
             let slot = guard.slot();
             let prompt_len = req.prompt_tokens.len();
             let aligned_prefix_len = (prompt_len.saturating_sub(1) / 64) * 64;
@@ -1458,12 +1598,14 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             let mut snapshot_stops: Vec<(usize, u64, u64)> = Vec::new();
             let cache_enabled = req.allow_cache && engine.prefix_cache_mode() != PrefixCacheMode::Off;
             let (final_hash, final_vision_digest) = if cache_enabled {
-                let (rolling, end_h, end_vd) = rolling_tenant_prefix_hashes_64_vision_with_end(
-                    &req.tenant_id,
-                    &req.prompt_tokens,
-                    &req.img_positions,
-                    &req.img_embeds_bf16,
-                );
+                let (rolling, end_h, end_vd) = req.precomputed_hashes.take().unwrap_or_else(|| {
+                    rolling_tenant_prefix_hashes_64_vision_with_end(
+                        &req.tenant_id,
+                        &req.prompt_tokens,
+                        &req.img_positions,
+                        &req.img_embeds_bf16,
+                    )
+                });
                 if aligned_prefix_len >= 64 {
                     let restored =
                         engine.restore_longest_prefix(slot, &rolling, &req.prompt_tokens);
@@ -1561,13 +1703,17 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                         let t_warm = Instant::now();
                         let slot = guard.slot();
                         let toks = warm.prompt_tokens[..aligned].to_vec();
-                        let (rolling, end_h, end_vd) =
-                            rolling_tenant_prefix_hashes_64_vision_with_end(
-                                &warm.tenant_id,
-                                &toks,
-                                &[],
-                                &[],
-                            );
+                        let (rolling, end_h, end_vd) = warm
+                            .precomputed_hashes
+                            .filter(|(r, _, _)| r.last().is_some_and(|&(l, _, _)| l == aligned))
+                            .unwrap_or_else(|| {
+                                rolling_tenant_prefix_hashes_64_vision_with_end(
+                                    &warm.tenant_id,
+                                    &toks,
+                                    &[],
+                                    &[],
+                                )
+                            });
                         let exact = engine.restore_prefix(slot, end_h, end_vd, &toks);
                         let restored = if exact >= aligned {
                             exact
@@ -1575,6 +1721,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             engine.restore_longest_prefix(slot, &rolling, &toks)
                         };
                         if restored >= aligned {
+                            counters.total_warm_hits.fetch_add(1, Ordering::Relaxed);
                             if let Some(tx) = warm.ack_tx {
                                 let _ = tx.send(WarmPrefixAck {
                                     status: "hit",
@@ -1587,6 +1734,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             }
                             drop(guard);
                         } else {
+                            counters.total_warm_misses.fetch_add(1, Ordering::Relaxed);
                             let mut snapshot_stops: Vec<(usize, u64, u64)> = Vec::new();
                             for &(plen, h, vd) in &rolling {
                                 if plen <= restored || plen >= aligned {
@@ -1605,6 +1753,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                                     img_embeds_bf16: Vec::new(),
                                     tenant_id: warm.tenant_id,
                                     allow_cache: true,
+                                    precomputed_hashes: None,
                                     sampling: LiveSamplingParams {
                                         temperature: 0.0,
                                         top_p: 1.0,
@@ -1835,12 +1984,12 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                     let _ = pf.aligned_prefix_len;
                     if is_final {
                         if pf.is_warm_only {
-                            let _ = engine.snapshot_prefix_on(
+                            let _ = engine.snapshot_prefix_with_mode(
                                 slot,
                                 pf.final_hash,
                                 pf.final_vision_digest,
                                 &pf.req.prompt_tokens,
-                                false,
+                                2,
                             );
                             if let Some(tx) = pf.warm_ack.take() {
                                 let elapsed_ms = pf
@@ -1940,7 +2089,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 .saturating_sub(1)
                 .min(5);
             let res = if item.enable_mtp && item.loop_escape_steps == 0 && rem_extra > 0 {
-                engine.decode_mtp_step(
+                engine.decode_mtp_step_buf(
                     item.guard.slot(),
                     item.last_tok,
                     rem_extra,
@@ -1954,13 +2103,12 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 }
                 engine
                     .decode_step(item.guard.slot(), item.last_tok, step_sampling)
-                    .map(|t| vec![t])
+                    .map(|t| ([t, 0, 0, 0, 0, 0], 1usize))
             };
             match res {
-                Ok(toks) => {
+                Ok((toks, step_len)) => {
                     let mut finished = false;
-                    let step_len = toks.len();
-                    for (tok_i, tok) in toks.into_iter().enumerate() {
+                    for (tok_i, &tok) in toks[..step_len].iter().enumerate() {
                         let prev_tok = item.last_tok;
                         if item.allow_cache {
                             item.slot_tokens.push(prev_tok);
@@ -1986,6 +2134,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             item.loop_escape_steps = 8;
                         } else if loop_action == LoopAction::HardStop {
                             let _ = item.tx.send(LiveJobEvent::Stopped);
+                            counters.total_completed.fetch_add(1, Ordering::Relaxed);
                             finished = true;
                             break;
                         }
@@ -1994,6 +2143,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             || item.emitted >= item.max_tokens
                         {
                             let _ = item.tx.send(LiveJobEvent::Done);
+                            counters.total_completed.fetch_add(1, Ordering::Relaxed);
                             finished = true;
                             break;
                         }
@@ -2419,9 +2569,9 @@ fn serialize_tool_arguments(val: &Value) -> String {
     }
 }
 
-pub fn extract_openai_text_content(val: &Value) -> String {
+pub fn extract_openai_text_content_cow(val: &Value) -> Cow<'_, str> {
     match val {
-        Value::String(s) => s.clone(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
         Value::Array(parts) => {
             let mut out = String::new();
             for p in parts {
@@ -2432,10 +2582,39 @@ pub fn extract_openai_text_content(val: &Value) -> String {
                     out.push_str(txt);
                 }
             }
-            out
+            Cow::Owned(out)
         }
-        _ => String::new(),
+        _ => Cow::Borrowed(""),
     }
+}
+
+pub fn extract_openai_text_content(val: &Value) -> String {
+    extract_openai_text_content_cow(val).into_owned()
+}
+
+pub const fn adaptive_token_cache_bytes(total_ram_bytes: u64) -> usize {
+    let min_b = 64 * 1024 * 1024u64;
+    let max_b = 2 * 1024 * 1024 * 1024u64;
+    let target = total_ram_bytes / 128;
+    if target < min_b {
+        min_b as usize
+    } else if target > max_b {
+        max_b as usize
+    } else {
+        target as usize
+    }
+}
+
+fn detect_total_ram_bytes() -> u64 {
+    #[cfg(unix)]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_sz = libc::sysconf(libc::_SC_PAGE_SIZE);
+        if pages > 0 && page_sz > 0 {
+            return (pages as u64).saturating_mul(page_sz as u64);
+        }
+    }
+    4 * 1024 * 1024 * 1024u64
 }
 
 pub struct TokenChunkCache {
@@ -2448,8 +2627,8 @@ pub struct TokenChunkCache {
 struct TokenChunkEntry {
     vocab_size: usize,
     hash: u64,
-    text_bytes: Vec<u8>,
-    tokens: Vec<u32>,
+    text_bytes: Arc<[u8]>,
+    tokens: Arc<[u32]>,
 }
 
 impl TokenChunkCache {
@@ -2462,27 +2641,34 @@ impl TokenChunkCache {
         }
     }
 
+    pub fn get_arc(&self, vocab_size: usize, hash: u64, text: &[u8]) -> Option<Arc<[u32]>> {
+        self.order
+            .iter()
+            .find(|e| e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_ref() == text)
+            .map(|e| Arc::clone(&e.tokens))
+    }
+
     pub fn get(&mut self, vocab_size: usize, hash: u64, text: &[u8]) -> Option<Vec<u32>> {
         let pos = self.order.iter().position(|e| {
-            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_slice() == text
+            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_ref() == text
         })?;
         let entry = self.order.remove(pos)?;
-        let toks = entry.tokens.clone();
+        let toks = entry.tokens.to_vec();
         self.order.push_back(entry);
         Some(toks)
     }
 
-    pub fn get_longest_delimited_prefix(
-        &mut self,
+    pub fn get_longest_delimited_prefix_arc(
+        &self,
         vocab_size: usize,
         text: &str,
         delim: &str,
-    ) -> Option<(usize, Vec<u32>)> {
+    ) -> Option<(usize, Arc<[u32]>)> {
         let tbytes = text.as_bytes();
         let dbytes = delim.as_bytes();
-        let mut best_idx: Option<usize> = None;
+        let mut best_entry: Option<&TokenChunkEntry> = None;
         let mut best_len = 0usize;
-        for (i, e) in self.order.iter().enumerate() {
+        for e in &self.order {
             if e.vocab_size != vocab_size || e.text_bytes.len() <= best_len {
                 continue;
             }
@@ -2493,25 +2679,30 @@ impl TokenChunkCache {
                 && e.text_bytes.last().is_some_and(|b| !b.is_ascii_whitespace())
                 && tbytes[plen + dbytes.len()].is_ascii_alphanumeric()
             {
-                best_idx = Some(i);
+                best_entry = Some(e);
                 best_len = plen;
             }
         }
-        let pos = best_idx?;
-        let entry = self.order.remove(pos)?;
-        let toks = entry.tokens.clone();
-        let out_len = entry.text_bytes.len();
-        self.order.push_back(entry);
-        Some((out_len, toks))
+        best_entry.map(|e| (e.text_bytes.len(), Arc::clone(&e.tokens)))
     }
 
-    pub fn insert(&mut self, vocab_size: usize, hash: u64, text: &[u8], tokens: Vec<u32>) {
+    pub fn get_longest_delimited_prefix(
+        &mut self,
+        vocab_size: usize,
+        text: &str,
+        delim: &str,
+    ) -> Option<(usize, Vec<u32>)> {
+        let (len, toks) = self.get_longest_delimited_prefix_arc(vocab_size, text, delim)?;
+        Some((len, toks.to_vec()))
+    }
+
+    pub fn insert_arc(&mut self, vocab_size: usize, hash: u64, text: &[u8], tokens: Arc<[u32]>) {
         let entry_bytes = text.len() + tokens.len() * std::mem::size_of::<u32>();
         if entry_bytes > self.max_bytes {
             return;
         }
         if let Some(pos) = self.order.iter().position(|e| {
-            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_slice() == text
+            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_ref() == text
         }) {
             let old = self.order.remove(pos).expect("existing entry");
             self.total_bytes = self
@@ -2531,52 +2722,105 @@ impl TokenChunkCache {
         self.order.push_back(TokenChunkEntry {
             vocab_size,
             hash,
-            text_bytes: text.to_vec(),
+            text_bytes: Arc::from(text),
             tokens,
         });
     }
-}
 
-static TOKEN_CHUNK_CACHE: LazyLock<Mutex<TokenChunkCache>> =
-    LazyLock::new(|| Mutex::new(TokenChunkCache::new(32, 64 * 1024 * 1024)));
-
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
+    pub fn insert(&mut self, vocab_size: usize, hash: u64, text: &[u8], tokens: Vec<u32>) {
+        self.insert_arc(vocab_size, hash, text, Arc::from(tokens));
     }
-    h
 }
 
-fn encode_cached(tok: &TekkenTokenizer, text: &str) -> Vec<u32> {
+static TOKEN_CHUNK_CACHE: LazyLock<RwLock<TokenChunkCache>> = LazyLock::new(|| {
+    let max_bytes = adaptive_token_cache_bytes(detect_total_ram_bytes());
+    let max_entries = (max_bytes / (256 * 1024)).clamp(32, 1024);
+    RwLock::new(TokenChunkCache::new(max_entries, max_bytes))
+});
+
+fn token_chunk_cache_stats() -> (usize, usize, usize) {
+    if let Ok(cache) = TOKEN_CHUNK_CACHE.read() {
+        (cache.order.len(), cache.total_bytes, cache.max_bytes)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_mix_bytes(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut acc = _mm256_set_epi64x(
+            0x9e37_79b9_7f4a_7c15u64 as i64,
+            0xbf58_476d_1ce4_e5b9u64 as i64,
+            0x94d0_49bb_1331_11ebu64 as i64,
+            0x517c_c1b7_2722_0a95u64 as i64,
+        );
+        let mul = _mm256_set1_epi32(0x85eb_ca6bu32 as i32);
+        let mut chunks = bytes.chunks_exact(32);
+        for c in &mut chunks {
+            let v = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
+            acc = _mm256_xor_si256(acc, v);
+            let rot = _mm256_or_si256(_mm256_slli_epi64(acc, 13), _mm256_srli_epi64(acc, 51));
+            acc = _mm256_add_epi64(rot, _mm256_mul_epu32(acc, mul));
+        }
+        let mut lanes = [0u64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
+        h ^= bytes.len() as u64;
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            h ^= crate::ncbin_loader::fast_hash_bytes_portable(rem);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+}
+
+pub fn fast_hash_bytes_runtime(bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() >= 256 && is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_mix_bytes(bytes) };
+        }
+    }
+    crate::ncbin_loader::fast_hash_bytes_portable(bytes)
+}
+
+fn encode_cached_arc(tok: &TekkenTokenizer, text: &str) -> Arc<[u32]> {
     if text.len() < 256 || tok.vocab_size() < 10_000 {
-        return tok.encode(text);
+        return Arc::from(tok.encode(text));
     }
-    let h = fnv1a_bytes(text.as_bytes());
+    let h = fast_hash_bytes_runtime(text.as_bytes());
     let vsz = tok.vocab_size();
-    if let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock() {
-        if let Some(hit) = cache.get(vsz, h, text.as_bytes()) {
+    if let Ok(cache) = TOKEN_CHUNK_CACHE.read() {
+        if let Some(hit) = cache.get_arc(vsz, h, text.as_bytes()) {
             return hit;
         }
         if text.len() >= 4096
-            && let Some((plen, mut prefix_toks)) =
-                cache.get_longest_delimited_prefix(vsz, text, "\n\n")
+            && let Some((plen, prefix_toks)) =
+                cache.get_longest_delimited_prefix_arc(vsz, text, "\n\n")
         {
             drop(cache);
             let rest = &text[plen..];
             let sep_end = plen + 2;
-            let mut tail = tok.encode(&text[plen..sep_end]);
-            tail.extend_from_slice(&tok.encode(&text[sep_end..]));
-            let mut combined = Vec::with_capacity(prefix_toks.len() + tail.len());
-            combined.append(&mut prefix_toks);
+            let tail_sep = tok.encode(&text[plen..sep_end]);
+            let tail = tok.encode(&text[sep_end..]);
+            let mut combined =
+                Vec::with_capacity(prefix_toks.len() + tail_sep.len() + tail.len());
+            combined.extend_from_slice(&prefix_toks);
+            combined.extend_from_slice(&tail_sep);
             combined.extend_from_slice(&tail);
+            let arc: Arc<[u32]> = Arc::from(combined);
             if rest.len() > 256
-                && let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock()
+                && let Ok(mut wcache) = TOKEN_CHUNK_CACHE.write()
             {
-                cache.insert(vsz, h, text.as_bytes(), combined.clone());
+                wcache.insert_arc(vsz, h, text.as_bytes(), Arc::clone(&arc));
             }
-            return combined;
+            return arc;
         }
     }
     if text.len() >= 4096
@@ -2592,23 +2836,28 @@ fn encode_cached(tok: &TekkenTokenizer, text: &str) -> Vec<u32> {
         let prefix_str = &text[..idx];
         let sep_str = &text[idx..idx + 2];
         let tail_str = &text[idx + 2..];
-        let ph = fnv1a_bytes(prefix_str.as_bytes());
-        let ptoks = tok.encode(prefix_str);
+        let ph = fast_hash_bytes_runtime(prefix_str.as_bytes());
+        let ptoks: Arc<[u32]> = Arc::from(tok.encode(prefix_str));
         let mut combined = Vec::with_capacity(ptoks.len() + tail_str.len() / 2 + 4);
         combined.extend_from_slice(&ptoks);
         combined.extend_from_slice(&tok.encode(sep_str));
         combined.extend_from_slice(&tok.encode(tail_str));
-        if let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock() {
-            cache.insert(vsz, ph, prefix_str.as_bytes(), ptoks);
-            cache.insert(vsz, h, text.as_bytes(), combined.clone());
+        let arc: Arc<[u32]> = Arc::from(combined);
+        if let Ok(mut wcache) = TOKEN_CHUNK_CACHE.write() {
+            wcache.insert_arc(vsz, ph, prefix_str.as_bytes(), ptoks);
+            wcache.insert_arc(vsz, h, text.as_bytes(), Arc::clone(&arc));
         }
-        return combined;
+        return arc;
     }
-    let encoded = tok.encode(text);
-    if let Ok(mut cache) = TOKEN_CHUNK_CACHE.lock() {
-        cache.insert(vsz, h, text.as_bytes(), encoded.clone());
+    let arc: Arc<[u32]> = Arc::from(tok.encode(text));
+    if let Ok(mut wcache) = TOKEN_CHUNK_CACHE.write() {
+        wcache.insert_arc(vsz, h, text.as_bytes(), Arc::clone(&arc));
     }
-    encoded
+    arc
+}
+
+fn encode_cached(tok: &TekkenTokenizer, text: &str) -> Arc<[u32]> {
+    encode_cached_arc(tok, text)
 }
 
 pub fn render_openai_messages_mistral_v15(
@@ -2621,7 +2870,7 @@ pub fn render_openai_messages_mistral_v15(
     let mut ids = Vec::with_capacity(512);
     ids.push(BOS_TOKEN_ID);
 
-    let mut sys_parts = Vec::new();
+    let mut sys_parts: Vec<Cow<'_, str>> = Vec::new();
     let mut idx = 0usize;
     while idx < messages.len() {
         let role = messages[idx]
@@ -2631,19 +2880,31 @@ pub fn render_openai_messages_mistral_v15(
         if role != "system" && role != "developer" {
             break;
         }
-        let text = messages[idx]
-            .get("content")
-            .map(extract_openai_text_content)
-            .unwrap_or_default();
-        if !text.is_empty() {
-            sys_parts.push(text);
+        if let Some(cval) = messages[idx].get("content") {
+            let text = extract_openai_text_content_cow(cval);
+            if !text.is_empty() {
+                sys_parts.push(text);
+            }
         }
         idx += 1;
     }
 
     if !sys_parts.is_empty() {
         ids.push(SYSTEM_PROMPT_START_ID);
-        ids.extend_from_slice(&encode_cached(tok, &sys_parts.join("\n\n")));
+        if sys_parts.len() == 1 {
+            ids.extend_from_slice(&encode_cached(tok, sys_parts[0].as_ref()));
+        } else {
+            let total_len: usize = sys_parts.iter().map(|s| s.len()).sum::<usize>()
+                + sys_parts.len().saturating_sub(1) * 2;
+            let mut joined = String::with_capacity(total_len);
+            for (i, part) in sys_parts.iter().enumerate() {
+                if i > 0 {
+                    joined.push_str("\n\n");
+                }
+                joined.push_str(part.as_ref());
+            }
+            ids.extend_from_slice(&encode_cached(tok, &joined));
+        }
         ids.push(SYSTEM_PROMPT_END_ID);
     }
 
@@ -2657,8 +2918,13 @@ pub fn render_openai_messages_mistral_v15(
 
     if let Some(effort_str) = reasoning_effort.as_model_setting() {
         ids.push(MODEL_SETTINGS_START_ID);
-        let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
-        ids.extend_from_slice(&tok.encode(&setting));
+        let pre = tok.reasoning_effort_tokens(reasoning_effort);
+        if !pre.is_empty() {
+            ids.extend_from_slice(pre);
+        } else {
+            let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
+            ids.extend_from_slice(&tok.encode(&setting));
+        }
         ids.push(MODEL_SETTINGS_END_ID);
     }
 
@@ -2666,12 +2932,12 @@ pub fn render_openai_messages_mistral_v15(
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let text = msg
             .get("content")
-            .map(extract_openai_text_content)
-            .unwrap_or_default();
+            .map(extract_openai_text_content_cow)
+            .unwrap_or(Cow::Borrowed(""));
         match role {
             "user" => {
                 ids.push(INST_START_TOKEN_ID);
-                ids.extend_from_slice(&encode_cached(tok, &text));
+                ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                 ids.push(INST_END_TOKEN_ID);
             }
             "assistant" => {
@@ -2683,7 +2949,7 @@ pub fn render_openai_messages_mistral_v15(
                     ids.push(THINK_END_TOKEN_ID);
                 }
                 if !text.is_empty() {
-                    ids.extend_from_slice(&encode_cached(tok, &text));
+                    ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -2706,18 +2972,18 @@ pub fn render_openai_messages_mistral_v15(
             }
             "tool" => {
                 ids.push(TOOL_RESULTS_START_ID);
-                ids.extend_from_slice(&encode_cached(tok, &text));
+                ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                 ids.push(TOOL_RESULTS_END_ID);
             }
             "system" | "developer" => {
                 if !text.is_empty() {
                     ids.push(SYSTEM_PROMPT_START_ID);
-                    ids.extend_from_slice(&encode_cached(tok, &text));
+                    ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                     ids.push(SYSTEM_PROMPT_END_ID);
                 }
             }
             _ => {
-                ids.extend_from_slice(&encode_cached(tok, &text));
+                ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
             }
         }
     }
@@ -2805,8 +3071,13 @@ pub fn render_multimodal_tokens_mistral_v15(
     }
     if let Some(effort_str) = reasoning_effort.as_model_setting() {
         ids.push(MODEL_SETTINGS_START_ID);
-        let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
-        ids.extend_from_slice(&tok.encode(&setting));
+        let pre = tok.reasoning_effort_tokens(reasoning_effort);
+        if !pre.is_empty() {
+            ids.extend_from_slice(pre);
+        } else {
+            let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
+            ids.extend_from_slice(&tok.encode(&setting));
+        }
         ids.push(MODEL_SETTINGS_END_ID);
     }
 
@@ -2911,72 +3182,63 @@ pub fn render_multimodal_tokens_mistral_v15(
     (ids, img_positions)
 }
 
+#[inline]
 pub fn hash_prefix_tokens(tokens: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &t in tokens {
-        for b in t.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        h = fnv_mix_u32(h, t);
     }
     h
 }
 
+#[inline]
 pub fn hash_tenant_prefix(tenant_id: &str, tokens: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in tenant_id.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = fast_hash_bytes_runtime(tenant_id.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
     for &t in tokens {
-        for b in t.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        h = fnv_mix_u32(h, t);
     }
     h
 }
 
-fn fnv_mix_u32(mut h: u64, v: u32) -> u64 {
-    for b in v.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+#[inline]
+fn fnv_mix_u32(h: u64, v: u32) -> u64 {
+    (h ^ u64::from(v))
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
+        .rotate_left(27)
 }
 
-fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
-    for b in v.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+#[inline]
+fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .rotate_left(31)
 }
 
 fn hash_vision_embed_slice(embed: &[u16]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for chunk in embed.chunks(4) {
-        let mut word: u64 = 0;
-        for (i, &v) in chunk.iter().enumerate() {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in embed.chunks_exact(4) {
+        let word = u64::from(chunk[0])
+            | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32)
+            | (u64::from(chunk[3]) << 48);
+        h = fnv_mix_u64(h, word);
+    }
+    let rem = embed.chunks_exact(4).remainder();
+    if !rem.is_empty() {
+        let mut word = 0u64;
+        for (i, &v) in rem.iter().enumerate() {
             word |= u64::from(v) << (i * 16);
         }
-        h ^= word;
-        h = h.wrapping_mul(0x100000001b3);
+        h = fnv_mix_u64(h, word);
     }
     h
 }
 
 pub fn rolling_tenant_prefix_hashes_64(tenant_id: &str, tokens: &[u32]) -> Vec<(usize, u64)> {
     let mut out = Vec::with_capacity(tokens.len() / 64);
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in tenant_id.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = fast_hash_bytes_runtime(tenant_id.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
     for (idx, &t) in tokens.iter().enumerate() {
         h = fnv_mix_u32(h, t);
         let len = idx + 1;
@@ -3002,20 +3264,15 @@ pub fn rolling_tenant_prefix_hashes_64_vision(
     .0
 }
 
-fn rolling_tenant_prefix_hashes_64_vision_with_end(
+pub fn rolling_tenant_prefix_hashes_64_vision_with_end(
     tenant_id: &str,
     tokens: &[u32],
     img_positions: &[usize],
     img_embeds_bf16: &[u16],
-) -> (Vec<(usize, u64, u64)>, u64, u64) {
+) -> PrecomputedPrefixHashes {
     let mut out = Vec::with_capacity(tokens.len() / 64);
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in tenant_id.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = fast_hash_bytes_runtime(tenant_id.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
 
     let mut vd: u64 = 0;
     let mut img_cursor = 0usize;
@@ -3036,7 +3293,7 @@ fn rolling_tenant_prefix_hashes_64_vision_with_end(
             };
             h = fnv_mix_u64(h, tag);
             if vd == 0 {
-                vd = 0xcbf29ce484222325;
+                vd = 0xcbf2_9ce4_8422_2325;
             }
             vd = fnv_mix_u64(vd, idx as u64);
             vd = fnv_mix_u64(vd, tag);

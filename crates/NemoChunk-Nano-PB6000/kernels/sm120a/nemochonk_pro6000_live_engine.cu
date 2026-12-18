@@ -6,6 +6,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/magic.h>
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -6716,6 +6723,7 @@ struct PrefixSnapshot {
     uint64_t last_used_tick = 0;
     size_t approx_bytes = 0;
     bool is_gpu_resident = false;
+    bool is_pinned = false;
     std::vector<uint32_t> tokens;
     std::vector<int32_t> kv_pages;
     std::vector<int32_t> mtp_pages;
@@ -6766,6 +6774,7 @@ struct Pro6000LiveEngine {
     uint64_t lru_tick = 0;
     size_t total_snapshot_bytes = 0;
     size_t max_snapshot_bytes = kMinSnapshotBytes;
+    int max_pinned_gpu_snaps = 4;
     int32_t reclaimable_kv_pages = 0;
 
     uint8_t* d_weights = nullptr;
@@ -7091,18 +7100,24 @@ struct Pro6000LiveEngine {
     }
 
     bool evict_one_lru_snapshot_locked(bool gpu_only, uint64_t exclude_hash, bool has_exclude) {
-        auto victim = snapshots.end();
-        for (auto it = snapshots.begin(); it != snapshots.end(); ++it) {
-            if (gpu_only && !it->second.is_gpu_resident) continue;
-            if (has_exclude && it->first == exclude_hash) continue;
-            if (victim == snapshots.end() || it->second.last_used_tick < victim->second.last_used_tick) {
-                victim = it;
+        // Pass 1 skips pinned WS system-prompt snapshots; pass 2 falls back to pinned only if full.
+        for (int pass = 0; pass < 2; ++pass) {
+            auto victim = snapshots.end();
+            for (auto it = snapshots.begin(); it != snapshots.end(); ++it) {
+                if (gpu_only && !it->second.is_gpu_resident) continue;
+                if (has_exclude && it->first == exclude_hash) continue;
+                if (pass == 0 && it->second.is_pinned) continue;
+                if (victim == snapshots.end() || it->second.last_used_tick < victim->second.last_used_tick) {
+                    victim = it;
+                }
+            }
+            if (victim != snapshots.end()) {
+                release_snapshot_resources_locked(victim->second);
+                snapshots.erase(victim);
+                return true;
             }
         }
-        if (victim == snapshots.end()) return false;
-        release_snapshot_resources_locked(victim->second);
-        snapshots.erase(victim);
-        return true;
+        return false;
     }
 
     void evict_gpu_snapshots_locked(int need_kv_pages, int need_mtp_pages, uint64_t exclude_hash = 0, bool has_exclude = false) {
@@ -8940,6 +8955,7 @@ void* pro6000_engine_create(
         delete eng;
         return nullptr;
     }
+    auto t_open = std::chrono::steady_clock::now();
 
     int max_persist_l2 = 0;
     if (cudaDeviceGetAttribute(&max_persist_l2, cudaDevAttrMaxPersistingL2CacheSize, 0) == cudaSuccess && max_persist_l2 > 0) {
@@ -8953,139 +8969,278 @@ void* pro6000_engine_create(
         return nullptr;
     }
     eng->weights_bytes = data_len;
+    auto t_alloc = std::chrono::steady_clock::now();
 
-    const size_t CHUNK = 128ULL * 1024 * 1024;
-    uint8_t* h_stage[2] = {nullptr, nullptr};
-    if (!eng->check_cuda(cudaMallocHost(&h_stage[0], CHUNK), "stage0") ||
-        !eng->check_cuda(cudaMallocHost(&h_stage[1], CHUNK), "stage1")) {
-        if (h_stage[0]) cudaFreeHost(h_stage[0]);
-        if (h_stage[1]) cudaFreeHost(h_stage[1]);
-        cudaFree(eng->d_weights);
-        cudaStreamDestroy(eng->stream);
-        delete eng;
-        return nullptr;
-    }
+    // Adaptive boot loader: tmpfs mmap+MADV_HUGEPAGE+cudaHostRegister -> NVMe O_DIRECT -> pread ring.
+    const unsigned hw_threads = std::thread::hardware_concurrency();
+    const int adaptive_nt = std::max(2, std::min(16, hw_threads > 0 ? (int)(hw_threads / 2) : 4));
+    const char* boot_mode = "pread-ring";
+    bool boot_done = false;
+    bool boot_io_err = false;
+    const uint64_t file_size = data_offset + data_len;
     cudaEvent_t ev[2] = {nullptr, nullptr};
     cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
     cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
 
-    constexpr int NT = 8;
-    int fds[NT];
-    for (int t = 0; t < NT; ++t) {
-        fds[t] = open(ncbin_path, O_RDONLY);
-        if (fds[t] < 0) {
-            for (int k = 0; k < t; ++k) close(fds[k]);
-            cudaEventDestroy(ev[0]);
-            cudaEventDestroy(ev[1]);
-            cudaFreeHost(h_stage[0]);
-            cudaFreeHost(h_stage[1]);
-            cudaFree(eng->d_weights);
-            cudaStreamDestroy(eng->stream);
-            delete eng;
-            return nullptr;
+#if defined(__linux__)
+    struct statfs sfs{};
+    const bool is_memfs = (statfs(ncbin_path, &sfs) == 0) &&
+        ((unsigned long)sfs.f_type == (unsigned long)TMPFS_MAGIC ||
+         (unsigned long)sfs.f_type == (unsigned long)RAMFS_MAGIC);
+    if (is_memfs) {
+        int mfd = open(ncbin_path, O_RDONLY);
+        if (mfd >= 0) {
+            void* mapped = mmap(nullptr, (size_t)file_size, PROT_READ, MAP_PRIVATE, mfd, 0);
+            close(mfd);
+            if (mapped != MAP_FAILED) {
+                (void)madvise(mapped, (size_t)file_size, MADV_SEQUENTIAL);
+#ifdef MADV_HUGEPAGE
+                (void)madvise(mapped, (size_t)file_size, MADV_HUGEPAGE);
+#endif
+                constexpr size_t MMAP_CHUNK = 256ULL * 1024 * 1024;
+                uint8_t* reg_ptr[2] = {nullptr, nullptr};
+                size_t reg_len[2] = {0, 0};
+                bool ev_rec[2] = {false, false};
+                int slot = 0;
+                bool mmap_ok = true;
+                for (uint64_t off = 0; off < data_len; off += MMAP_CHUNK) {
+                    const size_t len = (size_t)std::min<uint64_t>(MMAP_CHUNK, data_len - off);
+                    const uint64_t abs_start = data_offset + off;
+                    const uint64_t win_start = abs_start & ~4095ULL;
+                    const uint64_t win_end = std::min<uint64_t>(file_size, (abs_start + len + 4095ULL) & ~4095ULL);
+                    uint8_t* wp = static_cast<uint8_t*>(mapped) + win_start;
+                    const size_t wl = (size_t)(win_end - win_start);
+                    if (ev_rec[slot]) {
+                        cudaEventSynchronize(ev[slot]);
+                        ev_rec[slot] = false;
+                    }
+                    if (reg_ptr[slot] != nullptr) {
+                        (void)cudaHostUnregister(reg_ptr[slot]);
+                        reg_ptr[slot] = nullptr;
+                        reg_len[slot] = 0;
+                    }
+                    cudaError_t reg_err = cudaHostRegister(wp, wl, cudaHostRegisterReadOnly);
+                    if (reg_err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        mmap_ok = false;
+                        break;
+                    }
+                    reg_ptr[slot] = wp;
+                    reg_len[slot] = wl;
+                    if (!eng->check_cuda(cudaMemcpyAsync(
+                            eng->d_weights + off,
+                            static_cast<const uint8_t*>(mapped) + abs_start,
+                            len,
+                            cudaMemcpyHostToDevice,
+                            eng->stream), "boot_mmap_h2d")) {
+                        mmap_ok = false;
+                        break;
+                    }
+                    cudaEventRecord(ev[slot], eng->stream);
+                    ev_rec[slot] = true;
+                    slot ^= 1;
+                }
+                if (mmap_ok && !eng->poisoned) {
+                    eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_mmap_sync");
+                    boot_done = true;
+                    boot_mode = "tmpfs-mmap-h2d";
+                } else {
+                    cudaStreamSynchronize(eng->stream);
+                }
+                for (int s = 0; s < 2; ++s) {
+                    if (reg_ptr[s] != nullptr) {
+                        (void)cudaHostUnregister(reg_ptr[s]);
+                    }
+                }
+                munmap(mapped, (size_t)file_size);
+                if (eng->poisoned) boot_io_err = true;
+            }
         }
     }
+#endif
 
-    struct BootPoolState {
-        std::mutex m;
-        std::condition_variable cv_go;
-        std::condition_variable cv_done;
-        uint64_t job_epoch = 0;
-        int done_count = 0;
-        bool stop = false;
-        uint8_t* dst = nullptr;
-        uint64_t base_off = 0;
-        size_t chunk_len = 0;
-        std::atomic<bool> io_err{false};
-    } pool;
-    std::thread workers[NT];
-    for (int t = 0; t < NT; ++t) {
-        workers[t] = std::thread([t, fd = fds[t], &pool]() {
-            uint64_t seen = 0;
-            while (true) {
-                uint8_t* dst = nullptr;
-                uint64_t base = 0;
-                size_t len = 0;
-                {
-                    std::unique_lock<std::mutex> lk(pool.m);
-                    pool.cv_go.wait(lk, [&]() { return pool.stop || pool.job_epoch != seen; });
-                    if (pool.stop) return;
-                    seen = pool.job_epoch;
-                    dst = pool.dst;
-                    base = pool.base_off;
-                    len = pool.chunk_len;
-                }
-                const size_t per = (len + NT - 1) / NT;
-                const size_t a = (size_t)t * per;
-                const size_t b = std::min(len, a + per);
-                size_t p = a;
-                while (p < b) {
-                    ssize_t r = pread(fd, dst + p, b - p, (off_t)(base + p));
-                    if (r < 0) {
-                        if (errno == EINTR) continue;
-                        pool.io_err.store(true, std::memory_order_relaxed);
+    if (!boot_done && !boot_io_err) {
+        const size_t CHUNK = 128ULL * 1024 * 1024;
+        bool use_odirect = false;
+        std::vector<int> fds(adaptive_nt, -1);
+#if defined(__linux__) && defined(O_DIRECT)
+        if ((data_offset % 4096ULL) == 0 && (CHUNK % 4096ULL) == 0) {
+            int test_fd = open(ncbin_path, O_RDONLY | O_DIRECT);
+            if (test_fd >= 0) {
+                fds[0] = test_fd;
+                use_odirect = true;
+                for (int t = 1; t < adaptive_nt; ++t) {
+                    fds[t] = open(ncbin_path, O_RDONLY | O_DIRECT);
+                    if (fds[t] < 0) {
+                        use_odirect = false;
                         break;
                     }
-                    if (r == 0) {
-                        pool.io_err.store(true, std::memory_order_relaxed);
-                        break;
-                    }
-                    p += (size_t)r;
                 }
-                {
-                    std::lock_guard<std::mutex> lk(pool.m);
-                    pool.done_count += 1;
-                    if (pool.done_count == NT) pool.cv_done.notify_one();
+                if (!use_odirect) {
+                    for (int t = 0; t < adaptive_nt; ++t) {
+                        if (fds[t] >= 0) { close(fds[t]); fds[t] = -1; }
+                    }
                 }
             }
-        });
-    }
+        }
+#endif
+        if (!use_odirect) {
+            for (int t = 0; t < adaptive_nt; ++t) {
+                fds[t] = open(ncbin_path, O_RDONLY);
+                if (fds[t] < 0) {
+                    boot_io_err = true;
+                    break;
+                }
+            }
+        }
+        uint8_t* h_stage[2] = {nullptr, nullptr};
+        bool stage_registered = false;
+        if (!boot_io_err) {
+            if (use_odirect) {
+                if (posix_memalign(reinterpret_cast<void**>(&h_stage[0]), 4096, CHUNK + 4096) == 0 &&
+                    posix_memalign(reinterpret_cast<void**>(&h_stage[1]), 4096, CHUNK + 4096) == 0 &&
+                    cudaHostRegister(h_stage[0], CHUNK + 4096, cudaHostRegisterDefault) == cudaSuccess &&
+                    cudaHostRegister(h_stage[1], CHUNK + 4096, cudaHostRegisterDefault) == cudaSuccess) {
+                    stage_registered = true;
+                    boot_mode = "ssd-odirect";
+                } else {
+                    (void)cudaGetLastError();
+                    if (h_stage[0]) { free(h_stage[0]); h_stage[0] = nullptr; }
+                    if (h_stage[1]) { free(h_stage[1]); h_stage[1] = nullptr; }
+                    for (int t = 0; t < adaptive_nt; ++t) {
+                        if (fds[t] >= 0) { close(fds[t]); fds[t] = open(ncbin_path, O_RDONLY); }
+                    }
+                    use_odirect = false;
+                    boot_mode = "pread-ring";
+                }
+            }
+            if (!use_odirect) {
+                if (!eng->check_cuda(cudaMallocHost(&h_stage[0], CHUNK), "stage0") ||
+                    !eng->check_cuda(cudaMallocHost(&h_stage[1], CHUNK), "stage1")) {
+                    boot_io_err = true;
+                }
+            }
+        }
 
-    int buf_idx = 0;
-    bool ev_rec[2] = {false, false};
-    for (uint64_t off = 0; off < data_len; off += CHUNK) {
-        const size_t len = (size_t)std::min<uint64_t>(CHUNK, data_len - off);
-        if (ev_rec[buf_idx]) cudaEventSynchronize(ev[buf_idx]);
-        {
-            std::lock_guard<std::mutex> lk(pool.m);
-            pool.dst = h_stage[buf_idx];
-            pool.base_off = data_offset + off;
-            pool.chunk_len = len;
-            pool.done_count = 0;
-            pool.job_epoch += 1;
+        if (!boot_io_err) {
+            struct BootPoolState {
+                std::mutex m;
+                std::condition_variable cv_go;
+                std::condition_variable cv_done;
+                uint64_t job_epoch = 0;
+                int done_count = 0;
+                int nt = 0;
+                bool stop = false;
+                uint8_t* dst = nullptr;
+                uint64_t base_off = 0;
+                size_t chunk_len = 0;
+                bool odirect = false;
+                std::atomic<bool> io_err{false};
+            } pool;
+            pool.nt = adaptive_nt;
+            std::vector<std::thread> workers(adaptive_nt);
+            for (int t = 0; t < adaptive_nt; ++t) {
+                workers[t] = std::thread([t, fd = fds[t], &pool]() {
+                    uint64_t seen = 0;
+                    while (true) {
+                        uint8_t* dst = nullptr;
+                        uint64_t base = 0;
+                        size_t len = 0;
+                        bool od = false;
+                        {
+                            std::unique_lock<std::mutex> lk(pool.m);
+                            pool.cv_go.wait(lk, [&]() { return pool.stop || pool.job_epoch != seen; });
+                            if (pool.stop) return;
+                            seen = pool.job_epoch;
+                            dst = pool.dst;
+                            base = pool.base_off;
+                            len = pool.chunk_len;
+                            od = pool.odirect;
+                        }
+                        const size_t align = 4096;
+                        size_t per = (len + pool.nt - 1) / pool.nt;
+                        if (od) per = (per + align - 1) & ~(align - 1);
+                        const size_t a = (size_t)t * per;
+                        const size_t b = std::min(len, a + per);
+                        size_t p = a;
+                        while (p < b) {
+                            size_t want = b - p;
+                            if (od && (want & (align - 1)) != 0) want = (want + align - 1) & ~(align - 1);
+                            ssize_t r = pread(fd, dst + p, want, (off_t)(base + p));
+                            if (r < 0) {
+                                if (errno == EINTR) continue;
+                                pool.io_err.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            if (r == 0) {
+                                if (p < b) pool.io_err.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                            p += (size_t)r;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(pool.m);
+                            pool.done_count += 1;
+                            if (pool.done_count == pool.nt) pool.cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+            int buf_idx = 0;
+            bool ev_rec[2] = {false, false};
+            for (uint64_t off = 0; off < data_len; off += CHUNK) {
+                const size_t len = (size_t)std::min<uint64_t>(CHUNK, data_len - off);
+                if (ev_rec[buf_idx]) cudaEventSynchronize(ev[buf_idx]);
+                {
+                    std::lock_guard<std::mutex> lk(pool.m);
+                    pool.dst = h_stage[buf_idx];
+                    pool.base_off = data_offset + off;
+                    pool.chunk_len = len;
+                    pool.odirect = use_odirect;
+                    pool.done_count = 0;
+                    pool.job_epoch += 1;
+                }
+                pool.cv_go.notify_all();
+                {
+                    std::unique_lock<std::mutex> lk(pool.m);
+                    pool.cv_done.wait(lk, [&]() { return pool.done_count == adaptive_nt; });
+                }
+                if (pool.io_err.load(std::memory_order_relaxed)) break;
+                if (!eng->check_cuda(cudaMemcpyAsync(eng->d_weights + off, h_stage[buf_idx], len,
+                        cudaMemcpyHostToDevice, eng->stream), "boot_h2d")) {
+                    break;
+                }
+                cudaEventRecord(ev[buf_idx], eng->stream);
+                ev_rec[buf_idx] = true;
+                buf_idx ^= 1;
+            }
+            {
+                std::lock_guard<std::mutex> lk(pool.m);
+                pool.stop = true;
+            }
+            pool.cv_go.notify_all();
+            for (int t = 0; t < adaptive_nt; ++t) workers[t].join();
+            eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_sync");
+            boot_io_err = pool.io_err.load(std::memory_order_relaxed) || eng->poisoned;
         }
-        pool.cv_go.notify_all();
-        {
-            std::unique_lock<std::mutex> lk(pool.m);
-            pool.cv_done.wait(lk, [&]() { return pool.done_count == NT; });
+        for (int t = 0; t < adaptive_nt; ++t) {
+            if (fds[t] >= 0) close(fds[t]);
         }
-        if (pool.io_err.load(std::memory_order_relaxed)) break;
-        if (!eng->check_cuda(cudaMemcpyAsync(eng->d_weights + off, h_stage[buf_idx], len,
-                cudaMemcpyHostToDevice, eng->stream), "boot_h2d")) {
-            break;
+        if (stage_registered) {
+            if (h_stage[0]) { (void)cudaHostUnregister(h_stage[0]); free(h_stage[0]); }
+            if (h_stage[1]) { (void)cudaHostUnregister(h_stage[1]); free(h_stage[1]); }
+        } else {
+            if (h_stage[0]) cudaFreeHost(h_stage[0]);
+            if (h_stage[1]) cudaFreeHost(h_stage[1]);
         }
-        cudaEventRecord(ev[buf_idx], eng->stream);
-        ev_rec[buf_idx] = true;
-        buf_idx ^= 1;
     }
-    {
-        std::lock_guard<std::mutex> lk(pool.m);
-        pool.stop = true;
-    }
-    pool.cv_go.notify_all();
-    for (int t = 0; t < NT; ++t) {
-        workers[t].join();
-        close(fds[t]);
-    }
-    eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_sync");
     cudaEventDestroy(ev[0]);
     cudaEventDestroy(ev[1]);
-    cudaFreeHost(h_stage[0]);
-    cudaFreeHost(h_stage[1]);
-    if (pool.io_err.load(std::memory_order_relaxed) || eng->poisoned) {
+    if (boot_io_err || eng->poisoned) {
         pro6000_engine_destroy(eng);
         return nullptr;
     }
+    auto t_h2d = std::chrono::steady_clock::now();
 
     bool missing_required = false;
     auto req_ptr = [&](const std::string& name) -> const uint8_t* {
@@ -9336,6 +9491,7 @@ void* pro6000_engine_create(
         }
         eng->check_cuda(cudaStreamSynchronize(eng->stream), "swz_scales_sync");
     }
+    auto t_swz = std::chrono::steady_clock::now();
     if (cublasLtCreate(&eng->cublas_lt) == CUBLAS_STATUS_SUCCESS) {
         alloc_dev(&eng->d_cublas_ws, 32ULL << 20, "d_cublas_ws");
     } else {
@@ -9362,6 +9518,7 @@ void* pro6000_engine_create(
 
     const int kv_pages = 32768;
     eng->total_kv_pages = kv_pages - 1;
+    eng->max_pinned_gpu_snaps = std::max(4, std::min(32, kv_pages / 4096));
     for (int l = 0; l < kDsaLayers; ++l) {
         alloc_dev(&eng->d_kv_pool[l], (size_t)kv_pages * kKvPageBytes, "kv_pool");
         alloc_dev(&eng->d_ik_pool[l], (size_t)kv_pages * kIdxPageBytes, "ik_pool");
@@ -9615,6 +9772,7 @@ void* pro6000_engine_create(
         }
     }
 
+    auto t_gctx = std::chrono::steady_clock::now();
     if (eng->poisoned) {
         pro6000_engine_destroy(eng);
         return nullptr;
@@ -9631,11 +9789,77 @@ void* pro6000_engine_create(
     auto t1 = std::chrono::steady_clock::now();
     eng->boot_seconds = std::chrono::duration<double>(t1 - t0).count();
     eng->publish_stats_locked();
+    const double open_ms = std::chrono::duration<double, std::milli>(t_open - t0).count();
+    const double alloc_ms = std::chrono::duration<double, std::milli>(t_alloc - t_open).count();
+    const double h2d_ms = std::chrono::duration<double, std::milli>(t_h2d - t_alloc).count();
+    const double swz_ms = std::chrono::duration<double, std::milli>(t_swz - t_h2d).count();
+    const double gctx_ms = std::chrono::duration<double, std::milli>(t_gctx - t_swz).count();
+    const double graph_ms = std::chrono::duration<double, std::milli>(t1 - t_gctx).count();
+    fprintf(stderr,
+        "PRO6000_BOOT_PROFILE: mode=%s | threads=%d | open_ms=%.1f | alloc_ms=%.1f | h2d_ms=%.1f | swz_ms=%.1f | gctx_ms=%.1f | graph_ms=%.1f | total_ms=%.1f\n",
+        boot_mode, adaptive_nt, open_ms, alloc_ms, h2d_ms, swz_ms, gctx_ms, graph_ms, eng->boot_seconds * 1000.0);
     fprintf(stderr,
         "PRO6000_LIVE_ENGINE_READY: weights=%.2f GiB | boot=%.2fs | slots=%d | kv_pages=%d (%d tok) | mtp=%s(d5) | pdl=ON | cublaslt=%s | chunk=%d | prefix_cache=gpu\n",
         data_len / (1024.0 * 1024.0 * 1024.0), eng->boot_seconds, eng->max_slots,
         kv_pages, kv_pages * kKvPageTokens, eng->mtp.loaded ? "ON" : "OFF", eng->cublas_lt ? "ON" : "OFF", kMaxChunkM);
     return eng;
+}
+
+extern "C" int pro6000_engine_pin_current_thread_to_gpu_numa(void* handle) {
+    (void)handle;
+#if defined(__linux__)
+    if (std::thread::hardware_concurrency() < 8) return -1;
+    char bus_id[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), 0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    for (int i = 0; bus_id[i] != '\0'; ++i) {
+        if (bus_id[i] >= 'A' && bus_id[i] <= 'Z') bus_id[i] = (char)(bus_id[i] + ('a' - 'A'));
+    }
+    char path[160] = {};
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/numa_node", bus_id);
+    int node = -1;
+    {
+        std::ifstream nf(path);
+        if (!nf || !(nf >> node) || node < 0) return -1;
+    }
+    char cpulist_path[160] = {};
+    snprintf(cpulist_path, sizeof(cpulist_path), "/sys/devices/system/node/node%d/cpulist", node);
+    std::string line;
+    {
+        std::ifstream cf(cpulist_path);
+        if (!cf || !std::getline(cf, line)) return -1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    const char* p = line.c_str();
+    int added = 0;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == ',') ++p;
+        if (*p < '0' || *p > '9') break;
+        char* end1 = nullptr;
+        long lo = strtol(p, &end1, 10);
+        long hi = lo;
+        p = end1;
+        if (*p == '-') {
+            ++p;
+            char* end2 = nullptr;
+            hi = strtol(p, &end2, 10);
+            p = end2;
+        }
+        for (long c = lo; c <= hi && c < CPU_SETSIZE; ++c) {
+            if (c >= 0) {
+                CPU_SET((int)c, &set);
+                ++added;
+            }
+        }
+    }
+    if (added > 0 && sched_setaffinity(0, sizeof(set), &set) == 0) {
+        return node;
+    }
+#endif
+    return -1;
 }
 
 void pro6000_engine_destroy(void* handle) {
@@ -9923,8 +10147,10 @@ int pro6000_engine_snapshot_prefix_on(
     // Lock strictly caller's execution stream mutex, then briefly meta_mu.
     std::unique_lock<std::mutex> pf_lk(eng->pf_mu, std::defer_lock);
     std::unique_lock<std::mutex> dec_lk(eng->dec_mu, std::defer_lock);
+    const bool is_decode_caller = (caller_is_decode == 1);
+    const bool pin_system = (caller_is_decode == 2);
     cudaStream_t src_s = nullptr;
-    if (caller_is_decode) {
+    if (is_decode_caller) {
         dec_lk.lock();
         src_s = eng->active_dec_stream();
     } else {
@@ -10059,6 +10285,17 @@ int pro6000_engine_snapshot_prefix_on(
             }
 
             auto old = eng->snapshots.find(prefix_hash);
+            bool allow_pin = false;
+            if (pin_system) {
+                int pinned_cnt = 0;
+                for (const auto& kv : eng->snapshots) {
+                    if (kv.second.is_pinned) ++pinned_cnt;
+                }
+                if (pinned_cnt < eng->max_pinned_gpu_snaps || (old != eng->snapshots.end() && old->second.is_pinned)) {
+                    allow_pin = true;
+                }
+            }
+            snap.is_pinned = allow_pin;
             if (old != eng->snapshots.end()) {
                 eng->release_snapshot_resources_locked(old->second);
                 old->second = std::move(snap);
@@ -10072,7 +10309,7 @@ int pro6000_engine_snapshot_prefix_on(
     }
 
     // Host mode: ensure exclusive access while snapshotting full KV pages to host RAM.
-    if (caller_is_decode) {
+    if (is_decode_caller) {
         dec_lk.unlock();
         pf_lk.lock();
         dec_lk.lock();

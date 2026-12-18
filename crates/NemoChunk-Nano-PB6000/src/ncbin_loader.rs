@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -262,13 +261,98 @@ struct TekkenSpecialToken {
     token_str: String,
 }
 
+#[derive(Clone, Copy)]
+struct EncSlot {
+    hash: u64,
+    off: u32,
+    len: u32,
+    rank: u32,
+}
+
+impl EncSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        off: 0,
+        len: 0,
+        rank: u32::MAX,
+    };
+}
+
+#[inline]
+pub fn fast_hash_bytes_portable(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x517c_c1b7_2722_0a95 ^ (bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h ^ tail).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+pub const fn adaptive_tokenize_workers(text_len: usize, cores: usize) -> usize {
+    if text_len < 64 * 1024 || cores < 4 {
+        return 1;
+    }
+    let w = cores / 2;
+    if w < 1 {
+        1
+    } else if w > 32 {
+        32
+    } else {
+        w
+    }
+}
+
+fn find_safe_tokenize_split(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let hi = end.min(bytes.len());
+    let lo = start.max(1);
+    for i in lo..hi {
+        // Double newline after non-whitespace and before ASCII alphanumeric keeps \n\n intact on the left.
+        if i + 2 < bytes.len()
+            && bytes[i] == b'\n'
+            && bytes[i + 1] == b'\n'
+            && !bytes[i - 1].is_ascii_whitespace()
+            && bytes[i + 2].is_ascii_alphanumeric()
+        {
+            return Some(i + 2);
+        }
+        // Split between '.' and " <Upper>" so Tekken's optional-space word token stays intact on the right.
+        if i + 1 < bytes.len()
+            && bytes[i - 1] == b'.'
+            && bytes[i] == b' '
+            && bytes[i + 1].is_ascii_uppercase()
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 pub struct TekkenTokenizer {
     pattern: Regex,
     num_special: u32,
     vocab_size: usize,
-    encoder: HashMap<Vec<u8>, u32>,
-    decoder: Vec<Vec<u8>>,
+    vocab_arena: Vec<u8>,
+    enc_table: Vec<EncSlot>,
+    enc_mask: usize,
+    decoder_spans: Vec<(u32, u32)>,
+    byte_ranks: [u32; 256],
     special_by_id: Vec<Option<String>>,
+    effort_low_tokens: Vec<u32>,
+    effort_high_tokens: Vec<u32>,
+    effort_max_tokens: Vec<u32>,
+    effort_none_tokens: Vec<u32>,
 }
 
 impl TekkenTokenizer {
@@ -284,18 +368,51 @@ impl TekkenTokenizer {
         let max_bpe = parsed.config.default_vocab_size.saturating_sub(num_special);
         let pattern = Regex::new(&parsed.config.pattern).context("compile tekken regex")?;
 
-        let mut encoder = HashMap::with_capacity(max_bpe);
-        let mut decoder = vec![Vec::new(); max_bpe];
+        let cap = (max_bpe.saturating_mul(2)).next_power_of_two().max(64);
+        let enc_mask = cap - 1;
+        let mut enc_table = vec![EncSlot::EMPTY; cap];
+        let mut vocab_arena = Vec::with_capacity(max_bpe.saturating_mul(8));
+        let mut decoder_spans = vec![(0u32, 0u32); max_bpe];
+        let mut byte_ranks = [u32::MAX; 256];
+        let mut scratch = Vec::with_capacity(64);
+
         for entry in parsed.vocab {
             let r = entry.rank as usize;
             if r >= max_bpe {
                 continue;
             }
-            let bytes = STANDARD
-                .decode(&entry.token_bytes)
+            scratch.clear();
+            STANDARD
+                .decode_vec(&entry.token_bytes, &mut scratch)
                 .with_context(|| format!("decode base64 rank {r}"))?;
-            encoder.entry(bytes.clone()).or_insert(entry.rank);
-            decoder[r] = bytes;
+            let off = u32::try_from(vocab_arena.len()).context("vocab arena overflow")?;
+            let len = u32::try_from(scratch.len()).context("vocab token length overflow")?;
+            vocab_arena.extend_from_slice(&scratch);
+            decoder_spans[r] = (off, len);
+            if scratch.len() == 1 && byte_ranks[scratch[0] as usize] == u32::MAX {
+                byte_ranks[scratch[0] as usize] = entry.rank;
+            }
+            let h = fast_hash_bytes_portable(&scratch);
+            let mut idx = (h as usize) & enc_mask;
+            loop {
+                let slot = enc_table[idx];
+                if slot.rank == u32::MAX {
+                    enc_table[idx] = EncSlot {
+                        hash: h,
+                        off,
+                        len,
+                        rank: entry.rank,
+                    };
+                    break;
+                }
+                if slot.hash == h {
+                    let s0 = slot.off as usize;
+                    if &vocab_arena[s0..s0 + slot.len as usize] == scratch.as_slice() {
+                        break;
+                    }
+                }
+                idx = (idx + 1) & enc_mask;
+            }
         }
 
         let mut special_by_id = vec![None; num_special];
@@ -306,22 +423,123 @@ impl TekkenTokenizer {
             }
         }
 
-        Ok(Self {
+        let mut tok = Self {
             pattern,
             num_special: num_special as u32,
             vocab_size: parsed.config.default_vocab_size,
-            encoder,
-            decoder,
+            vocab_arena,
+            enc_table,
+            enc_mask,
+            decoder_spans,
+            byte_ranks,
             special_by_id,
-        })
+            effort_low_tokens: Vec::new(),
+            effort_high_tokens: Vec::new(),
+            effort_max_tokens: Vec::new(),
+            effort_none_tokens: Vec::new(),
+        };
+        if let Some(s) = ReasoningEffort::Low.as_model_setting() {
+            tok.effort_low_tokens = tok.encode_single(&format!(r#"{{"reasoning_effort": "{s}"}}"#));
+        }
+        if let Some(s) = ReasoningEffort::High.as_model_setting() {
+            tok.effort_high_tokens =
+                tok.encode_single(&format!(r#"{{"reasoning_effort": "{s}"}}"#));
+        }
+        if let Some(s) = ReasoningEffort::Max.as_model_setting() {
+            tok.effort_max_tokens = tok.encode_single(&format!(r#"{{"reasoning_effort": "{s}"}}"#));
+        }
+        if let Some(s) = ReasoningEffort::None.as_model_setting() {
+            tok.effort_none_tokens =
+                tok.encode_single(&format!(r#"{{"reasoning_effort": "{s}"}}"#));
+        }
+        Ok(tok)
     }
 
     pub fn vocab_size(&self) -> usize {
         self.vocab_size
     }
 
+    #[inline]
+    pub fn reasoning_effort_tokens(&self, effort: ReasoningEffort) -> &[u32] {
+        match effort {
+            ReasoningEffort::Low => &self.effort_low_tokens,
+            ReasoningEffort::High => &self.effort_high_tokens,
+            ReasoningEffort::Max => &self.effort_max_tokens,
+            ReasoningEffort::None => &self.effort_none_tokens,
+        }
+    }
+
+    #[inline]
+    fn lookup_rank(&self, key: &[u8]) -> Option<u32> {
+        let h = fast_hash_bytes_portable(key);
+        let mut idx = (h as usize) & self.enc_mask;
+        loop {
+            let slot = self.enc_table[idx];
+            if slot.rank == u32::MAX {
+                return None;
+            }
+            if slot.hash == h && slot.len as usize == key.len() {
+                let s0 = slot.off as usize;
+                if &self.vocab_arena[s0..s0 + slot.len as usize] == key {
+                    return Some(slot.rank);
+                }
+            }
+            idx = (idx + 1) & self.enc_mask;
+        }
+    }
+
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        let mut out = Vec::new();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let workers = adaptive_tokenize_workers(text.len(), cores);
+        if workers <= 1 {
+            return self.encode_single(text);
+        }
+        let bytes = text.as_bytes();
+        let target = (bytes.len() / workers).max(16 * 1024);
+        let mut cuts = Vec::with_capacity(workers + 1);
+        cuts.push(0usize);
+        let mut pos = 0usize;
+        while pos + target < bytes.len() {
+            let search_end = (pos + target + 4096).min(bytes.len());
+            if let Some(split) = find_safe_tokenize_split(bytes, pos + target, search_end)
+                && split > pos
+                && split < bytes.len()
+            {
+                cuts.push(split);
+                pos = split;
+            } else {
+                pos += target;
+            }
+        }
+        cuts.push(bytes.len());
+        if cuts.len() <= 2 {
+            return self.encode_single(text);
+        }
+        let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = cuts
+                .windows(2)
+                .map(|w| {
+                    let slice = &text[w[0]..w[1]];
+                    scope.spawn(move || self.encode_single(slice))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("tokenize worker"))
+                .collect()
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for p in parts {
+            out.extend_from_slice(&p);
+        }
+        out
+    }
+
+    pub fn encode_single(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + 4);
         let mut covered = 0usize;
         for res in self.pattern.find_iter(text) {
             match res {
@@ -330,7 +548,7 @@ impl TekkenTokenizer {
                         self.encode_raw_fallback(&text.as_bytes()[covered..mat.start()], &mut out);
                     }
                     let piece = mat.as_str().as_bytes();
-                    if let Some(&rank) = self.encoder.get(piece) {
+                    if let Some(rank) = self.lookup_rank(piece) {
                         out.push(self.num_special + rank);
                     } else {
                         self.bpe_encode_piece(piece, &mut out);
@@ -365,16 +583,19 @@ impl TekkenTokenizer {
             }
             return;
         }
-        let mut parts: Vec<Vec<u8>> = piece.iter().map(|&b| vec![b]).collect();
-        while parts.len() > 1 {
+        // Zero-alloc stack span bounds: part i is &piece[bounds[i]..bounds[i + 1]].
+        let mut bounds = [0u16; 513];
+        for (i, b) in bounds.iter_mut().take(piece.len() + 1).enumerate() {
+            *b = i as u16;
+        }
+        let mut count = piece.len();
+        while count > 1 {
             let mut best_rank = u32::MAX;
             let mut best_idx = None;
-            let mut merged = Vec::new();
-            for i in 0..parts.len() - 1 {
-                merged.clear();
-                merged.extend_from_slice(&parts[i]);
-                merged.extend_from_slice(&parts[i + 1]);
-                if let Some(&rank) = self.encoder.get(&merged)
+            for i in 0..count - 1 {
+                let l = bounds[i] as usize;
+                let r = bounds[i + 2] as usize;
+                if let Some(rank) = self.lookup_rank(&piece[l..r])
                     && rank < best_rank
                 {
                     best_rank = rank;
@@ -384,15 +605,19 @@ impl TekkenTokenizer {
             let Some(idx) = best_idx else {
                 break;
             };
-            let right = parts.remove(idx + 1);
-            parts[idx].extend_from_slice(&right);
+            bounds.copy_within(idx + 2..=count, idx + 1);
+            count -= 1;
         }
-        for p in parts {
-            if let Some(&rank) = self.encoder.get(&p) {
+        for i in 0..count {
+            let l = bounds[i] as usize;
+            let r = bounds[i + 1] as usize;
+            let span = &piece[l..r];
+            if let Some(rank) = self.lookup_rank(span) {
                 out.push(self.num_special + rank);
             } else {
-                for &b in &p {
-                    if let Some(&rank) = self.encoder.get(&[b][..]) {
+                for &b in span {
+                    let rank = self.byte_ranks[b as usize];
+                    if rank != u32::MAX {
                         out.push(self.num_special + rank);
                     }
                 }
@@ -408,7 +633,10 @@ impl TekkenTokenizer {
             return &[];
         }
         let rank = (id - self.num_special) as usize;
-        self.decoder.get(rank).map_or(&[], Vec::as_slice)
+        self.decoder_spans.get(rank).map_or(&[], |&(off, len)| {
+            let s0 = off as usize;
+            &self.vocab_arena[s0..s0 + len as usize]
+        })
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {

@@ -1037,3 +1037,108 @@ fn tdd_phase2_decode_kernel_invariants() {
         "missing pinned host staging struct for mtp_refresh_graphs"
     );
 }
+
+#[test]
+fn tdd_phase3_universal_cpu_ram_boot_invariants() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::{
+        adaptive_token_cache_bytes, fast_hash_bytes_runtime,
+    };
+    use nemochunk_nano_pb6000::ncbin_loader::{TekkenTokenizer, adaptive_tokenize_workers};
+
+    // 1. Adaptive CPU/RAM sizing works for weak 2-4 core / 8 GiB hosts and big 128-core / 2 TiB hosts.
+    assert_eq!(adaptive_tokenize_workers(1024, 128), 1);
+    assert_eq!(adaptive_tokenize_workers(128 * 1024, 2), 1);
+    assert_eq!(adaptive_tokenize_workers(128 * 1024, 4), 2);
+    assert_eq!(adaptive_tokenize_workers(256 * 1024, 256), 32);
+
+    let gib = 1024u64 * 1024 * 1024;
+    assert_eq!(adaptive_token_cache_bytes(4 * gib), 64 * 1024 * 1024);
+    assert_eq!(adaptive_token_cache_bytes(32 * gib), 256 * 1024 * 1024);
+    assert_eq!(adaptive_token_cache_bytes(2048 * gib), 2 * 1024 * 1024 * 1024);
+
+    // 2. Runtime fast hash determinism & collision resistance on short and AVX2-sized buffers.
+    let buf_a = vec![b'A'; 512];
+    let mut buf_b = buf_a.clone();
+    buf_b[511] = b'B';
+    assert_eq!(fast_hash_bytes_runtime(&buf_a), fast_hash_bytes_runtime(&buf_a));
+    assert_ne!(fast_hash_bytes_runtime(&buf_a), fast_hash_bytes_runtime(&buf_b));
+    assert_ne!(fast_hash_bytes_runtime(b"hello"), fast_hash_bytes_runtime(b"hellp"));
+
+    // 3. Contiguous vocab arena + zero-alloc BPE + parallel vs single-thread exact parity.
+    use base64::Engine as _;
+    let mut vocab = Vec::new();
+    let mut rank = 0u32;
+    for b in 0u8..=255u8 {
+        vocab.push(json!({
+            "rank": rank,
+            "token_bytes": base64::engine::general_purpose::STANDARD.encode([b])
+        }));
+        rank += 1;
+    }
+    for s in [
+        "th", "the", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "es", "or",
+        " The", " quick", " brown", " fox", " jumps", " over", " lazy", " dog", "12", "34", "56",
+        "\n\n", ". ",
+    ] {
+        vocab.push(json!({
+            "rank": rank,
+            "token_bytes": base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+        }));
+        rank += 1;
+    }
+    let tekken_json = json!({
+        "config": {
+            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "default_vocab_size": 2000,
+            "default_num_special_tokens": 1000
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>"},
+            {"rank": 1, "token_str": "<s>"},
+            {"rank": 2, "token_str": "</s>"}
+        ]
+    })
+    .to_string();
+    let tok = TekkenTokenizer::from_json_str(&tekken_json).unwrap();
+    let sample = "The quick brown fox jumps over the lazy dog 123456.\n\n".repeat(1600);
+    assert!(sample.len() > 64 * 1024);
+    let single = tok.encode_single(&sample);
+    let parallel = tok.encode(&sample);
+    assert_eq!(single, parallel, "parallel tokenization must match single-threaded exactly");
+    assert_eq!(tok.decode(&parallel), sample);
+
+    // 4. Static invariants across loader, FFI, server, and CUDA engine.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let loader_rs = std::fs::read_to_string(manifest.join("src/ncbin_loader.rs")).unwrap();
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let srv_rs = std::fs::read_to_string(manifest.join("src/server.rs")).unwrap();
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    assert!(loader_rs.contains("vocab_arena"));
+    assert!(loader_rs.contains("adaptive_tokenize_workers"));
+    assert!(loader_rs.contains("byte_ranks"));
+    assert!(!loader_rs.contains("let mut parts: Vec<Vec<u8>>"));
+
+    assert!(ffi_rs.contains("Arc<[u32]>"));
+    assert!(ffi_rs.contains("RwLock<TokenChunkCache>"));
+    assert!(ffi_rs.contains("precomputed_hashes"));
+    assert!(ffi_rs.contains("decode_mtp_step_buf"));
+    assert!(ffi_rs.contains("pin_current_thread_to_gpu_numa"));
+
+    assert!(srv_rs.contains("staged_prefix_tokens"));
+    assert!(srv_rs.contains("tokio::task::spawn_blocking"));
+    assert!(srv_rs.contains("live_scheduler_metrics"));
+
+    assert!(live_cu.contains("bool is_pinned = false;"));
+    assert!(live_cu.contains("max_pinned_gpu_snaps"));
+    assert!(live_cu.contains("TMPFS_MAGIC"));
+    assert!(live_cu.contains("MADV_HUGEPAGE"));
+    assert!(live_cu.contains("cudaHostRegister"));
+    assert!(live_cu.contains("O_DIRECT"));
+    assert!(live_cu.contains("PRO6000_BOOT_PROFILE:"));
+    assert!(live_cu.contains("pro6000_engine_pin_current_thread_to_gpu_numa"));
+}

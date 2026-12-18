@@ -333,9 +333,23 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
     }
     for sym in [
         "launch_pdl",
+        "pro6000_gemm_w4a16_reg_bn_sm120a",
         "pro6000_gemm_w4a16_tc8_splitk4_sm120a",
         "pro6000_gemm_w4a16_tc16_sm120a",
-        "pro6000_gemm_w4a16_tc_sm120a",
+        "pro6000_quant_fp16_to_nvfp4_kernel",
+        "pro6000_gemm_w4a4_nvfp4_tc_sm120a",
+        "pro6000_moe_grouped_w2_reg6_sm120a",
+        "cublasLtMatmul",
+        "pro6000_quant_fp16_to_nvfp4_swz_kernel",
+        "swz128",
+        "mtp_accept_hist6",
+        "pro6000_dsa_indexer_score_batched_f16_kernel",
+        "pro6000_dsa_topk2048_f16_kernel",
+        "pro6000_dsa_topk_f16_hist_pass_kernel",
+        "pro6000_dsa_topk_f16_select_bin_kernel",
+        "pro6000_dsa_topk_f16_scatter_gt_kernel",
+        "pro6000_dsa_topk_f16_scatter_eq_kernel",
+        "pro6000_argmax_f32_stage1_kernel",
         "pro6000_gemm_bf16_tc_sm120a",
         "pro6000_gdp_conv1d_prefill_parallel_kernel",
         "pro6000_moe_router_topk10_parallel_sm120a",
@@ -344,8 +358,6 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
         "pro6000_gdp_conv1d_shift_c1_kernel",
         "pro6000_dsa_mqa_c1_short_fp8_kernel",
         "pro6000_gdp_h3_batch_decode_kernel",
-        "pro6000_dsa_indexer_score_batched_kernel",
-        "pro6000_dsa_topk2048_parallel_kernel",
         "pro6000_dsa_mqa_flash_decode_fp8_kernel",
         "pro6000_dsa_mqa_flash_prefill_fp8_kernel",
         "pro6000_lmhead_exact_fp8_fp32acc_sm120a",
@@ -358,9 +370,14 @@ fn tdd_pure_sm120a_zero_dead_code_and_pixtral_invariants() {
         "pro6000_engine_decode_batch_step",
         "pro6000_engine_prefill_with_embeds",
         "pro6000_engine_clear_prefix_cache",
+        "refresh_mtp_kv_c1_on",
+        "mtp_accept_hist",
     ] {
         assert!(live_cu.contains(sym), "missing live CUDA symbol {sym}");
     }
+    assert!(!live_cu.contains("pro6000_moe_grouped_w2_reg4_sm120a"));
+    assert!(!live_cu.contains("pro6000_dsa_indexer_score_batched_kernel"));
+    assert!(!live_cu.contains("pro6000_dsa_topk2048_parallel_kernel"));
     assert!(!live_cu.contains("pro6000_dsa_mqa_fused16_splitkv_fp8_kernel"));
     assert!(!live_cu.contains("pro6000_dsa_topk2048_gpu_kernel"));
     assert!(!live_cu.contains("pro6000_lmhead_nvfp4_ub_pass1_c1_sm120a"));
@@ -657,10 +674,22 @@ fn test_vision_embed_lru_cache_hits_and_evicts() {
 #[test]
 fn tdd_adaptive_prefill_scheduler_and_tc_indexer_symbol() {
     use nemochunk_nano_pb6000::live_gpu_ffi::{
-        adaptive_prefill_chunk_cap, adaptive_prefill_tick_budget,
+        adaptive_prefill_chunk_cap, adaptive_prefill_chunk_cap_at_pos,
+        adaptive_prefill_tick_budget,
     };
 
-    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 27_400), 4096);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 2048), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap(0, 1024), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 0), 4096);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 185_904), 4096);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 185_905), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 377_952), 2048);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 377_953), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 758_976), 1024);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 27_400, 758_977), 512);
+    assert_eq!(adaptive_prefill_tick_budget(0, 4096), 8192);
+    assert_eq!(adaptive_prefill_tick_budget(0, 2048), 8192);
     assert_eq!(adaptive_prefill_tick_budget(0, 1024), 8192);
     assert_eq!(adaptive_prefill_chunk_cap(1, 27_400), 512);
     assert_eq!(adaptive_prefill_chunk_cap(2, 2048), 512);
@@ -748,5 +777,610 @@ async fn tdd_health_exposes_prefix_cache_mode() {
     assert!(
         resp_off.contains(r#""prefix_cache_mode":"off""#),
         "got: {resp_off}"
+    );
+}
+
+#[test]
+fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let build_rs = std::fs::read_to_string(manifest.join("build.rs")).unwrap();
+
+    assert!(build_rs.contains(r#"cargo:rustc-link-lib=dylib=cuda"#));
+    assert!(build_rs.contains(r#"cargo:rustc-link-lib=dylib=cublasLt"#));
+
+    for sym in [
+        "kMaxChunkM = 4096",
+        "kMaxMtpVerify = 6",
+        "cuDeviceGetDevResource",
+        "cuDevSmResourceSplitByCount",
+        "cuDevResourceGenerateDesc",
+        "cuGreenCtxCreate",
+        "cuGreenCtxStreamCreate",
+        "pro6000_engine_set_green_profile",
+        "pro6000_engine_snapshot_prefix_on",
+        "snap_stream",
+        "d_snap_bounce",
+        "ev_bounce_staged",
+        "ev_bounce_done",
+        "ready_ev",
+        "d_c1_gout",
+        "d_pf_logits_b",
+        "pf_mu",
+        "dec_mu",
+        "meta_mu",
+    ] {
+        assert!(live_cu.contains(sym), "missing CUDA symbol {sym}");
+    }
+    assert!(!live_cu.contains("snapshot_gpu_sync"));
+    assert!(!live_cu.contains("mtp_tail_kv_host"));
+    assert!(!live_cu.contains("mtp_tail_ik_host"));
+    assert!(!live_cu.contains("pro6000_moe_grouped_w1_tile8_sm120a"));
+    assert!(!live_cu.contains("pro6000_moe_grouped_w2_tile8_sm120a"));
+    assert!(!live_cu.contains("int pro6000_engine_snapshot_prefix("));
+
+    for sym in [
+        "pro6000_gemm_w4a4_128x128_nvfp4_tc_sm120a",
+        "pro6000_moe_grouped_w1_db64_sm120a",
+        "pro6000_moe_grouped_w2_db64_sm120a",
+        "pro6000_gdp_wy_prep_bf16_kernel",
+        "pro6000_gdp_wy_scan_bf16_v8_kernel",
+        "d_pf_wy_chunks",
+        "d_pf_wy_gend",
+    ] {
+        assert!(live_cu.contains(sym), "missing max-perf CUDA symbol {sym}");
+    }
+
+    assert!(ffi_rs.contains("GreenCtxSchedulerBank"));
+    assert!(ffi_rs.contains("set_green_profile"));
+    assert!(ffi_rs.contains("snapshot_prefix_on"));
+    assert!(ffi_rs.contains("depth.clamp(0, 5)"));
+    assert!(ffi_rs.contains("let mut out = [EOS_TOKEN_ID; 6];"));
+    assert!(ffi_rs.contains("(emitted as usize).clamp(1, 6)"));
+}
+
+#[test]
+fn tdd_universal_ws_prefix_warm_helpers_and_chunked_invariants() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::WarmPrefixAck;
+    use nemochunk_nano_pb6000::server::{format_prefix_warmed_frame, parse_universal_warm_payload};
+
+    let payload = json!({
+        "type": "prefix.warm",
+        "system": "You are a sharp coding assistant.",
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "prompt": "Check main.rs",
+        "reasoning_effort": "none"
+    });
+    let (msgs, tools, eff) =
+        parse_universal_warm_payload(&payload, ReasoningEffort::High).unwrap();
+    assert_eq!(eff, ReasoningEffort::None);
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[1]["role"], "user");
+    assert_eq!(tools.unwrap().len(), 1);
+
+    let cache_alias = json!({
+        "type": "cache.warm",
+        "instructions": "Repo context here."
+    });
+    let (m2, _, eff2) =
+        parse_universal_warm_payload(&cache_alias, ReasoningEffort::Low).unwrap();
+    assert_eq!(eff2, ReasoningEffort::Low);
+    assert_eq!(m2[0]["content"], "Repo context here.");
+
+    assert!(parse_universal_warm_payload(&json!({"type": "other"}), ReasoningEffort::High).is_none());
+
+    let frame = format_prefix_warmed_frame(&WarmPrefixAck {
+        status: "cached",
+        prefix_tokens: 1050,
+        aligned_tokens: 1024,
+        cached_tokens: 512,
+        cache_hit: true,
+        elapsed_ms: 12.5,
+    });
+    let v: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(v["type"], "prefix.warmed");
+    assert_eq!(v["status"], "cached");
+    assert_eq!(v["aligned_tokens"], 1024);
+    assert_eq!(v["cached_tokens"], 512);
+    assert_eq!(v["cache_hit"], true);
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let srv_rs = std::fs::read_to_string(manifest.join("src/server.rs")).unwrap();
+    assert!(ffi_rs.contains("push_warm_dedup"));
+    assert!(ffi_rs.contains("is_warm_only"));
+    assert!(ffi_rs.contains("warm_prefix_with_ack"));
+    assert!(ffi_rs.contains("let exact = engine.restore_prefix(slot, end_h, end_vd, &toks);"));
+    assert!(srv_rs.contains("spawn_ws_warm_ack"));
+    assert!(srv_rs.contains(r#""prefix.warm" | "cache.warm""#));
+    assert!(!srv_rs.contains(".warm_prefix("));
+}
+
+#[test]
+fn tdd_phase1_prefill_kernel_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. WY scan VT=8 ping-pong (33 KiB SMEM, 2-3 CTAs/SM on sm_120a, 8*24 = 192 CTAs, 4 warps/CTA) and drops v16.
+    assert!(
+        live_cu.contains("pro6000_gdp_wy_scan_bf16_v8_kernel"),
+        "missing VT=8 WY scan kernel"
+    );
+    assert!(
+        !live_cu.contains("pro6000_gdp_wy_scan_bf16_v16_kernel"),
+        "dead v16 WY scan kernel should be removed"
+    );
+    assert!(
+        !live_cu.contains("s_wk[2]") && live_cu.contains("issue_p1(") && live_cu.contains("issue_p2("),
+        "WY scan VT=8 should use 33 KiB phase ping-pong SMEM to fit 2+ CTAs/SM inside sm_120a's 100 KiB limit"
+    );
+    assert!(
+        live_cu.contains("dim3(8, 24, 1), dim3(128, 1, 1)"),
+        "expected WY scan launch grid dim3(8, 24, 1) x 128 threads"
+    );
+
+    // 2. Vectorized quant_fp16x16_to_nvfp4 reused by swz kernel.
+    let quant_start = live_cu.find("quant_fp16x16_to_nvfp4(").unwrap();
+    let quant_slice = &live_cu[quant_start..quant_start + 1200];
+    assert!(
+        quant_slice.contains("uint4"),
+        "quant_fp16x16_to_nvfp4 should use uint4 vectorized loads"
+    );
+    let swz_start = live_cu
+        .find("pro6000_quant_fp16_to_nvfp4_swz_kernel(")
+        .unwrap();
+    let swz_slice = &live_cu[swz_start..swz_start + 1100];
+    assert!(
+        swz_slice.contains("quant_fp16x16_to_nvfp4("),
+        "swz quant kernel should reuse quant_fp16x16_to_nvfp4"
+    );
+
+    // 3. Vectorized wide_write_chunk kernels with hoisted sigmoid & dim3(3, m_tok, 1) x 128.
+    let ww_start = live_cu.find("pro6000_wide_write_chunk_kernel(").unwrap();
+    let ww_slice = &live_cu[ww_start..ww_start + 2400];
+    assert!(
+        ww_slice.contains("uint4"),
+        "wide_write_chunk kernels should use uint4 vectorized loads/stores"
+    );
+    assert!(
+        !live_cu.contains("dim3(kDim / 256, m_tok, 1), dim3(256, 1, 1),\n                pro6000_wide_write_chunk_kernel")
+            && !live_cu.contains("dim3(kDim / 256, m_tok, 1), dim3(256, 1, 1),\n                    pro6000_wide_write_chunk_kernel")
+            && !live_cu.contains("dim3(kDim / 256, m_tok, 1), dim3(256, 1, 1),\n                    pro6000_add_wide_write_chunk_kernel")
+            && !live_cu.contains("dim3(kDim / 256, bucket_b, 1), dim3(256, 1, 1),\n                        pro6000_wide_write_chunk_kernel"),
+        "old 256-thread scalar wide_write launch grid should be replaced"
+    );
+    assert!(
+        live_cu.contains("dim3(kDim / 1024, m_tok, 1), dim3(128, 1, 1)"),
+        "expected wide_write launch grid dim3(kDim / 1024, m_tok, 1) x 128"
+    );
+
+    // 4. Alignment-safe uint4 vectorized topk2048_f16 passes.
+    let tk_start = live_cu.find("pro6000_dsa_topk2048_f16_kernel(").unwrap();
+    let tk_end = live_cu[tk_start..]
+        .find("pro6000_dsa_topk_reset_kernel")
+        .unwrap();
+    let tk_slice = &live_cu[tk_start..tk_start + tk_end];
+    assert!(
+        tk_slice.contains("reinterpret_cast<const uint4*>")
+            && tk_slice.matches("scores_u4[vi]").count() >= 3,
+        "topk2048_f16 should use uint4 vectorized loads across histogram and gather passes"
+    );
+
+    // 5. Barrier-free warp-parallel gdp_prep_batched with uint2/float4.
+    let gp_start = live_cu.find("pro6000_gdp_prep_batched_kernel(").unwrap();
+    let gp_end = live_cu[gp_start..]
+        .find("pro6000_gdp_group64_rmsnorm_batched_kernel")
+        .unwrap();
+    let gp_slice = &live_cu[gp_start..gp_start + gp_end];
+    assert!(
+        !gp_slice.contains("__syncthreads()"),
+        "gdp_prep_batched should have zero __syncthreads()"
+    );
+    assert!(
+        gp_slice.contains("float4") && gp_slice.contains("uint2"),
+        "gdp_prep_batched should use uint2 BF16 loads and float4 FP32 stores"
+    );
+}
+
+#[test]
+fn tdd_phase2_decode_kernel_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. argmax_f32_stage1 always runs (no temp > 1e-5f early exit) so sample_exact skips scalar scan.
+    let am_start = live_cu.find("pro6000_argmax_f32_stage1_kernel(").unwrap();
+    let am_end = live_cu[am_start..]
+        .find("pro6000_sample_exact_fp32_parallel_kernel")
+        .unwrap();
+    let am_slice = &live_cu[am_start..am_start + am_end];
+    assert!(
+        !am_slice.contains("if (temp > 1e-5f)"),
+        "argmax_f32_stage1 should run for all temperatures"
+    );
+
+    // 2. sample_exact reuses argmax_p_val/idx for all temperatures and vectorizes T=1.0 top_p=1.0 sum-exp with float4.
+    let sp_start = live_cu
+        .find("pro6000_sample_exact_fp32_parallel_kernel(")
+        .unwrap();
+    let sp_slice = &live_cu[sp_start..sp_start + 5600];
+    assert!(
+        sp_slice.contains("const float4* fl4 = reinterpret_cast<const float4*>(fl);"),
+        "sample_exact tp >= 0.9999f sum-exp loop should use float4 vectorized loads"
+    );
+    assert!(
+        sp_slice.contains("if (argmax_p_val != nullptr && argmax_p_idx != nullptr)"),
+        "sample_exact should reduce parallel stage1 argmax for all temperatures"
+    );
+
+    // 3. refresh_mtp_kv_locked uses mtp_refresh_graphs[5] (destroyed on engine destroy).
+    assert!(
+        live_cu.contains("cudaGraphExec_t mtp_refresh_graphs[5]"),
+        "missing mtp_refresh_graphs[5] field"
+    );
+    assert!(
+        live_cu.contains("cudaGraphExecDestroy(eng->mtp_refresh_graphs[d])"),
+        "mtp_refresh_graphs must be destroyed in pro6000_engine_destroy"
+    );
+    assert!(
+        live_cu.contains("h_mtp_ref_pinned"),
+        "missing pinned host staging struct for mtp_refresh_graphs"
+    );
+}
+
+#[test]
+fn tdd_phase3_universal_cpu_ram_boot_invariants() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::{
+        adaptive_token_cache_bytes, fast_hash_bytes_runtime,
+    };
+    use nemochunk_nano_pb6000::ncbin_loader::{TekkenTokenizer, adaptive_tokenize_workers};
+
+    // 1. Adaptive CPU/RAM sizing works for weak 2-4 core / 8 GiB hosts and big 128-core / 2 TiB hosts.
+    assert_eq!(adaptive_tokenize_workers(1024, 128), 1);
+    assert_eq!(adaptive_tokenize_workers(128 * 1024, 2), 1);
+    assert_eq!(adaptive_tokenize_workers(128 * 1024, 4), 2);
+    assert_eq!(adaptive_tokenize_workers(256 * 1024, 256), 32);
+
+    let gib = 1024u64 * 1024 * 1024;
+    assert_eq!(adaptive_token_cache_bytes(4 * gib), 64 * 1024 * 1024);
+    assert_eq!(adaptive_token_cache_bytes(32 * gib), 256 * 1024 * 1024);
+    assert_eq!(adaptive_token_cache_bytes(2048 * gib), 2 * 1024 * 1024 * 1024);
+
+    // 2. Runtime fast hash determinism & collision resistance on short and AVX2-sized buffers.
+    let buf_a = vec![b'A'; 512];
+    let mut buf_b = buf_a.clone();
+    buf_b[511] = b'B';
+    assert_eq!(fast_hash_bytes_runtime(&buf_a), fast_hash_bytes_runtime(&buf_a));
+    assert_ne!(fast_hash_bytes_runtime(&buf_a), fast_hash_bytes_runtime(&buf_b));
+    assert_ne!(fast_hash_bytes_runtime(b"hello"), fast_hash_bytes_runtime(b"hellp"));
+
+    // 3. Contiguous vocab arena + zero-alloc BPE + parallel vs single-thread exact parity.
+    use base64::Engine as _;
+    let mut vocab = Vec::new();
+    let mut rank = 0u32;
+    for b in 0u8..=255u8 {
+        vocab.push(json!({
+            "rank": rank,
+            "token_bytes": base64::engine::general_purpose::STANDARD.encode([b])
+        }));
+        rank += 1;
+    }
+    for s in [
+        "th", "the", "he", "in", "er", "an", "re", "on", "at", "en", "nd", "ti", "es", "or",
+        " The", " quick", " brown", " fox", " jumps", " over", " lazy", " dog", "12", "34", "56",
+        "\n\n", ". ",
+    ] {
+        vocab.push(json!({
+            "rank": rank,
+            "token_bytes": base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+        }));
+        rank += 1;
+    }
+    let tekken_json = json!({
+        "config": {
+            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "default_vocab_size": 2000,
+            "default_num_special_tokens": 1000
+        },
+        "vocab": vocab,
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>"},
+            {"rank": 1, "token_str": "<s>"},
+            {"rank": 2, "token_str": "</s>"}
+        ]
+    })
+    .to_string();
+    let tok = TekkenTokenizer::from_json_str(&tekken_json).unwrap();
+    let sample = "The quick brown fox jumps over the lazy dog 123456.\n\n".repeat(1600);
+    assert!(sample.len() > 64 * 1024);
+    let single = tok.encode_single(&sample);
+    let parallel = tok.encode(&sample);
+    assert_eq!(single, parallel, "parallel tokenization must match single-threaded exactly");
+    assert_eq!(tok.decode(&parallel), sample);
+
+    // 4. Static invariants across loader, FFI, server, and CUDA engine.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let loader_rs = std::fs::read_to_string(manifest.join("src/ncbin_loader.rs")).unwrap();
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let srv_rs = std::fs::read_to_string(manifest.join("src/server.rs")).unwrap();
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    assert!(loader_rs.contains("vocab_arena"));
+    assert!(loader_rs.contains("adaptive_tokenize_workers"));
+    assert!(loader_rs.contains("byte_ranks"));
+    assert!(!loader_rs.contains("let mut parts: Vec<Vec<u8>>"));
+
+    assert!(ffi_rs.contains("Arc<[u32]>"));
+    assert!(ffi_rs.contains("RwLock<TokenChunkCache>"));
+    assert!(ffi_rs.contains("precomputed_hashes"));
+    assert!(ffi_rs.contains("decode_mtp_step_buf"));
+    assert!(ffi_rs.contains("pin_current_thread_to_gpu_numa"));
+
+    assert!(srv_rs.contains("staged_prefix_tokens"));
+    assert!(srv_rs.contains("tokio::task::spawn_blocking"));
+    assert!(srv_rs.contains("live_scheduler_metrics"));
+
+    assert!(live_cu.contains("bool is_pinned = false;"));
+    assert!(live_cu.contains("max_pinned_gpu_snaps"));
+    assert!(live_cu.contains("TMPFS_MAGIC"));
+    assert!(live_cu.contains("MADV_HUGEPAGE"));
+    assert!(live_cu.contains("cudaHostRegister"));
+    assert!(live_cu.contains("O_DIRECT"));
+    assert!(live_cu.contains("PRO6000_BOOT_PROFILE:"));
+    assert!(live_cu.contains("pro6000_engine_pin_current_thread_to_gpu_numa"));
+}
+
+#[test]
+fn tdd_boot_ring_64thr_4buf_overlapped_malloc_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    assert!(
+        live_cu.contains("std::min(64,"),
+        "adaptive boot reader threads should scale up to 64 on high-core hosts"
+    );
+    assert!(
+        live_cu.contains("stage_slots = "),
+        "boot loader should adapt staging buffer count (2 vs 4) based on host RAM and cores"
+    );
+    assert!(
+        live_cu.contains("stage_ms="),
+        "boot profile should report staging buffer setup time separately"
+    );
+    assert!(
+        live_cu.contains("std::thread alloc_thread"),
+        "cudaMalloc should overlap concurrently with initial boot reads"
+    );
+    assert!(
+        live_cu.contains("if (ring.state[old_s] == SLOT_DMA) ring.state[old_s] = SLOT_EMPTY;"),
+        "boot ring reclaim must guard SLOT_DMA so SLOT_READY is never clobbered"
+    );
+}
+
+#[test]
+fn tdd_blackwell_batch_a_fp8x2_ldmatrix_redux_wideread_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. Hardware paired FP8 conversion replaces scalar clamps.
+    assert!(
+        live_cu.contains("__nv_cvt_float2_to_fp8x2("),
+        "pack_fp8x2_f32 must use hardware cvt.rn.satfinite.e4m3x2.f32"
+    );
+    assert!(
+        live_cu.contains("const uint16_t lo = pack_fp8x2_f32(v0, v1);")
+            && live_cu.contains("const uint16_t hi = pack_fp8x2_f32(v2, v3);"),
+        "pack_fp8x4_f32 must delegate to paired hardware FP8 conversion"
+    );
+    assert!(
+        live_cu.contains("pack_fp8x2_f32(p0 * i0, p1 * i1)"),
+        "dsa_mqa_flash_prefill_fp8 should pack p0/p1 via paired hardware FP8 conversion"
+    );
+
+    // 2. Native ldmatrix / ldmatrix.trans helpers wired into top 6 prefill TC kernels.
+    assert!(
+        live_cu.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"),
+        "missing ldmatrix.m8n8.x4 helper"
+    );
+    assert!(
+        live_cu.contains("ldmatrix.sync.aligned.m8n8.x2.shared.b16"),
+        "missing ldmatrix.m8n8.x2 helper"
+    );
+    assert!(
+        live_cu.contains("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16"),
+        "missing ldmatrix.m8n8.x2.trans helper"
+    );
+    assert!(
+        live_cu.matches("ldmatrix_m8n8_x4(").count() >= 10,
+        "expected ldmatrix_m8n8_x4 wired across wy_prep, wy_scan, dsa_idx, dsa_mqa, and moe_db64"
+    );
+    assert!(
+        live_cu.matches("ldmatrix_m8n8_x2_trans(").count() >= 3,
+        "expected ldmatrix_m8n8_x2_trans wired for s_v and s_k transposes in wy_prep"
+    );
+
+    // 3. Hardware redux.sync helper + parallel moe_group_gpu scan (no serial 512 loop).
+    assert!(
+        live_cu.contains("redux.sync.add.u32"),
+        "missing redux.sync.add.u32 helper"
+    );
+    let grp_start = live_cu.find("pro6000_moe_group_gpu_kernel(").unwrap();
+    let grp_slice = &live_cu[grp_start..grp_start + 2200];
+    assert!(
+        !grp_slice.contains("for (int e = 0; e < 512; ++e)"),
+        "moe_group_gpu_kernel must replace the serial 512-expert thread-0 loop with a parallel scan"
+    );
+    assert!(
+        grp_slice.contains("__ballot_sync(") && grp_slice.contains("__popc("),
+        "moe_group_gpu_kernel should use warp ballot + popc prefix scan"
+    );
+
+    // 4. wide_read_chunk_kernel vectorized with uint4 loads.
+    let wr_start = live_cu.find("pro6000_wide_read_chunk_kernel(").unwrap();
+    let wr_slice = &live_cu[wr_start..wr_start + 2600];
+    assert!(
+        wr_slice.contains("reinterpret_cast<const uint4*>")
+            && wr_slice.contains("__shared__ __align__(16) float s_buf[kDim];"),
+        "wide_read_chunk_kernel should vectorize stream reads with uint4 and 16B-align s_buf"
+    );
+}
+
+#[test]
+fn tdd_blackwell_batch_b_tma_mbarrier_and_cluster_multicast_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+    let sm_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_sm120a.cu"),
+    )
+    .unwrap();
+
+    // 1. Hardware TMA mbarrier fence + bulk 1D wired strictly for contiguous wy_scan DMA blocks.
+    assert!(
+        live_cu.contains("fence.proxy.async.shared::cta;"),
+        "mbar_fence_init must emit fence.proxy.async.shared::cta before TMA uses mbarrier"
+    );
+    assert!(
+        live_cu.matches("tma_load_bulk_1d(").count() >= 5,
+        "expected tma_load_bulk_1d driving W, Qg, Kdec_T, and P in wy_scan_bf16_v8"
+    );
+    assert!(
+        live_cu.matches("mbar_wait_parity(").count() >= 3,
+        "expected mbar_wait_parity waiting on TMA completions in wy_scan_bf16_v8"
+    );
+
+    // 2. Scattered sparse gathers keep parallel 128-thread cp.async (never serialized tid==0 TMA).
+    let mqa_s = live_cu.find("pro6000_dsa_mqa_flash_prefill_fp8_kernel(").unwrap();
+    let mqa_slice = &live_cu[mqa_s..mqa_s + 7500];
+    assert!(
+        mqa_slice.contains("cp_async_16b_l2_256b(&s_kv[stage][kk][lane * 16]")
+            && !mqa_slice.contains("tma_load_bulk_1d("),
+        "dsa_mqa sparse gather must use parallel cp_async_16b_l2_256b instead of serialized tid==0 TMA"
+    );
+    assert!(
+        mqa_slice.contains("uint8_t s_vt[256][32];") && mqa_slice.contains("__byte_perm("),
+        "dsa_mqa should transpose s_vt[256][32] via __byte_perm into conflict-free uint32_t stores"
+    );
+    let idx_s = live_cu.find("pro6000_dsa_indexer_score_tc_prefill_kernel(").unwrap();
+    let idx_slice = &live_cu[idx_s..idx_s + 3500];
+    assert!(
+        idx_slice.contains("cp_async_16b(&s_k_fp8[stage][k_sub][k_seg * 32]")
+            && !idx_slice.contains("tma_load_bulk_1d("),
+        "dsa_indexer sparse gather must use parallel cp_async_16b instead of serialized tid==0 TMA"
+    );
+
+    // 3. Replaced / unsupported dead code stays removed (no cluster multicast, no duplicate mbarrier helpers).
+    assert!(!live_cu.contains("multicast::cluster"));
+    assert!(!live_cu.contains("PRO6000_WY_MODE"));
+    assert!(!live_cu.contains("reset_slot_locked"));
+    assert!(!live_cu.contains("forward_prefill_chunk_locked"));
+    assert!(!sm_cu.contains("tma_cp_async_bulk_global_to_smem"));
+    assert!(!sm_cu.contains("mbarrier_init_cta"));
+}
+
+#[test]
+fn tdd_blackwell_batch_c_conditional_graphs_and_l2_256b_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // 1. Losing strided cuBLASLt MoE path removed cleanly (saves 6.1 GiB VRAM + beats strided on real text).
+    assert!(!live_cu.contains("PRO6000_CUBLASLT_MOE"));
+    assert!(!live_cu.contains("pro6000_swizzle_sf_batched_kernel"));
+    assert!(!live_cu.contains("pro6000_moe_gather_strided_nvfp4_kernel"));
+    assert!(live_cu.contains("cp.async.cg.shared.global.L2::256B"));
+
+    // 2. CUDA 13.2 Conditional Graph IF node for GPU-side dense/sparse DSA dispatch.
+    assert!(
+        live_cu.contains("cudaGraphConditionalHandleCreate")
+            && live_cu.contains("cudaGraphCondTypeIf")
+            && live_cu.contains("cudaGraphSetConditional"),
+        "missing CUDA conditional graph IF handle/node/device-setter"
+    );
+    assert!(
+        live_cu.contains("mtp_cond_round_graphs[5]")
+            && live_cu.contains("cudaGraphExecDestroy(eng->mtp_cond_round_graphs[d])"),
+        "mtp_cond_round_graphs must be declared and destroyed in pro6000_engine_destroy"
+    );
+    assert!(
+        live_cu.contains("PRO6000_COND_GRAPH"),
+        "missing PRO6000_COND_GRAPH selector for conditional graphs"
+    );
+}
+
+#[test]
+fn tdd_blackwell_batch_d_decode_software_pipelining_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    // Keep software pipelining only where silicon DEC_NODES proved a win (lmhead_exact_fp8 bn/c1)
+    // and keep tight-occupancy w4a16_reg_bn / moe_w2_reg6 / draft_lmhead register-lean.
+    let w4_s = live_cu.find("pro6000_gemm_w4a16_reg_bn_sm120a(").unwrap();
+    let w4_slice = &live_cu[w4_s..w4_s + 2600];
+    assert!(
+        !w4_slice.contains("raw_next"),
+        "gemm_w4a16_reg_bn must avoid extra live prefetch regs under 8-CTA/SM launch bounds"
+    );
+
+    let lc_s = live_cu.find("pro6000_lmhead_exact_fp8_fp32acc_c1_sm120a(").unwrap();
+    let lc_slice = &live_cu[lc_s..lc_s + 2800];
+    assert!(
+        lc_slice.contains("f_next") && lc_slice.contains("sc_next") && lc_slice.contains("__ldg("),
+        "lmhead_exact_fp8_c1 should keep f_next/sc_next + __ldg pipelining"
+    );
+    let lb_s = live_cu.find("pro6000_lmhead_exact_fp8_fp32acc_bn_sm120a(").unwrap();
+    let lb_slice = &live_cu[lb_s..lb_s + 3000];
+    assert!(
+        lb_slice.contains("f_next") && lb_slice.contains("sc_next") && lb_slice.contains("__ldg("),
+        "lmhead_exact_fp8_bn should keep f_next/sc_next + __ldg pipelining"
+    );
+}
+
+#[test]
+fn tdd_hybrid_prefill_snapshot_stride_hits_4k_and_scales_above_32k() {
+    use nemochunk_nano_pb6000::live_gpu_ffi::should_snapshot_prefix_boundary;
+
+    assert!(!should_snapshot_prefix_boundary(0));
+    assert!(!should_snapshot_prefix_boundary(2048));
+    assert!(should_snapshot_prefix_boundary(4096));
+    assert!(should_snapshot_prefix_boundary(8192));
+    assert!(should_snapshot_prefix_boundary(16_384));
+    assert!(should_snapshot_prefix_boundary(32_768));
+    assert!(!should_snapshot_prefix_boundary(36_864));
+    assert!(should_snapshot_prefix_boundary(49_152));
+    assert!(should_snapshot_prefix_boundary(65_536));
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ffi_rs = std::fs::read_to_string(manifest.join("src/live_gpu_ffi.rs")).unwrap();
+    let uses = ffi_rs.matches("should_snapshot_prefix_boundary(plen)").count();
+    assert!(
+        uses >= 2,
+        "should_snapshot_prefix_boundary must be wired into both live and warm-only admission (got {uses})"
     );
 }

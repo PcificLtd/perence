@@ -1,11 +1,12 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(feature = "cuda")]
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
@@ -13,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::PRO6000_SM_COUNT;
+use crate::green_ctx_scheduler::{
+    GreenCtxSchedulerBank, MixedDispatchMode, OverlapDecisionInputs, SmPartitionProfile,
+};
 use crate::long_context_watchdog::{LiveLoopGuard, LoopAction};
 
 use crate::model_config::{
@@ -245,6 +250,9 @@ pub struct Pro6000EngineStats {
     pub gpu_cached_snapshots: i32,
     pub host_cached_snapshots: i32,
     pub prefix_cache_mode: i32,
+    pub mtp_accept_hist: [u32; 4],
+    pub mtp_avg_draft_conf: f64,
+    pub mtp_accept_hist6: [u32; 6],
 }
 
 #[cfg(feature = "cuda")]
@@ -260,13 +268,22 @@ unsafe extern "C" {
     fn pro6000_engine_release_slot(handle: *mut std::ffi::c_void, slot_idx: i32) -> i32;
     fn pro6000_engine_set_prefix_cache_mode(handle: *mut std::ffi::c_void, mode: i32) -> i32;
     fn pro6000_engine_clear_prefix_cache(handle: *mut std::ffi::c_void) -> i32;
-    fn pro6000_engine_snapshot_prefix(
+    fn pro6000_engine_pin_current_thread_to_gpu_numa(handle: *mut std::ffi::c_void) -> i32;
+    fn pro6000_engine_green_ctx_ready(handle: *mut std::ffi::c_void) -> i32;
+    fn pro6000_engine_set_green_profile(
+        handle: *mut std::ffi::c_void,
+        profile: i32,
+        out_pf_sms: *mut i32,
+        out_dec_sms: *mut i32,
+    ) -> i32;
+    fn pro6000_engine_snapshot_prefix_on(
         handle: *mut std::ffi::c_void,
         slot_idx: i32,
         prefix_hash: u64,
         vision_digest: u64,
         prefix_tokens: *const u32,
         prefix_len: i32,
+        caller_is_decode: i32,
     ) -> i32;
     fn pro6000_engine_restore_prefix(
         handle: *mut std::ffi::c_void,
@@ -275,6 +292,16 @@ unsafe extern "C" {
         vision_digest: u64,
         prefix_tokens: *const u32,
         prefix_len: i32,
+    ) -> i32;
+    fn pro6000_engine_restore_longest_prefix(
+        handle: *mut std::ffi::c_void,
+        slot_idx: i32,
+        prefix_hashes: *const u64,
+        prefix_lens: *const i32,
+        vision_digests: *const u64,
+        num_candidates: i32,
+        full_tokens: *const u32,
+        full_tokens_len: i32,
     ) -> i32;
     fn pro6000_engine_prefill_chunk(
         handle: *mut std::ffi::c_void,
@@ -518,6 +545,144 @@ impl LiveGpuEngine {
         }
     }
 
+    pub fn restore_longest_prefix(
+        &self,
+        slot: usize,
+        rolling: &[(usize, u64, u64)],
+        prompt_tokens: &[u32],
+    ) -> usize {
+        #[cfg(feature = "cuda")]
+        {
+            let prompt_len = prompt_tokens.len();
+            let mut hashes = Vec::with_capacity(rolling.len());
+            let mut lens = Vec::with_capacity(rolling.len());
+            let mut vds = Vec::with_capacity(rolling.len());
+            for &(probe_len, h, vd) in rolling.iter().rev() {
+                if probe_len < prompt_len && probe_len > 0 {
+                    hashes.push(h);
+                    lens.push(probe_len as i32);
+                    vds.push(vd);
+                }
+            }
+            if hashes.is_empty() {
+                return 0;
+            }
+            let n = unsafe {
+                pro6000_engine_restore_longest_prefix(
+                    self.handle,
+                    slot as i32,
+                    hashes.as_ptr(),
+                    lens.as_ptr(),
+                    vds.as_ptr(),
+                    hashes.len() as i32,
+                    prompt_tokens.as_ptr(),
+                    prompt_len as i32,
+                )
+            };
+            n.max(0) as usize
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (slot, rolling, prompt_tokens);
+            0
+        }
+    }
+
+    pub fn green_ctx_ready(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            unsafe { pro6000_engine_green_ctx_ready(self.handle) != 0 }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    pub fn set_green_profile(&self, profile: i32) -> (i32, i32, i32) {
+        #[cfg(feature = "cuda")]
+        {
+            let mut pf_sms: i32 = PRO6000_SM_COUNT as i32;
+            let mut dec_sms: i32 = 0;
+            let active = unsafe {
+                pro6000_engine_set_green_profile(
+                    self.handle,
+                    profile,
+                    &mut pf_sms,
+                    &mut dec_sms,
+                )
+            };
+            (active, pf_sms, dec_sms)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = profile;
+            (0, PRO6000_SM_COUNT as i32, 0)
+        }
+    }
+
+    pub fn pin_current_thread_to_gpu_numa(&self) -> Option<i32> {
+        #[cfg(feature = "cuda")]
+        {
+            let node = unsafe { pro6000_engine_pin_current_thread_to_gpu_numa(self.handle) };
+            (node >= 0).then_some(node)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            None
+        }
+    }
+
+    pub fn snapshot_prefix_with_mode(
+        &self,
+        slot: usize,
+        prefix_hash: u64,
+        vision_digest: u64,
+        tokens: &[u32],
+        caller_mode: i32,
+    ) -> Result<usize> {
+        #[cfg(feature = "cuda")]
+        {
+            let n = unsafe {
+                pro6000_engine_snapshot_prefix_on(
+                    self.handle,
+                    slot as i32,
+                    prefix_hash,
+                    vision_digest,
+                    tokens.as_ptr(),
+                    tokens.len() as i32,
+                    caller_mode,
+                )
+            };
+            if n < 0 {
+                bail!("pro6000_engine_snapshot_prefix_on failed");
+            }
+            Ok(n as usize)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (slot, prefix_hash, vision_digest, tokens, caller_mode);
+            bail!("cuda disabled")
+        }
+    }
+
+    pub fn snapshot_prefix_on(
+        &self,
+        slot: usize,
+        prefix_hash: u64,
+        vision_digest: u64,
+        tokens: &[u32],
+        caller_is_decode: bool,
+    ) -> Result<usize> {
+        self.snapshot_prefix_with_mode(
+            slot,
+            prefix_hash,
+            vision_digest,
+            tokens,
+            i32::from(caller_is_decode),
+        )
+    }
+
     pub fn snapshot_prefix(
         &self,
         slot: usize,
@@ -525,28 +690,7 @@ impl LiveGpuEngine {
         vision_digest: u64,
         tokens: &[u32],
     ) -> Result<usize> {
-        #[cfg(feature = "cuda")]
-        {
-            let n = unsafe {
-                pro6000_engine_snapshot_prefix(
-                    self.handle,
-                    slot as i32,
-                    prefix_hash,
-                    vision_digest,
-                    tokens.as_ptr(),
-                    tokens.len() as i32,
-                )
-            };
-            if n < 0 {
-                bail!("pro6000_engine_snapshot_prefix failed");
-            }
-            Ok(n as usize)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (slot, prefix_hash, vision_digest, tokens);
-            bail!("cuda disabled")
-        }
+        self.snapshot_prefix_on(slot, prefix_hash, vision_digest, tokens, false)
     }
 
     pub fn prefill_and_sample(
@@ -746,27 +890,27 @@ impl LiveGpuEngine {
         }
     }
 
-    pub fn decode_mtp_step(
+    pub fn decode_mtp_step_buf(
         &self,
         slot: usize,
         last_token: u32,
         depth: usize,
         gen_step: u64,
         sampling: LiveSamplingParams,
-    ) -> Result<Vec<u32>> {
+    ) -> Result<([u32; 6], usize)> {
         if slot >= self.max_slots {
             bail!("decode_mtp_step slot {slot} out of range");
         }
         #[cfg(feature = "cuda")]
         {
-            let mut out = [EOS_TOKEN_ID; 4];
+            let mut out = [EOS_TOKEN_ID; 6];
             let mut emitted: i32 = 0;
             let rc = unsafe {
                 pro6000_engine_decode_mtp_step(
                     self.handle,
                     slot as i32,
                     last_token,
-                    depth.clamp(0, 3) as i32,
+                    depth.clamp(0, 5) as i32,
                     gen_step,
                     sampling.temperature,
                     sampling.top_p,
@@ -779,14 +923,26 @@ impl LiveGpuEngine {
             if rc != 0 {
                 bail!("pro6000_engine_decode_mtp_step failed with rc={rc}");
             }
-            let n = (emitted as usize).clamp(1, 4);
-            Ok(out[..n].to_vec())
+            let n = (emitted as usize).clamp(1, 6);
+            Ok((out, n))
         }
         #[cfg(not(feature = "cuda"))]
         {
             let _ = (slot, last_token, depth, gen_step, sampling);
             bail!("cuda disabled")
         }
+    }
+
+    pub fn decode_mtp_step(
+        &self,
+        slot: usize,
+        last_token: u32,
+        depth: usize,
+        gen_step: u64,
+        sampling: LiveSamplingParams,
+    ) -> Result<Vec<u32>> {
+        let (out, n) = self.decode_mtp_step_buf(slot, last_token, depth, gen_step, sampling)?;
+        Ok(out[..n].to_vec())
     }
 
     pub fn decode_batch_step(
@@ -1028,12 +1184,15 @@ pub enum LiveJobEvent {
     Error(String),
 }
 
+pub type PrecomputedPrefixHashes = (Vec<(usize, u64, u64)>, u64, u64);
+
 pub struct LiveJobRequest {
     pub prompt_tokens: Vec<u32>,
     pub img_positions: Vec<usize>,
     pub img_embeds_bf16: Vec<u16>,
     pub tenant_id: String,
     pub allow_cache: bool,
+    pub precomputed_hashes: Option<PrecomputedPrefixHashes>,
     pub sampling: LiveSamplingParams,
     pub max_tokens: usize,
     pub enable_mtp: bool,
@@ -1041,9 +1200,51 @@ pub struct LiveJobRequest {
     pub tx: tokio_mpsc::UnboundedSender<LiveJobEvent>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WarmPrefixAck {
+    pub status: &'static str,
+    pub prefix_tokens: usize,
+    pub aligned_tokens: usize,
+    pub cached_tokens: usize,
+    pub cache_hit: bool,
+    pub elapsed_ms: f64,
+}
+
 pub struct LiveWarmRequest {
     pub prompt_tokens: Vec<u32>,
     pub tenant_id: String,
+    pub precomputed_hashes: Option<PrecomputedPrefixHashes>,
+    pub ack_tx: Option<tokio::sync::oneshot::Sender<WarmPrefixAck>>,
+}
+
+#[derive(Default)]
+struct LiveSchedulerCounters {
+    active_slots: AtomicUsize,
+    waiting_interactive: AtomicUsize,
+    waiting_warm: AtomicUsize,
+    in_progress_prefill: AtomicUsize,
+    total_admitted: AtomicU64,
+    total_completed: AtomicU64,
+    total_cancelled: AtomicU64,
+    total_warm_hits: AtomicU64,
+    total_warm_misses: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct LiveSchedulerSnapshot {
+    pub active_slots: usize,
+    pub waiting_interactive: usize,
+    pub waiting_warm: usize,
+    pub in_progress_prefill: usize,
+    pub total_admitted: u64,
+    pub total_completed: u64,
+    pub total_cancelled: u64,
+    pub total_warm_hits: u64,
+    pub total_warm_misses: u64,
+    pub token_cache_entries: usize,
+    pub token_cache_bytes: usize,
+    pub token_cache_max_bytes: usize,
+    pub tokenize_workers_max: usize,
 }
 
 enum WorkerCommand {
@@ -1088,30 +1289,84 @@ impl ActiveDecodeSlot {
 pub struct LiveBatchWorker {
     cmd_tx: std_mpsc::Sender<WorkerCommand>,
     engine: Arc<LiveGpuEngine>,
+    counters: Arc<LiveSchedulerCounters>,
 }
 
 impl LiveBatchWorker {
     pub fn spawn(engine: Arc<LiveGpuEngine>) -> Self {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<WorkerCommand>();
         let eng_bg = Arc::clone(&engine);
+        let counters = Arc::new(LiveSchedulerCounters::default());
+        let counters_bg = Arc::clone(&counters);
         std::thread::Builder::new()
             .name("pro6000-gpu-worker".to_string())
-            .spawn(move || run_gpu_worker_loop(eng_bg, cmd_rx))
+            .spawn(move || run_gpu_worker_loop(eng_bg, cmd_rx, counters_bg))
             .expect("spawn pro6000 GPU worker thread");
-        Self { cmd_tx, engine }
+        Self {
+            cmd_tx,
+            engine,
+            counters,
+        }
     }
 
     pub fn submit(&self, req: LiveJobRequest) -> Result<()> {
+        self.counters
+            .waiting_interactive
+            .fetch_add(1, Ordering::Relaxed);
         self.cmd_tx
             .send(WorkerCommand::Generate(req))
-            .map_err(|_| anyhow::anyhow!("GPU worker channel closed"))
+            .map_err(|_| {
+                self.counters
+                    .waiting_interactive
+                    .fetch_sub(1, Ordering::Relaxed);
+                anyhow::anyhow!("GPU worker channel closed")
+            })
     }
 
-    pub fn warm_prefix(&self, tenant_id: String, prompt_tokens: Vec<u32>) {
+    pub fn warm_prefix_with_ack(
+        &self,
+        tenant_id: String,
+        prompt_tokens: Vec<u32>,
+    ) -> tokio::sync::oneshot::Receiver<WarmPrefixAck> {
+        self.warm_prefix_with_hashes(tenant_id, prompt_tokens, None)
+    }
+
+    pub fn warm_prefix_with_hashes(
+        &self,
+        tenant_id: String,
+        prompt_tokens: Vec<u32>,
+        precomputed_hashes: Option<PrecomputedPrefixHashes>,
+    ) -> tokio::sync::oneshot::Receiver<WarmPrefixAck> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let _ = self.cmd_tx.send(WorkerCommand::WarmPrefix(LiveWarmRequest {
             prompt_tokens,
             tenant_id,
+            precomputed_hashes,
+            ack_tx: Some(ack_tx),
         }));
+        ack_rx
+    }
+
+    pub fn scheduler_snapshot(&self) -> LiveSchedulerSnapshot {
+        let (tc_entries, tc_bytes, tc_max) = token_chunk_cache_stats();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        LiveSchedulerSnapshot {
+            active_slots: self.counters.active_slots.load(Ordering::Relaxed),
+            waiting_interactive: self.counters.waiting_interactive.load(Ordering::Relaxed),
+            waiting_warm: self.counters.waiting_warm.load(Ordering::Relaxed),
+            in_progress_prefill: self.counters.in_progress_prefill.load(Ordering::Relaxed),
+            total_admitted: self.counters.total_admitted.load(Ordering::Relaxed),
+            total_completed: self.counters.total_completed.load(Ordering::Relaxed),
+            total_cancelled: self.counters.total_cancelled.load(Ordering::Relaxed),
+            total_warm_hits: self.counters.total_warm_hits.load(Ordering::Relaxed),
+            total_warm_misses: self.counters.total_warm_misses.load(Ordering::Relaxed),
+            token_cache_entries: tc_entries,
+            token_cache_bytes: tc_bytes,
+            token_cache_max_bytes: tc_max,
+            tokenize_workers_max: crate::ncbin_loader::adaptive_tokenize_workers(usize::MAX, cores),
+        }
     }
 
     pub fn clear_prefix_cache(&self) {
@@ -1123,11 +1378,25 @@ impl LiveBatchWorker {
     }
 }
 
+const PREFILL_INTERLEAVE_CHUNK_SOLO: usize = 4096;
+const PREFILL_INTERLEAVE_CHUNK_2K: usize = 2048;
 const PREFILL_INTERLEAVE_CHUNK: usize = 1024;
 const PREFILL_INTERLEAVE_CHUNK_LIGHT: usize = 512;
 const PREFILL_INTERLEAVE_CHUNK_MED: usize = 256;
 const PREFILL_INTERLEAVE_CHUNK_ACTIVE: usize = 128;
-const PREFILL_SNAPSHOT_STRIDE_TOKENS: usize = 16_384;
+const PREFILL_SNAPSHOT_STRIDE_SHORT: usize = 4_096;
+const PREFILL_SNAPSHOT_SHORT_LIMIT: usize = 32_768;
+const PREFILL_SNAPSHOT_STRIDE_LONG: usize = 16_384;
+
+pub const fn should_snapshot_prefix_boundary(plen: usize) -> bool {
+    if plen == 0 {
+        false
+    } else if plen <= PREFILL_SNAPSHOT_SHORT_LIMIT {
+        plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_SHORT)
+    } else {
+        plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_LONG)
+    }
+}
 const STEP_SEED_MULT: u64 = 0x9e37_79b9_7f4a_7c15;
 
 pub const fn adaptive_prefill_chunk_cap(
@@ -1135,7 +1404,13 @@ pub const fn adaptive_prefill_chunk_cap(
     remaining_prefill_tokens: usize,
 ) -> usize {
     if active_decode_slots == 0 {
-        PREFILL_INTERLEAVE_CHUNK
+        if remaining_prefill_tokens >= PREFILL_INTERLEAVE_CHUNK_SOLO {
+            PREFILL_INTERLEAVE_CHUNK_SOLO
+        } else if remaining_prefill_tokens >= PREFILL_INTERLEAVE_CHUNK_2K {
+            PREFILL_INTERLEAVE_CHUNK_2K
+        } else {
+            PREFILL_INTERLEAVE_CHUNK
+        }
     } else if active_decode_slots <= 2 {
         if remaining_prefill_tokens >= 2048 {
             PREFILL_INTERLEAVE_CHUNK_LIGHT
@@ -1149,9 +1424,31 @@ pub const fn adaptive_prefill_chunk_cap(
     }
 }
 
+pub const fn adaptive_prefill_chunk_cap_at_pos(
+    active_decode_slots: usize,
+    remaining_prefill_tokens: usize,
+    max_pos: usize,
+) -> usize {
+    let base = adaptive_prefill_chunk_cap(active_decode_slots, remaining_prefill_tokens);
+    if active_decode_slots != 0 {
+        return base;
+    }
+    let pos_cap = if max_pos + 4096 <= 190_000 {
+        PREFILL_INTERLEAVE_CHUNK_SOLO
+    } else if max_pos + 2048 <= 380_000 {
+        PREFILL_INTERLEAVE_CHUNK_2K
+    } else if max_pos + 1024 <= 760_000 {
+        PREFILL_INTERLEAVE_CHUNK
+    } else {
+        PREFILL_INTERLEAVE_CHUNK_LIGHT
+    };
+    if base < pos_cap { base } else { pos_cap }
+}
+
 pub const fn adaptive_prefill_tick_budget(active_decode_slots: usize, chunk_cap: usize) -> usize {
     if active_decode_slots == 0 {
-        chunk_cap * 8
+        let scaled = chunk_cap * 8;
+        if scaled > 8192 { 8192 } else { scaled }
     } else {
         chunk_cap
     }
@@ -1164,7 +1461,8 @@ pub const fn adaptive_prefill_tick_budget_at_pos(
 ) -> usize {
     if active_decode_slots == 0 {
         if max_pos < 65_536 {
-            chunk_cap * 8
+            let scaled = chunk_cap * 8;
+            if scaled > 8192 { 8192 } else { scaled }
         } else if max_pos < 262_144 {
             chunk_cap * 2
         } else {
@@ -1172,6 +1470,15 @@ pub const fn adaptive_prefill_tick_budget_at_pos(
         }
     } else {
         chunk_cap
+    }
+}
+
+const fn green_profile_to_ffi(profile: SmPartitionProfile) -> i32 {
+    match profile {
+        SmPartitionProfile::LightMixed => 1,
+        SmPartitionProfile::HeavyMixed => 2,
+        SmPartitionProfile::MegaPrefillMixed => 3,
+        _ => 0,
     }
 }
 
@@ -1187,15 +1494,57 @@ struct InProgressPrefill {
     cached_tokens: usize,
     restore_ms: f64,
     age_ticks: usize,
+    is_warm_only: bool,
+    orig_prefix_tokens: usize,
+    warm_started: Option<Instant>,
+    warm_ack: Option<tokio::sync::oneshot::Sender<WarmPrefixAck>>,
 }
 
-fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<WorkerCommand>) {
+fn push_warm_dedup(pending_warm: &mut VecDeque<LiveWarmRequest>, incoming: LiveWarmRequest) {
+    let mut kept = VecDeque::with_capacity(pending_warm.len() + 1);
+    while let Some(old) = pending_warm.pop_front() {
+        if old.tenant_id == incoming.tenant_id {
+            if let Some(tx) = old.ack_tx {
+                let _ = tx.send(WarmPrefixAck {
+                    status: "superseded",
+                    prefix_tokens: old.prompt_tokens.len(),
+                    aligned_tokens: (old.prompt_tokens.len() / 64) * 64,
+                    cached_tokens: 0,
+                    cache_hit: false,
+                    elapsed_ms: 0.0,
+                });
+            }
+        } else {
+            kept.push_back(old);
+        }
+    }
+    kept.push_back(incoming);
+    *pending_warm = kept;
+}
+
+fn run_gpu_worker_loop(
+    engine: Arc<LiveGpuEngine>,
+    cmd_rx: std_mpsc::Receiver<WorkerCommand>,
+    counters: Arc<LiveSchedulerCounters>,
+) {
+    let _ = engine.pin_current_thread_to_gpu_numa();
     let mut pending_gen: VecDeque<LiveJobRequest> = VecDeque::new();
     let mut pending_warm: VecDeque<LiveWarmRequest> = VecDeque::new();
     let mut in_progress: Vec<InProgressPrefill> = Vec::new();
     let mut active: Vec<ActiveDecodeSlot> = Vec::new();
+    let mut green_ctx = GreenCtxSchedulerBank::preallocate_for_sm_count(PRO6000_SM_COUNT);
 
     loop {
+        counters.active_slots.store(active.len(), Ordering::Relaxed);
+        counters
+            .in_progress_prefill
+            .store(in_progress.len(), Ordering::Relaxed);
+        counters
+            .waiting_interactive
+            .store(pending_gen.len(), Ordering::Relaxed);
+        counters
+            .waiting_warm
+            .store(pending_warm.len(), Ordering::Relaxed);
         if active.is_empty()
             && in_progress.is_empty()
             && pending_gen.is_empty()
@@ -1203,7 +1552,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
         {
             match cmd_rx.recv() {
                 Ok(WorkerCommand::Generate(req)) => pending_gen.push_back(req),
-                Ok(WorkerCommand::WarmPrefix(w)) => pending_warm.push_back(w),
+                Ok(WorkerCommand::WarmPrefix(w)) => push_warm_dedup(&mut pending_warm, w),
                 Ok(WorkerCommand::ClearCache) => engine.clear_prefix_cache(),
                 Err(_) => break,
             }
@@ -1211,13 +1560,19 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 WorkerCommand::Generate(req) => pending_gen.push_back(req),
-                WorkerCommand::WarmPrefix(w) => pending_warm.push_back(w),
+                WorkerCommand::WarmPrefix(w) => push_warm_dedup(&mut pending_warm, w),
                 WorkerCommand::ClearCache => engine.clear_prefix_cache(),
             }
         }
 
         active.retain(|a| !a.cancel.load(Ordering::Relaxed) && !a.tx.is_closed());
-        in_progress.retain(|p| !p.req.cancel.load(Ordering::Relaxed) && !p.req.tx.is_closed());
+        in_progress.retain(|p| {
+            if p.is_warm_only {
+                p.warm_ack.as_ref().is_none_or(|tx| !tx.is_closed())
+            } else {
+                !p.req.cancel.load(Ordering::Relaxed) && !p.req.tx.is_closed()
+            }
+        });
 
         let admit_cap = 64usize;
         let mut admitted = 0usize;
@@ -1243,8 +1598,9 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             let Some(guard) = engine.acquire_slot_guard() else {
                 break;
             };
-            let req = pending_gen.pop_front().expect("non-empty pending_gen");
+            let mut req = pending_gen.pop_front().expect("non-empty pending_gen");
             admitted += 1;
+            counters.total_admitted.fetch_add(1, Ordering::Relaxed);
             let slot = guard.slot();
             let prompt_len = req.prompt_tokens.len();
             let aligned_prefix_len = (prompt_len.saturating_sub(1) / 64) * 64;
@@ -1254,35 +1610,25 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             let mut snapshot_stops: Vec<(usize, u64, u64)> = Vec::new();
             let cache_enabled = req.allow_cache && engine.prefix_cache_mode() != PrefixCacheMode::Off;
             let (final_hash, final_vision_digest) = if cache_enabled {
-                let (rolling, end_h, end_vd) = rolling_tenant_prefix_hashes_64_vision_with_end(
-                    &req.tenant_id,
-                    &req.prompt_tokens,
-                    &req.img_positions,
-                    &req.img_embeds_bf16,
-                );
+                let (rolling, end_h, end_vd) = req.precomputed_hashes.take().unwrap_or_else(|| {
+                    rolling_tenant_prefix_hashes_64_vision_with_end(
+                        &req.tenant_id,
+                        &req.prompt_tokens,
+                        &req.img_positions,
+                        &req.img_embeds_bf16,
+                    )
+                });
                 if aligned_prefix_len >= 64 {
-                    for &(probe_len, h, vd) in rolling.iter().rev() {
-                        if probe_len >= prompt_len {
-                            continue;
-                        }
-                        let restored = engine.restore_prefix(
-                            slot,
-                            h,
-                            vd,
-                            &req.prompt_tokens[..probe_len],
-                        );
-                        if restored > 0 && restored < prompt_len {
-                            cached_tokens = restored;
-                            break;
-                        }
+                    let restored =
+                        engine.restore_longest_prefix(slot, &rolling, &req.prompt_tokens);
+                    if restored > 0 && restored < prompt_len {
+                        cached_tokens = restored;
                     }
                     for &(plen, h, vd) in &rolling {
                         if plen <= cached_tokens || plen >= prompt_len {
                             continue;
                         }
-                        if plen == aligned_prefix_len
-                            || plen.is_multiple_of(PREFILL_SNAPSHOT_STRIDE_TOKENS)
-                        {
+                        if plen == aligned_prefix_len || should_snapshot_prefix_boundary(plen) {
                             snapshot_stops.push((plen, h, vd));
                         }
                     }
@@ -1305,7 +1651,150 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 cached_tokens,
                 restore_ms,
                 age_ticks: 0,
+                is_warm_only: false,
+                orig_prefix_tokens: 0,
+                warm_started: None,
+                warm_ack: None,
             });
+        }
+
+        // Admit background WebSocket prefix-warm jobs into the chunked prefill pipeline so they
+        // yield to live requests and overlap via Green Context instead of blocking the GPU.
+        if pending_gen.is_empty() && !pending_warm.is_empty() && in_progress.len() < 64 {
+            let warm_tenant_busy = pending_warm
+                .front()
+                .is_some_and(|w| in_progress.iter().any(|p| p.is_warm_only && p.req.tenant_id == w.tenant_id));
+            if !warm_tenant_busy {
+                let warm = pending_warm.pop_front().expect("non-empty pending_warm");
+                let orig_len = warm.prompt_tokens.len();
+                let aligned = (orig_len / 64) * 64;
+                if engine.prefix_cache_mode() == PrefixCacheMode::Off {
+                    if let Some(tx) = warm.ack_tx {
+                        let _ = tx.send(WarmPrefixAck {
+                            status: "skipped_disabled",
+                            prefix_tokens: orig_len,
+                            aligned_tokens: aligned,
+                            cached_tokens: 0,
+                            cache_hit: false,
+                            elapsed_ms: 0.0,
+                        });
+                    }
+                } else if aligned < 64 {
+                    if let Some(tx) = warm.ack_tx {
+                        let _ = tx.send(WarmPrefixAck {
+                            status: "skipped_too_short",
+                            prefix_tokens: orig_len,
+                            aligned_tokens: 0,
+                            cached_tokens: 0,
+                            cache_hit: false,
+                            elapsed_ms: 0.0,
+                        });
+                    }
+                } else {
+                    let has_room = if active.is_empty() && in_progress.is_empty() {
+                        true
+                    } else {
+                        let stats = engine.stats();
+                        if stats.total_kv_pages > 0 {
+                            let needed_pages = (aligned / 64) + 2;
+                            let decode_reserve = (active.len() + in_progress.len()) * 4 + 16;
+                            let usable_pages = (stats
+                                .free_kv_pages
+                                .saturating_add(stats.reclaimable_kv_pages))
+                            .max(0) as usize;
+                            usable_pages >= needed_pages + decode_reserve
+                        } else {
+                            true
+                        }
+                    };
+                    if !has_room {
+                        pending_warm.push_front(warm);
+                    } else if let Some(guard) = engine.acquire_slot_guard() {
+                        let t_warm = Instant::now();
+                        let slot = guard.slot();
+                        let toks = warm.prompt_tokens[..aligned].to_vec();
+                        let (rolling, end_h, end_vd) = warm
+                            .precomputed_hashes
+                            .filter(|(r, _, _)| r.last().is_some_and(|&(l, _, _)| l == aligned))
+                            .unwrap_or_else(|| {
+                                rolling_tenant_prefix_hashes_64_vision_with_end(
+                                    &warm.tenant_id,
+                                    &toks,
+                                    &[],
+                                    &[],
+                                )
+                            });
+                        let exact = engine.restore_prefix(slot, end_h, end_vd, &toks);
+                        let restored = if exact >= aligned {
+                            exact
+                        } else {
+                            engine.restore_longest_prefix(slot, &rolling, &toks)
+                        };
+                        if restored >= aligned {
+                            counters.total_warm_hits.fetch_add(1, Ordering::Relaxed);
+                            if let Some(tx) = warm.ack_tx {
+                                let _ = tx.send(WarmPrefixAck {
+                                    status: "hit",
+                                    prefix_tokens: orig_len,
+                                    aligned_tokens: aligned,
+                                    cached_tokens: restored,
+                                    cache_hit: true,
+                                    elapsed_ms: t_warm.elapsed().as_secs_f64() * 1000.0,
+                                });
+                            }
+                            drop(guard);
+                        } else {
+                            counters.total_warm_misses.fetch_add(1, Ordering::Relaxed);
+                            let mut snapshot_stops: Vec<(usize, u64, u64)> = Vec::new();
+                            for &(plen, h, vd) in &rolling {
+                                if plen <= restored || plen >= aligned {
+                                    continue;
+                                }
+                                if should_snapshot_prefix_boundary(plen) {
+                                    snapshot_stops.push((plen, h, vd));
+                                }
+                            }
+                            let (dummy_tx, _) = tokio_mpsc::unbounded_channel();
+                            in_progress.push(InProgressPrefill {
+                                guard,
+                                req: LiveJobRequest {
+                                    prompt_tokens: toks,
+                                    img_positions: Vec::new(),
+                                    img_embeds_bf16: Vec::new(),
+                                    tenant_id: warm.tenant_id,
+                                    allow_cache: true,
+                                    precomputed_hashes: None,
+                                    sampling: LiveSamplingParams {
+                                        temperature: 0.0,
+                                        top_p: 1.0,
+                                        min_p: 0.005,
+                                        seed: 42,
+                                    },
+                                    max_tokens: 0,
+                                    enable_mtp: false,
+                                    cancel: Arc::new(AtomicBool::new(false)),
+                                    tx: dummy_tx,
+                                },
+                                next_pos: restored,
+                                aligned_prefix_len: aligned,
+                                snapshot_stops,
+                                next_snap_idx: 0,
+                                final_hash: end_h,
+                                final_vision_digest: end_vd,
+                                cached_tokens: restored,
+                                restore_ms: t_warm.elapsed().as_secs_f64() * 1000.0,
+                                age_ticks: 0,
+                                is_warm_only: true,
+                                orig_prefix_tokens: orig_len,
+                                warm_started: Some(t_warm),
+                                warm_ack: warm.ack_tx,
+                            });
+                        }
+                    } else {
+                        pending_warm.push_front(warm);
+                    }
+                }
+            }
         }
 
         let max_rem_prefill = in_progress
@@ -1314,28 +1803,41 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
             .max()
             .unwrap_or(0);
         let max_cur_pos = in_progress.iter().map(|pf| pf.next_pos).max().unwrap_or(0);
-        let chunk_cap = adaptive_prefill_chunk_cap(active.len(), max_rem_prefill);
+        let chunk_cap =
+            adaptive_prefill_chunk_cap_at_pos(active.len(), max_rem_prefill, max_cur_pos);
         let tick_budget = adaptive_prefill_tick_budget_at_pos(active.len(), chunk_cap, max_cur_pos);
         for pf in &mut in_progress {
             pf.age_ticks = pf.age_ticks.saturating_add(1);
         }
         let mut prefill_toks_this_tick = 0usize;
+        let mut overlap_decoded_this_tick = false;
+        if in_progress.is_empty() || active.is_empty() {
+            let _ = engine.set_green_profile(0);
+        }
         while prefill_toks_this_tick < tick_budget && !in_progress.is_empty() {
             let best_idx = in_progress
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, pf)| {
                     let rem = pf.req.prompt_tokens.len().saturating_sub(pf.next_pos);
-                    rem.saturating_sub(pf.age_ticks.saturating_mul(256))
+                    (
+                        usize::from(pf.is_warm_only),
+                        rem.saturating_sub(pf.age_ticks.saturating_mul(256)),
+                    )
                 })
                 .map(|(idx, _)| idx)
                 .unwrap_or(0);
             let mut pf = in_progress.swap_remove(best_idx);
-            if pf.req.cancel.load(Ordering::Relaxed) || pf.req.tx.is_closed() {
+            if pf.is_warm_only {
+                if pf.warm_ack.as_ref().is_some_and(|tx| tx.is_closed()) {
+                    continue;
+                }
+            } else if pf.req.cancel.load(Ordering::Relaxed) || pf.req.tx.is_closed() {
                 continue;
             }
             let slot = pf.guard.slot();
             let prompt_len = pf.req.prompt_tokens.len();
+            let rem_prefill = prompt_len.saturating_sub(pf.next_pos);
             let rem_budget = tick_budget
                 .saturating_sub(prefill_toks_this_tick)
                 .clamp(1, chunk_cap);
@@ -1349,6 +1851,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 (pf.next_pos + rem_budget).min(prompt_len)
             };
             let is_final = target_end == prompt_len;
+            let sample_last = is_final && !pf.is_warm_only;
             let vision_batch = if pf.req.img_positions.is_empty() {
                 None
             } else {
@@ -1358,113 +1861,230 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 })
             };
 
-            match engine.prefill_chunk(
-                slot,
-                &pf.req.prompt_tokens,
-                pf.next_pos..target_end,
-                vision_batch,
-                is_final,
-                pf.req.sampling,
-            ) {
+            let dispatch_mode = green_ctx.decide(OverlapDecisionInputs {
+                active_decode_slots: active.len(),
+                prefill_tokens: rem_prefill,
+                has_vision_vit: !pf.req.img_positions.is_empty(),
+                is_bw_bound_prefill_moe: false,
+                kernel_has_spinlock: false,
+            });
+            let use_green_overlap = engine.green_ctx_ready()
+                && active.len() == 1
+                && rem_prefill >= PREFILL_INTERLEAVE_CHUNK
+                && matches!(dispatch_mode, MixedDispatchMode::GreenContextOverlap(_));
+
+            let pf_result = if use_green_overlap {
+                let MixedDispatchMode::GreenContextOverlap(profile) = dispatch_mode else {
+                    unreachable!()
+                };
+                let _ = engine.set_green_profile(green_profile_to_ffi(profile));
+                let pf_done = AtomicBool::new(false);
+                let mut dec_finished = false;
+                let res = std::thread::scope(|s| {
+                    let pf_tokens = &pf.req.prompt_tokens;
+                    let pf_range = pf.next_pos..target_end;
+                    let pf_sampling = pf.req.sampling;
+                    let pf_done_ref = &pf_done;
+                    let engine_ref = &engine;
+                    let pf_handle = s.spawn(move || {
+                        let r = engine_ref.prefill_chunk(
+                            slot,
+                            pf_tokens,
+                            pf_range,
+                            vision_batch,
+                            sample_last,
+                            pf_sampling,
+                        );
+                        pf_done_ref.store(true, Ordering::Release);
+                        r
+                    });
+                    while !pf_done.load(Ordering::Acquire) && !dec_finished {
+                        let item = &mut active[0];
+                        if item.cancel.load(Ordering::Relaxed) || item.tx.is_closed() {
+                            dec_finished = true;
+                            break;
+                        }
+                        let gen_step = item.emitted as u64;
+                        let step_sampling = item.step_sampling(gen_step);
+                        if item.loop_escape_steps > 0 {
+                            item.loop_escape_steps -= 1;
+                        }
+                        match engine.decode_step(item.guard.slot(), item.last_tok, step_sampling) {
+                            Ok(tok) => {
+                                overlap_decoded_this_tick = true;
+                                let prev_tok = item.last_tok;
+                                if item.allow_cache {
+                                    item.slot_tokens.push(prev_tok);
+                                    item.running_hash = fnv_mix_u32(item.running_hash, prev_tok);
+                                    if item.slot_tokens.len() >= 1024
+                                        && item.slot_tokens.len().is_multiple_of(1024)
+                                    {
+                                        let _ = engine.snapshot_prefix_on(
+                                            item.guard.slot(),
+                                            item.running_hash,
+                                            item.vision_digest,
+                                            &item.slot_tokens,
+                                            true,
+                                        );
+                                    }
+                                }
+                                item.last_tok = tok;
+                                item.emitted += 1;
+                                let loop_action = item.loop_guard.push(tok);
+                                if loop_action == LoopAction::SoftBreak {
+                                    item.enable_mtp = false;
+                                    item.loop_escape_steps = 8;
+                                } else if loop_action == LoopAction::HardStop {
+                                    let _ = item.tx.send(LiveJobEvent::Stopped);
+                                    dec_finished = true;
+                                    break;
+                                }
+                                if item.tx.send(LiveJobEvent::Token(tok)).is_err()
+                                    || tok == EOS_TOKEN_ID
+                                    || item.emitted >= item.max_tokens
+                                {
+                                    let _ = item.tx.send(LiveJobEvent::Done);
+                                    dec_finished = true;
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = item.tx.send(LiveJobEvent::Error(err.to_string()));
+                                dec_finished = true;
+                                break;
+                            }
+                        }
+                    }
+                    pf_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("prefill overlap thread panicked")))
+                });
+                if dec_finished {
+                    active.clear();
+                }
+                res
+            } else {
+                let _ = engine.set_green_profile(0);
+                engine.prefill_chunk(
+                    slot,
+                    &pf.req.prompt_tokens,
+                    pf.next_pos..target_end,
+                    vision_batch,
+                    sample_last,
+                    pf.req.sampling,
+                )
+            };
+
+            match pf_result {
                 Ok(tok) => {
                     prefill_toks_this_tick += target_end - pf.next_pos;
                     pf.next_pos = target_end;
                     if let Some((stop_len, h, vd)) = next_stop
                         && pf.next_pos == stop_len
                     {
-                        let _ = engine.snapshot_prefix(
+                        let _ = engine.snapshot_prefix_on(
                             slot,
                             h,
                             vd,
                             &pf.req.prompt_tokens[..stop_len],
+                            false,
                         );
                         pf.next_snap_idx += 1;
                     }
                     let _ = pf.aligned_prefix_len;
                     if is_final {
-                        let _ = pf.req.tx.send(LiveJobEvent::PrefillReady {
-                            cached_tokens: pf.cached_tokens,
-                            restore_ms: pf.restore_ms,
-                        });
-                        if pf.req.tx.send(LiveJobEvent::Token(tok)).is_err()
-                            || tok == EOS_TOKEN_ID
-                            || pf.req.max_tokens <= 1
-                        {
-                            let _ = pf.req.tx.send(LiveJobEvent::Done);
+                        if pf.is_warm_only {
+                            let _ = engine.snapshot_prefix_with_mode(
+                                slot,
+                                pf.final_hash,
+                                pf.final_vision_digest,
+                                &pf.req.prompt_tokens,
+                                2,
+                            );
+                            if let Some(tx) = pf.warm_ack.take() {
+                                let elapsed_ms = pf
+                                    .warm_started
+                                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                                    .unwrap_or(pf.restore_ms);
+                                let _ = tx.send(WarmPrefixAck {
+                                    status: "cached",
+                                    prefix_tokens: pf.orig_prefix_tokens,
+                                    aligned_tokens: prompt_len,
+                                    cached_tokens: pf.cached_tokens,
+                                    cache_hit: pf.cached_tokens > 0,
+                                    elapsed_ms,
+                                });
+                            }
                         } else {
-                            let mut loop_guard = LiveLoopGuard::new();
-                            let _ = loop_guard.push(tok);
-                            let slot_tokens = if pf.req.allow_cache
-                                && engine.prefix_cache_mode() != PrefixCacheMode::Off
-                            {
-                                pf.req.prompt_tokens
-                            } else {
-                                Vec::new()
-                            };
-                            let allow_cache = pf.req.allow_cache
-                                && engine.prefix_cache_mode() != PrefixCacheMode::Off;
-                            active.push(ActiveDecodeSlot {
-                                guard: pf.guard,
-                                last_tok: tok,
-                                emitted: 1,
-                                max_tokens: pf.req.max_tokens,
-                                sampling: pf.req.sampling,
-                                enable_mtp: pf.req.enable_mtp,
-                                loop_guard,
-                                loop_escape_steps: 0,
-                                slot_tokens,
-                                running_hash: pf.final_hash,
-                                vision_digest: pf.final_vision_digest,
-                                allow_cache,
-                                cancel: pf.req.cancel,
-                                tx: pf.req.tx,
+                            let _ = pf.req.tx.send(LiveJobEvent::PrefillReady {
+                                cached_tokens: pf.cached_tokens,
+                                restore_ms: pf.restore_ms,
                             });
+                            if pf.req.tx.send(LiveJobEvent::Token(tok)).is_err()
+                                || tok == EOS_TOKEN_ID
+                                || pf.req.max_tokens <= 1
+                            {
+                                let _ = pf.req.tx.send(LiveJobEvent::Done);
+                            } else {
+                                let mut loop_guard = LiveLoopGuard::new();
+                                let _ = loop_guard.push(tok);
+                                let slot_tokens = if pf.req.allow_cache
+                                    && engine.prefix_cache_mode() != PrefixCacheMode::Off
+                                {
+                                    pf.req.prompt_tokens
+                                } else {
+                                    Vec::new()
+                                };
+                                let allow_cache = pf.req.allow_cache
+                                    && engine.prefix_cache_mode() != PrefixCacheMode::Off;
+                                active.push(ActiveDecodeSlot {
+                                    guard: pf.guard,
+                                    last_tok: tok,
+                                    emitted: 1,
+                                    max_tokens: pf.req.max_tokens,
+                                    sampling: pf.req.sampling,
+                                    enable_mtp: pf.req.enable_mtp,
+                                    loop_guard,
+                                    loop_escape_steps: 0,
+                                    slot_tokens,
+                                    running_hash: pf.final_hash,
+                                    vision_digest: pf.final_vision_digest,
+                                    allow_cache,
+                                    cancel: pf.req.cancel,
+                                    tx: pf.req.tx,
+                                });
+                            }
                         }
                     } else {
                         in_progress.push(pf);
                     }
                 }
                 Err(err) => {
-                    let _ = pf.req.tx.send(LiveJobEvent::Error(err.to_string()));
+                    if pf.is_warm_only {
+                        if let Some(tx) = pf.warm_ack.take() {
+                            let _ = tx.send(WarmPrefixAck {
+                                status: "error",
+                                prefix_tokens: pf.orig_prefix_tokens,
+                                aligned_tokens: prompt_len,
+                                cached_tokens: pf.cached_tokens,
+                                cache_hit: false,
+                                elapsed_ms: pf
+                                    .warm_started
+                                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                                    .unwrap_or(0.0),
+                            });
+                        }
+                    } else {
+                        let _ = pf.req.tx.send(LiveJobEvent::Error(err.to_string()));
+                    }
                 }
             }
         }
 
-        if pending_gen.is_empty()
-            && in_progress.is_empty()
-            && !pending_warm.is_empty()
-            && engine.prefix_cache_mode() != PrefixCacheMode::Off
-            && let Some(guard) = engine.acquire_slot_guard()
-        {
-            let warm = pending_warm.pop_front().expect("non-empty pending_warm");
-            let aligned = (warm.prompt_tokens.len() / 64) * 64;
-            if aligned >= 64 {
-                let h = hash_tenant_prefix(&warm.tenant_id, &warm.prompt_tokens[..aligned]);
-                let slot = guard.slot();
-                if engine.restore_prefix(slot, h, 0, &warm.prompt_tokens[..aligned]) == 0
-                    && engine
-                        .prefill_and_sample(
-                            slot,
-                            &warm.prompt_tokens[..aligned],
-                            0,
-                            false,
-                            LiveSamplingParams {
-                                temperature: 0.0,
-                                top_p: 1.0,
-                                min_p: 0.005,
-                                seed: 42,
-                            },
-                        )
-                        .is_ok()
-                {
-                    let _ = engine.snapshot_prefix(slot, h, 0, &warm.prompt_tokens[..aligned]);
-                }
-            }
-        }
-
-        if active.is_empty() {
+        if active.is_empty() || overlap_decoded_this_tick {
             continue;
         }
+        let _ = engine.set_green_profile(0);
 
         if active.len() == 1 {
             let item = &mut active[0];
@@ -1477,9 +2097,9 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 .max_tokens
                 .saturating_sub(item.emitted)
                 .saturating_sub(1)
-                .min(3);
+                .min(5);
             let res = if item.enable_mtp && item.loop_escape_steps == 0 && rem_extra > 0 {
-                engine.decode_mtp_step(
+                engine.decode_mtp_step_buf(
                     item.guard.slot(),
                     item.last_tok,
                     rem_extra,
@@ -1493,13 +2113,12 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                 }
                 engine
                     .decode_step(item.guard.slot(), item.last_tok, step_sampling)
-                    .map(|t| vec![t])
+                    .map(|t| ([t, 0, 0, 0, 0, 0], 1usize))
             };
             match res {
-                Ok(toks) => {
+                Ok((toks, step_len)) => {
                     let mut finished = false;
-                    let step_len = toks.len();
-                    for (tok_i, tok) in toks.into_iter().enumerate() {
+                    for (tok_i, &tok) in toks[..step_len].iter().enumerate() {
                         let prev_tok = item.last_tok;
                         if item.allow_cache {
                             item.slot_tokens.push(prev_tok);
@@ -1508,11 +2127,12 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                                 && item.slot_tokens.len() >= 1024
                                 && item.slot_tokens.len().is_multiple_of(1024)
                             {
-                                let _ = engine.snapshot_prefix(
+                                let _ = engine.snapshot_prefix_on(
                                     item.guard.slot(),
                                     item.running_hash,
                                     item.vision_digest,
                                     &item.slot_tokens,
+                                    true,
                                 );
                             }
                         }
@@ -1524,6 +2144,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             item.loop_escape_steps = 8;
                         } else if loop_action == LoopAction::HardStop {
                             let _ = item.tx.send(LiveJobEvent::Stopped);
+                            counters.total_completed.fetch_add(1, Ordering::Relaxed);
                             finished = true;
                             break;
                         }
@@ -1532,6 +2153,7 @@ fn run_gpu_worker_loop(engine: Arc<LiveGpuEngine>, cmd_rx: std_mpsc::Receiver<Wo
                             || item.emitted >= item.max_tokens
                         {
                             let _ = item.tx.send(LiveJobEvent::Done);
+                            counters.total_completed.fetch_add(1, Ordering::Relaxed);
                             finished = true;
                             break;
                         }
@@ -1957,9 +2579,9 @@ fn serialize_tool_arguments(val: &Value) -> String {
     }
 }
 
-pub fn extract_openai_text_content(val: &Value) -> String {
+pub fn extract_openai_text_content_cow(val: &Value) -> Cow<'_, str> {
     match val {
-        Value::String(s) => s.clone(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
         Value::Array(parts) => {
             let mut out = String::new();
             for p in parts {
@@ -1970,10 +2592,282 @@ pub fn extract_openai_text_content(val: &Value) -> String {
                     out.push_str(txt);
                 }
             }
-            out
+            Cow::Owned(out)
         }
-        _ => String::new(),
+        _ => Cow::Borrowed(""),
     }
+}
+
+pub fn extract_openai_text_content(val: &Value) -> String {
+    extract_openai_text_content_cow(val).into_owned()
+}
+
+pub const fn adaptive_token_cache_bytes(total_ram_bytes: u64) -> usize {
+    let min_b = 64 * 1024 * 1024u64;
+    let max_b = 2 * 1024 * 1024 * 1024u64;
+    let target = total_ram_bytes / 128;
+    if target < min_b {
+        min_b as usize
+    } else if target > max_b {
+        max_b as usize
+    } else {
+        target as usize
+    }
+}
+
+fn detect_total_ram_bytes() -> u64 {
+    #[cfg(unix)]
+    unsafe {
+        let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+        let page_sz = libc::sysconf(libc::_SC_PAGE_SIZE);
+        if pages > 0 && page_sz > 0 {
+            return (pages as u64).saturating_mul(page_sz as u64);
+        }
+    }
+    4 * 1024 * 1024 * 1024u64
+}
+
+pub struct TokenChunkCache {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    order: VecDeque<TokenChunkEntry>,
+}
+
+struct TokenChunkEntry {
+    vocab_size: usize,
+    hash: u64,
+    text_bytes: Arc<[u8]>,
+    tokens: Arc<[u32]>,
+}
+
+impl TokenChunkCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn get_arc(&self, vocab_size: usize, hash: u64, text: &[u8]) -> Option<Arc<[u32]>> {
+        self.order
+            .iter()
+            .find(|e| e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_ref() == text)
+            .map(|e| Arc::clone(&e.tokens))
+    }
+
+    pub fn get(&mut self, vocab_size: usize, hash: u64, text: &[u8]) -> Option<Vec<u32>> {
+        let pos = self.order.iter().position(|e| {
+            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_ref() == text
+        })?;
+        let entry = self.order.remove(pos)?;
+        let toks = entry.tokens.to_vec();
+        self.order.push_back(entry);
+        Some(toks)
+    }
+
+    pub fn get_longest_delimited_prefix_arc(
+        &self,
+        vocab_size: usize,
+        text: &str,
+        delim: &str,
+    ) -> Option<(usize, Arc<[u32]>)> {
+        let tbytes = text.as_bytes();
+        let dbytes = delim.as_bytes();
+        let mut best_entry: Option<&TokenChunkEntry> = None;
+        let mut best_len = 0usize;
+        for e in &self.order {
+            if e.vocab_size != vocab_size || e.text_bytes.len() <= best_len {
+                continue;
+            }
+            let plen = e.text_bytes.len();
+            if plen + dbytes.len() < tbytes.len()
+                && tbytes[..plen] == e.text_bytes[..]
+                && tbytes[plen..plen + dbytes.len()] == dbytes[..]
+                && e.text_bytes.last().is_some_and(|b| !b.is_ascii_whitespace())
+                && tbytes[plen + dbytes.len()].is_ascii_alphanumeric()
+            {
+                best_entry = Some(e);
+                best_len = plen;
+            }
+        }
+        best_entry.map(|e| (e.text_bytes.len(), Arc::clone(&e.tokens)))
+    }
+
+    pub fn get_longest_delimited_prefix(
+        &mut self,
+        vocab_size: usize,
+        text: &str,
+        delim: &str,
+    ) -> Option<(usize, Vec<u32>)> {
+        let (len, toks) = self.get_longest_delimited_prefix_arc(vocab_size, text, delim)?;
+        Some((len, toks.to_vec()))
+    }
+
+    pub fn insert_arc(&mut self, vocab_size: usize, hash: u64, text: &[u8], tokens: Arc<[u32]>) {
+        let entry_bytes = text.len() + tokens.len() * std::mem::size_of::<u32>();
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|e| {
+            e.vocab_size == vocab_size && e.hash == hash && e.text_bytes.as_ref() == text
+        }) {
+            let old = self.order.remove(pos).expect("existing entry");
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.text_bytes.len() + old.tokens.len() * std::mem::size_of::<u32>());
+        }
+        while (self.order.len() >= self.max_entries || self.total_bytes + entry_bytes > self.max_bytes)
+            && !self.order.is_empty()
+        {
+            if let Some(evicted) = self.order.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(
+                    evicted.text_bytes.len() + evicted.tokens.len() * std::mem::size_of::<u32>(),
+                );
+            }
+        }
+        self.total_bytes += entry_bytes;
+        self.order.push_back(TokenChunkEntry {
+            vocab_size,
+            hash,
+            text_bytes: Arc::from(text),
+            tokens,
+        });
+    }
+
+    pub fn insert(&mut self, vocab_size: usize, hash: u64, text: &[u8], tokens: Vec<u32>) {
+        self.insert_arc(vocab_size, hash, text, Arc::from(tokens));
+    }
+}
+
+static TOKEN_CHUNK_CACHE: LazyLock<RwLock<TokenChunkCache>> = LazyLock::new(|| {
+    let max_bytes = adaptive_token_cache_bytes(detect_total_ram_bytes());
+    let max_entries = (max_bytes / (256 * 1024)).clamp(32, 1024);
+    RwLock::new(TokenChunkCache::new(max_entries, max_bytes))
+});
+
+fn token_chunk_cache_stats() -> (usize, usize, usize) {
+    if let Ok(cache) = TOKEN_CHUNK_CACHE.read() {
+        (cache.order.len(), cache.total_bytes, cache.max_bytes)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_mix_bytes(bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut acc = _mm256_set_epi64x(
+            0x9e37_79b9_7f4a_7c15u64 as i64,
+            0xbf58_476d_1ce4_e5b9u64 as i64,
+            0x94d0_49bb_1331_11ebu64 as i64,
+            0x517c_c1b7_2722_0a95u64 as i64,
+        );
+        let mul = _mm256_set1_epi32(0x85eb_ca6bu32 as i32);
+        let mut chunks = bytes.chunks_exact(32);
+        for c in &mut chunks {
+            let v = _mm256_loadu_si256(c.as_ptr() as *const __m256i);
+            acc = _mm256_xor_si256(acc, v);
+            let rot = _mm256_or_si256(_mm256_slli_epi64(acc, 13), _mm256_srli_epi64(acc, 51));
+            acc = _mm256_add_epi64(rot, _mm256_mul_epu32(acc, mul));
+        }
+        let mut lanes = [0u64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc);
+        let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
+        h ^= bytes.len() as u64;
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            h ^= crate::ncbin_loader::fast_hash_bytes_portable(rem);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
+    }
+}
+
+pub fn fast_hash_bytes_runtime(bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() >= 256 && is_x86_feature_detected!("avx2") {
+            return unsafe { avx2_mix_bytes(bytes) };
+        }
+    }
+    crate::ncbin_loader::fast_hash_bytes_portable(bytes)
+}
+
+fn encode_cached_arc(tok: &TekkenTokenizer, text: &str) -> Arc<[u32]> {
+    if text.len() < 256 || tok.vocab_size() < 10_000 {
+        return Arc::from(tok.encode(text));
+    }
+    let h = fast_hash_bytes_runtime(text.as_bytes());
+    let vsz = tok.vocab_size();
+    if let Ok(cache) = TOKEN_CHUNK_CACHE.read() {
+        if let Some(hit) = cache.get_arc(vsz, h, text.as_bytes()) {
+            return hit;
+        }
+        if text.len() >= 4096
+            && let Some((plen, prefix_toks)) =
+                cache.get_longest_delimited_prefix_arc(vsz, text, "\n\n")
+        {
+            drop(cache);
+            let rest = &text[plen..];
+            let sep_end = plen + 2;
+            let tail_sep = tok.encode(&text[plen..sep_end]);
+            let tail = tok.encode(&text[sep_end..]);
+            let mut combined =
+                Vec::with_capacity(prefix_toks.len() + tail_sep.len() + tail.len());
+            combined.extend_from_slice(&prefix_toks);
+            combined.extend_from_slice(&tail_sep);
+            combined.extend_from_slice(&tail);
+            let arc: Arc<[u32]> = Arc::from(combined);
+            if rest.len() > 256
+                && let Ok(mut wcache) = TOKEN_CHUNK_CACHE.write()
+            {
+                wcache.insert_arc(vsz, h, text.as_bytes(), Arc::clone(&arc));
+            }
+            return arc;
+        }
+    }
+    if text.len() >= 4096
+        && let Some(idx) = text.rfind("\n\n")
+        && idx >= 256
+        && idx + 2 < text.len()
+        && text.as_bytes()[idx - 1] != b' '
+        && text.as_bytes()[idx - 1] != b'\t'
+        && text.as_bytes()[idx - 1] != b'\n'
+        && text.as_bytes()[idx - 1] != b'\r'
+        && text.as_bytes()[idx + 2].is_ascii_alphanumeric()
+    {
+        let prefix_str = &text[..idx];
+        let sep_str = &text[idx..idx + 2];
+        let tail_str = &text[idx + 2..];
+        let ph = fast_hash_bytes_runtime(prefix_str.as_bytes());
+        let ptoks: Arc<[u32]> = Arc::from(tok.encode(prefix_str));
+        let mut combined = Vec::with_capacity(ptoks.len() + tail_str.len() / 2 + 4);
+        combined.extend_from_slice(&ptoks);
+        combined.extend_from_slice(&tok.encode(sep_str));
+        combined.extend_from_slice(&tok.encode(tail_str));
+        let arc: Arc<[u32]> = Arc::from(combined);
+        if let Ok(mut wcache) = TOKEN_CHUNK_CACHE.write() {
+            wcache.insert_arc(vsz, ph, prefix_str.as_bytes(), ptoks);
+            wcache.insert_arc(vsz, h, text.as_bytes(), Arc::clone(&arc));
+        }
+        return arc;
+    }
+    let arc: Arc<[u32]> = Arc::from(tok.encode(text));
+    if let Ok(mut wcache) = TOKEN_CHUNK_CACHE.write() {
+        wcache.insert_arc(vsz, h, text.as_bytes(), Arc::clone(&arc));
+    }
+    arc
+}
+
+fn encode_cached(tok: &TekkenTokenizer, text: &str) -> Arc<[u32]> {
+    encode_cached_arc(tok, text)
 }
 
 pub fn render_openai_messages_mistral_v15(
@@ -1986,7 +2880,7 @@ pub fn render_openai_messages_mistral_v15(
     let mut ids = Vec::with_capacity(512);
     ids.push(BOS_TOKEN_ID);
 
-    let mut sys_parts = Vec::new();
+    let mut sys_parts: Vec<Cow<'_, str>> = Vec::new();
     let mut idx = 0usize;
     while idx < messages.len() {
         let role = messages[idx]
@@ -1996,19 +2890,31 @@ pub fn render_openai_messages_mistral_v15(
         if role != "system" && role != "developer" {
             break;
         }
-        let text = messages[idx]
-            .get("content")
-            .map(extract_openai_text_content)
-            .unwrap_or_default();
-        if !text.is_empty() {
-            sys_parts.push(text);
+        if let Some(cval) = messages[idx].get("content") {
+            let text = extract_openai_text_content_cow(cval);
+            if !text.is_empty() {
+                sys_parts.push(text);
+            }
         }
         idx += 1;
     }
 
     if !sys_parts.is_empty() {
         ids.push(SYSTEM_PROMPT_START_ID);
-        ids.extend_from_slice(&tok.encode(&sys_parts.join("\n\n")));
+        if sys_parts.len() == 1 {
+            ids.extend_from_slice(&encode_cached(tok, sys_parts[0].as_ref()));
+        } else {
+            let total_len: usize = sys_parts.iter().map(|s| s.len()).sum::<usize>()
+                + sys_parts.len().saturating_sub(1) * 2;
+            let mut joined = String::with_capacity(total_len);
+            for (i, part) in sys_parts.iter().enumerate() {
+                if i > 0 {
+                    joined.push_str("\n\n");
+                }
+                joined.push_str(part.as_ref());
+            }
+            ids.extend_from_slice(&encode_cached(tok, &joined));
+        }
         ids.push(SYSTEM_PROMPT_END_ID);
     }
 
@@ -2016,14 +2922,19 @@ pub fn render_openai_messages_mistral_v15(
         && let Some(serialized) = serialize_tool_list_canonical(tool_list)
     {
         ids.push(AVAILABLE_TOOLS_START_ID);
-        ids.extend_from_slice(&tok.encode(&serialized));
+        ids.extend_from_slice(&encode_cached(tok, &serialized));
         ids.push(AVAILABLE_TOOLS_END_ID);
     }
 
     if let Some(effort_str) = reasoning_effort.as_model_setting() {
         ids.push(MODEL_SETTINGS_START_ID);
-        let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
-        ids.extend_from_slice(&tok.encode(&setting));
+        let pre = tok.reasoning_effort_tokens(reasoning_effort);
+        if !pre.is_empty() {
+            ids.extend_from_slice(pre);
+        } else {
+            let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
+            ids.extend_from_slice(&tok.encode(&setting));
+        }
         ids.push(MODEL_SETTINGS_END_ID);
     }
 
@@ -2031,12 +2942,12 @@ pub fn render_openai_messages_mistral_v15(
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
         let text = msg
             .get("content")
-            .map(extract_openai_text_content)
-            .unwrap_or_default();
+            .map(extract_openai_text_content_cow)
+            .unwrap_or(Cow::Borrowed(""));
         match role {
             "user" => {
                 ids.push(INST_START_TOKEN_ID);
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                 ids.push(INST_END_TOKEN_ID);
             }
             "assistant" => {
@@ -2044,11 +2955,11 @@ pub fn render_openai_messages_mistral_v15(
                     && !rc.is_empty()
                 {
                     ids.push(THINK_START_TOKEN_ID);
-                    ids.extend_from_slice(&tok.encode(rc));
+                    ids.extend_from_slice(&encode_cached(tok, rc));
                     ids.push(THINK_END_TOKEN_ID);
                 }
                 if !text.is_empty() {
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -2063,7 +2974,7 @@ pub fn render_openai_messages_mistral_v15(
                         ids.push(ARGS_TOKEN_ID);
                         if let Some(args_val) = tc.get("function").and_then(|f| f.get("arguments")) {
                             let args_str = serialize_tool_arguments(args_val);
-                            ids.extend_from_slice(&tok.encode(&args_str));
+                            ids.extend_from_slice(&encode_cached(tok, &args_str));
                         }
                     }
                 }
@@ -2071,18 +2982,18 @@ pub fn render_openai_messages_mistral_v15(
             }
             "tool" => {
                 ids.push(TOOL_RESULTS_START_ID);
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                 ids.push(TOOL_RESULTS_END_ID);
             }
             "system" | "developer" => {
                 if !text.is_empty() {
                     ids.push(SYSTEM_PROMPT_START_ID);
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
                     ids.push(SYSTEM_PROMPT_END_ID);
                 }
             }
             _ => {
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, text.as_ref()));
             }
         }
     }
@@ -2158,20 +3069,25 @@ pub fn render_multimodal_tokens_mistral_v15(
 
     if !sys_parts.is_empty() {
         ids.push(SYSTEM_PROMPT_START_ID);
-        ids.extend_from_slice(&tok.encode(&sys_parts.join("\n\n")));
+        ids.extend_from_slice(&encode_cached(tok, &sys_parts.join("\n\n")));
         ids.push(SYSTEM_PROMPT_END_ID);
     }
     if let Some(tool_list) = tools
         && let Some(serialized) = serialize_tool_list_canonical(tool_list)
     {
         ids.push(AVAILABLE_TOOLS_START_ID);
-        ids.extend_from_slice(&tok.encode(&serialized));
+        ids.extend_from_slice(&encode_cached(tok, &serialized));
         ids.push(AVAILABLE_TOOLS_END_ID);
     }
     if let Some(effort_str) = reasoning_effort.as_model_setting() {
         ids.push(MODEL_SETTINGS_START_ID);
-        let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
-        ids.extend_from_slice(&tok.encode(&setting));
+        let pre = tok.reasoning_effort_tokens(reasoning_effort);
+        if !pre.is_empty() {
+            ids.extend_from_slice(pre);
+        } else {
+            let setting = format!(r#"{{"reasoning_effort": "{effort_str}"}}"#);
+            ids.extend_from_slice(&tok.encode(&setting));
+        }
         ids.push(MODEL_SETTINGS_END_ID);
     }
 
@@ -2198,7 +3114,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                                 }
                             }
                         } else if let Some(txt) = p.get("text").and_then(|v| v.as_str()) {
-                            ids.extend_from_slice(&tok.encode(txt));
+                            ids.extend_from_slice(&encode_cached(tok, txt));
                         }
                     }
                 } else {
@@ -2206,7 +3122,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                         .get("content")
                         .map(extract_openai_text_content)
                         .unwrap_or_default();
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                 }
                 ids.push(INST_END_TOKEN_ID);
             }
@@ -2215,7 +3131,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     && !rc.is_empty()
                 {
                     ids.push(THINK_START_TOKEN_ID);
-                    ids.extend_from_slice(&tok.encode(rc));
+                    ids.extend_from_slice(&encode_cached(tok, rc));
                     ids.push(THINK_END_TOKEN_ID);
                 }
                 let text = msg
@@ -2223,7 +3139,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .map(extract_openai_text_content)
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                 }
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
@@ -2238,7 +3154,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                         ids.push(ARGS_TOKEN_ID);
                         if let Some(args_val) = tc.get("function").and_then(|f| f.get("arguments")) {
                             let args_str = serialize_tool_arguments(args_val);
-                            ids.extend_from_slice(&tok.encode(&args_str));
+                            ids.extend_from_slice(&encode_cached(tok, &args_str));
                         }
                     }
                 }
@@ -2250,7 +3166,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .get("content")
                     .map(extract_openai_text_content)
                     .unwrap_or_default();
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
                 ids.push(TOOL_RESULTS_END_ID);
             }
             "system" | "developer" => {
@@ -2260,7 +3176,7 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .unwrap_or_default();
                 if !text.is_empty() {
                     ids.push(SYSTEM_PROMPT_START_ID);
-                    ids.extend_from_slice(&tok.encode(&text));
+                    ids.extend_from_slice(&encode_cached(tok, &text));
                     ids.push(SYSTEM_PROMPT_END_ID);
                 }
             }
@@ -2269,79 +3185,70 @@ pub fn render_multimodal_tokens_mistral_v15(
                     .get("content")
                     .map(extract_openai_text_content)
                     .unwrap_or_default();
-                ids.extend_from_slice(&tok.encode(&text));
+                ids.extend_from_slice(&encode_cached(tok, &text));
             }
         }
     }
     (ids, img_positions)
 }
 
+#[inline]
 pub fn hash_prefix_tokens(tokens: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &t in tokens {
-        for b in t.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        h = fnv_mix_u32(h, t);
     }
     h
 }
 
+#[inline]
 pub fn hash_tenant_prefix(tenant_id: &str, tokens: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in tenant_id.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = fast_hash_bytes_runtime(tenant_id.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
     for &t in tokens {
-        for b in t.to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        h = fnv_mix_u32(h, t);
     }
     h
 }
 
-fn fnv_mix_u32(mut h: u64, v: u32) -> u64 {
-    for b in v.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+#[inline]
+fn fnv_mix_u32(h: u64, v: u32) -> u64 {
+    (h ^ u64::from(v))
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
+        .rotate_left(27)
 }
 
-fn fnv_mix_u64(mut h: u64, v: u64) -> u64 {
-    for b in v.to_le_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+#[inline]
+fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .rotate_left(31)
 }
 
 fn hash_vision_embed_slice(embed: &[u16]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for chunk in embed.chunks(4) {
-        let mut word: u64 = 0;
-        for (i, &v) in chunk.iter().enumerate() {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in embed.chunks_exact(4) {
+        let word = u64::from(chunk[0])
+            | (u64::from(chunk[1]) << 16)
+            | (u64::from(chunk[2]) << 32)
+            | (u64::from(chunk[3]) << 48);
+        h = fnv_mix_u64(h, word);
+    }
+    let rem = embed.chunks_exact(4).remainder();
+    if !rem.is_empty() {
+        let mut word = 0u64;
+        for (i, &v) in rem.iter().enumerate() {
             word |= u64::from(v) << (i * 16);
         }
-        h ^= word;
-        h = h.wrapping_mul(0x100000001b3);
+        h = fnv_mix_u64(h, word);
     }
     h
 }
 
 pub fn rolling_tenant_prefix_hashes_64(tenant_id: &str, tokens: &[u32]) -> Vec<(usize, u64)> {
     let mut out = Vec::with_capacity(tokens.len() / 64);
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in tenant_id.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = fast_hash_bytes_runtime(tenant_id.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
     for (idx, &t) in tokens.iter().enumerate() {
         h = fnv_mix_u32(h, t);
         let len = idx + 1;
@@ -2367,20 +3274,15 @@ pub fn rolling_tenant_prefix_hashes_64_vision(
     .0
 }
 
-fn rolling_tenant_prefix_hashes_64_vision_with_end(
+pub fn rolling_tenant_prefix_hashes_64_vision_with_end(
     tenant_id: &str,
     tokens: &[u32],
     img_positions: &[usize],
     img_embeds_bf16: &[u16],
-) -> (Vec<(usize, u64, u64)>, u64, u64) {
+) -> PrecomputedPrefixHashes {
     let mut out = Vec::with_capacity(tokens.len() / 64);
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in tenant_id.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x100000001b3);
+    let mut h: u64 = fast_hash_bytes_runtime(tenant_id.as_bytes());
+    h = fnv_mix_u64(h, 0xff);
 
     let mut vd: u64 = 0;
     let mut img_cursor = 0usize;
@@ -2401,7 +3303,7 @@ fn rolling_tenant_prefix_hashes_64_vision_with_end(
             };
             h = fnv_mix_u64(h, tag);
             if vd == 0 {
-                vd = 0xcbf29ce484222325;
+                vd = 0xcbf2_9ce4_8422_2325;
             }
             vd = fnv_mix_u64(vd, idx as u64);
             vd = fnv_mix_u64(vd, tag);

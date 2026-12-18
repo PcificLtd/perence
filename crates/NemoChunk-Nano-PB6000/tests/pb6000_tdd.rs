@@ -838,4 +838,7 @@ fn tdd_green_ctx_async_dma_and_dynamic_chunk_invariants() {
     assert!(ffi_rs.contains("GreenCtxSchedulerBank"));
     assert!(ffi_rs.contains("set_green_profile"));
     assert!(ffi_rs.contains("snapshot_prefix_on"));
+    assert!(ffi_rs.contains("depth.clamp(0, 5)"));
+    assert!(ffi_rs.contains("let mut out = [EOS_TOKEN_ID; 6];"));
+    assert!(ffi_rs.contains("(emitted as usize).clamp(1, 6)"));
 }

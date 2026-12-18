@@ -872,14 +872,14 @@ impl LiveGpuEngine {
         }
         #[cfg(feature = "cuda")]
         {
-            let mut out = [EOS_TOKEN_ID; 4];
+            let mut out = [EOS_TOKEN_ID; 6];
             let mut emitted: i32 = 0;
             let rc = unsafe {
                 pro6000_engine_decode_mtp_step(
                     self.handle,
                     slot as i32,
                     last_token,
-                    depth.clamp(0, 3) as i32,
+                    depth.clamp(0, 5) as i32,
                     gen_step,
                     sampling.temperature,
                     sampling.top_p,
@@ -892,7 +892,7 @@ impl LiveGpuEngine {
             if rc != 0 {
                 bail!("pro6000_engine_decode_mtp_step failed with rc={rc}");
             }
-            let n = (emitted as usize).clamp(1, 4);
+            let n = (emitted as usize).clamp(1, 6);
             Ok(out[..n].to_vec())
         }
         #[cfg(not(feature = "cuda"))]

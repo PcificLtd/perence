@@ -1142,3 +1142,29 @@ fn tdd_phase3_universal_cpu_ram_boot_invariants() {
     assert!(live_cu.contains("PRO6000_BOOT_PROFILE:"));
     assert!(live_cu.contains("pro6000_engine_pin_current_thread_to_gpu_numa"));
 }
+
+#[test]
+fn tdd_boot_ring_64thr_4buf_overlapped_malloc_invariants() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let live_cu = std::fs::read_to_string(
+        manifest.join("kernels/sm120a/nemochonk_pro6000_live_engine.cu"),
+    )
+    .unwrap();
+
+    assert!(
+        live_cu.contains("std::min(64,"),
+        "adaptive boot reader threads should scale up to 64 on high-core hosts"
+    );
+    assert!(
+        live_cu.contains("stage_slots = "),
+        "boot loader should adapt staging buffer count (2 vs 4) based on host RAM and cores"
+    );
+    assert!(
+        live_cu.contains("stage_ms="),
+        "boot profile should report staging buffer setup time separately"
+    );
+    assert!(
+        live_cu.contains("std::thread alloc_thread"),
+        "cudaMalloc should overlap concurrently with initial boot reads"
+    );
+}

@@ -8962,25 +8962,49 @@ void* pro6000_engine_create(
         cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, (size_t)max_persist_l2);
     }
 
-    if (!eng->check_cuda(cudaStreamCreate(&eng->stream), "stream_create") ||
-        !eng->check_cuda(cudaMalloc(&eng->d_weights, data_len), "alloc_weights")) {
-        if (eng->stream) cudaStreamDestroy(eng->stream);
+    if (!eng->check_cuda(cudaStreamCreate(&eng->stream), "stream_create")) {
         delete eng;
         return nullptr;
     }
     eng->weights_bytes = data_len;
-    auto t_alloc = std::chrono::steady_clock::now();
 
-    // Adaptive boot loader: tmpfs mmap+MADV_HUGEPAGE+cudaHostRegister -> NVMe O_DIRECT -> pread ring.
+    // Adaptive boot loader:
+    // - Scales reader threads up to 64 across all NUMA nodes (tmpfs pages are interleaved).
+    // - Adapts staging ring depth (4 x 128 MiB on >=16 GiB & >=16 thr, else 2 x 128 MiB).
+    // - Overlaps cudaMalloc(~300ms) concurrently with opening files and reading the first chunks.
     const unsigned hw_threads = std::thread::hardware_concurrency();
-    const int adaptive_nt = std::max(2, std::min(16, hw_threads > 0 ? (int)(hw_threads / 2) : 4));
+    const int adaptive_nt = std::max(2, std::min(64, hw_threads > 0 ? (int)(hw_threads / 2) : 4));
+    long host_pages = sysconf(_SC_PHYS_PAGES);
+    long host_page_sz = sysconf(_SC_PAGE_SIZE);
+    const uint64_t host_ram_bytes = (host_pages > 0 && host_page_sz > 0)
+        ? ((uint64_t)host_pages * (uint64_t)host_page_sz)
+        : (4ULL * 1024 * 1024 * 1024);
+    const int stage_slots = (host_ram_bytes >= (16ULL << 30) && hw_threads >= 16) ? 4 : 2;
     const char* boot_mode = "pread-ring";
     bool boot_done = false;
     bool boot_io_err = false;
     const uint64_t file_size = data_offset + data_len;
-    cudaEvent_t ev[2] = {nullptr, nullptr};
-    cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming);
-    cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming);
+    double stage_ms = 0.0;
+    double alloc_ms = 0.0;
+    cudaEvent_t ev[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int s = 0; s < stage_slots; ++s) {
+        cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming);
+    }
+
+    // Start VRAM allocation in parallel while probing tmpfs / opening O_DIRECT fds / priming ring.
+    std::atomic<bool> alloc_ok{false};
+    auto t_alloc_start = std::chrono::steady_clock::now();
+    std::thread alloc_thread([&]() {
+        auto ta0 = std::chrono::steady_clock::now();
+        cudaError_t ae = cudaMalloc(&eng->d_weights, data_len);
+        alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+        if (ae == cudaSuccess && eng->d_weights != nullptr) {
+            alloc_ok.store(true, std::memory_order_release);
+        } else {
+            fprintf(stderr, "PRO6000 CUDA ERROR at alloc_weights: %s\n", cudaGetErrorString(ae));
+            eng->poisoned = true;
+        }
+    });
 
 #if defined(__linux__)
     struct statfs sfs{};
@@ -8988,6 +9012,7 @@ void* pro6000_engine_create(
         ((unsigned long)sfs.f_type == (unsigned long)TMPFS_MAGIC ||
          (unsigned long)sfs.f_type == (unsigned long)RAMFS_MAGIC);
     if (is_memfs) {
+        // Quick 1-window probe before committing; many container kernels reject tmpfs registration.
         int mfd = open(ncbin_path, O_RDONLY);
         if (mfd >= 0) {
             void* mapped = mmap(nullptr, (size_t)file_size, PROT_READ, MAP_PRIVATE, mfd, 0);
@@ -8998,68 +9023,78 @@ void* pro6000_engine_create(
                 (void)madvise(mapped, (size_t)file_size, MADV_HUGEPAGE);
 #endif
                 constexpr size_t MMAP_CHUNK = 256ULL * 1024 * 1024;
-                uint8_t* reg_ptr[2] = {nullptr, nullptr};
-                size_t reg_len[2] = {0, 0};
-                bool ev_rec[2] = {false, false};
-                int slot = 0;
-                bool mmap_ok = true;
-                for (uint64_t off = 0; off < data_len; off += MMAP_CHUNK) {
-                    const size_t len = (size_t)std::min<uint64_t>(MMAP_CHUNK, data_len - off);
-                    const uint64_t abs_start = data_offset + off;
-                    const uint64_t win_start = abs_start & ~4095ULL;
-                    const uint64_t win_end = std::min<uint64_t>(file_size, (abs_start + len + 4095ULL) & ~4095ULL);
-                    uint8_t* wp = static_cast<uint8_t*>(mapped) + win_start;
-                    const size_t wl = (size_t)(win_end - win_start);
-                    if (ev_rec[slot]) {
-                        cudaEventSynchronize(ev[slot]);
-                        ev_rec[slot] = false;
+                const uint64_t p_start = data_offset & ~4095ULL;
+                const size_t p_len = (size_t)(std::min<uint64_t>(file_size, ((data_offset + MMAP_CHUNK) + 4095ULL) & ~4095ULL) - p_start);
+                cudaError_t probe_err = cudaHostRegister(static_cast<uint8_t*>(mapped) + p_start, p_len, cudaHostRegisterReadOnly);
+                if (probe_err == cudaSuccess) {
+                    (void)cudaHostUnregister(static_cast<uint8_t*>(mapped) + p_start);
+                    alloc_thread.join();
+                    if (!alloc_ok.load(std::memory_order_acquire) || eng->poisoned) {
+                        munmap(mapped, (size_t)file_size);
+                        boot_io_err = true;
+                    } else {
+                        uint8_t* reg_ptr[2] = {nullptr, nullptr};
+                        bool ev_rec[2] = {false, false};
+                        int slot = 0;
+                        bool mmap_ok = true;
+                        for (uint64_t off = 0; off < data_len; off += MMAP_CHUNK) {
+                            const size_t len = (size_t)std::min<uint64_t>(MMAP_CHUNK, data_len - off);
+                            const uint64_t abs_start = data_offset + off;
+                            const uint64_t win_start = abs_start & ~4095ULL;
+                            const uint64_t win_end = std::min<uint64_t>(file_size, (abs_start + len + 4095ULL) & ~4095ULL);
+                            uint8_t* wp = static_cast<uint8_t*>(mapped) + win_start;
+                            const size_t wl = (size_t)(win_end - win_start);
+                            if (ev_rec[slot]) {
+                                cudaEventSynchronize(ev[slot]);
+                                ev_rec[slot] = false;
+                            }
+                            if (reg_ptr[slot] != nullptr) {
+                                (void)cudaHostUnregister(reg_ptr[slot]);
+                                reg_ptr[slot] = nullptr;
+                            }
+                            if (cudaHostRegister(wp, wl, cudaHostRegisterReadOnly) != cudaSuccess) {
+                                (void)cudaGetLastError();
+                                mmap_ok = false;
+                                break;
+                            }
+                            reg_ptr[slot] = wp;
+                            if (!eng->check_cuda(cudaMemcpyAsync(
+                                    eng->d_weights + off,
+                                    static_cast<const uint8_t*>(mapped) + abs_start,
+                                    len,
+                                    cudaMemcpyHostToDevice,
+                                    eng->stream), "boot_mmap_h2d")) {
+                                mmap_ok = false;
+                                break;
+                            }
+                            cudaEventRecord(ev[slot], eng->stream);
+                            ev_rec[slot] = true;
+                            slot ^= 1;
+                        }
+                        if (mmap_ok && !eng->poisoned) {
+                            eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_mmap_sync");
+                            boot_done = true;
+                            boot_mode = "tmpfs-mmap-h2d";
+                        } else {
+                            cudaStreamSynchronize(eng->stream);
+                        }
+                        for (int s = 0; s < 2; ++s) {
+                            if (reg_ptr[s] != nullptr) (void)cudaHostUnregister(reg_ptr[s]);
+                        }
+                        if (eng->poisoned) boot_io_err = true;
                     }
-                    if (reg_ptr[slot] != nullptr) {
-                        (void)cudaHostUnregister(reg_ptr[slot]);
-                        reg_ptr[slot] = nullptr;
-                        reg_len[slot] = 0;
-                    }
-                    cudaError_t reg_err = cudaHostRegister(wp, wl, cudaHostRegisterReadOnly);
-                    if (reg_err != cudaSuccess) {
-                        (void)cudaGetLastError();
-                        mmap_ok = false;
-                        break;
-                    }
-                    reg_ptr[slot] = wp;
-                    reg_len[slot] = wl;
-                    if (!eng->check_cuda(cudaMemcpyAsync(
-                            eng->d_weights + off,
-                            static_cast<const uint8_t*>(mapped) + abs_start,
-                            len,
-                            cudaMemcpyHostToDevice,
-                            eng->stream), "boot_mmap_h2d")) {
-                        mmap_ok = false;
-                        break;
-                    }
-                    cudaEventRecord(ev[slot], eng->stream);
-                    ev_rec[slot] = true;
-                    slot ^= 1;
-                }
-                if (mmap_ok && !eng->poisoned) {
-                    eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_mmap_sync");
-                    boot_done = true;
-                    boot_mode = "tmpfs-mmap-h2d";
                 } else {
-                    cudaStreamSynchronize(eng->stream);
-                }
-                for (int s = 0; s < 2; ++s) {
-                    if (reg_ptr[s] != nullptr) {
-                        (void)cudaHostUnregister(reg_ptr[s]);
-                    }
+                    (void)cudaGetLastError();
                 }
                 munmap(mapped, (size_t)file_size);
-                if (eng->poisoned) boot_io_err = true;
             }
         }
     }
 #endif
 
+    auto t_alloc = t_alloc_start;
     if (!boot_done && !boot_io_err) {
+        auto ts0 = std::chrono::steady_clock::now();
         const size_t CHUNK = 128ULL * 1024 * 1024;
         bool use_odirect = false;
         std::vector<int> fds(adaptive_nt, -1);
@@ -9093,20 +9128,25 @@ void* pro6000_engine_create(
                 }
             }
         }
-        uint8_t* h_stage[2] = {nullptr, nullptr};
-        bool stage_registered = false;
+        uint8_t* h_stage[4] = {nullptr, nullptr, nullptr, nullptr};
+        bool stage_reg[4] = {false, false, false, false};
+        bool stage_aligned_alloc = false;
         if (!boot_io_err) {
             if (use_odirect) {
-                if (posix_memalign(reinterpret_cast<void**>(&h_stage[0]), 4096, CHUNK + 4096) == 0 &&
-                    posix_memalign(reinterpret_cast<void**>(&h_stage[1]), 4096, CHUNK + 4096) == 0 &&
-                    cudaHostRegister(h_stage[0], CHUNK + 4096, cudaHostRegisterDefault) == cudaSuccess &&
-                    cudaHostRegister(h_stage[1], CHUNK + 4096, cudaHostRegisterDefault) == cudaSuccess) {
-                    stage_registered = true;
+                bool ok = true;
+                for (int s = 0; s < stage_slots; ++s) {
+                    if (posix_memalign(reinterpret_cast<void**>(&h_stage[s]), 4096, CHUNK + 4096) != 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    stage_aligned_alloc = true;
                     boot_mode = "ssd-odirect";
                 } else {
-                    (void)cudaGetLastError();
-                    if (h_stage[0]) { free(h_stage[0]); h_stage[0] = nullptr; }
-                    if (h_stage[1]) { free(h_stage[1]); h_stage[1] = nullptr; }
+                    for (int s = 0; s < stage_slots; ++s) {
+                        if (h_stage[s]) { free(h_stage[s]); h_stage[s] = nullptr; }
+                    }
                     for (int t = 0; t < adaptive_nt; ++t) {
                         if (fds[t] >= 0) { close(fds[t]); fds[t] = open(ncbin_path, O_RDONLY); }
                     }
@@ -9115,18 +9155,26 @@ void* pro6000_engine_create(
                 }
             }
             if (!use_odirect) {
-                if (!eng->check_cuda(cudaMallocHost(&h_stage[0], CHUNK), "stage0") ||
-                    !eng->check_cuda(cudaMallocHost(&h_stage[1], CHUNK), "stage1")) {
-                    boot_io_err = true;
+                for (int s = 0; s < stage_slots; ++s) {
+                    if (!eng->check_cuda(cudaMallocHost(&h_stage[s], CHUNK), "stage_alloc")) {
+                        boot_io_err = true;
+                        break;
+                    }
                 }
             }
         }
+        stage_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
 
         if (!boot_io_err) {
-            struct BootPoolState {
+            // Decoupled producer-consumer ring: persistent workers read ahead across all NUMA nodes
+            // into stage_slots buffers while main thread joins cudaMalloc and pushes PCIe Gen5 H2D DMA.
+            const uint64_t num_chunks = (data_len + CHUNK - 1) / CHUNK;
+            enum SlotState : int { SLOT_EMPTY = 0, SLOT_FILLING = 1, SLOT_READY = 2, SLOT_DMA = 3 };
+            struct RingState {
                 std::mutex m;
                 std::condition_variable cv_go;
                 std::condition_variable cv_done;
+                std::condition_variable cv_ring;
                 uint64_t job_epoch = 0;
                 int done_count = 0;
                 int nt = 0;
@@ -9135,12 +9183,20 @@ void* pro6000_engine_create(
                 uint64_t base_off = 0;
                 size_t chunk_len = 0;
                 bool odirect = false;
+                int slots = 2;
+                int state[4] = {0, 0, 0, 0};
+                uint64_t chunk_off[4] = {0, 0, 0, 0};
+                size_t chunk_sz[4] = {0, 0, 0, 0};
+                bool prod_done = false;
+                bool abort_flag = false;
                 std::atomic<bool> io_err{false};
-            } pool;
-            pool.nt = adaptive_nt;
+            } ring;
+            ring.nt = adaptive_nt;
+            ring.slots = stage_slots;
+
             std::vector<std::thread> workers(adaptive_nt);
             for (int t = 0; t < adaptive_nt; ++t) {
-                workers[t] = std::thread([t, fd = fds[t], &pool]() {
+                workers[t] = std::thread([t, fd = fds[t], &ring]() {
                     uint64_t seen = 0;
                     while (true) {
                         uint8_t* dst = nullptr;
@@ -9148,17 +9204,17 @@ void* pro6000_engine_create(
                         size_t len = 0;
                         bool od = false;
                         {
-                            std::unique_lock<std::mutex> lk(pool.m);
-                            pool.cv_go.wait(lk, [&]() { return pool.stop || pool.job_epoch != seen; });
-                            if (pool.stop) return;
-                            seen = pool.job_epoch;
-                            dst = pool.dst;
-                            base = pool.base_off;
-                            len = pool.chunk_len;
-                            od = pool.odirect;
+                            std::unique_lock<std::mutex> lk(ring.m);
+                            ring.cv_go.wait(lk, [&]() { return ring.stop || ring.job_epoch != seen; });
+                            if (ring.stop) return;
+                            seen = ring.job_epoch;
+                            dst = ring.dst;
+                            base = ring.base_off;
+                            len = ring.chunk_len;
+                            od = ring.odirect;
                         }
                         const size_t align = 4096;
-                        size_t per = (len + pool.nt - 1) / pool.nt;
+                        size_t per = (len + ring.nt - 1) / ring.nt;
                         if (od) per = (per + align - 1) & ~(align - 1);
                         const size_t a = (size_t)t * per;
                         const size_t b = std::min(len, a + per);
@@ -9169,73 +9225,176 @@ void* pro6000_engine_create(
                             ssize_t r = pread(fd, dst + p, want, (off_t)(base + p));
                             if (r < 0) {
                                 if (errno == EINTR) continue;
-                                pool.io_err.store(true, std::memory_order_relaxed);
+                                ring.io_err.store(true, std::memory_order_relaxed);
                                 break;
                             }
                             if (r == 0) {
-                                if (p < b) pool.io_err.store(true, std::memory_order_relaxed);
+                                if (p < b) ring.io_err.store(true, std::memory_order_relaxed);
                                 break;
                             }
                             p += (size_t)r;
                         }
                         {
-                            std::lock_guard<std::mutex> lk(pool.m);
-                            pool.done_count += 1;
-                            if (pool.done_count == pool.nt) pool.cv_done.notify_one();
+                            std::lock_guard<std::mutex> lk(ring.m);
+                            ring.done_count += 1;
+                            if (ring.done_count == ring.nt) ring.cv_done.notify_one();
                         }
                     }
                 });
             }
-            int buf_idx = 0;
-            bool ev_rec[2] = {false, false};
-            for (uint64_t off = 0; off < data_len; off += CHUNK) {
-                const size_t len = (size_t)std::min<uint64_t>(CHUNK, data_len - off);
-                if (ev_rec[buf_idx]) cudaEventSynchronize(ev[buf_idx]);
+
+            std::thread producer([&]() {
+                for (uint64_t ci = 0; ci < num_chunks; ++ci) {
+                    const int s = (int)(ci % (uint64_t)stage_slots);
+                    const uint64_t off = ci * CHUNK;
+                    const size_t len = (size_t)std::min<uint64_t>(CHUNK, data_len - off);
+                    {
+                        std::unique_lock<std::mutex> lk(ring.m);
+                        ring.cv_ring.wait(lk, [&]() { return ring.abort_flag || ring.state[s] == SLOT_EMPTY; });
+                        if (ring.abort_flag) break;
+                        ring.state[s] = SLOT_FILLING;
+                        ring.dst = h_stage[s];
+                        ring.base_off = data_offset + off;
+                        ring.chunk_len = len;
+                        ring.odirect = use_odirect;
+                        ring.done_count = 0;
+                        ring.job_epoch += 1;
+                    }
+                    ring.cv_go.notify_all();
+                    {
+                        std::unique_lock<std::mutex> lk(ring.m);
+                        ring.cv_done.wait(lk, [&]() { return ring.done_count == adaptive_nt; });
+                        if (ring.io_err.load(std::memory_order_relaxed) || ring.abort_flag) {
+                            break;
+                        }
+                        ring.chunk_off[s] = off;
+                        ring.chunk_sz[s] = len;
+                        ring.state[s] = SLOT_READY;
+                    }
+                    ring.cv_ring.notify_all();
+                }
                 {
-                    std::lock_guard<std::mutex> lk(pool.m);
-                    pool.dst = h_stage[buf_idx];
-                    pool.base_off = data_offset + off;
-                    pool.chunk_len = len;
-                    pool.odirect = use_odirect;
-                    pool.done_count = 0;
-                    pool.job_epoch += 1;
+                    std::lock_guard<std::mutex> lk(ring.m);
+                    ring.prod_done = true;
                 }
-                pool.cv_go.notify_all();
+                ring.cv_ring.notify_all();
+            });
+
+            // Now wait for overlapped cudaMalloc while reader threads are already filling stage_slots!
+            if (alloc_thread.joinable()) alloc_thread.join();
+            t_alloc = std::chrono::steady_clock::now();
+            if (!alloc_ok.load(std::memory_order_acquire) || eng->poisoned) {
                 {
-                    std::unique_lock<std::mutex> lk(pool.m);
-                    pool.cv_done.wait(lk, [&]() { return pool.done_count == adaptive_nt; });
+                    std::lock_guard<std::mutex> lk(ring.m);
+                    ring.abort_flag = true;
                 }
-                if (pool.io_err.load(std::memory_order_relaxed)) break;
-                if (!eng->check_cuda(cudaMemcpyAsync(eng->d_weights + off, h_stage[buf_idx], len,
-                        cudaMemcpyHostToDevice, eng->stream), "boot_h2d")) {
-                    break;
+                ring.cv_ring.notify_all();
+                producer.join();
+                {
+                    std::lock_guard<std::mutex> lk(ring.m);
+                    ring.stop = true;
                 }
-                cudaEventRecord(ev[buf_idx], eng->stream);
-                ev_rec[buf_idx] = true;
-                buf_idx ^= 1;
+                ring.cv_go.notify_all();
+                for (int t = 0; t < adaptive_nt; ++t) workers[t].join();
+                boot_io_err = true;
+            } else {
+                bool ev_rec[4] = {false, false, false, false};
+                for (uint64_t ci = 0; ci < num_chunks; ++ci) {
+                    const int s = (int)(ci % (uint64_t)stage_slots);
+                    uint64_t off = 0;
+                    size_t len = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(ring.m);
+                        ring.cv_ring.wait(lk, [&]() {
+                            return ring.state[s] == SLOT_READY || ring.prod_done || ring.io_err.load(std::memory_order_relaxed);
+                        });
+                        if (ring.state[s] != SLOT_READY) {
+                            boot_io_err = true;
+                            break;
+                        }
+                        off = ring.chunk_off[s];
+                        len = ring.chunk_sz[s];
+                        ring.state[s] = SLOT_DMA;
+                    }
+                    // Register each aligned staging buffer once right after its first read completes.
+                    if (stage_aligned_alloc && !stage_reg[s]) {
+                        if (cudaHostRegister(h_stage[s], CHUNK + 4096, cudaHostRegisterDefault) == cudaSuccess) {
+                            stage_reg[s] = true;
+                        } else {
+                            (void)cudaGetLastError();
+                        }
+                    }
+                    if (!eng->check_cuda(cudaMemcpyAsync(eng->d_weights + off, h_stage[s], len,
+                            cudaMemcpyHostToDevice, eng->stream), "boot_h2d")) {
+                        {
+                            std::lock_guard<std::mutex> lk(ring.m);
+                            ring.abort_flag = true;
+                        }
+                        ring.cv_ring.notify_all();
+                        boot_io_err = true;
+                        break;
+                    }
+                    cudaEventRecord(ev[s], eng->stream);
+                    ev_rec[s] = true;
+                    // Reclaim the oldest in-flight slot once DMA finishes (or when next wrap needs it).
+                    if (ci + 1 >= (uint64_t)stage_slots) {
+                        const int old_s = (int)((ci + 1) % (uint64_t)stage_slots);
+                        if (ev_rec[old_s]) {
+                            cudaEventSynchronize(ev[old_s]);
+                            ev_rec[old_s] = false;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(ring.m);
+                            ring.state[old_s] = SLOT_EMPTY;
+                        }
+                        ring.cv_ring.notify_all();
+                    }
+                    // Also non-blockingly reclaim any earlier finished slot so readers never stall.
+                    for (int k = 0; k < stage_slots; ++k) {
+                        if (ev_rec[k] && cudaEventQuery(ev[k]) == cudaSuccess) {
+                            ev_rec[k] = false;
+                            {
+                                std::lock_guard<std::mutex> lk(ring.m);
+                                if (ring.state[k] == SLOT_DMA) ring.state[k] = SLOT_EMPTY;
+                            }
+                            ring.cv_ring.notify_all();
+                        }
+                    }
+                }
+                producer.join();
+                {
+                    std::lock_guard<std::mutex> lk(ring.m);
+                    ring.stop = true;
+                }
+                ring.cv_go.notify_all();
+                for (int t = 0; t < adaptive_nt; ++t) workers[t].join();
+                eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_sync");
+                boot_io_err = boot_io_err || ring.io_err.load(std::memory_order_relaxed) || eng->poisoned;
             }
-            {
-                std::lock_guard<std::mutex> lk(pool.m);
-                pool.stop = true;
-            }
-            pool.cv_go.notify_all();
-            for (int t = 0; t < adaptive_nt; ++t) workers[t].join();
-            eng->check_cuda(cudaStreamSynchronize(eng->stream), "boot_sync");
-            boot_io_err = pool.io_err.load(std::memory_order_relaxed) || eng->poisoned;
+        }
+        if (alloc_thread.joinable()) {
+            alloc_thread.join();
+            t_alloc = std::chrono::steady_clock::now();
+            if (!alloc_ok.load(std::memory_order_acquire) || eng->poisoned) boot_io_err = true;
         }
         for (int t = 0; t < adaptive_nt; ++t) {
             if (fds[t] >= 0) close(fds[t]);
         }
-        if (stage_registered) {
-            if (h_stage[0]) { (void)cudaHostUnregister(h_stage[0]); free(h_stage[0]); }
-            if (h_stage[1]) { (void)cudaHostUnregister(h_stage[1]); free(h_stage[1]); }
+        if (stage_aligned_alloc) {
+            for (int s = 0; s < stage_slots; ++s) {
+                if (stage_reg[s] && h_stage[s]) (void)cudaHostUnregister(h_stage[s]);
+                if (h_stage[s]) free(h_stage[s]);
+            }
         } else {
-            if (h_stage[0]) cudaFreeHost(h_stage[0]);
-            if (h_stage[1]) cudaFreeHost(h_stage[1]);
+            for (int s = 0; s < stage_slots; ++s) {
+                if (h_stage[s]) cudaFreeHost(h_stage[s]);
+            }
         }
     }
-    cudaEventDestroy(ev[0]);
-    cudaEventDestroy(ev[1]);
+    if (alloc_thread.joinable()) alloc_thread.join();
+    for (int s = 0; s < stage_slots; ++s) {
+        if (ev[s]) cudaEventDestroy(ev[s]);
+    }
     if (boot_io_err || eng->poisoned) {
         pro6000_engine_destroy(eng);
         return nullptr;
@@ -9790,14 +9949,13 @@ void* pro6000_engine_create(
     eng->boot_seconds = std::chrono::duration<double>(t1 - t0).count();
     eng->publish_stats_locked();
     const double open_ms = std::chrono::duration<double, std::milli>(t_open - t0).count();
-    const double alloc_ms = std::chrono::duration<double, std::milli>(t_alloc - t_open).count();
     const double h2d_ms = std::chrono::duration<double, std::milli>(t_h2d - t_alloc).count();
     const double swz_ms = std::chrono::duration<double, std::milli>(t_swz - t_h2d).count();
     const double gctx_ms = std::chrono::duration<double, std::milli>(t_gctx - t_swz).count();
     const double graph_ms = std::chrono::duration<double, std::milli>(t1 - t_gctx).count();
     fprintf(stderr,
-        "PRO6000_BOOT_PROFILE: mode=%s | threads=%d | open_ms=%.1f | alloc_ms=%.1f | h2d_ms=%.1f | swz_ms=%.1f | gctx_ms=%.1f | graph_ms=%.1f | total_ms=%.1f\n",
-        boot_mode, adaptive_nt, open_ms, alloc_ms, h2d_ms, swz_ms, gctx_ms, graph_ms, eng->boot_seconds * 1000.0);
+        "PRO6000_BOOT_PROFILE: mode=%s | threads=%d | slots=%d | open_ms=%.1f | stage_ms=%.1f | alloc_ms=%.1f | h2d_ms=%.1f | swz_ms=%.1f | gctx_ms=%.1f | graph_ms=%.1f | total_ms=%.1f\n",
+        boot_mode, adaptive_nt, stage_slots, open_ms, stage_ms, alloc_ms, h2d_ms, swz_ms, gctx_ms, graph_ms, eng->boot_seconds * 1000.0);
     fprintf(stderr,
         "PRO6000_LIVE_ENGINE_READY: weights=%.2f GiB | boot=%.2fs | slots=%d | kv_pages=%d (%d tok) | mtp=%s(d5) | pdl=ON | cublaslt=%s | chunk=%d | prefix_cache=gpu\n",
         data_len / (1024.0 * 1024.0 * 1024.0), eng->boot_seconds, eng->max_slots,

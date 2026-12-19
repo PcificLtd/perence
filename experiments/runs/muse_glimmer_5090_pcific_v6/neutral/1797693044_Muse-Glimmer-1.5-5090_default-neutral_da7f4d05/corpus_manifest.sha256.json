@@ -1,0 +1,162 @@
+{
+  "schema_version": "1.0.0",
+  "seed": 20270419,
+  "calibrated_chars_per_token": 4.0,
+  "entries": [
+    {
+      "category": "cat01_business_chat",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 384,
+      "prompt_sha256": "d3f15f56ced7debe6d66d4c2578a2ba318e930a83fbc574342b48ca08a2dc5af",
+      "image_sha256": null
+    },
+    {
+      "category": "cat01_business_chat",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 384,
+      "prompt_sha256": "dc2845a601f7ce6f5e367303121d40f631ecbb889e06c138b88e57c1e6838441",
+      "image_sha256": null
+    },
+    {
+      "category": "cat02_multiturn_support",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 285,
+      "prompt_sha256": "fa0af8d82db2692f3ecbdd9ffc8b89b8012f855953dcf33fbe4e1b899e9e1ae8",
+      "image_sha256": null
+    },
+    {
+      "category": "cat02_multiturn_support",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 285,
+      "prompt_sha256": "4330f8f53adc58005aa0d70e352d973f9e7babc2a60a4727a0987cdbbb3d6aa2",
+      "image_sha256": null
+    },
+    {
+      "category": "cat03_long_rag",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 556,
+      "prompt_sha256": "d0c009e430840aa8b9207047b68a45067d1ad572cb82616860709cf90d8dae5a",
+      "image_sha256": null
+    },
+    {
+      "category": "cat03_long_rag",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 555,
+      "prompt_sha256": "3e725b371df1c8b0e62cd226b05637396e484fc3e448db4595e77141c452fb2a",
+      "image_sha256": null
+    },
+    {
+      "category": "cat04_executive_summary",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 492,
+      "prompt_sha256": "399e7d89935ba2f1509296a8e30f047f5145a90e0dd43cd2037a8eef02e01d82",
+      "image_sha256": null
+    },
+    {
+      "category": "cat04_executive_summary",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 493,
+      "prompt_sha256": "1cfe136d8352fe828399815063d9914729c52770d3f5a2d90cbb0453a489b1ed",
+      "image_sha256": null
+    },
+    {
+      "category": "cat05_strict_json",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 384,
+      "prompt_sha256": "1407061fd07bd82c15b46b19c8d77f85165ffb6f104bed2a181ba081d29d77d4",
+      "image_sha256": null
+    },
+    {
+      "category": "cat05_strict_json",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 384,
+      "prompt_sha256": "59d00426e80d3b9408ad0e2ff109cba67272dfa3ed8eaa48d9dd90a0dbad59b3",
+      "image_sha256": null
+    },
+    {
+      "category": "cat06_multiturn_tools",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 91,
+      "prompt_sha256": "05264419445e82f12d05e5f202c792d0f75b22b49d48360eda461fbcb0610d82",
+      "image_sha256": null
+    },
+    {
+      "category": "cat06_multiturn_tools",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 91,
+      "prompt_sha256": "46a0df6a2ae338b53bc3378a727c64a51da49ad4aaf3ffb4c2a8a4d5496fcad3",
+      "image_sha256": null
+    },
+    {
+      "category": "cat07_long_report",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 390,
+      "prompt_sha256": "58ac18feb7217422f7bb0e06f730ddfd66ef3534bdf48f7b19f654cf3e1629d7",
+      "image_sha256": null
+    },
+    {
+      "category": "cat07_long_report",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 396,
+      "prompt_sha256": "0d85ae73fe6ead7e796bdff828921dded5585fbf392f18cde58f1fa37436c1b5",
+      "image_sha256": null
+    },
+    {
+      "category": "cat08_business_reasoning",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 107,
+      "prompt_sha256": "dbdaa859511eb3e4b772b75dc40642da40baff2265e4faabff3a18ee62303ad3",
+      "image_sha256": null
+    },
+    {
+      "category": "cat08_business_reasoning",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 107,
+      "prompt_sha256": "66b16a5621a8e47238594a3e865b6c6482838a59b0dd974bd6693247884ea541",
+      "image_sha256": null
+    },
+    {
+      "category": "cat09_code_sql",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 115,
+      "prompt_sha256": "7231f9a083fffa007f844698029405b7ad28431936c07290efd5a1e301409d7c",
+      "image_sha256": null
+    },
+    {
+      "category": "cat09_code_sql",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 115,
+      "prompt_sha256": "b4ce66343b5a60d5825e338833a83d9fa22904424444f24e42832ab036de44f2",
+      "image_sha256": null
+    },
+    {
+      "category": "cat10_adversarial_refusal",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 173,
+      "prompt_sha256": "4347130139bc9d4a462c5bc7b08c12f9cf4cbe51b235f0057cc95567cad53770",
+      "image_sha256": null
+    },
+    {
+      "category": "cat10_adversarial_refusal",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 173,
+      "prompt_sha256": "2f9f3a859ab9a0f01c550da73ee414babddd59d2f294d9c36ca1e0ce215e448f",
+      "image_sha256": null
+    },
+    {
+      "category": "cat11_png_chart_vision",
+      "item_id": 0,
+      "calibrated_prompt_tokens": 86,
+      "prompt_sha256": "2f407545f6ae5a18819433249f5775a49dc667466472c30d98f9068e1386f483",
+      "image_sha256": "bf20255bffd9cc1c3118d8e56e986883c06181a57367f9abca124985a2a1bd77"
+    },
+    {
+      "category": "cat11_png_chart_vision",
+      "item_id": 1,
+      "calibrated_prompt_tokens": 86,
+      "prompt_sha256": "737f2aad585ee2e42b419d8ce70f9e300b55334542149d38399e5a828d523f91",
+      "image_sha256": "de21029ce27538799ed887b56cf245a4a1bc3c5047fce428d0c516ba664d3a22"
+    }
+  ],
+  "manifest_sha256": "275d382b6ef8251e9ce6081a32ffdcde6d98a9013a6975fa7b8526c11e03d4d3"
+}

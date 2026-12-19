@@ -1,0 +1,62 @@
+{
+  "schema_version": "2.0.0",
+  "run_id": "1797693430_Muse-Glimmer-1.5-5090_default-neutral_b96ab92a",
+  "engine_label": "Muse-Glimmer-1.5-5090",
+  "model": "Muse-Glimmer-1.5-30B-NVFP4",
+  "lane": "default-neutral",
+  "profile": "quick",
+  "seed": 20270419,
+  "is_holdout": false,
+  "mix_profile": "text-only-renorm",
+  "corpus_manifest_sha256": "275d382b6ef8251e9ce6081a32ffdcde6d98a9013a6975fa7b8526c11e03d4d3",
+  "tokenizer_audit": "proxy-only",
+  "ecu_probe_enabled": false,
+  "ws_supported": false,
+  "ws_fallback_reason": null,
+  "lag_report": {
+    "canary_samples": 173,
+    "canary_lag_p99_ms": 1.157694,
+    "dispatch_lag_p99_ms": 0.0,
+    "valid": true,
+    "invalid_reason": null
+  },
+  "valid": true,
+  "invalid_reason": null,
+  "invalid_reasons": [],
+  "room_temp_c": null,
+  "thermal_comparable": false,
+  "parity_passed": null,
+  "parity_cross_host_verified": false,
+  "parity_status": "SINGLE_HOST_ONLY (not cross-host verified)",
+  "thermal_summary_sha256": "44a18b89d46fe02b69b93d38e662c3d786618c8ed99d5c2832219e4b85a2e99d",
+  "thermal_telemetry_csv_sha256": "062309cc8bbfdb8e7e6f36f548ba343e3ece131e4fc03409bb92b0f067dc87c5",
+  "runtime_parity_report_sha256": "23c60e2d2b0ffca580bb9dbf3708cc36f06dc80ab3fea19e2ed8185b55e68bb4",
+  "h2_status": "measured (n=3 cold boots)",
+  "h2_boot_samples_ms": [
+    2179.422804,
+    2304.890572,
+    2024.3689180000001
+  ],
+  "n128k_status": "N/A (not run in profile)",
+  "b4_isolation_status": "N/A (neutral lane lacks tenant headers)",
+  "b5_normalized_jain": null,
+  "b6_recovery_pass_rate": null,
+  "b7_mem_drift_mib_per_hr": null,
+  "w_turns_attempted": 0,
+  "w_turns_succeeded": 0,
+  "wave_summaries": [],
+  "power_attribution": {
+    "power_source": "gpu-nvml-only",
+    "total_joules_per_valid_tok": 1.7003970802919708,
+    "above_idle_joules_per_valid_tok": 1.4991048183795619,
+    "usd_per_1m_valid_tok": 0.5710059013871642,
+    "tenant_joule_shares": [
+      3494.316
+    ]
+  },
+  "scenarios_executed": [
+    "H2"
+  ],
+  "host_os": "linux",
+  "host_arch": "x86_64"
+}

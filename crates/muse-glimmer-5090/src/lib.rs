@@ -1,0 +1,28 @@
+pub mod blind_cache;
+pub mod cpu_ref;
+pub mod green_ctx_scheduler;
+pub mod host_caps;
+pub mod l2_arena;
+pub mod live_gpu_ffi;
+pub mod long_context_watchdog;
+pub mod mgbin_format;
+pub mod model_config;
+pub mod server;
+pub mod tokenizer;
+pub mod vision;
+pub mod vram_planner;
+pub mod ws_wire;
+
+pub const RTX5090_SM_COUNT: usize = 170;
+pub const RTX5090_L2_BYTES: usize = 96 * 1024 * 1024;
+pub const RTX5090_HW_MAX_PERSISTING_L2_BYTES: usize = 60 * 1024 * 1024;
+pub const RTX5090_TOTAL_VRAM_BYTES: usize = 32_607 * 1024 * 1024;
+pub const RTX5090_USABLE_VRAM_BYTES: usize = 32_110 * 1024 * 1024;
+pub const RTX5090_REGS_PER_SM: usize = 65_536;
+pub const RTX5090_SMEM_PER_SM_BYTES: usize = 102_400;
+pub const RTX5090_RATED_BW_GBS: f64 = 1_792.0;
+pub const RTX5090_SUSTAINED_BW_GBS: f64 = 1_692.0;
+pub const RTX5090_FP4_DENSE_TFLOPS: f64 = 1_676.0;
+pub const RTX5090_FP16_FP32ACC_TFLOPS: f64 = 209.5;
+pub const RTX5090_MIN_POWER_LIMIT_W: f64 = 300.0;
+pub const RTX5090_DEFAULT_POWER_LIMIT_W: f64 = 600.0;

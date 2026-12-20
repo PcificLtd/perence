@@ -1,0 +1,18 @@
+[package]
+name = "inkling2-weights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dual-format NVFP4/MXFP8 + Spark NVFP4 overlay safetensors loader and 2 MiB-aligned O_DIRECT flat weight image runtime for Inkling 2 Mini."
+
+[dependencies]
+half.workspace = true
+inkling2-core.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+qwen4-core.workspace = true
+qwen4-weights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

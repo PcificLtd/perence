@@ -103,7 +103,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Minimal single-threaded runtime to keep RSS < 10 MiB and CPU < 0.5% on Spark nodes.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

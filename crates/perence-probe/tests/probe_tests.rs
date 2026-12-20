@@ -15,7 +15,7 @@ use tempfile::tempdir;
 fn decode_throttle_reasons_handles_none_and_bitmasks() {
     assert_eq!(decode_throttle_reasons(0), vec!["None"]);
     assert_eq!(decode_throttle_reasons(0x0000_0000_0000_0001), vec!["GpuIdle"]);
-    let combined = 0x0000_0000_0000_0004 | 0x0000_0000_0000_0040; // SwPowerCap + HwThermalSlowdown
+    let combined = 0x0000_0000_0000_0004 | 0x0000_0000_0000_0040;
     let reasons = decode_throttle_reasons(combined);
     assert!(reasons.contains(&"SwPowerCap".to_string()));
     assert!(reasons.contains(&"HwThermalSlowdown".to_string()));
@@ -107,7 +107,6 @@ fn parse_diskstats_and_ib_counters_compute_rates() {
     let c1 = parse_diskstats(d1).expect("nvme0n1 parsed");
     let disk = compute_disk_metrics(&c0, &c1, 1.0);
     assert_eq!(disk.device, "nvme0n1");
-    // 4096 sectors * 512 bytes = 2 MiB/s -> ~2.097 MB/s (or MiB/s)
     assert!((disk.read_mb_s - 2.0).abs() < 0.15, "read_mb_s={}", disk.read_mb_s);
     assert!((disk.write_mb_s - 1.0).abs() < 0.15, "write_mb_s={}", disk.write_mb_s);
 
@@ -124,7 +123,6 @@ fn parse_diskstats_and_ib_counters_compute_rates() {
         name: "rocep1s0f1".into(),
         state: "4: ACTIVE".into(),
         rate: "200 Gb/sec (2X NDR)".into(),
-        // +31_250_000 words * 4 bytes = 125_000_000 bytes = 1.0 Gbps over 1s
         xmit_words: 1_000_000 + 31_250_000,
         rcv_words: 2_000_000 + 62_500_000,
         xmit_wait: 15,
@@ -229,7 +227,6 @@ fn structured_log_parser_and_rotation_tailer() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].level, "INFO");
 
-    // Append line
     let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
     writeln!(f, "ERROR oom_guard active_batch=32").unwrap();
     drop(f);
@@ -237,7 +234,6 @@ fn structured_log_parser_and_rotation_tailer() {
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].level, "ERROR");
 
-    // Rotate file (rename old, write brand new inode)
     fs::rename(&log_path, dir.path().join("engine.log.1")).unwrap();
     fs::write(&log_path, "INFO rotated ttft_ms=120.0\n").unwrap();
     let third = tailer.poll("spark-node-1", &mut next_id);
@@ -265,4 +261,17 @@ fn cached_process_clone_clears_interval_major_fault_deltas() {
     assert_eq!(reused[0].major_faults, 7);
     assert_eq!(reused[0].gpu_mem_mib, 21500.0);
     assert_eq!(reused[0].delta_major_faults, 0);
+}
+
+#[test]
+fn prev_majflt_prunes_exited_pids_while_keeping_active_baselines() {
+    use perence_probe::nvml::prune_stale_majflt;
+    use std::collections::HashMap;
+
+    let mut prev = HashMap::from([(101u32, 5u64), (202u32, 9u64), (303u32, 12u64)]);
+    prune_stale_majflt(&mut prev, &[202, 404]);
+    assert_eq!(prev.len(), 1);
+    assert_eq!(prev.get(&202), Some(&9));
+    assert!(!prev.contains_key(&101));
+    assert!(!prev.contains_key(&303));
 }

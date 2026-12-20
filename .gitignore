@@ -1,4 +1,4 @@
-/target/
+target/
 /target-linux/
 /target-x64/
 /target_linux/
@@ -7,5 +7,6 @@
 *.ptx
 .DS_Store
 *.log
-web/PerenceUI/node_modules/
+web/**/node_modules/
 web/PerenceUI/dist/
+AutoFA/

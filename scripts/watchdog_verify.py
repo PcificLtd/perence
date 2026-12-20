@@ -9,6 +9,11 @@ and prints a full audit report:
    vs UNEXPECTED ZERO-HIT / DEAD CANDIDATE.
 2. Every SM-starved hot kernel (`launches > 100` and `max_grid_ctas < 64` on 170-SM RTX 5090).
 3. Explicit PASS / FAIL verdict on every performance-invariant and correctness tripwire.
+
+`--hardware-profile gb10_inkling` applies the additive Inkling policy on the same verified
+GB10 hardware: sweep payloads use `reasoning_effort` instead of Qwen4 `chat_template_kwargs`,
+and Inkling-only tripwires (zero `cudaMallocManaged` hot-path calls, Green Context pair
+availability, `inkling_*` kernel coverage) are added. `auto` / `gb10` behavior is unchanged.
 """
 
 from __future__ import annotations
@@ -122,8 +127,6 @@ EXPECTED_ZERO_HIT_RULES: list[tuple[str, tuple[str, ...]]] = [
     )),
 ]
 
-# Kernels that MUST be loaded in the cubin on discrete wide-SM Blackwell (`sm_120a`, >= 120 SMs).
-# Missing any of these means the wrong `.cu` entry point (e.g. bare `qwen4_sm120.cu`) was compiled!
 WIDE_SM120A_REQUIRED_LOADED_KERNELS: tuple[str, ...] = (
     "moe_w4a4_tma_down_reduce_rtx5090_sm120a",
     "moe_w4a4_tma_down_reduce_2strip_rtx5090_sm120a",
@@ -134,8 +137,6 @@ WIDE_SM120A_REQUIRED_LOADED_KERNELS: tuple[str, ...] = (
     "fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a",
 )
 
-# Kernels that MUST be treated as unexpected zero-hits on wide-SM Blackwell if they never run during
-# a full live sweep (even if their name contains a generic prefix above).
 RTX5090_MUST_HIT_KERNELS: tuple[str, ...] = (
     "moe_w4a4_tma_down_reduce_rtx5090_sm120a",
     "moe_w4a4_tma_down_reduce_m16_v34_sm120",
@@ -150,20 +151,13 @@ RTX5090_MUST_HIT_KERNELS: tuple[str, ...] = (
 )
 
 
-# Verified DGX Spark GB10 counters (`spark-0799` / `spark-1990`): an `sm_121a` build on 48 SMs
-# with 121 GiB of unified LPDDR5X that the GPU and CPU share.
 GB10_VERIFIED_HARDWARE: dict[str, Any] = {
     "arch": "sm_121a",
     "sm_count": 48,
     "unified_memory": True,
 }
 
-# Kernels whose dispatch is gated off on GB10: zero hits are expected there and stay unexpected
-# zero-hits on every other hardware profile.
 GB10_EXPECTED_ZERO_HIT_RULES: list[tuple[str, tuple[str, ...]]] = [
-    # `should_use_gdn_chunk32_v36`, `should_use_small_n_w4a4_v36`, and the wide-SM m16 MoE TMA
-    # path require `sm_count >= 120` and a discrete device, so a 48-SM UMA GB10 never dispatches
-    # these.
     ("gb10_wide_sm_only_dispatch", (
         "gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120",
         "gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120",
@@ -172,17 +166,12 @@ GB10_EXPECTED_ZERO_HIT_RULES: list[tuple[str, tuple[str, ...]]] = [
         "moe_w4a4_tma_down_reduce_m16_v34_sm120",
         "moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120",
     )),
-    # `should_use_vram_resident_ple` returns false on unified memory, and zero-sync verify packing
-    # (`pack_dflash2_verify_ctrl_v36_sm120`) requires VRAM-resident PLE, so GB10 keeps the host-RAM
-    # PLE gather path.
     ("gb10_uma_ple_host_gather", (
         "engram_gather_dequant_dual_f32_fp16_v35_sm120",
         "pack_dflash2_verify_ctrl_v36_sm120",
     )),
 ]
 
-# Kernels that only execute when VRAM-resident PLE is enabled (e.g. 96 GiB Pro 6000) and are
-# expected zero-hit when host-RAM PLE (`dequant_fp8_engram_to_f32`) is active (e.g. 32 GiB RTX 5090).
 VRAM_PLE_ONLY_KERNELS: tuple[str, ...] = (
     "engram_gather_dequant_dual_f32_fp16_v35_sm120",
     "pack_dflash2_verify_ctrl_v36_sm120",
@@ -214,22 +203,49 @@ def auto_hardware_policy(hw: dict[str, Any]) -> HardwarePolicy:
 
 GB10_POLICY = HardwarePolicy(
     "gb10",
-    # Archived `experiments/runs/spark_1990_bench/architecture_sm121.md` measured 9.6K = 1425.8 ms
-    # and 39.9K = 5952 ms (6.7K tok/s) on GB10. The discrete limits carry 1.053x / 1.025x headroom
-    # over the 289.7 ms / 1248.3 ms RTX 5090 baselines (`experiments/INDEX_5090.md`), so the same
-    # headroom over the archived Spark numbers gives 1500 ms / 6100 ms.
     prefill_9k6_limit_ms=1500.0,
     prefill_40k_limit_ms=6100.0,
-    # Pinning 18 MiB of the 24 MiB L2 during decode starved prefill (exp-044), so GB10 pins no
-    # persisting L2 window at all.
     l2_c1_decode_min_mib=0.0,
     l2_c1_decode_max_mib=0.0,
 )
 
+GB10_INKLING_POLICY = HardwarePolicy(
+    "gb10_inkling",
+    prefill_9k6_limit_ms=1500.0,
+    prefill_40k_limit_ms=6100.0,
+    l2_c1_decode_min_mib=0.0,
+    l2_c1_decode_max_mib=0.0,
+)
+
+GB10_INKLING_REQUIRED_GREEN_CONTEXT_PAIRS: tuple[tuple[int, int], ...] = ((32, 16), (40, 8))
+
+
+def normalize_green_context_pairs(raw: Any) -> set[tuple[int, int]]:
+    """Normalizes Green Context pair reports (`"32/16"` strings or `[32, 16]` sequences)."""
+    pairs: set[tuple[int, int]] = set()
+    if not isinstance(raw, (list, tuple, set)):
+        return pairs
+    for item in raw:
+        parts: list[Any] = []
+        if isinstance(item, str):
+            parts = item.replace("/", " ").split()
+        elif isinstance(item, (list, tuple)):
+            parts = list(item)
+        if len(parts) == 2:
+            try:
+                pairs.add((int(parts[0]), int(parts[1])))
+            except (TypeError, ValueError):
+                continue
+    return pairs
+
 
 def resolve_hardware_policy(requested: str, hw: dict[str, Any]) -> HardwarePolicy:
-    """Returns the tripwire policy for `requested` (`auto` or `gb10`), verifying GB10 hardware."""
-    if requested != "gb10":
+    """Returns the tripwire policy for `requested` (`auto`, `gb10`, or `gb10_inkling`).
+
+    `gb10` and `gb10_inkling` run on the same verified DGX Spark GB10 hardware signature
+    (`sm_121a`, 48 SMs, unified memory) and refuse to proceed on any other hardware.
+    """
+    if requested not in ("gb10", "gb10_inkling"):
         return auto_hardware_policy(hw)
     mismatched = [
         f"{key}={hw.get(key)!r} (expected {want!r})"
@@ -240,7 +256,7 @@ def resolve_hardware_policy(requested: str, hw: dict[str, Any]) -> HardwarePolic
         raise HardwareProfileError(
             "hardware does not match the verified DGX Spark GB10 signature: " + ", ".join(mismatched)
         )
-    return GB10_POLICY
+    return GB10_POLICY if requested == "gb10" else GB10_INKLING_POLICY
 
 
 def prefill40k_settle_seconds(unified_memory: bool) -> float:
@@ -252,15 +268,23 @@ def classify_zero_hit_kernels(
     kernels: list[dict[str, Any]],
     *,
     gb10: bool = False,
+    gb10_inkling: bool = False,
 ) -> tuple[dict[str, list[str]], list[str]]:
-    """Classifies `launches == 0` kernels into expected allowlist buckets vs unexpected candidates."""
+    """Classifies `launches == 0` kernels into expected allowlist buckets vs unexpected candidates.
+
+    Additive `gb10_inkling` mode runs on GB10 hardware (so the GB10 rules apply), drops the
+    Qwen4 wide-SM must-hit set, and stops generic Qwen4 buckets from masking dead `inkling_*`
+    kernels (vision/trace buckets still apply).
+    """
+    if gb10_inkling:
+        gb10 = True
     expected: dict[str, list[str]] = {}
     unexpected: list[str] = []
     rules = EXPECTED_ZERO_HIT_RULES + (GB10_EXPECTED_ZERO_HIT_RULES if gb10 else [])
     gb10_allowlisted = {
         nd for _, needles in GB10_EXPECTED_ZERO_HIT_RULES for nd in needles
     } if gb10 else set()
-    must_hit = set(RTX5090_MUST_HIT_KERNELS) - gb10_allowlisted
+    must_hit = set() if gb10_inkling else set(RTX5090_MUST_HIT_KERNELS) - gb10_allowlisted
     vram_ple_active = any(
         str(entry.get("name", "")) == "engram_gather_dequant_dual_f32_fp16_v35_sm120"
         and int(entry.get("launches", 0)) > 0
@@ -290,7 +314,14 @@ def classify_zero_hit_kernels(
                 matched_bucket = bucket
                 break
         if matched_bucket is not None:
-            expected.setdefault(matched_bucket, []).append(name)
+            if (
+                gb10_inkling
+                and name.startswith("inkling_")
+                and matched_bucket not in ("vision_no_images", "diagnostic_trace_ring")
+            ):
+                unexpected.append(name)
+            else:
+                expected.setdefault(matched_bucket, []).append(name)
         else:
             unexpected.append(name)
     return expected, unexpected
@@ -313,10 +344,6 @@ def find_sm_starved_hot_kernels(
     return starved
 
 
-# Heavy GPU compute/decode kernels that MUST NEVER be SM-starved (`max_grid_ctas < 64`) on
-# wide-SM discrete Blackwell GPUs (>= 120 SMs). Control/plan/reduction kernels (e.g.
-# `moe_w4a4_group_and_plan_m16_v34_sm120` or `qsa_decode_topk_splitk_pick_hi_v35_sm120`) are
-# genuinely 1..8-CTA kernels and are intentionally excluded from this set.
 HEAVY_WORK_KERNEL_SUBSTRINGS: tuple[str, ...] = (
     "qsa_decode_topk_from_keys",
     "qsa_decode_score_splitk",
@@ -375,7 +402,6 @@ def evaluate_tripwires(
     if policy is None:
         policy = auto_hardware_policy(profile_hardware or {})
 
-    # 1. CUDA Graph eager ratio <= 2% (MaskedEager tracked separately and included honestly!)
     eager_ratio = float(health.get("eager_decode_ratio", 0.0))
     graphed = int(health.get("graphed_decode_steps", 0))
     eager = int(health.get("eager_decode_steps", 0))
@@ -392,7 +418,6 @@ def evaluate_tripwires(
         f"ratio={effective_eager_ratio * 100:.2f}% (limit <= 2.00%)",
     )
 
-    # 2. Zero cuCtxSetLimit calls during dual-stream execution
     dual_limit_calls = int(health.get("cu_ctx_set_limit_during_dual_stream", 0))
     total_limit_calls = int(health.get("cu_ctx_set_limit_calls", 0))
     rep.add(
@@ -401,8 +426,6 @@ def evaluate_tripwires(
         f"during_dual_stream={dual_limit_calls} total={total_limit_calls}",
     )
 
-    # 3. L2 persist policy: 0 MiB on B>=64 prefill, C=1 decode pin inside the hardware profile's
-    #    window (>= 30 MiB on discrete wide-L2 Blackwell, 0 MiB on the 24 MiB GB10 L2), releases ~= restores
     pf_l2 = int(health.get("l2_persist_bytes_during_prefill_b64", 0))
     c1_l2 = int(health.get("l2_persist_bytes_during_c1_decode", 0))
     rel = int(health.get("l2_persist_releases", 0))
@@ -422,7 +445,6 @@ def evaluate_tripwires(
         f"(expect {l2_expect}) releases={rel} restores={rst}",
     )
 
-    # 4. Idle resource hygiene (zero KV/SSM/deletion/ZDR leaks after 5s idle)
     kv_pages = int(health.get("active_kv_pages", 0))
     ssm_slots = int(health.get("active_ssm_slots", 0))
     del_q = int(health.get("pending_deletion_queue_len", 0))
@@ -433,7 +455,6 @@ def evaluate_tripwires(
         f"active_kv_pages={kv_pages} active_ssm_slots={ssm_slots} pending_del={del_q} zdr_unscrubbed={zdr_bad}",
     )
 
-    # 5. Profiler parity self-check
     moe_ok = bool(parity.get("moe_parity_ok", False))
     lm_ok = bool(parity.get("lmhead_parity_ok", False))
     rep.add(
@@ -442,7 +463,6 @@ def evaluate_tripwires(
         f"top_moe={parity.get('top_moe_launched')} ({moe_ok}) top_lmhead={parity.get('top_lmhead_launched')} ({lm_ok})",
     )
 
-    # 6. Strict JSON validity (100%)
     json_ok = int(sweep.get("strict_json_valid", 0))
     json_tot = int(sweep.get("strict_json_total", 0))
     rep.add(
@@ -451,7 +471,6 @@ def evaluate_tripwires(
         f"valid={json_ok}/{json_tot}",
     )
 
-    # 7. Tool Calls validity (100%)
     tc_ok = int(sweep.get("tool_calls_valid", 0))
     tc_tot = int(sweep.get("tool_calls_total", 0))
     rep.add(
@@ -460,28 +479,24 @@ def evaluate_tripwires(
         f"valid={tc_ok}/{tc_tot}",
     )
 
-    # 8. T=0 batch parity (C=1 vs C=4 vs C=16)
     rep.add(
         "t0_batch_parity",
         bool(sweep.get("t0_batch_parity_ok", False)),
         str(sweep.get("t0_batch_parity_detail", "")),
     )
 
-    # 9. Penalty parity
     rep.add(
         "penalty_parity",
         bool(sweep.get("penalty_parity_ok", False)),
         str(sweep.get("penalty_parity_detail", "")),
     )
 
-    # 10. Tenant A/B + DELETE + ZDR isolation
     rep.add(
         "tenant_zdr_isolation",
         bool(sweep.get("tenant_zdr_ok", False)),
         str(sweep.get("tenant_zdr_detail", "")),
     )
 
-    # 11. Concurrency scaling monotonicity
     ladder = sweep.get("ladder_tps", {})
     c1 = float(ladder.get("1", 0.0))
     c4 = float(ladder.get("4", 0.0))
@@ -502,7 +517,6 @@ def evaluate_tripwires(
         f"C16={c16:.1f} ({c16 / max(c8, 1e-6):.2f}x) C32={c32:.1f} ({c32 / max(c16, 1e-6):.2f}x)",
     )
 
-    # 12. 30s Mini-Soak zero errors
     soak_errs = int(sweep.get("mini_soak_errors", 1))
     soak_reqs = int(sweep.get("mini_soak_reqs", 0))
     soak_tps = float(sweep.get("mini_soak_tps", 0.0))
@@ -512,7 +526,6 @@ def evaluate_tripwires(
         f"tps={soak_tps:.1f} reqs={soak_reqs} errs={soak_errs}",
     )
 
-    # 13. Session checkpoint stall guard (short <=512-tok prompts must never block >50ms on save join/mutex)
     ckpt_samples = int(sweep.get("short_prompt_checkpoint_samples", 0))
     ckpt_stall_ms = float(sweep.get("short_prompt_checkpoint_stall_max_ms", 999.0))
     rep.add(
@@ -521,7 +534,6 @@ def evaluate_tripwires(
         f"samples={ckpt_samples} max_ttft_minus_pf_ms={ckpt_stall_ms:.1f}ms (limit <= 50.0ms)",
     )
 
-    # 14. DFlash2 shortlist hit ratio & zero uncaptured Rep-0 mid-decode graph stall
     sl_rounds = int(sweep.get("dflash2_shortlist_rounds", 0))
     full_rounds = int(sweep.get("dflash2_full_rounds", 0))
     tot_df = sl_rounds + full_rounds
@@ -533,7 +545,6 @@ def evaluate_tripwires(
         f"shortlist={sl_rounds}/{tot_df} ({sl_ratio * 100:.1f}%, min 80%) rep0_spike={rep0_spike:.1f}ms (limit <= 25.0ms)",
     )
 
-    # 15. Strict JSON C=8 speed (>= 0.75x normal C=8) & grammar mask stall (<= 1.5ms/step) + 100% valid
     sj_c8_tps = float(sweep.get("strict_json_c8_tps", 0.0))
     mask_stall = float(sweep.get("grammar_mask_stall_ms_per_step", 999.0))
     sj_ratio = (sj_c8_tps / c8) if c8 > 0 else 0.0
@@ -543,9 +554,6 @@ def evaluate_tripwires(
         f"sj_c8={sj_c8_tps:.1f} tok/s ({sj_ratio:.2f}x of C8={c8:.1f}, min 0.75x) mask_wait={mask_stall:.3f}ms/step (limit <= 1.5ms) valid={json_ok}/{json_tot}",
     )
 
-    # 16. Prefill TTFT ceiling (RTX 5090 @ 2895 MHz: 9.6K <= 305ms, 40K <= 1280ms;
-    #     RTX PRO 6000 Server Edition @ 2430 MHz / 1597 GB/s: 1.12x -> 9.6K <= 345ms, 40K <= 1435ms;
-    #     GB10 carries the same headroom over the archived Spark numbers)
     hw = profile_hardware or {}
     is_pro6000 = int(hw.get("sm_count", 0)) >= 188 and int(hw.get("l2_mib", 0)) >= 128
     lim_9k6 = policy.prefill_9k6_limit_ms
@@ -558,8 +566,6 @@ def evaluate_tripwires(
         f"9.6K={ttft_9k6:.1f}ms (limit <= {lim_9k6:.0f}ms) 40K={ttft_40k:.1f}ms (limit <= {lim_40k:.0f}ms)",
     )
 
-    # 17. Long-context QSA sparse decode (pos >= 16K) AND concurrent decode (C=4..32) MUST stay
-    #     CUDA-graph-captured (never silent eager fallback!).
     lc_g = int(sweep.get("long_ctx_graphed_decode_steps", 0))
     lc_e = int(sweep.get("long_ctx_eager_decode_steps", 0))
     lc_tot = lc_g + lc_e
@@ -576,8 +582,6 @@ def evaluate_tripwires(
         f"conc(C4..32): graphed={cc_g} eager={cc_e} ({cc_ratio * 100:.1f}%, limit <=8%)",
     )
 
-    # 18. Discrete wide-SM Blackwell (sm_120a, >= 120 SMs) arch, spec-lockout, 80 MiB L2 cap,
-    #     and heavy-kernel SM-starvation hygiene.
     sm_count = int(hw.get("sm_count", 170))
     l2_mib = float(hw.get("l2_mib", 96.0))
     max_persist_l2_mib = float(hw.get("max_persisting_l2_mib", 60.0))
@@ -590,6 +594,10 @@ def evaluate_tripwires(
         if is_discrete_wide
         else []
     )
+    is_gb10_inkling = policy.name == "gb10_inkling"
+    missing_inkling_kernels = (
+        [] if any(name.startswith("inkling_") for name in loaded_names) else ["<no inkling_* kernel loaded>"]
+    ) if is_gb10_inkling else []
     wrong_arch_hits = [
         str(k["name"])
         for k in kernels_list
@@ -598,12 +606,16 @@ def evaluate_tripwires(
             "sm120a" in str(k.get("name", ""))
             if policy.name == "gb10"
             else (
-                "sm121" in str(k.get("name", ""))
-                or "uma_only" in str(k.get("name", ""))
-                or (
-                    is_discrete_wide
-                    and l2_mib >= 96.0
-                    and str(k.get("name", "")) == "moe_w4a4_tma_down_reduce_v34_sm120"
+                ("sm120a" in str(k.get("name", "")) or str(k.get("name", "")) in WIDE_SM120A_REQUIRED_LOADED_KERNELS)
+                if is_gb10_inkling
+                else (
+                    "sm121" in str(k.get("name", ""))
+                    or "uma_only" in str(k.get("name", ""))
+                    or (
+                        is_discrete_wide
+                        and l2_mib >= 96.0
+                        and str(k.get("name", "")) == "moe_w4a4_tma_down_reduce_v34_sm120"
+                    )
                 )
             )
         )
@@ -619,9 +631,6 @@ def evaluate_tripwires(
     sj_emit = float(sweep.get("strict_json_c8_spec_avg_emit", 0.0))
     tc_rounds = int(sweep.get("tool_calls_c8_spec_rounds", 0))
     tc_emit = float(sweep.get("tool_calls_c8_spec_avg_emit", 0.0))
-    # On PRO 6000 (188 SMs, 128 MiB L2), plain C=4/C=8 prose intentionally runs fused B<=8 plain
-    # decode (>=700 / >=1050 tok/s) rather than concurrent spec, while structured JSON C=8 and
-    # Tool Calls C=8 MUST still run concurrent spec (proving spec is not locked out).
     c48_spec_or_pro6000_plain_ok = (c48_rounds > 0 and c48_emit > 1.05) or (
         is_pro6000 and c4 >= 700.0 and c8 >= 1050.0
     )
@@ -640,6 +649,7 @@ def evaluate_tripwires(
     l2_cap_ok = (not l2_cap_checked) or l2_arena_mode == "ssm-only" or c1_l2 > 60 * 1024 * 1024
     t18_ok = (
         (not missing_wide_sm120a)
+        and (not missing_inkling_kernels)
         and (not wrong_arch_hits)
         and spec_lockout_ok
         and l2_cap_ok
@@ -649,6 +659,7 @@ def evaluate_tripwires(
         "arch_and_spec_lockout_hygiene",
         t18_ok,
         f"missing_wide_sm120a={missing_wide_sm120a} "
+        f"missing_inkling={missing_inkling_kernels} "
         f"wrong_arch={wrong_arch_hits} "
         f"c4_c8_spec=({c48_rounds}r,{c48_emit:.2f}tok/r) "
         f"json_c8_spec=({sj_rounds}r,{sj_emit:.2f}tok/r) "
@@ -656,6 +667,28 @@ def evaluate_tripwires(
         f"l2_c1={c1_l2 / (1024 * 1024):.1f}MiB/{max_persist_l2_mib:.0f}MiB "
         f"starved_heavy={[k['name'] for k in starved_heavy]}",
     )
+
+    if is_gb10_inkling:
+        managed_raw = health.get("cuda_malloc_managed_calls")
+        if managed_raw is None:
+            managed_raw = sweep.get("cuda_malloc_managed_hot_path_calls")
+        managed_calls = int(managed_raw) if managed_raw is not None else None
+        rep.add(
+            "inkling_managed_memory_zero",
+            managed_calls == 0,
+            f"cuda_malloc_managed_calls={managed_calls} (expect 0; missing counter fails)",
+        )
+        raw_pairs = health.get("green_context_pairs")
+        if raw_pairs is None:
+            raw_pairs = sweep.get("green_context_pairs")
+        available_pairs = normalize_green_context_pairs(raw_pairs)
+        missing_pairs = [p for p in GB10_INKLING_REQUIRED_GREEN_CONTEXT_PAIRS if p not in available_pairs]
+        rep.add(
+            "inkling_green_context_pairs",
+            not missing_pairs,
+            f"available={sorted(available_pairs)} required={list(GB10_INKLING_REQUIRED_GREEN_CONTEXT_PAIRS)} "
+            f"missing={missing_pairs}",
+        )
 
     return rep
 
@@ -684,8 +717,6 @@ def http_json(
 
 PROFILE_COUNTERS_PATH = "/debug/profile?counters=1"
 
-# Every counter the tripwires read. A counter read that lacks one fails the run instead of
-# defaulting to zero and silently passing a check.
 PROFILE_COUNTER_KEYS = (
     "hardware",
     "last_request",
@@ -723,6 +754,18 @@ def profile_counters(base_url: str, *, require_last_request: bool = True) -> dic
     return prof
 
 
+def thinking_payload(*, gb10_inkling: bool = False, reasoning_effort: str = "none") -> dict[str, Any]:
+    """Thinking-control payload: Qwen4 `chat_template_kwargs` vs gb10_inkling `reasoning_effort`.
+
+    When `gb10_inkling` is active the sweep sends `reasoning_effort` (`"low"` / `"none"`)
+    instead of Qwen4's `chat_template_kwargs: {enable_thinking: false}`; otherwise the
+    Qwen4 payload is returned unchanged.
+    """
+    if gb10_inkling:
+        return {"reasoning_effort": reasoning_effort}
+    return {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def chat_req(
     base_url: str,
     model: str,
@@ -730,6 +773,8 @@ def chat_req(
     *,
     max_tokens: int = 128,
     temperature: float = 0.2,
+    gb10_inkling: bool = False,
+    reasoning_effort: str = "none",
     extra: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float = 120.0,
@@ -739,8 +784,8 @@ def chat_req(
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+    body.update(thinking_payload(gb10_inkling=gb10_inkling, reasoning_effort=reasoning_effort))
     if extra:
         body.update(extra)
     t0 = time.perf_counter()
@@ -773,6 +818,8 @@ def chat_sse_ttft(
     *,
     max_tokens: int = 16,
     temperature: float = 0.0,
+    gb10_inkling: bool = False,
+    reasoning_effort: str = "none",
     extra: dict[str, Any] | None = None,
     timeout: float = 180.0,
 ) -> dict[str, Any]:
@@ -784,8 +831,8 @@ def chat_sse_ttft(
         "temperature": temperature,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+    body.update(thinking_payload(gb10_inkling=gb10_inkling, reasoning_effort=reasoning_effort))
     if extra:
         body.update(extra)
     req = urllib.request.Request(
@@ -836,14 +883,20 @@ def _spec_round_totals(base_url: str) -> tuple[int, int]:
     return int(cs["rounds"]), int(cs["total_emitted"])
 
 
-def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
+def run_live_sweep(
+    base_url: str, model: str, soak_secs: int, gb10_inkling: bool = False
+) -> dict[str, Any]:
     sweep: dict[str, Any] = {}
 
-    # Reset kernel coverage right before sweep so counts reflect the live sweep cleanly.
+    def _chat_req(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return chat_req(*args, gb10_inkling=gb10_inkling, **kwargs)
+
+    def _chat_sse_ttft(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return chat_sse_ttft(*args, gb10_inkling=gb10_inkling, **kwargs)
+
     http_json(f"{base_url}/debug/kernel-coverage/reset", method="POST", payload={})
 
-    # 1. Warmup + Concurrency Ladder C=1, 4, 8, 16, 32 (2 reps each, keep rep 2 steady state)
-    chat_req(base_url, model, "Warm up the server briefly.", max_tokens=24, temperature=0.0)
+    _chat_req(base_url, model, "Warm up the server briefly.", max_tokens=24, temperature=0.0)
     ladder_tps: dict[str, float] = {}
     conc_g_steady = conc_e_steady = 0
     c48_r0 = c48_t0 = 0
@@ -862,7 +915,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
                 cg0, ce0 = _cov_decode_counts(base_url)
             t0 = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
-                outs = list(ex.map(lambda p: chat_req(base_url, model, p, max_tokens=128, temperature=0.2), prompts))
+                outs = list(ex.map(lambda p: _chat_req(base_url, model, p, max_tokens=128, temperature=0.2), prompts))
             dt = time.perf_counter() - t0
             if measure_steady:
                 cg1, ce1 = _cov_decode_counts(base_url)
@@ -886,12 +939,9 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     )
     sweep["ladder_tps"] = ladder_tps
 
-    # 2. 9.6K & 40K Prefill SSE TTFT probes (verifies L2 unpin at B>=64, QSA=4096, and Tripwires 16 & 17)
-    # Use distinct prefixes so 9.6K and 40K never collide, and take best of 2 reps on 9.6K so
-    # first-ever 8192 cuBLASLt plan init doesn't skew steady-state TTFT.
     chunk_9k6 = "Blackwell memory hierarchy streaming telemetry probe token block. " * 940
     r9k6_reps = [
-        chat_sse_ttft(base_url, model, f"[wd-9k6-r{r}] {chunk_9k6}\nReply with OK.", max_tokens=16, temperature=0.0, timeout=180.0)
+        _chat_sse_ttft(base_url, model, f"[wd-9k6-r{r}] {chunk_9k6}\nReply with OK.", max_tokens=16, temperature=0.0, timeout=180.0)
         for r in range(2)
     ]
     r9k6 = min(r9k6_reps, key=lambda x: x["ttft_ms"])
@@ -901,7 +951,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
 
     long_chunk = "Distributed tensor core scheduling and persistent cache residency block. " * 3950
     lc_g0, lc_e0 = _cov_decode_counts(base_url)
-    r40k = chat_sse_ttft(
+    r40k = _chat_sse_ttft(
         base_url,
         model,
         f"[wd-40k-r0] {long_chunk}\nSummarize the key architectural concepts above in three concise sentences.",
@@ -922,14 +972,11 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         flush=True,
     )
 
-    # On UMA / GB10, `prefill40k` triggers an async background L2 session checkpoint write
-    # (~450-600 ms over shared LPDDR5X). Let it finish before `wd-ss-0` times Rep-0 verify_ms.
     hw_now = profile_counters(base_url).get("hardware", {})
     settle_s = prefill40k_settle_seconds(bool(hw_now.get("unified_memory", False)))
     if settle_s > 0.0:
         time.sleep(settle_s)
 
-    # 2b. Single-stream technical English decode (Tripwire 14: DFlash2 shortlist >= 80% + zero Rep-0 spike)
     prof_before_ss = profile_counters(base_url)
     tech_prompts = [
         "Explain in detail how B-tree page splits preserve balanced lookup latency on NVMe SSDs.",
@@ -939,7 +986,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     ss_verify_per_round: list[float] = []
     ss_rounds_list: list[int] = []
     for idx, (prompt, temp) in enumerate([(tech_prompts[0], 0.0), (tech_prompts[1], 0.0), (tech_prompts[2], 0.2)]):
-        chat_sse_ttft(base_url, model, f"[wd-ss-{idx}] {prompt}", max_tokens=256, temperature=temp, timeout=120.0)
+        _chat_sse_ttft(base_url, model, f"[wd-ss-{idx}] {prompt}", max_tokens=256, temperature=temp, timeout=120.0)
         p_after = profile_counters(base_url)
         lr = p_after["last_request"]
         rnd = max(int(lr["decode_rounds"]), 1)
@@ -964,7 +1011,6 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         flush=True,
     )
 
-    # 3. Strict JSON C=8 (3 reps = 24 reqs, Tripwire 6 & Tripwire 15)
     prof_before_sj = profile_counters(base_url)
     json_schema = {
         "type": "json_schema",
@@ -988,11 +1034,10 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     json_failures: list[str] = []
     sj_rep_tps: list[float] = []
     services = ["auth", "billing", "search", "router", "cache", "indexer", "worker", "gateway"]
-    # Warm up 1 unmeasured C=8 rep so one-time masked Stage-2 CUDA graph capture doesn't skew steady-state speed.
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         list(
             ex.map(
-                lambda s: chat_req(
+                lambda s: _chat_req(
                     base_url,
                     model,
                     f"Return a detailed JSON health report for the {s} service listing 8 diagnostic checks with a 1-sentence metric summary for each check.",
@@ -1009,7 +1054,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             outs = list(
                 ex.map(
-                    lambda s: chat_req(
+                    lambda s: _chat_req(
                         base_url,
                         model,
                         f"Return a detailed JSON health report for the {s} service listing 8 diagnostic checks with a 1-sentence metric summary for each check.",
@@ -1062,7 +1107,6 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         flush=True,
     )
 
-    # 4. Tool Calls C=8 (3 reps = 24 reqs)
     tc_r0, tc_t0 = _spec_round_totals(base_url)
     tools = [
         {
@@ -1089,7 +1133,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             outs = list(
                 ex.map(
-                    lambda r: chat_req(
+                    lambda r: _chat_req(
                         base_url,
                         model,
                         f"Call get_cluster_metrics for region {r} over the last 15 minutes.",
@@ -1128,10 +1172,9 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         flush=True,
     )
 
-    # 4b. Short-prompt identical-prefix Tool Calls C=1 x 3 (Tripwire 13: zero checkpoint join/mutex stall)
     ckpt_stalls: list[float] = []
     for rep in range(3):
-        r_tc = chat_sse_ttft(
+        r_tc = _chat_sse_ttft(
             base_url,
             model,
             f"Call get_cluster_metrics for region us-east-{rep} over the last 15 minutes.",
@@ -1151,27 +1194,25 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         flush=True,
     )
 
-    # 5. Mixed 4 decoders + 4x 8K prefills (exercises Dual-Stream Green Context)
     p8k = "Concurrent streaming memory architecture analysis block. " * 1050
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         futs = [
-            ex.submit(chat_req, base_url, model, f"Explain distributed consensus step #{i}.", max_tokens=160, temperature=0.2)
+            ex.submit(_chat_req, base_url, model, f"Explain distributed consensus step #{i}.", max_tokens=160, temperature=0.2)
             for i in range(4)
         ] + [
-            ex.submit(chat_req, base_url, model, f"{p8k}\nSummarize key point #{i}.", max_tokens=24, temperature=0.0)
+            ex.submit(_chat_req, base_url, model, f"{p8k}\nSummarize key point #{i}.", max_tokens=24, temperature=0.0)
             for i in range(4)
         ]
         mixed_outs = [f.result() for f in futs]
     sweep["mixed_completed"] = len(mixed_outs)
     print(f"  [mixed] completed={len(mixed_outs)}/8", flush=True)
 
-    # 6. T=0 Batch Parity (C=1 vs C=4 vs C=16 identical deterministic factual prompt)
     det_prompt = "Write the exact integers from 1 to 20 separated by commas with no extra words."
-    r_c1 = chat_req(base_url, model, det_prompt, max_tokens=64, temperature=0.0)["content"].strip()
+    r_c1 = _chat_req(base_url, model, det_prompt, max_tokens=64, temperature=0.0)["content"].strip()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        r_c4 = [f.result()["content"].strip() for f in [ex.submit(chat_req, base_url, model, det_prompt, max_tokens=64, temperature=0.0) for _ in range(4)]]
+        r_c4 = [f.result()["content"].strip() for f in [ex.submit(_chat_req, base_url, model, det_prompt, max_tokens=64, temperature=0.0) for _ in range(4)]]
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        r_c16 = [f.result()["content"].strip() for f in [ex.submit(chat_req, base_url, model, det_prompt, max_tokens=64, temperature=0.0) for _ in range(16)]]
+        r_c16 = [f.result()["content"].strip() for f in [ex.submit(_chat_req, base_url, model, det_prompt, max_tokens=64, temperature=0.0) for _ in range(16)]]
     pref_len = min(40, len(r_c1))
     c4_match = sum(1 for x in r_c4 if x[:pref_len] == r_c1[:pref_len])
     c16_match = sum(1 for x in r_c16 if x[:pref_len] == r_c1[:pref_len])
@@ -1179,10 +1220,9 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     sweep["t0_batch_parity_detail"] = f"prefix_{pref_len}_match c4={c4_match}/4 c16={c16_match}/16 sample={r_c1[:48]!r}"
     print(f"  [t0_parity] {sweep['t0_batch_parity_detail']}", flush=True)
 
-    # 7. Penalty Parity
     pen_prompt = "Repeat the word alpha twenty times separated by spaces."
-    unpen = chat_req(base_url, model, pen_prompt, max_tokens=48, temperature=0.0)["content"]
-    pen = chat_req(
+    unpen = _chat_req(base_url, model, pen_prompt, max_tokens=48, temperature=0.0)["content"]
+    pen = _chat_req(
         base_url,
         model,
         pen_prompt,
@@ -1194,9 +1234,8 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     sweep["penalty_parity_detail"] = f"unpen_len={len(unpen)} pen_len={len(pen)} differs={pen.strip() != unpen.strip()}"
     print(f"  [penalty] {sweep['penalty_parity_detail']}", flush=True)
 
-    # 8. Tenant A/B + DELETE + ZDR isolation probe
     run_id = f"wd-run-{int(time.time())}"
-    chat_req(
+    _chat_req(
         base_url,
         model,
         "Remember project codename ORION-7741.",
@@ -1204,7 +1243,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         temperature=0.0,
         headers={"x-perence-tenant-id": "tenant-a", "x-perence-run-id": run_id},
     )
-    chat_req(
+    _chat_req(
         base_url,
         model,
         "Private ZDR request: reply OK.",
@@ -1221,7 +1260,6 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     sweep["tenant_zdr_detail"] = f"delete_status={del_status}"
     print(f"  [tenant_zdr] {sweep['tenant_zdr_detail']}", flush=True)
 
-    # 9. Compact Mini-Soak (C=4 continuous for `soak_secs`)
     t_end = time.perf_counter() + soak_secs
     soak_toks = 0
     soak_reqs = 0
@@ -1234,7 +1272,7 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
         while time.perf_counter() < t_end:
             idx += 1
             try:
-                out = chat_req(
+                out = _chat_req(
                     base_url,
                     model,
                     f"Worker {wid} item {idx}: summarize GPU cache coherency briefly.",
@@ -1258,7 +1296,6 @@ def run_live_sweep(base_url: str, model: str, soak_secs: int) -> dict[str, Any]:
     sweep["mini_soak_errors"] = soak_errs
     print(f"  [mini_soak {soak_secs}s] tps={sweep['mini_soak_tps']} reqs={soak_reqs} errs={soak_errs}", flush=True)
 
-    # 10. 5s idle leak settle
     time.sleep(5.0)
     return sweep
 
@@ -1271,12 +1308,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json-out", default="", help="Optional path to save full JSON audit report")
     parser.add_argument(
         "--hardware-profile",
-        choices=("auto", "gb10"),
+        choices=("auto", "gb10", "gb10_inkling"),
         default="auto",
         help=(
             "Tripwire hardware policy. `auto` keeps the RTX 5090 / PRO 6000 detection. `gb10` "
             "applies the DGX Spark limits and refuses to run unless the live GPU reports the "
-            "verified GB10 counters."
+            "verified GB10 counters. `gb10_inkling` applies the additive Inkling limits on the "
+            "same verified GB10 hardware (reasoning_effort payloads, zero cudaMallocManaged "
+            "hot-path calls, Green Context pairs 32/16 + 40/8, inkling_* kernel coverage)."
         ),
     )
     parser.add_argument(
@@ -1296,16 +1335,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
     print(f"Hardware policy: {policy.name}", flush=True)
-    sweep = run_live_sweep(base, args.model, args.soak_secs)
+    sweep = run_live_sweep(base, args.model, args.soak_secs, policy.name == "gb10_inkling")
     sweep["l2_arena_mode"] = args.l2_arena_mode
 
     _, coverage = http_json(f"{base}/debug/kernel-coverage", method="GET")
     _, ecu = http_json(f"{base}/debug/ecu", method="GET")
 
     kernels = coverage.get("kernels", [])
-    expected_zero, unexpected_zero = classify_zero_hit_kernels(kernels, gb10=policy.name == "gb10")
+    expected_zero, unexpected_zero = classify_zero_hit_kernels(
+        kernels,
+        gb10=policy.name in ("gb10", "gb10_inkling"),
+        gb10_inkling=policy.name == "gb10_inkling",
+    )
     profile_hw = profile["hardware"]
-    starvation_threshold = profile_hw["sm_count"] if policy.name == "gb10" else 64
+    starvation_threshold = profile_hw["sm_count"] if policy.name in ("gb10", "gb10_inkling") else 64
     starved = find_sm_starved_hot_kernels(
         kernels, min_launches=100, max_ctas_threshold=starvation_threshold
     )

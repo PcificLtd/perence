@@ -147,9 +147,7 @@ impl ProbeSampler {
 
 #[cfg(target_os = "macos")]
 fn sample_macos_cpu_fallback(cores: usize) -> (f64, Vec<f64>) {
-    // Lightweight getloadavg fallback on macOS to avoid spawning subprocesses at 5 Hz.
     let mut load = [0.0f64; 3];
-    // SAFETY: libc::getloadavg writes up to 3 f64s.
     let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
     let pct = if n > 0 && cores > 0 {
         ((load[0] / cores as f64) * 100.0).clamp(0.0, 100.0)

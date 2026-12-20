@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import unittest
@@ -127,6 +128,28 @@ def gb10_coverage() -> dict:
     return cov
 
 
+def gb10_inkling_hardware() -> dict:
+    """Same verified GB10 silicon signature as `gb10_hardware` (sm_121a, 48 SMs, unified)."""
+    return gb10_hardware()
+
+
+def gb10_inkling_coverage() -> dict:
+    """Healthy gb10_inkling coverage: 0.0 MiB L2 pin, zero managed allocs, both Green pairs."""
+    cov = gb10_coverage()
+    cov["health"]["cuda_malloc_managed_calls"] = 0
+    cov["health"]["green_context_pairs"] = ["32/16", "40/8"]
+    cov["kernels"] = [
+        {"name": "inkling_gemv_nvfp4_w4a16", "launches": 4000, "min_grid_ctas": 48, "max_grid_ctas": 48},
+        {"name": "inkling_moe_router_top8", "launches": 400, "min_grid_ctas": 48, "max_grid_ctas": 48},
+        {"name": "inkling_rmsnorm_bf16", "launches": 3000, "min_grid_ctas": 48, "max_grid_ctas": 48},
+    ]
+    return cov
+
+
+def gb10_inkling_sweep() -> dict:
+    return gb10_sweep()
+
+
 class WatchdogVerifyTests(unittest.TestCase):
     def test_healthy_snapshot_passes_all_tripwires(self) -> None:
         cov = healthy_coverage()
@@ -160,7 +183,7 @@ class WatchdogVerifyTests(unittest.TestCase):
         cov["health"]["active_kv_pages"] = 3
         sw = healthy_sweep()
         sw["strict_json_valid"] = 23
-        sw["ladder_tps"]["16"] = 1200.0  # drops below C=8 (1310.0)
+        sw["ladder_tps"]["16"] = 1200.0
         rep = watchdog_verify.evaluate_tripwires(cov, sw)
         failed = {name for name, ok, _ in rep.checks if not ok}
         self.assertIn("cuda_graph_eager_ratio", failed)
@@ -210,33 +233,28 @@ class WatchdogVerifyTests(unittest.TestCase):
             "max_persisting_l2_mib": 80.0,
             "unified_memory": False,
         }
-        # Healthy PRO 6000 with 80 MiB L2 persist passes Tripwire 18.
         cov_ok = healthy_coverage()
         cov_ok["health"]["l2_persist_bytes_during_c1_decode"] = 80 * 1024 * 1024
         rep_ok = watchdog_verify.evaluate_tripwires(cov_ok, healthy_sweep(), pro6000_hw)
         self.assertTrue(rep_ok.all_passed, f"Unexpected failures: {[c for c in rep_ok.checks if not c[1]]}")
 
-        # 1. Wrong-arch sm121 kernel launch caught.
         cov_arch = healthy_coverage()
         cov_arch["health"]["l2_persist_bytes_during_c1_decode"] = 80 * 1024 * 1024
         cov_arch["kernels"].append({"name": "gdn_recur_sm121_uma", "launches": 10, "min_grid_ctas": 16, "max_grid_ctas": 16})
         rep_arch = watchdog_verify.evaluate_tripwires(cov_arch, healthy_sweep(), pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_arch.checks if not ok})
 
-        # 2. C=4/8 or Strict JSON C=8 or Tool Calls C=8 silent K=1 lockout caught.
         sw_lock = healthy_sweep()
         sw_lock["strict_json_c8_spec_rounds"] = 0
         sw_lock["strict_json_c8_spec_avg_emit"] = 1.00
         rep_lock = watchdog_verify.evaluate_tripwires(cov_ok, sw_lock, pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_lock.checks if not ok})
 
-        # 3. Silent 60 MiB RTX 5090 L2 clamp on 80 MiB PRO 6000 caught.
         cov_l2 = healthy_coverage()
         cov_l2["health"]["l2_persist_bytes_during_c1_decode"] = 60 * 1024 * 1024
         rep_l2 = watchdog_verify.evaluate_tripwires(cov_l2, healthy_sweep(), pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_l2.checks if not ok})
 
-        # 4. SM-starved heavy work kernel (e.g. 8-CTA qsa_decode_topk_from_keys) caught.
         cov_starved = healthy_coverage()
         cov_starved["health"]["l2_persist_bytes_during_c1_decode"] = 80 * 1024 * 1024
         cov_starved["kernels"].append(
@@ -252,7 +270,6 @@ class WatchdogVerifyTests(unittest.TestCase):
             "max_persisting_l2_mib": 80.0,
             "unified_memory": False,
         }
-        # 1. Missing any of the 7 wide-SM *_rtx5090_sm120a kernels from loaded cubin must fail!
         cov_missing = healthy_coverage()
         cov_missing["health"]["l2_persist_bytes_during_c1_decode"] = 80 * 1024 * 1024
         cov_missing["kernels"] = [
@@ -262,7 +279,6 @@ class WatchdogVerifyTests(unittest.TestCase):
         rep_missing = watchdog_verify.evaluate_tripwires(cov_missing, healthy_sweep(), pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_missing.checks if not ok})
 
-        # 2. Launching GB10 8-strip MoE down-reduce fallback on a wide-L2 discrete sm_120 card must fail!
         cov_gb10 = healthy_coverage()
         cov_gb10["health"]["l2_persist_bytes_during_c1_decode"] = 80 * 1024 * 1024
         cov_gb10["kernels"].append(
@@ -271,8 +287,6 @@ class WatchdogVerifyTests(unittest.TestCase):
         rep_gb10 = watchdog_verify.evaluate_tripwires(cov_gb10, healthy_sweep(), pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_gb10.checks if not ok})
 
-        # 3. MaskedEager steps cannot hide inside graphed_decode_steps: must be tracked separately and
-        #    counted against cuda_graph_eager_ratio!
         cov_masked = healthy_coverage()
         cov_masked["health"]["l2_persist_bytes_during_c1_decode"] = 80 * 1024 * 1024
         cov_masked["health"]["masked_eager_decode_steps"] = 30
@@ -297,8 +311,6 @@ class Gb10HardwareProfileTests(unittest.TestCase):
         rep = watchdog_verify.evaluate_tripwires(gb10_coverage(), gb10_sweep(), gb10_hardware(), policy=policy)
         self.assertTrue(rep.all_passed, f"Unexpected failures: {[c for c in rep.checks if not c[1]]}")
 
-        # The unchanged discrete policy must still reject the same GB10 snapshot, so the GB10
-        # limits stay a scoped profile instead of a loosened global threshold.
         auto = watchdog_verify.evaluate_tripwires(gb10_coverage(), gb10_sweep(), gb10_hardware())
         failed = {name for name, ok, _ in auto.checks if not ok}
         self.assertIn("l2_persist_policy", failed)
@@ -377,8 +389,6 @@ class Gb10HardwareProfileTests(unittest.TestCase):
             ],
         )
 
-        # When VRAM PLE IS active (Pro 6000 96 GiB), pack_dflash2_verify_ctrl_v36_sm120
-        # must still be flagged if it had zero hits.
         kernels_vram_ple = [
             {"name": "dequant_fp8_engram_to_f32", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
             {"name": "engram_gather_dequant_dual_f32_fp16_v35_sm120", "launches": 400, "min_grid_ctas": 32, "max_grid_ctas": 32},
@@ -513,22 +523,215 @@ class CounterOnlyProfileQueryTests(unittest.TestCase):
         rep = watchdog_verify.evaluate_tripwires(cov, sw, pro6000_hw)
         self.assertTrue(rep.all_passed, f"Unexpected failures: {[c for c in rep.checks if not c[1]]}")
 
-        # Must still fail if plain C=8 regresses below 1050 tok/s with 0 spec rounds.
         sw_slow = dict(sw)
         sw_slow["ladder_tps"] = {"1": 440.0, "4": 780.0, "8": 920.0, "16": 1700.0, "32": 2550.0}
         rep_slow = watchdog_verify.evaluate_tripwires(cov, sw_slow, pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_slow.checks if not ok})
 
-        # Must still fail if structured JSON or Tool Calls spec is locked out.
         sw_lock = dict(sw)
         sw_lock["tool_calls_c8_spec_rounds"] = 0
         rep_lock = watchdog_verify.evaluate_tripwires(cov, sw_lock, pro6000_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_lock.checks if not ok})
 
-        # Must still fail on RTX 5090 (170 SMs, 96 MiB L2) if c4_c8_spec_rounds == 0.
         rtx5090_hw = {"sm_count": 170, "l2_mib": 96.0, "max_persisting_l2_mib": 60.0, "unified_memory": False}
         rep_5090 = watchdog_verify.evaluate_tripwires(cov, sw, rtx5090_hw)
         self.assertIn("arch_and_spec_lockout_hygiene", {n for n, ok, _ in rep_5090.checks if not ok})
+
+
+class Gb10InklingHardwareProfileTests(unittest.TestCase):
+    def test_gb10_inkling_profile_accepts_healthy_snapshot(self) -> None:
+        policy = watchdog_verify.resolve_hardware_policy("gb10_inkling", gb10_inkling_hardware())
+        self.assertEqual(policy.name, "gb10_inkling")
+        self.assertEqual((policy.prefill_9k6_limit_ms, policy.prefill_40k_limit_ms), (1500.0, 6100.0))
+        self.assertEqual((policy.l2_c1_decode_min_mib, policy.l2_c1_decode_max_mib), (0.0, 0.0))
+        rep = watchdog_verify.evaluate_tripwires(
+            gb10_inkling_coverage(), gb10_inkling_sweep(), gb10_inkling_hardware(), policy=policy
+        )
+        self.assertEqual(len(rep.checks), 20)
+        self.assertTrue(rep.all_passed, f"Unexpected failures: {[c for c in rep.checks if not c[1]]}")
+
+        gb10_policy = watchdog_verify.resolve_hardware_policy("gb10", gb10_hardware())
+        gb10_rep = watchdog_verify.evaluate_tripwires(
+            gb10_coverage(), gb10_sweep(), gb10_hardware(), policy=gb10_policy
+        )
+        self.assertEqual(len(gb10_rep.checks), 18)
+
+    def test_gb10_inkling_mode_refuses_hardware_it_cannot_verify(self) -> None:
+        with self.assertRaises(watchdog_verify.HardwareProfileError):
+            watchdog_verify.resolve_hardware_policy("gb10_inkling", pro6000_hardware())
+        with self.assertRaises(watchdog_verify.HardwareProfileError):
+            watchdog_verify.resolve_hardware_policy("gb10_inkling", {})
+        with self.assertRaises(watchdog_verify.HardwareProfileError):
+            watchdog_verify.resolve_hardware_policy("gb10_inkling", {**gb10_inkling_hardware(), "sm_count": 72})
+        with self.assertRaises(watchdog_verify.HardwareProfileError):
+            watchdog_verify.resolve_hardware_policy(
+                "gb10_inkling", {**gb10_inkling_hardware(), "arch": "sm_120a"}
+            )
+
+    def test_gb10_inkling_catches_managed_allocs_green_pairs_wrong_arch_and_l2_eager(self) -> None:
+        policy = watchdog_verify.resolve_hardware_policy("gb10_inkling", gb10_inkling_hardware())
+
+        def failed_names(cov: dict, sw: dict | None = None) -> set[str]:
+            rep = watchdog_verify.evaluate_tripwires(
+                cov, sw or gb10_inkling_sweep(), gb10_inkling_hardware(), policy=policy
+            )
+            return {name for name, ok, _ in rep.checks if not ok}
+
+        managed = gb10_inkling_coverage()
+        managed["health"]["cuda_malloc_managed_calls"] = 3
+        self.assertIn("inkling_managed_memory_zero", failed_names(managed))
+
+        missing_counter = gb10_inkling_coverage()
+        del missing_counter["health"]["cuda_malloc_managed_calls"]
+        self.assertIn("inkling_managed_memory_zero", failed_names(missing_counter))
+
+        one_pair = gb10_inkling_coverage()
+        one_pair["health"]["green_context_pairs"] = ["32/16"]
+        self.assertIn("inkling_green_context_pairs", failed_names(one_pair))
+
+        seq_pairs = gb10_inkling_coverage()
+        seq_pairs["health"]["green_context_pairs"] = [[40, 8], [32, 16]]
+        self.assertNotIn("inkling_green_context_pairs", failed_names(seq_pairs))
+
+        no_pairs = gb10_inkling_coverage()
+        del no_pairs["health"]["green_context_pairs"]
+        self.assertIn("inkling_green_context_pairs", failed_names(no_pairs))
+
+        wide_sm = gb10_inkling_coverage()
+        wide_sm["kernels"].append({"name": "moe_w4a4_tma_down_reduce_rtx5090_sm120a", "launches": 5})
+        self.assertIn("arch_and_spec_lockout_hygiene", failed_names(wide_sm))
+
+        no_inkling = gb10_inkling_coverage()
+        no_inkling["kernels"] = [
+            {"name": "moe_w4a4_tma_down_reduce_m16_v34_sm120", "launches": 10, "min_grid_ctas": 48, "max_grid_ctas": 48}
+        ]
+        self.assertIn("arch_and_spec_lockout_hygiene", failed_names(no_inkling))
+
+        pinned = gb10_inkling_coverage()
+        pinned["health"]["l2_persist_bytes_during_c1_decode"] = 18 * 1024 * 1024
+        self.assertIn("l2_persist_policy", failed_names(pinned))
+
+        eager = gb10_inkling_coverage()
+        eager["health"]["eager_decode_steps"] = 200
+        self.assertIn("cuda_graph_eager_ratio", failed_names(eager))
+
+    def test_normalize_green_context_pairs_accepts_strings_and_sequences(self) -> None:
+        self.assertEqual(
+            watchdog_verify.normalize_green_context_pairs(["32/16", [40, 8], "bad", [1], None]),
+            {(32, 16), (40, 8)},
+        )
+        self.assertEqual(watchdog_verify.normalize_green_context_pairs(None), set())
+
+    def test_inkling_zero_hit_classification_differs_from_qwen4_default(self) -> None:
+        kernels = [
+            {"name": "inkling_gemv_nvfp4_w4a16", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+            {"name": "gdn_verify_deferred_replay_cluster4_rtx5090_sm120a", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+            {"name": "inkling_vision_patch_embed", "launches": 0, "min_grid_ctas": 0, "max_grid_ctas": 0},
+        ]
+        exp, unexp = watchdog_verify.classify_zero_hit_kernels(kernels)
+        self.assertIn("gdn_verify_deferred_replay_cluster4_rtx5090_sm120a", unexp)
+        self.assertIn("inkling_gemv_nvfp4_w4a16", exp["legacy_or_small_b_or_w4a16_fallback"])
+
+        exp_i, unexp_i = watchdog_verify.classify_zero_hit_kernels(kernels, gb10_inkling=True)
+        self.assertIn("inkling_gemv_nvfp4_w4a16", unexp_i)
+        self.assertIn("inkling_vision_patch_embed", exp_i["vision_no_images"])
+
+    def test_chat_payload_uses_reasoning_effort_only_for_gb10_inkling(self) -> None:
+        captured: dict = {}
+
+        def fake_http_json(_url: str, **kwargs: object) -> tuple[int, dict]:
+            captured.update(kwargs)
+            return 200, {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 1, "prompt_tokens": 2},
+            }
+
+        with mock.patch.object(watchdog_verify, "http_json", fake_http_json):
+            watchdog_verify.chat_req("http://spark:18600", "m", "hi", gb10_inkling=True)
+            self.assertEqual(captured["payload"]["reasoning_effort"], "none")
+            self.assertNotIn("chat_template_kwargs", captured["payload"])
+
+            watchdog_verify.chat_req(
+                "http://spark:18600", "m", "hi", gb10_inkling=True, reasoning_effort="low"
+            )
+            self.assertEqual(captured["payload"]["reasoning_effort"], "low")
+
+            watchdog_verify.chat_req("http://spark:18600", "m", "hi")
+            self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertNotIn("reasoning_effort", captured["payload"])
+
+    def test_sse_payload_uses_reasoning_effort_only_for_gb10_inkling(self) -> None:
+        captured: list = []
+
+        class FakeSseResponse:
+            def __enter__(self) -> "FakeSseResponse":
+                return self
+
+            def __exit__(self, *_exc: object) -> bool:
+                return False
+
+            def __iter__(self):
+                return iter([
+                    b'data: {"choices":[{"delta":{"content":"OK"}}],'
+                    b'"usage":{"prompt_tokens":3,"completion_tokens":1}}\n',
+                    b"data: [DONE]\n",
+                ])
+
+        def fake_urlopen(req: object, timeout: float | None = None) -> FakeSseResponse:
+            captured.append(req)
+            return FakeSseResponse()
+
+        with mock.patch.object(watchdog_verify.urllib.request, "urlopen", fake_urlopen):
+            watchdog_verify.chat_sse_ttft("http://spark:18600", "m", "hi", gb10_inkling=True, reasoning_effort="low")
+            payload = json.loads(captured[-1].data)
+            self.assertEqual(payload["reasoning_effort"], "low")
+            self.assertNotIn("chat_template_kwargs", payload)
+
+            watchdog_verify.chat_sse_ttft("http://spark:18600", "m", "hi")
+            payload = json.loads(captured[-1].data)
+            self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertNotIn("reasoning_effort", payload)
+
+    def test_main_fails_before_sweeping_when_gb10_inkling_hardware_does_not_match(self) -> None:
+        def no_sweep(*_args: object) -> dict:
+            raise AssertionError("live sweep must not run when gb10_inkling hardware is unverified")
+
+        with mock.patch.object(
+            watchdog_verify, "profile_counters", lambda _url, **_kwargs: {"hardware": pro6000_hardware()}
+        ), mock.patch.object(watchdog_verify, "run_live_sweep", no_sweep):
+            code = watchdog_verify.main(
+                ["--url", "http://127.0.0.1:18600", "--hardware-profile", "gb10_inkling"]
+            )
+        self.assertEqual(code, 2)
+
+    def test_main_passes_gb10_inkling_flag_to_sweep(self) -> None:
+        captured: list = []
+
+        def sweep(*args: object) -> dict:
+            captured.append(args)
+            return gb10_inkling_sweep()
+
+        def fake_http_json(url: str, **_kwargs: object) -> tuple[int, dict]:
+            if url.endswith("/debug/kernel-coverage"):
+                return 200, gb10_inkling_coverage()
+            return 200, {}
+
+        with (
+            mock.patch.object(
+                watchdog_verify,
+                "profile_counters",
+                lambda _url, **_kwargs: {"hardware": gb10_inkling_hardware(), "last_request": None},
+            ),
+            mock.patch.object(watchdog_verify, "run_live_sweep", sweep),
+            mock.patch.object(watchdog_verify, "http_json", fake_http_json),
+            mock.patch("builtins.print"),
+        ):
+            code = watchdog_verify.main(
+                ["--url", "http://spark:18600", "--hardware-profile", "gb10_inkling"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][3], True)
 
 
 if __name__ == "__main__":

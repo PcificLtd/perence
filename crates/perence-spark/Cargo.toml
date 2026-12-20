@@ -1,0 +1,32 @@
+[package]
+name = "perence-spark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dedicated NVIDIA DGX Spark (GB10, sm_121a, 48 SMs, 24 MiB L2, 128 GiB UMA LPDDR5X) runtime and OpenAI server for Inkling 2 Mini."
+
+[[bin]]
+name = "perence-spark"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["qwen4-kernels/cuda", "qwen4-server/cuda", "inkling2-model/cuda"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+fancy-regex.workspace = true
+image.workspace = true
+inkling2-core.workspace = true
+inkling2-model.workspace = true
+inkling2-weights.workspace = true
+libc.workspace = true
+perence-probe = { path = "../perence-probe" }
+qwen4-core.workspace = true
+qwen4-kernels.workspace = true
+qwen4-server = { path = "../qwen4-server" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

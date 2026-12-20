@@ -13,11 +13,6 @@ members = [
     "crates/perence-5090",
     "crates/perence-pro6000",
     "crates/NemoChunk-Nano-PB6000",
-    "crates/inkling2-core",
-    "crates/inkling2-weights",
-    "crates/inkling2-model",
-    "crates/perence-spark",
-    "crates/perence-asm",
 ]
 exclude = ["benchmarks/pcific-bench"]
 
@@ -55,9 +50,6 @@ qwen4-kernels = { path = "crates/qwen4-kernels" }
 qwen4-cache = { path = "crates/qwen4-cache" }
 qwen4-rdma = { path = "crates/qwen4-rdma" }
 qwen4-model = { path = "crates/qwen4-model" }
-inkling2-core = { path = "crates/inkling2-core" }
-inkling2-weights = { path = "crates/inkling2-weights" }
-inkling2-model = { path = "crates/inkling2-model" }
 
 [profile.release]
 lto = "thin"

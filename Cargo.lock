@@ -680,45 +680,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inkling2-core"
-version = "0.1.0"
-dependencies = [
- "qwen4-core",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "inkling2-model"
-version = "0.1.0"
-dependencies = [
- "half",
- "inkling2-core",
- "inkling2-weights",
- "qwen4-cache",
- "qwen4-core",
- "qwen4-kernels",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "inkling2-weights"
-version = "0.1.0"
-dependencies = [
- "half",
- "inkling2-core",
- "libc",
- "memmap2",
- "qwen4-core",
- "qwen4-weights",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,10 +915,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "perence-asm"
-version = "0.1.0"
-
-[[package]]
 name = "perence-hub"
 version = "0.1.0"
 dependencies = [
@@ -1013,27 +970,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "perence-spark"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "fancy-regex",
- "image",
- "inkling2-core",
- "inkling2-model",
- "inkling2-weights",
- "libc",
- "perence-probe",
- "qwen4-core",
- "qwen4-kernels",
- "qwen4-server",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

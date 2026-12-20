@@ -32,16 +32,6 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     }
 }
 
-pub fn centered_rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    let n = x.len();
-    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (n as f32);
-    let inv = (mean_sq + eps).sqrt().recip();
-    x.iter()
-        .zip(weight.iter())
-        .map(|(&v, &w)| v * inv * (1.0 + w))
-        .collect()
-}
-
 pub fn rope_apply_inplace(vec: &mut [f32], pos: usize, rope_theta: f32) {
     if rope_theta <= 0.0 {
         return;
@@ -75,47 +65,4 @@ pub fn dflash2_dynamic_conv2(
         out[i] = k_prev[g] * prev[i] + k_curr[g] * curr[i];
     }
     out
-}
-
-pub fn dflash2_transition_score(
-    h_proj: &[f32],
-    pred_codebook_row: &[f32],
-    succ_codebook_row: &[f32],
-) -> f32 {
-    let mut acc = 0.0f32;
-    for i in 0..h_proj.len() {
-        acc += h_proj[i] * pred_codebook_row[i] * succ_codebook_row[i];
-    }
-    acc
-}
-
-pub fn nvfp4_matvec_ref(
-    w_packed: &[u8],
-    scales_fp8: &[u8],
-    scale2: f32,
-    x: &[f32],
-    n_out: usize,
-    k_in: usize,
-) -> Vec<f32> {
-    let mut y = vec![0.0f32; n_out];
-    let k_bytes = k_in / 2;
-    let k_groups = k_in / 16;
-    for (n, yn) in y.iter_mut().enumerate().take(n_out) {
-        let row_w = &w_packed[n * k_bytes..(n + 1) * k_bytes];
-        let row_s = &scales_fp8[n * k_groups..(n + 1) * k_groups];
-        let mut acc = 0.0f32;
-        for (g, &rs) in row_s.iter().enumerate().take(k_groups) {
-            let s = crate::mgbin_format::fp8_e4m3_to_f32(rs) * scale2;
-            let base_k = g * 16;
-            let base_b = g * 8;
-            for b in 0..8 {
-                let byte = row_w[base_b + b];
-                let w0 = crate::mgbin_format::e2m1_nibble_to_f32(byte & 0x0F) * s;
-                let w1 = crate::mgbin_format::e2m1_nibble_to_f32(byte >> 4) * s;
-                acc += w0 * x[base_k + b * 2] + w1 * x[base_k + b * 2 + 1];
-            }
-        }
-        *yn = acc;
-    }
-    y
 }

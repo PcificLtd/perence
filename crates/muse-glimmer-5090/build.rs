@@ -21,7 +21,7 @@ fn main() {
         let status = Command::new(nvcc)
             .args([
                 "-O3",
-                "-std=c++20",
+                "-std=c++17",
                 "--expt-relaxed-constexpr",
                 "-gencode=arch=compute_120a,code=sm_120a",
                 "-Xptxas=-v,-warn-spills",

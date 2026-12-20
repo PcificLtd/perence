@@ -2,7 +2,7 @@
 
 __device__ __forceinline__ uint4 mg5090_ld_ef_u4(const void* p, uint64_t pol) {
     uint4 r;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                  : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                  : "l"(p), "l"(pol));
     return r;
@@ -105,12 +105,23 @@ __global__ __launch_bounds__((NT / 16) * KW * 32, MINB) void mg5090_mxf4_m_pt_ke
     const int h_step_u2 = 8 * xs_ru2;
     const uint4* wp0_c = reinterpret_cast<const uint4*>(w + (size_t)r0 * k_half) + kw * 4 + tid;
     const uint4* wp1_c = reinterpret_cast<const uint4*>(w + (size_t)r1 * k_half) + kw * 4 + tid;
-    const uint2* wsp_c = reinterpret_cast<const uint2*>(ws + (size_t)(n_base + gid + ((tid & 1) << 3)) * k_sc) + kw;
     const uint4* xp_c = reinterpret_cast<const uint4*>(x_pt + (size_t)gid * k_half) + kw * 4 + tid;
     const uint2* xsp_c = reinterpret_cast<const uint2*>(xs + (size_t)gid * k_sc) + kw;
     const int x_step_u4 = KW * 4;
+    constexpr int SC_TILE = (KW == 8) ? 32 : 16;
+    constexpr int SC_U4_PER_ROW = SC_TILE >> 1;
+    const int tid_in_rw = kw * 32 + lane;
+    const int r_ld = tid_in_rw / SC_U4_PER_ROW;
+    const int u4_ld = tid_in_rw % SC_U4_PER_ROW;
+    const int r_sc = gid + ((tid & 1) << 3);
+    const bool ws_aligned16 = ((k_sc & 15) == 0) && ((reinterpret_cast<uintptr_t>(ws) & 15) == 0);
     uint64_t pol;
     asm("createpolicy.fractional.L2::evict_first.b64 %0;" : "=l"(pol));
+
+    __shared__ union {
+        uint2 s_wsc[RW][16][SC_TILE + 1];
+        float sm[RW][KW][16][8];
+    } shmem;
 
     float acc[HT][4];
     #pragma unroll
@@ -118,79 +129,96 @@ __global__ __launch_bounds__((NT / 16) * KW * 32, MINB) void mg5090_mxf4_m_pt_ke
         acc[ht][0] = 0.0f; acc[ht][1] = 0.0f; acc[ht][2] = 0.0f; acc[ht][3] = 0.0f;
     }
 
-    if constexpr (HT <= 7) {
-        if (kw < n_g) {
-            uint4 wv0 = mg5090_ld_ef_u4(wp0_c, pol);
-            uint4 wv1 = mg5090_ld_ef_u4(wp1_c, pol);
-            uint2 sfa = __ldg(wsp_c);
-            for (int g = kw; g < n_g; g += KW) {
-                const int gn = g + KW;
-                uint4 wv0_n, wv1_n;
-                uint2 sfa_n;
-                if (gn < n_g) {
-                    wp0_c += x_step_u4;
-                    wp1_c += x_step_u4;
-                    wsp_c += KW;
-                    wv0_n = mg5090_ld_ef_u4(wp0_c, pol);
-                    wv1_n = mg5090_ld_ef_u4(wp1_c, pol);
-                    sfa_n = __ldg(wsp_c);
-                }
-                mg5090_mxf4_xpose4(wv0, tid);
-                mg5090_mxf4_xpose4(wv1, tid);
-                #pragma unroll
-                for (int ht = 0; ht < HT; ++ht) {
-                    uint4 xv = xp_c[ht * h_step_u4];
-                    uint2 sfb = xsp_c[ht * h_step_u2];
-                    mg5090_mma_m16n8k64_nvfp4(acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3], wv0.x, wv1.x, wv0.y, wv1.y, xv.x, xv.y, sfa.x, sfb.x, acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3]);
-                    mg5090_mma_m16n8k64_nvfp4(acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3], wv0.z, wv1.z, wv0.w, wv1.w, xv.z, xv.w, sfa.y, sfb.y, acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3]);
-                }
-                xp_c += x_step_u4;
-                xsp_c += KW;
-                if (gn < n_g) {
-                    wv0 = wv0_n;
-                    wv1 = wv1_n;
-                    sfa = sfa_n;
+    uint4 wv0, wv1;
+    if (kw < n_g) {
+        wv0 = mg5090_ld_ef_u4(wp0_c, pol);
+        wv1 = mg5090_ld_ef_u4(wp1_c, pol);
+    }
+
+    for (int g_base = 0; g_base < n_g; g_base += SC_TILE) {
+        const int abs_g0 = g_base + (u4_ld << 1);
+        const int row_abs = n_base + r_ld;
+        if (row_abs < N && abs_g0 < n_g) {
+            const uint8_t* ws_row = ws + (size_t)row_abs * k_sc + (size_t)abs_g0 * 8;
+            if (ws_aligned16 && abs_g0 + 1 < n_g) {
+                uint4 sv = mg5090_ld_ef_u4(ws_row, pol);
+                shmem.s_wsc[rw][r_ld][u4_ld << 1] = make_uint2(sv.x, sv.y);
+                shmem.s_wsc[rw][r_ld][(u4_ld << 1) + 1] = make_uint2(sv.z, sv.w);
+            } else {
+                shmem.s_wsc[rw][r_ld][u4_ld << 1] = __ldg(reinterpret_cast<const uint2*>(ws_row));
+                if (abs_g0 + 1 < n_g) {
+                    shmem.s_wsc[rw][r_ld][(u4_ld << 1) + 1] = __ldg(reinterpret_cast<const uint2*>(ws_row + 8));
                 }
             }
         }
-    } else {
-        for (int g = kw; g < n_g; g += KW) {
-            uint4 wv0 = mg5090_ld_ef_u4(wp0_c, pol);
-            uint4 wv1 = mg5090_ld_ef_u4(wp1_c, pol);
-            uint2 sfa = __ldg(wsp_c);
+        __syncthreads();
+        const int gl_lim = min(SC_TILE, n_g - g_base);
+        for (int gl = kw; gl < gl_lim; gl += KW) {
+            const int g = g_base + gl;
+            const int gn = g + KW;
+            uint4 wv0_n, wv1_n;
+            if (gn < n_g) {
+                wp0_c += x_step_u4;
+                wp1_c += x_step_u4;
+                wv0_n = mg5090_ld_ef_u4(wp0_c, pol);
+                wv1_n = mg5090_ld_ef_u4(wp1_c, pol);
+            }
+            const uint2 sfa = shmem.s_wsc[rw][r_sc][gl];
+            uint4 xv_c = __ldg(xp_c);
+            uint2 sfb_c = __ldg(xsp_c);
             mg5090_mxf4_xpose4(wv0, tid);
             mg5090_mxf4_xpose4(wv1, tid);
             #pragma unroll
             for (int ht = 0; ht < HT; ++ht) {
-                uint4 xv = xp_c[ht * h_step_u4];
-                uint2 sfb = xsp_c[ht * h_step_u2];
-                mg5090_mma_m16n8k64_nvfp4(acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3], wv0.x, wv1.x, wv0.y, wv1.y, xv.x, xv.y, sfa.x, sfb.x, acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3]);
-                mg5090_mma_m16n8k64_nvfp4(acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3], wv0.z, wv1.z, wv0.w, wv1.w, xv.z, xv.w, sfa.y, sfb.y, acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3]);
+                uint4 xv_n;
+                uint2 sfb_n;
+                if (ht + 1 < HT) {
+                    xv_n = __ldg(xp_c + (ht + 1) * h_step_u4);
+                    sfb_n = __ldg(xsp_c + (ht + 1) * h_step_u2);
+                }
+                mg5090_mma_m16n8k64_nvfp4(acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3], wv0.x, wv1.x, wv0.y, wv1.y, xv_c.x, xv_c.y, sfa.x, sfb_c.x, acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3]);
+                mg5090_mma_m16n8k64_nvfp4(acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3], wv0.z, wv1.z, wv0.w, wv1.w, xv_c.z, xv_c.w, sfa.y, sfb_c.y, acc[ht][0], acc[ht][1], acc[ht][2], acc[ht][3]);
+                if (ht + 1 < HT) {
+                    xv_c = xv_n;
+                    sfb_c = sfb_n;
+                }
             }
-            wp0_c += x_step_u4;
-            wp1_c += x_step_u4;
-            wsp_c += KW;
             xp_c += x_step_u4;
             xsp_c += KW;
+            if (gn < n_g) {
+                wv0 = wv0_n;
+                wv1 = wv1_n;
+            }
         }
+        __syncthreads();
     }
-    __shared__ float sm[RW][KW][16][8];
     #pragma unroll
     for (int ht = 0; ht < HT; ++ht) {
-        sm[rw][kw][gid][tid * 2] = acc[ht][0];
-        sm[rw][kw][gid][tid * 2 + 1] = acc[ht][1];
-        sm[rw][kw][gid + 8][tid * 2] = acc[ht][2];
-        sm[rw][kw][gid + 8][tid * 2 + 1] = acc[ht][3];
+        shmem.sm[rw][kw][gid][tid * 2] = acc[ht][0];
+        shmem.sm[rw][kw][gid][tid * 2 + 1] = acc[ht][1];
+        shmem.sm[rw][kw][gid + 8][tid * 2] = acc[ht][2];
+        shmem.sm[rw][kw][gid + 8][tid * 2 + 1] = acc[ht][3];
         __syncthreads();
         if (kw == 0) {
             const int row_h = ht * 8;
-            for (int i = lane; i < 128; i += 32) {
-                int rn = i >> 3, m = i & 7;
-                if (row_h + m < M && n_base + rn < N) {
-                    float s = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < KW; ++k) s += sm[rw][k][rn][m];
-                    y[(size_t)(row_h + m) * N + n_base + rn] = __float2bfloat16_rn(s * alpha);
+            for (int i = lane; i < 64; i += 32) {
+                int m = i >> 3, rn = (i & 7) << 1;
+                if (row_h + m < M) {
+                    if (n_base + rn + 1 < N) {
+                        float s0 = 0.0f, s1 = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < KW; ++k) {
+                            s0 += shmem.sm[rw][k][rn][m];
+                            s1 += shmem.sm[rw][k][rn + 1][m];
+                        }
+                        *reinterpret_cast<__nv_bfloat162*>(y + (size_t)(row_h + m) * N + n_base + rn) =
+                            __floats2bfloat162_rn(s0 * alpha, s1 * alpha);
+                    } else if (n_base + rn < N) {
+                        float s0 = 0.0f;
+                        #pragma unroll
+                        for (int k = 0; k < KW; ++k) s0 += shmem.sm[rw][k][rn][m];
+                        y[(size_t)(row_h + m) * N + n_base + rn] = __float2bfloat16_rn(s0 * alpha);
+                    }
                 }
             }
         }

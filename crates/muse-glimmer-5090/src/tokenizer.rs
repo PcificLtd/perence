@@ -85,7 +85,7 @@ pub fn adaptive_tokenize_workers(input_len: usize) -> usize {
     (cores / 2).clamp(1, 24)
 }
 
-const STABLE_CHUNK_BYTES: usize = 16_384;
+const STABLE_CHUNK_BYTES: usize = 4_096;
 
 pub fn split_prefix_stable_ranges(text: &str) -> Vec<(usize, usize)> {
     if text.is_empty() {
@@ -120,7 +120,11 @@ fn push_stable_segment_ranges(
         let search_from = (cur + STABLE_CHUNK_BYTES).max(cur + 1);
         let mut split_at = None;
         for p in search_from..seg_end {
-            if bytes[p - 1] == b'\n' && bytes[p].is_ascii_alphanumeric() {
+            let next_b = bytes[p];
+            if bytes[p - 1] == b'\n'
+                && (next_b & 0xC0) != 0x80
+                && !matches!(next_b, b'\n' | b'\r' | b'/' | 0x0B | 0x0C)
+            {
                 split_at = Some(p);
                 break;
             }
@@ -305,17 +309,27 @@ fn next_pretok_end(s: &str) -> usize {
 
 fn match_word_branch(s: &str, opt_prefix_used: bool) -> Option<usize> {
     let mut upper_end = 0usize;
-    let mut upper_positions: Vec<usize> = Vec::new();
+    let mut upper_stack = [0usize; 32];
+    let mut n_stack = 0usize;
+    let mut upper_overflow: Vec<usize> = Vec::new();
     for (idx, c) in s.char_indices() {
         if is_upper_class(c) {
             upper_end = idx + c.len_utf8();
-            upper_positions.push(upper_end);
+            if n_stack < upper_stack.len() {
+                upper_stack[n_stack] = upper_end;
+                n_stack += 1;
+            } else {
+                upper_overflow.push(upper_end);
+            }
         } else {
             break;
         }
     }
     let mut best_b1: Option<usize> = None;
-    for &start_l in std::iter::once(&0usize).chain(upper_positions.iter()) {
+    let starts = std::iter::once(0usize)
+        .chain(upper_stack[..n_stack].iter().copied())
+        .chain(upper_overflow.iter().copied());
+    for start_l in starts {
         let tail = &s[start_l..];
         let mut l_end = 0usize;
         for (idx, c) in tail.char_indices() {
@@ -635,11 +649,12 @@ impl MuseTokenizer {
         }
     }
 
-    fn encode_bpe_piece(&self, piece: &str, out: &mut Vec<u32>) {
+    fn encode_bpe_piece(&self, piece: &str, mapped: &mut String, out: &mut Vec<u32>) {
         if piece.is_empty() {
             return;
         }
-        let mut mapped = String::with_capacity(piece.len() * 2);
+        mapped.clear();
+        mapped.reserve(piece.len() * 2);
         for &b in piece.as_bytes() {
             mapped.push(self.byte_to_unicode[b as usize]);
         }
@@ -675,11 +690,12 @@ impl MuseTokenizer {
     }
 
     fn encode_plain_segment(&self, seg: &str, out: &mut Vec<u32>) {
+        let mut mapped = String::with_capacity(64);
         let mut i = 0usize;
         while i < seg.len() {
             let step = next_pretok_end(&seg[i..]).max(1);
             let next = (i + step).min(seg.len());
-            self.encode_bpe_piece(&seg[i..next], out);
+            self.encode_bpe_piece(&seg[i..next], &mut mapped, out);
             i = next;
         }
     }

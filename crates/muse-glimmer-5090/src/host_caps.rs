@@ -1,8 +1,6 @@
-use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuCoreInfo {
@@ -282,86 +280,6 @@ pub fn pin_current_thread_to_best_dispatch_core() -> usize {
     let topo = host_topology();
     let _ = apply_cpu_list_to_current_thread(&[topo.best_dispatch_cpu]);
     topo.best_dispatch_cpu
-}
-
-pub fn restore_service_cpus() {
-    let topo = host_topology();
-    let _ = apply_cpu_list_to_current_thread(&topo.service_cpus);
-}
-
-type PoolJob = Box<dyn FnOnce() + Send + 'static>;
-
-struct PoolInner {
-    queue: Mutex<VecDeque<PoolJob>>,
-    cv: Condvar,
-    stop: AtomicBool,
-}
-
-pub struct BoundedWorkerPool {
-    inner: Arc<PoolInner>,
-}
-
-impl BoundedWorkerPool {
-    pub fn spawn(workers: usize, cpus: Vec<usize>) -> Self {
-        let inner = Arc::new(PoolInner {
-            queue: Mutex::new(VecDeque::new()),
-            cv: Condvar::new(),
-            stop: AtomicBool::new(false),
-        });
-        let n = workers.max(1);
-        for _ in 0..n {
-            let ic = Arc::clone(&inner);
-            let cc = cpus.clone();
-            let _ = std::thread::Builder::new()
-                .name("mg5090-pool".to_string())
-                .spawn(move || {
-                    let _ = apply_cpu_list_to_current_thread(&cc);
-                    loop {
-                        let job = {
-                            let mut q = ic.queue.lock().unwrap();
-                            while q.is_empty() && !ic.stop.load(Ordering::Relaxed) {
-                                q = ic.cv.wait(q).unwrap();
-                            }
-                            if ic.stop.load(Ordering::Relaxed) && q.is_empty() {
-                                return;
-                            }
-                            q.pop_front()
-                        };
-                        if let Some(j) = job {
-                            j();
-                        }
-                    }
-                });
-        }
-        Self { inner }
-    }
-
-    pub fn submit<F: FnOnce() + Send + 'static>(&self, f: F) {
-        let mut q = self.inner.queue.lock().unwrap();
-        q.push_back(Box::new(f));
-        self.inner.cv.notify_one();
-    }
-}
-
-impl Drop for BoundedWorkerPool {
-    fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Relaxed);
-        self.inner.cv.notify_all();
-    }
-}
-
-pub fn service_worker_pool() -> &'static BoundedWorkerPool {
-    static POOL: OnceLock<BoundedWorkerPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let topo = host_topology();
-        let workers = (topo.effective_cpus / 2).clamp(1, 16);
-        let cpus = if topo.service_cpus.is_empty() {
-            topo.p_cores.clone()
-        } else {
-            topo.service_cpus.clone()
-        };
-        BoundedWorkerPool::spawn(workers, cpus)
-    })
 }
 
 pub fn detect_effective_cpus() -> usize {

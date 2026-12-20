@@ -9,9 +9,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::model_config::{
-    VISION_MAX_IMAGE_TOKENS, VISION_MERGE_SIZE, VISION_PATCH_SIZE, VISION_PATCH_TEMPORAL,
-};
+use crate::model_config::KvCacheDType;
 use crate::tokenizer::fast_hash_bytes_runtime;
 
 pub const MAX_BLIND_RUN_TTL_SECS: u64 = 300;
@@ -19,6 +17,120 @@ const BLIND_CHUNK_BYTES: usize = 256 * 1024;
 const CLIENT_SUBKEY_LABEL: &[u8] = b"mg5090-kv-v1";
 const OBJECT_KEY_LABEL: &[u8] = b"mg5090-obj-v1";
 const CONFIRM_LABEL: &[u8] = b"mg5090-cfm-v1";
+const KV_PAGE_MAGIC: &[u8; 8] = b"MGKV0001";
+const KV_PAGE_HEADER_BYTES: usize = 8 + 1 + 1 + 2 + 4 + 4 + 4;
+const KV_PAGE_OBJ_MASK: u64 = 1u64 << 63;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BlindKvPageKind {
+    TargetSwa = 1,
+    DraftSwa = 2,
+    GlobalKvPage = 3,
+}
+
+impl BlindKvPageKind {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::TargetSwa),
+            2 => Some(Self::DraftSwa),
+            3 => Some(Self::GlobalKvPage),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindKvPage {
+    pub kind: BlindKvPageKind,
+    pub kv_dtype: KvCacheDType,
+    pub layer_count: u16,
+    pub page_tokens: u32,
+    pub payload: Vec<u8>,
+    pub scales_f32_le: Vec<u8>,
+}
+
+impl BlindKvPage {
+    pub fn validate(&self) -> bool {
+        if self.layer_count == 0 || self.page_tokens == 0 || self.payload.is_empty() {
+            return false;
+        }
+        match self.kv_dtype {
+            KvCacheDType::Fp8E4M3 => {
+                !self.scales_f32_le.is_empty() && self.scales_f32_le.len().is_multiple_of(4)
+            }
+            KvCacheDType::Bf16 => {
+                self.scales_f32_le.is_empty() && self.payload.len().is_multiple_of(2)
+            }
+        }
+    }
+
+    fn encode(&self) -> Option<Vec<u8>> {
+        if !self.validate() {
+            return None;
+        }
+        let payload_len = u32::try_from(self.payload.len()).ok()?;
+        let scales_len = u32::try_from(self.scales_f32_le.len()).ok()?;
+        let dtype_tag = match self.kv_dtype {
+            KvCacheDType::Fp8E4M3 => 1u8,
+            KvCacheDType::Bf16 => 2u8,
+        };
+        let mut out = Vec::with_capacity(
+            KV_PAGE_HEADER_BYTES + self.payload.len() + self.scales_f32_le.len(),
+        );
+        out.extend_from_slice(KV_PAGE_MAGIC);
+        out.push(self.kind as u8);
+        out.push(dtype_tag);
+        out.extend_from_slice(&self.layer_count.to_le_bytes());
+        out.extend_from_slice(&self.page_tokens.to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&scales_len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        out.extend_from_slice(&self.scales_f32_le);
+        Some(out)
+    }
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < KV_PAGE_HEADER_BYTES || &raw[..8] != KV_PAGE_MAGIC {
+            return None;
+        }
+        let kind = BlindKvPageKind::from_u8(raw[8])?;
+        let kv_dtype = match raw[9] {
+            1 => KvCacheDType::Fp8E4M3,
+            2 => KvCacheDType::Bf16,
+            _ => return None,
+        };
+        let layer_count = u16::from_le_bytes([raw[10], raw[11]]);
+        let page_tokens = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let payload_len = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        let scales_len = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]) as usize;
+        let expected = KV_PAGE_HEADER_BYTES
+            .checked_add(payload_len)?
+            .checked_add(scales_len)?;
+        if raw.len() != expected {
+            return None;
+        }
+        let p_end = KV_PAGE_HEADER_BYTES + payload_len;
+        let page = Self {
+            kind,
+            kv_dtype,
+            layer_count,
+            page_tokens,
+            payload: raw[KV_PAGE_HEADER_BYTES..p_end].to_vec(),
+            scales_f32_le: raw[p_end..expected].to_vec(),
+        };
+        page.validate().then_some(page)
+    }
+}
+
+fn chunk_aad(run_key: RunKey, obj_id: u64, chunk_idx: u64) -> [u8; 32] {
+    let mut aad = [0u8; 32];
+    aad[..8].copy_from_slice(&run_key.tenant_id_hash.to_le_bytes());
+    aad[8..16].copy_from_slice(&run_key.run_id_hash.to_le_bytes());
+    aad[16..24].copy_from_slice(&obj_id.to_le_bytes());
+    aad[24..32].copy_from_slice(&chunk_idx.to_le_bytes());
+    aad
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -45,19 +157,6 @@ pub fn lock_and_hide_bytes(ptr: *mut u8, len: usize) -> bool {
     {
         let _ = (ptr, len);
         false
-    }
-}
-
-pub fn advise_hugepages(ptr: *mut u8, len: usize) {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        if len >= 2 * 1024 * 1024 && !ptr.is_null() {
-            let _ = libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (ptr, len);
     }
 }
 
@@ -188,6 +287,11 @@ impl BlindRunCache {
         self.entries.is_empty()
     }
 
+    pub fn has_entry(&mut self, run_key: RunKey, obj_id: u64) -> bool {
+        self.prune_expired(now_secs());
+        self.entries.contains_key(&(run_key, obj_id))
+    }
+
     pub fn prune_expired(&mut self, now: u64) {
         let expired: Vec<(RunKey, u64)> = self
             .entries
@@ -249,12 +353,10 @@ impl BlindRunCache {
             if !fill_random(&mut nonce) {
                 return false;
             }
-            let mut aad = [0u8; 24];
-            aad[..8].copy_from_slice(&run_key.tenant_id_hash.to_le_bytes());
-            aad[8..16].copy_from_slice(&run_key.run_id_hash.to_le_bytes());
-            aad[16..24].copy_from_slice(&(ci as u64).to_le_bytes());
+            let aad = chunk_aad(run_key, obj_id, ci as u64);
             let mut buf = slice.to_vec();
             let Ok(tag) = cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut buf) else {
+                buf.zeroize();
                 return false;
             };
             let mut tag_arr = [0u8; 16];
@@ -299,22 +401,52 @@ impl BlindRunCache {
 
         let mut out = Vec::with_capacity(blob.plain_len);
         for (ci, ch) in blob.chunks.iter().enumerate() {
-            let mut aad = [0u8; 24];
-            aad[..8].copy_from_slice(&run_key.tenant_id_hash.to_le_bytes());
-            aad[8..16].copy_from_slice(&run_key.run_id_hash.to_le_bytes());
-            aad[16..24].copy_from_slice(&(ci as u64).to_le_bytes());
+            let aad = chunk_aad(run_key, obj_id, ci as u64);
             let mut buf = ch.ciphertext.clone();
-            cipher
+            if cipher
                 .decrypt_in_place_detached(
                     Nonce::from_slice(&ch.nonce),
                     &aad,
                     &mut buf,
                     Tag::from_slice(&ch.tag),
                 )
-                .ok()?;
+                .is_err()
+            {
+                buf.zeroize();
+                return None;
+            }
             out.extend_from_slice(&buf);
+            buf.zeroize();
         }
         Some(out)
+    }
+
+    pub fn seal_kv_page(
+        &mut self,
+        run_key: RunKey,
+        page_id: u64,
+        client_key: &[u8],
+        page: &BlindKvPage,
+        ttl_secs: u64,
+    ) -> bool {
+        let Some(mut encoded) = page.encode() else {
+            return false;
+        };
+        let ok = self.seal(run_key, page_id | KV_PAGE_OBJ_MASK, client_key, &encoded, ttl_secs);
+        encoded.zeroize();
+        ok
+    }
+
+    pub fn open_kv_page(
+        &mut self,
+        run_key: RunKey,
+        page_id: u64,
+        client_key: &[u8],
+    ) -> Option<BlindKvPage> {
+        let mut raw = self.open(run_key, page_id | KV_PAGE_OBJ_MASK, client_key)?;
+        let decoded = BlindKvPage::decode(&raw);
+        raw.zeroize();
+        decoded
     }
 
     pub fn erase_run(&mut self, run_key: RunKey) -> usize {
@@ -368,16 +500,4 @@ pub fn smart_resize_muse_vision(
         .map(|(h, w, _)| (h, w))
         .unwrap_or_else(|| (ideal_h.round().max(1.0) as u32, ideal_w.round().max(1.0) as u32));
     (ph * factor, pw * factor)
-}
-
-pub const fn muse_vision_patch_dim() -> usize {
-    VISION_PATCH_TEMPORAL * 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE
-}
-
-pub fn muse_max_merged_tokens(max_tokens: usize) -> usize {
-    max_tokens.min(VISION_MAX_IMAGE_TOKENS)
-}
-
-pub const fn muse_vision_merge_factor() -> usize {
-    VISION_MERGE_SIZE
 }

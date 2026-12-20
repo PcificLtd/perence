@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -246,15 +246,13 @@ async fn write_json(socket: &mut TcpStream, status: &str, body: &Value) -> Resul
 pub async fn run_server(cfg: ServerConfig) -> Result<()> {
     let t_boot = Instant::now();
     let tok_path = cfg.tokenizer_path.clone();
-    let tok_handle = std::thread::spawn(move || -> Arc<MuseTokenizer> {
-        if let Some(p) = tok_path {
-            Arc::new(MuseTokenizer::from_tokenizer_json(&p).unwrap_or_else(|e| {
-                tracing::warn!("tokenizer fallback ({e})");
-                MuseTokenizer::byte_fallback_for_test()
-            }))
-        } else {
-            Arc::new(MuseTokenizer::byte_fallback_for_test())
-        }
+    let tok_handle = std::thread::spawn(move || -> Result<Arc<MuseTokenizer>> {
+        let p = tok_path.ok_or_else(|| {
+            anyhow::anyhow!("missing --tokenizer path (refusing silent byte fallback in production)")
+        })?;
+        let tok = MuseTokenizer::from_tokenizer_json(&p)
+            .with_context(|| format!("failed to load tokenizer from '{p}'"))?;
+        Ok(Arc::new(tok))
     });
 
     let eng = Arc::new(LiveGpuEngine::open(
@@ -266,7 +264,7 @@ pub async fn run_server(cfg: ServerConfig) -> Result<()> {
         cfg.enable_dflash2,
     )?);
 
-    let tokenizer = tok_handle.join().expect("tokenizer thread");
+    let tokenizer = tok_handle.join().expect("tokenizer thread")?;
     let budget = compute_host_budget(
         detect_effective_cpus(),
         detect_effective_ram_bytes(),
@@ -708,11 +706,31 @@ fn expand_mm_placeholders_and_map(
     (
         out_ids,
         Some(VisionInputBatch {
-            embeds_bf16,
+            embeds_bf16: Arc::from(embeds_bf16),
             n_vis_tokens,
             mm_pos_map,
         }),
     )
+}
+
+fn has_json_response_format(rf: Option<&Value>) -> bool {
+    rf.and_then(Value::as_object)
+        .and_then(|m| m.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| matches!(t, "json_schema" | "json_object"))
+}
+
+fn maybe_append_direct_user_channel(
+    prompt: &mut String,
+    response_format: Option<&Value>,
+    max_new_tokens: usize,
+    has_tools: bool,
+) {
+    if prompt.ends_with("<|start|>assistant")
+        && (has_json_response_format(response_format) || (max_new_tokens <= 64 && !has_tools))
+    {
+        prompt.push_str(" to=user<|message|>");
+    }
 }
 
 async fn handle_chat_completions(
@@ -743,13 +761,36 @@ async fn handle_chat_completions(
     let tenant_c = head.tenant_id.clone();
     let run_c = head.run_id.clone();
     let zdr = head.zdr || v.get("store").and_then(|x| x.as_bool()) == Some(false);
+    let cache_key_c = head.cache_key.clone();
+    let cache_ttl = head.cache_ttl_secs;
     let tools_c = tools.clone();
+    let max_new_c = sampling.max_new_tokens;
     let prep = tokio::task::spawn_blocking(move || -> Result<PreparedPrompt> {
         let (mut msgs_mm, vis_opt) = extract_and_encode_vision_for_messages(&rt_c, &msgs)?;
         append_response_format_instruction(&mut msgs_mm, response_format.as_ref());
-        let prompt = render_chat_prompt(&msgs_mm, tools_c.as_deref(), effort, true);
+        let mut prompt = render_chat_prompt(&msgs_mm, tools_c.as_deref(), effort, true);
+        let has_tools = tools_c.as_deref().is_some_and(|t| !t.is_empty());
+        maybe_append_direct_user_channel(
+            &mut prompt,
+            response_format.as_ref(),
+            max_new_c,
+            has_tools,
+        );
         let raw_ids = TokenChunkCache::encode_cached(&tok_c, &prompt);
         let (ids, vis_batch) = expand_mm_placeholders_and_map(raw_ids, vis_opt);
+        if let (Some(ckey), Some(rid)) = (cache_key_c.as_deref(), run_c.as_deref())
+            && !zdr
+        {
+            let rk = RunKey::new(&tenant_c, rid);
+            let raw_toks: Vec<u8> = ids.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let mut bc = rt_c.blind_cache.lock().unwrap();
+            let hit = bc
+                .open(rk, 1, ckey)
+                .is_some_and(|opened| opened == raw_toks);
+            if !hit && !bc.has_entry(rk, 1) {
+                let _ = bc.seal(rk, 1, ckey, &raw_toks, cache_ttl);
+            }
+        }
         let h = (!zdr && vis_batch.is_none())
             .then(|| rolling_tenant_prefix_hashes_64(&tenant_c, &ids, run_c.as_deref()));
         Ok((ids, h, vis_batch))
@@ -759,18 +800,6 @@ async fn handle_chat_completions(
         Ok(t) => t,
         Err(e) => return write_json(socket, "400 Bad Request", &json!({"error": e.to_string()})).await,
     };
-
-    if let (Some(ckey), Some(rid)) = (head.cache_key.as_deref(), head.run_id.as_deref())
-        && !zdr
-    {
-        let rk = RunKey::new(&head.tenant_id, rid);
-        let raw_toks: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        let _ = rt
-            .blind_cache
-            .lock()
-            .unwrap()
-            .seal(rk, 1, ckey, &raw_toks, head.cache_ttl_secs);
-    }
 
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelGuard(Arc::clone(&cancel));
@@ -1573,13 +1602,15 @@ async fn handle_completions(
     let prompt_c = prompt.clone();
     let tokens = tokio::task::spawn_blocking(move || TokenChunkCache::encode_cached(&tok_c, &prompt_c))
         .await?;
+    let hashes = (!head.zdr)
+        .then(|| rolling_tenant_prefix_hashes_64(&head.tenant_id, &tokens, head.run_id.as_deref()));
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelGuard(Arc::clone(&cancel));
     let mut rx = rt.worker.submit_generate(
         head.tenant_id.clone(),
         head.run_id.clone(),
         tokens.clone(),
-        None,
+        hashes,
         sampling,
         !head.zdr,
         Arc::clone(&cancel),
@@ -1975,16 +2006,31 @@ async fn handle_responses_http(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
     });
+    let response_format = v
+        .get("response_format")
+        .or_else(|| v.pointer("/text/format"))
+        .cloned();
+    let sampling = parse_sampling_with_defaults(&v, cfg);
     let tok_c = Arc::clone(&rt.tokenizer);
     let rt_c = Arc::clone(rt);
     let tenant_c = head.tenant_id.clone();
     let run_c = run_id.clone();
     let zdr = head.zdr;
-    let msgs_c = msgs.clone();
+    let mut msgs_c = msgs.clone();
+    append_response_format_instruction(&mut msgs_c, response_format.as_ref());
     let tools_c = tools.clone();
+    let max_new_c = sampling.max_new_tokens;
     let prep = tokio::task::spawn_blocking(move || -> Result<PreparedPrompt> {
-        let (_msgs_mm, vis_opt) = extract_and_encode_vision_for_messages(&rt_c, &msgs_c)?;
-        let prompt = render_chat_prompt(&msgs_c, tools_c.as_deref(), effort, true);
+        let (msgs_mm, vis_opt) = extract_and_encode_vision_for_messages(&rt_c, &msgs_c)?;
+        let prompt = render_chat_prompt(&msgs_mm, tools_c.as_deref(), effort, true);
+        let mut prompt = prompt;
+        let has_tools = tools_c.as_deref().is_some_and(|t| !t.is_empty());
+        maybe_append_direct_user_channel(
+            &mut prompt,
+            response_format.as_ref(),
+            max_new_c,
+            has_tools,
+        );
         let raw_ids = TokenChunkCache::encode_cached(&tok_c, &prompt);
         let (ids, vis_batch) = expand_mm_placeholders_and_map(raw_ids, vis_opt);
         let h = (!zdr && vis_batch.is_none())
@@ -1997,7 +2043,6 @@ async fn handle_responses_http(
         Err(e) => return write_json(socket, "400 Bad Request", &json!({"error": e.to_string()})).await,
     };
 
-    let sampling = parse_sampling_with_defaults(&v, cfg);
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelGuard(Arc::clone(&cancel));
     let mut rx = rt.worker.submit_generate_full(
@@ -2257,7 +2302,7 @@ async fn handle_responses_ws(
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut active_rx: Option<tokio::sync::mpsc::Receiver<WorkerEvent>> = None;
-    let mut active_cancel: Option<Arc<AtomicBool>> = None;
+    let mut active_cancel: Option<CancelGuard> = None;
     let mut active_rid = String::new();
     let mut active_msgs: Vec<Value> = Vec::new();
     let mut active_ids: Vec<u32> = Vec::new();
@@ -2323,7 +2368,7 @@ async fn handle_responses_ws(
                                 }
                             }
                             active_rx = None;
-                            active_cancel = None;
+                            drop(active_cancel.take());
                             active_tools = None;
                             active_ids.clear();
                         }
@@ -2337,7 +2382,7 @@ async fn handle_responses_ws(
                                 )).await;
                             }
                             active_rx = None;
-                            active_cancel = None;
+                            drop(active_cancel.take());
                             active_tools = None;
                             active_ids.clear();
                         }
@@ -2351,7 +2396,7 @@ async fn handle_responses_ws(
                                 )).await;
                             }
                             active_rx = None;
-                            active_cancel = None;
+                            drop(active_cancel.take());
                             active_tools = None;
                             active_ids.clear();
                         }
@@ -2361,9 +2406,7 @@ async fn handle_responses_ws(
                 rd = socket.read(&mut tmp) => {
                     let n = rd?;
                     if n == 0 {
-                        if let Some(c) = active_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
-                        }
+                        drop(active_cancel.take());
                         return Ok(());
                     }
                     buf.extend_from_slice(&tmp[..n]);
@@ -2373,9 +2416,7 @@ async fn handle_responses_ws(
                         buf.drain(..used);
                         match frame.opcode {
                             WsOpcode::Close => {
-                                if let Some(c) = active_cancel.take() {
-                                    c.store(true, Ordering::Relaxed);
-                                }
+                                drop(active_cancel.take());
                                 let _ = socket.write_all(&encode_ws_close_code(1000)).await;
                                 return Ok(());
                             }
@@ -2405,9 +2446,7 @@ async fn handle_responses_ws(
         };
         let ev = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if ev == "response.cancel" {
-            if let Some(c) = active_cancel.take() {
-                c.store(true, Ordering::Relaxed);
-            }
+            drop(active_cancel.take());
             active_rx = None;
             active_ids.clear();
             active_msgs.clear();
@@ -2421,9 +2460,7 @@ async fn handle_responses_ws(
         if ev != "response.create" {
             continue;
         }
-        if let Some(c) = active_cancel.take() {
-            c.store(true, Ordering::Relaxed);
-        }
+        drop(active_cancel.take());
         let rid = next_id("resp");
         let req = v.get("response").unwrap_or(&v);
         let prev = req.get("previous_response_id").and_then(|x| x.as_str());
@@ -2456,13 +2493,27 @@ async fn handle_responses_ws(
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let response_format = req
+            .get("response_format")
+            .or_else(|| req.pointer("/text/format"))
+            .cloned();
+        let sampling = parse_sampling_with_defaults(req, cfg);
         let tok_c = Arc::clone(&rt.tokenizer);
-        let msgs_c = msgs.clone();
+        let mut msgs_c = msgs.clone();
+        append_response_format_instruction(&mut msgs_c, response_format.as_ref());
         let tools_c = tools.clone();
+        let max_new_c = sampling.max_new_tokens;
         let tenant_c = tenant_id.to_string();
         let run_c = run_id.clone();
         let (tokens, hashes) = tokio::task::spawn_blocking(move || {
-            let prompt = render_chat_prompt(&msgs_c, tools_c.as_deref(), effort, true);
+            let mut prompt = render_chat_prompt(&msgs_c, tools_c.as_deref(), effort, true);
+            let has_tools = tools_c.as_deref().is_some_and(|t| !t.is_empty());
+            maybe_append_direct_user_channel(
+                &mut prompt,
+                response_format.as_ref(),
+                max_new_c,
+                has_tools,
+            );
             let ids = TokenChunkCache::encode_cached(&tok_c, &prompt);
             let h = (!zdr).then(|| rolling_tenant_prefix_hashes_64(&tenant_c, &ids, run_c.as_deref()));
             (ids, h)
@@ -2474,7 +2525,7 @@ async fn handle_responses_ws(
             run_id,
             tokens.clone(),
             hashes,
-            parse_sampling_with_defaults(req, cfg),
+            sampling,
             !zdr,
             Arc::clone(&cancel),
         );
@@ -2483,7 +2534,7 @@ async fn handle_responses_ws(
         active_tools = tools;
         active_prompt_len = tokens.len();
         active_cached = 0;
-        active_cancel = Some(cancel);
+        active_cancel = Some(CancelGuard(cancel));
         active_rx = Some(rx);
         active_ids.clear();
         active_splitter = MuseStreamSplitter::new();
@@ -2519,12 +2570,15 @@ async fn handle_realtime_ws(
     let mut instructions = String::new();
     let mut staged_msgs: Vec<Value> = Vec::new();
     let mut staged_tools: Option<Vec<Value>> = None;
+    let mut staged_response_format: Option<Value> = None;
+    let mut staged_temperature: Option<f32> = None;
+    let mut staged_max_output_tokens: Option<usize> = None;
     let mut effort = cfg.default_reasoning_effort;
     let mut live_typing = true;
     let mut draft_text = String::new();
     let mut prefetched_tokens = 0usize;
     let mut active_rx: Option<tokio::sync::mpsc::Receiver<WorkerEvent>> = None;
-    let mut active_cancel: Option<Arc<AtomicBool>> = None;
+    let mut active_cancel: Option<CancelGuard> = None;
     let mut active_rid = String::new();
     let mut active_user_text: Option<String> = None;
     let mut active_ids: Vec<u32> = Vec::new();
@@ -2575,7 +2629,7 @@ async fn handle_realtime_ws(
                                 &json!({"type": "response.done", "response": {"id": active_rid, "status": "completed", "reasoning": reasoning, "output_text": visible}}).to_string(),
                             )).await?;
                             active_rx = None;
-                            active_cancel = None;
+                            drop(active_cancel.take());
                             active_ids.clear();
                         }
                         Some(WorkerEvent::Error(e)) => {
@@ -2583,12 +2637,12 @@ async fn handle_realtime_ws(
                                 &json!({"type": "error", "error": e}).to_string(),
                             )).await;
                             active_rx = None;
-                            active_cancel = None;
+                            drop(active_cancel.take());
                             active_ids.clear();
                         }
                         None => {
                             active_rx = None;
-                            active_cancel = None;
+                            drop(active_cancel.take());
                             active_ids.clear();
                         }
                         _ => {}
@@ -2598,9 +2652,7 @@ async fn handle_realtime_ws(
                 rd = socket.read(&mut tmp) => {
                     let n = rd?;
                     if n == 0 {
-                        if let Some(c) = active_cancel.take() {
-                            c.store(true, Ordering::Relaxed);
-                        }
+                        drop(active_cancel.take());
                         return Ok(());
                     }
                     buf.extend_from_slice(&tmp[..n]);
@@ -2610,9 +2662,7 @@ async fn handle_realtime_ws(
                         buf.drain(..used);
                         match frame.opcode {
                             WsOpcode::Close => {
-                                if let Some(c) = active_cancel.take() {
-                                    c.store(true, Ordering::Relaxed);
-                                }
+                                drop(active_cancel.take());
                                 let _ = socket.write_all(&encode_ws_close_code(1000)).await;
                                 return Ok(());
                             }
@@ -2652,6 +2702,20 @@ async fn handle_realtime_ws(
                     }
                     if let Some(t) = s.get("tools").and_then(|x| x.as_array()) {
                         staged_tools = Some(t.clone());
+                    }
+                    if let Some(rf) = s.get("response_format").or_else(|| s.pointer("/text/format")) {
+                        staged_response_format = if rf.is_null() { None } else { Some(rf.clone()) };
+                    }
+                    if let Some(temp) = s.get("temperature").and_then(|x| x.as_f64()) {
+                        staged_temperature = Some((temp as f32).max(0.0));
+                    }
+                    if let Some(mt) = s
+                        .get("max_output_tokens")
+                        .or_else(|| s.get("max_completion_tokens"))
+                        .or_else(|| s.get("max_tokens"))
+                        .and_then(|x| x.as_u64())
+                    {
+                        staged_max_output_tokens = Some((mt as usize).clamp(1, 32_768));
                     }
                     if let Some(ef) = s.get("reasoning_effort").and_then(|x| x.as_str()) {
                         match ReasoningEffort::parse(ef) {
@@ -2777,9 +2841,7 @@ async fn handle_realtime_ws(
                 }
             }
             "response.create" => {
-                if let Some(c) = active_cancel.take() {
-                    c.store(true, Ordering::Relaxed);
-                }
+                drop(active_cancel.take());
                 let req = v.get("response").unwrap_or(&v);
                 let rid = next_id("resp");
                 let mut msgs = staged_msgs.clone();
@@ -2807,7 +2869,33 @@ async fn handle_realtime_ws(
                         continue;
                     }
                 };
-                let prompt = render_chat_prompt(&msgs, staged_tools.as_deref(), eff, true);
+                let eff_rf = req
+                    .get("response_format")
+                    .or_else(|| req.pointer("/text/format"))
+                    .cloned()
+                    .or_else(|| staged_response_format.clone());
+                let mut sampling = parse_sampling_with_defaults(req, cfg);
+                if req.get("temperature").is_none()
+                    && let Some(t) = staged_temperature
+                {
+                    sampling.temperature = t;
+                }
+                if req.get("max_output_tokens").is_none()
+                    && req.get("max_completion_tokens").is_none()
+                    && req.get("max_tokens").is_none()
+                    && let Some(mt) = staged_max_output_tokens
+                {
+                    sampling.max_new_tokens = mt;
+                }
+                append_response_format_instruction(&mut msgs, eff_rf.as_ref());
+                let mut prompt = render_chat_prompt(&msgs, staged_tools.as_deref(), eff, true);
+                let has_tools = staged_tools.as_deref().is_some_and(|t| !t.is_empty());
+                maybe_append_direct_user_channel(
+                    &mut prompt,
+                    eff_rf.as_ref(),
+                    sampling.max_new_tokens,
+                    has_tools,
+                );
                 let tok_c = Arc::clone(&rt.tokenizer);
                 let tenant_c = tenant_id.to_string();
                 let (toks, hashes) = tokio::task::spawn_blocking(move || {
@@ -2822,13 +2910,13 @@ async fn handle_realtime_ws(
                     None,
                     toks,
                     hashes,
-                    parse_sampling_with_defaults(req, cfg),
+                    sampling,
                     !zdr,
                     Arc::clone(&cancel),
                 );
                 active_rid = rid.clone();
                 active_user_text = committed_user;
-                active_cancel = Some(cancel);
+                active_cancel = Some(CancelGuard(cancel));
                 active_rx = Some(rx);
                 active_ids.clear();
                 active_splitter = MuseStreamSplitter::new();
@@ -2839,9 +2927,7 @@ async fn handle_realtime_ws(
                     .await?;
             }
             "response.cancel" => {
-                if let Some(c) = active_cancel.take() {
-                    c.store(true, Ordering::Relaxed);
-                }
+                drop(active_cancel.take());
                 active_rx = None;
                 active_ids.clear();
                 socket
@@ -3111,37 +3197,97 @@ async fn handle_opencode_ws(
                 let mut ttft_ms = 0.0f64;
                 let mut finish = "stop";
                 let mut splitter = MuseStreamSplitter::new();
-                while let Some(ev) = rx.recv().await {
-                    match ev {
-                        WorkerEvent::Start { cached_tokens, .. } => {
-                            reused_tokens = cached_tokens;
-                        }
-                        WorkerEvent::Token { token_id, .. } => {
-                            if out_ids.is_empty() {
-                                ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                let mut cancelled = false;
+                let mut oc_tmp = [0u8; 4096];
+                loop {
+                    tokio::select! {
+                        ev_opt = rx.recv() => {
+                            let Some(ev) = ev_opt else { break; };
+                            match ev {
+                                WorkerEvent::Start { cached_tokens, .. } => {
+                                    reused_tokens = cached_tokens;
+                                }
+                                WorkerEvent::Token { token_id, .. } => {
+                                    if out_ids.is_empty() {
+                                        ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
+                                    }
+                                    out_ids.push(token_id);
+                                    let piece = String::from_utf8_lossy(
+                                        rt.tokenizer.decode_token_bytes(token_id),
+                                    )
+                                    .into_owned();
+                                    for sd in splitter.push(&piece) {
+                                        let payload = match sd {
+                                            StreamDelta::Reasoning(s) => json!({"type": "reasoning", "session_id": session_id, "text": s, "delta": s}),
+                                            StreamDelta::Visible(s) => json!({"type": "delta", "session_id": session_id, "text": s, "delta": s}),
+                                            StreamDelta::ToolCall(_) => continue,
+                                        };
+                                        socket
+                                            .write_all(&encode_server_text_frame(&payload.to_string()))
+                                            .await?;
+                                    }
+                                }
+                                WorkerEvent::Done { finish_reason, .. } => {
+                                    finish = finish_reason;
+                                    break;
+                                }
+                                WorkerEvent::Error(_) => break,
                             }
-                            out_ids.push(token_id);
-                            let piece = String::from_utf8_lossy(
-                                rt.tokenizer.decode_token_bytes(token_id),
-                            )
-                            .into_owned();
-                            for sd in splitter.push(&piece) {
-                                let payload = match sd {
-                                    StreamDelta::Reasoning(s) => json!({"type": "reasoning", "session_id": session_id, "text": s, "delta": s}),
-                                    StreamDelta::Visible(s) => json!({"type": "delta", "session_id": session_id, "text": s, "delta": s}),
-                                    StreamDelta::ToolCall(_) => continue,
+                        }
+                        rd = socket.read(&mut oc_tmp) => {
+                            let n = rd?;
+                            if n == 0 {
+                                return Ok(());
+                            }
+                            buf.extend_from_slice(&oc_tmp[..n]);
+                            while buf.len() >= 2 {
+                                let Ok((frame, used)) = decode_client_frame(&buf) else {
+                                    break;
                                 };
-                                socket
-                                    .write_all(&encode_server_text_frame(&payload.to_string()))
-                                    .await?;
+                                buf.drain(..used);
+                                match frame.opcode {
+                                    WsOpcode::Close => {
+                                        let _ = socket.write_all(&encode_ws_close_code(1000)).await;
+                                        return Ok(());
+                                    }
+                                    WsOpcode::Ping => {
+                                        socket
+                                            .write_all(&encode_server_frame(WsOpcode::Pong, &frame.payload))
+                                            .await?;
+                                    }
+                                    WsOpcode::Text => {
+                                        if let Ok(cv) = serde_json::from_slice::<Value>(&frame.payload) {
+                                            match cv.get("type").and_then(|x| x.as_str()).unwrap_or("") {
+                                                "cancel" => {
+                                                    cancelled = true;
+                                                    break;
+                                                }
+                                                "ping" => {
+                                                    socket
+                                                        .write_all(&encode_server_text_frame(&json!({"type": "pong"}).to_string()))
+                                                        .await?;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if cancelled {
+                                break;
                             }
                         }
-                        WorkerEvent::Done { finish_reason, .. } => {
-                            finish = finish_reason;
-                            break;
-                        }
-                        WorkerEvent::Error(_) => break,
                     }
+                }
+                if cancelled {
+                    drop(_guard);
+                    socket
+                        .write_all(&encode_server_text_frame(
+                            &json!({"type": "cancelled", "session_id": session_id}).to_string(),
+                        ))
+                        .await?;
+                    continue;
                 }
                 for sd in splitter.finish() {
                     let payload = match sd {

@@ -1,0 +1,20 @@
+[package]
+name = "nemochonk-weights"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Safetensors sharded loader, lossless MXFP4->NVFP4 converter, BF16->NVFP4 quantizer, 128x4 cuBLASLt scale swizzling, and O_DIRECT .ncbin flat weight image for NemoChonk-Nano-95B-A7B-Preview."
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+nemochonk-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

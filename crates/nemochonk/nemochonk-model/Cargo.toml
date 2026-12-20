@@ -1,0 +1,20 @@
+[package]
+name = "nemochonk-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Exact 40-block NemoChonk-Nano-95B-A7B forward pass (CPU reference + native Blackwell sm_121a CUDA engine with GDP, DSA sparse MQA, 3-stream Wide Residual, Shortcut Latent MoE, and native sequential MTP depth=3)."
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+nemochonk-core.workspace = true
+nemochonk-weights.workspace = true
+tracing.workspace = true

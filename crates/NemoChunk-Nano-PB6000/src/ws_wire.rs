@@ -264,13 +264,6 @@ fn render_opencode_prefix_tokens(
         ids.extend(encode_text_tokens(&raw));
     }
 
-    let eff_str = effort.as_model_setting().unwrap_or("low");
-    ids.push(MODEL_SETTINGS_START_ID);
-    ids.extend(encode_text_tokens(&format!(
-        "{{\"reasoning_effort\": \"{eff_str}\"}}"
-    )));
-    ids.push(MODEL_SETTINGS_END_ID);
-
     for m in &messages[start_idx..] {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
         let content = m.get("content").and_then(|c| c.as_str()).unwrap_or("");
@@ -285,6 +278,14 @@ fn render_opencode_prefix_tokens(
 
     if strip_trailing_inst_end && ids.last() == Some(&INST_END_TOKEN_ID) {
         ids.pop();
+    }
+    if !strip_trailing_inst_end {
+        let eff_str = effort.as_model_setting().unwrap_or("low");
+        ids.push(MODEL_SETTINGS_START_ID);
+        ids.extend(encode_text_tokens(&format!(
+            "{{\"reasoning_effort\": \"{eff_str}\"}}"
+        )));
+        ids.push(MODEL_SETTINGS_END_ID);
     }
     ids
 }
@@ -432,5 +433,39 @@ impl OpenCodeWsPrefillHandler {
             }
             OpenCodeWsMessage::Ping => serde_json::json!({"type": "pong"}).to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn model_settings_emitted_as_suffix_to_preserve_prefix_cache() {
+        let messages = vec![
+            json!({ "role": "system", "content": "You are helpful." }),
+            json!({ "role": "user", "content": "Explain prefix caching." }),
+        ];
+        let low = render_opencode_prefix_tokens(&messages, None, ReasoningEffort::Low, false);
+        let high = render_opencode_prefix_tokens(&messages, None, ReasoningEffort::High, false);
+        let low_idx = low
+            .iter()
+            .position(|&t| t == MODEL_SETTINGS_START_ID)
+            .expect("MODEL_SETTINGS_START_ID present");
+        let high_idx = high
+            .iter()
+            .position(|&t| t == MODEL_SETTINGS_START_ID)
+            .expect("MODEL_SETTINGS_START_ID present");
+        assert_eq!(low_idx, high_idx);
+        assert_eq!(&low[..low_idx], &high[..high_idx]);
+        assert_eq!(low.last(), Some(&MODEL_SETTINGS_END_ID));
+        assert_eq!(high.last(), Some(&MODEL_SETTINGS_END_ID));
+
+        let warm = render_opencode_prefix_tokens(&messages, None, ReasoningEffort::High, true);
+        assert!(
+            !warm.contains(&MODEL_SETTINGS_START_ID),
+            "warm prefix tokens (strip_trailing_inst_end=true) must omit MODEL_SETTINGS"
+        );
     }
 }

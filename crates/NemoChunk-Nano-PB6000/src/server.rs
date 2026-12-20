@@ -68,6 +68,37 @@ impl Drop for CancelGuard {
     }
 }
 
+enum LiveRecvOutcome {
+    Event(Option<LiveJobEvent>),
+    Disconnected,
+}
+
+async fn recv_live_event_or_disconnect(
+    socket: &mut TcpStream,
+    rx: &mut tokio_mpsc::UnboundedReceiver<LiveJobEvent>,
+    watch_disconnect: &mut bool,
+) -> LiveRecvOutcome {
+    loop {
+        if !*watch_disconnect {
+            return LiveRecvOutcome::Event(rx.recv().await);
+        }
+        let mut peek_buf = [0u8; 1];
+        tokio::select! {
+            biased;
+            ev = rx.recv() => return LiveRecvOutcome::Event(ev),
+            res = socket.peek(&mut peek_buf) => match res {
+                Ok(0) => return LiveRecvOutcome::Disconnected,
+                Ok(_) => {
+                    *watch_disconnect = false;
+                    return LiveRecvOutcome::Event(rx.recv().await);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return LiveRecvOutcome::Disconnected,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: String,
@@ -301,15 +332,20 @@ fn inject_response_format_instruction(messages: &mut Vec<Value>, response_format
             .unwrap_or(rf);
         let schema_str = serde_json::to_string(schema_val).unwrap_or_default();
         format!(
-            "You MUST respond with ONLY a single raw JSON object strictly matching this JSON Schema (no markdown code fences, no extra prose): {schema_str}"
+            "Output ONLY one valid raw JSON object matching this JSON Schema. No thinking, no markdown code fences, no extra prose: {schema_str}"
         )
     } else if rf_type == "json_object" {
-        "You MUST respond with ONLY a single valid raw JSON object (no markdown code fences, no extra prose)."
+        "Output ONLY one valid raw JSON object. No thinking, no markdown code fences, no extra prose."
             .to_string()
     } else {
         return;
     };
-    messages.insert(0, json!({ "role": "system", "content": instr }));
+    messages.push(json!({ "role": "user", "content": instr }));
+}
+
+fn lookup_and_cache_prompt_prefix(cache: &mut PromptPrefixCache, tokens: &[u32]) -> (usize, f64) {
+    let outcome = cache.prefill_prefix_only(tokens);
+    (outcome.reused_tokens, outcome.restore_ms)
 }
 
 fn parse_http_headers(raw_head: &str) -> ParsedHeaders {
@@ -719,9 +755,7 @@ fn handle_http_request(
 
             let (cached_tokens, restore_ms) = if allow_cache {
                 let mut pc = prompt_cache.lock().expect("prompt cache lock");
-                let restored = pc.restore_prefix(&prompt_tokens);
-                let _ = pc.prefill_prefix_only(&prompt_tokens);
-                (restored.reused_tokens, restored.restore_ms)
+                lookup_and_cache_prompt_prefix(&mut pc, &prompt_tokens)
             } else {
                 (0, 0.0)
             };
@@ -1029,18 +1063,23 @@ async fn handle_live_gpu_chat(
         tx,
     })?;
 
-    let (cached_tokens, restore_ms) = match rx.recv().await {
-        Some(LiveJobEvent::PrefillReady {
-            cached_tokens,
-            restore_ms,
-        }) => (cached_tokens, restore_ms),
-        Some(LiveJobEvent::Error(e)) => {
-            let resp = json_http_response("500 Internal Server Error", &json!({"error": e}).to_string());
-            socket.write_all(resp.as_bytes()).await?;
-            return Ok(());
-        }
-        _ => return Ok(()),
-    };
+    let mut watch_disconnect = true;
+    let (cached_tokens, restore_ms) =
+        match recv_live_event_or_disconnect(socket, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(LiveJobEvent::PrefillReady {
+                cached_tokens,
+                restore_ms,
+            })) => (cached_tokens, restore_ms),
+            LiveRecvOutcome::Event(Some(LiveJobEvent::Error(e))) => {
+                let resp = json_http_response(
+                    "500 Internal Server Error",
+                    &json!({"error": e}).to_string(),
+                );
+                socket.write_all(resp.as_bytes()).await?;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
 
     let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
     let telemetry_hdrs = format!(
@@ -1081,7 +1120,15 @@ async fn handle_live_gpu_chat(
     let mut gpu_error: Option<String> = None;
     let mut streamed_tool_calls = false;
 
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = match recv_live_event_or_disconnect(socket, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(ev)) => ev,
+            LiveRecvOutcome::Disconnected => {
+                client_disconnected = true;
+                break;
+            }
+            LiveRecvOutcome::Event(None) => break,
+        };
         match ev {
             LiveJobEvent::Token(tok) => {
                 completion_tokens += 1;
@@ -1502,7 +1549,13 @@ async fn handle_live_gpu_text_completion(
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
         socket.write_all(hdr.as_bytes()).await?;
     }
-    while let Some(ev) = rx.recv().await {
+    let mut watch_disconnect = true;
+    loop {
+        let ev = match recv_live_event_or_disconnect(socket, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(ev)) => ev,
+            LiveRecvOutcome::Disconnected => return Ok(()),
+            LiveRecvOutcome::Event(None) => break,
+        };
         match ev {
             LiveJobEvent::Token(tok) => {
                 comp_toks += 1;
@@ -2091,26 +2144,30 @@ async fn run_live_responses_stream(
         tx,
     })?;
 
-    let cached_tokens = match rx.recv().await {
-        Some(LiveJobEvent::PrefillReady { cached_tokens, .. }) => cached_tokens,
-        Some(LiveJobEvent::Error(err)) => {
-            if ws_mode {
-                let ev = json!({
-                    "type": "error",
-                    "error": { "message": err, "type": "server_error" }
-                });
-                let _ = emit_response_event(socket, true, "error", &ev).await;
-            } else {
-                let resp = json_http_response(
-                    "500 Internal Server Error",
-                    &json!({ "error": { "message": err } }).to_string(),
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
+    let mut watch_disconnect = !ws_mode;
+    let cached_tokens =
+        match recv_live_event_or_disconnect(socket, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(LiveJobEvent::PrefillReady { cached_tokens, .. })) => {
+                cached_tokens
             }
-            return Ok((resp_id, messages));
-        }
-        _ => return Ok((resp_id, messages)),
-    };
+            LiveRecvOutcome::Event(Some(LiveJobEvent::Error(err))) => {
+                if ws_mode {
+                    let ev = json!({
+                        "type": "error",
+                        "error": { "message": err, "type": "server_error" }
+                    });
+                    let _ = emit_response_event(socket, true, "error", &ev).await;
+                } else {
+                    let resp = json_http_response(
+                        "500 Internal Server Error",
+                        &json!({ "error": { "message": err } }).to_string(),
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+                return Ok((resp_id, messages));
+            }
+            _ => return Ok((resp_id, messages)),
+        };
 
     let streaming = ws_mode || http_stream;
     if !ws_mode && http_stream {
@@ -2154,7 +2211,12 @@ async fn run_live_responses_stream(
     let mut active_tool_pos: Option<usize> = None;
     let mut stream_err: Option<String> = None;
 
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = match recv_live_event_or_disconnect(socket, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(ev)) => ev,
+            LiveRecvOutcome::Disconnected => return Ok((resp_id, messages)),
+            LiveRecvOutcome::Event(None) => break,
+        };
         match ev {
             LiveJobEvent::Token(tok) => {
                 comp_toks += 1;
@@ -2923,13 +2985,12 @@ async fn handle_responses_ws(
                             },
                         )
                         .await?;
-                        if !zdr
-                            && !updated_msgs.is_empty()
-                            && let Ok(mut h) = live.response_history.lock()
-                        {
-                            h.insert(tenant_id, rid.clone(), updated_msgs.clone());
+                        if !zdr && !updated_msgs.is_empty() {
+                            if let Ok(mut h) = live.response_history.lock() {
+                                h.insert(tenant_id, rid.clone(), updated_msgs.clone());
+                            }
+                            history.insert(rid, updated_msgs);
                         }
-                        history.insert(rid, updated_msgs);
                     } else {
                         let rid = next_id("resp");
                         let created = json!({
@@ -3976,10 +4037,8 @@ async fn handle_opencode_prefill_ws(
                         serde_json::from_slice::<WsClientCommand>(&frame.payload)
                     {
                         let reply = handle_ws_command(&mut session, cmd);
-                        if let Ok(text) = serde_json::to_string(&reply) {
-                            let out = encode_server_text_frame(&text);
-                            let _ = socket.write_all(&out).await;
-                        }
+                        let out = encode_server_text_frame(&reply);
+                        let _ = socket.write_all(&out).await;
                     }
                 }
                 _ => {}
@@ -4240,5 +4299,89 @@ pub async fn run_server(cfg: ServerConfig) -> anyhow::Result<()> {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_response_format_appends_instead_of_prepending() {
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({ "role": "user", "content": "hi" }),
+        ];
+        inject_response_format_instruction(&mut msgs, Some(&json!({ "type": "json_object" })));
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[2]["role"], "user");
+        assert!(
+            msgs[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("valid raw JSON object")
+        );
+    }
+
+    #[tokio::test]
+    async fn recv_live_event_detects_peer_disconnect_during_prefill() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (_tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let mut watch_disconnect = true;
+
+        drop(client);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            recv_live_event_or_disconnect(&mut server, &mut rx, &mut watch_disconnect),
+        )
+        .await
+        .expect("disconnect detection must not hang waiting for PrefillReady");
+        assert!(matches!(outcome, LiveRecvOutcome::Disconnected));
+    }
+
+    #[tokio::test]
+    async fn recv_live_event_preserves_events_and_pipelined_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let mut watch_disconnect = true;
+
+        tx.send(LiveJobEvent::PrefillReady {
+            cached_tokens: 64,
+            restore_ms: 1.5,
+        })
+        .unwrap();
+        match recv_live_event_or_disconnect(&mut server, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(LiveJobEvent::PrefillReady {
+                cached_tokens,
+                restore_ms,
+            })) => {
+                assert_eq!(cached_tokens, 64);
+                assert!((restore_ms - 1.5).abs() < 1e-6);
+            }
+            _ => panic!("expected PrefillReady event"),
+        }
+        assert!(watch_disconnect);
+
+        client.write_all(b"X").await.unwrap();
+        let tx_bg = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx_bg.send(LiveJobEvent::Done);
+        });
+        match recv_live_event_or_disconnect(&mut server, &mut rx, &mut watch_disconnect).await {
+            LiveRecvOutcome::Event(Some(LiveJobEvent::Done)) => {}
+            _ => panic!("expected Done event after pipelined byte"),
+        }
+        assert!(!watch_disconnect);
+        let mut b = [0u8; 1];
+        server.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"X");
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "nemochonk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core configuration, 72-sublayer / 40-block hybrid layout, GB10 UMA memory planner, and Split-SM Green Context ladder for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

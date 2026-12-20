@@ -165,6 +165,8 @@ impl Pro6000Watchdog {
     }
 }
 
+pub const DEFAULT_WATCHDOG_ACTIVE_KERNEL: &str = "pro6000_gdp_fused_conv_prep_h3_norm_c1_kernel";
+
 #[derive(Debug, Clone, Copy)]
 pub struct ShmSnapshot<'a> {
     pub active_batch: u32,
@@ -223,7 +225,7 @@ impl Pro6000ShmPublisher {
             prefill_tok_per_s: 0.0,
             decode_tok_per_s: snap.decode_tok_per_s,
             prefill_tokens_in_flight: 0,
-            active_kernel: "nemochonk_gdp_householder3_decode_sm120a".to_string(),
+            active_kernel: DEFAULT_WATCHDOG_ACTIVE_KERNEL.to_string(),
             cuda_graph_hits: snap.cuda_graph_hits,
             cuda_graph_breaks: snap.cuda_graph_breaks,
             cuda_graph_recaptures: 1,

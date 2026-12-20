@@ -1,0 +1,6 @@
+#include "common_sm121a.cuh"
+#include "wide_res_norms.cuh"
+#include "dense_gemv_sm121a.cuh"
+#include "gdp_sm121a.cuh"
+#include "dsa_sparse_mqa.cuh"
+#include "moe_latent_sm121a.cuh"

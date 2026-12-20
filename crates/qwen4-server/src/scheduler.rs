@@ -5,7 +5,6 @@ use thiserror::Error;
 
 use crate::backend::{BackendStepOutput, PageId, RequestId, TokenId};
 
-/// Sentinel token ID used in double-buffered overlap step `N+1` when step `N` has not sampled yet.
 pub const ASYNC_PLACEHOLDER_TOKEN_ID: TokenId = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,11 +63,8 @@ pub struct SchedulerRequest {
     pub request_id: RequestId,
     pub prompt_tokens: Vec<TokenId>,
     pub max_new_tokens: usize,
-    /// Number of prompt tokens already prefilled (0 for raw prompts; `prompt_tokens.len()` for Decode handoffs).
     pub prefilled_tokens: usize,
-    /// Page IDs already populated before admission (e.g., via RDMA KV handoff or prefix cache).
     pub existing_page_ids: Vec<PageId>,
-    /// Linear-attention SSM/conv slot transferred from Prefill worker, if any.
     pub ssm_slot_id: Option<u32>,
 }
 
@@ -158,7 +154,6 @@ pub struct ActiveStreamDiff {
     pub dflash2_verify_tokens: usize,
 }
 
-/// Minimal stateful diff emitted by the Overlap Scheduler for double-buffered GPU execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepDiff {
     pub step_id: u64,
@@ -167,7 +162,6 @@ pub struct StepDiff {
     pub added_requests: Vec<AddedRequest>,
     pub removed_requests: Vec<RequestId>,
     pub active_updates: Vec<ActiveStreamDiff>,
-    /// On `EngineRole::Prefill`, requests completing their final prefill chunk on this step.
     pub handoff_ready: Vec<RequestId>,
     pub total_scheduled_tokens: usize,
 }
@@ -282,7 +276,6 @@ impl OverlapScheduler {
         Ok(())
     }
 
-    /// Prepare the next minimal `StepDiff` into the currently free double-buffer slot (`SlotA` or `SlotB`).
     pub fn prepare_next_step(&mut self) -> Result<Option<StepDiff>, SchedulerError> {
         if self.config.role == EngineRole::Router {
             return Err(SchedulerError::UnsupportedRole(EngineRole::Router));
@@ -301,7 +294,6 @@ impl OverlapScheduler {
         let mut token_budget = self.config.chunk_size.max(1);
         let removed_requests = std::mem::take(&mut self.pending_removals);
 
-        // 1. Schedule existing active streams first (minimal diff: only new token(s) + newly appended pages).
         let active_len = self.active.len();
         for idx in 0..active_len {
             if self.active[idx].finished || self.active[idx].handoff_dispatched {
@@ -398,7 +390,6 @@ impl OverlapScheduler {
             }
         }
 
-        // 2. Admit waiting requests up to `max_concurrency` and remaining `token_budget`.
         while self.active.len() < self.config.max_concurrency && token_budget > 0 {
             let Some(req) = self.waiting.pop_front() else {
                 break;
@@ -486,7 +477,6 @@ impl OverlapScheduler {
                 token_budget = token_budget.saturating_sub(chunk_len);
                 total_scheduled_tokens += chunk_len;
             } else {
-                // Pure decode handoff admission (zero prefill stalls).
                 let seed_token = *req.prompt_tokens.last().expect("non-empty prompt");
                 let num_computed = req.prefilled_tokens + 1;
                 let needed_pages = self.pages_for_tokens(num_computed);
@@ -552,7 +542,6 @@ impl OverlapScheduler {
         Ok(Some(diff))
     }
 
-    /// Commit GPU execution output for a previously staged slot, freeing that slot for the next overlap cycle.
     pub fn commit_step_output(&mut self, output: BackendStepOutput) -> Result<(), SchedulerError> {
         let slot_idx = output.slot.index();
         let in_flight = self.in_flight[slot_idx].as_ref().ok_or(
@@ -586,7 +575,6 @@ impl OverlapScheduler {
                     stream.last_sampled_token = Some(last_tok);
                 }
                 if accepted > 1 {
-                    // Account for additional tokens accepted by DFlash2 speculative block verification.
                     stream.num_computed_tokens += accepted - 1;
                 }
                 stream.generated_tokens += accepted;
@@ -604,7 +592,6 @@ impl OverlapScheduler {
             }
         }
 
-        // Reclaim completed streams and emit them in the next `StepDiff::removed_requests`.
         let mut idx = 0;
         while idx < self.active.len() {
             if self.active[idx].finished && self.active[idx].pending_in_flight_steps == 0 {
@@ -689,7 +676,6 @@ mod tests {
             .submit_request(SchedulerRequest::new_prompt(1, prompt, 64))
             .unwrap();
 
-        // Step 1 on SlotA: first 8,192 tokens (512 pages of 16 tokens).
         let diff1 = sched.prepare_next_step().unwrap().unwrap();
         assert_eq!(diff1.slot, BufferSlot::SlotA);
         assert_eq!(diff1.added_requests.len(), 1);
@@ -697,7 +683,6 @@ mod tests {
         assert_eq!(diff1.added_requests[0].initial_page_ids.len(), 512);
         assert!(diff1.handoff_ready.is_empty());
 
-        // Double-buffered overlap: while SlotA is STILL in-flight, SlotB prepares chunk 2 (8,192 tokens).
         assert!(sched.is_slot_in_flight(BufferSlot::SlotA));
         let diff2 = sched.prepare_next_step().unwrap().unwrap();
         assert_eq!(diff2.slot, BufferSlot::SlotB);
@@ -707,13 +692,11 @@ mod tests {
         assert_eq!(diff2.active_updates[0].newly_appended_page_ids.len(), 512);
         assert!(diff2.handoff_ready.is_empty());
 
-        // Both slots busy -> third prepare must fail until SlotA commits.
         assert_eq!(
             sched.prepare_next_step().unwrap_err(),
             SchedulerError::SlotBusy(BufferSlot::SlotA)
         );
 
-        // Commit SlotA, then prepare chunk 3 (remaining 3,616 tokens = 226 pages of 16 tokens) on SlotA.
         sched
             .commit_step_output(BackendStepOutput {
                 step_id: diff1.step_id,
@@ -742,18 +725,15 @@ mod tests {
             ..Default::default()
         });
 
-        // Hand off a 10-token prefilled request occupying page 0.
         let req = SchedulerRequest::from_handoff(7, (100..110).collect(), 32, vec![0], 3);
         sched.submit_request(req).unwrap();
 
-        // Step 1 on SlotA: admit request into decode batch with DFlash2 verification block size 8.
         let diff1 = sched.prepare_next_step().unwrap().unwrap();
         assert_eq!(diff1.slot, BufferSlot::SlotA);
         assert_eq!(diff1.added_requests.len(), 1);
         assert_eq!(diff1.added_requests[0].dflash2_verify_tokens, 8);
         assert_eq!(diff1.added_requests[0].initial_page_ids, vec![0]);
 
-        // Step 2 overlapped on SlotB while SlotA is still executing: emits async placeholder, 0 new pages.
         let diff2 = sched.prepare_next_step().unwrap().unwrap();
         assert_eq!(diff2.slot, BufferSlot::SlotB);
         assert!(diff2.added_requests.is_empty());
@@ -765,7 +745,6 @@ mod tests {
         );
         assert!(diff2.active_updates[0].newly_appended_page_ids.is_empty());
 
-        // Commit SlotA and SlotB with sampled tokens, then Step 3 emits ONLY the single new token ID.
         sched
             .commit_step_output(BackendStepOutput {
                 step_id: diff1.step_id,
@@ -799,7 +778,6 @@ mod tests {
         assert_eq!(diff3.active_updates[0].new_token_ids, vec![502]);
         assert!(diff3.active_updates[0].newly_appended_page_ids.is_empty());
 
-        // Finish request and confirm removal diff is emitted cleanly.
         sched
             .commit_step_output(BackendStepOutput {
                 step_id: diff3.step_id,
@@ -843,7 +821,6 @@ mod tests {
             page_size: 4,
             ..Default::default()
         });
-        // 3 tokens already in page 0; admission adds token #4 (still page 0), next step adds token #5 (appends page 1).
         let req = SchedulerRequest::from_handoff(9, vec![10, 11, 12], 8, vec![0], 0);
         sched.submit_request(req).unwrap();
 
@@ -893,7 +870,6 @@ mod tests {
         assert_eq!(hybrid.active_count(), 2);
         assert_eq!(hybrid.waiting_count(), 1);
 
-        // Commit prefill step; both streams transition to Decode on the next step.
         hybrid
             .commit_step_output(BackendStepOutput {
                 step_id: diff1.step_id,

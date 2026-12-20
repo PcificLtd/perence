@@ -1,7 +1,3 @@
-//! Real `InferenceBackend` wired to `Qwen4Model`, `DFlash2DraftModel`, `HybridRadixTree`,
-//! `GraphCapturePlan`, and 1P1D `PrefillEngine` / `DecodeReceiver` over `LoopbackTransport`
-//! (with `IbverbsTransport` RoCE v2 support when compiled with `--features rdma`).
-
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +24,6 @@ use crate::backend::{
 };
 use crate::scheduler::{ASYNC_PLACEHOLDER_TOKEN_ID, RequestPhase, StepDiff};
 
-/// Accounting snapshot recorded for every 1P1D RDMA prefill -> decode handoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffTelemetry {
     pub request_id: RequestId,
@@ -46,9 +41,6 @@ struct PendingPrefillState {
 struct ActiveDecodeStream {
     seq: SequenceState,
     ready: Option<ReadyDecodeRequest>,
-    /// Number of leading pages in `seq.kv_pages` owned by `decode_receiver.kv_pool` (via RDMA);
-    /// any trailing pages (`rdma_kv_page_count..`) were allocated from `decode_kv_storage.pool`
-    /// and must be released back to `decode_kv_storage.pool` on stream cleanup.
     rdma_kv_page_count: usize,
     pending_first_token: Option<TokenId>,
     anchor_token: TokenId,
@@ -72,8 +64,6 @@ struct EngineRuntime {
     handoff_history: VecDeque<HandoffTelemetry>,
 }
 
-/// Real `InferenceBackend` backed by `Qwen4Model` + `DFlash2DraftModel` + `HybridRadixTree` +
-/// 1P1D `PrefillEngine`/`DecodeReceiver` RDMA handoff.
 pub struct Qwen4EngineBackend {
     model_id: String,
     role: EngineRole,
@@ -88,7 +78,6 @@ pub struct Qwen4EngineBackend {
 }
 
 impl Qwen4EngineBackend {
-    /// Creates a `Qwen4EngineBackend` from explicit `Qwen4Model` and `DFlash2DraftModel` instances.
     pub fn new(
         model_id: impl Into<String>,
         model: Qwen4Model,
@@ -183,8 +172,6 @@ impl Qwen4EngineBackend {
         })
     }
 
-    /// Creates a fast synthetic tiny 8-layer Qwen4 + 5-layer DFlash2 engine backend for `--demo-tiny`
-    /// smoke testing and live end-to-end 1P1D HTTP/SSE verification.
     pub fn demo_tiny(
         role: EngineRole,
         kv_cache_dtype: KvCacheDType,
@@ -253,8 +240,6 @@ impl Qwen4EngineBackend {
         )
     }
 
-    /// Loads a `Qwen4Model` from a safetensors checkpoint directory (using `LoadFilter::text_only_dflash2()`
-    /// to skip visual + MTP shards) and wires `Qwen4EngineBackend`.
     pub fn from_model_dir(
         model_dir: &Path,
         _draft_dir: Option<&Path>,
@@ -315,7 +300,6 @@ impl Qwen4EngineBackend {
         let bootstrap_room = self.next_bootstrap_room.fetch_add(1, Ordering::Relaxed);
         let page_size = rt.prefill_engine.kv_pool.page_size();
 
-        // Ensure prompt_tokens aligns with at least 1 page for RadixTree prefix hashing when non-empty
         rt.prefill_engine.submit_request(PrefillRequest {
             request_id: rdma_id.clone(),
             bootstrap_room,
@@ -330,7 +314,6 @@ impl Qwen4EngineBackend {
                 BackendError::Execution("decode worker deferred prealloc under backpressure".into())
             })?;
 
-        // Allocate extra tail page if prompt length is not a multiple of page_size
         let mut src_kv_pages = active.src_kv_page_ids.clone();
         let mut prefill_tail_pages = Vec::new();
         let total_pages_needed = prompt_tokens.len().div_ceil(page_size);
@@ -373,7 +356,6 @@ impl Qwen4EngineBackend {
             }
         };
 
-        // Layer-wise RDMA KV push for every full-attention layer that finished
         for &layer_idx in &ready_layers {
             rt.prefill_engine
                 .push_full_attention_layer(&rdma_id, layer_idx, &self.transport)
@@ -385,7 +367,6 @@ impl Qwen4EngineBackend {
                 })?;
         }
 
-        // Export BF16 SSM + conv state into RDMA buffer and push to Decode
         {
             let mut ssm_buf = rt.prefill_ssm_buf.write().map_err(|_| {
                 BackendError::Execution("prefill SSM RDMA buffer lock poisoned".into())
@@ -419,7 +400,6 @@ impl Qwen4EngineBackend {
             .complete_transfer(complete.clone())
             .map_err(|e| BackendError::Execution(format!("complete_transfer failed: {e}")))?;
 
-        // Import RDMA-delivered delta KV pages + SSM state into Decode's local execution storage
         {
             let kv_buf = rt.decode_kv_buf.read().map_err(|_| {
                 BackendError::Execution("decode KV RDMA buffer lock poisoned".into())
@@ -450,8 +430,6 @@ impl Qwen4EngineBackend {
             .map_err(|e| BackendError::Execution(format!("import SSM slot failed: {e}")))?;
         }
 
-        // If the prompt had a trailing partial page not hashed by RadixTree, copy only that single
-        // page directly between KV storages (zero full-pool heap allocation!).
         let rdma_kv_page_count = ready.full_kv_page_ids.len();
         let mut decode_kv_pages = ready.full_kv_page_ids.clone();
         if !prompt_tokens.len().is_multiple_of(page_size)
@@ -483,7 +461,6 @@ impl Qwen4EngineBackend {
             decode_kv_pages.push(tail_dst_page);
         }
 
-        // Release prefill-side temporary tail pages now that handoff is complete
         for p in prefill_tail_pages {
             let _ = rt.prefill_kv_storage.pool.release(p);
         }
@@ -555,7 +532,6 @@ impl Qwen4EngineBackend {
             BackendError::Execution(format!("missing active decode stream for request {req_id}"))
         })?;
 
-        // Emit the prefill-sampled first token on the initial decode step
         if let Some(first_tok) = stream.pending_first_token.take() {
             return Ok(SampledToken {
                 request_id: req_id,
@@ -575,7 +551,6 @@ impl Qwen4EngineBackend {
         })?;
 
         if dflash2_verify_tokens > 1 {
-            // Combined Hack #2 (PromptLookup) + Hack #3 (AdaptiveDraftController) + Hack #6 (Shortlist DFlash2)
             let draft_tokens = self
                 .draft_model
                 .propose_adaptive_speculative(
@@ -619,7 +594,6 @@ impl Qwen4EngineBackend {
             }
         }
 
-        // Standard 1-token decode step (used when DFlash2 disabled or skipped by Hack #3 low-confidence gate)
         let tap_layers = &self.draft_model.config().target_layer_ids;
         let out = self
             .model
@@ -671,18 +645,15 @@ impl InferenceBackend for Qwen4EngineBackend {
         if prompt.is_empty() {
             return Err(BackendError::Tokenize("prompt is empty".to_string()));
         }
-        // Prefix-preserving byte tokenization (1..=256) so shared prefixes hash identically across turns.
         Ok(prompt.bytes().map(|b| u32::from(b) + 1).collect())
     }
 
     fn detokenize(&self, token_ids: &[TokenId]) -> Result<String, BackendError> {
         let mut out = String::new();
         for &id in token_ids {
-            // Map every token ID cleanly to valid printable UTF-8 so JSON/SSE framing never breaks
             let ascii_byte = if (33..=127).contains(&id) {
                 (id - 1) as u8
             } else {
-                // Deterministic readable ASCII token mapping for synthetic tiny model vocabularies
                 b'a' + (id % 26) as u8
             };
             out.push(char::from(ascii_byte));
@@ -731,7 +702,6 @@ impl InferenceBackend for Qwen4EngineBackend {
                     }
                     RequestPhase::Decode => {
                         if !rt.decode_streams.contains_key(&added.request_id) {
-                            // Direct decode admission without prior in-process prefill: initialize clean slot
                             let ssm_slot = rt
                                 .decode_receiver
                                 .ssm_pool
@@ -803,9 +773,6 @@ impl InferenceBackend for Qwen4EngineBackend {
                         }
                     }
                     RequestPhase::Decode => {
-                        // In EngineRole::Hybrid, multi-chunk prefill finishes accumulating chunks
-                        // across prefill steps and enters Decode on the next step; materialize
-                        // prefill + RDMA handoff cleanly before sampling.
                         if !rt.decode_streams.contains_key(&update.request_id)
                             && let Some(pending) = rt.pending_prefills.remove(&update.request_id)
                         {

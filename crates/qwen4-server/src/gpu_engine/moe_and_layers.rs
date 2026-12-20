@@ -21,9 +21,6 @@ use super::spec_and_grammar::cuda_reexports::*;
 use super::qsa::*;
 use super::qsa::cuda_reexports::*;
 
-
-/// Launches V25 kernel `idx` of [`V25_KERNEL_ABI`] (PDL when enabled: every V25 kernel opens
-/// with `pdl_wait_primary()`).
 pub(in crate::gpu_engine) fn launch_v25(
     k: &Kernels,
     idx: usize,
@@ -39,15 +36,9 @@ pub(in crate::gpu_engine) fn launch_v25(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_pro6000_dflash2.cuh` / `qwen4_sm120_pro6000_verify.cuh` (count checked
-    // against `V25_KERNEL_ABI` above), with device pointers sized for the launch grid.
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
 
-
-/// Launches V26 kernel `idx` of [`V26_KERNEL_ABI`] (PDL when enabled: every V26 kernel opens
-/// with `pdl_wait_primary()`).
 pub(in crate::gpu_engine) fn launch_v26(
     k: &Kernels,
     idx: usize,
@@ -63,14 +54,9 @@ pub(in crate::gpu_engine) fn launch_v26(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_prefill_v26.cuh` (count checked against `V26_KERNEL_ABI` above), with
-    // device pointers sized for the launch grid.
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
 
-
-/// Launches V27 kernel `idx` of [`V27_KERNEL_ABI`] (PDL when enabled).
 pub(in crate::gpu_engine) fn launch_v27(
     k: &Kernels,
     idx: usize,
@@ -86,17 +72,9 @@ pub(in crate::gpu_engine) fn launch_v27(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_v27_lmhead_gdn.cuh` (count checked against `V27_KERNEL_ABI` above), with
-    // device pointers sized for the launch grid.
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
 
-
-/// Launches V28 kernel `idx` of [`V28_KERNEL_ABI`] (PDL when enabled: every V28 kernel opens
-/// with `pdl_wait_primary()`).
-/// Launches V29 kernel `idx` of [`V29_KERNEL_ABI`] (PDL when enabled: every V29 kernel opens
-/// with `pdl_wait_primary` or touches no predecessor output before it).
 pub(in crate::gpu_engine) fn launch_v29(
     k: &Kernels,
     idx: usize,
@@ -112,12 +90,8 @@ pub(in crate::gpu_engine) fn launch_v29(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_v29.cuh` (count checked against `V29_KERNEL_ABI` above), with device
-    // pointers sized for the launch grid.
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
-
 
 pub(in crate::gpu_engine) fn launch_v28(
     k: &Kernels,
@@ -134,12 +108,8 @@ pub(in crate::gpu_engine) fn launch_v28(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_v28_decode.cuh` / `qwen4_sm120_v28_prefill.cuh` (count checked against
-    // `V28_KERNEL_ABI` above), with device pointers sized for the launch grid.
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
-
 
 pub(in crate::gpu_engine) fn launch_v30(
     k: &Kernels,
@@ -156,13 +126,9 @@ pub(in crate::gpu_engine) fn launch_v30(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_v30.cuh` (count checked against `V30_KERNEL_ABI` above), with device
-    // pointers sized for the launch grid.
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
 
-/// Launches V34 kernel `idx` of [`V34_KERNEL_ABI`] (PDL when enabled).
 pub(in crate::gpu_engine) fn launch_v34(
     k: &Kernels,
     idx: usize,
@@ -178,14 +144,9 @@ pub(in crate::gpu_engine) fn launch_v34(
     if args.len() != n_args {
         bail!("`{name}` takes {n_args} arguments, got {}", args.len());
     }
-    // SAFETY: Every caller builds `args` from the exact parameter list of `name` in
-    // `qwen4_sm120_v34.cuh` (count checked against `V34_KERNEL_ABI` above).
     unsafe { launch_pdl_if_supported(func, dims.0, dims.1, 0, stream, use_pdl, args) }
 }
 
-
-/// `nvfp4_quantize_rows_v26_sm120` of `rows` F32 (`src_bf16 == 0`) or BF16 rows of width `k`
-/// into `(packed, scales, row_gs)`.
 pub(in crate::gpu_engine) fn launch_v26_quantize_rows(
     ctx: &DenseCtx<'_>,
     (src_f32, src_bf16): (u64, u64),
@@ -206,10 +167,6 @@ pub(in crate::gpu_engine) fn launch_v26_quantize_rows(
     )
 }
 
-/// V25 GDN verify core for `C` slots x `K` rows: causal conv1d + SiLU from each slot's
-/// read-only conv state (history logged for the rollback), then the ping-pong recurrence from
-/// the live SSM bank into the alt bank with the fused RMSNorm + SiLU(z) gate into
-/// `s.attn_out`. Returns the FP16 copy of the gated output when written.
 pub(in crate::gpu_engine) fn dispatch_gdn_verify_multi_slot(
     ctx: &DenseCtx<'_>,
     la: &LinearAttnGpu,
@@ -224,7 +181,6 @@ pub(in crate::gpu_engine) fn dispatch_gdn_verify_multi_slot(
     let mut p_raw = s.qkv_buf.device_ptr();
     let mut p_cw = la.conv1d_w.device_ptr();
     let mut p_cs = v.conv_ptr_table;
-    // Post-conv rows go to `s.hc_up` (`[B, 8192]` F32, free during GDN attention).
     let mut p_qkv = s.hc_up.device_ptr();
     let mut p_hist = v.conv_hist;
     let (mut c_a, mut k_a) = (v.c, v.k);
@@ -265,18 +221,10 @@ pub(in crate::gpu_engine) fn dispatch_gdn_verify_multi_slot(
         if ctx.sm_grid.sm_count >= 120
             && let Some(c4_fn) = ctx.k.gdn_verify_deferred_replay_cluster4_rtx5090_sm120a.as_ref()
         {
-            // Always-deferred single-bank mode on wide-SM discrete GPUs: when K <= replay
-            // capacity, skip the unused `out_head` DRAM write (`p_out_tbl = 0`, saving
-            // 1.92 GiB/round at C=64!) and let `finish_round_always_deferred` advance
-            // `pending_adv` in place without flipping `ssm_bank`.
             if k_a <= super::CONCURRENT_SPEC_REPLAY_ROWS as i32 {
                 p_out_tbl = 0;
                 def_args[6] = (&mut p_out_tbl as *mut u64).cast();
             }
-            // SAFETY: `gdn_verify_deferred_replay_cluster4_rtx5090_sm120a` has the exact
-            // 20-arg ABI of V34_GDN_VERIFY_DEFERRED_REPLAY with `__cluster_dims__(1, 4, 1)`,
-            // Grid `(32, 4, C)`, Block `(256, 1, 1)` (64B full-sector coalesced loads/stores
-            // + Blackwell DSMEM RMSNorm, zero threadfence/atomics).
             unsafe {
                 launch_pdl_if_supported(
                     c4_fn,
@@ -303,10 +251,6 @@ pub(in crate::gpu_engine) fn dispatch_gdn_verify_multi_slot(
     bail!("concurrent multi-slot GDN verify requires V34 deferred GDN replay kernels")
 }
 
-/// V25 full-attention verify core for `C` slots x `K` rows: Q/K norm + mRoPE + FP8 K/V
-/// scatter of all `K` rows into each slot's pages (positions `seq_lens[c] + k`), then causal
-/// paged attention into `s.attn_out` (`[C * K, 4096]` F32): gated in one pass with one split,
-/// or `v.splits` split-KV partials merged and gated by `full_attn_splitkv_reduce_fp16_d256`.
 pub(in crate::gpu_engine) fn dispatch_paged_attn_verify_multi_slot(
     ctx: &DenseCtx<'_>,
     fa: &FullAttnGpu,
@@ -449,8 +393,6 @@ pub(in crate::gpu_engine) fn dispatch_paged_attn_verify_multi_slot(
     } else {
         p_out
     };
-    // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args): merges
-    // `[B, 16, splits, 256]` partials with gate and writes FP16 `out16` (and nullable FP32 `out`).
     unsafe {
         let mut args: [*mut c_void; 8] =
             kernel_args![p_po, p_pm, p_pl, p_gate, p_red_out, p_red_out16, n_splits, rows];
@@ -459,15 +401,11 @@ pub(in crate::gpu_engine) fn dispatch_paged_attn_verify_multi_slot(
     Ok(out16_ptr)
 }
 
-/// Device buffers and switches for the optional V13 decode kernels.
 #[derive(Clone, Copy, Default)]
 pub(in crate::gpu_engine) struct V13LaunchCtx {
-    /// Base of the `[40, 256]` `u32` MoE routing histogram, `0` when histograms are off.
     pub(in crate::gpu_engine) moe_hist_base: u64,
-    /// Expert-major scratch, `None` when the expert-major kernels are absent.
     pub(in crate::gpu_engine) expert_major: Option<ExpertMajorScratchPtrs>,
     pub(in crate::gpu_engine) expert_major_env: Option<bool>,
-    /// `QWEN4_V15_MOE` (default on): V15 expert-major gate/up + down when loaded.
     pub(in crate::gpu_engine) v15_moe: bool,
 }
 
@@ -477,12 +415,9 @@ pub(in crate::gpu_engine) struct ExpertMajorScratchPtrs {
     pub(in crate::gpu_engine) active_experts: u64,
     pub(in crate::gpu_engine) group_offsets: u64,
     pub(in crate::gpu_engine) group_entries: u64,
-    /// `[16, 8, 2048]` f32 per-slot partials.
     pub(in crate::gpu_engine) slot_out: u64,
 }
 
-/// Owns the expert-major scratch (`~1.0 MiB`): `num_active [1]`, `active_experts [128]`,
-/// `group_offsets [129]`, `group_entries [128]` (i32) and `slot_out [16, 8, 2048]` (f32).
 pub(in crate::gpu_engine) struct ExpertMajorScratch {
     pub(in crate::gpu_engine) groups: DeviceBuffer,
     pub(in crate::gpu_engine) slot_out: DeviceBuffer,
@@ -517,9 +452,6 @@ pub(in crate::gpu_engine) struct PreQuantNvfp4 {
     pub(in crate::gpu_engine) act_ts: f32,
 }
 
-/// Converts `[total_elems]` FP32 activations into FP16 at `dst_fp16` using `f32_to_fp16_vec`
-/// with Blackwell PDL enabled. Returns `Ok(true)` if the conversion ran, `Ok(false)` if
-/// `sm_120a` FP16x kernels are unavailable.
 pub(in crate::gpu_engine) fn launch_f32_to_fp16(
     ctx: &DenseCtx<'_>,
     src_f32: u64,
@@ -537,7 +469,6 @@ pub(in crate::gpu_engine) fn launch_f32_to_fp16(
     let mut tot = total_elems;
     let (grid, block) =
         super::f32_to_fp16_launch_dims(total_elems, ctx.sm_count, ctx.unified_memory);
-    // SAFETY: Kernel arguments match `f32_to_fp16_vec` (3 args).
     unsafe {
         let mut args: [*mut c_void; 3] = [
             (&mut p_src as *mut u64).cast(),
@@ -557,9 +488,6 @@ pub(in crate::gpu_engine) fn launch_f32_to_fp16(
     Ok(true)
 }
 
-/// Launches the appropriate pre-converted `X_fp16` `sm_120a` NVFP4 GEMV kernel (`B = 1..=4`)
-/// with ZERO `cuMemsetD8Async`, ZERO `atomicAdd`, and PDL enabled. Returns `Ok(true)` if
-/// dispatched, or `Ok(false)` if the weight or shape falls back to the legacy path.
 pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -606,8 +534,6 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
             (&mut b_arg as *mut i32).cast(),
         ];
         let (grid, block) = v17_hc_down_launch(*n as usize);
-        // SAFETY: Kernel arguments match `hc_down_nvfp4_k8192_b8_v17_sm120` (7 args, `K == 8192`
-        // is compiled in): (W_u8, W_scale, tensor_scale, X_fp16, Y, N, B).
         unsafe {
             launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
@@ -635,8 +561,6 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
             (&mut b_arg as *mut i32).cast(),
         ];
         let (grid, block) = v36_tc_gemv_splitk_cluster4_launch(*n as usize);
-        // SAFETY: Kernel arguments match `gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a`
-        // (8 args, `__cluster_dims__(4, 1, 1)`): (W_u8, W_scale, tensor_scale, X_fp16, Y, N, K, B).
         unsafe {
             launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
@@ -656,15 +580,12 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
             (&mut b_arg as *mut i32).cast(),
         ];
         let (grid, block) = v17_tc_gemv_launch(*n as usize);
-        // SAFETY: Kernel arguments match `gemv_nvfp4_tc_b8_v17_sm120` (8 args):
-        // (W_u8, W_scale, tensor_scale, X_fp16, Y, N, K, B).
         unsafe {
             launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
         }
         return Ok(true);
     }
 
-    // SAFETY: Kernel arguments match `gemv_nvfp4_*_fp16x_*_sm120` verbatim.
     unsafe {
         match kind {
             Nvfp4Fp16xKernel::LmHeadB1 => {
@@ -784,8 +705,6 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_fp16x(
     Ok(true)
 }
 
-/// Pre-converts `x_f32_ptr` (`[b, kdim]`) into `ctx.x_bf16_tmp` ONCE when at least one dense
-/// projection in `weights` can consume pre-converted `X_fp16` NVFP4 GEMV (`B = 1..=8`).
 pub(in crate::gpu_engine) fn preconvert_x_fp16_for_weights(
     ctx: &DenseCtx<'_>,
     x_f32_ptr: u64,
@@ -815,8 +734,6 @@ pub(in crate::gpu_engine) fn preconvert_x_fp16_for_weights(
     }
 }
 
-/// Quantizes `[b, k]` FP32 activations into `ctx.act_nvfp4_packed` / `ctx.act_nvfp4_scales`
-/// padded to canonical `b_gemm = cublaslt_nvfp4_bucket_m(b)`.
 pub(in crate::gpu_engine) fn launch_quantize_act_nvfp4(
     ctx: &DenseCtx<'_>,
     x_f32_ptr: u64,
@@ -842,7 +759,6 @@ pub(in crate::gpu_engine) fn launch_quantize_act_nvfp4(
     let mut k_arg = kdim;
 
     if let Some(ref quant_pad_fn) = ctx.k.quantize_f32_to_nvfp4_block16_swizzled_padded {
-        // SAFETY: Kernel arguments match `quantize_f32_to_nvfp4_block16_swizzled_padded` (7 args).
         unsafe {
             let mut q_args: [*mut c_void; 7] = [
                 (&mut p_src as *mut u64).cast(),
@@ -871,8 +787,6 @@ pub(in crate::gpu_engine) fn launch_quantize_act_nvfp4(
     Ok(false)
 }
 
-/// Hoists prefill NVFP4 activation quantization ONCE for multiple sibling projections sharing
-/// the same FP32 input tensor (`q/k/v`, `in_proj_qkv/z`, `shared_gate/up`, `ple key/value`).
 pub(in crate::gpu_engine) fn prequantize_x_nvfp4(
     ctx: &DenseCtx<'_>,
     x_f32_ptr: u64,
@@ -924,7 +838,6 @@ pub(in crate::gpu_engine) fn prequantize_x_nvfp4(
     }
 }
 
-/// Launches the 8-warp `nvfp4_w4a4_small_n_v36_sm120` native W4A4 GEMM kernel.
 pub(in crate::gpu_engine) fn launch_small_n_w4a4_v36(
     ctx: &DenseCtx<'_>,
     small_n_fn: &CudaFunction,
@@ -946,7 +859,6 @@ pub(in crate::gpu_engine) fn launch_small_n_w4a4_v36(
     } else {
         (b as u32).div_ceil(16)
     };
-    // SAFETY: Arguments match `nvfp4_w4a4_small_n_v36_sm120` (9 args, 256 threads).
     unsafe {
         let mut args =
             kernel_args![p_wu8, p_wsc, p_xp, p_xsc, p_y, alpha_a, n_arg, k_arg, b_arg];
@@ -1041,9 +953,6 @@ pub(in crate::gpu_engine) fn launch_dense_with_nvfp4_prequant(
     launch_dense_with_fp16x(ctx, w, x_f32_ptr, x_fp16_opt, y_ptr, b)
 }
 
-/// Runs `cuBLASLt` NVFP4 GEMM writing 2-byte BF16 output directly (`CUDA_R_16BF`, cutting
-/// output bus traffic 2x, e.g. `hc.up [B, 8192]` 64 MiB -> 32 MiB). Returns `Ok(true)` if
-/// executed via `cuBLASLt` BF16 out.
 pub(in crate::gpu_engine) fn launch_dense_nvfp4_bf16_out(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -1092,8 +1001,6 @@ pub(in crate::gpu_engine) fn launch_dense_nvfp4_bf16_out(
     )
 }
 
-/// Runs `cuBLASLt` NVFP4 GEMM on already-quantized `PreQuantNvfp4` activations, writing
-/// 2-byte BF16 output directly (`CUDA_R_16BF`). Returns `Ok(true)` if executed.
 pub(in crate::gpu_engine) fn launch_dense_with_nvfp4_prequant_bf16_out(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -1147,8 +1054,6 @@ pub(in crate::gpu_engine) fn launch_dense_with_fp16x(
     y_ptr: u64,
     b: i32,
 ) -> Result<()> {
-    // A lowered `QWEN4_CUBLASLT_MIN_B` routes `B < 16` through `launch_dense` so `cuBLASLt`
-    // is tried before the FP16x GEMVs.
     let lt_first = b < 16 && b >= ctx.cublaslt_min_b && ctx.cublaslt_nvfp4.is_some();
     if !lt_first
         && let Some(x_fp16) = x_fp16_opt
@@ -1169,9 +1074,6 @@ pub(in crate::gpu_engine) fn launch_dense(
     launch_dense_inner(ctx, w, x_ptr, y_ptr, b, true)
 }
 
-/// Launches a dense projection while bypassing fixed-scale W4A4 `CublasLtNvfp4`
-/// (`SAFE_ACT_TENSOR_SCALE = 0.0625`, which clips `|x| > 168.0`), keeping `moe.shared_down_proj`
-/// in full-exponent BF16x2 so Qwen4 SwiGLU spikes (`> 65,504`) are never truncated.
 pub(in crate::gpu_engine) fn launch_dense_no_w4a4(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -1182,11 +1084,6 @@ pub(in crate::gpu_engine) fn launch_dense_no_w4a4(
     launch_dense_inner(ctx, w, x_ptr, y_ptr, b, false)
 }
 
-/// `cuBLASLt` NVFP4 W4A4 using canonical `b_gemm = cublaslt_nvfp4_bucket_m(b)` buckets and
-/// cached descriptors. The GEMM writes all `b_gemm` rows, so when `b < b_gemm` (`B < 16`
-/// after lowering `QWEN4_CUBLASLT_MIN_B`) it targets the 16-row pad buffer and copies the
-/// first `b` rows to `y_ptr`, whose capacity may be only `b` rows. Returns `false` when not
-/// eligible or when any step declines, leaving the caller's GEMV fallback to run.
 pub(in crate::gpu_engine) fn try_launch_cublaslt_nvfp4(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -1307,13 +1204,11 @@ pub(in crate::gpu_engine) fn launch_dense_inner(
     let mut xp = x_ptr;
     match w {
         DenseWeight::Bf16 { buf, n, k: kdim } => {
-            // cuBLAS GemmEx for batched prefill (B >= 8).
             if b >= 8
                 && let Some(cb) = ctx.cublas
             {
                 let mut dst_bf16 = ctx.x_bf16_tmp;
                 let mut tot = b * (*kdim);
-                // SAFETY: Kernel arguments match `f32_to_bf16_vec`.
                 unsafe {
                     let mut args: [*mut c_void; 3] = [
                         (&mut xp as *mut u64).cast(),
@@ -1341,7 +1236,6 @@ pub(in crate::gpu_engine) fn launch_dense_inner(
                 let mut c_xp = x_ptr + (off as u64) * (*kdim as u64) * 4;
                 let mut c_yp = y_ptr + (off as u64) * (*n as u64) * 4;
                 let mut c_b = chunk;
-                // SAFETY: Kernel arguments match `gemv_bf16_b8`.
                 unsafe {
                     let mut args: [*mut c_void; 6] = [
                         (&mut wp as *mut u64).cast(),
@@ -1362,7 +1256,6 @@ pub(in crate::gpu_engine) fn launch_dense_inner(
             n,
             k: kdim,
         } => {
-            // Exact F32-activation FP8 GEMV (zero static activation-scale clipping!).
             let mut wp = wbuf.device_ptr();
             let mut sp = scales.device_ptr();
             let mut n_arg = *n;
@@ -1374,7 +1267,6 @@ pub(in crate::gpu_engine) fn launch_dense_inner(
                 let mut c_xp = x_ptr + (off as u64) * (*kdim as u64) * 4;
                 let mut c_yp = y_ptr + (off as u64) * (*n as u64) * 4;
                 let mut c_b = chunk;
-                // SAFETY: Kernel arguments match `gemv_fp8_b8`.
                 unsafe {
                     let mut args: [*mut c_void; 7] = [
                         (&mut wp as *mut u64).cast(),
@@ -1396,9 +1288,6 @@ pub(in crate::gpu_engine) fn launch_dense_inner(
             k: kdim,
             ..
         } => {
-            // Blackwell `cuBLASLt` FP4 Tensor Core GEMM from `B >= QWEN4_CUBLASLT_MIN_B`
-            // (default 16, where the FP16x GEMVs below never apply). Bypassed when
-            // `allow_cublaslt_nvfp4 == false` (`moe.shared_down_proj` SwiGLU spikes!).
             if try_launch_cublaslt_nvfp4(ctx, w, x_ptr, y_ptr, b, allow_cublaslt_nvfp4)? {
                 return Ok(());
             }
@@ -1430,9 +1319,6 @@ pub(in crate::gpu_engine) fn launch_dense_inner(
     Ok(())
 }
 
-/// Launches `mtp.fc_hidden` (`b_fc = sync_b * 4`), avoiding legacy `gemv_nvfp4_b8_bf16x2`
-/// inside CUDA Graph capture by tiling FP16x `gemv_nvfp4_fp16x_b{8,4}_exact_sm120` when
-/// `b_fc > 8` (`hc_normed` is RMS-normalized O(1) so FP16 has zero overflow risk!).
 pub(in crate::gpu_engine) fn launch_mtp_fc_hidden(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -1469,9 +1355,6 @@ pub(in crate::gpu_engine) fn launch_mtp_fc_hidden(
     launch_dense(ctx, w, x_f32_ptr, y_ptr, b_fc)
 }
 
-/// Launches Hyper-Connections input norm + down + up + mix (`hc_streams -> x_in`).
-/// On `sm_120a` V7 (`B = 1..=8`), `fused_hc_up_mix_nvfp4_v7_sm120` reads `W_up` ONCE across
-/// all `B` tokens and emits both F32 `s.x_in` and FP16 `s.x_bf16_tmp`, returning `Ok(Some(ptr))`.
 #[derive(Default, Clone, Copy)]
 pub(in crate::gpu_engine) struct HcMixExtra {
     pub(in crate::gpu_engine) want_bf16: bool,
@@ -1500,8 +1383,6 @@ impl HcMixOut {
     }
 }
 
-/// Checks whether EVERY weight in `weights` is a cuBLASLt-eligible NVFP4 projection for
-/// `K = HIDDEN_SIZE` and batch `b` (used to guarantee no fallback reads FP32 `s.x_in`).
 pub(in crate::gpu_engine) fn all_weights_cublaslt_nvfp4_ok(
     ctx: &DenseCtx<'_>,
     b: i32,
@@ -1571,10 +1452,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix(
     Ok(out.x_fp16)
 }
 
-/// Launches Hyper-Connections mix and, when BF16 HC prefill is active, fuses optional BF16
-/// `x_bf16_tmp`, DFlash2 capture tap, cuBLASLt + linear MoE NVFP4 quantization, and
-/// `shared_gate_w` dot product into `hc_mix_reduce_bf16_multi_v34_sm120` (skipping FP32
-/// `s.x_in` when all downstream consumers read those fused outputs directly).
 pub(in crate::gpu_engine) fn launch_hc_mix_with_quant(
     ctx: &DenseCtx<'_>,
     hc: &HcWeightsGpu,
@@ -1596,8 +1473,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_with_quant(
     )
 }
 
-/// Launches Hyper-Connections mix starting at an arbitrary `hc_streams_src_ptr` (used with
-/// `b = 1` at `hc_streams + (B - 1) * HC_STREAM_BYTES` for prefill `LmHeadMode::LastToken`).
 pub(in crate::gpu_engine) fn launch_hc_mix_at(
     ctx: &DenseCtx<'_>,
     hc: &HcWeightsGpu,
@@ -1683,8 +1558,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
                 &k.fused_hc_norm_down_nvfp4_b1,
             ) {
                 (HcNormDownKernel::V13Batched, Some(v13_nd), _) => {
-                    // SAFETY: Kernel arguments match
-                    // `fused_hc_norm_down_nvfp4_batched_v13_sm120` (9 args).
                     unsafe {
                         let mut args: [*mut c_void; 9] = [
                             (&mut p_x as *mut u64).cast(),
@@ -1710,7 +1583,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
                     true
                 }
                 (HcNormDownKernel::B1, _, Some(fused_nd)) => {
-                    // SAFETY: Kernel arguments match `fused_hc_norm_down_nvfp4_b1` (8 args).
                     unsafe {
                         let mut args: [*mut c_void; 8] = [
                             (&mut p_x as *mut u64).cast(),
@@ -1741,7 +1613,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
         };
 
         if !used_fused_norm_down {
-            // SAFETY: Kernel arguments match `grouped_gemma_rmsnorm_8192`.
             unsafe {
                 let mut args: [*mut c_void; 5] = [
                     (&mut p_x as *mut u64).cast(),
@@ -1790,8 +1661,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
         let mut p_low = s.hc_low.device_ptr();
         let mut p_out = s.x_in.device_ptr();
         let mut p_out_fp16 = s.x_bf16_tmp.device_ptr();
-        // SAFETY: Kernel arguments match `fused_hc_up_mix_nvfp4_v7_sm120` and its V18
-        // tensor-core variant `fused_hc_up_mix_tc_b8_v18_sm120` (same 8 args).
         unsafe {
             let mut args: [*mut c_void; 8] = [
                 (&mut pw as *mut u64).cast(),
@@ -1815,10 +1684,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
         }
         return Ok(HcMixOut::fp16(s.x_bf16_tmp.device_ptr()));
     }
-    // V29/V33 (`B > 8`): one launch of `hc.up` + sigmoid mix over 16-token tiles (live GB10
-    // A/B proved 16-token weight reuse in V33 beats 1-CTA/token `V34_HC_UP_MIX_QUANT_NVFP4`,
-    // which amplified W_up reads by B and added +30 ms to 33-token prefill). Only the F32
-    // `s.x_in` is written (`out_fp16` null), so callers convert it exactly as before.
     if let DenseWeight::Nvfp4 {
         w,
         scales,
@@ -1835,7 +1700,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
         let mut p_out_fp16 = 0u64;
         let mut hc_args = kernel_args![pw, ps, ts, p_low, p_norm, p_out, p_out_fp16, b_arg];
         if let Some(v33_hc) = k.fused_hc_up_mix_nvfp4_wide_v33_sm120.as_ref() {
-            // SAFETY: `fused_hc_up_mix_nvfp4_wide_v33_sm120` has 8-arg ABI with 16-token tiles.
             unsafe {
                 launch_pdl_if_supported(
                     v33_hc,
@@ -1850,10 +1714,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
             return Ok(HcMixOut::default());
         }
     }
-    // Item 2C: in BF16 HC prefill, fuse `hc_silu_div4` + NVFP4 block-16 quantize on
-    // `s.hc_low [B, 256]` directly into `hc.up` cuBLASLt BF16-out GEMM (kills 78 launches).
-    // V15 Batch 8B: Fused HC SiLU/4 + NVFP4 hc.up + mix reduce + quant + sh_gate + inject dot
-    // eliminates 64 MiB write + 64 MiB read of `up_logits_bf16` on every sublayer!
     let use_wide_hc_up = k.fused_hc_up_mix_bf16_wide_v36_sm120.is_some()
         && ctx.use_sm120
         && should_use_wide_hc_up_mix_v36(b, ctx.sm_count, ctx.unified_memory);
@@ -1966,8 +1826,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
                 (gw, s.sh_gate_scalar.device_ptr(), true)
             }
             None => {
-                // On attn_hc, nb==0 zeroes `sh_gate_scalar` in place so the following mlp_hc
-                // skips cuMemsetD8Async (eliminating 40 cuMemsetD8Async calls/step!).
                 hc_state.sh_gate_clean = true;
                 (0u64, s.sh_gate_scalar.device_ptr(), false)
             }
@@ -1982,7 +1840,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
             }
             _ => (0u64, 0u64, false),
         };
-        // SAFETY: Arguments match `fused_hc_up_mix_bf16_v34_sm120` (21 args).
         unsafe {
             let mut args = kernel_args![
                 p_low, p_up_u8, p_up_sc, up_act_ts, up_combined_alpha,
@@ -2049,7 +1906,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
             let mut p_low = s.hc_low.device_ptr();
             let mut p_packed = ctx.act_nvfp4_packed;
             let mut p_swz = ctx.act_nvfp4_scales;
-            // SAFETY: Kernel arguments match `hc_silu_div4_quant_nvfp4_v34_sm120` (6 args).
             unsafe {
                 let mut args = kernel_args![p_low, p_packed, p_swz, act_ts, b_arg, m_pad];
                 launch_pdl_if_supported(
@@ -2080,7 +1936,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
     if !bf16_up_done {
         let mut p_low = s.hc_low.device_ptr();
         let mut tot = b * HC_LOWRANK as i32;
-        // SAFETY: Kernel arguments match `hc_silu_div4`.
         unsafe {
             let mut args: [*mut c_void; 2] = [
                 (&mut p_low as *mut u64).cast(),
@@ -2190,7 +2045,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
                 }
                 _ => (0u64, 0u64, false),
             };
-            // SAFETY: Kernel arguments match `hc_mix_reduce_bf16_multi_v34_sm120` (17 args).
             unsafe {
                 let mut args = kernel_args![
                     p_norm_bf16,
@@ -2235,7 +2089,6 @@ pub(in crate::gpu_engine) fn launch_hc_mix_at_inner(
     launch_dense(ctx, &hc.up, s.hc_low.device_ptr(), s.hc_up.device_ptr(), b)?;
     let mut p_up = s.hc_up.device_ptr();
     let mut p_out = s.x_in.device_ptr();
-    // SAFETY: Kernel arguments match `hc_mix_reduce_4x2048`.
     unsafe {
         let mut args: [*mut c_void; 4] = [
             (&mut p_norm as *mut u64).cast(),
@@ -2281,32 +2134,18 @@ pub(in crate::gpu_engine) fn hc_inject_rmsnorm_v7_path(
     )
 }
 
-/// How the MLP block of a layer leaves its HC boundary.
 #[derive(Clone, Copy)]
 pub(in crate::gpu_engine) enum HcExit<'a> {
-    /// V7 inject + norm (in place) + small-N down into the next block.
     V7(&'a HcWeightsGpu, HcInjectNormDownPath),
-    /// V29 wide inject + norm (in place, `B > 8`) + dense down into the next block.
     WideV29(&'a HcWeightsGpu),
-    /// Plain inject + combine; the next block runs its own norm + down.
     Combine,
 }
 
-/// `true` when `prev_hc`'s BF16 inject of a `b`-row forward runs the V29 wide inject +
-/// RMSNorm (`B > 8`, where the V7 / V14 kernels stop).
 pub(in crate::gpu_engine) fn hc_wide_v29_ok(ctx: &DenseCtx<'_>, prev_hc: &HcWeightsGpu, b: i32) -> bool {
     should_use_v29_hc_wide(ctx.v29.hc_inject_wide, b)
         && matches!(prev_hc.inject, Some(DenseWeight::Bf16 { .. }))
 }
 
-/// V29 HC boundary for `B > 8`: `fused_hc_inject_rmsnorm_wide_v29_sm120` updates
-/// `s.hc_streams` in place and writes the next block's F32 normed streams into the other
-/// `hc_normed` buffer (no FP16 copy), then `next_hc.down` projects them into `s.hc_low`. The
-/// next block's `launch_hc_mix` skips its own RMSNorm + down (replaces inject + combine +
-/// `grouped_gemma_rmsnorm_8192`).
-/// Enters BF16 HC prefill mode at Layer 1 entry: converts FP32 `s.hc_streams` -> BF16 in
-/// `s.hc_normed_alt`, computes BF16 `hc_normed[Primary]` in `s.hc_normed`, fuses NVFP4
-/// block-16 swizzled quantization for `layer1_hc.down`, and launches `layer1_hc.down`.
 pub(in crate::gpu_engine) fn launch_enter_bf16_hc_prefill(
     ctx: &DenseCtx<'_>,
     layer1_hc: &HcWeightsGpu,
@@ -2361,7 +2200,6 @@ pub(in crate::gpu_engine) fn launch_enter_bf16_hc_prefill(
     let mut eps = 1e-6f32;
     let mut b_arg = b;
     let mut m_pad = b_gemm;
-    // SAFETY: Arguments match `grouped_gemma_rmsnorm_f32_to_bf16_quant_v34_sm120` (10 args).
     unsafe {
         let mut args = kernel_args![
             p_hs_f32, p_norm_w, p_hs_bf16, p_norm_bf16, p_packed, p_swz, act_ts, eps, b_arg, m_pad
@@ -2474,7 +2312,6 @@ pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_wide_v29(
             } else {
                 0u64
             };
-            // SAFETY: Arguments match `fused_hc_inject_rmsnorm_bf16_quant_v34_sm120` (13 args).
             unsafe {
                 let mut args = kernel_args![
                     p_inject, p_prev_norm, p_bo, p_hs_bf16, p_next_norm_w, p_next_norm,
@@ -2553,7 +2390,6 @@ pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_wide_v29(
     Ok(())
 }
 
-/// Runs the attention HC boundary of `layer` and returns how its MLP exit must run.
 pub(in crate::gpu_engine) fn launch_attn_hc_boundary<'a>(
     ctx: &DenseCtx<'_>,
     layer: &LayerGpu,
@@ -2586,11 +2422,6 @@ pub(in crate::gpu_engine) fn launch_attn_hc_boundary<'a>(
         .unwrap_or(HcExit::Combine))
 }
 
-/// V7 2-launch HC boundary:
-/// 1. 4-block `fused_hc_inject_rmsnorm_fp16_{bf16,fp8}_sm120` updates `s.hc_streams` in-place
-///    and emits disjoint `next_hc_normed` (F32) + `s.x_bf16_tmp` (FP16).
-/// 2. 256-block `gemv_nvfp4_fp16x_small_n_{b1,batched}_sm120` projects `next_hc.down [256, 8192]`
-///    directly from `s.x_bf16_tmp` across `B = 1..=8` with a single weight read.
 pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_v7(
     ctx: &DenseCtx<'_>,
     prev_hc: &HcWeightsGpu,
@@ -2642,8 +2473,6 @@ pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_v7(
                 (f, hc_inject_rmsnorm_grid(b), (256u32, 1u32, 1u32))
             };
             let mut pw = buf.device_ptr();
-            // SAFETY: Kernel arguments match `fused_hc_inject_rmsnorm_fp16_bf16_sm120` and
-            // its 4-CTA cluster drop-in `fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a` (9 args).
             unsafe {
                 let mut args: [*mut c_void; 9] = [
                     (&mut pw as *mut u64).cast(),
@@ -2673,8 +2502,6 @@ pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_v7(
     }
 
     if v21_hc_down_up_mix_ok(ctx, next_hc, b) {
-        // `next_hc.down` runs inside the next block's V21 fused down + up_mix, which reads
-        // the FP16 normed streams this inject wrote to `s.x_bf16_tmp`.
         hc_state.advance_inject_norm_defer_down_v21();
         return Ok(());
     }
@@ -2692,7 +2519,6 @@ pub(in crate::gpu_engine) fn launch_hc_inject_rmsnorm_v7(
     Ok(())
 }
 
-/// [`should_use_v21_hc_down_up_mix`] for `hc`'s NVFP4 `hc.down` and `hc.up`.
 pub(in crate::gpu_engine) fn v21_hc_down_up_mix_ok(ctx: &DenseCtx<'_>, hc: &HcWeightsGpu, b: i32) -> bool {
     let (DenseWeight::Nvfp4 { n, k, .. }, DenseWeight::Nvfp4 { .. }) = (&hc.down, &hc.up) else {
         return false;
@@ -2709,8 +2535,6 @@ pub(in crate::gpu_engine) fn v21_hc_down_up_mix_ok(ctx: &DenseCtx<'_>, hc: &HcWe
     )
 }
 
-/// Deadlock-free 2-phase V21 `hc.down` (4-CTA Blackwell cluster DSMEM, 48 CTAs = 1.00 wave)
-/// followed by V18 `hc.up` + mix on the same stream: eliminates the P0 128-CTA spinlock.
 pub(in crate::gpu_engine) fn launch_hc_down_up_mix_v21(
     ctx: &DenseCtx<'_>,
     hc: &HcWeightsGpu,
@@ -2775,8 +2599,6 @@ pub(in crate::gpu_engine) fn launch_hc_down_up_mix_v21(
         (&mut b_arg as *mut i32).cast(),
         (&mut n_arg as *mut i32).cast(),
     ];
-    // RTX 5090 128-CTA single-launch fused `hc_down + hc_up_mix` (128 < 170 SMs resident,
-    // eliminates 79 launches/step on single-stream B=1..=8).
     if ctx.sm_grid.sm_count >= 120
         && (1..=8).contains(&b)
         && let Some(hc128_fn) = ctx.k.fused_hc_down_up_mix_128_rtx5090_sm120a.as_ref()
@@ -2799,7 +2621,6 @@ pub(in crate::gpu_engine) fn launch_hc_down_up_mix_v21(
             (&mut b_arg as *mut i32).cast(),
             (&mut n_arg as *mut i32).cast(),
         ];
-        // SAFETY: Matches `fused_hc_down_up_mix_128_rtx5090_sm120a` (15 args, 128 CTAs < 170 SMs).
         unsafe {
             launch_pdl_if_supported(
                 hc128_fn,
@@ -2814,8 +2635,6 @@ pub(in crate::gpu_engine) fn launch_hc_down_up_mix_v21(
         return Ok(p_out_fp16);
     }
     let (grid, block) = v21_hc_down_up_mix_launch();
-    // SAFETY: Phase 1 matches `fused_hc_down_up_mix_tc_b8_v21_sm120` (15 args, 4-CTA DSMEM
-    // cluster reduction writing pre-SiLU F32 `s.hc_low` and post-SiLU FP16 `ctx.hc_low_fp16`).
     unsafe {
         launch_pdl_if_supported(func, grid, block, 0, ctx.stream, ctx.use_pdl, &mut args)?;
     }
@@ -2830,8 +2649,6 @@ pub(in crate::gpu_engine) fn launch_hc_down_up_mix_v21(
         (&mut p_out_fp16 as *mut u64).cast(),
         (&mut b_arg as *mut i32).cast(),
     ];
-    // SAFETY: Phase 2 matches `fused_hc_up_mix_tc_b8_v18_sm120` (8 args) ordered after Phase 1
-    // on the same CUDA stream (zero 128-CTA spinlock deadlock).
     unsafe {
         launch_pdl_if_supported(
             up_mix_fn,
@@ -2875,7 +2692,6 @@ pub(in crate::gpu_engine) fn launch_hc_combine(
         let mut p_norm = s.hc_normed_ptr(slot);
         let mut p_bo = s.block_out.device_ptr();
         let mut p_res = s.hc_streams.device_ptr();
-        // SAFETY: Kernel arguments match `fused_hc_inject_combine_bf16_b1` (4 args).
         unsafe {
             let mut args: [*mut c_void; 4] = [
                 (&mut pw as *mut u64).cast(),
@@ -2905,7 +2721,6 @@ pub(in crate::gpu_engine) fn launch_hc_combine(
     let mut p_res = s.hc_streams.device_ptr();
     let mut p_bo = s.block_out.device_ptr();
     let mut p_inj = s.hc_inject.device_ptr();
-    // SAFETY: Kernel arguments match `hc_combine_4x2048`.
     unsafe {
         let mut args: [*mut c_void; 4] = [
             (&mut p_res as *mut u64).cast(),
@@ -2924,8 +2739,6 @@ pub(in crate::gpu_engine) fn launch_hc_combine(
     Ok(())
 }
 
-/// PLE key / value projections of `b` Engram rows into `s.qkv_buf` (`[b, 8192]`) and
-/// `s.block_out` (`[b, 2048]`).
 pub(in crate::gpu_engine) fn launch_ple_projections(
     ctx: &DenseCtx<'_>,
     ple: &PleLayer1Gpu,
@@ -2962,12 +2775,6 @@ pub(in crate::gpu_engine) fn launch_ple_projections(
     )
 }
 
-/// Layer-1 PLE / Engram for a continuous batch: projections for all `ple_conv_states.len()`
-/// rows at once, then the exact `B = 1` PLE kernel per row on that slot's own `[8192, 9]`
-/// conv state (the dilated conv is per sequence, so rows must not share it).
-/// Layer-1 PLE for `C` slots. With `fused_ple_engram_layer1_multi_slot_v14_sm120` it is one
-/// launch reading the `[C]` conv pointers from `ple_ptr_table` (already uploaded); otherwise
-/// one launch per row with the pointer as a kernel argument.
 pub(in crate::gpu_engine) fn dispatch_ple_engram_layer1_multi_slot(
     ctx: &DenseCtx<'_>,
     ple: &PleLayer1Gpu,
@@ -2989,9 +2796,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_layer1_multi_slot(
         let mut eps = 1e-6f32;
         let mut c_arg = c as i32;
         let (grid, block) = v14_ple_multi_slot_launch(c);
-        // SAFETY: Kernel arguments match `fused_ple_engram_layer1_multi_slot_v14_sm120`
-        // (10 args): the `fused_ple_engram_layer1_exact_4x2048` layout with arg 8 a `[C]`
-        // u64 device table of per-row conv states and arg 10 `C`.
         unsafe {
             let mut args: [*mut c_void; 10] = [
                 (&mut p_hc as *mut u64).cast(),
@@ -3020,8 +2824,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_layer1_multi_slot(
         let mut p_cs = conv_state;
         let mut eps = 1e-6f32;
         let mut b_arg = 1i32;
-        // SAFETY: Kernel arguments match `fused_ple_engram_layer1_exact_4x2048` (10 args);
-        // every pointer is offset to row `row` of its `[C, ...]` buffer.
         unsafe {
             let mut args: [*mut c_void; 10] = [
                 (&mut p_hc as *mut u64).cast(),
@@ -3088,7 +2890,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_conv_offset(
     ) {
         let mut p_gi = s.ple_gate_inv.device_ptr() + (row_offset * 8 * 4) as u64;
         let mut unused_flags = 0i32;
-        // SAFETY: Kernel arguments match `ple_engram_layer1_prep_gate_prefill_sm120` (9 args).
         unsafe {
             let mut args_prep: [*mut c_void; 9] = [
                 (&mut p_hc as *mut u64).cast(),
@@ -3111,7 +2912,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_conv_offset(
                 &mut args_prep,
             )?;
         }
-        // SAFETY: Kernel arguments match `ple_engram_layer1_prefill_2d_sm120` (7 args).
         unsafe {
             let mut args_2d: [*mut c_void; 7] = [
                 (&mut p_hc as *mut u64).cast(),
@@ -3132,7 +2932,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_conv_offset(
                 &mut args_2d,
             )?;
         }
-        // SAFETY: Kernel arguments match `ple_engram_layer1_update_conv_sm120` (5 args).
         unsafe {
             let mut args_upd: [*mut c_void; 5] = [
                 (&mut p_v as *mut u64).cast(),
@@ -3154,7 +2953,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_conv_offset(
         return Ok(());
     }
 
-    // SAFETY: Kernel arguments match `fused_ple_engram_layer1_exact_4x2048` (`conv_state [8192, 9]`).
     unsafe {
         let mut args: [*mut c_void; 10] = [
             (&mut p_hc as *mut u64).cast(),
@@ -3179,11 +2977,6 @@ pub(in crate::gpu_engine) fn dispatch_ple_engram_conv_offset(
     Ok(())
 }
 
-/// Executes the dynamic-`start_pos` full-attention core (Q/K GemmaRMSNorm + 3D mRoPE + KV write
-/// + FlashAttention or Split-KV FP8 decode). Shared by both eager execution and CUDA Graph decode.
-/// Shared gate for Batch 3C full-attention BF16 QKV, FP8 `q_rot`, in-place BF16 `gate`, and
-/// fused NVFP4 `o_proj` epilogue. Called by `pre_attn`, `attn_core`, and `post_attn` so all
-/// three (including across piecewise CUDA Graph segment boundaries) always agree identically.
 pub(in crate::gpu_engine) fn full_attn_bf16_nvfp4_ready(
     ctx: &DenseCtx<'_>,
     fa: &FullAttnGpu,
@@ -3326,7 +3119,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                 .as_ref(),
         )
     {
-        // BF16 Q/K/V buffers use 2-byte element stride when row_offset > 0 (`MixedAttn`).
         let mut p_qg_bf16 = s.qkv_buf.device_ptr() + (row_offset * 8192 * 2) as u64;
         let mut p_k_bf16 = s.k_buf.device_ptr() + (row_offset * 512 * 2) as u64;
         let mut p_v_bf16 = s.v_buf.device_ptr() + (row_offset * 512 * 2) as u64;
@@ -3334,9 +3126,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
         let mut p_gate_pref = s.gate_buf.device_ptr();
         let mut p_ks = ks.device_ptr();
         let mut p_vs = vs.device_ptr();
-        // Phase 1 (V15 Batch 3C / 9A): read BF16 Q/K/V, emit FP8 E4M3 `q_rot` into `s.q_rot_buf`
-        // and `q_scales [B, 16]` into `s.gate_buf` (zero gate_buf copy!).
-        // SAFETY: Arguments match `full_attn_prep_mrope_kv_fp8_bf16in_v34_sm120` (16 args).
         unsafe {
             let mut args_prep = kernel_args![
                 p_qg_bf16, p_k_bf16, p_v_bf16, p_qn, p_kn, p_pt, p_ph, p_pw, p_qrot_pref,
@@ -3352,8 +3141,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                 &mut args_prep,
             )?;
         }
-        // Phase 2 (V15 Batch 3C / 9A): FP8 Q in + in-place BF16 gate from `s.qkv_buf` + fused NVFP4
-        // block-16 swizzled quantize epilogue at `dst_row_offset` into `act_nvfp4_packed`/`act_nvfp4_scales`!
         let mut p_packed = ctx.act_nvfp4_packed;
         let mut p_swz = ctx.act_nvfp4_scales;
         let mut m_pad = b_gemm;
@@ -3382,7 +3169,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                 } else {
                     (b.max(1) as u32, 2, 1)
                 };
-                // SAFETY: Arguments match `full_attn_flash_fp8_qsa_sparse_tok1_bf16g_quant_v36_sm120` (16 args).
                 unsafe {
                     let mut args = kernel_args![
                         p_qrot_pref, p_gate_pref, p_qg_bf16, p_kc, p_ks, p_vc, p_vs, p_sel,
@@ -3399,7 +3185,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                     )?;
                 }
             } else {
-                // SAFETY: Arguments match `full_attn_flash_fp8_qsa_sparse_pair2_bf16g_quant_v34_sm120` (16 args).
                 unsafe {
                     let mut args = kernel_args![
                         p_qrot_pref, p_gate_pref, p_qg_bf16, p_kc, p_ks, p_vc, p_vs, p_sel,
@@ -3417,7 +3202,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                 }
             }
         } else {
-            // SAFETY: Arguments match `full_attn_flash_fp8_m16n8k32_gqa8_bf16g_quant_v34_sm120` (14 args).
             unsafe {
                 let mut args = kernel_args![
                     p_qrot_pref, p_gate_pref, p_qg_bf16, p_kc, p_ks, p_vc, p_vs, p_packed,
@@ -3446,8 +3230,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
     {
         let mut p_ks = ks.device_ptr();
         let mut p_vs = vs.device_ptr();
-        // Phase 1: Q/K GemmaRMSNorm + 3D mRoPE + dynamic per-token-head FP8 E4M3 KV write.
-        // SAFETY: Kernel arguments match `full_attn_prep_mrope_kv_fp8_d256`.
         unsafe {
             let mut args_prep: [*mut c_void; 16] = [
                 (&mut p_qg as *mut u64).cast(),
@@ -3478,9 +3260,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
             )?;
         }
 
-        // Phase 2: QSA sparse attention over the indexer's top-512 blocks (single-stream
-        // prefill past 2,048 tokens), Split-KV FP8 decode (saturates 170 SMs on long
-        // sequences) or FP8 FlashAttention.
         if let Some(qsa) = ctx.qsa.as_ref().filter(|q| q.sparse) {
             let mut p_sel = qsa.selected;
             let mut p_nsel = qsa.num_selected;
@@ -3490,7 +3269,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
             else {
                 bail!("missing `full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120`");
             };
-            // SAFETY: Arguments match `full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120` (11 args).
             unsafe {
                 let mut args = kernel_args![
                     p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, sp, b_arg
@@ -3536,8 +3314,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
             let mut p_part_o = s.splitkv_out.device_ptr();
             let mut p_part_m = s.splitkv_m.device_ptr();
             let mut p_part_l = s.splitkv_l.device_ptr();
-            // SAFETY: Kernel arguments match `full_attn_decode_fp8_tc_b8_v20_sm120` and
-            // `full_attn_decode_fp8_batched4_v30_sm120` (13 args, same ABI).
             unsafe {
                 let mut args_dec: [*mut c_void; 13] = [
                     (&mut p_qrot as *mut u64).cast(),
@@ -3565,7 +3341,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                 )?;
             }
             let mut ns_arg = ns;
-            // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_d256` (7 args).
             unsafe {
                 let mut args_red: [*mut c_void; 7] = [
                     (&mut p_part_o as *mut u64).cast(),
@@ -3601,7 +3376,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
             let mut p_part_o = s.splitkv_out.device_ptr();
             let mut p_part_m = s.splitkv_m.device_ptr();
             let mut p_part_l = s.splitkv_l.device_ptr();
-            // SAFETY: Kernel arguments match `fused_full_attn_decode_fp8_d256`.
             unsafe {
                 let mut args_dec: [*mut c_void; 12] = [
                     (&mut p_qrot as *mut u64).cast(),
@@ -3629,7 +3403,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
             }
             if num_splits > 1 {
                 let mut ns_arg = num_splits as i32;
-                // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_d256`.
                 unsafe {
                     let mut args_red: [*mut c_void; 7] = [
                         (&mut p_part_o as *mut u64).cast(),
@@ -3658,8 +3431,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
                 k.v34[V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL].is_some(),
             )
         {
-            // V34 native Blackwell FP8 m16n8k32 GQA-8 prefill FlashAttention (1 CTA per KV
-            // head = 8x fewer K/V loads, 1D TMA K/V staging, exact same 9 args).
             launch_v34(
                 k,
                 V34_FULL_ATTN_FLASH_FP8_GQA8_PREFILL,
@@ -3675,8 +3446,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
         ) && let Some(tc_flash_fn) =
             k.full_attn_flash_fp8_tc_prefill_d256_sm120.as_ref()
         {
-            // V9 BF16 Tensor Core FlashAttention-2 (`Br = 32, Bc = 32`, exact same 9 args).
-            // SAFETY: Kernel arguments match `full_attn_flash_fp8_tc_prefill_d256_sm120` (9 args).
             unsafe {
                 let mut args_flash: [*mut c_void; 9] = [
                     (&mut p_qrot as *mut u64).cast(),
@@ -3705,8 +3474,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
         return Ok(());
     }
 
-    // Standard BF16 KV path (default on GB10 Spark or when cubin has no FP8 KV kernels).
-    // SAFETY: Kernel arguments match `full_attn_prep_mrope_kv_d256`.
     unsafe {
         let mut args_prep: [*mut c_void; 14] = [
             (&mut p_qg as *mut u64).cast(),
@@ -3733,7 +3500,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
         )?;
     }
 
-    // SAFETY: Kernel arguments match `full_attn_flash_d256`.
     unsafe {
         let mut args_flash: [*mut c_void; 7] = [
             (&mut p_qrot as *mut u64).cast(),
@@ -3755,12 +3521,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core(
     Ok(())
 }
 
-/// Device-pointer `d_seq_pos` FP8 full-attention core safe for 100% unbroken 40-layer CUDA
-/// Graph capture across `B = 1..=8`:
-/// - When `qsa_sparse` is `Some(qsa)`, runs `_devpos` FP8 QSA indexer + 188-SM Split-K Top-512
-///   + `full_attn_qsa_sparse_decode_devpos_v35_sm120` directly inside the CUDA Graph!
-/// - Otherwise uses V7 multi-split `fused_full_attn_decode_fp8_d256_batched_devpos` +
-///   `full_attn_splitkv_reduce_fp16_d256`, returning `Ok(Some(s.x_bf16_tmp))`.
 pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
     ctx: &DenseCtx<'_>,
     fa: &FullAttnGpu,
@@ -3796,7 +3556,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
     let mut p_out = s.attn_out.device_ptr();
     let mut p_seq_pos = d_seq_pos_ptr;
 
-    // SAFETY: Kernel arguments match `full_attn_prep_mrope_kv_fp8_d256_devpos` (16 args).
     unsafe {
         let mut args_prep: [*mut c_void; 16] = [
             (&mut p_qg as *mut u64).cast(),
@@ -3847,7 +3606,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
         let mut p_part_m = s.splitkv_m.device_ptr();
         let mut p_part_l = s.splitkv_l.device_ptr();
         let mut num_splits: i32 = super::qsa_sparse_decode_num_splits(ctx.sm_count, b);
-        // SAFETY: Arguments match `full_attn_qsa_sparse_decode_devpos_v35_sm120` (16 args).
         unsafe {
             let mut args = kernel_args![
                 p_qrot, p_gate, p_kc, p_ks, p_vc, p_vs, p_sel, p_nsel, p_out, p_out_fp16_null,
@@ -3863,7 +3621,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
                 &mut args,
             )?;
         }
-        // SAFETY: Arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args).
         unsafe {
             let mut args_red = kernel_args![
                 p_part_o, p_part_m, p_part_l, p_gate, p_out, p_out_fp16, num_splits, b_arg
@@ -3897,8 +3654,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
         let mut p_part_o = s.splitkv_out.device_ptr();
         let mut p_part_m = s.splitkv_m.device_ptr();
         let mut p_part_l = s.splitkv_l.device_ptr();
-        // SAFETY: Kernel arguments match `fused_full_attn_decode_fp8_d256_batched_devpos` and
-        // `full_attn_decode_fp8_tc_b8_v20_sm120` (13 args, same ABI).
         unsafe {
             let mut args_dec: [*mut c_void; 13] = [
                 (&mut p_qrot as *mut u64).cast(),
@@ -3943,7 +3698,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
         } else {
             p_out
         };
-        // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args).
         unsafe {
             let mut args_red: [*mut c_void; 8] = [
                 (&mut p_part_o as *mut u64).cast(),
@@ -3971,7 +3725,6 @@ pub(in crate::gpu_engine) fn dispatch_full_attn_core_devpos(
     bail!("missing _devpos FP8 full-attention decode kernel for b={b}");
 }
 
-/// Launches 170-SM two-stage GPU batched argmax over `s.logits[0..b]` -> `out_ids_ptr[0..b]`.
 pub(in crate::gpu_engine) fn dispatch_gpu_argmax(
     ctx: &DenseCtx<'_>,
     s: &ScratchGpu,
@@ -3989,7 +3742,6 @@ pub(in crate::gpu_engine) fn dispatch_gpu_argmax(
     let mut p_pids = s.argmax_partial_ids.device_ptr();
     let mut vocab_arg = VOCAB_SIZE as i32;
     let mut b_arg = b;
-    // SAFETY: Kernel arguments match `gpu_argmax_batch_vocab` (5 args).
     unsafe {
         let mut args1: [*mut c_void; 5] = [
             (&mut p_logits as *mut u64).cast(),
@@ -4011,7 +3763,6 @@ pub(in crate::gpu_engine) fn dispatch_gpu_argmax(
     let mut p_out_ids = out_ids_ptr;
     let mut p_out_max = 0u64;
     let mut num_partials = ARGMAX_BLOCKS_PER_ROW;
-    // SAFETY: Kernel arguments match `gpu_argmax_batch_vocab_reduce` (6 args).
     unsafe {
         let mut args2: [*mut c_void; 6] = [
             (&mut p_pvals as *mut u64).cast(),
@@ -4034,24 +3785,17 @@ pub(in crate::gpu_engine) fn dispatch_gpu_argmax(
     Ok(())
 }
 
-/// Replaces a Stage-1 launch's grid width with `partials` (one block per partial).
 pub(in crate::gpu_engine) fn with_grid_x(dims: LaunchDims, partials: i32) -> LaunchDims {
     let ((_, gy, gz), block) = dims;
     ((partials as u32, gy, gz), block)
 }
 
-/// `lmhead_nvfp4_topk_b16_v30_sm120` when it can score `lm_head`: the V18 tensor-core
-/// `lm_head` top-k widened to two 8-row slabs, so `B = 9..=16` FP16 rows read every weight
-/// byte once (slab 0 runs the exact V17 instruction sequence).
 pub(in crate::gpu_engine) fn fused_lmhead_topk_b16<'a>(ctx: &DenseCtx<'a>, lm_head: &DenseWeight) -> Option<&'a CudaFunction> {
     ctx.k.v30[V30_LMHEAD_TOPK_B16]
         .as_ref()
         .filter(|_| ctx.use_sm120 && matches!(lm_head, DenseWeight::Nvfp4 { k, .. } if *k % 64 == 0))
 }
 
-/// V8-P4: Fused persistent NVFP4 `lm_head` + Stage-1 Top-K (`top_k = 1` greedy or `32`
-/// stochastic) for `B = 1..=8`, and `B = 9..=16` in one sweep through
-/// [`fused_lmhead_topk_b16`]: stages `X_fp16` once in SMEM and writes ZERO 4-8 MB logits!
 pub(in crate::gpu_engine) fn dispatch_fused_lmhead_topk(
     ctx: &DenseCtx<'_>,
     lm_head: &DenseWeight,
@@ -4132,11 +3876,6 @@ pub(in crate::gpu_engine) fn dispatch_fused_lmhead_topk(
     let mut tk_arg = top_k;
     let mut p_pvals = s.lmhead_partial_vals.device_ptr();
     let mut p_pids = s.lmhead_partial_ids.device_ptr();
-    // SAFETY: Kernel arguments match `gemv_nvfp4_lmhead_topk_batched_sm120` and its V18
-    // tensor-core / V19 fast / V30 16-row variants (10 args); all write
-    // `ctx.sm_grid.full_lmhead_partials` partials per row into `lmhead_partial_*`, which hold
-    // `CONCURRENT_FUSED_LMHEAD_ROWS >= b` rows, from `[b, K]` FP16 rows (`x_bf16_tmp` holds
-    // `max_b >= 8` rows of 8,192 halves, so 16 rows of `K = 2048`).
     unsafe {
         let mut args: [*mut c_void; 10] = [
             (&mut wp as *mut u64).cast(),
@@ -4163,9 +3902,6 @@ pub(in crate::gpu_engine) fn dispatch_fused_lmhead_topk(
     Ok(true)
 }
 
-/// V21: L2-resident 32K shortlist NVFP4 `lm_head` + Stage-1 Top-K for `B <= 8` rows (the
-/// DFlash2 draft block) for `gpu_topk_softmax_filter_reduce`. Returns the Stage-1 partials
-/// per row it wrote (`sm_grid.shortlist_v21_partials`), or `None` when not eligible.
 pub(in crate::gpu_engine) fn dispatch_shortlist_lmhead_topk_b8(
     ctx: &DenseCtx<'_>,
     lm_head: &DenseWeight,
@@ -4218,8 +3954,6 @@ pub(in crate::gpu_engine) fn dispatch_shortlist_lmhead_topk_b8(
     let mut p_pids = s.lmhead_partial_ids.device_ptr();
     let partials = ctx.sm_grid.dflash2_shortlist_stage1_partials(true);
     let dims = with_grid_x(v21_shortlist_lmhead_fast_launch(), partials);
-    // SAFETY: Kernel arguments match `gemv_nvfp4_shortlist_lmhead_topk_fast_v21_sm120` (11 args).
-    // Writes `sm_grid.shortlist_v21_partials` partials per row into `lmhead_partial_*`.
     unsafe {
         let mut args: [*mut c_void; 11] = [
             (&mut wp as *mut u64).cast(),
@@ -4247,8 +3981,6 @@ pub(in crate::gpu_engine) fn dispatch_shortlist_lmhead_topk_b8(
     Ok(Some(partials))
 }
 
-/// V8-P4: Stage-2 exact Top-K merge + `inv_temp` softmax + `min_p` + `top_p` nucleus filter +
-/// optional Philox-4x32-10 sample (100% CUDA Graph safe for ANY temperature/seed!).
 pub(in crate::gpu_engine) fn dispatch_topk_softmax_filter_reduce(
     ctx: &DenseCtx<'_>,
     s: &ScratchGpu,
@@ -4269,9 +4001,6 @@ pub(in crate::gpu_engine) fn dispatch_topk_softmax_filter_reduce(
     )
 }
 
-/// [`dispatch_topk_softmax_filter_reduce`] over the `[b, num_partials, partial_top_k]` sorted
-/// partials at `(vals, ids)`, under the sampling params uploaded to `s.d_sample_f32` /
-/// `s.d_rng_u32` slot 0. One block per row, so any `b` with `num_partials <= 1024`.
 pub(in crate::gpu_engine) fn dispatch_topk_softmax_filter_reduce_from(
     ctx: &DenseCtx<'_>,
     s: &ScratchGpu,
@@ -4293,7 +4022,6 @@ pub(in crate::gpu_engine) fn dispatch_topk_softmax_filter_reduce_from(
     let mut substream = rng_substream;
     let (mut p_oid, mut p_oprob, mut p_olen, mut p_osamp) = out_ptrs;
     let mut b_arg = b;
-    // SAFETY: Kernel arguments match `gpu_topk_softmax_filter_reduce` (12 args).
     unsafe {
         let mut args: [*mut c_void; 12] = [
             (&mut p_pvals as *mut u64).cast(),
@@ -4322,8 +4050,6 @@ pub(in crate::gpu_engine) fn dispatch_topk_softmax_filter_reduce_from(
     Ok(())
 }
 
-/// V8-P4: 1-warp exact lossless speculative rejection sampling (`k_drafts = 1..=7`), supporting
-/// greedy (`inv_temp == 0`), stochastic MTP drafts, and point-mass JSON/N-gram overrides.
 pub(in crate::gpu_engine) fn dispatch_gpu_mtp_stochastic_verify(
     ctx: &DenseCtx<'_>,
     s: &ScratchGpu,
@@ -4351,7 +4077,6 @@ pub(in crate::gpu_engine) fn dispatch_gpu_mtp_stochastic_verify(
     let mut p_acc = s.mtp_accepted_ids_dev.device_ptr();
     let mut p_num = s.mtp_num_accepted_ptr();
     let mut k_arg = k_drafts;
-    // SAFETY: Kernel arguments match `gpu_mtp_stochastic_verify` (12 args).
     unsafe {
         let mut args: [*mut c_void; 12] = [
             (&mut p_tid as *mut u64).cast(),
@@ -4380,9 +4105,6 @@ pub(in crate::gpu_engine) fn dispatch_gpu_mtp_stochastic_verify(
     Ok(())
 }
 
-/// Launches lossless on-GPU MTP greedy verification comparing `s.argmax_out_ids[0..=k_drafts]`
-/// against `s.mtp_draft_ids_dev[0..k_drafts]`, writing `s.mtp_accepted_ids_dev` and
-/// `num_accepted` at slot 8 of the same buffer (one 36-byte D2H).
 pub(in crate::gpu_engine) fn dispatch_gpu_mtp_greedy_verify(
     ctx: &DenseCtx<'_>,
     s: &ScratchGpu,
@@ -4396,7 +4118,6 @@ pub(in crate::gpu_engine) fn dispatch_gpu_mtp_greedy_verify(
     let mut p_acc = s.mtp_accepted_ids_dev.device_ptr();
     let mut p_num = s.mtp_num_accepted_ptr();
     let mut k_arg = k_drafts;
-    // SAFETY: Kernel arguments match `gpu_mtp_greedy_verify` (5 args).
     unsafe {
         let mut args: [*mut c_void; 5] = [
             (&mut p_tgt as *mut u64).cast(),
@@ -4418,9 +4139,6 @@ pub(in crate::gpu_engine) fn dispatch_gpu_mtp_greedy_verify(
     Ok(())
 }
 
-/// Position-independent pre-attention half of a full-attention layer (safe inside CUDA Graph).
-/// 16-slot paged FP8 attention core: per-slot Q/K norm + mRoPE + FP8 K/V scatter into each
-/// slot's page row, then paged decode attention into `s.attn_out` (`[C, 4096]` F32).
 pub(in crate::gpu_engine) fn dispatch_paged_attn_core_multi_slot(
     ctx: &DenseCtx<'_>,
     fa: &FullAttnGpu,
@@ -4484,7 +4202,6 @@ pub(in crate::gpu_engine) fn dispatch_paged_attn_core_multi_slot_io(
     let mut max_pages = max_pages_per_seq;
     let mut page_shift = qwen4_cache::paged_slot_pool::KV_PAGE_TOKENS.trailing_zeros() as i32;
     let mut b_arg = b;
-    // SAFETY: Kernel arguments match `full_attn_prep_mrope_kv_paged_multi_slot_v13_sm120` (19 args).
     unsafe {
         let mut args: [*mut c_void; 19] = [
             (&mut p_qg as *mut u64).cast(),
@@ -4565,7 +4282,6 @@ pub(in crate::gpu_engine) fn dispatch_paged_attn_core_multi_slot_io(
             let mut n_splits = splits as i32;
             let mut rows = b;
             let mut p_red_out16 = 0u64;
-            // SAFETY: Kernel arguments match `full_attn_splitkv_reduce_fp16_d256` (8 args).
             unsafe {
                 let mut args = kernel_args![
                     p_po, p_pm, p_pl, p_gate, p_out, p_red_out16, n_splits, rows
@@ -4583,9 +4299,7 @@ pub(in crate::gpu_engine) fn dispatch_paged_attn_core_multi_slot_io(
         }
         return Ok(());
     }
-    // The prep kernel already scales Q by 1/sqrt(256).
     let mut scale = 1.0f32;
-    // SAFETY: Kernel arguments match `full_attn_paged_fp8_decode_multi_slot_v13_sm120` (13 args).
     unsafe {
         let mut args: [*mut c_void; 13] = [
             (&mut p_qrot as *mut u64).cast(),
@@ -4743,7 +4457,6 @@ pub(in crate::gpu_engine) fn dispatch_full_layer_pre_attn(
         let mut n_v = *vn;
         let mut k_arg = *qk;
         let mut b_arg = b;
-        // SAFETY: Kernel arguments match `fused_qkv_proj_3way_{b1,b2,b4,tc_b8_v17}_sm120` (18 args).
         unsafe {
             let mut args: [*mut c_void; 18] = [
                 (&mut p_qw as *mut u64).cast(),
@@ -4846,7 +4559,6 @@ pub(in crate::gpu_engine) struct LinearCkptCtx {
     pub(in crate::gpu_engine) recording_verify: bool,
 }
 
-/// Position-independent post-attention half of a full-attention layer (o_proj + HC + MoE).
 pub(in crate::gpu_engine) fn dispatch_full_layer_post_attn(
     ctx: &DenseCtx<'_>,
     layer: &LayerGpu,
@@ -5002,7 +4714,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     true,
                     *k_qkv,
                     true,
-                    // Multi-slot GDN convolves per slot inside its own kernel.
                     (ctx.multi_slot.is_none()
                         && k.gdn_in_proj_4way_conv_launch(
                             ctx,
@@ -5071,7 +4782,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     } else {
                         (0u64, 0usize)
                     };
-                    // SAFETY: Kernel arguments match `fused_gdn_in_proj_4way_conv_*_sm120` (24 args).
                     unsafe {
                         let mut args: [*mut c_void; 24] = [
                             (&mut p_qkv_w as *mut u64).cast(),
@@ -5121,13 +4831,10 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         n_a as usize,
                         n_b as usize,
                     );
-                    // Wave 4.10A(i): Multi-slot B=4..=8 uses V17 TC 4-way GDN in_proj with
-                    // `conv_state = nullptr` (raw Y_qkv store, -160 us/step on C=4 & C=8!).
                     let mut p_cw: u64 = 0;
                     let mut p_cs: u64 = 0;
                     let mut p_conv_ckpt: u64 = 0;
                     let mut conv_ckpt_stride: usize = 0;
-                    // SAFETY: Kernel arguments match `fused_gdn_in_proj_4way_conv_tc_b8_v17_sm120` (24 args).
                     unsafe {
                         let mut args: [*mut c_void; 24] = [
                             (&mut p_qkv_w as *mut u64).cast(),
@@ -5166,7 +4873,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         )?;
                     }
                 } else if let Some(ref fused_4way_fn) = k.fused_gdn_in_proj_4way_sm120 {
-                    // SAFETY: Kernel arguments match `fused_gdn_in_proj_4way_sm120` (20 args).
                     unsafe {
                         let mut args: [*mut c_void; 20] = [
                             (&mut p_qkv_w as *mut u64).cast(),
@@ -5294,7 +5000,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         let mut xp = x_f32;
                         let mut dst_bf16 = ctx.x_bf16_tmp;
                         let mut tot = b * (*ka);
-                        // SAFETY: Kernel arguments match `f32_to_bf16_vec`.
                         unsafe {
                             let mut args: [*mut c_void; 3] = [
                                 (&mut xp as *mut u64).cast(),
@@ -5403,8 +5108,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 gdn_oproj_nvfp4_ok,
             );
 
-            // Exact GatedDeltaNet causal depthwise conv1d (k=4) + SiLU BEFORE delta-rule SSM
-            // (skipped when `fused_gdn_in_proj_4way_conv_sm120` already ran conv+SiLU+ckpt in-register!).
             let mut p_qkv = s.qkv_buf.device_ptr();
             if !conv_already_done && ctx.multi_slot.is_none() {
                 let mut p_cw = la.conv1d_w.device_ptr();
@@ -5412,10 +5115,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 if gdn_bf16_deep
                     && let Some(conv_bf16_fn) = k.gdn_conv1d_silu_bf16_io_v34_sm120.as_ref()
                 {
-                    // V15 Batch 3B: 8-frame tiled BF16->BF16 conv1d+SiLU with folded race-free
-                    // `conv_state` update on `blockIdx.y == 0` (halves `s.hc_up` + kills 30 launches).
                     let mut p_qkv_out = s.hc_up.device_ptr();
-                    // SAFETY: Kernel arguments match `gdn_conv1d_silu_bf16_io_v34_sm120` (5 args).
                     unsafe {
                         let mut args_conv = kernel_args![p_qkv, p_cw, p_cs, p_qkv_out, b_arg];
                         launch_pdl_if_supported(
@@ -5438,11 +5138,7 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     k.gdn_conv1d_silu_prefill_2d_sm120.as_ref(),
                     k.gdn_conv1d_update_state_sm120.as_ref(),
                 ) {
-                    // V9 2D parallel conv1d + SiLU into disjoint `s.hc_up` (`[B, 8192]` F32,
-                    // free during GDN attention!) then update rolling `conv_state` from raw `qkv_buf`.
                     let mut p_qkv_out = s.hc_up.device_ptr();
-                    // SAFETY: Kernel arguments match `gdn_conv1d_silu_prefill_2d_sm120` (5 args);
-                    // `p_qkv_out` (`s.hc_up`) is strictly disjoint from `p_qkv` (`s.qkv_buf`).
                     unsafe {
                         let mut args_conv: [*mut c_void; 5] = [
                             (&mut p_qkv as *mut u64).cast(),
@@ -5461,7 +5157,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             &mut args_conv,
                         )?;
                     }
-                    // SAFETY: Kernel arguments match `gdn_conv1d_update_state_sm120` (3 args).
                     unsafe {
                         let mut args_upd: [*mut c_void; 3] = [
                             (&mut p_qkv as *mut u64).cast(),
@@ -5480,7 +5175,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     }
                     p_qkv = p_qkv_out;
                 } else {
-                    // SAFETY: Kernel arguments match `gdn_conv1d_silu_8192`.
                     unsafe {
                         let mut args_conv: [*mut c_void; 4] = [
                             (&mut p_qkv as *mut u64).cast(),
@@ -5522,7 +5216,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 ) && let Some(ref norm_fp16_fn) = k.gdn_rmsnorm_silu_gate_fp16_d128
                 {
                     let mut p_out_fp16 = s.x_bf16_tmp.device_ptr();
-                    // SAFETY: Kernel arguments match `gdn_rmsnorm_silu_gate_fp16_d128` (6 args, in-place safe).
                     unsafe {
                         let mut args_norm: [*mut c_void; 6] = [
                             (&mut p_raw as *mut u64).cast(),
@@ -5545,7 +5238,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     return Ok(Some(s.x_bf16_tmp.device_ptr()));
                 }
                 if let Some(ref norm_fn) = k.gdn_rmsnorm_silu_gate_d128 {
-                    // SAFETY: Kernel arguments match `gdn_rmsnorm_silu_gate_d128` (5 args, in-place safe).
                     unsafe {
                         let mut args_norm: [*mut c_void; 5] = [
                             (&mut p_raw as *mut u64).cast(),
@@ -5566,7 +5258,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     }
                 } else if let Some(ref norm_fp16_fn) = k.gdn_rmsnorm_silu_gate_fp16_d128 {
                     let mut p_out_fp16 = 0u64;
-                    // SAFETY: Kernel arguments match `gdn_rmsnorm_silu_gate_fp16_d128` (nullable `out_fp16`).
                     unsafe {
                         let mut args_norm: [*mut c_void; 6] = [
                             (&mut p_raw as *mut u64).cast(),
@@ -5591,10 +5282,8 @@ pub(in crate::gpu_engine) fn dispatch_layer(
             };
 
             mark_verify_stage(ctx, VerifyLayerStage::GdnProj)?;
-            // `Some(out_fp16)` once the V14 kernel already normalized + gated `attn_out`.
             let mut v14_gdn_out_fp16: Option<Option<u64>> = None;
             let is_raw_gdn_out = if let Some(MultiSlotLayer::GdnVerify(v)) = ctx.multi_slot {
-                // V25 C-slot K-token verify: the gated output is already normalized.
                 v14_gdn_out_fp16 = Some(dispatch_gdn_verify_multi_slot(ctx, la, s, v, b)?);
                 true
             } else if let Some(MultiSlotLayer::BatchedPrefillGdn {
@@ -5606,8 +5295,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 slices,
             }) = ctx.multi_slot
             {
-                // Item 6C + Wave 9B: Optional decode rows `0..decode_c` + isolated short-prompt
-                // slices directly into each slot's SSM & conv state, then shared norm+gate+out_proj!
                 if !has_gdn_norm {
                     bail!("batched short prefill GDN requires a GDN RMSNorm gate kernel");
                 }
@@ -5620,7 +5307,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     let mut p_conv_tbl = conv_ptr_table;
                     let mut p_tickets = conv_tickets;
                     let mut dc_arg = decode_c;
-                    // SAFETY: Kernel arguments match `gdn_decode_multi_slot_v13_sm120` (11 args).
                     unsafe {
                         let mut args_gdn: [*mut c_void; 11] = [
                             (&mut p_qkv as *mut u64).cast(),
@@ -5658,7 +5344,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         k.gdn_conv1d_update_state_sm120.as_ref(),
                     ) {
                         let mut p_qkv_out_s = s.hc_up.device_ptr() + (sl.row_offset * 8192 * 4) as u64;
-                        // SAFETY: Arguments match `gdn_conv1d_silu_prefill_2d_sm120` (5 args).
                         unsafe {
                             let mut args_conv =
                                 kernel_args![p_qkv_s, p_cw, p_cs_s, p_qkv_out_s, sb_arg];
@@ -5672,7 +5357,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                                 &mut args_conv,
                             )?;
                         }
-                        // SAFETY: Arguments match `gdn_conv1d_update_state_sm120` (3 args).
                         unsafe {
                             let mut args_upd = kernel_args![p_qkv_s, p_cs_s, sb_arg];
                             launch_pdl_if_supported(
@@ -5687,7 +5371,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         }
                         p_qkv_s = p_qkv_out_s;
                     } else {
-                        // SAFETY: Arguments match `gdn_conv1d_silu_8192` (4 args).
                         unsafe {
                             let mut args_conv = kernel_args![p_qkv_s, p_cw, p_cs_s, sb_arg];
                             k.gdn_conv1d_silu_8192.launch(
@@ -5736,7 +5419,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             args,
                         )?;
                     } else if let Some(ref pref_fn) = k.fused_linear_attn_prefill_sm120_d128 {
-                        // SAFETY: Arguments match `fused_linear_attn_prefill_sm120_d128` (8 args).
                         unsafe {
                             let mut args_gdn = kernel_args![
                                 p_qkv_s, p_a_s, p_b_s, p_alog, p_dt, p_ssm_s, p_out_s, sb_arg
@@ -5763,9 +5445,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 conv_tickets,
             }) = ctx.multi_slot
             {
-                // Unified ragged mixed prefill + decode GDN: rows `0..decode_c` run multi-slot
-                // decode GDN, and rows `decode_c..b` run single-stream chunked prefill GDN
-                // against `la.state` + `la.conv_state`, sharing all projections + MoE weights.
                 let ms_fn_opt = if gdn_bf16_deep {
                     k.gdn_decode_multi_slot_bf16io_v34_sm120.as_ref()
                 } else {
@@ -5782,7 +5461,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 let mut p_conv_tbl = conv_ptr_table;
                 let mut p_tickets = conv_tickets;
                 let mut dc_arg = decode_c;
-                // SAFETY: Kernel arguments match `gdn_decode_multi_slot[_bf16io]` (11 args).
                 unsafe {
                     let mut args_gdn: [*mut c_void; 11] = [
                         (&mut p_qkv as *mut u64).cast(),
@@ -5809,7 +5487,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 }
                 let p_rows = b - decode_c;
                 if p_rows > 0 && gdn_bf16_deep {
-                    // Wave 9A: V34 BF16 deep GDN path for prefill rows `decode_c..b`!
                     let off = decode_c as usize;
                     let mut p_qkv_p = p_qkv + (off * 8192 * 2) as u64;
                     let p_a_p = p_a + (off * 32 * 4) as u64;
@@ -5823,7 +5500,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         .as_ref()
                         .expect("checked by gdn_bf16_deep");
                     let mut p_qkv_out = s.hc_up.device_ptr();
-                    // SAFETY: Disjoint `s.hc_up` holds convolved BF16 prefill rows `0..p_rows`.
                     unsafe {
                         let mut args_conv =
                             kernel_args![p_qkv_p, p_cw, p_cs, p_qkv_out, pb_arg];
@@ -5911,7 +5587,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         k.gdn_conv1d_update_state_sm120.as_ref(),
                     ) {
                         let mut p_qkv_out = s.hc_up.device_ptr();
-                        // SAFETY: Disjoint `s.hc_up` holds convolved prefill rows `0..p_rows`.
                         unsafe {
                             let mut args_conv: [*mut c_void; 5] = [
                                 (&mut p_qkv_p as *mut u64).cast(),
@@ -5946,7 +5621,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         }
                         p_qkv_p = p_qkv_out;
                     } else {
-                        // SAFETY: Kernel arguments match `gdn_conv1d_silu_8192`.
                         unsafe {
                             let mut args_conv: [*mut c_void; 4] = [
                                 (&mut p_qkv_p as *mut u64).cast(),
@@ -5995,7 +5669,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             args,
                         )?;
                     } else if let Some(ref pref_fn) = k.fused_linear_attn_prefill_sm120_d128 {
-                        // SAFETY: Kernel arguments match `fused_linear_attn_prefill_sm120_d128` (8 args).
                         unsafe {
                             let mut args_gdn: [*mut c_void; 8] = [
                                 (&mut p_qkv_p as *mut u64).cast(),
@@ -6028,8 +5701,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 conv_tickets,
             }) = ctx.multi_slot
             {
-                // V13 16-slot GDN decode: row `c` advances slot `c`'s own `[8192, 3]` conv
-                // and SSM state (pointer tables), all `C` slots in one launch.
                 let Some(ms_fn) = k.gdn_decode_multi_slot_v13_sm120.as_ref() else {
                     bail!("multi-slot decode requires gdn_decode_multi_slot_v13_sm120");
                 };
@@ -6040,7 +5711,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 let mut p_ssm_tbl = ssm_ptr_table;
                 let mut p_conv_tbl = conv_ptr_table;
                 let mut p_tickets = conv_tickets;
-                // SAFETY: Kernel arguments match `gdn_decode_multi_slot_v13_sm120` (11 args).
                 unsafe {
                     let mut args_gdn: [*mut c_void; 11] = [
                         (&mut p_qkv as *mut u64).cast(),
@@ -6067,9 +5737,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 }
                 true
             } else if should_use_v27_gdn_tc(b, ctx.v27_gdn_tc && ctx.use_sm120, recording_verify) {
-                // V27 chunk-16 TC GDN prefill, L2-sub-tiled in <= 2,048-token slices (Item 6A)
-                // so `v27_ws_*` stays strictly inside GB10's 24 MiB L2 (`20.25 MiB`) even on
-                // idle `4,096`-token chunks while dense/HC/QKV/MoE run once across all `b` tokens!
                 let mut p_wq = s.v27_ws_q.device_ptr();
                 let mut p_wk = s.v27_ws_k.device_ptr();
                 let mut p_wg = s.v27_ws_g.device_ptr();
@@ -6111,7 +5778,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             .as_ref()
                             .expect("checked above");
                         let mut num_chunks32 = sl_b.div_ceil(32) as i32;
-                        // SAFETY: Arguments match `gdn_prefill_tc_chunk32_prep_bf16ws_v36_sm120` (12 args).
                         unsafe {
                             let mut args_prep = kernel_args![
                                 p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
@@ -6129,7 +5795,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         }
                         let mut p_raw_nw = 0u64;
                         let r32_dims = gdn_recur_2warp_splitk_chunk32_dims();
-                        // SAFETY: Arguments match `gdn_recur_2warp_splitk_chunk32_bf16ws_v36_sm120` (12 args).
                         unsafe {
                             let mut args_rec = kernel_args![
                                 p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw, p_ssm,
@@ -6151,7 +5816,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                             k.gdn_recur_2warp_bf16ws_v34_sm120.as_ref(),
                         )
                     {
-                        // SAFETY: Arguments match `gdn_prefill_tc_chunk16_prep_bf16ws_v34_sm120` (12 args).
                         unsafe {
                             let mut args_prep = kernel_args![
                                 p_qkv_sl, p_a_sl, p_b_sl, p_alog, p_dt, p_wq, p_wk, p_wg, p_ws,
@@ -6169,7 +5833,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         }
                         let mut p_raw_nw = 0u64;
                         let ws_dims = gdn_recur_bf16ws_dims_for_sm(ctx.sm_grid.sm_count);
-                        // SAFETY: Arguments match `gdn_recur_2warp_bf16ws_v34_sm120` (12 args).
                         unsafe {
                             let mut args_rec = kernel_args![
                                 p_wq, p_wk, p_wg, p_ws, p_wm, p_qkv_sl, p_z_sl, p_raw_nw, p_ssm,
@@ -6224,14 +5887,12 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     k.gdn_prefill_wy_chunk64_prep_sm120.as_ref(),
                     k.gdn_prefill_wy_chunk64_recur_out_sm120.as_ref(),
                 ) {
-                // V9 Chunkwise Parallel WY Gated DeltaNet Prefill (`B >= 8`, 64-token TC chunks).
                 let mut num_chunks = (b as usize).div_ceil(64) as i32;
                 let mut p_w = s.gdn_wy_w.device_ptr();
                 let mut p_u = s.gdn_wy_u.device_ptr();
                 let mut p_k = s.gdn_wy_k.device_ptr();
                 let mut p_q = s.gdn_wy_q.device_ptr();
                 let mut p_g = s.gdn_wy_g.device_ptr();
-                // SAFETY: Kernel arguments match `gdn_prefill_wy_chunk64_prep_sm120` (12 args).
                 unsafe {
                     let mut args_prep: [*mut c_void; 12] = [
                         (&mut p_qkv as *mut u64).cast(),
@@ -6257,7 +5918,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         &mut args_prep,
                     )?;
                 }
-                // SAFETY: Kernel arguments match `gdn_prefill_wy_chunk64_recur_out_sm120` (9 args).
                 unsafe {
                     let mut args_rec: [*mut c_void; 9] = [
                         (&mut p_w as *mut u64).cast(),
@@ -6286,9 +5946,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 && let Some(cluster_fn) =
                     k.fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a.as_ref()
             {
-                // Batch 2 RTX 5090: 4-CTA Blackwell cluster DSMEM GDN verify + RMSNorm + SiLU
-                // gate (64B full-sector coalesced loads, zero `__threadfence()`, zero `raw_out`
-                // VRAM round-trip, emits `out_fp16` directly from SMEM).
                 let (mut p_rkv, mut p_rgb) = if b >= 2
                     && let Some(c) = ckpt
                     && c.recording_verify
@@ -6321,7 +5978,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     (&mut b_arg as *mut i32).cast(),
                     (&mut tree_flag as *mut i32).cast(),
                 ];
-                // SAFETY: Matches `fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a` (15 args).
                 unsafe {
                     launch_pdl_if_supported(
                         cluster_fn,
@@ -6341,9 +5997,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 None
             }
             {
-                // V14: V9 ping-pong recurrence + per-head RMSNorm + sigmoid(z) gate in ONE
-                // launch (the 16th column block of each head normalizes it; `head_done`
-                // counters self-reset, so graph replays start from zero).
                 let (mut p_rkv, mut p_rgb) = if b >= 2
                     && let Some(c) = ckpt
                     && c.recording_verify
@@ -6361,11 +6014,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 let mut p_out_fp16 = out_fp16.unwrap_or(0);
                 let mut p_head_done = s.gdn_head_done.device_ptr();
                 let (grid, block) = v14_gdn_verify_norm_gate_launch();
-                // SAFETY: Kernel arguments match `fused_gdn_verify_pingpong_rmsnorm_gate_v14_sm120`
-                // (16 args): (qkv, a_proj, b_proj, A_log, dt_bias, ssm_in, ssm_out, raw_out,
-                // replay_kv_log?, replay_gb_log?, z, norm_w, out, out_fp16?, head_done, int B).
-                // `raw_out` aliases `out` (allowed: each element is read then written by the
-                // same thread).
                 unsafe {
                     let mut args_gdn: [*mut c_void; V14_GDN_VERIFY_NORM_GATE_ARGS] = [
                         (&mut p_qkv as *mut u64).cast(),
@@ -6401,9 +6049,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 && has_gdn_norm
                 && let Some(pp_fn) = k.fused_linear_attn_verify_pingpong_sm120_d128.as_ref()
             {
-                // V9 Ping-Pong `S_A / S_B` GDN decode/verify (`B = 1..=8`, 512 blocks = 3.01 waves,
-                // 0 checkpoint SSM writes! Logs compact `(k_norm, v, g, beta)` only when `B >= 2`
-                // and `recording_verify == true`). For `B == 1`, `p_ssm == p_ssm_out` (in-place!).
                 let (mut p_rkv, mut p_rgb) = if b >= 2
                     && let Some(c) = ckpt
                     && c.recording_verify
@@ -6412,7 +6057,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 } else {
                     (0u64, 0u64)
                 };
-                // SAFETY: Kernel arguments match `fused_linear_attn_verify_pingpong_sm120_d128` (11 args).
                 unsafe {
                     let mut args_gdn: [*mut c_void; 11] = [
                         (&mut p_qkv as *mut u64).cast(),
@@ -6442,8 +6086,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                 && has_gdn_norm
                 && let Some(pref_fn) = k.fused_linear_attn_prefill_sm120_d128.as_ref()
             {
-                // State-resident 256-block uint4 multi-token GDN for prefill (`B > 8`).
-                // SAFETY: Kernel arguments match `fused_linear_attn_prefill_sm120_d128` (8 args).
                 unsafe {
                     let mut args_gdn: [*mut c_void; 8] = [
                         (&mut p_qkv as *mut u64).cast(),
@@ -6534,7 +6176,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         let mut p_packed = ctx.act_nvfp4_packed;
                         let mut p_swz = ctx.act_nvfp4_scales;
                         let mut m_pad = b_gemm;
-                        // SAFETY: Arguments match `gdn_rmsnorm_silu_gate_bf16z_quant_v34_sm120` (8 args).
                         unsafe {
                             let mut args = kernel_args![
                                 p_raw, p_z_bf16, p_norm_w, p_packed, p_swz, act_ts, b_arg, m_pad
@@ -6718,8 +6359,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                     v25_decode,
                 )?;
                 if let Some((b_gemm, mut act_ts)) = mixed_bf16 {
-                    // Quantize rows `0..decode_c` from FP32 `s.attn_out` into NVFP4 and zero-pad
-                    // `decode_c..pad128(b_gemm)` BEFORE prefill rows `decode_c..b` write in place.
                     let Some(ref quant_pad_fn) =
                         ctx.k.quantize_f32_to_nvfp4_block16_swizzled_padded
                     else {
@@ -6736,7 +6375,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
                         b_gemm,
                         k_arg,
                     );
-                    // SAFETY: Kernel arguments match `quantize_f32_to_nvfp4_block16_swizzled_padded` (7 args).
                     unsafe {
                         let mut q_args = kernel_args![
                             p_src, p_dst_packed, p_dst_swz, act_ts, c_arg, m_pad_arg, k_arg
@@ -6806,9 +6444,6 @@ pub(in crate::gpu_engine) fn dispatch_layer(
     }
 }
 
-/// V13 expert-major routed MoE for `B = 1..=16`: builds the unique-expert map, streams each
-/// unique expert's gate/up and down weights once for every token routed to it, then reduces
-/// the 8 per-slot partials plus the gated shared expert in fixed order (zero atomics).
 pub(in crate::gpu_engine) fn launch_v13_expert_major_moe(
     ctx: &DenseCtx<'_>,
     b: i32,
@@ -6842,10 +6477,6 @@ pub(in crate::gpu_engine) fn launch_v13_expert_major_moe(
     let gate_up_dims = v15_moe_gate_up_launch(b);
     let down_dims = super::v32_moe_down_bf16slot_launch(b);
     let reduce_dims = v16_moe_reduce_bf16slot_launch(b);
-    // SAFETY: Each argument array matches the exact parameter list of its V13 kernel:
-    // `moe_build_expert_groups_v13_sm120` (6), `..._gate_up_swiglu_expert_major_...` (12),
-    // `..._down_reduce_expert_major_...` (10), `moe_reduce_8slots_shared_f32_v13_sm120` (5);
-    // the V15 / V16 variants keep those counts (`V15_KERNEL_ABI`, `V16_KERNEL_ABI`).
     unsafe {
         let mut args: [*mut c_void; 6] = [
             (&mut p_ids as *mut u64).cast(),
@@ -6923,9 +6554,6 @@ pub(in crate::gpu_engine) fn launch_v13_expert_major_moe(
     Ok(())
 }
 
-/// Prefill / verify `shared_down` through the V28 NVFP4 x BF16 Tensor Core GEMM in one launch
-/// for any `m >= 2`: BF16 keeps the FP32 exponent, so SwiGLU spikes beyond FP16 range are
-/// neither clipped nor rescaled. Returns `false` when not eligible (then V13 runs).
 pub(in crate::gpu_engine) fn launch_v28_shared_down_bf16_tc(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -6963,8 +6591,6 @@ pub(in crate::gpu_engine) fn launch_v28_shared_down_bf16_tc(
     Ok(true)
 }
 
-/// Item 2B: Shared-down NVFP4 x BF16 TC GEMM with fused `sigmoid(sh_gate_scalar)` epilogue
-/// writing directly to `s.block_out` (skipping the 32 MiB/layer `s.sh_out` round trip).
 pub(in crate::gpu_engine) fn launch_v34_shared_down_bf16_tc_gated(
     ctx: &DenseCtx<'_>,
     w: &DenseWeight,
@@ -7016,7 +6642,6 @@ pub(in crate::gpu_engine) fn launch_v34_shared_down_bf16_tc_gated(
         } else {
             (m as u32).div_ceil(16)
         };
-        // SAFETY: Kernel arguments match `shared_down_w4a4_gated_v36_sm120` (9 args).
         unsafe {
             let mut args = kernel_args![p_w, p_sc, ts, p_x, p_gs, p_y, m_arg, n_arg, k_arg];
             launch_pdl_if_supported(
@@ -7037,7 +6662,6 @@ pub(in crate::gpu_engine) fn launch_v34_shared_down_bf16_tc_gated(
     } else {
         (*n as u32).div_ceil(64)
     };
-    // SAFETY: Kernel arguments match `shared_down_bf16_tc_gated_v34_sm120` (9 args).
     unsafe {
         let mut args = kernel_args![p_w, p_sc, ts, p_x, p_gs, p_y, m_arg, n_arg, k_arg];
         launch_pdl_if_supported(
@@ -7053,9 +6677,6 @@ pub(in crate::gpu_engine) fn launch_v34_shared_down_bf16_tc_gated(
     Ok(true)
 }
 
-/// V29 shared-expert gate logit `sh_gate_scalar[b] = dot(bf16(x_in[b]), shared_gate_w)` in
-/// one launch for `b >= 2` rows (replaces `f32_to_bf16_vec` + the cuBLAS `N = 1` GEMM).
-/// Returns `false` when the path does not apply.
 pub(in crate::gpu_engine) fn launch_v29_shared_gate(ctx: &DenseCtx<'_>, gate_w: &DenseWeight, s: &ScratchGpu, b: i32) -> Result<bool> {
     let DenseWeight::Bf16 { buf, n, k } = gate_w else {
         return Ok(false);
@@ -7078,10 +6699,6 @@ pub(in crate::gpu_engine) fn launch_v29_shared_gate(ctx: &DenseCtx<'_>, gate_w: 
     Ok(true)
 }
 
-/// The V18 MoE prelude Stage-1 router (`fused_router_and_shared_gate_up_tc_b8_v18_sm120`) when
-/// loaded, `B` is in the V17/V18 TC window and the weights match the expected shapes: BF16
-/// `[256, 2048]` router, NVFP4 `[N_sh, 2048]` shared gate / up, NVFP4 `[2048, 512]` shared down,
-/// BF16 `[1, 2048]` gate.
 pub(in crate::gpu_engine) fn v18_moe_router_fn<'a>(
     ctx: &DenseCtx<'a>,
     moe: &MoeGpu,
@@ -7126,8 +6743,6 @@ pub(in crate::gpu_engine) fn v18_moe_router_fn<'a>(
     .then_some(router_fn)
 }
 
-/// V18 MoE prelude Stage 1: `router_logits [B, 256]`, SwiGLU `sh_mid [B, N_sh]` and the
-/// sigmoid shared gate `sh_gate_scalar [B]` (shapes checked by [`v18_moe_prelude_pair`]).
 pub(in crate::gpu_engine) fn launch_v18_router_shared_gu(
     ctx: &DenseCtx<'_>,
     func: &CudaFunction,
@@ -7189,10 +6804,6 @@ pub(in crate::gpu_engine) fn launch_v18_router_shared_gu(
     } else {
         (func, grid)
     };
-    // SAFETY: Kernel arguments match `fused_router_and_shared_gate_up_tc_b8_v18_sm120`
-    // and its 4-CTA cluster RTX 5090 variant (16 args): (W_router_bf16, W_sh_gate_u8,
-    // W_sh_gate_sc, sh_gate_ts, W_sh_up_u8, W_sh_up_sc, sh_up_ts, sh_gate_w, x_f32, x_fp16,
-    // router_logits, sh_mid, sh_gate_scalar, N_sh, K, B).
     unsafe {
         let mut args: [*mut c_void; 16] = [
             (&mut p_rw as *mut u64).cast(),
@@ -7224,8 +6835,6 @@ pub(in crate::gpu_engine) fn launch_v18_router_shared_gu(
     }
 }
 
-/// `true` when the routed experts of this MoE block run the expert-major gate/up + down
-/// (the same selection `dispatch_moe_block` makes inside its `DirectL2Batched` arm).
 pub(in crate::gpu_engine) fn v15_expert_major_active(ctx: &DenseCtx<'_>, moe_path: MoeDecodePath, b: i32) -> bool {
     let k = ctx.k;
     moe_path == MoeDecodePath::DirectL2Batched
@@ -7241,8 +6850,6 @@ pub(in crate::gpu_engine) fn v15_expert_major_active(ctx: &DenseCtx<'_>, moe_pat
         ) == V13MoePath::ExpertMajor
 }
 
-/// The zero-barrier MoE pair (V20 parallel-router top-8 + groups + shared down, then the V32
-/// atomic routed down) and the expert-major scratch the top-8 writes the groups into.
 pub(in crate::gpu_engine) fn v19_moe_fused_pair<'a>(
     ctx: &DenseCtx<'a>,
     b: i32,
@@ -7270,7 +6877,6 @@ pub(in crate::gpu_engine) fn v19_moe_fused_pair<'a>(
     ok.then_some(((kind, top8), down, em))
 }
 
-/// MoE pair Stage 2 through the selected V20 parallel router kernel.
 pub(in crate::gpu_engine) fn launch_moe_pair_top8(
     ctx: &DenseCtx<'_>,
     (_kind, func): (MoePairTop8, &CudaFunction),
@@ -7282,8 +6888,6 @@ pub(in crate::gpu_engine) fn launch_moe_pair_top8(
     launch_v20_top8_groups_shared_down(ctx, func, moe, s, em, b)
 }
 
-/// V20 MoE Stage 2: the V19 top-8 outputs, with `B` parallel router blocks whose last
-/// arrival (counted in `router_done`, which it resets to 0) builds the expert-major groups.
 pub(in crate::gpu_engine) fn launch_v20_top8_groups_shared_down(
     ctx: &DenseCtx<'_>,
     func: &CudaFunction,
@@ -7317,10 +6921,6 @@ pub(in crate::gpu_engine) fn launch_v20_top8_groups_shared_down(
     let mut p_done = ctx.router_done;
     let mut b_arg = b;
     let (grid, block) = v20_top8_groups_shared_down_launch(b as usize);
-    // SAFETY: Kernel arguments match `fused_top8_groups_and_shared_down_v20_sm120` (15 args):
-    // (router_logits, topk_ids, topk_weights, num_active_out, active_experts, group_offsets,
-    // group_entries, down_u8, down_sc, down_ts, sh_gate_scalar, sh_mid, block_out,
-    // router_done, B). `router_done` is one zeroed u32 the kernel leaves at 0.
     unsafe {
         let mut args: [*mut c_void; 15] = [
             (&mut p_rl as *mut u64).cast(),
@@ -7343,9 +6943,6 @@ pub(in crate::gpu_engine) fn launch_v20_top8_groups_shared_down(
     }
 }
 
-/// `moe_nvfp4_down_atomic_v19_sm120`: every routed expert's weighted down projection
-/// accumulated straight into `block_out` (which already holds the shared expert), replacing
-/// the V16 down into slots + `moe_reduce_8slots_shared_bf16_v16_sm120`.
 pub(in crate::gpu_engine) fn launch_v19_moe_down_atomic(
     ctx: &DenseCtx<'_>,
     func: &CudaFunction,
@@ -7364,9 +6961,6 @@ pub(in crate::gpu_engine) fn launch_v19_moe_down_atomic(
     let mut p_out = out;
     let (v19_grid, block) = v19_moe_down_atomic_launch(b as usize);
     let grid = (32, v19_grid.1, 1);
-    // SAFETY: Kernel arguments match `moe_nvfp4_down_atomic_v32_sm120` (10 args):
-    // (down_u8, down_sc, down_ts, num_active, active_experts, group_offsets, group_entries,
-    // topk_weights, mid_in_bf, block_out).
     unsafe {
         let mut args: [*mut c_void; 10] = [
             (&mut p_du8 as *mut u64).cast(),
@@ -7384,10 +6978,6 @@ pub(in crate::gpu_engine) fn launch_v19_moe_down_atomic(
     }
 }
 
-/// V33/V32 routed experts: expert-major gate/up + SwiGLU (groups already written by the
-/// V20 Stage 2), then the V32 atomic down into `block_out`. No group build, no slot reduce.
-/// Launches the live V33 expert-major MoE `gate_up + SwiGLU` kernel (shared by both
-/// `launch_v19_expert_major_moe` and `/debug/profile` so component timings match live decode).
 pub(in crate::gpu_engine) fn launch_v19_moe_gate_up_profile_parity(
     ctx: &DenseCtx<'_>,
     b: i32,
@@ -7405,8 +6995,6 @@ pub(in crate::gpu_engine) fn launch_v19_moe_gate_up_profile_parity(
     let mut p_off = em.group_offsets;
     let mut p_ent = em.group_entries;
     let (grid, block) = v15_moe_gate_up_launch(b);
-    // SAFETY: Kernel arguments match `moe_nvfp4_gate_up_swiglu_expert_major_v15_sm120`
-    // (12 args, the V13 expert-major ABI).
     unsafe {
         let mut args: [*mut c_void; 12] = [
             (&mut p_gu8 as *mut u64).cast(),
@@ -7440,6 +7028,54 @@ pub(in crate::gpu_engine) fn launch_v19_expert_major_moe(
     launch_v19_moe_down_atomic(ctx, down_atomic, down, (p_w, p_mid), em, out, b)
 }
 
+fn dispatch_rtx5090_grouped_fp16(ctx: &DenseCtx<'_>, moe: &MoeGpu, s: &ScratchGpu, mut b: i32) -> Result<()> {
+    let k = ctx.k;
+    let (Some(group), Some(gate), Some(down), Some(reduce)) = (
+        &k.moe_group_experts_sm120,
+        &k.rtx5090_fp16_gate,
+        &k.rtx5090_fp16_down,
+        &k.moe_reduce_8slots_shared_bf16_v16_sm120,
+    ) else {
+        bail!("grouped FP16 experts require the RTX 5090 kernel image");
+    };
+    let mut x = s.x_bf16_tmp.device_ptr();
+    if !launch_f32_to_fp16(ctx, s.x_in.device_ptr(), x, b * HIDDEN_SIZE as i32)? {
+        bail!("grouped FP16 experts require f32_to_fp16_vec");
+    }
+    let mut ids = s.topk_ids.device_ptr();
+    let mut counts = s.expert_counts.device_ptr();
+    let mut offsets = s.expert_offsets.device_ptr();
+    let mut sorted = s.sorted_tok_slot.device_ptr();
+    let mut active = s.active_experts.device_ptr();
+    let mut gw = moe.gate_u8.device_ptr();
+    let mut gs = moe.gate_sc.device_ptr();
+    let mut gt = moe.gate_ts.device_ptr();
+    let mut uw = moe.up_u8.device_ptr();
+    let mut us = moe.up_sc.device_ptr();
+    let mut ut = moe.up_ts.device_ptr();
+    let mut dw = moe.down_u8.device_ptr();
+    let mut ds = moe.down_sc.device_ptr();
+    let mut dt = moe.down_ts.device_ptr();
+    let mut mid = s.moe_mid.device_ptr();
+    let mut weights = s.topk_weights.device_ptr();
+    let mut slots = s.moe_slot_out_bf.device_ptr();
+    let mut shared = s.sh_out.device_ptr();
+    let mut scalar = s.sh_gate_scalar.device_ptr();
+    let mut out = s.block_out.device_ptr();
+    let groups = rtx5090_expert_groups(b as u32);
+    unsafe {
+        launch_pdl_if_supported(group, (1, 1, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl,
+            &mut kernel_args![ids, counts, offsets, sorted, active, b])?;
+        launch_pdl_if_supported(gate, (8, groups, 1), (128, 1, 1), 0, ctx.stream, ctx.use_pdl,
+            &mut kernel_args![gw, gs, gt, uw, us, ut, counts, offsets, sorted, x, mid])?;
+        launch_pdl_if_supported(down, (32, groups, 1), (128, 1, 1), 0, ctx.stream, ctx.use_pdl,
+            &mut kernel_args![dw, ds, dt, counts, offsets, sorted, weights, mid, slots])?;
+        launch_pdl_if_supported(reduce, (8, b as u32, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl,
+            &mut kernel_args![slots, shared, scalar, out, b])?;
+    }
+    Ok(())
+}
+
 pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
     ctx: &DenseCtx<'_>,
     moe: &MoeGpu,
@@ -7455,8 +7091,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         bail!("W4A4 MoE prefill needs `moe_group_experts_sm120` and `moe_reduce_8slots_shared_sm120`");
     };
     let rows = b as usize;
-    // V34: persistent 48..96-CTA 1D TMA M64 grouped MoE (3 CTAs/SM) fusing group+plan,
-    // gate_up+SwiGLU+HW-quant+shared-seed, and down+weighted-reduce into block_out.
     let m64 = should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v34_tma_moe());
     if m64 && k.has_v34_tma_moe() {
         let mut p_xpk = if hc_routed_nvfp4_ready {
@@ -7532,7 +7166,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
             None
         };
         if let Some(down_5090_fn) = wide_l2_down_fn {
-            // SAFETY: Arguments match `moe_w4a4_tma_down_reduce_{,2strip_}rtx5090_sm120a` (12 args).
             unsafe {
                 let mut args = kernel_args![
                     p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc,
@@ -7563,8 +7196,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         }
         return Ok(());
     }
-    // V15 Batch 5C: 3-launch M16 fused MoE for concurrent B = 9..511 (kills 160 launches/step
-    // and 32 MiB moe_slot_out_bf/moe_mid round trips; CUDA Graph compatible).
     if !m64
         && should_use_v34_moe_m16(ctx.v30.moe_m16, b, k.has_v34_moe_m16())
         && let (Some(plan_fn), Some(gu_fn), Some(dn_fn)) = (
@@ -7592,7 +7223,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         let mut p_act = s.active_experts.device_ptr();
         let mut p_tiles = s.v26_tile_offsets.device_ptr();
         let mut b_arg = b;
-        // SAFETY: Arguments match `moe_w4a4_group_and_plan_m16_v34_sm120` (7 args).
         unsafe {
             let mut args = kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, p_tiles, b_arg];
             launch_pdl_if_supported(
@@ -7623,7 +7253,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
             s.sh_gate_scalar.device_ptr(),
         );
         let mut p_out = s.block_out.device_ptr();
-        // SAFETY: Arguments match `moe_w4a4_tma_gate_up_swiglu_quant_m16_v34_sm120` (20 args).
         unsafe {
             let mut args = kernel_args![
                 p_gu8, p_gsc, p_gts, p_uu8, p_usc, p_uts, p_cnt, p_off, p_tiles, p_srt, p_xpk,
@@ -7643,7 +7272,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         let mut p_dsc = moe.down_sc.device_ptr();
         let mut p_dts = moe.down_ts.device_ptr();
         let mut p_w = s.topk_weights.device_ptr();
-        // SAFETY: Arguments match `moe_w4a4_tma_down_reduce_m16_v34_sm120` (12 args).
         unsafe {
             let mut args = kernel_args![
                 p_du8, p_dsc, p_dts, p_cnt, p_off, p_tiles, p_srt, p_w, p_mpk, p_msc, p_mgs,
@@ -7661,7 +7289,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
         }
         return Ok(());
     }
-    // V26 32-row W4A4 grouped MoE fallback (active on GB10 / non-TMA M16 paths).
     let tiles_y = (rows * 8 / 32 + 256) as u32;
     launch_v26_quantize_rows(
         ctx,
@@ -7676,8 +7303,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
     let mut p_srt = s.sorted_tok_slot.device_ptr();
     let mut p_act = s.active_experts.device_ptr();
     let mut b_arg = b;
-    // SAFETY: Kernel arguments match `moe_group_experts_sm120` (6 args): `[B, 8]` top-k ids
-    // into `[256]` counts / offsets and `[B * 8]` sorted token-slots.
     unsafe {
         let mut args: [*mut c_void; 6] = kernel_args![p_ids, p_cnt, p_off, p_srt, p_act, b_arg];
         launch_pdl_if_supported(group_fn, (1, 1, 1), (256, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
@@ -7741,8 +7366,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_w4a4_prefill(
     let mut p_sho = s.sh_out.device_ptr();
     let mut p_shg = s.sh_gate_scalar.device_ptr();
     let mut p_out = s.block_out.device_ptr();
-    // SAFETY: Kernel arguments match `moe_reduce_8slots_shared_sm120` (5 args): `[B * 8,
-    // 2048]` BF16 slot outputs + shared expert into `[B, 2048]` F32 `block_out`.
     unsafe {
         let mut args: [*mut c_void; 5] = kernel_args![p_slot_bf, p_sho, p_shg, p_out, b_arg];
         launch_pdl_if_supported(reduce_fn, (32, b as u32, 1), (64, 1, 1), 0, ctx.stream, ctx.use_pdl, &mut args)?;
@@ -7762,14 +7385,11 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
     let stream = ctx.stream;
     let mut b_arg = b;
 
-    // MoE stage: V7 Single-W-Read Prelude -> B-dispatched NVFP4 Experts -> V7 HC Boundary.
     let moe = &layer.moe;
     let bf16_hc_active = hc_state.bf16_prefill;
     let w4a4_tma_moe_active = should_use_w4a4_prefill_moe(b, ctx.w4a4_prefill_min_b, ctx.use_sm120)
         && ((should_use_v31_moe_m64(ctx.v31_moe_m64, b, k.has_v34_tma_moe()) && k.has_v34_tma_moe())
             || should_use_v34_moe_m16(ctx.v30.moe_m16, b, k.has_v34_moe_m16()));
-    // Only fuse x_in NVFP4 quantize when router_gate won't overwrite `act_nvfp4_*` before
-    // `shared_gate_proj` / `shared_up_proj` consume it (router_gate is BF16 in Qwen4).
     let moe_quant_weights: &[&DenseWeight] =
         if matches!(moe.router_gate, DenseWeight::Nvfp4 { .. }) {
             &[]
@@ -7858,8 +7478,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
         &moe.shared_down_proj,
         DenseWeight::Nvfp4 { n, k: kd, .. } if *n == HIDDEN_SIZE as i32 && *kd == 512
     );
-    // V14.1 gated: wins over `fused_top8_and_shared_down_*`, so the prelude runs only the
-    // router and the shared down / shared gate GEMVs never launch (`moe_x_fp16` survives).
     let v14_gated = select_v14_moe_down_shared_gated(
         ctx.v14_mega_fusion,
         ctx.use_sm120,
@@ -7874,8 +7492,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
     );
     let v18_router_candidate = v18_moe_router_fn(ctx, moe, b)
         .filter(|_| !v14_gated && down_accepts_pre_gated && moe_x_fp16.is_some());
-    // V20/V32 replaces Stage 2, the group build and the slot reduce of the expert-major path;
-    // the shared expert is stored into `block_out` and the routed down accumulates on top.
     let v19_moe = v19_moe_fused_pair(
         ctx,
         b,
@@ -7884,7 +7500,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
     );
     let v18_router = v18_router_candidate.filter(|_| v19_moe.is_some());
 
-    // Prelude Stage 1: Produce `router_logits [B, 256]` AND `sh_gate [B, 512]`.
     let used_fused_router_and_sh_gu = if let (Some(v18_router_fn), Some(p_x_fp16)) =
         (v18_router, moe_x_fp16)
     {
@@ -7939,9 +7554,7 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
         let mut n_sh = *gn;
         let mut k_arg = *gk;
         if let Some(ref fused_v7_fn) = k.fused_router_and_shared_gate_up_v7_sm120 {
-            // V9 balanced 2 router rows/block + 4 shared rows/block = 256 blocks for N_sh=512!
             let grid_x_v9 = v9_router_shared_grid_x(n_sh);
-            // SAFETY: Kernel arguments match `fused_router_and_shared_gate_up_v7_sm120` (14 args).
             unsafe {
                 let mut args: [*mut c_void; 14] = [
                     (&mut p_rw as *mut u64).cast(),
@@ -8050,7 +7663,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
             let mut n_arg = *ng;
             let mut k_arg = *kg;
             let mut b_arg = b;
-            // SAFETY: Arguments match `fused_shared_gu_swiglu_w4a4_v36_sm120` (12 args).
             unsafe {
                 let mut args = kernel_args![
                     p_wg, p_wgs, g_alpha, p_wu, p_wus, u_alpha, p_xp, p_xsc, p_y, n_arg, k_arg,
@@ -8088,7 +7700,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
             let mut p_g = s.sh_gate.device_ptr();
             let mut p_u = s.sh_up.device_ptr();
             let mut tot = b * 512;
-            // SAFETY: Kernel arguments match `swiglu_vec`.
             unsafe {
                 let mut args: [*mut c_void; 4] = [
                     (&mut p_g as *mut u64).cast(),
@@ -8107,7 +7718,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
         }
     }
 
-    // Prelude Stage 2: Produce `topk_ids`/`topk_weights` AND pre-gated shared expert output.
     let shared_pre_gated = if let Some((top8, _, em)) = v19_moe {
         launch_moe_pair_top8(ctx, top8, moe, s, em, b)?;
         true
@@ -8151,7 +7761,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
         let mut p_xin = s.x_in.device_ptr();
         let mut p_mid = s.sh_gate.device_ptr();
         let mut p_sho = shared_dst_ptr;
-        // SAFETY: Kernel arguments match `fused_top8_and_shared_down_v7_sm120` (11 args).
         unsafe {
             let mut args: [*mut c_void; 11] = [
                 (&mut p_rl as *mut u64).cast(),
@@ -8189,8 +7798,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
             let mut p_rl = s.router_logits.device_ptr();
             let mut p_ids = s.topk_ids.device_ptr();
             let mut p_w = s.topk_weights.device_ptr();
-            // SAFETY: Kernel arguments match `moe_router_top8_256_prefill_warp_v34_sm120` (4 args)
-            // and `moe_router_top8_256_fast_hist_v13_sm120` (5 args).
             unsafe {
                 let mut args: [*mut c_void; 4] = [
                     (&mut p_rl as *mut u64).cast(),
@@ -8253,13 +7860,8 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
             }
         }
         if v14_gated {
-            // Shared down + sigmoid gate run inside the gated V14 down kernel.
             false
         } else {
-            // Item 2B: when V34 TMA MoE will atomicAdd onto `s.block_out`, ensure
-            // `s.sh_gate_scalar` is ready (already fused into `hc_mix_reduce_bf16_multi` on
-            // Layers 1..39) and fuse `sigmoid(sh_gate_scalar)` directly into `shared_down`
-            // writing `s.block_out` (eliminating 40x 32 MiB `s.sh_out` round trips).
             let tma_direct_eligible =
                 moe_path == MoeDecodePath::GroupedPrefill && w4a4_tma_moe_active;
             if tma_direct_eligible
@@ -8303,8 +7905,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
                         b,
                     )?;
                 }
-                // `launch_dense_no_w4a4` on NVFP4 `shared_down_proj` may overwrite `x_bf16_tmp` with
-                // `sh_gate`, and the BF16 `shared_gate_w` GEMV fallback stages `x` there.
                 moe_x_fp16 = None;
                 if !hc_out.sh_gate_scalar_done
                     && !tma_direct_eligible
@@ -8396,7 +7996,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
                     em,
                 )?;
             } else {
-                // SAFETY: Kernel arguments match `moe_nvfp4_gate_up_swiglu_fp16x_{batched,l2_batched}_sm120` (9 args).
                 unsafe {
                     let mut args: [*mut c_void; 9] = [
                         (&mut p_gu8 as *mut u64).cast(),
@@ -8442,7 +8041,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
                     let mut p_gate_w = gate_buf.device_ptr();
                     let mut p_x_in = s.x_in.device_ptr();
                     let (grid, block) = v14_moe_down_shared_reduce_launch(b);
-                    // SAFETY: Kernel arguments match `moe_nvfp4_down_shared_gated_reduce_v14_sm120` (13 args).
                     unsafe {
                         let mut args: [*mut c_void; V14_MOE_DOWN_SHARED_GATED_REDUCE_ARGS] = [
                             (&mut p_du8 as *mut u64).cast(),
@@ -8474,7 +8072,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
                 if b == 1
                     && let Some(down_b1_fn) = k.moe_nvfp4_down_reduce_b1_sm120.as_ref()
                 {
-                    // SAFETY: Kernel arguments match `moe_nvfp4_down_reduce_b1_sm120` (9 args).
                     unsafe {
                         let mut args: [*mut c_void; 9] = [
                             (&mut p_du8 as *mut u64).cast(),
@@ -8518,7 +8115,11 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
             bail!("GroupedFp16x MoE path was pruned (use DirectL2Batched or W4A4 prefill)");
         }
         MoeDecodePath::GroupedPrefill => {
-            if !shared_pre_gated
+            if !shared_pre_gated && ctx.use_sm120
+                && use_rtx5090_grouped_fp16(b, ctx.w4a4_prefill_min_b, ctx.sm_count)
+            {
+                dispatch_rtx5090_grouped_fp16(ctx, moe, s, b)?;
+            } else if !shared_pre_gated
                 && should_use_w4a4_prefill_moe(b, ctx.w4a4_prefill_min_b, ctx.use_sm120)
             {
                 let hc_routed_nvfp4_ready = should_reuse_hc_nvfp4_for_moe_routed(
@@ -8544,7 +8145,6 @@ pub(in crate::gpu_engine) fn dispatch_moe_block(
     finish_moe_hc_exit(ctx, layer, exit, s, b, hc_state)
 }
 
-/// The MLP block's HC exit (after `s.block_out` holds the MoE output).
 pub(in crate::gpu_engine) fn finish_moe_hc_exit(
     ctx: &DenseCtx<'_>,
     layer: &LayerGpu,
@@ -8576,7 +8176,6 @@ pub(in crate::gpu_engine) fn finish_moe_hc_exit(
                 let mut p_hs_bf16 = s.hc_normed_alt.device_ptr();
                 let mut p_hs_f32 = s.hc_streams.device_ptr();
                 let mut b_arg = b;
-                // SAFETY: Arguments match `fused_hc_inject_combine_bf16_to_f32_v34_sm120` (6 args).
                 unsafe {
                     let mut args = kernel_args![
                         p_inject, p_prev_norm, p_bo, p_hs_bf16, p_hs_f32, b_arg
@@ -8631,12 +8230,8 @@ impl LiveQwen4Engine {
         let stream = self.backend.raw_stream();
         if stream == self.backend.primary_raw_stream() {
             if b >= 64 {
-                // Unpin SSM during prefill so 40K prefill gets the FULL 96 MiB L2
-                // (40.5 MiB GDN workspace + 32 MiB MoE block_out fit 100% in L2).
                 self.release_single_stream_l2_persist();
             } else {
-                // Re-pin Bank 0 (30 MiB on RTX 5090) for single-stream decode/verify,
-                // freeing 66 MiB L2 for 36 MiB shortlist + 10 MiB ring KV + KV tail.
                 self.restore_single_stream_l2_persist();
             }
             let cur_l2_bytes = match self.active_l2_pin {
@@ -8661,7 +8256,6 @@ impl LiveQwen4Engine {
             && (2..=MAX_DECODE_BATCH).contains(&b)
             && self.ckpt_bank.is_some();
 
-        // Upload token IDs and 3D mRoPE positions in 1 zero-copy mapped batch.
         let tok_ptr = self.scratch.token_ids.device_ptr();
         let pos_t_ptr = self.scratch.pos_t.device_ptr();
         let pos_h_ptr = self.scratch.pos_h.device_ptr();
@@ -8673,7 +8267,6 @@ impl LiveQwen4Engine {
         self.push_mapped_ctrl_slice(pos_w_ptr, i32_slice_as_bytes(step.pos_w), stream)?;
         self.flush_mapped_ctrl_slices(stream)?;
 
-        // Prepare SSD Engram history slices and fire async NVMe prefetch BEFORE Layer 0!
         let engram_histories: Vec<&[i32]> =
             if self.ssd_engram.is_some() && self.ple_layer1.is_some() {
                 let h: Vec<&[i32]> = (0..b)
@@ -8688,11 +8281,7 @@ impl LiveQwen4Engine {
                 Vec::new()
             };
 
-        // Verify-begin stamp; on prefill it is overwritten by the first decode forward of the
-        // round, since only verify-end closes a round.
         self.launch_verify_begin_stamp()?;
-        // `QWEN4_PROFILE_PREFILL_LAYERS`: held locally for the chunk (the layer contexts
-        // borrow it while `self` stays mutable), put back after the log line.
         let prefill_prof = if b >= PREFILL_PROFILE_MIN_ROWS {
             self.prefill_layer_prof.take()
         } else {
@@ -8701,7 +8290,6 @@ impl LiveQwen4Engine {
         if let Some(p) = &prefill_prof {
             p.edges.record(PREFILL_EV_START, stream)?;
         }
-        // 1. Embedding -> 4 HC streams (with multimodal splice when image tokens are present).
         let mut p_emb = self.embed_tokens.device_ptr();
         let mut p_tok = self.scratch.token_ids.device_ptr();
         let mut p_hc = self.scratch.hc_streams.device_ptr();
@@ -8714,7 +8302,6 @@ impl LiveQwen4Engine {
             )?;
             let mut p_mm = step.mm_embeds_ptr;
             let mut p_slot = self.scratch.mm_slot_for_tok.device_ptr();
-            // SAFETY: Kernel arguments match `embed_tokens_with_mm_to_hc4`.
             unsafe {
                 let mut args: [*mut c_void; 6] = [
                     (&mut p_emb as *mut u64).cast(),
@@ -8733,7 +8320,6 @@ impl LiveQwen4Engine {
                 )?;
             }
         } else {
-            // SAFETY: Kernel arguments match `embed_tokens_to_hc4`.
             unsafe {
                 let mut args: [*mut c_void; 4] = [
                     (&mut p_emb as *mut u64).cast(),
@@ -8751,9 +8337,6 @@ impl LiveQwen4Engine {
             }
         }
 
-        // QSA indexer for prefill chunks AND long-context single-stream decode (`pos >= 8192`)
-        // contiguous with the indexed keys: positions upload, then `Some(sparse)` for the
-        // full-attention layers.
         let qsa_multimodal = self.wave3c.qsa_multimodal;
         let qsa_min_len = self.wave3c.qsa_prefill_min_len;
         let qsa_decode_min_pos = self.wave3c.qsa_decode_min_pos;
@@ -8786,15 +8369,8 @@ impl LiveQwen4Engine {
         }
         let layer_prof = prefill_prof.as_ref().map(|p| &p.layers);
 
-        // 2. + 3. Piecewise prefill CUDA graphs for fixed chunk buckets (`128 / 256 / 512 / 1024`):
-        // captures Layer 0 and every inter-attention segment (post-attn + 3 linear GDN layers +
-        // next pre-attn) while executing only the dynamic-`start_pos` full-attention cores and
-        // host Engram upload eagerly.
         let mut hc_state = HcPingPongState::primary();
         let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
-        // Fuse Layer 39 exit into `final_hc` ONLY when `final_hc` runs with the same batch `b`
-        // (`AllTokens` or `LastToken && b == 1`); for `LastToken && b > 1`, we run `final_hc`
-        // with `b = 1` on only the last token!
         let fuse_into_final_hc = matches!(step.lm_head_mode, LmHeadMode::AllTokens)
             || (matches!(
                 step.lm_head_mode,
@@ -8827,7 +8403,6 @@ impl LiveQwen4Engine {
         if let Some(pkey) = piecewise_key
             && self.prefill_graphs.contains_key(&pkey)
         {
-            // Replay captured piecewise prefill graph: 11 graph launches + 10 eager attn cores.
             {
                 let pg = self.prefill_graphs.get(&pkey).expect("checked");
                 pg.layer0.launch_on(&self.backend)?;
@@ -8879,7 +8454,6 @@ impl LiveQwen4Engine {
             && !self.prefill_graph_failures.is_disabled(&pkey)
         {
             debug_assert_eq!(self.active_ssm_bank, 0);
-            // 2nd call for this bucket: capture piecewise prefill graphs cleanly.
             let mut capture_ok = true;
             let mut cap_l0: Option<CapturedGraph> = None;
             let l0_hc_in = hc_state;
@@ -9119,7 +8693,6 @@ impl LiveQwen4Engine {
                     seg_start = l + 1;
                 }
             }
-            // Trailing post-attn + any trailing linear layers after the final full-attention layer.
             if prev_full.is_some() || seg_start < self.layers.len() {
                 let tail_hc_in = hc_state;
                 let run_tail = |engine: &Self, hc: &mut HcPingPongState| -> Result<()> {
@@ -9205,7 +8778,6 @@ impl LiveQwen4Engine {
                 self.prefill_graph_failures.record_failure(pkey);
             }
         } else {
-            // Eager path (also warms cuBLASLt plans on the 1st call for a piecewise bucket).
             if let Some(pkey) = piecewise_key {
                 self.prefill_graph_warmed.insert(pkey);
             }
@@ -9220,7 +8792,6 @@ impl LiveQwen4Engine {
                 &mut hc_state,
             )?;
 
-            // Overlap SSD Engram lookup + HtoD upload right before Layer 1.
             if let Some(p) = &prefill_prof {
                 p.edges.record(PREFILL_EV_BEFORE_PLE, stream)?;
             }
@@ -9236,9 +8807,6 @@ impl LiveQwen4Engine {
                 p.edges.record(PREFILL_EV_AFTER_PLE, stream)?;
             }
 
-            // 3. Layers 1..40 (full-attention layers carry the QSA indexer when it runs).
-            // Upgrade 1: for large prefill chunks (b >= 128), enter BF16 HC mode right after
-            // Layer 1 PLE so all 78 remaining HC boundaries move 2.25x fewer bytes on GB10.
             let ctx = DenseCtx { layer_prof, ..self.dense_ctx() };
             if enter_bf16_hc && !hc_state.next_norm_down_done {
                 launch_enter_bf16_hc_prefill(
@@ -9249,8 +8817,47 @@ impl LiveQwen4Engine {
                     &mut hc_state,
                 )?;
             }
+            let progress = (b > 4096 && self.single_stop.is_some() && prefill_prof.is_none())
+                .then(|| self.backend.create_event())
+                .transpose()?;
+            let mut in_flight_intervals = 0usize;
             let mut full_idx = 0usize;
             for l in 1..self.layers.len() {
+                let cancelled = self.single_stop.is_some()
+                    && prefill_cancelled(self.single_stop.as_ref());
+                if let Some(progress) = &progress {
+                    let prev_ready = if in_flight_intervals > 0
+                        && l.is_multiple_of(PREFILL_PROGRESS_CHECK_INTERVAL)
+                    {
+                        let ready = progress.is_ready()?;
+                        if ready {
+                            in_flight_intervals = 0;
+                        }
+                        ready
+                    } else {
+                        true
+                    };
+                    match prefill_progress_action(l, in_flight_intervals, prev_ready, cancelled) {
+                        PrefillProgressAction::Cancel => {
+                            bail!("request cancelled during prefill before layer {l}");
+                        }
+                        PrefillProgressAction::SyncAndRecord => {
+                            progress.synchronize()?;
+                            if prefill_cancelled(self.single_stop.as_ref()) {
+                                bail!("request cancelled during prefill before layer {l}");
+                            }
+                            unsafe { progress.record_on_raw(stream)? };
+                            in_flight_intervals = 1;
+                        }
+                        PrefillProgressAction::Record => {
+                            unsafe { progress.record_on_raw(stream)? };
+                            in_flight_intervals += 1;
+                        }
+                        PrefillProgressAction::None => {}
+                    }
+                } else if cancelled {
+                    bail!("request cancelled during prefill before layer {l}");
+                }
                 let next_hc = if l + 1 < self.layers.len() {
                     Some(&self.layers[l + 1].attn_hc)
                 } else if fuse_into_final_hc {
@@ -9288,10 +8895,8 @@ impl LiveQwen4Engine {
         if let Some(p) = &prefill_prof {
             p.edges.record(PREFILL_EV_AFTER_LAYERS, stream)?;
         }
-        // The final HC mix + `lm_head` are billed to `lmhead_ms`, not to layer stages.
         let ctx = self.dense_ctx();
 
-        // 4. Optional Final HC mixer + lm_head (leaves `scratch.hc_streams` intact for MTP!).
         match step.lm_head_mode {
             LmHeadMode::Skip => {}
             LmHeadMode::LastToken => {

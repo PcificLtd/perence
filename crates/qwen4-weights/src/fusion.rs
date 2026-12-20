@@ -1,11 +1,8 @@
-//! Horizontal (row-wise) weight fusion for `Q + K + V` and `gate_proj + up_proj`.
-
 use half::bf16;
 
 use crate::WeightsError;
 use crate::nvfp4::{Nvfp4Tensor, f32_to_fp8_e4m3, fp8_e4m3_to_f32};
 
-/// Borrowed 2D row-major matrix view `[rows, cols]`.
 #[derive(Debug, Clone, Copy)]
 pub struct MatrixView<'a, T> {
     pub data: &'a [T],
@@ -19,7 +16,6 @@ impl<'a, T> MatrixView<'a, T> {
     }
 }
 
-/// Owned row-major fused matrix `[sum(rows), cols]` with original row split boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusedMatrix<T> {
     pub data: Vec<T>,
@@ -28,10 +24,6 @@ pub struct FusedMatrix<T> {
     pub row_splits: Vec<usize>,
 }
 
-/// Concatenates 2D row-major matrices along the output row axis (`dim 0`).
-///
-/// Used to fuse projections sharing the same input activation (`Q + K + V` in full attention
-/// layers, and `gate_proj + up_proj` in MoE routed and shared experts) into a single GEMM.
 pub fn fuse_matrices_rowwise<T: Copy>(
     matrices: &[MatrixView<'_, T>],
 ) -> Result<FusedMatrix<T>, WeightsError> {
@@ -87,7 +79,6 @@ pub fn fuse_matrices_rowwise<T: Copy>(
     })
 }
 
-/// Horizontally fuses `q_proj`, `k_proj`, and `v_proj` BF16 weight matrices.
 pub fn fuse_qkv_bf16(
     q: MatrixView<'_, bf16>,
     k: MatrixView<'_, bf16>,
@@ -96,7 +87,6 @@ pub fn fuse_qkv_bf16(
     fuse_matrices_rowwise(&[q, k, v])
 }
 
-/// Horizontally fuses MoE/MLP `gate_proj` and `up_proj` BF16 weight matrices.
 pub fn fuse_gate_up_bf16(
     gate: MatrixView<'_, bf16>,
     up: MatrixView<'_, bf16>,
@@ -104,11 +94,6 @@ pub fn fuse_gate_up_bf16(
     fuse_matrices_rowwise(&[gate, up])
 }
 
-/// Horizontally fuses NVFP4 block-16 quantized matrices along the output row axis.
-///
-/// When constituent tensors carry different per-tensor `weight_scale_2` values, the fused tensor
-/// adopts `max(tensor_scale)` and rescales each constituent's FP8 E4M3 block scales by
-/// `orig_scale / fused_scale`, matching SGLang and vLLM NVFP4 checkpoint fusion.
 pub fn fuse_nvfp4_rowwise(tensors: &[&Nvfp4Tensor]) -> Result<Nvfp4Tensor, WeightsError> {
     if tensors.is_empty() {
         return Err(WeightsError::ShapeMismatch(

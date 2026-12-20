@@ -3,25 +3,19 @@ use qwen4_core::Qwen4Config;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// Fixed-size BF16 linear-attention SSM state slot identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SsmSlotId(pub u32);
 
-/// Borrowed view of a slot's host-side BF16 SSM recurrent state and conv_state bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SsmSlotBytes<'a> {
     pub ssm_state: &'a [u8],
     pub conv_state: &'a [u8],
 }
 
-/// Lifecycle role of an allocated SSM slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SsmSlotRole {
-    /// Mutable slot owned by an active prefill or decode request.
     Active,
-    /// Immutable snapshot saved before speculative DFlash2 steps for instant rollback.
     RollbackSnapshot,
-    /// Immutable prefix checkpoint pinned in the Hybrid RadixTree.
     PrefixCheckpoint,
 }
 
@@ -69,7 +63,6 @@ struct SsmSlotEntry {
     backing_bytes: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Fixed-size BF16 linear-attention SSM + conv_state slot pool with rollback snapshots and refcounting.
 #[derive(Debug)]
 pub struct SsmStatePool {
     config: SsmPoolConfig,
@@ -154,7 +147,6 @@ impl SsmStatePool {
             .ok_or(CacheError::InvalidSsmSlot(slot_id.0))
     }
 
-    /// Byte offset of `slot_id`'s recurrent SSM state within the contiguous SSM memory region.
     pub fn ssm_state_byte_offset(&self, slot_id: SsmSlotId) -> Result<u64, CacheError> {
         let idx = slot_id.0 as usize;
         if idx >= self.slots.len() {
@@ -163,13 +155,11 @@ impl SsmStatePool {
         Ok((idx * self.config.bytes_per_slot()) as u64)
     }
 
-    /// Byte offset of `slot_id`'s conv_state window within the contiguous SSM memory region.
     pub fn conv_state_byte_offset(&self, slot_id: SsmSlotId) -> Result<u64, CacheError> {
         let base = self.ssm_state_byte_offset(slot_id)?;
         Ok(base + self.config.ssm_state_bytes as u64)
     }
 
-    /// Allocates a new SSM slot with the given role and refcount 1.
     pub fn allocate(&mut self, role: SsmSlotRole) -> Result<SsmSlotId, CacheError> {
         let slot_id = self
             .free_list
@@ -186,7 +176,6 @@ impl SsmStatePool {
         Ok(slot_id)
     }
 
-    /// Copies the state of `src` into a newly allocated slot with `target_role` (e.g. rollback snapshot or prefix checkpoint).
     pub fn snapshot_from(
         &mut self,
         src: SsmSlotId,
@@ -198,7 +187,6 @@ impl SsmStatePool {
         Ok(dst)
     }
 
-    /// Restores the state of `dst_active` from `snapshot` (used when DFlash2 rejects speculative draft tokens).
     pub fn restore_from_snapshot(
         &mut self,
         dst_active: SsmSlotId,
@@ -215,7 +203,6 @@ impl SsmStatePool {
         Ok(())
     }
 
-    /// Writes host-side test/reference bytes into `slot_id` (SSM state + conv state).
     pub fn write_slot_bytes(
         &mut self,
         slot_id: SsmSlotId,
@@ -245,7 +232,6 @@ impl SsmStatePool {
         Ok(())
     }
 
-    /// Reads host-side test/reference bytes from `slot_id` if initialized.
     pub fn read_slot_bytes(&self, slot_id: SsmSlotId) -> Result<Option<SsmSlotBytes<'_>>, CacheError> {
         let entry = self.validate_allocated(slot_id)?;
         Ok(entry
@@ -330,25 +316,21 @@ mod tests {
         pool.write_slot_bytes(active, &original_ssm, &original_conv)
             .unwrap();
 
-        // Take a rollback snapshot before DFlash2 speculative decoding step
         let snap = pool
             .snapshot_from(active, SsmSlotRole::RollbackSnapshot)
             .unwrap();
         assert_eq!(pool.slot_role(snap).unwrap(), SsmSlotRole::RollbackSnapshot);
 
-        // Mutate active slot during speculative step
         let mutated_ssm = vec![0x11u8; 128];
         let mutated_conv = vec![0x22u8; 32];
         pool.write_slot_bytes(active, &mutated_ssm, &mutated_conv)
             .unwrap();
 
-        // Allocate 3rd slot (hits cap)
         let ckpt = pool
             .snapshot_from(snap, SsmSlotRole::PrefixCheckpoint)
             .unwrap();
         assert_eq!(pool.free_slots(), 0);
 
-        // Strict slot cap enforcement
         assert_eq!(
             pool.allocate(SsmSlotRole::Active),
             Err(CacheError::OutOfSsmSlots {
@@ -357,13 +339,11 @@ mod tests {
             })
         );
 
-        // Roll back active slot from snapshot -> exact pre-speculation bytes restored
         pool.restore_from_snapshot(active, snap).unwrap();
         let restored = pool.read_slot_bytes(active).unwrap().unwrap();
         assert_eq!(restored.ssm_state, original_ssm.as_slice());
         assert_eq!(restored.conv_state, original_conv.as_slice());
 
-        // Retain & release checkpoint and free snapshot
         assert_eq!(pool.retain(ckpt).unwrap(), 2);
         assert_eq!(pool.release(ckpt).unwrap(), 1);
         assert_eq!(pool.free_slots(), 0);

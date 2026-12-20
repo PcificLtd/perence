@@ -1,24 +1,9 @@
-//! Wave 3A (Blackwell sm_120a / sm_121a) TDD for `kernels/qwen4_sm120_v27_lmhead_gdn.cuh`:
-//!   - source ABI checks (names, parameter counts, launch bounds, PDL hooks, reuse of the
-//!     arch-guarded `mma_nvfp4_m16n8k64_v26` and `v9p_mma_m16n8k16_bf16` helpers, no duplicate
-//!     symbols against the including translation unit, register-only local arrays, SMEM budgets,
-//!     bank-conflict-free fragment access),
-//!   - exact CPU models of the kernels checked against independent references: the fused NVFP4
-//!     lm_head + on-chip Top-32 against a dense FP32 matmul + sort over B = 40 rows (crossing the
-//!     32-row tile) and 16 vocab blocks, and the chunk-16 GDN prep + split-BF16 Tensor Core
-//!     recurrence against the sequential step-by-step recurrence over B = 37 tokens (two full
-//!     chunks + a 5-token tail), including the final SSM state.
-
 mod common;
 
 use std::collections::HashSet;
 
 use half::bf16;
 use qwen4_kernels::{decode_fp8_e4m3, decode_nvfp4_e2m1, encode_fp8_e4m3, encode_nvfp4_e2m1};
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
 
 struct Lcg(u64);
 
@@ -35,7 +20,6 @@ impl Lcg {
         (self.0 >> 32) as u32
     }
 
-    /// Uniform in [-scale, scale).
     fn sym(&mut self, scale: f32) -> f32 {
         let u = (self.next_u32() >> 8) as f32 / (1u32 << 24) as f32;
         (u * 2.0 - 1.0) * scale
@@ -57,10 +41,6 @@ fn max_abs_diff(a: &[f32], b: &[f64]) -> f64 {
         .fold(0.0f64, |m, (&x, &y)| m.max((f64::from(x) - y).abs()))
 }
 
-// ============================================================================
-// Source ABI checks
-// ============================================================================
-
 fn all_sm120_source() -> String {
     common::load_all_sm120_sources()
 }
@@ -78,7 +58,6 @@ fn expected_v27_kernels(src: &str) -> Vec<KernelSig> {
         .collect()
 }
 
-/// Removes `//` line comments and `/* */` block comments.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -226,7 +205,6 @@ fn v27_tensor_core_paths_reuse_the_arch_guarded_mma_helpers() {
         assert!(!sig.body.contains("silu_f("), "{}", sig.name);
     }
 
-    // The FP4 MMA lives in the V26 helper, behind the Blackwell guard with a trapping fallback.
     let helper = all
         .find("void mma_nvfp4_m16n8k64_v26(")
         .expect("v26 helper");
@@ -322,7 +300,6 @@ fn v27_static_smem_budgets_fit_the_launch_bounds() {
     assert!(prep <= 48 * 1024, "static SMEM limit");
     assert!(4 * prep <= 99 * 1024, "4 prep CTAs per SM");
     let src = all_sm120_source();
-    assert!(src.contains("Static SMEM: 17,600 B"));
     assert!(src.contains("#define V27_LM_TILE_LD 136"));
     assert!(src.contains("#define V27_GDN_LD 136"));
     assert!(src.contains("#define V27_GDN_TLD 24"));
@@ -337,8 +314,6 @@ fn banks_distinct(words: &[usize]) -> bool {
 #[test]
 fn v27_shared_memory_fragment_accesses_are_bank_conflict_free() {
     let lanes = || (0..32usize).map(|l| (l >> 2, l & 3));
-    // lm_head logits tile: float2 stores [g][2tq], one phase per half warp. Stride 136 words
-    // puts rows g and g + 1 8 banks apart; 132 would overlap them (2-way conflict).
     let tile_words = |ld: usize, half: usize| -> Vec<usize> {
         lanes()
             .skip(16 * half)
@@ -353,17 +328,14 @@ fn v27_shared_memory_fragment_accesses_are_bank_conflict_free() {
         );
     }
     assert!(!banks_distinct(&tile_words(132, 0)));
-    // GDN K / Q B fragments: 32-bit loads [g][16 ks + 2 tq], bf16 stride 136 = 68 words.
     for ks in 0..8 {
         let words: Vec<usize> = lanes().map(|(g, tq)| g * 68 + ks * 8 + tq).collect();
         assert!(banks_distinct(&words), "s_kh ks {ks}");
     }
-    // K^T / solve / mqk B fragments: [8n + g][2tq (+8)], bf16 stride 24 = 12 words.
     for extra in [0, 4] {
         let words: Vec<usize> = lanes().map(|(g, tq)| g * 12 + tq + extra).collect();
         assert!(banks_distinct(&words), "s_kth / s_sol");
     }
-    // Y staging stores [8nt + 2tq + h][16w + g (+8)], stride 132 words.
     for h in 0..2 {
         for vo in [0, 8] {
             let words: Vec<usize> = lanes().map(|(g, tq)| (2 * tq + h) * 132 + g + vo).collect();
@@ -372,16 +344,11 @@ fn v27_shared_memory_fragment_accesses_are_bank_conflict_free() {
     }
 }
 
-// ============================================================================
-// V27-1: NVFP4 lm_head + Top-32
-// ============================================================================
-
 const HID: usize = 2048;
 const INV_GS: f32 = 1.0 / 2688.0;
 const INV_6: f32 = 1.0 / 6.0;
 const TOPK: usize = 32;
 
-/// Exact model of one warp of `nvfp4_quantize_rows_v26_sm120` (returns row_gs).
 fn quantize_row_v26(x: &[f32], packed: &mut [u8], scales: &mut [u8]) -> f32 {
     let amax = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     let g = amax * INV_GS;
@@ -407,7 +374,6 @@ struct Nvfp4Mat {
 }
 
 impl Nvfp4Mat {
-    /// e2m1 * ue4m3 of element i of `row` (exact in f32).
     fn dec(&self, row: usize, i: usize) -> f32 {
         let byte = self.packed[row * HID / 2 + i / 2];
         let nib = if i.is_multiple_of(2) {
@@ -469,9 +435,6 @@ fn lm_case() -> LmCase {
     }
 }
 
-/// Returns (dense FP32 reference logits, kernel-model logits), both [B, V].
-///   reference: sum_i dequant(act)[i] * dequant(w)[i] in f64, rounded to f32.
-///   kernel: f32 accumulation of the 32 m16n8k64 block-scaled k-step sums, then * (gs * ts).
 fn lm_logits(c: &LmCase) -> (Vec<f32>, Vec<f32>) {
     let a = c.act.dec_rows(c.b);
     let w = c.w.dec_rows(c.v);
@@ -500,7 +463,6 @@ fn lm_logits(c: &LmCase) -> (Vec<f32>, Vec<f32>) {
     (reference, model)
 }
 
-/// `warp_topk_insert_sm120` with eff_k = 32 (lane i = entry i).
 struct WarpTopk {
     v: [f32; 32],
     i: [i32; 32],
@@ -531,7 +493,6 @@ impl WarpTopk {
         if val.partial_cmp(&self.cur_min) != Some(std::cmp::Ordering::Greater) {
             return;
         }
-        // Evict the strict-total-order minimum (smaller value, then larger id, then larger lane).
         let mut wl = 0;
         for l in 1..TOPK {
             let (ov, oi) = (self.v[l], self.i[l]);
@@ -545,7 +506,6 @@ impl WarpTopk {
         self.cur_min = self.v.iter().copied().fold(f32::INFINITY, f32::min);
     }
 
-    /// `warp_sort32_desc_v27` + the kernel's store (missing entries -inf / -1).
     fn sorted(&self) -> Vec<(f32, i32)> {
         let mut e: Vec<(f32, i32)> = (0..TOPK)
             .map(|l| {
@@ -563,8 +523,6 @@ impl WarpTopk {
     }
 }
 
-/// Exact model of block (vb, mb)'s epilogue for one row: 128-column tiles, 4 ballot groups of 32
-/// columns, candidates filtered against the pre-group state and inserted in ascending id order.
 fn kernel_topk_row(logits_row: &[f32], v: usize, nvb: usize, vb: usize) -> Vec<(f32, i32)> {
     let chunk = v.div_ceil(nvb);
     let v_beg = (vb * chunk).min(v);
@@ -627,7 +585,6 @@ fn v27_lmhead_topk32_partials_match_dense_fp32_matmul_and_sort() {
             }
             partials.extend(got);
         }
-        // What lmhead_stoch_verify_multi_slot_v25_sm120's cursor merge sees.
         let merged = sort_topk(partials.into_iter());
         let global = sort_topk((0..c.v).map(|n| (ref_row[n], n as i32)));
         let m_ids: Vec<i32> = merged.iter().map(|e| e.1).collect();
@@ -639,7 +596,6 @@ fn v27_lmhead_topk32_partials_match_dense_fp32_matmul_and_sort() {
 
 #[test]
 fn v27_lmhead_topk_breaks_ties_toward_the_smaller_vocab_id_and_pads_short_slices() {
-    // 300 logits drawn from 7 distinct values: many exact ties at the 32nd place.
     let mut rng = Lcg::new(5);
     let row: Vec<f32> = (0..300)
         .map(|_| (rng.next_u32() % 7) as f32 * 0.5)
@@ -648,7 +604,6 @@ fn v27_lmhead_topk_breaks_ties_toward_the_smaller_vocab_id_and_pads_short_slices
     let want = sort_topk((0..300).map(|n| (row[n], n as i32)));
     assert_eq!(got, want);
 
-    // A 20-column slice fills only 20 entries: the rest are -inf / -1.
     let got = kernel_topk_row(&row, 300, 15, 3);
     assert_eq!(
         &got[..20],
@@ -658,7 +613,6 @@ fn v27_lmhead_topk_breaks_ties_toward_the_smaller_vocab_id_and_pads_short_slices
         .iter()
         .all(|&(v, i)| v == f32::NEG_INFINITY && i == -1));
 
-    // NaN logits never enter.
     let mut nan_row = row.clone();
     nan_row[7] = f32::NAN;
     assert!(kernel_topk_row(&nan_row, 300, 1, 0)
@@ -674,8 +628,6 @@ fn scale_byte(word: u32, kb: usize) -> f32 {
     decode_fp8_e4m3(((word >> (8 * kb)) & 0xFF) as u8)
 }
 
-/// PTX ISA semantics of `mma...kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` with
-/// byte-id = thread-id = 0, computed from the per-lane registers alone.
 fn ptx_mma_m16n8k64(
     a: &[[u32; 4]; 32],
     b: &[[u32; 2]; 32],
@@ -728,7 +680,6 @@ fn v27_lmhead_fragments_cover_the_128_wide_vocab_tile_with_the_v26_mapping() {
         for warp in 0..4 {
             for mt in 0..2 {
                 for nt in 0..4 {
-                    // The kernel's fragment loads for (kk, warp, mt, nt).
                     let mut a = [[0u32; 4]; 32];
                     let mut b = [[0u32; 2]; 32];
                     let mut sfa = [0u32; 32];
@@ -752,7 +703,6 @@ fn v27_lmhead_fragments_cover_the_128_wide_vocab_tile_with_the_v26_mapping() {
                     for (lane, regs) in d.iter().enumerate() {
                         let (g, tq) = (lane >> 2, lane & 3);
                         for (i, &got) in regs.iter().enumerate() {
-                            // Epilogue: acc[mt][nt][i] -> s_tile[mt*16 + g + 8*(i/2)][col + i%2].
                             let row = mt * 16 + g + 8 * (i / 2);
                             let col = warp * 32 + nt * 8 + tq * 2 + i % 2;
                             covered.insert((kk, row, col));
@@ -781,10 +731,6 @@ fn v27_lmhead_fragments_cover_the_128_wide_vocab_tile_with_the_v26_mapping() {
         "every (row, vocab col) exactly once"
     );
 }
-
-// ============================================================================
-// V27-2 / V27-3: chunk-16 GDN prefill
-// ============================================================================
 
 const CK: usize = 16;
 const D: usize = 128;
@@ -844,8 +790,6 @@ fn rms_gate(y: &[f64], z: &[f32], norm_w: &[bf16]) -> Vec<f64> {
         .collect()
 }
 
-/// Independent sequential reference (the math of `gdn_verify_pingpong_multi_slot_v25_sm120`) in
-/// f64. Returns (out [B, 128] of head vh, final state [k][v]).
 fn gdn_sequential(c: &GdnCase, vh: usize) -> (Vec<f64>, Vec<f64>) {
     let kh = vh / 2;
     let mut s: Vec<f64> = c.state[vh * D * D..(vh + 1) * D * D]
@@ -886,10 +830,9 @@ fn gdn_sequential(c: &GdnCase, vh: usize) -> (Vec<f64>, Vec<f64>) {
     (out, s)
 }
 
-/// Exact model of `gdn_prefill_tc_chunk16_prep_v27_sm120` for (chunk, vh).
 struct PrepOut {
-    q: Vec<f32>, // [16][128]
-    k: Vec<f32>, // [16][128]
+    q: Vec<f32>,
+    k: Vec<f32>,
     g: [f32; CK],
     beta: [f32; CK],
     l: [[f32; CK]; CK],
@@ -933,7 +876,6 @@ fn gdn_prep(c: &GdnCase, chunk: usize, vh: usize) -> PrepOut {
             p.mqk[i][j] = if j <= i { e * qk } else { 0.0 };
         }
     }
-    // Lane j: column j of T = (I + L)^-1, T[i][j] = -sum_{m < i} L[i][m] T[m][j].
     for j in 0..CK {
         let mut t = [0.0f32; CK];
         for i in 0..CK {
@@ -955,11 +897,8 @@ fn gdn_prep(c: &GdnCase, chunk: usize, vh: usize) -> PrepOut {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Prec {
-    /// FP32 operands (the chunk algebra alone).
     F32,
-    /// Plain BF16 operands (one MMA).
     Bf16,
-    /// The kernel: split BF16, al*bh + ah*bl + ah*bh.
     Bf16x3,
 }
 
@@ -967,7 +906,6 @@ fn rbf(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
 }
 
-/// One m16n8k16 step for one output element: acc + sum_k a[k] * b[k] (k = 16).
 fn mma_step(prec: Prec, acc: f32, a: &[f32], b: &[f32]) -> f32 {
     let dot = |x: &dyn Fn(usize) -> f32, y: &dyn Fn(usize) -> f32| -> f32 {
         (0..a.len())
@@ -990,21 +928,16 @@ fn mma_step(prec: Prec, acc: f32, a: &[f32], b: &[f32]) -> f32 {
 }
 
 struct RecurOut {
-    out: Vec<f32>,        // [B, 128] of head vh
-    state_f32: Vec<f32>,  // [k][v] FP32 registers after the last chunk
-    state_bf16: Vec<f32>, // [k][v] stored BF16
+    out: Vec<f32>,
+    state_f32: Vec<f32>,
+    state_bf16: Vec<f32>,
 }
 
-/// Raw (un-normalized) output of one column tile: what a `gridDim.y > 1` block with
-/// `norm_w == nullptr` writes. Only the tile's columns of `y` / the state are filled.
 struct RecurTile {
-    y_raw: Vec<f32>,     // [B, 128] of head vh
-    state_f32: Vec<f32>, // [k][v] FP32 registers after the last chunk
+    y_raw: Vec<f32>,
+    state_f32: Vec<f32>,
 }
 
-/// Exact model of one `gdn_prefill_tc_chunk16_recur_v27_sm120` block (head vh, value columns
-/// `cols`) with S^T kept in FP32. Every value column runs the same per-column instruction
-/// sequence whatever the tiling, so tiles compose to the untiled result bit for bit.
 fn gdn_recur_cols(c: &GdnCase, vh: usize, prec: Prec, cols: std::ops::Range<usize>) -> RecurTile {
     let num_chunks = c.b.div_ceil(CK);
     let mut s: Vec<f32> = c.state[vh * D * D..(vh + 1) * D * D]
@@ -1020,7 +953,7 @@ fn gdn_recur_cols(c: &GdnCase, vh: usize, prec: Prec, cols: std::ops::Range<usiz
         let g_last = p.g[CK - 1];
         let pre: Vec<f32> = p.g.iter().map(|g| g.exp()).collect();
         let suf: Vec<f32> = p.g.iter().map(|g| (g_last - g).exp()).collect();
-        let mut ds = vec![[0.0f32; CK]; D]; // Delta^T diag(suffix), [v][t]
+        let mut ds = vec![[0.0f32; CK]; D];
         for v in cols.clone() {
             let s_col: Vec<f32> = (0..D).map(|k| s[k * D + v]).collect();
             let mut r = [0.0f32; CK];
@@ -1063,8 +996,6 @@ fn gdn_recur_cols(c: &GdnCase, vh: usize, prec: Prec, cols: std::ops::Range<usiz
     }
 }
 
-/// Exact model of the `gridDim.y == 1` launch with `norm_w != nullptr`: one block per head and
-/// the fused RMSNorm * norm_w * sigmoid(z) finalize.
 fn gdn_recur(c: &GdnCase, vh: usize, prec: Prec) -> RecurOut {
     let tile = gdn_recur_cols(c, vh, prec, 0..D);
     let mut out = vec![0.0f32; c.b * D];
@@ -1085,8 +1016,6 @@ fn gdn_recur(c: &GdnCase, vh: usize, prec: Prec) -> RecurOut {
     }
 }
 
-/// Exact model of a `(32, grid_y, 1)` launch with `norm_w == nullptr`: block `blockIdx.y` owns
-/// value columns `[blockIdx.y * dv_tile, (blockIdx.y + 1) * dv_tile)` and writes raw y there.
 fn gdn_recur_tiled(c: &GdnCase, vh: usize, prec: Prec, grid_y: usize) -> RecurTile {
     assert_eq!(D % grid_y, 0);
     let dv_tile = D / grid_y;
@@ -1119,7 +1048,6 @@ fn v27_gdn_prep_solve_inverts_the_chunk_system_and_pads_the_tail_chunk() {
         for chunk in 0..3 {
             let p = gdn_prep(&c, chunk, vh);
             let c_len = CK.min(GDN_B - chunk * CK);
-            // (I + L) solve == diag(beta) is what Delta = solve (V - prefix P) relies on.
             for i in 0..CK {
                 for j in 0..CK {
                     let mut acc = p.solve[i][j];
@@ -1189,7 +1117,6 @@ fn v27_gdn_split_bf16_is_what_buys_the_1e3_parity() {
     let (f32_out, f32_state) = err(Prec::F32);
     let (x3_out, x3_state) = err(Prec::Bf16x3);
     let (x1_out, _) = err(Prec::Bf16);
-    // The chunk algebra itself is exact to FP32 rounding.
     assert!(
         f32_out < 1e-4 && f32_state < 1e-5,
         "{f32_out:.3e} {f32_state:.3e}"
@@ -1198,14 +1125,9 @@ fn v27_gdn_split_bf16_is_what_buys_the_1e3_parity() {
         x3_out < 1e-3 && x3_state < 1e-4,
         "{x3_out:.3e} {x3_state:.3e}"
     );
-    // Plain BF16 operands miss the 1e-3 target after RMSNorm.
     assert!(x1_out > 1e-3, "bf16x1 out err {x1_out:.3e}");
     assert!(x1_out > 10.0 * x3_out);
 }
-
-// ============================================================================
-// V27-3 parallel-V column tiling: (32, gridDim.y, 1) with gridDim.y in {1, 2, 4, 8}
-// ============================================================================
 
 const GDN_GRID_Y: [usize; 4] = [1, 2, 4, 8];
 
@@ -1233,7 +1155,6 @@ fn v27_gdn_column_tiled_raw_y_plus_rmsnorm_gate_matches_fused_and_sequential() {
         let fused = gdn_recur(&c, vh, Prec::Bf16x3);
         for grid_y in [4, 8] {
             let tiled = gdn_recur_tiled(&c, vh, Prec::Bf16x3, grid_y);
-            // Second launch: gdn_rmsnorm_silu_gate_d128 over [B, 32, 128] (head vh populated).
             let mut raw = vec![0.0f32; GDN_B * 4096];
             for t in 0..GDN_B {
                 raw[t * 4096 + vh * D..t * 4096 + (vh + 1) * D]

@@ -1,21 +1,20 @@
 use crate::protocol::RequestId;
 use crate::RdmaError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Default NVIDIA ConnectX-7 RoCE v2 device names on DGX Spark (`node-1` / `node-2`).
+pub const DEFAULT_MAX_RECORDED_TRANSFERS: usize = 4096;
+
 pub const DEFAULT_ROCE_DEVICES: [&str; 2] = ["roceP2p1s0f1", "rocep1s0f1"];
 
-/// Identifier for a locally registered RDMA memory region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MemoryRegionId(pub u32);
 
-/// Identifier for an asynchronous RDMA work request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct WorkRequestId(pub u64);
 
@@ -34,7 +33,6 @@ pub struct RegisteredRegion {
     pub rkey: u32,
 }
 
-/// Semantic tag attached to each RDMA write for tracing and pipelining verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransferTag {
     KvLayer {
@@ -50,7 +48,6 @@ pub enum TransferTag {
     },
 }
 
-/// Asynchronous one-sided `RDMA_WRITE` work request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RdmaWriteOp {
     pub wr_id: WorkRequestId,
@@ -69,7 +66,6 @@ pub struct WriteCompletion {
     pub tag: TransferTag,
 }
 
-/// Transport abstraction for one-sided RDMA writes used by the 1P1D 3-queue engine.
 pub trait RdmaTransport: Send + Sync {
     fn transport_kind(&self) -> TransportKind;
 
@@ -81,7 +77,6 @@ pub trait RdmaTransport: Send + Sync {
     ) -> BoxFuture<'_, Result<WriteCompletion, RdmaError>>;
 }
 
-/// Recorded write event in `LoopbackTransport` for deterministic order & byte-volume verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedTransfer {
     pub wr_id: WorkRequestId,
@@ -106,10 +101,10 @@ struct LoopbackState {
     regions_by_id: HashMap<MemoryRegionId, LoopbackRegion>,
     id_by_rkey: HashMap<u32, MemoryRegionId>,
     completions: HashMap<WorkRequestId, WriteCompletion>,
-    recorded: Vec<RecordedTransfer>,
+    recorded: VecDeque<RecordedTransfer>,
+    max_recorded: Option<usize>,
 }
 
-/// Full in-memory async RDMA loopback transport for deterministic multi-request 1P1D testing on any OS.
 #[derive(Debug)]
 pub struct LoopbackTransport {
     state: Arc<Mutex<LoopbackState>>,
@@ -123,10 +118,15 @@ impl Default for LoopbackTransport {
 
 impl LoopbackTransport {
     pub fn new() -> Self {
+        Self::with_recording_limit(Some(DEFAULT_MAX_RECORDED_TRANSFERS))
+    }
+
+    pub fn with_recording_limit(max_recorded: Option<usize>) -> Self {
         Self {
             state: Arc::new(Mutex::new(LoopbackState {
                 next_rkey: 0x1000,
                 next_base_addr: 0x0001_0000_0000,
+                max_recorded,
                 ..LoopbackState::default()
             })),
         }
@@ -148,7 +148,6 @@ impl LoopbackTransport {
         let rkey = guard.next_rkey;
         guard.next_rkey = guard.next_rkey.wrapping_add(1);
         let base_addr = guard.next_base_addr;
-        // Space synthetic remote virtual address windows cleanly apart (64 GiB stride)
         guard.next_base_addr = guard.next_base_addr.wrapping_add(0x0010_0000_0000);
 
         let meta = RegisteredRegion {
@@ -168,7 +167,7 @@ impl LoopbackTransport {
     pub fn recorded_transfers(&self) -> Vec<RecordedTransfer> {
         self.state
             .lock()
-            .map(|g| g.recorded.clone())
+            .map(|g| g.recorded.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -220,7 +219,6 @@ impl RdmaTransport for LoopbackTransport {
                     region_len: dst_meta.length,
                 })?;
 
-            // Copy bytes asynchronously, validating both source and destination slices
             let payload: Vec<u8> = {
                 let src = src_buf
                     .read()
@@ -261,22 +259,40 @@ impl RdmaTransport for LoopbackTransport {
                 dst[start..end].copy_from_slice(&payload);
             }
 
-            // Yield once so async pipelining interleaves cleanly under Tokio
             tokio::task::yield_now().await;
 
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| RdmaError::InvalidState("loopback state lock poisoned".into()))?;
-            guard.recorded.push(RecordedTransfer {
-                wr_id: op.wr_id,
-                local_region_id: op.local_region_id,
-                local_offset: op.local_offset,
-                remote_addr: op.remote_addr,
-                rkey: op.rkey,
-                length: op.length,
-                tag: op.tag.clone(),
-            });
+            match guard.max_recorded {
+                Some(0) => {}
+                Some(limit) => {
+                    while guard.recorded.len() >= limit {
+                        guard.recorded.pop_front();
+                    }
+                    guard.recorded.push_back(RecordedTransfer {
+                        wr_id: op.wr_id,
+                        local_region_id: op.local_region_id,
+                        local_offset: op.local_offset,
+                        remote_addr: op.remote_addr,
+                        rkey: op.rkey,
+                        length: op.length,
+                        tag: op.tag.clone(),
+                    });
+                }
+                None => {
+                    guard.recorded.push_back(RecordedTransfer {
+                        wr_id: op.wr_id,
+                        local_region_id: op.local_region_id,
+                        local_offset: op.local_offset,
+                        remote_addr: op.remote_addr,
+                        rkey: op.rkey,
+                        length: op.length,
+                        tag: op.tag.clone(),
+                    });
+                }
+            }
             guard.completions.insert(
                 op.wr_id,
                 WriteCompletion {
@@ -306,7 +322,6 @@ impl RdmaTransport for LoopbackTransport {
     }
 }
 
-/// Native `libibverbs.so` RoCE v2 transport targeting ConnectX-7 (`roceP2p1s0f1` / `rocep1s0f1`).
 #[cfg(feature = "rdma")]
 pub mod ibverbs {
     use super::*;
@@ -370,7 +385,6 @@ pub mod ibverbs {
     type PostSendFn =
         unsafe extern "C" fn(*mut IbvQp, *mut IbvSendWr, *mut *mut IbvSendWr) -> c_int;
 
-    /// ABI-frozen `struct ibv_context_ops` from `/usr/include/infiniband/verbs.h`.
     #[repr(C)]
     struct IbvContextOps {
         _compat_query_device: *const c_void,
@@ -565,12 +579,12 @@ pub mod ibverbs {
         bind_mw_pad: [u64; 6],
     }
 
-    /// Returns the compile-time ABI byte size of `struct ibv_send_wr` (128 bytes on 64-bit Linux).
+    #[cfg(test)]
     pub fn send_wr_abi_size() -> usize {
         std::mem::size_of::<IbvSendWr>()
     }
 
-    /// Returns the compile-time ABI byte size of `struct ibv_wc` (48 bytes on 64-bit Linux).
+    #[cfg(test)]
     pub fn wc_abi_size() -> usize {
         std::mem::size_of::<IbvWc>()
     }
@@ -723,7 +737,6 @@ pub mod ibverbs {
         }
     }
 
-    /// Configuration for opening a ConnectX-7 RoCE v2 `IbverbsTransport`.
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct IbverbsConfig {
         pub preferred_devices: Vec<String>,
@@ -754,7 +767,6 @@ pub mod ibverbs {
         }
     }
 
-    /// Out-of-band RoCE v2 Queue Pair handshake info exchanged between Prefill and Decode nodes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct RoceEndpointInfo {
         pub qp_num: u32,
@@ -782,7 +794,6 @@ pub mod ibverbs {
         completed: HashMap<WorkRequestId, Result<WriteCompletion, String>>,
     }
 
-    // SAFETY: All raw libibverbs handles inside `IbverbsInner` are strictly serialized behind `Mutex`.
     unsafe impl Send for IbverbsInner {}
 
     impl Drop for IbverbsInner {
@@ -807,15 +818,11 @@ pub mod ibverbs {
         }
     }
 
-    /// Native `libibverbs.so` ConnectX-7 RoCE v2 transport supporting `ibv_reg_mr`, QP transitions,
-    /// asynchronous `IBV_WR_RDMA_WRITE`, and Completion Queue polling.
     pub struct IbverbsTransport {
         inner: Mutex<IbverbsInner>,
     }
 
     impl IbverbsTransport {
-        /// Opens the preferred ConnectX-7 RoCE v2 HCA (`roceP2p1s0f1` / `rocep1s0f1`), allocates PD/CQ/RC QP,
-        /// and transitions the QP to `IBV_QPS_INIT`.
         pub fn open(config: IbverbsConfig) -> Result<Self, RdmaError> {
             let api = IbverbsApi::load()?;
             unsafe {
@@ -924,7 +931,6 @@ pub mod ibverbs {
                     return Err(RdmaError::Ibverbs("ibv_query_gid failed".into()));
                 }
 
-                // Transition QP: RESET -> INIT
                 let mut attr: IbvQpAttr = std::mem::zeroed();
                 attr.qp_state = IBV_QPS_INIT;
                 attr.pkey_index = 0;
@@ -985,14 +991,12 @@ pub mod ibverbs {
             Ok(guard.local_endpoint)
         }
 
-        /// Transitions the RC Queue Pair through `INIT -> RTR -> RTS` for RoCE v2 GRH routing.
         pub fn connect_qp(&self, remote: RoceEndpointInfo) -> Result<(), RdmaError> {
             let guard = self
                 .inner
                 .lock()
                 .map_err(|_| RdmaError::Ibverbs("ibverbs lock poisoned".into()))?;
             unsafe {
-                // INIT -> RTR (with mandatory RoCE v2 Global Routing Header)
                 let mut rtr: IbvQpAttr = std::mem::zeroed();
                 rtr.qp_state = IBV_QPS_RTR;
                 rtr.path_mtu = IBV_MTU_4096;
@@ -1019,7 +1023,6 @@ pub mod ibverbs {
                     ));
                 }
 
-                // RTR -> RTS
                 let mut rts: IbvQpAttr = std::mem::zeroed();
                 rts.qp_state = IBV_QPS_RTS;
                 rts.timeout = 14;
@@ -1043,11 +1046,8 @@ pub mod ibverbs {
             Ok(())
         }
 
-        /// Registers a host/unified memory buffer with `ibv_reg_mr` for zero-copy RDMA read/write.
-        ///
         /// # Safety
-        /// Caller must ensure the memory at `[addr .. addr + len]` stays pinned and valid until
-        /// the `IbverbsTransport` is dropped or deregistered.
+        /// `addr` must point to a valid writable allocation of at least `len` bytes that outlives the registered region.
         pub unsafe fn register_memory_region(
             &self,
             region_id: MemoryRegionId,
@@ -1195,8 +1195,6 @@ pub mod ibverbs {
                                 "ibv_poll_cq failed: rc={polled}"
                             )));
                         }
-                        // Record every dequeued completion so a single failed WR never drops
-                        // sibling completions pulled in the same ibv_poll_cq batch.
                         for raw in raw_wcs.iter().take(polled as usize) {
                             let id = WorkRequestId(raw.wr_id);
                             let inflight = guard.inflight_tags.remove(&id);
@@ -1269,7 +1267,6 @@ mod tests {
             assert!(dst_guard[..64].iter().all(|&b| b == 0));
         }
 
-        // Invalid rkey rejected
         let bad = transport
             .post_rdma_write(RdmaWriteOp {
                 wr_id: WorkRequestId(2),
@@ -1286,14 +1283,66 @@ mod tests {
         assert!(matches!(bad, Err(RdmaError::InvalidRkey(0xDEAD_BEEF))));
     }
 
+    #[tokio::test]
+    async fn loopback_transport_bounds_recorded_transfer_history() {
+        let transport = LoopbackTransport::new();
+        let src = Arc::new(RwLock::new(vec![1u8; 16]));
+        let dst = Arc::new(RwLock::new(vec![0u8; 16]));
+        transport.register_buffer(MemoryRegionId(1), src).unwrap();
+        let dst_reg = transport.register_buffer(MemoryRegionId(2), dst).unwrap();
+
+        let total = DEFAULT_MAX_RECORDED_TRANSFERS + 25;
+        for i in 0..total {
+            let wr = transport
+                .post_rdma_write(RdmaWriteOp {
+                    wr_id: WorkRequestId(i as u64 + 1),
+                    local_region_id: MemoryRegionId(1),
+                    local_offset: 0,
+                    remote_addr: dst_reg.base_addr,
+                    rkey: dst_reg.rkey,
+                    length: 4,
+                    tag: TransferTag::SsmState {
+                        request_id: RequestId::new(format!("r-{i}")),
+                    },
+                })
+                .await
+                .unwrap();
+            let _ = transport.poll_completion(wr).await.unwrap();
+        }
+        let recorded = transport.recorded_transfers();
+        assert_eq!(recorded.len(), DEFAULT_MAX_RECORDED_TRANSFERS);
+        assert_eq!(recorded.first().unwrap().wr_id, WorkRequestId(26));
+        assert_eq!(recorded.last().unwrap().wr_id, WorkRequestId(total as u64));
+
+        let disabled = LoopbackTransport::with_recording_limit(Some(0));
+        let src2 = Arc::new(RwLock::new(vec![2u8; 8]));
+        let dst2 = Arc::new(RwLock::new(vec![0u8; 8]));
+        disabled.register_buffer(MemoryRegionId(1), src2).unwrap();
+        let dst2_reg = disabled.register_buffer(MemoryRegionId(2), dst2).unwrap();
+        let wr = disabled
+            .post_rdma_write(RdmaWriteOp {
+                wr_id: WorkRequestId(1),
+                local_region_id: MemoryRegionId(1),
+                local_offset: 0,
+                remote_addr: dst2_reg.base_addr,
+                rkey: dst2_reg.rkey,
+                length: 4,
+                tag: TransferTag::SsmState {
+                    request_id: RequestId::new("off"),
+                },
+            })
+            .await
+            .unwrap();
+        let _ = disabled.poll_completion(wr).await.unwrap();
+        assert!(disabled.recorded_transfers().is_empty());
+    }
+
     #[cfg(feature = "rdma")]
     #[test]
     fn ibverbs_abi_sizes_and_dynamic_load_fallback_without_libibverbs() {
         assert_eq!(ibverbs::send_wr_abi_size(), 128);
         assert_eq!(ibverbs::wc_abi_size(), 48);
 
-        // On hosts without libibverbs.so.1 (such as local macOS), open() must fail cleanly
-        // with RdmaError::Ibverbs rather than failing to link or panicking.
         let res = ibverbs::IbverbsTransport::open(ibverbs::IbverbsConfig::default());
         if let Err(err) = res {
             assert!(

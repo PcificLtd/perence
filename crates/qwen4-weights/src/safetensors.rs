@@ -1,5 +1,3 @@
-//! Selective multi-shard `safetensors` header parser and zero-copy mmap loader.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -13,7 +11,6 @@ use tracing::info;
 
 use crate::WeightsError;
 
-/// High-level parameter group for `Qwen4-35B-A3B-NVFP4` checkpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TensorCategory {
     Visual,
@@ -25,7 +22,6 @@ pub enum TensorCategory {
     Other,
 }
 
-/// Controls which parameter families are skipped while parsing safetensors headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoadFilter {
     pub skip_visual: bool,
@@ -40,8 +36,6 @@ impl Default for LoadFilter {
 }
 
 impl LoadFilter {
-    /// Text-only serving with DFlash2 speculative decoding: skips `model.visual.*` (~0.89 GB)
-    /// and `mtp.*` (~1.72 GB).
     pub fn text_only_dflash2() -> Self {
         Self {
             skip_visual: true,
@@ -50,7 +44,6 @@ impl LoadFilter {
         }
     }
 
-    /// Loads every tensor in the checkpoint without filtering.
     pub fn all() -> Self {
         Self {
             skip_visual: false,
@@ -60,7 +53,6 @@ impl LoadFilter {
     }
 }
 
-/// Metadata for a single indexed tensor inside a safetensors shard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorMeta {
     pub name: String,
@@ -72,7 +64,6 @@ pub struct TensorMeta {
     pub category: TensorCategory,
 }
 
-/// Byte and tensor count accounting produced while indexing a checkpoint directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadReport {
     pub total_tensors_seen: usize,
@@ -87,7 +78,6 @@ pub struct LoadReport {
 }
 
 impl LoadReport {
-    /// Total bytes avoided by skipping filtered parameter families.
     pub fn total_skipped_bytes(&self) -> u64 {
         self.skipped_visual_bytes + self.skipped_mtp_bytes + self.skipped_ple_bytes
     }
@@ -100,7 +90,6 @@ struct RawTensorHeader {
     data_offsets: [usize; 2],
 }
 
-/// Zero-copy multi-shard `safetensors` directory index.
 #[derive(Debug)]
 pub struct SafetensorsIndex {
     shard_paths: Vec<PathBuf>,
@@ -110,10 +99,6 @@ pub struct SafetensorsIndex {
 }
 
 impl SafetensorsIndex {
-    /// Opens all `.safetensors` shards in `dir` and indexes only tensors accepted by `filter`.
-    ///
-    /// Only the 8-byte little-endian header length and JSON metadata section of each shard are
-    /// parsed; payload pages for skipped tensors (`model.visual.*`, `mtp.*`) are never touched.
     pub fn open_dir(dir: &Path, filter: LoadFilter) -> Result<Self, WeightsError> {
         let mut shard_paths = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -148,7 +133,6 @@ impl SafetensorsIndex {
                 )));
             }
 
-            // SAFETY: File is opened read-only and stays immutable for the lifetime of the Mmap.
             let mmap = unsafe { Mmap::map(&file)? };
 
             let header_len_bytes: [u8; 8] = mmap[..8].try_into().map_err(|_| {
@@ -278,7 +262,6 @@ impl SafetensorsIndex {
         })
     }
 
-    /// Classifies a tensor name into its Qwen4 architectural category.
     pub fn classify_tensor(name: &str) -> TensorCategory {
         if name.starts_with("model.visual.") || name.starts_with("visual.") {
             TensorCategory::Visual
@@ -317,7 +300,6 @@ impl SafetensorsIndex {
         self.tensors.keys().map(String::as_str)
     }
 
-    /// Returns a zero-copy byte slice backed directly by the shard `Mmap`.
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], WeightsError> {
         let meta = self
             .tensors
@@ -327,7 +309,6 @@ impl SafetensorsIndex {
         Ok(&mmap[meta.file_offset..meta.file_offset + meta.byte_len])
     }
 
-    /// Decodes a `BF16` tensor into an owned `Vec<bf16>` without assuming alignment.
     pub fn read_bf16(&self, name: &str) -> Result<Vec<bf16>, WeightsError> {
         let meta = self
             .tensors
@@ -347,7 +328,6 @@ impl SafetensorsIndex {
         Ok(out)
     }
 
-    /// Decodes an `F32` tensor into an owned `Vec<f32>` without assuming alignment.
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>, WeightsError> {
         let meta = self
             .tensors
@@ -368,7 +348,6 @@ impl SafetensorsIndex {
     }
 }
 
-/// Writes a valid `.safetensors` file containing `(name, dtype, shape, raw_bytes)` entries.
 pub fn write_safetensors_file(
     path: &Path,
     tensors: &[(&str, DType, &[usize], &[u8])],
@@ -421,7 +400,6 @@ pub fn write_safetensors_file(
     }
 
     let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))?;
-    // Pad header JSON with spaces to an 8-byte boundary so raw payloads start aligned.
     let remainder = header_bytes.len() % 8;
     if remainder != 0 {
         header_bytes.resize(header_bytes.len() + (8 - remainder), b' ');

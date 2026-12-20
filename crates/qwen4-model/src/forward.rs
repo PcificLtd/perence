@@ -1,7 +1,3 @@
-//! Full Qwen4-35B-A3B forward pass: `Qwen4Model`, `KvCacheStorage`, `SequenceState`,
-//! chunked prefill with layer-wise RDMA completion callbacks, single-pass DFlash2 block verify,
-//! and BF16 SSM/conv rollback snapshots.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +16,6 @@ use crate::layers::{
 };
 use crate::{ModelError, Result};
 
-/// Validated architecture geometry summary for any `Qwen4Config` (including full 40-layer 35B-A3B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelGeometrySummary {
     pub num_layers: usize,
@@ -123,9 +118,6 @@ fn validate_config(config: &Qwen4Config) -> Result<()> {
     Ok(())
 }
 
-/// Physical paged KV cache backing storage coupled with `qwen4_cache::KvPagePool`.
-/// Supports zero-translation `fused_partial_rope_kv_scatter` / `qsa_sparse_attention` execution
-/// and exact layer-major byte export/import into RDMA buffers matching `KvPagePool::page_layer_byte_offset`.
 #[derive(Debug)]
 pub struct KvCacheStorage {
     pub pool: KvPagePool,
@@ -156,8 +148,6 @@ impl KvCacheStorage {
         })
     }
 
-    /// Attaches an RDMA-registered backing buffer that is automatically synced layer-by-layer
-    /// right as each full-attention layer finishes KV scatter (before `on_kv_layer_ready` fires).
     pub fn with_rdma_mirror(mut self, rdma_buf: Arc<RwLock<Vec<u8>>>) -> Self {
         self.rdma_mirror = Some(rdma_buf);
         self
@@ -189,7 +179,6 @@ impl KvCacheStorage {
         ))
     }
 
-    /// Allocates one physical page ID guaranteed not to collide with any page already in `existing`.
     pub fn allocate_page_avoiding(&mut self, existing: &[KvPageId]) -> Result<KvPageId> {
         let mut skipped = Vec::new();
         let res = loop {
@@ -203,15 +192,12 @@ impl KvCacheStorage {
                 Err(err) => break Err(err.into()),
             }
         };
-        // Always release skipped pages back (including on OOM) so no pool capacity leaks.
         for p in skipped {
             let _ = self.pool.release(p);
         }
         res
     }
 
-    /// Copies a single physical KV page `(K, V)` for `model_layer_idx` directly into `dst`
-    /// without allocating a full-pool intermediate buffer.
     pub fn copy_layer_page_to(
         &self,
         model_layer_idx: usize,
@@ -246,8 +232,6 @@ impl KvCacheStorage {
         Ok(())
     }
 
-    /// Exports one physical page `(K | V)` of `model_layer_idx` into a contiguous RDMA buffer
-    /// at the exact `KvPagePool::page_layer_byte_offset(model_layer_idx, page_id)` address.
     pub fn export_layer_page_bytes(
         &self,
         model_layer_idx: usize,
@@ -294,8 +278,6 @@ impl KvCacheStorage {
         Ok(())
     }
 
-    /// Imports one physical page `(K | V)` of `model_layer_idx` from a contiguous RDMA buffer
-    /// written by `LoopbackTransport` / `IbverbsTransport`.
     pub fn import_layer_page_bytes(
         &mut self,
         model_layer_idx: usize,
@@ -344,8 +326,6 @@ impl KvCacheStorage {
     }
 }
 
-/// Copies an active `SsmSlotId`'s BF16 recurrent state + conv window into a contiguous RDMA buffer
-/// at the exact `SsmStatePool` byte offsets.
 pub fn export_ssm_slot_to_buffer(
     ssm_pool: &SsmStatePool,
     slot_id: SsmSlotId,
@@ -371,8 +351,6 @@ pub fn export_ssm_slot_to_buffer(
     Ok(())
 }
 
-/// Imports an RDMA-delivered BF16 SSM recurrent state + conv window from a contiguous RDMA buffer
-/// into `SsmStatePool` at `slot_id`.
 pub fn import_ssm_slot_from_buffer(
     ssm_pool: &mut SsmStatePool,
     slot_id: SsmSlotId,
@@ -396,8 +374,6 @@ pub fn import_ssm_slot_from_buffer(
     Ok(())
 }
 
-/// Per-request mutable execution state tracking paged KV handles, BF16 SSM slot,
-/// token history (for PLE n-gram hashing), and PLE short-conv window state.
 #[derive(Debug, Clone)]
 pub struct SequenceState {
     pub kv_pages: Vec<KvPageId>,
@@ -407,7 +383,6 @@ pub struct SequenceState {
     pub ple_conv_states: BTreeMap<usize, Vec<f32>>,
 }
 
-/// Rollback snapshot captured immediately before speculative DFlash2 verification.
 #[derive(Debug, Clone)]
 pub struct RollbackCheckpoint {
     pub ssm_snapshot_slot: SsmSlotId,
@@ -417,27 +392,31 @@ pub struct RollbackCheckpoint {
     pub ple_conv_states: BTreeMap<usize, Vec<f32>>,
 }
 
-/// Output of `Qwen4Model::prefill_tokens`.
 #[derive(Debug, Clone)]
 pub struct PrefillOutput {
     pub first_token: u32,
     pub final_logits: Vec<f32>,
     pub tapped_hidden_states: Vec<Vec<f32>>,
     pub kv_layers_completed: Vec<usize>,
-    /// Number of `lm_head` projections executed during prefill (strictly 1 via last-token slicing).
     pub lm_head_invocations: usize,
 }
 
-/// Output of `Qwen4Model::decode_verify_block`.
 #[derive(Debug, Clone)]
 pub struct DecodeBlockOutput {
     pub token_logits: Vec<Vec<f32>>,
     pub tapped_hidden_states: Vec<Vec<f32>>,
 }
 
+#[derive(Clone, Copy)]
+enum LogitsMode {
+    All,
+    LastOnly,
+    None,
+}
+
 struct ForwardTokensOpts<'a> {
     target_tap_layers: &'a [usize],
-    only_last_token_logits: bool,
+    logits_mode: LogitsMode,
 }
 
 struct ForwardPassResult {
@@ -445,27 +424,24 @@ struct ForwardPassResult {
     tapped_hidden_states: Vec<Vec<f32>>,
 }
 
-/// Complete Qwen4-35B-A3B hybrid model (`embed_tokens`, 3:1 linear/full decoder layers,
-/// optional SSD-backed `EngramTable`, final RMSNorm, and `lm_head`).
 #[derive(Debug)]
 pub struct Qwen4Model {
     config: Qwen4Config,
-    pub embed_tokens: Vec<f32>,
+    pub embed_tokens: Arc<[f32]>,
     pub layers: Vec<DecoderLayer>,
     pub final_norm_weight: Vec<f32>,
-    pub lm_head: Vec<f32>,
+    pub lm_head: Arc<[f32]>,
     pub engram_table: Option<EngramTable>,
     lm_head_invocations: AtomicUsize,
 }
 
 impl Qwen4Model {
-    /// Builds a deterministic runnable `Qwen4Model` for any valid `Qwen4Config`.
     pub fn new_synthetic(config: Qwen4Config, seed: u64) -> Result<Self> {
         validate_config(&config)?;
         let mut rng = DeterministicRng::new(seed);
         let h = config.hidden_size;
 
-        let embed_tokens = rng.matrix(config.vocab_size, h, 0.8);
+        let embed_tokens: Arc<[f32]> = Arc::from(rng.matrix(config.vocab_size, h, 0.8));
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         let mut linear_slot = 0usize;
         let mut full_slot = 0usize;
@@ -486,7 +462,7 @@ impl Qwen4Model {
         }
 
         let final_norm_weight = vec![1.0; h];
-        let lm_head = rng.matrix(config.vocab_size, h, 0.8);
+        let lm_head: Arc<[f32]> = Arc::from(rng.matrix(config.vocab_size, h, 0.8));
 
         Ok(Self {
             config,
@@ -499,7 +475,6 @@ impl Qwen4Model {
         })
     }
 
-    /// Attaches an SSD-backed `qwen4_weights::EngramTable` mmap for layer-2 PLE n-gram lookups.
     pub fn with_engram_table(mut self, table: EngramTable) -> Result<Self> {
         if table.row_bytes() != self.config.ple_embed_dim {
             return Err(ModelError::ShapeMismatch(format!(
@@ -512,8 +487,6 @@ impl Qwen4Model {
         Ok(self)
     }
 
-    /// Opens a safetensors checkpoint directory using `LoadFilter::text_only_dflash2()` (skipping
-    /// `model.visual.*` and `mtp.*`) and optionally maps an SSD `EngramTable`.
     pub fn from_safetensors_dir(
         dir: &Path,
         config: Qwen4Config,
@@ -555,8 +528,6 @@ impl Qwen4Model {
             Ok(None)
         };
 
-        // Hydrate embedding, final norm, and lm_head tensors (supporting both text-only and
-        // multimodal `model.language_model.*` HuggingFace Qwen4 checkpoint prefixes + tied embeddings).
         let mut hydrated_embed = false;
         if let Some(embed) = load_f32_tensor(
             &[
@@ -565,7 +536,7 @@ impl Qwen4Model {
             ],
             &[config.vocab_size, config.hidden_size],
         )? {
-            model.embed_tokens = embed;
+            model.embed_tokens = Arc::from(embed);
             hydrated_embed = true;
         }
         if let Some(norm) = load_f32_tensor(
@@ -578,9 +549,9 @@ impl Qwen4Model {
             &["lm_head.weight", "model.language_model.lm_head.weight"],
             &[config.vocab_size, config.hidden_size],
         )? {
-            model.lm_head = lm_head;
+            model.lm_head = Arc::from(lm_head);
         } else if hydrated_embed {
-            model.lm_head = model.embed_tokens.clone();
+            model.lm_head = Arc::clone(&model.embed_tokens);
         }
         if let Some(ep) = engram_path {
             let table = EngramTable::open(ep, config.ple_embed_dim)?;
@@ -593,13 +564,8 @@ impl Qwen4Model {
         &self.config
     }
 
-    /// Total number of per-token `lm_head` projections executed by this model instance.
     pub fn lm_head_invocation_count(&self) -> usize {
         self.lm_head_invocations.load(Ordering::Relaxed)
-    }
-
-    pub fn geometry_summary(&self) -> Result<ModelGeometrySummary> {
-        ModelGeometrySummary::from_config(&self.config)
     }
 
     fn init_ple_conv_states(&self) -> BTreeMap<usize, Vec<f32>> {
@@ -612,7 +578,6 @@ impl Qwen4Model {
         map
     }
 
-    /// Allocates a fresh `SequenceState` with an active BF16 SSM slot in `ssm_pool`.
     pub fn allocate_sequence(
         &self,
         _kv_storage: &mut KvCacheStorage,
@@ -631,8 +596,6 @@ impl Qwen4Model {
         })
     }
 
-    /// Constructs a `SequenceState` bound to pre-allocated KV page IDs and SSM slot ID
-    /// (used by 1P1D `PrefillEngine` after Bootstrap pre-allocation).
     pub fn sequence_from_allocated(
         &self,
         kv_pages: Vec<KvPageId>,
@@ -647,8 +610,6 @@ impl Qwen4Model {
         }
     }
 
-    /// Constructs a Decode-side `SequenceState` ready for zero-stall generation immediately after
-    /// RDMA KV + SSM handoff from Spark-1 Prefill.
     pub fn sequence_from_handoff(
         &self,
         kv_pages: Vec<KvPageId>,
@@ -670,7 +631,6 @@ impl Qwen4Model {
         }
     }
 
-    /// Captures an immutable rollback snapshot of SSM + conv + PLE state before DFlash2 verification.
     pub fn snapshot_sequence(
         &self,
         seq: &SequenceState,
@@ -687,8 +647,6 @@ impl Qwen4Model {
         })
     }
 
-    /// Restores SSM + conv + PLE state + logical sequence length from `checkpoint` and releases
-    /// the temporary snapshot slot in `ssm_pool`.
     pub fn rollback_sequence(
         &self,
         seq: &mut SequenceState,
@@ -703,8 +661,6 @@ impl Qwen4Model {
         Ok(())
     }
 
-    /// Restores SSM + conv + PLE state + logical sequence length AND releases any KV pages
-    /// speculatively allocated beyond `checkpoint.kv_pages_len` back to `kv_storage.pool`.
     pub fn rollback_sequence_with_kv(
         &self,
         seq: &mut SequenceState,
@@ -723,7 +679,6 @@ impl Qwen4Model {
         self.rollback_sequence(seq, checkpoint, ssm_pool)
     }
 
-    /// Deterministic greedy argmax sampler (smallest token ID breaks ties).
     pub fn argmax_token(logits: &[f32]) -> u32 {
         let mut best_idx = 0usize;
         let mut best_val = f32::NEG_INFINITY;
@@ -736,9 +691,6 @@ impl Qwen4Model {
         best_idx as u32
     }
 
-    /// Prefills a prompt chunk, firing `on_kv_layer_ready(layer_idx, pages)` immediately as each
-    /// full-attention layer completes KV scatter, updating `kv_storage` and `ssm_pool`, and
-    /// returning sampled token #1 plus tapped hidden states from `target_tap_layers`.
     pub fn prefill_tokens<F>(
         &self,
         token_ids: &[u32],
@@ -766,7 +718,7 @@ impl Qwen4Model {
             ssm_pool,
             ForwardTokensOpts {
                 target_tap_layers,
-                only_last_token_logits: true,
+                logits_mode: LogitsMode::LastOnly,
             },
             &mut |layer_idx, pages| {
                 kv_layers_completed.push(layer_idx);
@@ -791,8 +743,6 @@ impl Qwen4Model {
         })
     }
 
-    /// Verifies 1 or more candidate tokens (e.g. an 8-token DFlash2 block) in a single forward pass,
-    /// returning per-token logits and tapped hidden states from `target_tap_layers`.
     pub fn decode_verify_block(
         &self,
         token_ids: &[u32],
@@ -814,10 +764,55 @@ impl Qwen4Model {
             ssm_pool,
             ForwardTokensOpts {
                 target_tap_layers,
-                only_last_token_logits: false,
+                logits_mode: LogitsMode::All,
             },
             &mut |_, _| {},
         )?;
+
+        Ok(DecodeBlockOutput {
+            token_logits: pass.token_logits,
+            tapped_hidden_states: pass.tapped_hidden_states,
+        })
+    }
+
+    pub(crate) fn replay_accepted_prefix(
+        &self,
+        token_ids: &[u32],
+        seq: &mut SequenceState,
+        kv_storage: &mut KvCacheStorage,
+        ssm_pool: &mut SsmStatePool,
+        target_tap_layers: &[usize],
+    ) -> Result<DecodeBlockOutput> {
+        if token_ids.is_empty() {
+            return Err(ModelError::InvalidConfig(
+                "replay_accepted_prefix requires at least one token".to_string(),
+            ));
+        }
+
+        let mut last_pass = None;
+        for (idx, &tok) in token_ids.iter().enumerate() {
+            let is_last = idx + 1 == token_ids.len();
+            let pass = self.forward_tokens(
+                &[tok],
+                seq,
+                kv_storage,
+                ssm_pool,
+                ForwardTokensOpts {
+                    target_tap_layers: if is_last { target_tap_layers } else { &[] },
+                    logits_mode: if is_last {
+                        LogitsMode::LastOnly
+                    } else {
+                        LogitsMode::None
+                    },
+                },
+                &mut |_, _| {},
+            )?;
+            if is_last {
+                last_pass = Some(pass);
+            }
+        }
+        let pass = last_pass
+            .ok_or_else(|| ModelError::InvalidState("empty replay accepted prefix".to_string()))?;
 
         Ok(DecodeBlockOutput {
             token_logits: pass.token_logits,
@@ -838,7 +833,7 @@ impl Qwen4Model {
         F: FnMut(usize, &[KvPageId]),
     {
         let target_tap_layers = opts.target_tap_layers;
-        let only_last_token_logits = opts.only_last_token_logits;
+        let logits_mode = opts.logits_mode;
         let num_tokens = token_ids.len();
         let h = self.config.hidden_size;
         let hc = self.config.hc_count;
@@ -855,7 +850,6 @@ impl Qwen4Model {
         let positions: Vec<u32> = (seq.seq_len..new_total_len).map(|p| p as u32).collect();
         let page_table: Vec<usize> = seq.kv_pages.iter().map(|p| p.0 as usize).collect();
 
-        // Embed tokens and initialize the `hc_count` Hyper-Connection residual streams
         let mut streams = vec![0.0f32; num_tokens * hc * h];
         for (t, &tok_id) in token_ids.iter().enumerate() {
             let tid = (tok_id as usize) % self.config.vocab_size;
@@ -866,7 +860,6 @@ impl Qwen4Model {
             }
         }
 
-        // Unpack BF16 SSM + conv state slices from `SsmStatePool`
         let num_linear = self.config.num_linear_attention_layers();
         let ssm_elems_per_layer = self.config.linear_num_value_heads
             * self.config.linear_key_head_dim
@@ -898,7 +891,6 @@ impl Qwen4Model {
                     slot_bytes.ssm_state[i * 2 + 1],
                 ]);
             }
-            // Stored conv state matches live GPU layout: `[num_linear, qkv_dim, conv_k - 1]` F32.
             for lin_idx in 0..num_linear {
                 let stored_layer_off = lin_idx * conv_stored_per_layer;
                 let mem_layer_off = lin_idx * conv_elems_per_layer;
@@ -920,10 +912,8 @@ impl Qwen4Model {
         let mut tapped_map: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
 
         for layer in &self.layers {
-            // 1. Pre-attention Hyper-Connections gather + RMSNorm (`fused_rmsnorm_hc_mix`)
             let attn_gather = layer.pre_attn_hc.gather_and_norm(&streams, num_tokens)?;
 
-            // 2. Hybrid Attention sublayer (3:1 LinearAttention vs FullAttention QSA)
             let mut attn_out = match &layer.attention {
                 AttentionSublayer::Linear(lin) => {
                     let s_start = lin.linear_slot_idx * ssm_elems_per_layer;
@@ -967,7 +957,6 @@ impl Qwen4Model {
                 }
             };
 
-            // 3. Optional PLE / Engram n-gram lookup + fused gating + causal short 1D conv (layer 2)
             if let Some(ple) = &layer.ple_engram {
                 let ple_state = seq
                     .ple_conv_states
@@ -985,23 +974,18 @@ impl Qwen4Model {
                 }
             }
 
-            // Distribute attention (+ PLE) update back across all `hc_count` residual streams
             layer
                 .pre_attn_hc
                 .distribute_update(&mut streams, &attn_gather, &attn_out, num_tokens)?;
 
-            // 4. Pre-MoE Hyper-Connections gather + RMSNorm (`fused_rmsnorm_hc_mix`)
             let moe_gather = layer.pre_moe_hc.gather_and_norm(&streams, num_tokens)?;
 
-            // 5. NVFP4 Sparse MoE (`fused_swiglu_nvfp4_gemv` top-k routed + shared expert)
             let moe_out = layer.moe.forward(&moe_gather.normed_input, num_tokens)?;
 
-            // Distribute MoE update back across all `hc_count` residual streams
             layer
                 .pre_moe_hc
                 .distribute_update(&mut streams, &moe_gather, &moe_out, num_tokens)?;
 
-            // Tap last token's collapsed hidden state if this layer is requested by DFlash2
             if target_tap_layers.contains(&layer.layer_idx) {
                 let last_t = num_tokens - 1;
                 let mut collapsed = vec![0.0f32; h];
@@ -1016,7 +1000,6 @@ impl Qwen4Model {
             }
         }
 
-        // Write updated BF16 SSM + conv state back to `SsmStatePool`
         let mut ssm_bytes = vec![0u8; ssm_all.len() * 2];
         for (i, &val) in ssm_all.iter().enumerate() {
             ssm_bytes[i * 2..i * 2 + 2].copy_from_slice(&val.to_le_bytes());
@@ -1038,37 +1021,36 @@ impl Qwen4Model {
         seq.seq_len = new_total_len;
         seq.token_history.extend_from_slice(token_ids);
 
-        // Collapse 4 Hyper-Connection streams -> final RMSNorm -> `lm_head` logits.
-        // During prefill (`only_last_token_logits = true`), slice strictly to token `N - 1` so we
-        // never waste `lm_head` compute across prompt positions `0..N-2` (Hack #6).
-        let logit_start = if only_last_token_logits {
-            num_tokens - 1
-        } else {
-            0
+        let logit_start = match logits_mode {
+            LogitsMode::All => 0,
+            LogitsMode::LastOnly => num_tokens - 1,
+            LogitsMode::None => num_tokens,
         };
         let mut token_logits = Vec::with_capacity(num_tokens - logit_start);
-        let mut collapsed = vec![0.0f32; h];
-        let mut normed = vec![0.0f32; h];
-        let inv_hc = 1.0 / (hc as f32);
+        if logit_start < num_tokens {
+            let mut collapsed = vec![0.0f32; h];
+            let mut normed = vec![0.0f32; h];
+            let inv_hc = 1.0 / (hc as f32);
 
-        for t in logit_start..num_tokens {
-            collapsed.fill(0.0);
-            for s in 0..hc {
-                let src = &streams[(t * hc + s) * h..(t * hc + s + 1) * h];
-                for d in 0..h {
-                    collapsed[d] += src[d] * inv_hc;
+            for t in logit_start..num_tokens {
+                collapsed.fill(0.0);
+                for s in 0..hc {
+                    let src = &streams[(t * hc + s) * h..(t * hc + s + 1) * h];
+                    for d in 0..h {
+                        collapsed[d] += src[d] * inv_hc;
+                    }
                 }
+                rms_norm_vec(
+                    &collapsed,
+                    &self.final_norm_weight,
+                    self.config.rms_norm_eps,
+                    &mut normed,
+                );
+                let mut logits = vec![0.0f32; self.config.vocab_size];
+                matvec(&self.lm_head, self.config.vocab_size, h, &normed, &mut logits);
+                self.lm_head_invocations.fetch_add(1, Ordering::Relaxed);
+                token_logits.push(logits);
             }
-            rms_norm_vec(
-                &collapsed,
-                &self.final_norm_weight,
-                self.config.rms_norm_eps,
-                &mut normed,
-            );
-            let mut logits = vec![0.0f32; self.config.vocab_size];
-            matvec(&self.lm_head, self.config.vocab_size, h, &normed, &mut logits);
-            self.lm_head_invocations.fetch_add(1, Ordering::Relaxed);
-            token_logits.push(logits);
         }
 
         let mut tapped_hidden_states = Vec::with_capacity(target_tap_layers.len());

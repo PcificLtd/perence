@@ -1,38 +1,20 @@
-//! Per-slot suffix (n-gram lookup) drafter.
-//!
-//! Structured output (JSON, tool calls, code edits) repeats spans that already appeared earlier
-//! in the same request. Matching the stream's current suffix against its own history proposes
-//! those continuations as extra speculative drafts at near-zero cost. State is strictly one
-//! slot's own token stream: nothing is shared between requests, and `clear` wipes it.
-
 use std::collections::HashMap;
 
-/// Longest suffix order measured when ranking a match.
 pub const MAX_SUFFIX_ORDER: usize = 16;
-/// Shortest suffix order that may produce a proposal.
 pub const MIN_SUFFIX_ORDER: usize = 3;
-/// Order of the second, more selective index.
 pub const LONG_INDEX_ORDER: usize = 6;
-/// Most recent occurrences of a gram examined per lookup, bounding `propose` cost.
 pub const MAX_CANDIDATES: usize = 32;
-/// Suffix order at which a disagreeing suffix may override low-confidence DFlash2 drafts.
-pub const STRONG_OVERRIDE_ORDER: usize = 6;
-/// DFlash2 confidence below which a strong suffix match overrides it.
-pub const LOW_DFLASH2_CONFIDENCE: f32 = 0.5;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SuffixProposal {
     pub tokens: Vec<i32>,
-    /// Matched suffix length (0 when there is no proposal), capped at `MAX_SUFFIX_ORDER`.
     pub match_order: usize,
-    /// `match_order / 8`, capped at 1.0.
     pub confidence: f32,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SuffixDrafter {
     tokens: Vec<i32>,
-    /// Gram hash -> end positions `p` with `tokens[p - n..p]` equal to the gram.
     short_index: HashMap<u64, Vec<u32>>,
     long_index: HashMap<u64, Vec<u32>>,
 }
@@ -50,7 +32,6 @@ impl SuffixDrafter {
         self.tokens.is_empty()
     }
 
-    /// Appends prompt or accepted tokens, indexing the 3-gram and 6-gram ending at each one.
     pub fn ingest_tokens(&mut self, tokens: &[i32]) {
         for &token in tokens {
             self.tokens.push(token);
@@ -67,17 +48,10 @@ impl SuffixDrafter {
         }
     }
 
-    /// Continuation of the longest earlier occurrence of the stream's suffix, at most
-    /// `max_drafts` tokens. The selective 6-gram index is tried first; the 3-gram index only
-    /// when no candidate reaches order 6. Ties prefer the longer, then the more recent,
-    /// continuation.
     pub fn propose(&self, max_drafts: usize) -> SuffixProposal {
         self.propose_after(&[], max_drafts)
     }
 
-    /// Continuation of the longest earlier occurrence of `[self.tokens, extra_tail]`, at most
-    /// `max_drafts` tokens, without mutating the drafter. Used when the drafter holds
-    /// `history[..len - 1]` and `extra_tail` supplies `[cur_tok, drafts...]`.
     pub fn propose_after(&self, extra_tail: &[i32], max_drafts: usize) -> SuffixProposal {
         let len = self.tokens.len();
         let total = len + extra_tail.len();
@@ -91,7 +65,7 @@ impl SuffixDrafter {
                 extra_tail[idx - len]
             }
         };
-        let mut best: Option<(usize, usize)> = None; // (order, end position)
+        let mut best: Option<(usize, usize)> = None;
         for (order, index) in [
             (LONG_INDEX_ORDER, &self.long_index),
             (MIN_SUFFIX_ORDER, &self.short_index),
@@ -108,13 +82,13 @@ impl SuffixDrafter {
             for &end in ends.iter().rev().take(MAX_CANDIDATES) {
                 let end = end as usize;
                 if end >= len {
-                    continue; // no historical continuation inside `self.tokens`
+                    continue;
                 }
                 let matched = (1..=MAX_SUFFIX_ORDER.min(end).min(total))
                     .take_while(|&k| self.tokens[end - k] == tok_at(total - k))
                     .count();
                 if matched < MIN_SUFFIX_ORDER {
-                    continue; // hash collision or shorter than the gram
+                    continue;
                 }
                 let span = |(o, e): (usize, usize)| (o, max_drafts.min(len - e));
                 if best.is_none_or(|b| span((matched, end)) > span(b)) {
@@ -132,7 +106,6 @@ impl SuffixDrafter {
         }
     }
 
-    /// Zeroes the token buffer before dropping it so a released slot keeps no user tokens.
     pub fn clear(&mut self) {
         self.tokens.fill(0);
         std::hint::black_box(&self.tokens);
@@ -142,39 +115,10 @@ impl SuffixDrafter {
     }
 }
 
-/// FNV-1a over the gram's tokens; collisions are rejected by `match_order`.
 fn gram_hash(gram: &[i32]) -> u64 {
     gram.iter().fold(0xcbf2_9ce4_8422_2325, |h, &t| {
         (h ^ u64::from(t as u32)).wrapping_mul(0x0100_0000_01b3)
     })
-}
-
-/// Extends or (rarely) overrides DFlash2's drafts with a suffix proposal, returning at most
-/// `max_k - 1` draft tokens.
-pub fn merge_suffix_and_dflash2_drafts(
-    dflash2_ids: &[i32],
-    dflash2_conf: &[f32],
-    suffix: &SuffixProposal,
-    max_k: usize,
-) -> Vec<i32> {
-    let limit = max_k.saturating_sub(1);
-    let dflash2 = &dflash2_ids[..dflash2_ids.len().min(limit)];
-    let agreed = dflash2
-        .iter()
-        .zip(&suffix.tokens)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let extends = agreed == dflash2.len() && suffix.tokens.len() > dflash2.len();
-    let overrides = agreed < dflash2.len()
-        && suffix.match_order >= STRONG_OVERRIDE_ORDER
-        && dflash2_conf
-            .get(agreed)
-            .is_some_and(|&c| c < LOW_DFLASH2_CONFIDENCE);
-    if suffix.match_order >= MIN_SUFFIX_ORDER && (extends || overrides) {
-        suffix.tokens[..suffix.tokens.len().min(limit)].to_vec()
-    } else {
-        dflash2.to_vec()
-    }
 }
 
 #[cfg(test)]
@@ -194,8 +138,6 @@ mod tests {
 
     #[test]
     fn longest_match_beats_more_recent_short_match() {
-        // Suffix [1..=8] occurred at the start (order 8, continues 50..); its last three
-        // tokens [6, 7, 8] occurred more recently after different context (order 3, continues 70..).
         let mut stream = vec![
             1, 2, 3, 4, 5, 6, 7, 8, 50, 51, 52, 53, 99, 90, 91, 92, 6, 7, 8,
         ];
@@ -228,7 +170,6 @@ mod tests {
 
     #[test]
     fn code_edit_stream_prefers_longest_context() {
-        // `self.` appears often; only the full `let n = self.` context predicts `pages`.
         let d = drafter(&bytes(
             "let n = self.pages.len();\nlet m = self.slots.len();\nlet k = self.free.len();\nlet n = self.",
         ));
@@ -242,9 +183,7 @@ mod tests {
         let empty = SuffixProposal::default();
         assert_eq!(SuffixDrafter::new().propose(11), empty);
         assert_eq!(drafter(&[1, 2, 3, 4, 5, 6]).propose(11), empty);
-        // Only a 2-token suffix [5, 6] repeats: below MIN_SUFFIX_ORDER.
         assert_eq!(drafter(&[1, 5, 6, 9, 2, 5, 6]).propose(11), empty);
-        // A 3-token suffix repeats: accepted at exactly MIN_SUFFIX_ORDER.
         let p = drafter(&[1, 5, 6, 7, 9, 2, 5, 6, 7]).propose(11);
         assert_eq!((p.match_order, p.tokens.clone()), (3, vec![9, 2, 5, 6, 7]));
         assert_eq!(p.confidence, 3.0 / 8.0);
@@ -284,83 +223,18 @@ mod tests {
         assert!(d.is_empty() && d.tokens.is_empty());
         assert!(d.short_index.is_empty() && d.long_index.is_empty());
         assert_eq!(d.propose(11), SuffixProposal::default());
-        // A cleared drafter never proposes from the previous request's tokens.
         d.ingest_tokens(&bytes(r#"{"a""#));
         assert!(d.propose(11).tokens.is_empty());
     }
 
-    fn dflash() -> (Vec<i32>, Vec<f32>) {
-        ((10..17).collect(), vec![0.9; 7])
-    }
-
-    fn suffix(tokens: Vec<i32>, match_order: usize) -> SuffixProposal {
-        SuffixProposal {
-            tokens,
-            match_order,
-            confidence: (match_order as f32 / 8.0).min(1.0),
-        }
-    }
-
-    #[test]
-    fn merge_extends_dflash2_with_agreeing_suffix() {
-        let (ids, conf) = dflash();
-        let s = suffix((10..21).collect(), 5);
-        assert_eq!(
-            merge_suffix_and_dflash2_drafts(&ids, &conf, &s, 12),
-            (10..21).collect::<Vec<_>>()
-        );
-        // Capped at max_k - 1.
-        assert_eq!(
-            merge_suffix_and_dflash2_drafts(&ids, &conf, &s, 10),
-            (10..19).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            merge_suffix_and_dflash2_drafts(&ids, &conf, &s, 6),
-            (10..15).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn merge_preserves_dflash2_without_strong_suffix() {
-        let (ids, conf) = dflash();
-        let keep = |s: &SuffixProposal| merge_suffix_and_dflash2_drafts(&ids, &conf, s, 12);
-        assert_eq!(keep(&SuffixProposal::default()), ids);
-        // Agreeing but shorter: nothing to add.
-        assert_eq!(keep(&suffix(vec![10, 11, 12], 4)), ids);
-        // Disagrees with confident DFlash2, even on a long match.
-        let mut diverging: Vec<i32> = vec![10, 11, 99];
-        diverging.extend(100..108);
-        assert_eq!(keep(&suffix(diverging.clone(), 4)), ids);
-        assert_eq!(keep(&suffix(diverging, 9)), ids);
-    }
-
-    #[test]
-    fn merge_overrides_low_confidence_dflash2_on_long_exact_match() {
-        let (ids, mut conf) = dflash();
-        conf[2] = 0.2; // DFlash2 is unsure exactly where the suffix disagrees
-        let mut diverging: Vec<i32> = vec![10, 11, 99];
-        diverging.extend(100..108);
-        let s = suffix(diverging.clone(), STRONG_OVERRIDE_ORDER);
-        assert_eq!(
-            merge_suffix_and_dflash2_drafts(&ids, &conf, &s, 12),
-            diverging
-        );
-        // A short match never overrides.
-        let s = suffix(diverging, STRONG_OVERRIDE_ORDER - 1);
-        assert_eq!(merge_suffix_and_dflash2_drafts(&ids, &conf, &s, 12), ids);
-    }
-
     #[test]
     fn propose_after_matches_fed_token_without_off_by_one() {
-        // SlotDraftState::sync holds `history[..len-1]` while `cur_tok` is the fed token.
-        // History is [1, 2, 3, 4, 5, 99, 100, 101, 1, 2, 3, 4, 5] with cur_tok = 5.
         let mut d = SuffixDrafter::new();
         d.ingest_tokens(&[1, 2, 3, 4, 5, 99, 100, 101, 1, 2, 3, 4]);
         let p = d.propose_after(&[5], 4);
         assert_eq!(p.match_order, 5);
         assert_eq!(p.tokens, vec![99, 100, 101, 1]);
 
-        // Extending past `[cur_tok, draft0]` continues from `100`.
         let p2 = d.propose_after(&[5, 99], 3);
         assert_eq!(p2.match_order, 6);
         assert_eq!(p2.tokens, vec![100, 101, 1]);
@@ -368,7 +242,6 @@ mod tests {
 
     #[test]
     fn thirty_two_slots_propose_eleven_in_under_five_ms() {
-        // 4,096-token tool-call prompts with per-slot varying arguments.
         let mut state: u32 = 0x9e37_79b9;
         let slots: Vec<SuffixDrafter> = (0..32)
             .map(|_| {

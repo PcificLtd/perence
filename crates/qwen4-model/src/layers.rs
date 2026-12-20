@@ -1,10 +1,3 @@
-//! Exact Qwen4-35B-A3B layer building blocks parameterized by `Qwen4Config`:
-//! - `HyperConnectionLayer` (4-stream residual mixing with low-rank dynamic weights + RMSNorm)
-//! - `PleEngramLayer` (SSD-backed `EngramTable` n-gram lookup + fused PLE gate + causal short 1D conv)
-//! - `LinearAttentionLayer` (Gated DeltaNet over BF16 recurrent state in `SsmStatePool` + causal conv)
-//! - `FullAttentionLayer` (Partial RoPE + paged BF16/FP8 KV scatter + QSA sparse attention + layer-ready callback)
-//! - `SparseMoeBlock` (routed top-k experts + shared expert via NVFP4 `fused_swiglu_nvfp4_gemv`)
-
 use half::bf16;
 use qwen4_cache::kv_pool::KvPageId;
 use qwen4_core::{KvCacheDType, LayerKind, NVFP4_GROUP_SIZE, Qwen4Config};
@@ -19,7 +12,6 @@ use qwen4_weights::{EngramTable, NgramHasher, fp8_e4m3_to_f32};
 
 use crate::{ModelError, Result};
 
-/// Deterministic SplitMix64 PRNG for reproducible synthetic weight initialization.
 #[derive(Debug, Clone)]
 pub(crate) struct DeterministicRng {
     state: u64,
@@ -40,7 +32,6 @@ impl DeterministicRng {
         z ^ (z >> 31)
     }
 
-    /// Uniform in `[-scale, +scale]`.
     pub(crate) fn next_f32_signed(&mut self, scale: f32) -> f32 {
         let bits = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
         (bits * 2.0 - 1.0) * scale
@@ -66,7 +57,6 @@ impl DeterministicRng {
     }
 }
 
-/// Computes `y = W * x` for row-major `W: [rows, cols]` and `x: [cols]`.
 #[inline]
 pub(crate) fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     debug_assert_eq!(w.len(), rows * cols);
@@ -82,7 +72,6 @@ pub(crate) fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [
     }
 }
 
-/// Computes `Y = X * W^T` for `X: [num_tokens, cols]` and `W: [rows, cols]` -> `Y: [num_tokens, rows]`.
 pub(crate) fn matmul_batch(
     w: &[f32],
     rows: usize,
@@ -103,7 +92,6 @@ pub(crate) fn matmul_batch(
     out
 }
 
-/// Dequantized NVFP4 block-16 GEMV matching `qwen4_kernels::fused_swiglu_nvfp4_gemv` numerics.
 pub(crate) fn nvfp4_gemv(x: &[f32], mat: &Nvfp4WeightView<'_>, out: &mut [f32]) -> Result<()> {
     if x.len() != mat.cols || out.len() != mat.rows {
         return Err(ModelError::ShapeMismatch(format!(
@@ -170,8 +158,6 @@ pub(crate) fn rms_norm_vec(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32])
     }
 }
 
-/// Output of `HyperConnectionLayer::gather_and_norm`, carrying both the RMSNorm'd sublayer input
-/// and the per-token dynamic scatter/residual coefficients needed to distribute the sublayer output.
 #[derive(Debug, Clone)]
 pub struct HcGatherOutput {
     pub normed_input: Vec<f32>,
@@ -179,9 +165,6 @@ pub struct HcGatherOutput {
     pub h_res: Vec<f32>,
 }
 
-/// 4-stream Hyper-Connections layer (`hc_count = 4`, `hc_lowrank = 256`) calling
-/// `qwen4_kernels::fused_rmsnorm_hc_mix` to gather streams and distributing sublayer updates back
-/// across all `hc_count` residual streams.
 #[derive(Debug, Clone)]
 pub struct HyperConnectionLayer {
     pub hc_count: usize,
@@ -209,7 +192,6 @@ impl HyperConnectionLayer {
             *w += 0.02 * (i as f32);
         }
         let base_out = vec![1.0 / (hc as f32); hc];
-        // Initialize base_res diagonally dominant so residual streams remain well-conditioned across 40 layers
         let mut base_res = vec![0.0f32; hc * hc];
         for r in 0..hc {
             for c in 0..hc {
@@ -233,8 +215,6 @@ impl HyperConnectionLayer {
         }
     }
 
-    /// Gathers `hc_count` residual streams per token using low-rank dynamic weights and runs
-    /// `qwen4_kernels::fused_rmsnorm_hc_mix`.
     pub fn gather_and_norm(&self, streams: &[f32], num_tokens: usize) -> Result<HcGatherOutput> {
         let hc = self.hc_count;
         let h = self.hidden_size;
@@ -266,7 +246,6 @@ impl HyperConnectionLayer {
                 }
             }
 
-            // Low-rank dynamic coefficient projection: z = tanh(down_proj * mean_stream)
             matvec(&self.down_proj, lr, h, &mean_stream, &mut lowrank);
             for z in &mut lowrank {
                 *z = z.tanh();
@@ -295,7 +274,6 @@ impl HyperConnectionLayer {
             }
 
             matvec(&self.up_res, hc * hc, lr, &lowrank, &mut raw_res);
-            // Row-wise softmax normalization on H_res guarantees convex residual mixing stability
             let res_dst = &mut h_res[t * hc * hc..(t + 1) * hc * hc];
             for r in 0..hc {
                 let mut row_max = f32::NEG_INFINITY;
@@ -335,8 +313,6 @@ impl HyperConnectionLayer {
         })
     }
 
-    /// Distributes `sublayer_out` back across the `hc_count` residual streams using the dynamic
-    /// `h_res` stream mixing matrix and `beta_out` scatter weights.
     pub fn distribute_update(
         &self,
         streams: &mut [f32],
@@ -381,9 +357,6 @@ impl HyperConnectionLayer {
     }
 }
 
-/// PLE / Engram n-gram lookup layer (active at `ple_layer_ids = [2]`):
-/// performs multi-head n-gram lookup against `qwen4_weights::EngramTable`, applies
-/// `qwen4_kernels::fused_ple_gate_value`, and runs causal short 1D depthwise convolution.
 #[derive(Debug, Clone)]
 pub struct PleEngramLayer {
     pub layer_idx: usize,
@@ -444,9 +417,6 @@ impl PleEngramLayer {
         self.hidden_size * self.conv_kernel_size
     }
 
-    /// Runs PLE n-gram lookup, fused PLE gating (`fused_ple_gate_value`), and causal short 1D conv.
-    /// `history_prefix` holds token IDs already processed prior to `new_tokens` so n-gram windows
-    /// match identically between full prefill and incremental decode.
     pub fn forward(
         &self,
         hidden: &[f32],
@@ -502,7 +472,6 @@ impl PleEngramLayer {
         let prefix_len = history_prefix.len();
 
         for (t, &_tok) in new_tokens.iter().enumerate() {
-            // Reconstruct exact left-padded n-gram window ending at global position `prefix_len + t`
             window.fill(0);
             let global_pos = prefix_len + t;
             let avail = (global_pos + 1).min(self.ngram_size);
@@ -569,7 +538,6 @@ impl PleEngramLayer {
             &mut gated,
         )?;
 
-        // Causal short 1D depthwise convolution over gated outputs, updating persistent `conv_state`.
         let mut conv_out = vec![0.0f32; num_tokens * h];
         for t in 0..num_tokens {
             let g_t = &gated[t * h..(t + 1) * h];
@@ -594,8 +562,6 @@ impl PleEngramLayer {
     }
 }
 
-/// Linear-attention (Gated DeltaNet) layer (30 of 40 layers in Qwen4-35B-A3B).
-/// Updates persistent BF16 recurrent state + BF16 causal conv window stored in `SsmStatePool`.
 #[derive(Debug, Clone)]
 pub struct LinearAttentionLayer {
     pub layer_idx: usize,
@@ -658,8 +624,6 @@ impl LinearAttentionLayer {
         self.qkv_dim() * self.conv_kernel_dim
     }
 
-    /// Executes chunked prefill or multi-token DFlash2 verify step against this layer's
-    /// persistent BF16 `ssm_state` and `conv_state` slices.
     pub fn forward(
         &self,
         x: &[f32],
@@ -699,14 +663,12 @@ impl LinearAttentionLayer {
         let mut decay = matmul_batch(&self.decay_proj, self.num_v_heads, h, x, num_tokens);
         let mut beta = matmul_batch(&self.beta_proj, self.num_v_heads, h, x, num_tokens);
         for d in &mut decay {
-            // Stable positive decay in (0.5, 0.95)
             *d = 0.5 + 0.45 * sigmoid(*d);
         }
         for b in &mut beta {
             *b = sigmoid(*b);
         }
 
-        // Depthwise causal short 1D conv updating BF16 conv_state token-by-token
         let mut q = vec![0.0f32; num_tokens * k_len];
         let mut k = vec![0.0f32; num_tokens * k_len];
         let mut v = vec![0.0f32; num_tokens * v_len];
@@ -736,7 +698,6 @@ impl LinearAttentionLayer {
             k_dst.copy_from_slice(&conv_token[k_len..2 * k_len]);
             v_dst.copy_from_slice(&conv_token[2 * k_len..]);
 
-            // L2-normalize Q and K per key head for Gated DeltaNet numerical stability
             for kh in 0..self.num_k_heads {
                 l2_normalize_in_place(&mut q_dst[kh * self.key_dim..(kh + 1) * self.key_dim], 1e-6);
                 l2_normalize_in_place(&mut k_dst[kh * self.key_dim..(kh + 1) * self.key_dim], 1e-6);
@@ -763,7 +724,6 @@ impl LinearAttentionLayer {
         };
         fused_linear_attn_step_bf16_state(&params, &mut io)?;
 
-        // Per-head RMSNorm on linear attention output before output projection
         let mut normed_out = vec![0.0f32; num_tokens * v_len];
         for t in 0..num_tokens {
             for vh in 0..self.num_v_heads {
@@ -793,9 +753,6 @@ fn l2_normalize_in_place(vec: &mut [f32], eps: f32) {
     }
 }
 
-/// Full-attention QSA layer (10 of 40 layers `[3, 7, 11, 15, 19, 23, 27, 31, 35, 39]`).
-/// Runs Partial RoPE + paged BF16/FP8 KV scatter, fires the layer-wise completion callback for
-/// immediate 1P1D RDMA pipelining, and executes FP8-indexed QSA sparse FlashAttention.
 #[derive(Debug, Clone)]
 pub struct FullAttentionLayer {
     pub layer_idx: usize,
@@ -819,7 +776,6 @@ pub struct FullAttentionLayer {
     pub indexer_k_proj: Vec<f32>,
 }
 
-/// Runtime context passed into `FullAttentionLayer::forward`.
 pub struct FullAttnContext<'a> {
     pub positions: &'a [u32],
     pub page_table: &'a [usize],
@@ -865,8 +821,6 @@ impl FullAttentionLayer {
         }
     }
 
-    /// Executes Partial RoPE + paged BF16/FP8 KV scatter, invokes `on_kv_layer_ready`,
-    /// and computes QSA sparse FlashAttention + output projection.
     pub fn forward<F>(
         &self,
         x: &[f32],
@@ -932,8 +886,6 @@ impl FullAttentionLayer {
         };
         fused_partial_rope_kv_scatter(&rope_params, &mut rope_io)?;
 
-        // When configured for FP8 E4M3 KV cache, apply exact FP8 quantization to the scattered slots
-        // so attention reads the exact FP8-quantized KV values that will be transferred over RDMA.
         if kv_dtype == KvCacheDType::FP8E4M3 {
             for &slot in &slot_mapping {
                 let base = slot * kv_dim;
@@ -946,8 +898,6 @@ impl FullAttentionLayer {
             }
         }
 
-        // Fire layer-wise completion callback immediately after KV scatter so 1P1D prefill
-        // can post asynchronous RDMA writes for this full-attention layer without stalling!
         on_kv_layer_ready(self.layer_idx, kv_pages);
 
         let idx_q_dim = self.indexer_n_heads * self.indexer_head_dim;
@@ -958,52 +908,95 @@ impl FullAttentionLayer {
         }
 
         let mut attn_out = vec![0.0f32; num_tokens * q_dim];
+        let max_seq_len = positions
+            .iter()
+            .map(|&pos| (pos as usize) + 1)
+            .max()
+            .unwrap_or(0);
+        let ratio = self.indexer_compress_ratio;
+        let idx_d = self.indexer_head_dim;
+        let max_blocks = max_seq_len.div_ceil(ratio);
+
         let mut k_pos_f32 = vec![0.0f32; kv_dim];
-        let mut k_idx_pos = vec![0.0f32; self.indexer_head_dim];
+        let mut k_idx_all = vec![0.0f32; max_seq_len * idx_d];
+        for p in 0..max_seq_len {
+            let phys_page = page_table[p / page_size];
+            let slot = phys_page * page_size + (p % page_size);
+            let src = &k_cache[slot * kv_dim..(slot + 1) * kv_dim];
+            for (dst, &val) in k_pos_f32.iter_mut().zip(src.iter()) {
+                *dst = val.to_f32();
+            }
+            matvec(
+                &self.indexer_k_proj,
+                idx_d,
+                kv_dim,
+                &k_pos_f32,
+                &mut k_idx_all[p * idx_d..(p + 1) * idx_d],
+            );
+        }
+
+        let mut indexer_k_fp8 = vec![0u8; max_blocks * idx_d];
+        let mut indexer_k_scales = vec![1.0f32; max_blocks];
+        let mut block_acc = vec![0.0f32; idx_d];
+        let mut cached_full_blocks = 0usize;
+
+        let quantize_block = |b: usize,
+                              start: usize,
+                              end: usize,
+                              k_idx_all: &[f32],
+                              block_acc: &mut [f32],
+                              indexer_k_fp8: &mut [u8],
+                              indexer_k_scales: &mut [f32]| {
+            let count = (end - start) as f32;
+            block_acc.fill(0.0);
+            for p in start..end {
+                let k_idx_pos = &k_idx_all[p * idx_d..(p + 1) * idx_d];
+                for d in 0..idx_d {
+                    block_acc[d] += k_idx_pos[d] / count;
+                }
+            }
+            let max_abs = block_acc.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let scale = if max_abs > 0.0 { max_abs / 240.0 } else { 1.0 };
+            indexer_k_scales[b] = scale;
+            let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+            let dst = &mut indexer_k_fp8[b * idx_d..(b + 1) * idx_d];
+            for d in 0..idx_d {
+                dst[d] = encode_fp8_e4m3(block_acc[d] * inv);
+            }
+        };
 
         for (t, &pos_u32) in positions.iter().enumerate() {
             let seq_len = (pos_u32 as usize) + 1;
-            let num_blocks = seq_len.div_ceil(self.indexer_compress_ratio);
-            let mut indexer_k_fp8 = vec![0u8; num_blocks * self.indexer_head_dim];
-            let mut indexer_k_scales = vec![1.0f32; num_blocks];
-            let mut block_acc = vec![0.0f32; self.indexer_head_dim];
+            let full_blocks = seq_len / ratio;
+            let rem = seq_len % ratio;
+            let num_blocks = full_blocks + usize::from(rem > 0);
 
-            // Build causal compressed FP8 indexer blocks directly from paged `k_cache[0..seq_len]`
-            // so prefill, incremental decode, and Spark-2 RDMA handoff see bit-identical indexer keys.
-            for b in 0..num_blocks {
-                let start = b * self.indexer_compress_ratio;
-                let end = (start + self.indexer_compress_ratio).min(seq_len);
-                let count = (end - start) as f32;
-                block_acc.fill(0.0);
-
-                for p in start..end {
-                    let phys_page = page_table[p / page_size];
-                    let slot = phys_page * page_size + (p % page_size);
-                    let src = &k_cache[slot * kv_dim..(slot + 1) * kv_dim];
-                    for (dst, &val) in k_pos_f32.iter_mut().zip(src.iter()) {
-                        *dst = val.to_f32();
-                    }
-                    matvec(
-                        &self.indexer_k_proj,
-                        self.indexer_head_dim,
-                        kv_dim,
-                        &k_pos_f32,
-                        &mut k_idx_pos,
+            if full_blocks > cached_full_blocks {
+                for b in cached_full_blocks..full_blocks {
+                    let start = b * ratio;
+                    quantize_block(
+                        b,
+                        start,
+                        start + ratio,
+                        &k_idx_all,
+                        &mut block_acc,
+                        &mut indexer_k_fp8,
+                        &mut indexer_k_scales,
                     );
-                    for d in 0..self.indexer_head_dim {
-                        block_acc[d] += k_idx_pos[d] / count;
-                    }
                 }
-
-                let max_abs = block_acc.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-                let scale = if max_abs > 0.0 { max_abs / 240.0 } else { 1.0 };
-                indexer_k_scales[b] = scale;
-                let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-                let dst = &mut indexer_k_fp8
-                    [b * self.indexer_head_dim..(b + 1) * self.indexer_head_dim];
-                for d in 0..self.indexer_head_dim {
-                    dst[d] = encode_fp8_e4m3(block_acc[d] * inv);
-                }
+                cached_full_blocks = full_blocks;
+            }
+            if rem > 0 {
+                let start = full_blocks * ratio;
+                quantize_block(
+                    full_blocks,
+                    start,
+                    seq_len,
+                    &k_idx_all,
+                    &mut block_acc,
+                    &mut indexer_k_fp8,
+                    &mut indexer_k_scales,
+                );
             }
 
             let qsa_params = QsaSparseAttnParams {
@@ -1022,8 +1015,8 @@ impl FullAttentionLayer {
                 q: &q[t * q_dim..(t + 1) * q_dim],
                 indexer_q: &idx_q_all[t * idx_q_dim..(t + 1) * idx_q_dim],
                 indexer_weights: &idx_w_all[t * self.indexer_n_heads..(t + 1) * self.indexer_n_heads],
-                indexer_k_fp8: &indexer_k_fp8,
-                indexer_k_scales: &indexer_k_scales,
+                indexer_k_fp8: &indexer_k_fp8[..num_blocks * idx_d],
+                indexer_k_scales: &indexer_k_scales[..num_blocks],
                 k_cache,
                 v_cache,
                 page_table,
@@ -1036,7 +1029,6 @@ impl FullAttentionLayer {
     }
 }
 
-/// One NVFP4-quantized SwiGLU expert (`gate_proj`, `up_proj`, `down_proj`).
 #[derive(Debug, Clone)]
 pub struct Nvfp4Expert {
     pub gate_proj: Nvfp4Matrix,
@@ -1058,8 +1050,6 @@ impl Nvfp4Expert {
     }
 }
 
-/// Sparse MoE block (256 routed experts top-8 + shared expert in Qwen4-35B-A3B)
-/// using NVFP4 `qwen4_kernels::fused_swiglu_nvfp4_gemv` + router softmax.
 #[derive(Debug, Clone)]
 pub struct SparseMoeBlock {
     pub hidden_size: usize,
@@ -1121,7 +1111,6 @@ impl SparseMoeBlock {
             let x_t = &x[t * h..(t + 1) * h];
             let out_t = &mut out[t * h..(t + 1) * h];
 
-            // Router logits -> softmax -> top-k selection -> renormalize
             matvec(
                 &self.router_weight,
                 self.num_experts,
@@ -1164,7 +1153,6 @@ impl SparseMoeBlock {
                 }
             }
 
-            // Shared expert with sigmoid scalar gate
             fused_swiglu_nvfp4_gemv(
                 x_t,
                 &self.shared_expert.gate_proj.as_view(),
@@ -1192,15 +1180,12 @@ impl SparseMoeBlock {
     }
 }
 
-/// Hybrid attention sublayer variant inside a `DecoderLayer`.
 #[derive(Debug, Clone)]
 pub enum AttentionSublayer {
     Linear(LinearAttentionLayer),
     Full(FullAttentionLayer),
 }
 
-/// Complete Qwen4 decoder layer combining Hyper-Connections, Linear or Full QSA attention,
-/// optional PLE/Engram n-gram injection (`ple_layer_ids = [2]`), and NVFP4 Sparse MoE.
 #[derive(Debug, Clone)]
 pub struct DecoderLayer {
     pub layer_idx: usize,

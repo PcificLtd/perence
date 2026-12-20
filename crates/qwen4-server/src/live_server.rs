@@ -1,6 +1,11 @@
-//! Production async Tokio HTTP/1.1 OpenAI-compatible serving runtime for `Qwen4-35B-A3B-NVFP4`
-//! powered by [`crate::gpu_engine::LiveQwen4Engine`], extensible via
-//! [`crate::extension::RequestExtension`].
+#[cfg(any(test, feature = "cuda"))]
+fn idle_prewarm_grace_us(sm_count: usize, step: usize) -> u64 {
+    if sm_count == qwen4_core::RTX5090_SM_COUNT && step >= crate::gpu_engine::CRITICAL_PREWARM_TASKS {
+        8_000
+    } else {
+        0
+    }
+}
 
 #[cfg(feature = "cuda")]
 pub async fn run() -> anyhow::Result<()> {
@@ -64,18 +69,11 @@ mod protocol {
                                     Access-Control-Allow-Headers: Content-Type, Authorization, x-perence-tool, x-perence-release, x-perence-run-id, x-perence-tenant-id, x-perence-priority, x-perence-zdr, x-perence-cache-ttl-sec, x-perence-cache-write, x-perence-final-turn, x-perence-cache-key, x-perence-cache-turn, x-perence-thinking-budget\r\n\
                                     Access-Control-Expose-Headers: x-perence-ttft-ms, x-perence-decode-tps, x-perence-state-restore-ms, x-perence-prefix-reused, x-perence-cached-tokens, x-perence-vision-cache-hits\r\n";
 
-    /// Upper bound of concurrently decoding request slots (`--max-concurrent-slots`).
     pub const MAX_CONCURRENT_SLOTS: usize = qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
 
-    /// Turn-completion records buffered for the background telemetry logger. When the logger
-    /// falls 1024 turns behind, new records are dropped rather than stalling the GPU worker.
     pub const TELEMETRY_CHANNEL_CAPACITY: usize = 1024;
-    /// Ingress GPU worker queue capacity: large enough that burst arrivals (including >64
-    /// background jobs) never head-of-line block interactive HTTP requests before `PriorityLanes`.
     pub const GPU_JOB_CHANNEL_CAPACITY: usize = 2048;
 
-    /// Builds HTTP/1.1 streaming SSE response headers with `X-Accel-Buffering: no` so reverse
-    /// proxies (nginx / Cloud Load Balancer) flush the first token immediately.
     pub fn format_sse_response_headers_keep_alive(keep_alive: bool) -> String {
         let conn = if keep_alive {
             "Connection: keep-alive\r\nKeep-Alive: timeout=60\r\n"
@@ -93,8 +91,6 @@ mod protocol {
         )
     }
 
-    /// Encodes one HTTP/1.1 chunked-transfer frame (`{hex}\r\n{data}\r\n`) into a single
-    /// contiguous buffer so each SSE token is dispatched in one `write_all` syscall.
     pub fn encode_http_chunk(data: &[u8]) -> Vec<u8> {
         if data.is_empty() {
             return Vec::new();
@@ -116,7 +112,6 @@ mod protocol {
     }
 
     impl BakeStateSpec {
-        /// Parses `<TOOL:RELEASE:PROMPT_FILE:OUT_PATH>`.
         pub fn parse(raw: &str) -> Result<Self, String> {
             let mut parts = raw.splitn(4, ':');
             let tool_id = parts
@@ -170,14 +165,6 @@ mod protocol {
         }
     }
 
-    /// Encodes a `--bake-state` prompt file into the exact Qwen4 chat prefix tokens produced by
-    /// `/v1/chat/completions` for `[system, user, ...]`.
-    ///
-    /// If `raw` already begins with `<|im_start|>`, it is treated as pre-formatted Qwen4 chat
-    /// markup and tokenized directly with special tokens enabled. Otherwise, the trimmed system
-    /// prompt is encoded through [`Qwen4ChatEncoder::encode_segments`] with
-    /// `add_generation_prompt: false` and `reasoning_effort`, guaranteeing an exact
-    /// token-for-token prefix match against live requests (text-only and multimodal).
     pub fn encode_bake_state_prompt_tokens(
         tokenizer: &Qwen4Tokenizer,
         raw: &str,
@@ -216,8 +203,6 @@ mod protocol {
         pub enable_ssd_engram: bool,
         pub enable_vision: bool,
         pub max_seq_len: usize,
-        /// `true` until `MAX_SEQ_LEN` / `--max-seq-len` pins `max_seq_len`; the engine then picks
-        /// the context window from total VRAM (128K on >= 48 GiB, else 64K).
         pub max_seq_len_auto: bool,
         pub max_image_pixels: u64,
         pub kv_cache_dtype: Option<KvCacheDType>,
@@ -232,10 +217,7 @@ mod protocol {
         pub bake_reasoning_effort: ReasoningEffort,
         pub bake_states: Vec<BakeStateSpec>,
         pub max_concurrent_slots: usize,
-        /// Slot cap set by `QWEN4_MAX_CONCURRENT_SLOTS` / `--max-concurrent-slots`; `None` lets
-        /// the engine size the pool from total VRAM (16 below 48 GiB, else 64).
         pub max_concurrent_slots_override: Option<usize>,
-        /// Power and thermal scheduling mode (`--power-mode full|auto|eco`, env `QWEN4_POWER_MODE`).
         pub power_mode: crate::adaptive_ecu::PowerMode,
     }
 
@@ -367,7 +349,6 @@ mod protocol {
         let mut mtp_steps_set = false;
         let mut nvfp4_lm_head_set = false;
 
-        // Apply environment-variable fallbacks first so explicit CLI flags always win.
         if let Some(v) = env("PORT").filter(|s| !s.trim().is_empty()) {
             port = v
                 .trim()
@@ -639,17 +620,11 @@ mod protocol {
         Ok(Some(cfg))
     }
 
-    /// Returns `true` when `(method, raw_path)` matches `GET /debug/profile` (ignoring query string).
     pub fn is_debug_profile_route(method: &str, raw_path: &str) -> bool {
         let path = raw_path.split('?').next().unwrap_or(raw_path);
         method == "GET" && path == "/debug/profile"
     }
 
-    /// How a `GET /debug/profile` read is served.
-    ///
-    /// `Counters` is the `?counters=1` query live pollers (such as `scripts/watchdog_verify.py`)
-    /// use: the same counter and capability fields, but none of the GPU microbenchmarks and no
-    /// request-state reset, which otherwise stall live traffic for tens of seconds.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DebugProfileQuery {
         Full,
@@ -657,7 +632,6 @@ mod protocol {
     }
 
     impl DebugProfileQuery {
-        /// Parses the `/debug/profile` query string; every value but `counters=1` keeps `Full`.
         pub fn from_raw_path(raw_path: &str) -> Self {
             let query = raw_path.split_once('?').map_or("", |(_, query)| query);
             if query.split('&').any(|param| param == "counters=1") {
@@ -667,19 +641,15 @@ mod protocol {
             }
         }
 
-        /// Returns `true` for the counter read, which touches only host-side bookkeeping and can
-        /// run between decode ticks of a live batch.
         pub fn runs_inline_between_ticks(self) -> bool {
             matches!(self, Self::Counters)
         }
 
-        /// Returns `true` when the read resets request state, so active batches must drain first.
         pub fn needs_batch_drain(self) -> bool {
             matches!(self, Self::Full)
         }
     }
 
-    /// Formats the `HTTP/1.1 200 OK` JSON response for `GET /debug/profile`.
     pub fn format_debug_profile_response(payload: &Value) -> String {
         let body = serde_json::to_string_pretty(payload).expect("serialize debug profile payload");
         format!(
@@ -693,8 +663,6 @@ mod protocol {
         )
     }
 
-    /// Classification of non-`Generate` GPU worker control jobs for scheduling tests and runtime
-    /// admission logic.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum WsControlKind {
         Prewarm,
@@ -705,20 +673,10 @@ mod protocol {
         DebugProfile,
     }
 
-    /// Returns `true` for control jobs safe to execute inline between concurrent decode ticks
-    /// without draining active slots. `PrefillPrefix` and `Hibernate` MUST be inline so typing
-    /// drafts and scale-to-zero flushes never starve behind continuous `Generate` traffic.
     pub fn is_ws_inline_control_kind(kind: WsControlKind) -> bool {
         !matches!(kind, WsControlKind::DebugProfile)
     }
 
-    /// Two-stage serverless readiness gate (`Booting -> PrefillReady -> DecodeReady -> Closed`).
-    ///
-    /// - `/ping` flips from `204 No Content` to `200 OK` at `PrefillReady` so serverless load
-    ///   balancers route incoming WebSocket connections ~200-300 ms earlier while decode CUDA
-    ///   graphs finish capturing in idle gaps between keystrokes.
-    /// - Direct WebSocket clients arriving before `PrefillReady` call [`Self::wait_prefill_ready`]
-    ///   while buffering `system` / `image` / `draft` frames instead of receiving HTTP `503`.
     pub struct ReadinessGate<T: Clone> {
         tx: tokio::sync::watch::Sender<ReadinessState<T>>,
         decode_ready: std::sync::atomic::AtomicBool,
@@ -776,7 +734,6 @@ mod protocol {
             self.tx.send_replace(ReadinessState::Closed);
         }
 
-        /// Awaits until the engine reaches `PrefillReady` (`Some(value)`) or shuts down (`None`).
         pub async fn wait_prefill_ready(&self) -> Option<T> {
             let mut rx = self.tx.subscribe();
             loop {
@@ -795,9 +752,6 @@ mod protocol {
         }
     }
 
-    /// Formats the Cloud Load Balancer Serverless `GET /ping` HTTP response:
-    /// - `204 No Content` while the GPU model is still loading
-    /// - `200 OK` with `{"status":"healthy"}` once the engine is ready to serve requests
     pub fn format_ping_response(ready: bool) -> String {
         if !ready {
             format!(
@@ -820,7 +774,6 @@ mod protocol {
         }
     }
 
-    /// Formats Perence timing and state-reuse HTTP telemetry headers for `perence_bench`.
     pub fn format_perence_telemetry_headers(
         ttft_ms: f64,
         decode_tps: f64,
@@ -835,9 +788,6 @@ mod protocol {
         )
     }
 
-    /// Formats Perence HTTP telemetry headers including V9 `X-Perence-Decode-Stats` microsecond
-    /// component breakdown (`rounds`, `emitted`, `avg_emit`, `verify_ms`, `mtp_ms`, `restore_ms`,
-    /// `host_ms`, `json_drafts`, `ngram_drafts`, `skips`).
     pub fn format_perence_telemetry_headers_with_decode_stats(
         ttft_ms: f64,
         decode_tps: f64,
@@ -858,8 +808,6 @@ mod protocol {
         out
     }
 
-    /// Formats `x-perence-cached-tokens` (prompt tokens served from the radix prefix or an L2
-    /// session checkpoint) and `x-perence-vision-cache-hits` for non-streaming responses.
     pub fn format_perence_cache_headers(cached_tokens: usize, vision_cache_hits: usize) -> String {
         format!(
             "x-perence-cached-tokens: {cached_tokens}\r\n\
@@ -867,10 +815,6 @@ mod protocol {
         )
     }
 
-    /// The parts of a chat request body that [`RequestContract::parse`] reads. Message
-    /// content keeps only `role`, part `type` / `text` and `cache_control`, so multi-MB base64
-    /// `image_url` payloads are skipped by the deserializer instead of being copied into a
-    /// `serde_json::Value` tree.
     #[derive(Debug, Default, Deserialize)]
     struct ContractBodyView {
         #[serde(default)]
@@ -1018,10 +962,6 @@ mod protocol {
         }
     }
 
-    /// Parses the [`RequestEnvelope`] of a `/v1/chat/completions` request from its HTTP
-    /// headers and raw JSON body. The privacy policy is always present; the contract is `None`
-    /// when no PERENCE tool resolves. A body that is not valid JSON is read as headers only (the
-    /// chat request parser reports that error).
     pub fn parse_request_envelope_with_ext<'a, I>(
         headers: I,
         body: &[u8],
@@ -1044,48 +984,23 @@ mod protocol {
         parse_request_envelope_with_ext(headers, body, &crate::extension::DefaultRequestExtension)
     }
 
-    /// What the server lets one request do with caches, and the contract the engine sees.
-    ///
-    /// The engine only knows ZDR and TTL through [`RequestContract`] and treats a missing
-    /// contract as "retain under the default TTL", so whenever the privacy policy restricts the
-    /// cache a contract is synthesised even when no PERENCE tool resolved.
     #[derive(Debug, Clone)]
     pub struct EngineAdmission {
         pub contract: Option<RequestContract>,
-        /// The request may be served from cached prefixes and vision embeddings.
         pub cache_read: bool,
-        /// The request may leave prefixes and vision embeddings behind.
         pub cache_write: bool,
-        /// Scheduled in the interactive lane ahead of background work.
         pub interactive: bool,
-        /// `x-perence-priority` the request named, kept for the slot scheduler independently of
-        /// whether a contract is synthesised.
         pub priority: Option<RequestPriority>,
-        /// `x-perence-cache-key`, kept only when the request may read caches: L2 checkpoints of
-        /// the run are then sealed under it in the blind cache instead of stored in plaintext.
         pub cache_key: Option<BlindCacheKey>,
-        /// `x-perence-cache-turn`.
         pub cache_turn: Option<u64>,
-        /// `x-perence-final-turn: true`: the blind run is closed once this request finishes.
         pub final_turn: bool,
-        /// Optional `x-perence-tenant-id` header preserved for generic non-contract requests so
-        /// automatic static-prefix caching stays isolated per tenant.
         pub generic_tenant: Option<String>,
-        /// `x-perence-run-id` preserved for generic non-contract requests, so what they cache is
-        /// claimed by their run and `DELETE /v1/cache/run/{id}` releases it.
         pub generic_run: Option<String>,
-        /// Deletion generation stamped at admission for every live run (both contracted and
-        /// contract-less generic runs), so mid-request deletes fence every store uniformly.
         pub run_generation: qwen4_cache::RunGeneration,
-        /// The privacy policy's cache lifetime, so a request without a contract keeps the TTL
-        /// it asked for instead of the global maximum.
         privacy_ttl_secs: u64,
     }
 
     impl EngineAdmission {
-        /// `run_deleted(tenant, run_id)` reports runs deleted through
-        /// `DELETE /v1/cache/run/{run_id}`; those are served as ZDR so nothing cached for the run
-        /// is read again. `headers` supply the tenant of a synthesised contract.
         #[cfg(test)]
         pub fn new<'a, I>(
             envelope: RequestEnvelope,
@@ -1109,10 +1024,6 @@ mod protocol {
             )
         }
 
-        /// `admit_run(tenant, run_id)` asks the [`qwen4_cache::RunDeletionFence`] about the run:
-        /// a run deleted through `DELETE /v1/cache/run/{run_id}` is served as ZDR so nothing
-        /// cached for it is read again, and a live run's ticket rides on the contract so nothing
-        /// this request caches is committed after a later deletion.
         pub fn new_with_ext<'a, I>(
             envelope: RequestEnvelope,
             headers: I,
@@ -1123,9 +1034,6 @@ mod protocol {
             I: IntoIterator<Item = (&'a str, &'a str)>,
         {
             let RequestEnvelope { privacy, contract } = envelope;
-            // Canonical priority resolved once at ingress so `PriorityLanes`, synthesized
-            // contracts, and `concurrent_job_priority` never disagree: an explicit contract or
-            // `x-perence-priority` header wins; absent both, default to `Interactive`.
             let canonical_priority = contract
                 .as_ref()
                 .map(|c| c.priority)
@@ -1156,9 +1064,6 @@ mod protocol {
             let run_admission = match (eff_tenant, eff_run) {
                 (Some(t), Some(r)) => admit_run(t, r),
                 _ => {
-                    // Stamp a live generation >= fence.floor so generic L2 checkpoints are never
-                    // permanently rejected (`SkippedDeletedRun`) after an unrelated run deletion
-                    // tombstone expires and advances `RunDeletionFence::floor`.
                     let generation = match admit_run("__generic__", "__generic_turns__") {
                         RunAdmission::Live(g) => g,
                         RunAdmission::Deleted => qwen4_cache::RunGeneration::default(),
@@ -1203,7 +1108,6 @@ mod protocol {
                     release: "1".to_string(),
                     run_id: hdr_run,
                     tenant_id: hdr_tenant,
-                    // Preserve the canonical priority resolved at ingress.
                     priority: canonical_priority,
                     zdr: false,
                     cache_ttl_secs: 0,
@@ -1252,8 +1156,6 @@ mod protocol {
                 .or(self.generic_run.as_deref())
         }
 
-        /// How long anything this request caches lives (`None` when it may not cache): the
-        /// contract's TTL, or the privacy policy's for a request without one.
         pub fn cache_ttl(&self) -> Option<std::time::Duration> {
             let secs = self
                 .contract
@@ -1276,9 +1178,6 @@ mod protocol {
         Some(cur)
     }
 
-    /// Renders a minimal 1-line JSON shape skeleton from a JSON Schema node so models immediately
-    /// see nested object and array shapes, `$ref`/`$defs`, multi-value enums, and nullable unions
-    /// without mistaking nested objects for plain strings. Pure generic JSON Schema recursion.
     fn json_schema_skeleton(root: &Value, schema: &Value, depth: usize) -> Value {
         if depth >= 8 {
             return Value::String("...".to_string());
@@ -1380,8 +1279,6 @@ mod protocol {
         }
     }
 
-    /// Extracts and compiles a hard-enforcement [`crate::json_grammar::SchemaNode`] from an
-    /// OpenAI `response_format` object (`json_schema` or `json_object`).
     pub fn extract_response_format_schema(
         response_format: Option<&Value>,
     ) -> Option<std::sync::Arc<crate::json_grammar::SchemaNode>> {
@@ -1414,12 +1311,6 @@ mod protocol {
         }
     }
 
-    /// Appends a compact JSON-schema directive carrying `response_format.json_schema.schema` to
-    /// the last `user` message when a request asks for strict JSON-schema output (e.g. Summary
-    /// Pack `structured_summary`). Qwen4's chat template downweights a trailing `system` turn
-    /// after `user`, so the directive rides on the user turn instead; every earlier message stays
-    /// byte-identical, keeping L1 `.q4state` and L2 prefixes intact. A `user` message is pushed
-    /// only when none exists.
     pub fn append_json_schema_instruction(
         messages: &mut Vec<crate::qwen4_chat::ChatMessage>,
         response_format: Option<&Value>,
@@ -1483,7 +1374,6 @@ mod protocol {
         }
     }
 
-    /// `x-perence-thinking-budget`: a hard thinking-token cap, `0` meaning unbounded.
     pub fn parse_thinking_budget_header_with_ext<'a, I>(
         headers: I,
         ext: &dyn crate::extension::RequestExtension,
@@ -1515,9 +1405,6 @@ mod protocol {
         parse_thinking_budget_header_with_ext(headers, &crate::extension::DefaultRequestExtension)
     }
 
-    /// The thinking budget a request runs under: the body's `thinking_budget`, else the
-    /// `x-perence-thinking-budget` header, else `effort`'s default. An explicit cap of `0` is
-    /// unbounded; with thinking off there is no budget.
     pub fn resolve_thinking_budget(
         effort: ReasoningEffort,
         body_budget: Option<usize>,
@@ -1532,11 +1419,6 @@ mod protocol {
         }
     }
 
-    /// Clamps an effort-default thinking budget for strict JSON Schema requests under small
-    /// `max_tokens` caps (when no explicit `thinking_budget` body/header override was passed),
-    /// reserving at least `62.5%` of `max_tokens` for the JSON payload so the model closes
-    /// `</think>` in time to produce a complete, schema-valid JSON document instead of truncating
-    /// with `finish_reason="length"`.
     pub fn clamp_default_thinking_budget_for_json_schema(
         budget: Option<ThinkingBudget>,
         max_tokens: usize,
@@ -1557,10 +1439,6 @@ mod protocol {
         ThinkingBudget::from_hard_cap(max_think_hard)
     }
 
-    /// Clamps an effort-default thinking budget for structured outputs (strict JSON Schema OR tool
-    /// calling) under small `max_tokens` caps when no explicit `thinking_budget` override was
-    /// passed, reserving at least `62.5%` of `max_tokens` so `</think>` closes in time for the
-    /// complete JSON payload or `<tool_call>` block.
     pub fn clamp_default_thinking_budget_for_structured_output(
         budget: Option<ThinkingBudget>,
         max_tokens: usize,
@@ -1576,12 +1454,6 @@ mod protocol {
         )
     }
 
-    /// Headroom-aware default thinking budget clamping for both structured and prose requests:
-    /// - Explicit user `thinking_budget` overrides are never modified.
-    /// - Structured outputs (`json_schema` / `tools`) reserve `62.5%` of `max_tokens`.
-    /// - Prose requests with `max_tokens <= 1024` (and `>= 128`) reserve at least `45%` of
-    ///   `max_tokens` for the final answer so default reasoning budgets never truncate answers
-    ///   with `finish_reason="length"` (e.g. `H1 Warm/Cold 8K`).
     pub fn clamp_default_thinking_budget_for_request(
         budget: Option<ThinkingBudget>,
         max_tokens: usize,
@@ -1612,17 +1484,11 @@ mod protocol {
         ThinkingBudget::from_hard_cap(max_think_hard)
     }
 
-    /// Returns `true` when `req_path` (with optional query string) targets a WebSocket upgrade
-    /// endpoint (`/v1/ws`, `/v1/ws/prefill`, `/v1/ws/session`, or OpenAI `/v1/realtime`).
     pub fn is_ws_upgrade_path(req_path: &str) -> bool {
         let path = req_path.split('?').next().unwrap_or(req_path);
-        matches!(
-            path,
-            "/v1/ws/prefill" | "/v1/ws" | "/v1/ws/session" | "/v1/realtime"
-        )
+        matches!(path, "/v1/ws/prefill" | "/v1/ws" | "/v1/ws/session")
     }
 
-    /// A cached image's `(grid_t, grid_h, grid_w)` patch grid.
     pub type VisionGrid = (usize, usize, usize);
 
     struct VisionIndexEntry {
@@ -1631,14 +1497,8 @@ mod protocol {
         expires_at: std::time::Instant,
     }
 
-    /// Hard entry cap on [`VisionHashIndex`] so long-running servers cannot grow unboundedly.
     pub const MAX_VISION_HASH_INDEX_ENTRIES: usize = 16_384;
 
-    /// Which raw-image SHA-256s each tenant scope has in the engine's L3 vision cache, with
-    /// their patch grids, so the HTTP task answers the vision-cache probe itself instead of
-    /// queueing a job behind a running GPU batch. Filled after a successful prewarm or a
-    /// photo-bearing turn that may cache; a miss here is always safe (raw bytes are decoded and
-    /// the engine still finds its own L3 entry, hash-only refs get `409`).
     pub struct VisionHashIndex {
         unscoped: std::collections::HashMap<[u8; 32], VisionIndexEntry>,
         scoped: std::collections::HashMap<String, std::collections::HashMap<[u8; 32], VisionIndexEntry>>,
@@ -1758,7 +1618,6 @@ mod protocol {
             (entry.expires_at > now).then_some(entry.grid)
         }
 
-        /// Drops expired entries; returns how many.
         pub fn prune_expired(&mut self, now: std::time::Instant) -> usize {
             let mut dropped = 0usize;
             let before_unscoped = self.unscoped.len();
@@ -1773,7 +1632,6 @@ mod protocol {
             dropped
         }
 
-        /// Drops the entry of `sha256` in `tenant`'s scope (one whose embedding is gone).
         fn remove(&mut self, tenant: Option<&str>, sha256: &[u8; 32]) {
             match tenant {
                 Some(t) => {
@@ -1790,7 +1648,6 @@ mod protocol {
             }
         }
 
-        /// Drops every entry `run_id` of `tenant` cached; returns how many.
         pub fn remove_run(&mut self, tenant: &str, run_id: &str) -> usize {
             let Some(bucket) = self.scoped.get_mut(tenant) else {
                 return 0;
@@ -1805,9 +1662,6 @@ mod protocol {
         }
     }
 
-    /// Cached grid per image (`None` = decode it), or the `perence-sha256:` references the client
-    /// must resend as bytes. Without `cache_read` the index is never consulted, so every hash
-    /// reference is sent back.
     pub fn probe_vision_index(
         index: &VisionHashIndex,
         tenant: Option<&str>,
@@ -1832,11 +1686,6 @@ mod protocol {
         }
     }
 
-    /// A durable hold on each indexed image's host embedding, so the request may send that image
-    /// as a zero-pixel placeholder: `Some(embedding)` for an index hit whose embedding the host
-    /// store still holds in `tenant`'s scope, `None` for an image to decode from its bytes (an
-    /// index miss, or a stale hit whose embedding was evicted; its index entry is dropped). A
-    /// `perence-sha256:` reference without a live embedding is returned in `Err` for a `409`.
     pub fn claim_vision_embeddings(
         index: &mut VisionHashIndex,
         store: &mut qwen4_cache::ttl_session_cache::VisionCacheStore,
@@ -1871,13 +1720,8 @@ mod protocol {
         }
     }
 
-    /// An image embedding the host store holds, claimed for the duration of one request.
     pub type VisionClaim = std::sync::Arc<qwen4_cache::ttl_session_cache::VisionEmbedding>;
 
-    /// Builds per-image [`PreprocessedImage`]s: an image with a durable embedding claim (see
-    /// [`claim_vision_embeddings`]), whether sent as bytes or as a `perence-sha256:` reference,
-    /// becomes a zero-pixel placeholder sized from the claimed embedding; every other image runs
-    /// the full CPU decode + resize, in parallel.
     pub fn prepare_images(
         inputs: &[VisionImageInput],
         claims: &[Option<VisionClaim>],
@@ -1917,8 +1761,6 @@ mod protocol {
             .collect()
     }
 
-    /// Spliced prompt tokens, 3D mRoPE positions, decoded images, and hash refs produced for a
-    /// WebSocket `commit` frame that carries attached images.
     pub struct WsCommitVisionSpliced {
         pub prompt_tokens: Vec<i32>,
         pub pos_t: Vec<i32>,
@@ -1929,8 +1771,6 @@ mod protocol {
         pub fresh_grids: Vec<([u8; 32], VisionGrid)>,
     }
 
-    /// Resolves WebSocket attached image URLs / `perence-sha256:` references to raw bytes + SHA-256
-    /// without decoding pixels yet.
     pub fn resolve_image_urls_for_ws<'a>(
         urls: impl Iterator<Item = &'a str>,
         policy: &crate::qwen4_vision::VisionUrlPolicy,
@@ -1946,9 +1786,6 @@ mod protocol {
             .collect()
     }
 
-    /// Decodes uncached attached WebSocket images, expands `<|image_pad|>` markers inside
-    /// `prompt_tokens` to match each image's `(T, H, W)` grid, checks `max_seq_len`, and computes
-    /// 3D mRoPE `(pos_t, pos_h, pos_w)` coordinates.
     pub fn splice_ws_commit_images(
         prompt_tokens: Vec<i32>,
         inputs: &[VisionImageInput],
@@ -2004,12 +1841,6 @@ mod protocol {
         })
     }
 
-    /// The cache side of `DELETE /v1/cache/run/{run_id}`: advances the run's deletion fence (every
-    /// later request of it is ZDR, and nothing admitted earlier commits again), drops its
-    /// vision-index entries and host image claims, queues its device image claims and automatic
-    /// prefix pins for the GPU worker, shreds its blind erase secrets and evicts its plaintext L2
-    /// checkpoints (on a background thread when the store is busy). Returns the deletion and how
-    /// many vision-index entries went.
     pub fn delete_run_caches_now(
         fence: &qwen4_cache::RunDeletionFence,
         vision_index: &std::sync::RwLock<VisionHashIndex>,
@@ -2032,11 +1863,6 @@ mod protocol {
         (deletion, dropped)
     }
 
-    /// Records images a turn or prewarm just cached, with this request's TTL, so an entry never
-    /// outlives the engine's own copy (L3 lookups do not extend an entry's lifetime). Nothing is
-    /// recorded for a run deleted after the request was admitted; the check runs under the
-    /// index lock, so a deletion either sees the entries to drop or this sees the deletion.
-    /// Returns how many entries were recorded.
     pub fn record_fresh_vision_grids(
         vision_index: &std::sync::RwLock<VisionHashIndex>,
         fence: &qwen4_cache::RunDeletionFence,
@@ -2044,8 +1870,6 @@ mod protocol {
         fresh: &[([u8; 32], VisionGrid)],
         now: std::time::Instant,
     ) -> usize {
-        // Blind-key, final-turn, and non-writable requests must never record image hashes into
-        // the plaintext VisionHashIndex.
         if admission.cache_key.is_some() || admission.final_turn || !admission.cache_write {
             return 0;
         }
@@ -2070,8 +1894,6 @@ mod protocol {
         fresh.len()
     }
 
-    /// `None` unless `raw_path` is `/v1/cache/run/{run_id}`; otherwise the percent-decoded run
-    /// id, or why it is invalid (empty, a raw `/`, bad `%XX`, or not UTF-8).
     pub fn parse_cache_run_path(raw_path: &str) -> Option<Result<String, &'static str>> {
         let path = raw_path.split('?').next().unwrap_or(raw_path);
         let encoded = path.strip_prefix("/v1/cache/run/")?;
@@ -2103,8 +1925,6 @@ mod protocol {
         Some(String::from_utf8(decoded).map_err(|_| "run id is not valid UTF-8"))
     }
 
-    /// Requests waiting for the GPU worker in two FIFO lanes: interactive work (a person is
-    /// waiting) always leaves before background work.
     pub struct PriorityLanes<T> {
         interactive: std::collections::VecDeque<T>,
         background: std::collections::VecDeque<T>,
@@ -2120,6 +1940,10 @@ mod protocol {
     }
 
     impl<T> PriorityLanes<T> {
+        pub fn pending_count(&self) -> usize {
+            self.interactive.len() + self.background.len()
+        }
+
         pub fn push(&mut self, item: T, interactive: bool) {
             if interactive {
                 self.interactive.push_back(item);
@@ -2128,8 +1952,6 @@ mod protocol {
             }
         }
 
-        /// Removes the first item `admit` accepts, interactive lane first. Items `cancelled`
-        /// reports (their client already left) are dropped without ever being returned.
         pub fn pop_next(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
@@ -2144,9 +1966,6 @@ mod protocol {
             None
         }
 
-        /// The next item for the worker to run once no batch is active: the first control item
-        /// (`is_control`) from either lane, else [`Self::pop_next`] order. Control jobs are short
-        /// and a client is blocked on each, so they never wait behind queued generations.
         pub fn pop_control_first(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
@@ -2156,9 +1975,6 @@ mod protocol {
                 .or_else(|| self.pop_next(&cancelled, |_| true))
         }
 
-        /// Pops the first waiting control item matching `is_control` (interactive lane first),
-        /// leaving queued `Generate` items untouched so inline-safe control work (`/v1/prewarm`,
-        /// trace dumps) runs between decode ticks without draining active slots.
         pub fn pop_control_only(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
@@ -2167,10 +1983,6 @@ mod protocol {
             self.pop_next(cancelled, is_control)
         }
 
-        /// The next non-control item to admit into a running batch, or `None` only while a
-        /// drain-required control item (`is_drain_control`, such as `DebugProfile`) waits.
-        /// Inline-safe control jobs (`Prewarm`, `RecentTraces`, `EcuTelemetry`) run between decode
-        /// ticks via [`Self::pop_control_only`] and never halt `Generate` admissions.
         pub fn pop_batch_admission(
             &mut self,
             cancelled: impl Fn(&T) -> bool,
@@ -2189,9 +2001,6 @@ mod protocol {
         }
     }
 
-    /// `perence-sha256:` image references the L3 vision cache does not hold. `cached[i]` is the
-    /// cache probe result for `inputs[i]`; uncached raw-byte images are not missing because the
-    /// server decodes them.
     pub fn missing_hash_refs(inputs: &[VisionImageInput], cached: &[bool]) -> Vec<[u8; 32]> {
         inputs
             .iter()
@@ -2203,7 +2012,6 @@ mod protocol {
             .collect()
     }
 
-    /// `409 Conflict` telling the client which hash-only images to resend as bytes.
     pub fn format_vision_cache_miss_response(missing: &[[u8; 32]]) -> String {
         let body = serde_json::json!({
             "error": "vision_cache_miss",
@@ -2216,8 +2024,6 @@ mod protocol {
         )
     }
 
-    /// Status line and headers of a JSON response. Responses can carry prompt text, so no
-    /// browser or proxy may keep them (`Cache-Control: no-store`).
     pub fn format_json_response_head(
         status: u16,
         reason: &str,
@@ -2250,9 +2056,6 @@ mod protocol {
         )
     }
 
-    /// `202 Accepted` answering `DELETE /v1/cache/run/{run_id}` when the run is already
-    /// fenced off and unreadable but its plaintext checkpoints are still being evicted in the
-    /// background behind a running save.
     pub fn format_accepted_response() -> String {
         format!(
             "HTTP/1.1 202 Accepted\r\n\
@@ -2263,7 +2066,6 @@ mod protocol {
         )
     }
 
-    /// `204 No Content` answering `DELETE /v1/cache/run/{run_id}`.
     pub fn format_no_content_response() -> String {
         format!(
             "HTTP/1.1 204 No Content\r\n\
@@ -2274,8 +2076,6 @@ mod protocol {
         )
     }
 
-    /// OpenAI-shaped error JSON; `code` is the machine-readable reason (for example
-    /// `invalid_privacy_contract`).
     pub fn error_body(message: &str, code: Option<&str>) -> String {
         let mut error = serde_json::json!({
             "message": message,
@@ -2287,8 +2087,6 @@ mod protocol {
         serde_json::json!({ "error": error }).to_string()
     }
 
-    /// Builds a zero-pixel [`PreprocessedImage`] directly from a cached L3 `(t, h, w)` grid so
-    /// `perence-sha256:` hash-only references can be served without re-uploading bytes.
     pub fn cached_image_placeholder_from_grid(
         sha256: &[u8; 32],
         grid_thw: (usize, usize, usize),
@@ -2311,7 +2109,6 @@ mod protocol {
         }
     }
 
-    /// `POST /v1/prewarm` body.
     #[derive(Debug, Clone, Default, Deserialize)]
     pub struct PrewarmRequest {
         #[serde(default)]
@@ -2324,13 +2121,10 @@ mod protocol {
         pub zdr: bool,
         #[serde(default)]
         pub cache_ttl_secs: Option<u64>,
-        /// OpenAI-style image URLs (`data:`, file path, `https://`, `perence-sha256:`).
         #[serde(default)]
         pub images: Vec<String>,
-        /// Render `messages` + `tools` into the L1 tool-prompt prefix and bake it live.
         #[serde(default)]
         pub bake_l1: bool,
-        /// Leading turns (normally the system prompt) shared by the tool's chat requests.
         #[serde(default)]
         pub messages: Vec<ChatMessage>,
         #[serde(default)]
@@ -2339,9 +2133,6 @@ mod protocol {
         pub reasoning_effort: Option<String>,
     }
 
-    /// Renders the `bake_l1` prefix of a `POST /v1/prewarm` body into the exact token IDs a
-    /// live `/v1/chat/completions` request with the same leading turns, tools and reasoning
-    /// effort starts with. `None` when the body does not ask for an L1 bake.
     pub fn prepare_prewarm_bake_tokens(
         req: &PrewarmRequest,
         tok: &Qwen4Tokenizer,
@@ -2370,9 +2161,6 @@ mod protocol {
             self.envelope_with_ext(headers, &crate::extension::DefaultRequestExtension)
         }
 
-        /// Privacy policy and contract from the body fields, with real HTTP headers taking
-        /// priority, parsed with `ext` exactly as chat and `DELETE` parse them, so deployment
-        /// header aliases mean the same thing on every route.
         pub fn envelope_with_ext<'a, I>(
             &self,
             headers: I,
@@ -2394,7 +2182,6 @@ mod protocol {
                     merged.push((name, v));
                 }
             }
-            // The envelope parser lets the last duplicate header win.
             for (name, val) in headers {
                 merged.push((name, val));
             }
@@ -2402,7 +2189,6 @@ mod protocol {
         }
     }
 
-    /// Why `POST /v1/prewarm` was refused.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PrewarmRejection {
         pub status: u16,
@@ -2411,8 +2197,6 @@ mod protocol {
         pub message: &'static str,
     }
 
-    /// `QWEN4_ALLOW_LIVE_L1_BAKE`: `Some(true)` / `Some(false)` when set to a boolean, `None` when
-    /// unset or unreadable (then only PERENCE production tools may bake).
     pub fn parse_allow_live_l1_bake(raw: Option<&str>) -> Option<bool> {
         match raw?.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" => Some(true),
@@ -2421,11 +2205,6 @@ mod protocol {
         }
     }
 
-    /// A prewarm exists to fill caches, so a request that may not touch them at all (ZDR, a
-    /// rejected cache key, or a zero TTL) is refused. `x-perence-cache-write: false` or a final
-    /// turn still warms the tool state; [`EngineAdmission`] then keeps any image from being
-    /// stored. `bake_l1` writes a tool-prompt prefix into the shared L1 bank (and its disk files), so it
-    /// is allowed only for PERENCE production tools unless `allow_live_bake` says otherwise.
     pub fn check_prewarm_privacy_with_ext(
         req: &PrewarmRequest,
         envelope: &RequestEnvelope,
@@ -2474,8 +2253,6 @@ mod protocol {
         )
     }
 
-    /// JSON body of `POST /v1/prewarm`. `server_vision_hits` counts images the HTTP layer
-    /// already found cached (and therefore never decoded or sent to the GPU worker).
     pub fn prewarm_response_json(
         stats: &PrewarmStats,
         server_vision_hits: usize,
@@ -2490,16 +2267,11 @@ mod protocol {
         })
     }
 
-    /// Time the HTTP layer spent on a request before the GPU worker started it.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct HttpPrepTiming {
-        /// Reading and parsing the HTTP request.
         pub recv_us: u64,
-        /// Chat-template encoding.
         pub prep_template_us: u64,
-        /// Image URL resolution, cache probe and decode.
         pub image_prep_us: u64,
-        /// Waiting in the GPU job queue.
         pub queue_wait_us: u64,
     }
 
@@ -2513,7 +2285,6 @@ mod protocol {
         }
     }
 
-    /// Builds the OpenAI `usage` object (plus Perence extensions) for a finished turn.
     pub fn usage_from_summary(summary: &GenerateSummary, http: HttpPhase) -> UsagePayload {
         UsagePayload {
             prompt_tokens: summary.prompt_tokens,
@@ -2538,7 +2309,6 @@ mod protocol {
         }
     }
 
-    /// One finished turn, handed from the GPU worker to the background telemetry logger.
     #[derive(Debug, Clone)]
     pub struct TurnTelemetryRecord {
         pub request_id: String,
@@ -2547,8 +2317,6 @@ mod protocol {
         pub summary: GenerateSummary,
     }
 
-    /// Queues `record` for the telemetry logger without ever blocking the caller. Returns
-    /// `false` when the channel is full or closed and the record was dropped.
     pub fn export_turn_telemetry(
         tx: &tokio::sync::mpsc::Sender<TurnTelemetryRecord>,
         record: TurnTelemetryRecord,
@@ -2556,7 +2324,6 @@ mod protocol {
         tx.try_send(record).is_ok()
     }
 
-    /// Logs one finished turn; runs on the background telemetry task, never on the GPU worker.
     pub fn log_turn_telemetry(record: &TurnTelemetryRecord) {
         let s = &record.summary;
         tracing::info!(
@@ -2650,8 +2417,6 @@ mod protocol {
         pub max_tokens: Option<usize>,
         #[serde(default)]
         pub max_completion_tokens: Option<usize>,
-        /// Hard cap on thinking tokens; `0` means unbounded. Overrides
-        /// `x-perence-thinking-budget` and the effort's default budget.
         #[serde(default)]
         pub thinking_budget: Option<usize>,
         #[serde(default)]
@@ -2687,8 +2452,6 @@ mod protocol {
     }
 
     impl OpenAiChatRequest {
-        /// Builds the lightweight contract metadata JSON value directly from the already-parsed
-        /// request without re-parsing multi-MB base64 multimodal bodies a second time.
         pub fn to_contract_value(&self) -> Value {
             let mut root = serde_json::Map::new();
             for (key, val) in [
@@ -2713,8 +2476,11 @@ mod protocol {
                 .iter()
                 .map(|m| {
                     let mut msg = serde_json::Map::new();
+                    let is_system = m.role == "system";
                     msg.insert("role".to_string(), Value::String(m.role.clone()));
-                    if let Some(ref content) = m.content {
+                    if is_system
+                        && let Some(ref content) = m.content
+                    {
                         match content {
                             crate::qwen4_chat::MessageContent::Text(t) => {
                                 msg.insert("content".to_string(), Value::String(t.clone()));
@@ -2874,8 +2640,6 @@ mod protocol {
                 .unwrap_or(4096)
         }
 
-        /// Parses `tool_choice`: `"none"`, `"auto"`, `"required"` or
-        /// `{"type": "function", "function": {"name": ...}}`. Omitted means `auto`.
         pub fn tool_choice(&self) -> Result<ToolChoice, String> {
             let Some(choice) = self.tool_choice.as_ref() else {
                 return Ok(ToolChoice::Auto);
@@ -2902,9 +2666,6 @@ mod protocol {
             Ok(ToolChoice::Function(name.to_string()))
         }
 
-        /// The functions this request offers the model, after `tool_choice`: none for `"none"`,
-        /// only the named one for a named choice. A choice that cannot be honored (a named
-        /// function missing from `tools`, or a required call with no tools) is an error.
         pub fn active_tools(&self) -> Result<Vec<ToolDefinition>, String> {
             let tools = self.tools.as_deref().unwrap_or_default();
             match self.tool_choice()? {
@@ -2926,8 +2687,6 @@ mod protocol {
             }
         }
 
-        /// Extracts a lossless recursive [`JsonSchemaLookahead`] planner when `response_format`
-        /// carries a JSON object schema (`{"type": "json_schema", "json_schema": {"schema": {...}}}`).
         pub fn json_schema_lookahead_with_ext(
             &self,
             ext: &dyn crate::extension::RequestExtension,
@@ -2940,9 +2699,6 @@ mod protocol {
             self.json_schema_lookahead_with_ext(&crate::extension::DefaultRequestExtension)
         }
 
-        /// Resolves [`RequestToolHint`] in strict priority order (HTTP headers > `metadata` /
-        /// `extra_body` / `user` > system prompt) directly from the deserialized request without
-        /// cloning multi-MB multimodal `messages` into an intermediate `serde_json::Value` DOM.
         pub fn resolve_tool_hint_with_ext<'a, I>(
             &self,
             headers: I,
@@ -3122,8 +2878,6 @@ mod protocol {
         pub usage: Option<UsagePayload>,
     }
 
-    /// Streaming UTF-8-safe stop-sequence matcher that buffers only the minimal trailing suffix
-    /// capable of completing a configured stop string, passing everything else through immediately.
     pub struct StopSequenceFilter {
         stops: Vec<String>,
         buf: String,
@@ -3144,7 +2898,6 @@ mod protocol {
             self.matched
         }
 
-        /// Feeds decoded text and returns `(safe_prefix_to_emit, stop_triggered)`.
         pub fn push(&mut self, text: &str) -> (String, bool) {
             if self.matched {
                 return (String::new(), true);
@@ -3190,7 +2943,6 @@ mod protocol {
             (emitted, false)
         }
 
-        /// Flushes any buffered trailing text when generation ends without hitting a stop string.
         pub fn finish(&mut self) -> String {
             if self.matched {
                 self.buf.clear();
@@ -3200,9 +2952,6 @@ mod protocol {
         }
     }
 
-    /// Turns the raw token IDs the GPU worker streams into OpenAI deltas: UTF-8 reassembly,
-    /// stop-sequence truncation and `<think>` / XML `<tool_call>` parsing. It runs on the HTTP
-    /// task so the GPU worker's per-token callback does no string work between verify rounds.
     pub struct TokenStreamConsumer<T: Borrow<Qwen4Tokenizer>> {
         utf8: StreamingUtf8Decoder<T>,
         stop_filter: StopSequenceFilter,
@@ -3225,8 +2974,6 @@ mod protocol {
             }
         }
 
-        /// Consumes one generated token. Returns the parsed delta and whether a stop sequence
-        /// has been hit; once it has, later tokens produce nothing.
         pub fn push_token(&mut self, tok_id: i32) -> (StreamParseOutput, bool) {
             let text = self.utf8.push_token(tok_id);
             if text.is_empty() {
@@ -3236,11 +2983,6 @@ mod protocol {
             (self.parse(&safe_text), hit_stop)
         }
 
-        /// Flushes the UTF-8, stop-filter and parser tails once the GPU reports the turn done,
-        /// and picks the OpenAI `finish_reason`: `tool_calls`, then `stop`, then the engine's.
-        /// A tool call cut off mid-markup keeps the truncation's reason (`stop` for a stop
-        /// sequence, `length` for the token limit) so the client neither runs a partial batch
-        /// nor skips a retry; a call the model itself left open is a tool-call error.
         pub fn finish(
             &mut self,
             engine_finish_reason: &'static str,
@@ -3347,13 +3089,11 @@ mod server_impl {
     };
 
     const MAX_HEADER_BYTES: usize = 64 * 1024;
-    const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB for base64 screenshots
-    /// How often expired L2 checkpoints, blind runs, L3 vision embeddings, session pattern
-    /// rings, vision-index entries and run tombstones are swept.
+    const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
     const CACHE_EVICTION_INTERVAL: Duration = Duration::from_secs(60);
 
-    /// What the GPU worker sends the HTTP task. Only raw token IDs cross the channel; all
-    /// text work happens in the HTTP task's [`TokenStreamConsumer`].
+    const STREAM_TOKEN_CAPACITY: usize = 2048;
+
     enum StreamEvent {
         Token(i32),
         Done {
@@ -3367,20 +3107,12 @@ mod server_impl {
         input: GenerateInput,
         ext: GenerateRequestExt,
         enqueued_at: Instant,
-        event_tx: mpsc::UnboundedSender<StreamEvent>,
-        /// Raised by the HTTP task on a stop sequence or client disconnect; the GPU worker
-        /// polls it per token and ends the turn, and drops the job unstarted if it is raised
-        /// while the job still waits in the queue.
+        event_tx: mpsc::Sender<StreamEvent>,
         stop_flag: Arc<AtomicBool>,
-        /// Queued in the interactive lane, ahead of background work.
         interactive: bool,
-        /// Thinking-token budget from [`resolve_thinking_budget`]; `None` is unbounded or
-        /// thinking off.
         resolved_thinking_budget: Option<ThinkingBudget>,
     }
 
-    /// Raises the job's stop flag when the HTTP handler exits on any path (finished, write
-    /// error from a closed client socket, or early return), so the GPU worker stops decoding.
     struct StopOnDrop(Arc<AtomicBool>);
 
     impl Drop for StopOnDrop {
@@ -3399,13 +3131,9 @@ mod server_impl {
             contract: Option<Box<RequestContract>>,
             vision_policy: crate::gpu_engine::VisionCachePolicy,
             images: Vec<([u8; 32], PreprocessedImage)>,
-            /// Exact L1 tool-prompt prefix from `bake_l1`, rendered off the GPU worker.
             bake_l1_tokens: Option<Vec<i32>>,
             reply_tx: oneshot::Sender<Result<PrewarmStats>>,
         },
-        /// Incremental prefix-only prefill driven by `/v1/ws/prefill` / `/v1/ws/session` (`system`
-        /// and live `draft` frames). Runs inline between concurrent decode ticks so typing drafts
-        /// never starve behind active `Generate` batches.
         PrefillPrefix {
             session_id: Option<String>,
             tokens: Vec<i32>,
@@ -3419,15 +3147,12 @@ mod server_impl {
             cache_snapshot: bool,
             reply_tx: oneshot::Sender<Result<PrefixPrefillStats>>,
         },
-        /// Flushes unexpired shared static prefix snapshots to `--state-dir` before scale-to-zero.
         Hibernate {
             reply_tx: oneshot::Sender<HibernateStats>,
         },
         RecentTraces {
             reply_tx: oneshot::Sender<serde_json::Value>,
         },
-        /// Inline purge of GPU-side caches (device vision claims, auto-prefix pins, DFlash2 ring
-        /// snapshots) so DELETE and TTL expiry clear VRAM even when the server is idle.
         PurgeDeviceCaches,
     }
 
@@ -3439,7 +3164,6 @@ mod server_impl {
         ssd_engram_enabled: bool,
         max_seq_len: usize,
         max_image_pixels: u64,
-        /// Slots of the allocated continuous-batching pool (`1` without one).
         max_concurrent_slots: usize,
         session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
         run_scoped: RunScopedCacheHandles,
@@ -3463,26 +3187,15 @@ mod server_impl {
         job_tx: mpsc::Sender<GpuJob>,
         telemetry_tx: mpsc::Sender<TurnTelemetryRecord>,
         next_req_id: AtomicU64,
-        /// Answers vision-cache probes on the HTTP task, never through the GPU job queue.
         vision_index: std::sync::RwLock<VisionHashIndex>,
-        /// Run deletions: tombstones checked at admission, and generations every run-keyed
-        /// commit (checkpoint save, blind seal, vision-index entry) is checked against.
         run_fence: Arc<qwen4_cache::RunDeletionFence>,
-        /// The engine's plaintext L2 / L3 caches, session pattern store and blind L2 cache,
-        /// reached directly so run deletion, expiry and cache stats never queue behind a GPU
-        /// batch.
         session_caches: Arc<std::sync::Mutex<EngineSessionCaches>>,
-        /// The host image store (claimed by image probes) and the GPU-side run deletion queue.
         run_scoped: RunScopedCacheHandles,
         session_patterns: Arc<std::sync::Mutex<qwen4_cache::SessionPatternStore>>,
         blind_cache: SharedBlindCache,
-        /// Lock-free ECU telemetry handle for `GET /debug/ecu` (never touches `job_tx`).
         ecu_telemetry: crate::adaptive_ecu::EcuTelemetryReader,
-        /// `QWEN4_ALLOW_LIVE_L1_BAKE`, read once at startup.
         allow_live_l1_bake: Option<bool>,
         extension: Arc<dyn crate::extension::RequestExtension>,
-        /// Sticky flag set by `sweep_expired_caches` and `DELETE /v1/cache/run/{id}` so a full
-        /// `job_tx` channel never drops a pending GPU device-cache purge.
         pending_device_purge: Arc<AtomicBool>,
     }
 
@@ -3549,8 +3262,6 @@ mod server_impl {
         data: Vec<ModelEntry<'a>>,
     }
 
-    /// Deterministic insertion-ordered HTTP header list (lowercase keys) so repeated or aliased
-    /// header resolution never depends on `HashMap` hash-seed iteration order.
     #[derive(Debug, Default, Clone)]
     struct OrderedHeaders {
         entries: Vec<(String, String)>,
@@ -3677,14 +3388,10 @@ mod server_impl {
             power_mode: cli.power_mode,
         };
 
-        // Offline tool-state bake mode: bake every `--bake-state` spec and exit cleanly with code 0.
         if !cli.bake_states.is_empty() {
             return run_bake_states(engine_cfg, &cli.bake_states, cli.bake_reasoning_effort);
         }
 
-        // Bind TCP listener IMMEDIATELY so Cloud Load Balancer `GET /ping` receives `204 No Content`
-        // while the GPU engine loads in the background, flipping to `200 OK {"status":"healthy"}`
-        // as soon as the model is ready.
         let listener = TcpListener::bind(bind_addr)
             .await
             .with_context(|| format!("bind TCP listener on {bind_addr}"))?;
@@ -3699,7 +3406,6 @@ mod server_impl {
         let (job_tx, job_rx) = mpsc::channel::<GpuJob>(GPU_JOB_CHANNEL_CAPACITY);
         let (ready_tx, mut ready_rx) = oneshot::channel::<Result<WorkerReady>>();
 
-        // Turn-completion logging runs here; HTTP handlers only `try_send` finished turns.
         let (telemetry_tx, mut telemetry_rx) =
             mpsc::channel::<TurnTelemetryRecord>(TELEMETRY_CHANNEL_CAPACITY);
         tokio::spawn(async move {
@@ -3810,7 +3516,6 @@ mod server_impl {
             }
         }
 
-        // Graceful hibernation flush on shutdown so warm shared static prefixes survive scale-to-zero.
         if readiness.get_ready().await.is_some() {
             let (hib_tx, hib_rx) = oneshot::channel();
             if job_tx.try_send(GpuJob::Hibernate { reply_tx: hib_tx }).is_ok() {
@@ -3826,11 +3531,7 @@ mod server_impl {
         Ok(())
     }
 
-    /// Every [`CACHE_EVICTION_INTERVAL`], runs [`sweep_expired_caches`] on a blocking thread.
-    /// The sweep reaches the caches directly, never through the GPU job queue, so expiry keeps
-    /// its deadline under continuous load.
     fn spawn_cache_expiry(state: Arc<AppState>) {
-        // A sleeping timer must not keep the GPU job sender alive after readiness closes.
         let state = Arc::downgrade(&state);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(CACHE_EVICTION_INTERVAL);
@@ -3853,11 +3554,6 @@ mod server_impl {
         });
     }
 
-    /// Drops everything past its deadline: plaintext L2 checkpoints (RAM, SSD files, and
-    /// retries of earlier failed unlinks), L3 vision embeddings, session pattern rings, blind
-    /// runs and objects, vision-index entries and expired run tombstones. Takes only the cache
-    /// locks (the session store's may wait behind a running save), never the GPU worker.
-    /// Returns how many cache entries were dropped.
     fn sweep_expired_caches(state: &AppState) -> usize {
         let now = Instant::now();
         state
@@ -3964,10 +3660,6 @@ mod server_impl {
             }
         };
 
-        // Two-stage readiness: warm the tool-state VRAM bank and cuBLASLt prefill plans BEFORE
-        // `/ping` reports 200 so Wake-on-Type WebSocket prefills start ~200-300 ms sooner; decode
-        // CUDA graphs (`B = 1` / `B = 4`) capture immediately afterward in idle gaps between
-        // keystrokes and flip `decode_ready`.
         let next_step = engine.prewarm_prefill_ready();
 
         let max_concurrent_slots = if max_concurrent_slots_override == Some(1) {
@@ -4035,25 +3727,15 @@ mod server_impl {
             return;
         }
 
-        // Pillar 3: kick off low-priority SSD Engram page-cache warmup AFTER `/ping -> 200`
-        // and run preemptible idle warmup (tool VRAM preload + CUDA graph captures) between
-        // incoming requests so real inference jobs are never delayed.
         engine.spawn_background_engram_warmup();
 
-        // Pin ONLY the GPU worker thread to a high-frequency P-core AFTER parallel weight loading
-        // and background warmup threads are spawned so they never inherit single-core affinity.
-        // Pinning records the service's CPU set first; checkpoint save threads and AES-GCM chunk
-        // workers started from here on restore it.
         if let Some(p_cpu) = crate::adaptive_ecu::pin_current_thread_to_p_core() {
             info!(cpu = p_cpu, "pinned GPU worker thread to high-frequency P-core");
         }
 
+        let mut resume_warmup = Instant::now();
         let mut warmup_step = next_step;
         let mut warmup_done = false;
-        // Every ready job is drained from the channel into two lanes, so an interactive request
-        // that arrives behind queued background work still starts first. Inline-safe control jobs
-        // (`Prewarm`, `RecentTraces`, `EcuTelemetry`) execute between concurrent decode ticks
-        // without draining active slots; only `DebugProfile` pauses admissions until idle.
         let worker_queue = std::cell::RefCell::new((job_rx, PriorityLanes::<GpuJob>::default()));
         let mut next_job_id: u64 = 1;
         loop {
@@ -4074,6 +3756,10 @@ mod server_impl {
                     break;
                 }
                 if !warmup_done {
+                    if Instant::now() < resume_warmup {
+                        std::thread::sleep(Duration::from_micros(50));
+                        continue;
+                    }
                     if !engine.prewarm_next_step(warmup_step) {
                         warmup_done = true;
                         readiness.set_decode_ready();
@@ -4119,20 +3805,7 @@ mod server_impl {
                         }
                     };
                     drain_initial(&mut initial, &mut next_job_id);
-                    // Micro-coalesce concurrent structured JSON schema arrivals (up to 2 ms) so
-                    // C=8 JSON bursts batch all 8 prompts in one pass instead of a 1+7 split, or
-                    // apply Eco mode's bounded admission coalesce window to amortize fixed weight reads.
-                    if initial.len() == 1 && initial[0].input.json_schema.is_some() {
-                        for _ in 0..8 {
-                            std::thread::sleep(Duration::from_micros(250));
-                            drain_initial(&mut initial, &mut next_job_id);
-                            if initial.len() >= 2 {
-                                std::thread::sleep(Duration::from_micros(1000));
-                                drain_initial(&mut initial, &mut next_job_id);
-                                break;
-                            }
-                        }
-                    } else if initial.len() == 1 {
+                    if initial.len() == 1 && initial[0].input.json_schema.is_none() {
                         let eco_wait = engine.power_policy().eco_coalesce_window();
                         if !eco_wait.is_zero() {
                             std::thread::sleep(eco_wait);
@@ -4174,15 +3847,18 @@ mod server_impl {
                 }
                 other => process_gpu_job(&mut engine, other),
             }
+            if !warmup_done {
+                let grace = super::idle_prewarm_grace_us(engine.hardware_profile().sm_count, warmup_step);
+                resume_warmup = Instant::now() + Duration::from_micros(grace);
+            }
         }
     }
 
-    /// Moves every job already in the channel into its lane. `false` once every sender is gone.
     fn drain_ready_jobs(
         job_rx: &mut mpsc::Receiver<GpuJob>,
         queued: &mut PriorityLanes<GpuJob>,
     ) -> bool {
-        loop {
+        while queued.pending_count() < GPU_JOB_CHANNEL_CAPACITY {
             match job_rx.try_recv() {
                 Ok(job) => {
                     let interactive = gpu_job_is_interactive(&job);
@@ -4192,10 +3868,9 @@ mod server_impl {
                 Err(mpsc::error::TryRecvError::Disconnected) => return false,
             }
         }
+        true
     }
 
-    /// Short control jobs a person waits on go in the interactive lane; background prewarms do
-    /// not.
     fn gpu_job_is_interactive(job: &GpuJob) -> bool {
         match job {
             GpuJob::Generate(job) => job.interactive,
@@ -4209,7 +3884,6 @@ mod server_impl {
         }
     }
 
-    /// A generation whose client already left; it is dropped before any prefill runs.
     fn gpu_job_cancelled(job: &GpuJob) -> bool {
         matches!(job, GpuJob::Generate(job) if job.stop_flag.load(Ordering::Relaxed))
     }
@@ -4218,7 +3892,6 @@ mod server_impl {
         !matches!(job, GpuJob::Generate(_))
     }
 
-    /// Control jobs that do not touch `engine.concurrent` and can run safely between decode ticks.
     fn is_inline_control_job(job: &GpuJob) -> bool {
         let kind = match job {
             GpuJob::Prewarm { .. } => super::protocol::WsControlKind::Prewarm,
@@ -4237,7 +3910,6 @@ mod server_impl {
         super::protocol::is_ws_inline_control_kind(kind)
     }
 
-    /// Control jobs that require `engine.concurrent` to be restored before running.
     fn is_drain_control_job(job: &GpuJob) -> bool {
         match job {
             GpuJob::DebugProfile { query, .. } => query.needs_batch_drain(),
@@ -4274,18 +3946,24 @@ mod server_impl {
         id
     }
 
-    /// The per-token callback both decode paths run on the GPU worker: one relaxed atomic load
-    /// and one channel send of a 4-byte token ID. Returns `false` to end the turn.
     fn forward_token(
         stop_flag: &AtomicBool,
-        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        event_tx: &mpsc::Sender<StreamEvent>,
         tok_id: i32,
     ) -> bool {
-        !stop_flag.load(Ordering::Relaxed) && event_tx.send(StreamEvent::Token(tok_id)).is_ok()
+        if stop_flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        if event_tx.capacity() <= 1 {
+            stop_flag.store(true, Ordering::Relaxed);
+            let _ = event_tx.try_send(StreamEvent::Error("Client output buffer full".into()));
+            return false;
+        }
+        event_tx.try_send(StreamEvent::Token(tok_id)).is_ok()
     }
 
     fn send_generate_result(
-        event_tx: &mpsc::UnboundedSender<StreamEvent>,
+        event_tx: &mpsc::Sender<StreamEvent>,
         res: Result<GenerateSummary>,
         queue_wait_us: u64,
     ) {
@@ -4299,7 +3977,7 @@ mod server_impl {
                 StreamEvent::Error(err.to_string())
             }
         };
-        let _ = event_tx.send(event);
+        let _ = event_tx.try_send(event);
     }
 
     fn into_concurrent_job(job_id: u64, job: GenerateJob) -> ConcurrentJob {
@@ -4348,7 +4026,6 @@ mod server_impl {
                 bake_l1_tokens,
                 reply_tx,
             } => {
-                // Bake first so `prewarm_request` finds the new L1 state already banked.
                 let baked = match &bake_l1_tokens {
                     Some(tokens) => engine.prewarm_bake_l1_prefix(contract.as_deref(), tokens),
                     None => Ok(false),
@@ -4657,10 +4334,6 @@ mod server_impl {
                 }
             }
             ("GET", p) if super::protocol::is_ws_upgrade_path(p) => {
-                // Always upgrade immediately (never HTTP 503 during cold boot): if the GPU is
-                // still waking, `serve_ws_session_stream` announces `session_state: "waking"`,
-                // buffers incoming `system` / `image` / latest-wins `draft` frames, and flushes
-                // them the millisecond `prefill_ready` fires.
                 let upgrade_resp =
                     match crate::ws_prefill::build_ws_upgrade_response(&req.headers.entries) {
                         Ok(resp) => resp,
@@ -4782,22 +4455,12 @@ mod server_impl {
                 write_error_json(&mut stream, 404, "Not Found", "route not found").await?;
             }
         }
-        // Only `/v1/chat/completions` emits `Connection: keep-alive` today; all other endpoints
-        // send `Connection: close`, so close the socket unless keep-alive was explicitly preserved.
         if !keep_alive || path != "/v1/chat/completions" {
             return Ok(());
         }
         }
     }
 
-    /// `DELETE /v1/cache/run/{run_id}` (percent-encoded) for the `x-perence-tenant-id` tenant:
-    /// the run's deletion generation advances first, so no save, seal or vision-index entry
-    /// admitted before it can commit afterwards; its blind erase secrets are zeroized and its
-    /// vision-index entries go at once; its plaintext L2 checkpoints are evicted; and the
-    /// tombstone makes every later request of the run ZDR until anything it cached has expired.
-    /// `204` means every checkpoint file is gone, `202` means eviction continues in the
-    /// background behind a running save, and `500` means a file could not be removed (it stays
-    /// unreadable and queued, and a retried DELETE or the expiry sweep removes it).
     async fn handle_delete_run(
         stream: &mut TcpStream,
         state: &AppState,
@@ -4834,7 +4497,6 @@ mod server_impl {
             &run_id,
             Instant::now(),
         );
-        // Wake an idle GPU worker to release device images, auto-prefix pins, and DFlash2 rings.
         state.pending_device_purge.store(true, Ordering::Release);
         let _ = state.job_tx.try_send(GpuJob::PurgeDeviceCaches);
         match deletion.checkpoints {
@@ -4844,7 +4506,6 @@ mod server_impl {
                 l2_checkpoints = n,
                 "deleted run cache"
             ),
-            // The detached thread evicts once the saver releases the store.
             CheckpointEviction::Deferred(_) => {
                 info!(
                     vision_index_entries = dropped,
@@ -4877,16 +4538,11 @@ mod server_impl {
         stream.flush().await
     }
 
-    /// Outcome of probing the L3 vision cache for a request's images.
     enum VisionProbe {
-        /// `claims[i]` holds the host embedding of image `i`, or `None` when it must be decoded.
         Ready(Vec<Option<VisionClaim>>),
-        /// Hash-only images the cache does not hold; already answered with `409 Conflict`.
         Answered,
     }
 
-    /// Resolves every image URL to raw bytes + SHA-256 (or a `perence-sha256:` reference) without
-    /// decoding pixels.
     fn resolve_image_urls<'a>(
         urls: impl Iterator<Item = &'a str>,
         policy: &VisionUrlPolicy,
@@ -4901,17 +4557,15 @@ mod server_impl {
             .collect()
     }
 
-    /// Probes the HTTP-side [`VisionHashIndex`] (never the GPU worker, which may be busy with a
-    /// whole batch) and claims each indexed image's host embedding (see
-    /// [`claim_vision_embeddings`]); index entries whose embedding is gone are dropped. Answers
-    /// `409 Conflict` when a `perence-sha256:` reference has no live embedding, or is sent by a
-    /// request that may not read caches, so the client resends those bytes.
     async fn probe_vision_cache(
         stream: &mut TcpStream,
         state: &AppState,
         admission: &EngineAdmission,
         inputs: &[VisionImageInput],
     ) -> std::io::Result<VisionProbe> {
+        if inputs.is_empty() {
+            return Ok(VisionProbe::Ready(Vec::new()));
+        }
         let plaintext_vision_read = admission.cache_read && admission.cache_key.is_none();
         let probe = claim_vision_embeddings(
             &mut state.vision_index.write().expect("vision index lock"),
@@ -4933,9 +4587,6 @@ mod server_impl {
         }
     }
 
-    /// Records images a turn or prewarm just cached. Only images the index did not know are
-    /// recorded, with this request's TTL, so an entry never outlives the engine's own copy
-    /// (L3 lookups do not extend an entry's lifetime).
     fn record_vision_index(
         state: &AppState,
         admission: &EngineAdmission,
@@ -4950,21 +4601,15 @@ mod server_impl {
         );
     }
 
-    /// What the HTTP task waits for between writes.
     enum Next {
         Event(StreamEvent),
-        /// The GPU worker dropped the job's channel.
         WorkerGone,
-        /// The client closed its socket; the caller returns, raising the job's stop flag.
         ClientGone,
     }
 
-    /// The next GPU event, watching the socket meanwhile so a client that leaves while its job
-    /// is still queued raises the stop flag and the GPU worker drops the job unstarted.
-    /// `watch_peer` turns off once the client sends unexpected bytes, so `peek` cannot spin.
     async fn next_event(
         stream: &TcpStream,
-        event_rx: &mut mpsc::UnboundedReceiver<StreamEvent>,
+        event_rx: &mut mpsc::Receiver<StreamEvent>,
         watch_peer: &mut bool,
     ) -> Next {
         loop {
@@ -4979,8 +4624,6 @@ mod server_impl {
         }
     }
 
-    /// [`EngineAdmission`] for a request, checking deleted runs against the run fence and
-    /// stamping live runs with the generation their cache commits are checked against.
     fn admit_request(
         state: &AppState,
         envelope: crate::tool_routing::RequestEnvelope,
@@ -5027,10 +4670,6 @@ mod server_impl {
             };
 
         let header_pairs = || req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
-        // Privacy first: ZDR, cache-write and a malformed cache key are known before any tool
-        // resolution or cache probe, and hold even when no PERENCE tool resolves.
-        // Avoid re-parsing multi-MB base64 JSON bodies unless per-message `cache_control` hints
-        // are present in the raw payload.
         let envelope = if body.windows(13).any(|w| w == b"cache_control") {
             parse_request_envelope_with_ext(header_pairs(), body, &*state.extension)
         } else {
@@ -5041,8 +4680,6 @@ mod server_impl {
         let tool_hint = req.resolve_tool_hint_with_ext(header_pairs(), &*state.extension);
         let json_lookahead = req.json_schema_lookahead_with_ext(&*state.extension);
         let json_schema = super::protocol::extract_response_format_schema(req.response_format.as_ref());
-        // A grammar-constrained JSON answer cannot be a tool call, so any `<tool_call>` text in it
-        // is part of the JSON and must reach the client unchanged.
         let response_tools: &[ToolDefinition] =
             if json_schema.is_some() { &[] } else { &active_tools };
         let header_thinking_budget =
@@ -5072,16 +4709,27 @@ mod server_impl {
         let stop_sequences = req.stop.clone().map(|s| s.into_vec()).unwrap_or_default();
         let tools_json = (!active_tools.is_empty())
             .then(|| serde_json::to_string(&active_tools).expect("serialize tool definitions"));
+        let force_no_think_for_tight_json = json_schema.is_some()
+            && max_tokens < 128
+            && req.thinking_budget.is_none()
+            && header_thinking_budget.is_none()
+            && req.effective_enable_thinking() != Some(true);
         let encode_opts = ChatEncodeOptions {
             add_generation_prompt: true,
-            enable_thinking: req.effective_enable_thinking(),
-            reasoning_effort: req.effective_reasoning_effort(),
+            enable_thinking: if force_no_think_for_tight_json {
+                Some(false)
+            } else {
+                req.effective_enable_thinking()
+            },
+            reasoning_effort: if force_no_think_for_tight_json {
+                None
+            } else {
+                req.effective_reasoning_effort()
+            },
             preserve_thinking: req.effective_preserve_thinking(),
             tool_choice,
         };
 
-        // Chat-template encoding and image URL resolution run off the Tokio reactor and off the
-        // GPU worker thread. Images are only hashed here; pixels are decoded after the cache probe.
         let vision_enabled = state.vision_enabled;
         let url_policy = state.url_policy.clone();
         let ext_for_images = Arc::clone(&state.extension);
@@ -5161,7 +4809,6 @@ mod server_impl {
                 );
             }
             let (pos_t, pos_h, pos_w) = compute_mrope_positions(&tokens, &grids, IMAGE_PAD_ID, 2);
-            // The engine only needs each image's SHA-256, so the raw bytes are dropped here.
             let image_hashes: Vec<VisionImageInput> = vision_inputs
                 .iter()
                 .map(|v| VisionImageInput::HashRef(v.sha256()))
@@ -5229,7 +4876,7 @@ mod server_impl {
             queue_wait_us: 0,
         };
 
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(STREAM_TOKEN_CAPACITY + 1);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let _stop_on_exit = StopOnDrop(Arc::clone(&stop_flag));
         let mut consumer = TokenStreamConsumer::new(
@@ -5244,8 +4891,6 @@ mod server_impl {
                 contract: admission.contract.clone(),
                 priority: admission.priority,
                 tools_json,
-                // Without plaintext cache reads (ZDR, deleted run, or blind-key) the engine gets
-                // no image hashes, so it neither looks up nor stores plaintext L3/VRAM embeddings.
                 vision_inputs: (!image_hashes.is_empty()
                     && admission.cache_read
                     && admission.cache_key.is_none())
@@ -5268,7 +4913,6 @@ mod server_impl {
                 generic_prefix_cache_write: admission.contract.is_none()
                     && admission.cache_write
                     && admission.cache_key.is_none(),
-                // The resolved owner of everything a contract-less request may cache.
                 generic_prefix_cache_tenant: admission
                     .contract
                     .is_none()
@@ -5288,7 +4932,6 @@ mod server_impl {
             interactive: admission.interactive,
             resolved_thinking_budget,
         }));
-        // Turn telemetry is exported here, once the HTTP task knows the final `finish_reason`.
         let export_telemetry =
             |finish_reason: &'static str, summary: &GenerateSummary, queue_wait_us: u64| {
                 export_turn_telemetry(
@@ -5302,7 +4945,7 @@ mod server_impl {
                 );
             };
 
-        if state.job_tx.send(job).await.is_err() {
+        if state.job_tx.try_send(job).is_err() {
             write_error_json(
                 stream,
                 503,
@@ -5312,8 +4955,6 @@ mod server_impl {
             .await?;
             return Ok(());
         }
-        // A declared final turn closes its blind run and session pattern ring however this
-        // handler exits: normal finish, worker error, worker gone or client disconnect.
         let _final_turn = FinalTurnFinalizer::arm(
             &state.blind_cache,
             &state.session_patterns,
@@ -5323,9 +4964,6 @@ mod server_impl {
         );
 
         if stream_mode {
-            // Defer HTTP 200 OK + initial role chunk until the first Token or Done event arrives
-            // so immediate GPU errors return a real HTTP 500 JSON error instead of a broken 200 OK
-            // SSE stream, and coalesce headers + role + first token burst into one write syscall.
             let mut headers_sent = false;
             let mut streamed_tool_indices: std::collections::HashSet<usize> =
                 std::collections::HashSet::new();
@@ -5372,11 +5010,10 @@ mod server_impl {
                         return Ok(());
                     }
                 };
-                // Coalesce any additional tokens already buffered in `event_rx` (e.g., from a
-                // speculative verify block) into a single SSE write burst.
                 let mut batch = vec![ev];
                 if matches!(batch[0], StreamEvent::Token(_)) {
-                    while let Ok(more) = event_rx.try_recv() {
+                    while batch.len() < STREAM_TOKEN_CAPACITY {
+                        let Ok(more) = event_rx.try_recv() else { break };
                         let is_tok = matches!(more, StreamEvent::Token(_));
                         batch.push(more);
                         if !is_tok {
@@ -5384,9 +5021,6 @@ mod server_impl {
                         }
                     }
                 }
-                // Emit one SSE `data:` frame per accepted token inside a single `wire_buf` write
-                // (zero extra syscalls) so clients observe per-token inter-token latency (~0.1 ms
-                // for speculative burst tokens 2..N instead of whole-round 6.5 ms bursts).
                 let mut token_frames: Vec<(String, String)> = Vec::with_capacity(batch.len());
                 let mut combined_tool_deltas = Vec::new();
                 let mut combined_tool_calls = Vec::new();
@@ -5499,7 +5133,6 @@ mod server_impl {
                     append_sse_chunk(&mut wire_buf, &tc_chunk);
                 }
                 for tc in combined_tool_calls {
-                    // Only emit the monolithic tool call if it wasn't already streamed incrementally.
                     let idx_from_id = tc
                         .id
                         .strip_prefix("call_")
@@ -5576,7 +5209,6 @@ mod server_impl {
                 }
             }
 
-            // The worker dropped the job without a final event, so the answer is incomplete.
             *keep_alive = false;
             if !headers_sent {
                 write_error_json(stream, 500, "Internal Server Error", WORKER_GONE).await?;
@@ -5708,8 +5340,6 @@ mod server_impl {
         out
     }
 
-    /// Production [`crate::ws_prefill::WsSessionBackend`] backing `/v1/ws`, `/v1/ws/prefill`,
-    /// and `/v1/ws/session` on top of `qwen4_live_server`'s GPU worker queue.
     struct LiveWsSessionBackend {
         state: Arc<AppState>,
     }
@@ -5893,7 +5523,7 @@ mod server_impl {
             Box<
                 dyn std::future::Future<
                         Output = Result<
-                            mpsc::UnboundedReceiver<crate::ws_prefill::WsCommitEvent>,
+                            mpsc::Receiver<crate::ws_prefill::WsCommitEvent>,
                             String,
                         >,
                     > + Send
@@ -6079,7 +5709,7 @@ mod server_impl {
                 let req_num = self.state.next_req_id.fetch_add(1, Ordering::Relaxed);
                 let completion_id = format!("ws-chatcmpl-{req_num}");
 
-                let (event_tx, mut event_rx) = mpsc::unbounded_channel::<StreamEvent>();
+                let (event_tx, mut event_rx) = mpsc::channel(STREAM_TOKEN_CAPACITY + 1);
                 let stop_flag = Arc::clone(&req.stop_flag);
                 let job = GpuJob::Generate(Box::new(GenerateJob {
                     input: GenerateInput {
@@ -6124,11 +5754,11 @@ mod server_impl {
                     resolved_thinking_budget,
                 }));
 
-                if self.state.job_tx.send(job).await.is_err() {
+                if self.state.job_tx.try_send(job).is_err() {
                     return Err("GPU worker is not accepting requests".to_string());
                 }
 
-                let (ws_tx, ws_rx) = mpsc::unbounded_channel();
+                let (ws_tx, ws_rx) = mpsc::channel(STREAM_TOKEN_CAPACITY);
                 let tok = Arc::clone(&self.state.tokenizer);
                 let stop_sequences = req.stop;
                 let thinking_open = effective_effort != ReasoningEffort::Off;
@@ -6167,6 +5797,7 @@ mod server_impl {
                                             delta: parsed.content,
                                             reasoning_delta,
                                         })
+                                        .await
                                         .is_err()
                                     {
                                         stop_flag.store(true, Ordering::Relaxed);
@@ -6193,7 +5824,7 @@ mod server_impl {
                                     let _ = ws_tx.send(crate::ws_prefill::WsCommitEvent::Token {
                                         delta: tail.content,
                                         reasoning_delta,
-                                    });
+                                    }).await;
                                 }
                                 let tool_calls = (!all_tool_calls.is_empty()).then(|| {
                                     serde_json::to_value(&all_tool_calls)
@@ -6208,11 +5839,11 @@ mod server_impl {
                                     ttft_ms: summary.ttft_ms,
                                     total_ms: started.elapsed().as_secs_f64() * 1000.0,
                                     tool_calls,
-                                });
+                                }).await;
                                 break;
                             }
                             StreamEvent::Error(msg) => {
-                                let _ = ws_tx.send(crate::ws_prefill::WsCommitEvent::Error(msg));
+                                let _ = ws_tx.send(crate::ws_prefill::WsCommitEvent::Error(msg)).await;
                                 break;
                             }
                         }
@@ -6224,8 +5855,6 @@ mod server_impl {
         }
     }
 
-    /// `POST /v1/prewarm`: loads the contract's `.q4state` into VRAM and ViT-encodes any images
-    /// the L3 cache does not hold yet, so the following chat request skips both.
     async fn handle_prewarm(
         stream: &mut TcpStream,
         state: &Arc<AppState>,
@@ -6321,7 +5950,6 @@ mod server_impl {
         };
         let server_hits = claims.iter().filter(|claim| claim.is_some()).count();
 
-        // Only uncached raw-byte images are decoded and sent to the ViT.
         let max_image_pixels = state.max_image_pixels;
         let decoded =
             tokio::task::spawn_blocking(move || -> Result<Vec<([u8; 32], PreprocessedImage)>> {
@@ -6379,9 +6007,6 @@ mod server_impl {
         };
         match reply {
             Some(Ok(stats)) => {
-                // Record every successfully cached or newly encoded image unconditionally
-                // (never dropping all images just because one was a duplicate or L3 hit),
-                // while still never indexing blind-key requests into plaintext VisionHashIndex.
                 if admission.cache_key.is_none() && !encoded_grids.is_empty() {
                     if !stats.cached_shas.is_empty() {
                         let cached_grids: Vec<([u8; 32], VisionGrid)> = encoded_grids
@@ -6439,7 +6064,6 @@ mod server_impl {
         stream.flush().await
     }
 
-    /// Ends an SSE response with an error event, then the `[DONE]` marker and the final chunk.
     async fn write_sse_error(stream: &mut TcpStream, message: &str) -> std::io::Result<()> {
         let err_sse = format!(
             "data: {}\n\ndata: [DONE]\n\n",
@@ -6450,7 +6074,6 @@ mod server_impl {
         stream.flush().await
     }
 
-    /// Sent when the GPU worker drops a job's event channel before `Done` or `Error`.
     const WORKER_GONE: &str = "the GPU worker stopped before finishing this request";
 
     fn invalid_tool_call_message(err: &str) -> String {
@@ -6659,9 +6282,6 @@ mod server_impl {
             cursor = line_end + 2;
 
             if chunk_size == 0 {
-                // Consume optional trailer header lines and the terminating empty `\r\n` so
-                // neither disconnect detection (`stream.peek`) nor HTTP/1.1 Keep-Alive sees
-                // stale bytes in the socket receive buffer.
                 loop {
                     let trailer_end = loop {
                         if let Some(rel) = find_crlf(&raw[cursor..]) {
@@ -6733,11 +6353,45 @@ mod server_impl {
         buf.windows(2).position(|w| w == b"\r\n")
     }
 
-    /// Drives one chat request through the production HTTP/1.1 handler over a local socket, with
-    /// `worker` standing in for the GPU worker.
     #[cfg(test)]
     mod area4_http {
         use super::*;
+
+        #[test]
+        fn backpressure_leaves_work_at_ingress_until_a_lane_frees_up() {
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut queued = PriorityLanes::default();
+            for _ in 0..GPU_JOB_CHANNEL_CAPACITY {
+                queued.push(GpuJob::PurgeDeviceCaches, true);
+            }
+            assert!(tx.try_send(GpuJob::PurgeDeviceCaches).is_ok());
+            assert!(drain_ready_jobs(&mut rx, &mut queued));
+            assert_eq!(rx.len(), 1);
+            assert!(queued.pop_control_first(gpu_job_cancelled, is_control_job).is_some());
+            assert!(drain_ready_jobs(&mut rx, &mut queued));
+            assert!(rx.is_empty());
+        }
+
+        #[tokio::test]
+        async fn backpressure_reports_slow_reader_instead_of_partial_success() {
+            let response = chat_over_http(
+                serde_json::json!({
+                    "messages": [{"role":"user","content":"Write a long story."}],
+                    "stream": false, "max_tokens": 4096
+                }),
+                |job| {
+                    for _ in 0..4096 {
+                        if !forward_token(&job.stop_flag, &job.event_tx, i32::from(b'x')) {
+                            break;
+                        }
+                    }
+                    send_generate_result(&job.event_tx, Ok(GenerateSummary::default()), 0);
+                },
+            )
+            .await;
+            assert!(response.contains("output buffer full"), "{}", &response[..response.len().min(180)]);
+            assert!(!response.starts_with("HTTP/1.1 200"));
+        }
 
         async fn chat_over_http(
             body: serde_json::Value,
@@ -6746,7 +6400,6 @@ mod server_impl {
             chat_over_http_with_headers("", body, worker).await
         }
 
-        /// [`chat_over_http`] with `headers` (CRLF-terminated lines) added to the request.
         async fn chat_over_http_with_headers(
             headers: &str,
             body: serde_json::Value,
@@ -6755,7 +6408,6 @@ mod server_impl {
             chat_over_http_seeded(headers, body, |_| {}, worker).await
         }
 
-        /// [`chat_over_http_with_headers`] after `seed` prepared the server's caches.
         async fn chat_over_http_seeded(
             headers: &str,
             body: serde_json::Value,
@@ -6781,8 +6433,6 @@ mod server_impl {
             .unwrap()
         }
 
-        /// An [`AppState`] around `caches`, sharing their deletion fence and pattern store with
-        /// `blind` (a fresh blind cache when `None`).
         fn review_state(
             job_tx: mpsc::Sender<GpuJob>,
             caches: EngineSessionCaches,
@@ -6866,8 +6516,6 @@ mod server_impl {
             )
         }
 
-        /// Serves `request` through the production handler. `worker` stands in for the GPU
-        /// worker and gets the first generation job. The client reads the whole response.
         async fn exchange_over_http(
             state: Arc<AppState>,
             jobs: mpsc::Receiver<GpuJob>,
@@ -6911,18 +6559,17 @@ mod server_impl {
             response
         }
 
-        /// A worker that streams `text` byte by byte, then finishes with `finish_reason`.
         fn emit(text: &'static str, finish_reason: &'static str) -> impl FnOnce(Box<GenerateJob>) {
             move |job| {
                 for &b in text.as_bytes() {
-                    job.event_tx.send(StreamEvent::Token(i32::from(b))).ok().unwrap();
+                    job.event_tx.try_send(StreamEvent::Token(i32::from(b))).ok().unwrap();
                 }
                 let summary = Box::new(GenerateSummary {
                     finish_reason,
                     ..GenerateSummary::default()
                 });
                 job.event_tx
-                    .send(StreamEvent::Done { summary, queue_wait_us: 0 })
+                    .try_send(StreamEvent::Done { summary, queue_wait_us: 0 })
                     .ok()
                     .unwrap();
             }
@@ -6938,7 +6585,6 @@ mod server_impl {
             })
         }
 
-        /// Concatenates every `delta.content` in an SSE response.
         fn sse_content(response: &str) -> String {
             response
                 .lines()
@@ -7000,9 +6646,8 @@ mod server_impl {
             assert_eq!(sse_content(&response), text);
         }
 
-        /// A worker that streams one token and then drops its job without a final event.
         fn vanish(job: Box<GenerateJob>) {
-            job.event_tx.send(StreamEvent::Token(i32::from(b'x'))).ok().unwrap();
+            job.event_tx.try_send(StreamEvent::Token(i32::from(b'x'))).ok().unwrap();
         }
 
         #[tokio::test]
@@ -7012,7 +6657,7 @@ mod server_impl {
             let response = chat_over_http(body, |job| {
                 let _ = job
                     .event_tx
-                    .send(StreamEvent::Error("synthetic immediate failure".to_string()));
+                    .try_send(StreamEvent::Error("synthetic immediate failure".to_string()));
             })
             .await;
             assert!(
@@ -7052,7 +6697,6 @@ mod server_impl {
             let GpuJob::Generate(job) = jobs.recv().await.unwrap() else {
                 panic!("expected Generate job");
             };
-            // Drop client socket while job is waiting; stop_flag MUST flip true!
             drop(client);
             let deadline = Instant::now() + std::time::Duration::from_secs(2);
             while !job.stop_flag.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -7084,9 +6728,9 @@ mod server_impl {
                         panic!("expected Generate job");
                     };
                     for b in reply.bytes() {
-                        let _ = job.event_tx.send(StreamEvent::Token(i32::from(b)));
+                        let _ = job.event_tx.try_send(StreamEvent::Token(i32::from(b)));
                     }
-                    let _ = job.event_tx.send(StreamEvent::Done {
+                    let _ = job.event_tx.try_send(StreamEvent::Done {
                         summary: Box::new(GenerateSummary {
                             finish_reason: "stop",
                             completion_tokens: reply.len(),
@@ -7166,8 +6810,6 @@ mod server_impl {
             assert!(response.contains(r#""finish_reason":"tool_calls""#), "{response}");
         }
 
-        /// The slot priority the concurrent scheduler gives a plain chat request sent with
-        /// `headers`.
         async fn slot_priority_over_http(headers: &'static str) -> qwen4_cache::paged_slot_pool::SlotPriority {
             let (tx, rx) = std::sync::mpsc::channel();
             let body = serde_json::json!({
@@ -7201,8 +6843,6 @@ mod server_impl {
             })
         }
 
-        /// Indexes `sha` for tenant `acme` while the host store holds nothing for it, the state
-        /// the HTTP task sees after the store evicted an embedding the index still remembers.
         fn a3_stale_index(sha: [u8; 32]) -> impl FnOnce(&AppState) {
             move |state| {
                 state.vision_index.write().unwrap().insert(
@@ -7313,12 +6953,9 @@ mod server_impl {
             assert_eq!(slot_priority_over_http("X-Perence-Priority: background\r\n").await, Background);
             let zdr = "X-Perence-Priority: background\r\nX-Perence-Zdr: true\r\n";
             assert_eq!(slot_priority_over_http(zdr).await, Background);
-            // A request that names no priority keeps the engine's interactive default.
             assert_eq!(slot_priority_over_http("").await, Interactive);
             assert_eq!(slot_priority_over_http("X-Perence-Zdr: true\r\n").await, Interactive);
         }
-
-        // ---------------- Area 3: deletion status, final-turn exits, periodic expiry ----------------
 
         const OWNER_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         const STRANGER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
@@ -7356,7 +6993,6 @@ mod server_impl {
             }
         }
 
-        /// A state whose blind cache holds one sealed run `acme/run-9` under [`OWNER_KEY`].
         fn state_with_sealed_blind_run(
             job_tx: mpsc::Sender<GpuJob>,
         ) -> (Arc<AppState>, SharedBlindCache) {
@@ -7421,9 +7057,8 @@ mod server_impl {
                 .path();
             let backup = file.with_extension("backup");
             std::fs::rename(&file, &backup).unwrap();
-            std::fs::create_dir(&file).unwrap(); // The unlink now fails, even as root.
+            std::fs::create_dir(&file).unwrap();
 
-            // DELETE never reaches the GPU worker.
             let (job_tx, _jobs) = mpsc::channel(1);
             let state = review_state(job_tx, caches, None);
             let idle = || mpsc::channel(1).1;
@@ -7447,7 +7082,7 @@ mod server_impl {
             let request = chat_request(&final_turn_headers(OWNER_KEY), &hello(false));
             let response = exchange_over_http(state, jobs, request, |job| {
                 job.event_tx
-                    .send(StreamEvent::Error("device fault".into()))
+                    .try_send(StreamEvent::Error("device fault".into()))
                     .ok()
                     .unwrap();
             })
@@ -7465,7 +7100,6 @@ mod server_impl {
             let (job_tx, jobs) = mpsc::channel(1);
             let (state, blind) = state_with_sealed_blind_run(job_tx);
             let request = chat_request(&final_turn_headers(OWNER_KEY), &hello(false));
-            // The worker keeps the job alive; only the client goes away.
             let (hold_tx, held) = std::sync::mpsc::channel();
             exchange(
                 state,
@@ -7550,14 +7184,12 @@ mod server_impl {
         async fn p1_delete_and_expiry_enqueue_device_cache_purge_job() {
             let (job_tx, mut jobs) = mpsc::channel(4);
             let state = review_state(job_tx, review_caches(None), None);
-            // Periodic expiry enqueues PurgeDeviceCaches when the queue has space.
             let _ = sweep_expired_caches(&state);
             assert!(
                 matches!(jobs.try_recv(), Ok(GpuJob::PurgeDeviceCaches)),
                 "periodic expiry must wake an idle GPU worker to purge device caches"
             );
 
-            // DELETE /v1/cache/run/{id} also enqueues PurgeDeviceCaches so idle VRAM is freed.
             let readiness = Arc::new(ServerReadiness::new());
             readiness.set_ready(Arc::clone(&state)).await;
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7584,8 +7216,6 @@ mod server_impl {
 
         #[tokio::test]
         async fn debug_ecu_reads_lock_free_without_touching_gpu_worker_queue() {
-            // Drop `job_rx` so any attempt to send a `GpuJob` to the GPU worker fails;
-            // `GET /debug/ecu` must still return 200 OK lock-free from `AppState`.
             let (job_tx, job_rx) = mpsc::channel(1);
             drop(job_rx);
             let state = review_state(job_tx, review_caches(None), None);
@@ -7622,6 +7252,15 @@ mod tests {
     };
 
     #[test]
+    fn rtx5090_only_defers_optional_warmup() {
+        let ready = crate::gpu_engine::CRITICAL_PREWARM_TASKS;
+        assert_eq!(super::idle_prewarm_grace_us(170, ready - 1), 0);
+        assert_eq!(super::idle_prewarm_grace_us(170, ready), 8_000);
+        assert_eq!(super::idle_prewarm_grace_us(188, ready), 0);
+        assert_eq!(super::idle_prewarm_grace_us(48, ready), 0);
+    }
+
+    #[test]
     fn stop_sequence_filter_handles_split_tokens_and_utf8() {
         let mut filter =
             StopSequenceFilter::new(vec!["Observation:".to_string(), "STOP".to_string()]);
@@ -7642,7 +7281,6 @@ mod tests {
         assert!(filter.matched());
         assert_eq!(out, "Hello 世界 ");
 
-        // Empty stop list passes through with zero buffering.
         let mut passthrough = StopSequenceFilter::new(Vec::new());
         let (e, hit) = passthrough.push("instant");
         assert!(!hit);
@@ -7840,7 +7478,6 @@ mod tests {
         assert!(from_env.enable_mtp);
         assert_eq!(from_env.mtp_steps, 3);
 
-        // Explicit CLI flags override env vars and parse --bake-state + new serverless flags.
         let cli_args: Vec<String> = [
             "--port",
             "9090",
@@ -8061,12 +7698,10 @@ mod tests {
         let tok = Qwen4Tokenizer::from_in_memory(ranks, specials).expect("in-memory tokenizer");
 
         let sys_prompt = "System prompt: tool-alpha. Return valid JSON.";
-        // Default ServerCli bake_reasoning_effort must match PERENCE-Standard-R production config (Low).
         let default_cli = super::protocol::ServerCli::default();
         assert_eq!(default_cli.bake_reasoning_effort, ReasoningEffort::Low);
         assert!(super::protocol::usage().contains("default: low"));
 
-        // Even if the prompt file on disk has a trailing newline, trimming keeps exact token parity.
         let baked_tokens = super::protocol::encode_bake_state_prompt_tokens(
             &tok,
             &format!("{sys_prompt}\n"),
@@ -8075,7 +7710,6 @@ mod tests {
         .expect("encode bake prompt");
         assert!(!baked_tokens.is_empty());
 
-        // 1. Text-only [system, user] request with enable_thinking=true, reasoning_effort="low" (as sent by perence_bench).
         let text_msgs = vec![
             ChatMessage::system(sys_prompt),
             ChatMessage::user("Selling iPhone 15 Pro 256GB, £540."),
@@ -8099,7 +7733,6 @@ mod tests {
         );
         assert!(text_tokens.len() > baked_tokens.len());
 
-        // 2. Multimodal [system, user(text + image_url)] after expand_image_pad_tokens & mRoPE.
         let mm_msgs = vec![
             ChatMessage::system(sys_prompt),
             ChatMessage::user(MessageContent::Parts(vec![
@@ -8141,7 +7774,6 @@ mod tests {
             assert_eq!((pos_t[idx], pos_h[idx], pos_w[idx]), (p, p, p));
         }
 
-        // 3. Explicit ReasoningEffort::Off and ReasoningEffort::High match their respective live requests.
         let baked_off = super::protocol::encode_bake_state_prompt_tokens(
             &tok,
             sys_prompt,
@@ -8214,7 +7846,6 @@ mod tests {
         assert!(!cfg_off.swizzle_nvfp4_scales);
         assert!(!cfg_off.nvfp4_lm_head);
 
-        // Explicit CLI flags override env vars.
         let cli_override: Vec<String> = [
             "--no-swizzle-nvfp4-scales",
             "--no-nvfp4-lm-head",
@@ -8299,7 +7930,6 @@ mod tests {
         }"#;
         let req: OpenAiChatRequest = serde_json::from_slice(raw).expect("zero-clone slice parse");
 
-        // Header > metadata > system prompt priority without cloning full serde_json::Value DOM.
         let hdr_hint = req
             .resolve_tool_hint([
                 ("x-perence-tool", "chat-assistant"),
@@ -8327,13 +7957,11 @@ mod tests {
         use crate::gpu_engine::DecodeStats;
         use std::collections::HashMap;
 
-        // Default CLI load_mode is `auto`.
         let cfg_default = super::protocol::parse_cli_with_env(&[], |_| None)
             .expect("default CLI")
             .expect("not help");
         assert_eq!(cfg_default.load_mode, "auto");
 
-        // All 4 load modes parse cleanly via CLI and env.
         for mode in ["auto", "direct", "warm", "network"] {
             let cli_args: Vec<String> = ["--load-mode", mode]
                 .iter()
@@ -8354,7 +7982,6 @@ mod tests {
         }
         assert!(super::protocol::usage().contains("auto | direct | warm | network"));
 
-        // `X-Perence-Decode-Stats` telemetry header formatting.
         let decode_stats = DecodeStats {
             decode_rounds: 100,
             total_emitted: 350,
@@ -8503,7 +8130,6 @@ mod tests {
             DebugProfileQuery::Full
         );
 
-        // Only the full profile resets request state, so only it may stop batch admissions.
         assert!(!DebugProfileQuery::Full.runs_inline_between_ticks());
         assert!(DebugProfileQuery::Full.needs_batch_drain());
         assert!(DebugProfileQuery::Counters.runs_inline_between_ticks());
@@ -8514,7 +8140,6 @@ mod tests {
     fn v12_cli_parses_qwen4_mtp_steps_env_and_defaults_enable_mtp_to_3() {
         use std::collections::HashMap;
 
-        // `--enable-mtp` without `--mtp-steps` or env defaults to 3 in V12.
         let args = vec!["--enable-mtp".to_string()];
         let cfg = super::protocol::parse_cli_with_env(&args, |_| None)
             .expect("parse --enable-mtp")
@@ -8522,7 +8147,6 @@ mod tests {
         assert!(cfg.enable_mtp);
         assert_eq!(cfg.mtp_steps, 3);
 
-        // `QWEN4_MTP_STEPS` sets MTP steps (clamped to 1..=4) and enables MTP.
         let env_map: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "4")]);
         let from_qwen4_env =
             super::protocol::parse_cli_with_env(&[], |k| env_map.get(k).map(|v| (*v).to_string()))
@@ -8531,7 +8155,6 @@ mod tests {
         assert!(from_qwen4_env.enable_mtp);
         assert_eq!(from_qwen4_env.mtp_steps, 4);
 
-        // `QWEN4_MTP_STEPS=9` clamps to 4.
         let env_high: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "9")]);
         let clamped_high =
             super::protocol::parse_cli_with_env(&[], |k| env_high.get(k).map(|v| (*v).to_string()))
@@ -8540,7 +8163,6 @@ mod tests {
         assert!(clamped_high.enable_mtp);
         assert_eq!(clamped_high.mtp_steps, 4);
 
-        // `QWEN4_MTP_STEPS=0` disables MTP (0 steps, does not load MTP weights) without breaking DFlash2.
         let env_low: HashMap<&str, &str> = HashMap::from([("QWEN4_MTP_STEPS", "0")]);
         let disabled_mtp =
             super::protocol::parse_cli_with_env(&[], |k| env_low.get(k).map(|v| (*v).to_string()))
@@ -8549,7 +8171,6 @@ mod tests {
         assert!(!disabled_mtp.enable_mtp);
         assert_eq!(disabled_mtp.mtp_steps, 0);
 
-        // `--mtp-steps 4` and `MTP_STEPS=4` are accepted in V12, while `5` is rejected.
         let cli_4 = super::protocol::parse_cli_with_env(
             &["--mtp-steps".to_string(), "4".to_string()],
             |_| None,
@@ -8706,7 +8327,6 @@ mod tests {
             .expect("not help");
         assert_eq!(default_cfg.max_image_pixels, 1_048_576);
 
-        // 1080p aligned to 32px merge factor: 1920 * 1088 = 2_088_960
         let env_map: HashMap<&str, &str> = HashMap::from([("VIT_MAX_PIXELS", "2088960")]);
         let env_lookup = |k: &str| env_map.get(k).map(|v| (*v).to_string());
         let from_env = super::protocol::parse_cli_with_env(&[], env_lookup)
@@ -8767,7 +8387,6 @@ mod tests {
             Some("submit_record")
         );
 
-        // Metadata tool resolution plus `store: false` => zero data retention.
         let zdr_body = br#"{
             "store": false,
             "metadata": {"tool": "reviewer"},
@@ -8824,7 +8443,6 @@ mod tests {
             VisionImageInput::HashRef(b),
             VisionImageInput::HashRef(c),
         ];
-        // An uncached `Bytes` image is decoded, so only uncached hash refs are missing.
         let missing = super::protocol::missing_hash_refs(&inputs, &[false, true, false]);
         assert_eq!(missing, vec![c]);
         assert!(super::protocol::missing_hash_refs(&inputs, &[false, true, true]).is_empty());
@@ -8884,7 +8502,6 @@ mod tests {
         assert!(!contract.zdr);
         assert_eq!(contract.cache_ttl_secs, 600);
 
-        // HTTP headers win over body fields.
         let overridden = req
             .envelope([("x-perence-tenant-id", "globex")])
             .contract
@@ -8995,7 +8612,6 @@ mod tests {
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         assert!(super::protocol::export_turn_telemetry(&tx, record.clone()));
-        // Full channel: the record is dropped immediately instead of stalling the GPU worker.
         assert!(!super::protocol::export_turn_telemetry(&tx, record));
         let got = rx.try_recv().expect("first record delivered");
         assert_eq!(got.request_id, "chatcmpl-9");
@@ -9029,7 +8645,6 @@ mod tests {
             tool_choice: crate::qwen4_chat::ToolChoice::Auto,
         };
 
-        // What `bake_perence_states.sh --with-tools DIR` expects on disk: system + tools rendered.
         let bundle = Qwen4ChatEncoder::encode_segments(
             &[ChatMessage::system(sys_prompt)],
             Some(&tools),
@@ -9071,8 +8686,6 @@ mod tests {
         );
     }
 
-    /// The pre-Wave-3A GPU-thread pipeline (UTF-8 decode -> stop filter -> XML parser, then the
-    /// tail flush), kept here as the reference the off-thread consumer must match exactly.
     fn reference_gpu_thread_pipeline(
         tok: &crate::qwen4_tokenizer::Qwen4Tokenizer,
         ids: &[i32],
@@ -9122,9 +8735,6 @@ mod tests {
         (all, finish)
     }
 
-    /// Feeds `ids` one token at a time (as `StreamEvent::Token` would) and concatenates every
-    /// emitted delta. Tokens keep arriving after `hit_stop`, as they do while the GPU worker
-    /// has not yet observed the shared stop flag.
     fn run_token_stream_consumer(
         tok: &crate::qwen4_tokenizer::Qwen4Tokenizer,
         ids: &[i32],
@@ -9174,7 +8784,6 @@ mod tests {
         .expect("tool definitions")
     }
 
-    /// Feeds `ids` through the consumer and returns every tool-call error it reported.
     fn token_stream_tool_call_errors(
         tok: &crate::qwen4_tokenizer::Qwen4Tokenizer,
         ids: &[i32],
@@ -9364,7 +8973,6 @@ mod tests {
     fn wave3a_token_stream_consumer_matches_gpu_thread_pipeline_for_thinking_and_tool_calls() {
         let tok = byte_level_test_tokenizer();
         let tools = weather_tools();
-        // Byte-level ids split every multi-byte character (é, 日本, 🚲) across several tokens.
         let generated = "Plan: café 日本 🚲 weather</think>Checking now.\n\
                          <tool_call>\n<function=get_weather>\n<parameter=city>\nKöln\n</parameter>\n\
                          <parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
@@ -9405,8 +9013,6 @@ mod tests {
         assert_eq!(got_finish, "stop");
         assert_eq!(got.content, "Answer: naïve 日本語 text ");
         assert!(!got.content.contains("leaked"));
-        // `hit_stop` fires on the token that completes the stop string, so the HTTP task can
-        // raise the shared stop flag right then.
         let stop_end = generated.find("Observation:").expect("stop") + "Observation:".len();
         assert_eq!(stop_at, Some(stop_end - 1));
     }
@@ -9427,7 +9033,6 @@ mod tests {
         assert_eq!(got_finish, want_finish);
         assert_eq!(got_finish, "length");
         assert_eq!(stop_at, None);
-        // The held `Obs` suffix is released only by the tail flush on `StreamEvent::Done`.
         assert_eq!(got.content, generated);
     }
 
@@ -9473,7 +9078,6 @@ mod tests {
             .expect("render bake prefix")
             .expect("bake_l1 with messages yields tokens");
 
-        // Encode the live request exactly as `handle_chat_completions` does.
         let live: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
             "model": "qwen4",
             "messages": [
@@ -9504,17 +9108,12 @@ mod tests {
             live_tokens.starts_with(&baked),
             "baked L1 prefix must be an exact token prefix of the live chat request"
         );
-        // The prefix carries the rendered tool definitions and ends on the system turn.
         let rendered = tok.decode(&baked);
         assert!(rendered.contains("get_weather"));
         assert!(rendered.ends_with("<|im_end|>\n"));
         assert!(!rendered.contains("Köln"));
     }
 
-    /// O1: a client that omits `reasoning_effort` gets High (the OpenAI contract pinned by
-    /// `qwen4_chat::reasoning_effort_mapping_and_conflicts`). A `/v1/prewarm` that also omits it
-    /// bakes the same High prefix, while the Low-baked `--bake-state` snapshot is deliberately a
-    /// different prefix, so such a client misses the L1 state instead of reusing the wrong one.
     #[test]
     fn omitted_reasoning_effort_prefix_contract_between_bake_and_live() {
         use crate::qwen4_chat::{ChatEncodeOptions, Qwen4ChatEncoder, ReasoningEffort};
@@ -9585,9 +9184,6 @@ mod tests {
         assert!(!offline_high.starts_with(&offline_low));
     }
 
-    /// `--bake-state` writes to its own `OUT_PATH`, never to `--state-dir`, so a missing
-    /// `--state-dir` cannot make the bake skip; an unwritable `OUT_PATH` fails the exact
-    /// `save_atomic` call `LiveQwen4Engine::bake_tool_state` propagates with `?`.
     #[test]
     fn bake_state_without_writable_state_dir_errors() {
         use qwen4_cache::{FrozenToolState, FrozenToolStateInput};
@@ -9701,10 +9297,8 @@ mod tests {
         let a = admit(&[("x-perence-zdr", "true"), ("x-perence-tenant-id", "acme")], body, false);
         assert_eq!(a.tenant_id(), Some("acme"));
         assert_eq!(a.cache_ttl(), None, "ZDR caches nothing");
-        // No tool means no priority class; the engine keeps treating it as interactive.
         assert_eq!(c.priority, RequestPriority::Interactive);
 
-        // `store: false` is ZDR too.
         let a = admit(&[], br#"{"store": false, "messages": []}"#, false);
         assert!(a.contract.expect("store:false contract").zdr);
     }
@@ -9742,8 +9336,6 @@ mod tests {
             assert!(!c.zdr, "{header:?} is not ZDR");
             assert_eq!(c.cache_ttl_secs, 0, "{header:?} writes nothing");
         }
-        // Without a tool the engine would retain L3 vision embeddings for `None`, so a
-        // write-suppressing request always carries a TTL-0 contract.
         let a = admit(&[("x-perence-final-turn", "true")], body, false);
         let c = a.contract.expect("write suppression forces an engine contract");
         assert!(!c.zdr);
@@ -9755,7 +9347,6 @@ mod tests {
         use crate::tool_routing::{MAX_EPHEMERAL_CACHE_TTL_SECS, MAX_NON_BLIND_CACHE_TTL_SECS};
 
         let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
-        // Non-blind caches honor configured TTLs up to 24h (86400s), while clamping beyond 24h.
         let a = admit(
             &[("x-perence-tool", "planner"), ("x-perence-cache-ttl-sec", "7200")],
             body,
@@ -9771,7 +9362,6 @@ mod tests {
             a_over.contract.expect("planner").cache_ttl_secs,
             MAX_NON_BLIND_CACHE_TTL_SECS
         );
-        // Blind caches with x-perence-cache-key are strictly capped at 300s.
         let a_blind = admit(
             &[
                 ("x-perence-tool", "planner"),
@@ -9798,7 +9388,6 @@ mod tests {
         assert_eq!(a.cache_ttl(), Some(std::time::Duration::from_secs(60)));
         assert_eq!((a.tenant_id(), a.run_id()), (Some("acme"), Some("run-9")));
         assert_eq!(a.contract.expect("planner").cache_ttl_secs, 60);
-        // A plain request keeps the engine's no-contract path, defaulting to ephemeral TTL.
         let plain = admit(&[], body, false);
         assert_eq!(
             plain.cache_ttl(),
@@ -9892,10 +9481,8 @@ mod tests {
         idx.insert(Some("acme"), a, (1, 28, 28), Some("run-1"), now + ttl);
         idx.insert(Some("acme"), b, (1, 14, 14), Some("run-2"), now + ttl);
         assert_eq!(idx.lookup(Some("acme"), &a, now), Some((1, 28, 28)));
-        // Tenant scoping: another tenant (or the anonymous scope) never sees acme's images.
         assert_eq!(idx.lookup(Some("globex"), &a, now), None);
         assert_eq!(idx.lookup(None, &a, now), None);
-        // Expired entries miss and are pruned.
         assert_eq!(idx.lookup(Some("acme"), &a, now + ttl), None);
         assert_eq!(idx.remove_run("acme", "run-1"), 1);
         assert_eq!(idx.lookup(Some("acme"), &a, now), None);
@@ -9926,12 +9513,10 @@ mod tests {
             super::protocol::probe_vision_index(&idx, Some("acme"), &inputs, true, now),
             Ok(vec![Some((1, 28, 28)), None])
         );
-        // ZDR: the cached hash ref is rejected so the client resends raw bytes.
         assert_eq!(
             super::protocol::probe_vision_index(&idx, Some("acme"), &inputs, false, now),
             Err(vec![hit])
         );
-        // An uncached hash ref is a miss the client must resend.
         assert_eq!(
             super::protocol::probe_vision_index(&idx, Some("globex"), &inputs, true, now),
             Err(vec![hit])
@@ -9988,7 +9573,6 @@ mod tests {
         );
         assert!(admission.cache_write);
         let index = RwLock::new(VisionHashIndex::default());
-        // The run is deleted while the admitted turn is still generating.
         fence.delete("acme", "run-9", now);
         let fresh = [([7u8; 32], (1, 2, 2))];
         assert_eq!(
@@ -10000,7 +9584,6 @@ mod tests {
             None
         );
 
-        // A turn admitted after the tombstone expired publishes normally.
         let later = now + Duration::from_secs(crate::tool_routing::MAX_EPHEMERAL_CACHE_TTL_SECS);
         let envelope = super::protocol::parse_request_envelope(headers, b"{}");
         let fresh_turn = super::protocol::EngineAdmission::new_with_ext(
@@ -10109,7 +9692,6 @@ mod tests {
             Err((400, "invalid_privacy_contract"))
         );
         assert_eq!(gate(&planner, &[("x-perence-cache-write", "false")], None), Ok(()));
-        // A zero TTL means no cache access at all in the privacy policy.
         assert_eq!(
             gate(&planner, &[("x-perence-cache-ttl-sec", "0")], None),
             Err((400, "invalid_privacy_contract"))
@@ -10123,7 +9705,6 @@ mod tests {
                 "messages": [{"role": "system", "content": "x"}]
             }))
         };
-        // Unset with default extension: live L1 bake is disabled unless allowed by env or extension.
         assert_eq!(gate(&bake("planner"), &[], None), Err((403, "live_l1_bake_disabled")));
         assert_eq!(gate(&bake("my-own-tool"), &[], None), Err((403, "live_l1_bake_disabled")));
         struct AllowPlannerBake;
@@ -10169,8 +9750,9 @@ mod tests {
         lanes.push(("control", false), false);
         let cancelled = |j: &(&str, bool)| j.1;
         let any = |_: &(&str, bool)| true;
+        assert_eq!(lanes.pending_count(), 5);
         assert_eq!(lanes.pop_next(cancelled, any), Some(("ask", false)));
-        // Admission filter: skip a control job without losing it.
+        assert_eq!(lanes.pending_count(), 3);
         assert_eq!(
             lanes.pop_next(cancelled, |j: &(&str, bool)| j.0 == "planner"),
             Some(("planner", false))
@@ -10195,7 +9777,6 @@ mod tests {
         let mut lanes = super::protocol::PriorityLanes::default();
         let mut next = 0u32;
         let mut admitted = 0u32;
-        // A full C = 32 batch keeps admitting interactive arrivals between steps.
         for _ in 0..32 {
             lanes.push(Job::Generate(next), true);
             next += 1;
@@ -10207,8 +9788,6 @@ mod tests {
             admitted += 1;
         }
         assert_eq!(admitted, 32);
-        // A background prewarm lands while interactive arrivals keep coming: it is serviced inline
-        // between decode ticks via `pop_control_only` WITHOUT blocking `Generate` admissions!
         lanes.push(Job::Prewarm, false);
         lanes.push(Job::Generate(next), true);
         next += 1;
@@ -10220,7 +9799,6 @@ mod tests {
             lanes.pop_control_only(never_cancelled, is_inline_control),
             Some(Job::Prewarm)
         );
-        // A drain-only control job (DebugProfile) still pauses new admissions so the batch drains.
         lanes.push(Job::DebugProfile, true);
         for _ in 0..10 {
             lanes.push(Job::Generate(next), true);
@@ -10234,7 +9812,6 @@ mod tests {
             lanes.pop_control_first(never_cancelled, is_control),
             Some(Job::DebugProfile)
         );
-        // With no drain-only control job waiting, Generates are admitted again in arrival order.
         assert_eq!(
             lanes.pop_batch_admission(never_cancelled, is_control, is_drain_control),
             Some(Job::Generate(33))
@@ -10247,28 +9824,23 @@ mod tests {
         use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
 
         let low = ReasoningEffort::Low.default_thinking_budget();
-        // Strict JSON + small max_tokens=384 without explicit override reserves >=62.5% (240 tok) for JSON.
         assert_eq!(
             clamp_default_thinking_budget_for_json_schema(low, 384, true, false),
             ThinkingBudget::from_hard_cap(144)
         );
-        // Non-JSON requests keep the full effort default untouched.
         assert_eq!(
             clamp_default_thinking_budget_for_json_schema(low, 384, false, false),
             low
         );
-        // Explicit user thinking_budget override is never clamped.
         let explicit = ThinkingBudget::from_hard_cap(300);
         assert_eq!(
             clamp_default_thinking_budget_for_json_schema(explicit, 384, true, true),
             explicit
         );
-        // Large max_tokens (e.g. 4096) does not shrink Low default (1024 <= 1536).
         assert_eq!(
             clamp_default_thinking_budget_for_json_schema(low, 4096, true, false),
             low
         );
-        // Unbounded (None) remains None.
         assert_eq!(
             clamp_default_thinking_budget_for_json_schema(None, 384, true, false),
             None
@@ -10281,30 +9853,25 @@ mod tests {
         use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
 
         let low = ReasoningEffort::Low.default_thinking_budget();
-        // Prose max_tokens=512 clamps Low (1024) down to 281 (55%) so 45% stays for visible answer.
         assert_eq!(
             clamp_default_thinking_budget_for_request(low, 512, false, false, false),
             ThinkingBudget::from_hard_cap(281)
         );
-        // Prose max_tokens=1024 clamps Low (1024) down to 563 (55%).
         assert_eq!(
             clamp_default_thinking_budget_for_request(low, 1024, false, false, false),
             ThinkingBudget::from_hard_cap(563)
         );
-        // Prose max_tokens=2048 leaves Low untouched.
         assert_eq!(
             clamp_default_thinking_budget_for_request(low, 2048, false, false, false),
             low
         );
-        // Explicit override is never clamped.
         let explicit = ThinkingBudget::from_hard_cap(800);
         assert_eq!(
             clamp_default_thinking_budget_for_request(explicit, 512, false, false, true),
             explicit
         );
-        // /v1/realtime and query-string variants match WebSocket upgrade paths.
-        assert!(is_ws_upgrade_path("/v1/realtime"));
-        assert!(is_ws_upgrade_path("/v1/realtime?model=Qwen4-35B-A3B-NVFP4"));
+        assert!(!is_ws_upgrade_path("/v1/realtime"));
+        assert!(!is_ws_upgrade_path("/v1/realtime?model=Qwen4-35B-A3B-NVFP4"));
         assert!(is_ws_upgrade_path("/v1/ws/session"));
         assert!(!is_ws_upgrade_path("/v1/chat/completions"));
     }
@@ -10331,10 +9898,8 @@ mod tests {
             resolve_thinking_budget(ReasoningEffort::Low, Some(800), Some(400)),
             ThinkingBudget::from_hard_cap(800)
         );
-        // `0` is explicitly unbounded, in the body or the header.
         assert_eq!(resolve_thinking_budget(ReasoningEffort::High, Some(0), Some(400)), None);
         assert_eq!(resolve_thinking_budget(ReasoningEffort::High, None, Some(0)), None);
-        // Thinking off never gets a budget, whatever the request says.
         assert_eq!(resolve_thinking_budget(ReasoningEffort::Off, Some(500), Some(400)), None);
 
         assert_eq!(parse_thinking_budget_header([("x-other", "1")]), Ok(None));
@@ -10379,7 +9944,6 @@ mod tests {
         assert!(last.final_turn && last.cache_read && !last.cache_write);
         assert!(last.cache_key.is_some(), "the final turn may still read its blind checkpoint");
 
-        // No cache access means no key reaches the engine: ZDR, a deleted run, or no header.
         let zdr = admit(&track_g_headers(&[("x-perence-zdr", "true")]), TRACK_G_BODY, false);
         assert!(zdr.cache_key.is_none());
         assert!(admit(&TRACK_G_HEADERS, TRACK_G_BODY, true).cache_key.is_none());
@@ -10483,8 +10047,6 @@ mod tests {
         assert_eq!(c.cache_ttl_secs, 120);
         assert!(!c.zdr);
 
-        // A read-only follow-up (`x-perence-cache-write: false`) without a tool header must bind
-        // the exact same synthetic `(tool, release)` AAD so it opens the blind checkpoint sealed above.
         let read_only_headers = [
             ("x-perence-tenant-id", "tenant-raw"),
             ("x-perence-run-id", "run-raw-1"),
@@ -10500,7 +10062,6 @@ mod tests {
         assert_eq!(c_ro.tool, c.tool);
         assert_eq!(c_ro.release, c.release);
 
-        // Once tombstoned, the exact same untooled headers must be served as ZDR.
         let env2 = super::protocol::parse_request_envelope(headers, body);
         let adm2 = super::protocol::EngineAdmission::new(env2, headers, |t, r| {
             t == "tenant-raw" && r == "run-raw-1"
@@ -10713,7 +10274,6 @@ mod tests {
         let admission = admit(&headers, b"{}", false);
         assert!(admission.contract.is_none(), "a plain generic request synthesises no contract");
         assert_eq!(admission.tenant_id(), Some("fixture"));
-        // Read-only generic requests keep their run for accounting as well.
         let ro = [("x-perence-tenant-id", "fixture"), ("x-perence-run-id", "turn"), ("x-perence-cache-write", "false")];
         assert_eq!(admit(&ro, b"{}", false).run_id(), Some("turn"));
     }
@@ -10740,7 +10300,6 @@ mod tests {
         let grid = preprocess_image_bytes(&bytes, 1_048_576).expect("decode").grid_thw;
         let mut index = super::protocol::VisionHashIndex::default();
         index.insert(Some("acme"), sha, grid, Some("run-1"), now + Duration::from_secs(60));
-        // The host store evicted the embedding after the index recorded it.
         let mut store = VisionCacheStore::new(1 << 20, Duration::from_secs(300));
         let raw = vec![VisionImageInput::Bytes { sha256: sha, bytes: bytes.clone() }];
         let hash_only = vec![VisionImageInput::HashRef(sha)];
@@ -10757,7 +10316,6 @@ mod tests {
             "a hash-only reference to an evicted embedding asks for the bytes"
         );
 
-        // A live embedding is claimed, and the claim outlives a later eviction from the store.
         index.insert(Some("acme"), sha, grid, Some("run-1"), now + Duration::from_secs(60));
         let key = crate::gpu_engine::vision_cache_key(Some("acme"), &sha);
         let ttl = CacheRetentionPolicy::from_client(false, Some(Duration::from_secs(60)));
@@ -10769,7 +10327,6 @@ mod tests {
         assert_eq!(claim.grid_thw, [grid.0 as u32, grid.1 as u32, grid.2 as u32]);
         let images = super::protocol::prepare_images(&hash_only, &claims, 1_048_576).expect("prepare");
         assert_eq!(images[0].grid_thw, grid);
-        // Another tenant's index entry for the same image never yields acme's embedding.
         assert_eq!(
             super::protocol::claim_vision_embeddings(&mut index, &mut store, Some("globex"), &hash_only, true, now, wall),
             Err(vec![sha])
@@ -10804,7 +10361,6 @@ mod tests {
         assert_eq!(admission.tenant_id(), Some("acme"));
         assert_eq!(admission.run_id(), Some("generic-run-1"));
 
-        // DELETE arrives after admission, before this request publishes its vision grid.
         fence.delete("acme", "generic-run-1", now);
         let index = RwLock::new(super::protocol::VisionHashIndex::default());
         let recorded = super::protocol::record_fresh_vision_grids(
@@ -10887,7 +10443,6 @@ mod tests {
         let now = Instant::now();
         let mut idx = super::protocol::VisionHashIndex::with_capacity(2);
         assert!(idx.is_empty());
-        // Insert an expired entry plus a live entry.
         let expired_sha = [0xEEu8; 32];
         idx.insert(
             Some("acme"),
@@ -10905,7 +10460,6 @@ mod tests {
             now + Duration::from_secs(300),
         );
         assert_eq!(idx.len(), 2);
-        // Inserting a 3rd entry must evict the expired entry first while preserving the live one.
         let live_sha2 = [0x22u8; 32];
         idx.insert(
             Some("acme"),
@@ -10928,8 +10482,6 @@ mod tests {
         let now = Instant::now();
         let body = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
 
-        // 1. Generic request with NO priority header must default to Interactive in BOTH queue
-        //    admission (`admission.interactive`) and engine scheduling.
         let generic_headers: [(&str, &str); 0] = [];
         let env_generic = super::protocol::parse_request_envelope_with_ext(
             generic_headers,
@@ -10947,8 +10499,6 @@ mod tests {
             "generic request without x-perence-priority must default to interactive"
         );
 
-        // 2. Adding blind cache key + tenant + run (without explicit background priority) must NOT
-        //    silently demote the synthesized contract to Background.
         let blind_headers = [
             ("x-perence-cache-key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
             ("x-perence-tenant-id", "acme"),
@@ -10973,7 +10523,6 @@ mod tests {
             "synthesized blind-cache contract must not silently demote to Background"
         );
 
-        // 3. Explicit background priority is respected consistently everywhere.
         let bg_headers = [
             ("x-perence-priority", "background"),
             ("x-perence-cache-key", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
@@ -11001,8 +10550,6 @@ mod tests {
     #[test]
     fn tdd_http_streaming_lifecycle_invariants() {
         let src = include_str!("live_server.rs");
-        // 1. Chunked POST must consume trailing CRLF / trailers after `chunk_size == 0` so
-        //    disconnect detection (`stream.peek`) and Keep-Alive never see leftover bytes.
         let cb_start = src.find("async fn read_chunked_body(").expect("read_chunked_body");
         let cb_end = cb_start + 2200.min(src.len() - cb_start);
         let cb_body = &src[cb_start..cb_end];
@@ -11010,14 +10557,12 @@ mod tests {
             !cb_body.contains("if chunk_size == 0 {\n                break;\n            }"),
             "read_chunked_body must consume trailing headers + final CRLF after chunk_size == 0"
         );
-        // 2. HTTP request headers must be insertion-ordered, not randomized HashMap.
         let hdr_start = src.find("async fn read_http_request(").expect("read_http_request");
         let hdr_body = &src[hdr_start..hdr_start + 2000];
         assert!(
             !hdr_body.contains("let mut headers: HashMap<String, String>"),
             "HTTP request headers must use deterministic ordered storage, not HashMap"
         );
-        // 3. SSE streaming must defer HTTP 200 OK until first Token/Done (never write headers before next_event).
         let sse_start = src.find("if stream_mode {").expect("stream_mode");
         let sse_head = &src[sse_start..sse_start + 800];
         assert!(
@@ -11073,13 +10618,10 @@ mod tests {
 
         let now = Instant::now();
         let fence = qwen4_cache::RunDeletionFence::new(Duration::from_secs(60));
-        // Delete an unrelated tenant/run, then expire and prune its tombstone so `fence.floor`
-        // advances from 0 to 1.
         fence.delete("other-tenant", "other-run", now);
         let later = now + Duration::from_secs(61);
         assert_eq!(fence.prune_expired(later), 1);
 
-        // Admit a plain generic OpenAI request (no tenant/run headers).
         let body = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
         let headers: [(&str, &str); 0] = [];
         let env = super::protocol::parse_request_envelope_with_ext(
@@ -11106,17 +10648,14 @@ mod tests {
         use crate::qwen4_chat::{ReasoningEffort, ThinkingBudget};
 
         let low = ReasoningEffort::Low.default_thinking_budget();
-        // Tool calls under max_tokens=256 reserve >=62.5% (160 tok) for <tool_call> JSON.
         assert_eq!(
             clamp_default_thinking_budget_for_structured_output(low, 256, false, true, false),
             ThinkingBudget::from_hard_cap(96)
         );
-        // Plain non-tool, non-JSON requests keep full effort default.
         assert_eq!(
             clamp_default_thinking_budget_for_structured_output(low, 256, false, false, false),
             low
         );
-        // Explicit thinking_budget override is never clamped.
         let explicit = ThinkingBudget::from_hard_cap(200);
         assert_eq!(
             clamp_default_thinking_budget_for_structured_output(explicit, 256, false, true, true),
@@ -11167,7 +10706,6 @@ mod tests {
         gate.set_decode_ready();
         assert!(gate.is_decode_ready());
 
-        // Closing a fresh gate wakes waiters with None.
         let closing_gate = std::sync::Arc::new(ReadinessGate::<String>::new());
         let w2_gate = std::sync::Arc::clone(&closing_gate);
         let w2 = tokio::spawn(async move { w2_gate.wait_prefill_ready().await });
@@ -11219,17 +10757,14 @@ mod tests {
         lanes.push(FakeJob::Generate("gen-2"), true);
         lanes.push(FakeJob::Hibernate, false);
 
-        // Active Generate admissions are NEVER blocked by PrefillPrefix or Hibernate.
         assert_eq!(
             lanes.pop_batch_admission(never_cancelled, is_control, is_drain),
             Some(FakeJob::Generate("gen-1"))
         );
-        // Between decode ticks, `pop_control_only` pops PrefillPrefix immediately (no starvation!).
         assert_eq!(
             lanes.pop_control_only(never_cancelled, is_inline),
             Some(FakeJob::PrefillPrefix("ws-draft-1"))
         );
-        // Next Generate still admits cleanly, and Hibernate also runs inline when queued.
         assert_eq!(
             lanes.pop_batch_admission(never_cancelled, is_control, is_drain),
             Some(FakeJob::Generate("gen-2"))
@@ -11238,7 +10773,6 @@ mod tests {
             lanes.pop_control_only(never_cancelled, is_inline),
             Some(FakeJob::Hibernate)
         );
-        // DebugProfile still drains batches as before.
         assert!(is_ws_inline_control_kind(WsControlKind::Prewarm));
         assert!(is_ws_inline_control_kind(WsControlKind::RecentTraces));
         assert!(is_ws_inline_control_kind(WsControlKind::PurgeDeviceCaches));
@@ -11254,7 +10788,6 @@ mod tests {
     fn tdd_codex_4_ws_commit_vision_splice_expands_image_pads_and_builds_3d_mrope() {
         use crate::qwen4_tokenizer::{IMAGE_PAD_ID, VISION_END_ID, VISION_START_ID};
 
-        // Tiny valid 28x28 RGB PNG as a data URL.
         let img = image::RgbImage::from_pixel(28, 28, image::Rgb([12, 34, 56]));
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgb8(img)

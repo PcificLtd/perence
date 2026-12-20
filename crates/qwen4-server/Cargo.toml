@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+pro6000-v51 = []
 default = []
 cuda = ["qwen4-model/cuda", "qwen4-kernels/cuda"]
 rdma = ["qwen4-rdma/rdma"]

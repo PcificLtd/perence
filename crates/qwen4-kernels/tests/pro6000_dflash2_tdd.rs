@@ -1,10 +1,3 @@
-//! Wave 1A-1 (RTX PRO 6000, sm_120a): batched multi-slot DFlash2 drafter kernels.
-//!
-//! The kernels live in `kernels/qwen4_sm120_pro6000_dflash2.cuh`. These tests pin the source
-//! contract (names, parameter counts, PDL hooks, no 16-slot caps) and check, on the CPU, that a
-//! reference that mirrors each batched kernel's grid / slicing math produces exactly what the
-//! existing single-slot kernel semantics produce when run once per slot.
-
 mod common;
 
 use half::{bf16, f16};
@@ -18,10 +11,6 @@ const NUM_KV_HEADS: usize = 2;
 const RING_TOKENS: usize = 2048;
 const RING_LEN: usize = RING_TOKENS * NUM_KV_HEADS * HEAD_DIM;
 
-// ---------------------------------------------------------------------------------------------
-// Source contract
-// ---------------------------------------------------------------------------------------------
-
 fn header_source() -> String {
     common::load_all_sm120_sources()
 }
@@ -33,7 +22,6 @@ fn strip_line_comments(src: &str) -> String {
         .join("\n")
 }
 
-/// Returns (parameter count, body) of `extern "C" __global__ ... void name(...)`.
 fn kernel_signature(src: &str, name: &str) -> (usize, String) {
     let needle = format!("void {name}(");
     let start = src
@@ -146,10 +134,6 @@ fn header_has_no_sixteen_slot_caps_and_supports_wide_batches() {
     assert!(bf.contains("B > 1024") && bf.contains("acc[4][4]"));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Shared helpers
-// ---------------------------------------------------------------------------------------------
-
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     (0..len)
@@ -188,10 +172,6 @@ fn assert_close(actual: &[f32], expected: &[f32], atol: f32, label: &str) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Batched FP8 / BF16 Tensor Core GEMM
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 struct GemmDims {
     n: usize,
@@ -200,7 +180,6 @@ struct GemmDims {
     add_residual: bool,
 }
 
-/// Weight row source shared by both refs: FP8 E4M3 with per-row scale, or BF16.
 enum Weights<'a> {
     Fp8 { w: &'a [u8], row_scale: &'a [f32] },
     Bf16 { w: &'a [f32] },
@@ -234,7 +213,6 @@ fn store_out(y: &mut [f32], o: usize, val: f32, add_residual: bool) {
     };
 }
 
-/// Single-slot V17 / V18 semantics: `1 <= B <= 8`, Y[col, row] for col < B.
 fn gemv_tc_b8_ref(w: &Weights<'_>, x: &[f32], y: &mut [f32], d: GemmDims) {
     assert!((1..=8).contains(&d.b));
     for col in 0..d.b {
@@ -245,8 +223,6 @@ fn gemv_tc_b8_ref(w: &Weights<'_>, x: &[f32], y: &mut [f32], d: GemmDims) {
     }
 }
 
-/// Mirrors the V25 grid: block (bx, by) = 16 rows x 32 tokens, sub-tile mt = 8 tokens, thread
-/// (l = tid >> 2, j = tid & 3) stores element col = 2 (l & 3) + (j & 1), row = (l >> 2) + 8 (j >> 1).
 fn gemm_tc_batched_ref(w: &Weights<'_>, x: &[f32], y: &mut [f32], d: GemmDims, writes: &mut [u32]) {
     assert!(d.n.is_multiple_of(16) && d.k.is_multiple_of(64) && (1..=1024).contains(&d.b));
     for by in 0..d.b.div_ceil(32) {
@@ -358,17 +334,12 @@ fn batched_bf16_gemm_b40_crosses_32_token_tile_and_matches_per_slot() {
     check_batched_gemm_matches_per_slot(&weights, n, k, 40, true);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Embed + tail-row gather
-// ---------------------------------------------------------------------------------------------
-
 #[test]
 fn multi_slot_embed_and_tail_gather_mappings() {
     let (c_slots, block_size, vocab, mask_id) = (3usize, 8usize, 6usize, 5i32);
     let table = bf16_vec(vocab * HIDDEN, 41, 1.0);
     let anchors = [2i32, 0, 4];
 
-    // Embed: grid (8, C * block_size), element d = blockIdx.x * 256 + tid.
     let mut out = vec![0.0f32; c_slots * block_size * HIDDEN];
     for r in 0..c_slots * block_size {
         let (c, k) = (r / block_size, r % block_size);
@@ -381,7 +352,6 @@ fn multi_slot_embed_and_tail_gather_mappings() {
         }
     }
     for (c, &anchor) in anchors.iter().enumerate() {
-        // Single-slot V15 embed for slot c.
         for b in 0..block_size {
             let tok = if b == 0 { anchor } else { mask_id } as usize;
             let row = &out[(c * block_size + b) * HIDDEN..(c * block_size + b + 1) * HIDDEN];
@@ -389,7 +359,6 @@ fn multi_slot_embed_and_tail_gather_mappings() {
         }
     }
 
-    // Tail gather: grid (8, C * (block_size - 1)), row r -> src row c * block_size + 1 + r % (bs - 1).
     let tail = block_size - 1;
     let mut gathered = vec![0.0f32; c_slots * tail * HIDDEN];
     let mut gathered_f16 = vec![0.0f32; c_slots * tail * HIDDEN];
@@ -417,10 +386,6 @@ fn multi_slot_embed_and_tail_gather_mappings() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// QK norm + RoPE + ring write
-// ---------------------------------------------------------------------------------------------
-
 struct RopeCfg {
     eps: f32,
     theta: f32,
@@ -432,7 +397,6 @@ struct Rings<'a> {
     v: &'a mut [f32],
 }
 
-/// Exact V15 per-head math: RMS norm, FP64 range-reduced NeoX RoPE (BF16 head in, FP32 out).
 fn norm_rope_head(head: &[f32], w: &[f32], pos: i32, cfg: &RopeCfg) -> [f32; HEAD_DIM] {
     let ss: f32 = head.iter().map(|x| x * x).sum();
     let inv = 1.0 / ((ss / HEAD_DIM as f32) + cfg.eps).sqrt();
@@ -498,7 +462,6 @@ fn row_width(write_ctx: bool) -> usize {
     }
 }
 
-/// Single-slot V15: row b at position d_start_pos + b into one slot's ring.
 fn qk_norm_rope_v15_ref(
     qkv: &mut [f32],
     norms: (&[f32], &[f32]),
@@ -520,7 +483,6 @@ fn qk_norm_rope_v15_ref(
     }
 }
 
-/// V25 multi-slot: row b at d_row_positions[b] into ring slot d_row_slots[b].
 fn qk_norm_rope_multi_slot_ref(
     qkv: &mut [f32],
     norms: (&[f32], &[f32]),
@@ -560,7 +522,6 @@ fn multi_slot_ctx_ingest_variable_lengths_and_ring_wraparound_matches_per_slot()
         .into_iter()
         .map(|v| bf16r(1.0 + v))
         .collect();
-    // Logical slot -> physical ring slot, accepted count, first position (slot 1 crosses 2048).
     let phys = [2usize, 0, 1];
     let accepted = [3usize, 5, 2];
     let starts = [5i32, 2045, 4100];
@@ -614,7 +575,6 @@ fn multi_slot_ctx_ingest_variable_lengths_and_ring_wraparound_matches_per_slot()
         assert_bits_eq(&bv[p * RING_LEN..(p + 1) * RING_LEN], &sv, "v ring");
         row0 += accepted[c];
     }
-    // Wraparound landed at ring rows 2045, 2046, 2047, 0, 1 of physical slot 0.
     for ring_row in [2045usize, 2047, 0, 1] {
         let o = ring_row * NUM_KV_HEADS * HEAD_DIM;
         assert_ne!(
@@ -686,10 +646,6 @@ fn multi_slot_draft_rope_in_place_matches_per_slot() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// Multi-slot sliding-window attention (split-KV partials + V15 reduce)
-// ---------------------------------------------------------------------------------------------
-
 struct AttnIn<'a> {
     qkv: &'a [f32],
     k_rings: &'a [f32],
@@ -701,8 +657,6 @@ struct AttnIn<'a> {
     is_causal: bool,
 }
 
-/// Single-slot attention math in FP64: query qb of a slot attends ring positions
-/// [max(0, prefix + qb - 2047), prefix) plus block keys kb <= qb (all when not causal).
 fn attn_single_slot_ref(
     qkv: &[f32],
     k_ring: &[f32],
@@ -757,8 +711,6 @@ fn attn_single_slot_ref(
     out
 }
 
-/// Mirrors the V25 grid (2, num_splits, C * block_size / 2): per-slot ring / prefix / qkv slicing,
-/// split ranges cut from the tok_pair union window, BF16 P, partials at global row slot * bs + qb.
 fn attn_multi_slot_partials_ref(
     a: &AttnIn<'_>,
     num_splits: usize,
@@ -840,7 +792,6 @@ fn attn_multi_slot_partials_ref(
     (po, pm, pl)
 }
 
-/// Existing `dflash2_attn_splitkv_reduce_v15_sm120` with B = C * block_size.
 fn splitkv_reduce_v15_ref(
     po: &[f32],
     pm: &[f32],
@@ -909,7 +860,6 @@ fn multi_slot_sliding_attention_c4_k8_matches_per_slot() {
             }
         }
     }
-    // d_slot_ids == nullptr maps logical slot c to ring c.
     let identity = AttnIn {
         qkv: &qkv,
         k_rings: &k_rings,
@@ -933,10 +883,6 @@ fn multi_slot_sliding_attention_c4_k8_matches_per_slot() {
     );
     assert_close(&out[3 * rows..], &expect, 2e-2, "identity slot map");
 }
-
-// ---------------------------------------------------------------------------------------------
-// Multi-slot CandidateSelector walk
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct SelCfg {
@@ -976,7 +922,6 @@ impl SelOut {
     }
 }
 
-/// Exact V15 single-slot walk (CPU arithmetic for the device fast-math ops).
 fn selector_walk_v15_ref(inp: &SelIn<'_>, out: &mut SelOut, cfg: SelCfg) {
     let SelCfg {
         num_steps,
@@ -1042,7 +987,6 @@ fn selector_walk_v15_ref(inp: &SelIn<'_>, out: &mut SelOut, cfg: SelCfg) {
     }
 }
 
-/// V25: block c slices every per-slot input / output exactly as the kernel does.
 fn selector_walk_multi_slot_ref(inp: &SelIn<'_>, out: &mut SelOut, cfg: SelCfg, c_slots: usize) {
     let SelCfg {
         num_steps,
@@ -1110,7 +1054,6 @@ fn check_selector(inv_temps: [f32; 4], greedy_flags: [u32; 4]) {
     selector_walk_multi_slot_ref(&inp, &mut batched, cfg, c_slots);
 
     for c in 0..c_slots {
-        // Independent per-slot buffers, as the single-slot kernel would see them.
         let cid = cand_ids[c * per_slot..(c + 1) * per_slot].to_vec();
         let un = unary[c * per_slot..(c + 1) * per_slot].to_vec();
         let pj = proj[c * cfg.num_steps * cfg.state_rank..(c + 1) * cfg.num_steps * cfg.state_rank]
@@ -1171,13 +1114,8 @@ fn multi_slot_candidate_selector_greedy_c4_steps7_matches_per_slot() {
 #[test]
 fn multi_slot_candidate_selector_t02_c4_steps7_matches_per_slot() {
     check_selector([5.0; 4], [0; 4]);
-    // Mixed per-slot sampling: slot 1 greedy by temperature, slot 2 greedy by rng[3] flag.
     check_selector([5.0, 0.0, 5.0, 2.0], [0, 0, 1, 0]);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Batched shortlist NVFP4 lm_head Top-K partials
-// ---------------------------------------------------------------------------------------------
 
 struct ShortlistW<'a> {
     w_u8: &'a [u8],
@@ -1206,8 +1144,6 @@ impl ShortlistW<'_> {
     }
 }
 
-/// Block bx's Top-K over the shortlist entries its 8 warps scan (idx = bx * 8 + w + m * grid_x * 8),
-/// descending with lowest-id ties, padded with (-inf, -1).
 fn shortlist_block_topk(
     w: &ShortlistW<'_>,
     x: &[f32],
@@ -1225,7 +1161,6 @@ fn shortlist_block_topk(
     cands
 }
 
-/// Single V21 launch, 1 <= B <= 8: partials [B, grid_x, top_k].
 fn shortlist_topk_v21_ref(
     w: &ShortlistW<'_>,
     x: &[f32],
@@ -1248,7 +1183,6 @@ fn shortlist_topk_v21_ref(
     (vals, ids)
 }
 
-/// V25 grid (grid_x, ceil(B / 8)): slice by = tokens b_base .. b_base + b_cnt.
 fn shortlist_topk_batched_ref(
     w: &ShortlistW<'_>,
     x: &[f32],
@@ -1312,7 +1246,6 @@ fn batched_shortlist_lmhead_b21_three_slots_matches_per_slot_launches() {
         "full coverage"
     );
 
-    // 3 slots x 7 drafts, launched as V21 calls of <= 8 tokens.
     for base in (0..b).step_by(8) {
         let cnt = (b - base).min(8);
         let (sv, si) = shortlist_topk_v21_ref(&w, &x[base * k..], cnt, top_k, grid_x);
@@ -1321,7 +1254,6 @@ fn batched_shortlist_lmhead_b21_three_slots_matches_per_slot_launches() {
         assert_eq!(&bi[span], &si[..], "partial ids");
     }
 
-    // Merging each token's partials gives the brute-force shortlist Top-K.
     for t in 0..b {
         let mut merged: Vec<(f32, i32)> = (0..grid_x * top_k)
             .map(|j| (bv[t * grid_x * top_k + j], bi[t * grid_x * top_k + j]))
@@ -1339,9 +1271,6 @@ fn batched_shortlist_lmhead_b21_three_slots_matches_per_slot_launches() {
 
 #[test]
 fn dflash2_rope_fp64_precision_at_1m_context() {
-    // 1. Both DFlash2 RoPE kernels (V15 single-stream and V25 multi-slot) must compute
-    //    `inv_freq`, `pos * inv_freq`, and 2*pi range reduction in `double` precision so
-    //    512K..1M context positions do not suffer float32 mantissa cancellation.
     let dflash2_src = include_str!("../kernels/sm120/dflash2.cuh");
 
     let extract = |src: &str, sym: &str| -> String {
@@ -1376,9 +1305,6 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
         );
     }
 
-    // 2. Numerical proof at pos = 524_288 and pos = 1_048_576:
-    //    FP32 phase computation drifts by > 1e-2 rad at 1M, while FP64 range-reduced phase
-    //    matches exact f64 sin/cos within 1e-6 across all 64 pairs.
     let theta_f64 = 10_000_000.0f64;
     let theta_f32 = 10_000_000.0f32;
     let two_pi_f64 = std::f64::consts::TAU;
@@ -1389,19 +1315,16 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
     let mut max_f64_err = 0.0f64;
     for pos in [524_288i32, 1_048_576i32] {
         for pair in 0..64usize {
-            // Exact reference
             let inv_exact = (-(2.0 * pair as f64 / 128.0) * theta_f64.ln()).exp();
             let ang_exact = pos as f64 * inv_exact;
             let (s_ref, c_ref) = ang_exact.sin_cos();
 
-            // Kernel FP64 range reduction -> f32 sin_cos
             let red_f64 = (ang_exact - (ang_exact * inv_two_pi_f64).round_ties_even() * two_pi_f64) as f32;
             let (s_f64, c_f64) = red_f64.sin_cos();
             max_f64_err = max_f64_err
                 .max((s_f64 as f64 - s_ref).abs())
                 .max((c_f64 as f64 - c_ref).abs());
 
-            // Broken FP32 phase computation
             let inv_f32 = (-(2.0f32 * pair as f32 / 128.0f32) * theta_f32.ln()).exp();
             let ang_f32 = pos as f32 * inv_f32;
             let red_f32 = ang_f32 - (ang_f32 * (1.0f32 / two_pi_f32)).round_ties_even() * two_pi_f32;
@@ -1423,8 +1346,6 @@ fn dflash2_rope_fp64_precision_at_1m_context() {
 
 #[test]
 fn pro6000_kernel_audit_fixes_v30_splits_1024_shortlist_and_64bit_splitkv() {
-    // Bug 1: V30/V31/V33 LM-head kernels must allow runtime nvb up to 564 (covering 188-SM PRO 6000
-    // 2x=376 and 3x=564 splits) while preserving legacy `#define V30_LM_MAX_SPLITS 340` for 5090 tests.
     let all_src = header_source();
     assert!(
         all_src.contains("#define V30_LM_MAX_SPLITS 340"),
@@ -1439,13 +1360,11 @@ fn pro6000_kernel_audit_fixes_v30_splits_1024_shortlist_and_64bit_splitkv() {
         "v30/v31/v33 LM-head kernels must guard nvb against V30_LM_MAX_SPLITS_RUNTIME (564)"
     );
 
-    // Bug 2: V29 batched shortlist lm_head must accept B up to 1024 (C=64 x K=16 on PRO 6000).
     assert!(
         all_src.contains("if (B < 1 || B > 1024 || top_k <= 0"),
         "dflash2_shortlist_lmhead_dynlen_v29_sm120 must allow B <= 1024 (C=64 x K=16)"
     );
 
-    // Bug 3: fused_full_attn_decode_fp8_d256_impl must use int64_t for kp_start/kp_end split math.
     let impl_pos = all_src
         .find("void fused_full_attn_decode_fp8_d256_impl(")
         .expect("fused_full_attn_decode_fp8_d256_impl");

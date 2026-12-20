@@ -27,13 +27,37 @@ use super::boot_and_vmm::*;
 use super::moe_and_layers::*;
 use super::config_and_types::cuda_memcpy2d_abi::CuMemcpy2D;
 
-
+fn constrained_verify_batch(
+    rows: &[DecodeRow<'_>],
+    slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
+    slot_drafts: &[Option<SlotDraftState>],
+) -> bool {
+    rows.iter().any(|r| {
+        slot_grammars.get(r.slot).is_some_and(Option::is_some)
+            || slot_drafts.get(r.slot).and_then(Option::as_ref)
+                .is_some_and(|state| state.tool_grammar.is_some())
+    })
+}
 
 impl LiveQwen4Engine {
+    fn select_concurrent_width(
+        &self,
+        bursts: &[usize],
+        lengths: &[usize],
+        emas: &[f32],
+        limits: (usize, usize, usize),
+        constrained: bool,
+    ) -> usize {
+        let manual = self.wave3c.concurrent_spec_max_k;
+        let k = super::select_adaptive_spec_k_v10(
+            bursts, lengths, emas, limits, manual, self.hardware_profile.unified_memory,
+        );
+        super::grouped_verify_width(
+            limits.1, k, self.wave3c.w4a4_prefill_min_b, self.hardware_profile.sm_count,
+            constrained, manual,
+        )
+    }
 
-    /// BF16 DFlash2 tap rows of a non-speculative concurrent step (`[C, 10240]` at the start of
-    /// `spec.dflash2_verify_taps`), or `0` without a speculative pool or DFlash2. Fixed for the
-    /// pool's lifetime, so captured decode graphs stay valid.
     pub(in crate::gpu_engine) fn concurrent_ring_taps(&self, pool: &ConcurrentGpuPool) -> u64 {
         match (&pool.spec, &self.dflash2) {
             (Some(spec), Some(_)) => spec.dflash2_verify_taps.device_ptr(),
@@ -41,10 +65,6 @@ impl LiveQwen4Engine {
         }
     }
 
-    /// Keeps each speculative slot's DFlash2 ring in step with a non-speculative concurrent
-    /// step: ingests row `c`'s taps at its fed position for every eligible slot (and re-anchors
-    /// gapped/empty rings when V31 partial-ring attention is loaded), so the next tick may run
-    /// a speculative round. Launch-only.
     pub(in crate::gpu_engine) fn ingest_concurrent_ring_rows(
         &self,
         pool: &mut ConcurrentGpuPool,
@@ -90,13 +110,6 @@ impl LiveQwen4Engine {
         self.launch_spec_ingest(spec, &ingest, &runs)
     }
 
-    /// One iteration-level decode step over `rows` (`C = 1..=16` slots, row `c` = one slot's
-    /// next token): ONE batched 40-layer forward at `B = C` (per-slot GDN state, paged FP8
-    /// attention, per-slot Layer-1 PLE, expert-major MoE reading each unique expert once),
-    /// then the fused NVFP4 `lm_head` top-32 in chunks of <= 8 rows and per-slot sampling.
-    /// Embedding -> 40 layers at `B = C` (per-slot GDN state, paged attention, Layer-1 PLE on
-    /// each row's own conv state) -> final HC mix. Launch-only (no host syncs, no H2D), so it
-    /// can be captured into a [`ConcurrentDecodeGraph`]. Returns the FP16 `x` of the final mix.
     pub(in crate::gpu_engine) fn launch_concurrent_forward(
         &self,
         pool: &ConcurrentGpuPool,
@@ -108,8 +121,6 @@ impl LiveQwen4Engine {
         let stream = self.backend.raw_stream();
         let c_i32 = c as i32;
         let ple_active = !ple_states.is_empty();
-        // Wave 4.13: Execute VRAM-resident Engram gather INSIDE `ConcurrentDecodeGraph`
-        // (eliminating the 116.8 us/step eager launch + sync gap around `engram_gather` on C=4!).
         if ple_active
             && let Some(ref desc) = self.engram_ats_gpu
             && desc.vram_resident
@@ -121,7 +132,6 @@ impl LiveQwen4Engine {
         let mut p_tok = self.scratch.token_ids.device_ptr();
         let mut p_hc = self.scratch.hc_streams.device_ptr();
         let mut b_arg = c_i32;
-        // SAFETY: Kernel arguments match `embed_tokens_to_hc4`.
         unsafe {
             let mut args: [*mut c_void; 4] = [
                 (&mut p_emb as *mut u64).cast(),
@@ -193,10 +203,6 @@ impl LiveQwen4Engine {
         launch_hc_mix(&self.dense_ctx(), &self.final_hc, &self.scratch, c_i32, &mut hc_state)
     }
 
-    /// Stage-1 Top-32 partials `[b, nvb, 32]` (raw logits + ids) into
-    /// `spec.lmhead_stage1_vals / ids` for `b = 1..=spec.b_max` FP32 hidden rows at `x_f32`
-    /// (`[b, 2048]`). When `vocab_mask` is `Some((ptr, words))` and V31 masked `lm_head` is
-    /// loaded, disallowed tokens are masked to `-inf` strictly BEFORE top-32 selection.
     pub(in crate::gpu_engine) fn launch_batched_lmhead_stage1_v25_masked(
         &self,
         spec: &ConcurrentSpecPool,
@@ -204,7 +210,6 @@ impl LiveQwen4Engine {
         b: usize,
         vocab_mask: Option<(u64, usize)>,
     ) -> Result<Option<usize>> {
-        // Fail closed: never launch an unmasked GPU `lm_head` when a grammar mask was requested.
         let use_fused_v27 = self.wave3c.v27_fused_lmhead
             && self.wave3c.lm_head_ts.is_some()
             && matches!(self.lm_head, DenseWeight::Nvfp4 { .. });
@@ -274,7 +279,6 @@ impl LiveQwen4Engine {
                     p_apk, p_asc, p_ags, p_w, p_wsc, p_ts, p_vals, p_ids, b_arg, v_arg,
                     blocks, p_mask, mw
                 ];
-                // SAFETY: Kernel arguments match `lmhead_nvfp4_w4a4_topk32_masked_v31_sm120` (13 args, 64-row slab).
                 unsafe {
                     launch_pdl_if_supported(
                         masked_fn, dims.0, dims.1, 0, ctx.stream, ctx.use_pdl, args,
@@ -291,10 +295,6 @@ impl LiveQwen4Engine {
         Ok(Some(nvb))
     }
 
-    /// Flushes all slices packed into the active 128 KiB ring frame of `self.ctrl_mapped` to
-    /// the GPU in ONE `copy_mapped_slices_sm120` launch (zero pageable `cuMemcpyHtoDAsync_v2`
-    /// calls), then advances `ctrl_ring_slot` across 16 independent frames so consecutive
-    /// async launches never overwrite in-flight host-mapped descriptors or payloads.
     pub(in crate::gpu_engine) fn flush_mapped_ctrl_slices(&mut self, stream: *mut c_void) -> Result<()> {
         const CTRL_RING_FRAMES: usize = 16;
         const CTRL_FRAME_BYTES: usize = 128 * 1024;
@@ -317,7 +317,6 @@ impl LiveQwen4Engine {
             let mut p_off = base_dev + super::MappedSlicePacker::SRC_OFFS_OFF as u64;
             let mut p_len = base_dev + super::MappedSlicePacker::BYTE_LENS_OFF as u64;
             let mut n_slices = self.ctrl_packer.len() as i32;
-            // SAFETY: Kernel arguments match `copy_mapped_slices_sm120` (5 args).
             unsafe {
                 let mut args: [*mut c_void; 5] = [
                     (&mut p_base as *mut u64).cast(),
@@ -331,7 +330,6 @@ impl LiveQwen4Engine {
         } else {
             let slice = &mapped.as_slice()[frame_off..frame_end];
             for (dst, off, len) in self.ctrl_packer.slices() {
-                // SAFETY: Source slice lives in pinned `ctrl_mapped`; stream-ordered upload.
                 unsafe {
                     self.backend
                         .copy_htod_async_on_stream(dst, &slice[off..off + len], stream)?;
@@ -343,9 +341,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Packs `(dst, bytes)` into the active 128 KiB ring frame of `self.ctrl_mapped` (flushing
-    /// and advancing to the next frame if full), or falls back to `memcpy_htod_async` only if
-    /// `ctrl_mapped` could not be allocated.
     pub(in crate::gpu_engine) fn push_mapped_ctrl_slice(
         &mut self,
         dst: u64,
@@ -382,18 +377,12 @@ impl LiveQwen4Engine {
         self.mem_ops.memcpy_htod_async(dst, bytes, stream)
     }
 
-    /// Steps 1-2 of every concurrent step: per-row `(slot, live SSM bank)` SSM / conv pointer
-    /// tables (rebuilt only when that mapping changed; a speculative round flips banks) and
-    /// per-row page tables (only rows whose table changed), packed via zero-copy `ctrl_mapped`.
     pub(in crate::gpu_engine) fn stage_concurrent_slot_tables(
         &mut self,
         pool: &mut ConcurrentGpuPool,
         rows: &[DecodeRow<'_>],
     ) -> Result<()> {
         use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
-        // Validate all page-table lengths BEFORE queueing any slices or updating cached host
-        // state so an error can never leave `pool.row_slots` / `pool.row_tables` out of sync
-        // with the GPU tables.
         for r in rows {
             if r.page_table.len() > pool.max_pages_per_seq {
                 bail!(
@@ -494,9 +483,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Partitions `rows` into speculative-eligible indices and plain-only `(index, veto)` pairs,
-    /// allowing partial-ring drafting when the V31 kernel is loaded and gating low-acceptance
-    /// slots via `SlotSpecTracker` and the active [`crate::adaptive_ecu::SchedMode`].
     pub(in crate::gpu_engine) fn partition_concurrent_spec_rows(
         &self,
         pool: &ConcurrentGpuPool,
@@ -541,13 +527,27 @@ impl LiveQwen4Engine {
             use crate::adaptive_ecu::SchedMode;
             let active_c = rows.len();
             let unified = self.hardware_profile.unified_memory;
-            let eff_k = super::select_adaptive_spec_k_v10(
-                &[0],
-                &[CONCURRENT_SPEC_K - 1],
-                &[2.4],
-                (self.scratch.max_b, active_c, k),
-                self.wave3c.concurrent_spec_max_k,
-                unified,
+            let constrained = constrained_verify_batch(rows, slot_grammars, slot_drafts);
+            let live = self.hardware_profile.sm_count == qwen4_core::RTX_PRO_6000_SM_COUNT
+                && self.sched_mode == SchedMode::EcuAdaptive
+                && active_c >= 5
+                && self.wave3c.concurrent_spec_max_k.is_none()
+                && !constrained;
+            let (mean, max_rows) = if live {
+                let mean = super::admission_mean_emit(
+                    &sp.slot_spec_trackers,
+                    rows.iter().map(|r| r.slot),
+                );
+                (mean, self.scratch.max_b.min(sp.b_max))
+            } else {
+                (2.4, self.scratch.max_b)
+            };
+            let eff_k = self.select_concurrent_width(
+                if live { &[] } else { &[0] },
+                if live { &[] } else { &[CONCURRENT_SPEC_K - 1] },
+                &[mean],
+                (max_rows, active_c, k),
+                constrained,
             );
             let use_fused_v27 = self.wave3c.v27_fused_lmhead
                 && self.wave3c.lm_head_ts.is_some()
@@ -633,11 +633,6 @@ impl LiveQwen4Engine {
         part
     }
 
-    /// Memory-bounds admission check for per-slot speculative decode: returns `true` when the
-    /// speculative pool, DFlash2, V25 kernels, and NVFP4 `lm_head` are ready, V31 partial-ring
-    /// attention is loaded whenever any slot lacks a full ring, and every row fits `k` rows of
-    /// KV/context/pool memory (per-slot sampling penalties, low acceptance, or empty rings ride
-    /// inside the same pass at `slot_draft_lens[c] = 0`).
     pub(in crate::gpu_engine) fn can_run_concurrent_spec_memory_bounds_rows(
         &self,
         pool: &ConcurrentGpuPool,
@@ -686,20 +681,6 @@ impl LiveQwen4Engine {
         )
     }
 
-    /// Stage 1 of a speculative round for `c` slots (`B = c * 8` rows, controls already on
-    /// the device: `d_anchors`, `d_base_pos`, `d_slot_ids`, `d_row_pos` / `d_row_slots` of
-    /// the block rows, the draft half of `d_sample_f32` / `d_rng_u32`): the batched 5-layer
-    /// FP8 DFlash2 block pass over every slot's ring (the single-stream `emit_dflash2_draft`
-    /// op order: input RMSNorm, pre conv, QKV, QK norm + RoPE, sliding attention, O, post
-    /// conv + RMSNorm, pre conv, gate / up + SwiGLU, down, post conv + next RMSNorm), then
-    /// the final norm, `hidden_proj` and the shortlist `lm_head` Top-32 of the `c * 7` MASK
-    /// rows, their `T = 1` softmax, and one candidate-selector walk per slot into
-    /// `d_draft_ids [c, 7]` and `d_draft_topk_* [c, 7, 32]`. Launch-only.
-    /// Graph A: [`Self::launch_spec_draft`] through a per-`c` CUDA graph. Every draft kernel
-    /// argument is a fixed pool / engine address or a function of `c`, except the shortlist
-    /// length, which `dflash2_shortlist_lmhead_dynlen_v29_sm120` reads from `d_short_len`;
-    /// so with that kernel on, a `c`'s first round runs eagerly, its second captures and
-    /// later rounds replay (bounded LRU, a failed capture keeps that `c` eager).
     pub(in crate::gpu_engine) fn launch_spec_draft_graphed(
         &mut self,
         spec: &mut ConcurrentSpecPool,
@@ -769,14 +750,12 @@ impl LiveQwen4Engine {
             spec.blk_norm.device_ptr(),
             spec.blk_conv.device_ptr(),
         );
-        // `[B, 512]` conv coefficients live in `tail_hidden` until the layers are done.
         let b_coeffs = spec.tail_hidden.device_ptr();
         let (b_qkv, b_attn) = (spec.blk_qkv.device_ptr(), spec.blk_attn_out.device_ptr());
         let rings = spec.dflash2_rings.device_ptr();
         let (row_slots, row_pos) = (spec.d_row_slots.device_ptr(), spec.d_row_pos.device_ptr());
         const CONV_PROJ_N: usize = 512;
 
-        // 1. Row c * 8 embeds slot c's anchor, rows c * 8 + 1..8 the MASK token.
         let mut p_emb = self.embed_tokens.device_ptr();
         let mut p_anchor = spec.d_anchors.device_ptr();
         let mut mask = d.cfg.mask_token_id;
@@ -791,7 +770,6 @@ impl LiveQwen4Engine {
             &mut kernel_args![p_emb, p_anchor, mask, p_out, c_a, blk_a],
         )?;
 
-        // 2. Five layers over all B rows.
         let conv_rmsnorm = dl.k.conv_rmsnorm_v19.filter(|_| dl.v19);
         let splits = V21_DFLASH2_SPLITKV_SPLITS as i32;
         let mut x = b_h;
@@ -890,7 +868,6 @@ impl LiveQwen4Engine {
             launch_v25_gemm_fp8(&dl, k, fp8, fl.down, (spec.blk_mlp_mid.device_ptr(), b_h), b)?;
             match conv_rmsnorm {
                 Some(func) => {
-                    // The next layer's input RMSNorm, or the final norm (no residual out).
                     let (norm_w, residual_out) = match d.layout.layers.get(l + 1) {
                         Some(next) => (d.w(next.input_norm), b_res),
                         None => (d.w(d.layout.norm), 0),
@@ -915,8 +892,6 @@ impl LiveQwen4Engine {
             launch_dflash2_rmsnorm(&dl, x, b_res, d.w(d.layout.norm), b_norm, 0, b)?;
         }
 
-        // 3. MASK rows 1..8 of every slot -> `[c * 7, 2048]` BF16 (selector state) + FP16
-        // (shortlist lm_head input, in `blk_attn_out`).
         let tail = spec.tail_hidden.device_ptr();
         {
             let (mut p_src, mut p_bf16, mut p_fp16) = (b_norm, tail, b_attn);
@@ -972,7 +947,6 @@ impl LiveQwen4Engine {
             let mut p_ags = s.v26_x_gs.device_ptr();
             let mut rows_a = tail_rows as i32;
             let mut k_a = *lm_k;
-            // SAFETY: Kernel arguments match `nvfp4_quantize_rows_fp16_v33_sm120` (6 args).
             unsafe {
                 launch_pdl_if_supported(
                     q16_fn,
@@ -994,7 +968,6 @@ impl LiveQwen4Engine {
             let mut b_a = tail_rows as i32;
             let mut blocks = num_partials;
             let dims = v30_lmhead_dims(tail_rows, nvb);
-            // SAFETY: Kernel arguments match `dflash2_shortlist_lmhead_w4a4_v33_sm120` (12 args).
             unsafe {
                 launch_pdl_if_supported(
                     w4a4_fn,
@@ -1027,7 +1000,6 @@ impl LiveQwen4Engine {
                 &mut kernel_args![p_w, p_s, ts, p_x, p_short, p_short_len, k_a, b_a, tk, p_pv, p_pi],
             )?;
         }
-        // Stage 2 under the drafter's fixed `T = 1` control (as `emit_dflash2_topk_reduce`).
         let Some(reduce_fn) = k.gpu_topk_softmax_filter_reduce.as_ref() else {
             bail!("concurrent speculative draft needs `gpu_topk_softmax_filter_reduce`");
         };
@@ -1048,9 +1020,6 @@ impl LiveQwen4Engine {
                 p_pvals, p_pids, np, ptk, p_sf32, p_ru32, substream, p_oid, p_oprob, p_olen,
                 p_osamp, b_a
             ];
-            // SAFETY: Kernel arguments match `gpu_topk_softmax_filter_reduce` (12 args):
-            // `[c * 7, 16, 32]` Stage-1 partials in, `[c * 7, 32]` ids / probs + `[c * 7]`
-            // lens out (all within `B_max` rows).
             unsafe {
                 launch_pdl_if_supported(
                     reduce_fn,
@@ -1063,7 +1032,6 @@ impl LiveQwen4Engine {
                 )?;
             }
         }
-        // One selector walk per slot (slot c's slices; codebooks shared).
         let mut p_cand = spec.d_cand_ids.device_ptr();
         let mut p_unary = spec.d_cand_probs.device_ptr();
         let mut p_proj = spec.proj_hidden.device_ptr();
@@ -1092,11 +1060,6 @@ impl LiveQwen4Engine {
         )
     }
 
-    /// Graph stage `g` of a speculative round's verify (see [`SpecVerifyStage::graph_stage`]):
-    /// `0` embed + Layer 0, `1` PLE + Layers 1..40 + final HC mix, `2` `lm_head` + stochastic
-    /// verify, `3` rollback. Launch-only; every kernel argument is a function of `(c, k_rows,
-    /// ple_active)` and `hc_state`, so a capture replays for any round of that shape. Returns
-    /// the HC ping-pong state the stage leaves.
     pub(in crate::gpu_engine) fn launch_spec_graph_stage(
         &self,
         pool: &ConcurrentGpuPool,
@@ -1115,9 +1078,6 @@ impl LiveQwen4Engine {
         }
     }
 
-    /// Stage 3a of a speculative round: embedding of the `B = c * k_rows` verify tokens
-    /// (`spec.d_tokens`) into `hc_streams`, then Layer 0. Reads no Engram row, so the round's
-    /// Engram upload overlaps it. Launch-only.
     pub(in crate::gpu_engine) fn launch_spec_verify_layer0(
         &self,
         pool: &ConcurrentGpuPool,
@@ -1131,7 +1091,6 @@ impl LiveQwen4Engine {
         let mut p_tok = spec.d_tokens.device_ptr();
         let mut p_hc = self.scratch.hc_streams.device_ptr();
         let mut b_arg = b as i32;
-        // SAFETY: Kernel arguments match `embed_tokens_to_hc4` (`[B]` tokens -> `[B, 4, 2048]`).
         unsafe {
             let mut args: [*mut c_void; 4] = kernel_args![p_emb, p_tok, p_hc, b_arg];
             self.kernels.embed_tokens_to_hc4.launch((b as u32, 8, 1), (256, 1, 1), 0, stream, &mut args)?;
@@ -1144,9 +1103,6 @@ impl LiveQwen4Engine {
         Ok(hc_state)
     }
 
-    /// Stage 3b of a speculative round: the Layer-1 PLE over this round's Engram rows (after
-    /// Layer 0), Layers 1..40 and the final HC mix into `scratch.x_in [B, 2048]`.
-    /// Launch-only.
     pub(in crate::gpu_engine) fn launch_spec_verify_rest(
         &self,
         pool: &ConcurrentGpuPool,
@@ -1212,11 +1168,6 @@ impl LiveQwen4Engine {
         Ok(hc_state)
     }
 
-    /// One verify layer `l` (`full_idx` = full-attention layers before it) over `B = c *
-    /// k_rows` rows: HC read, V25 multi-slot GDN verify (live SSM bank read-only, post-`K`
-    /// state into the alt bank, conv / replay history logged) or V25 paged attention verify
-    /// (all `K` rows' FP8 K/V scattered), the same MoE / dense path as prefill at `B` rows,
-    /// DFlash2 taps captured at their layers into `spec.dflash2_verify_taps`. Launch-only.
     pub(in crate::gpu_engine) fn launch_spec_verify_layer(
         &self,
         pool: &ConcurrentGpuPool,
@@ -1229,8 +1180,6 @@ impl LiveQwen4Engine {
         use qwen4_cache::paged_slot_pool::MAX_CONCURRENT_SLOTS;
         const LOG: usize = CONCURRENT_SPEC_REPLAY_ROWS;
         let b_i32 = (c * k_rows) as i32;
-        // Layer 0 skips fused FP32 next_hc when PLE runs or when BF16 HC enters at Layer 1;
-        // Layer 39 exits BF16 HC back to FP32 `hc_streams` before `final_hc`.
         let enter_bf16_hc = l == 0
             && should_enter_v34_bf16_hc_after_layer0(
                 self.use_sm120,
@@ -1261,8 +1210,6 @@ impl LiveQwen4Engine {
                         + (lin * spec.spec_slots * 8) as u64,
                     ssm_alt_table: spec.d_ssm_alt_ptrs.device_ptr()
                         + (lin * spec.spec_slots * 8) as u64,
-                    // `[30, C, K + 3, 8192]` packed for this round's `c` and `k`: the
-                    // conv rollback indexes the same way.
                     conv_hist: spec.gdn_conv_hist.device_ptr()
                         + gdn_conv_hist_layer_offset_bytes(lin, c, k_rows) as u64,
                     deferred: self.deferred_gdn_replay_active(spec).then(|| {
@@ -1293,7 +1240,6 @@ impl LiveQwen4Engine {
                     max_pages_per_seq: pool.max_pages_per_seq as i32,
                     c: c as i32,
                     k: k_rows as i32,
-                    // The drafter's split-KV buffers are idle during the verify.
                     splits: spec.verify_attn_splits as u32,
                     partial_out: spec.dflash2_splitkv_out.device_ptr(),
                     partial_m: spec.dflash2_splitkv_m.device_ptr(),
@@ -1310,9 +1256,6 @@ impl LiveQwen4Engine {
         dispatch_layer(&ctx, &self.layers[l], next_hc, &self.scratch, (b_i32, 0), None, hc_state)
     }
 
-    /// Stage 4 of a speculative round: batched `lm_head` Top-32 of the `c * k` verify rows,
-    /// then one lossless stochastic verify block per slot (`d_accepted_ids [c, k]`,
-    /// `d_num_accepted [c]`). Launch-only.
     pub(in crate::gpu_engine) fn launch_spec_lmhead_verify(&self, spec: &ConcurrentSpecPool, (c, k_rows): (usize, usize)) -> Result<()> {
         self.launch_spec_lmhead_verify_masked(spec, (c, k_rows), None)
     }
@@ -1340,8 +1283,6 @@ impl LiveQwen4Engine {
         let mut p_sf32 = spec.d_sample_f32.device_ptr() + (spec.spec_slots * 3 * 4) as u64;
         let mut p_ru32 = spec.d_rng_u32.device_ptr() + (spec.spec_slots * 4 * 4) as u64;
         let mut p_dtok = spec.d_draft_ids.device_ptr();
-        // `K = 8`: the selector's `[c, 7, 32]` draft distributions. `K = 12 / 16`: the
-        // `[c, k - 1, 32]` rows `stage_hybrid_draft_rows` built (DFlash2 rows + Dirac rows).
         let (mut p_dids, mut p_dprobs, mut p_dlens) = if k_rows == CONCURRENT_SPEC_K {
             (
                 spec.d_draft_topk_ids.device_ptr(),
@@ -1373,15 +1314,10 @@ impl LiveQwen4Engine {
         )
     }
 
-    /// Stage 5.1 of a speculative round: rollback of every slot's GDN SSM (replay into the
-    /// alt bank), GDN conv and PLE conv state to `num_accepted[c]`, read from the device: no
-    /// host sync between verify and rollback. Launch-only.
     pub(in crate::gpu_engine) fn deferred_gdn_replay_active(&self, spec: &ConcurrentSpecPool) -> bool {
         self.kernels.has_v34_deferred_gdn_replay() && spec.deferred_replay_ready()
     }
 
-    /// Flushes any slots in `slots` that carry a deferred GDN partial-acceptance replay log
-    /// before they leave speculative decode (plain decode, mixed decode, or single-stream handoff).
     pub(in crate::gpu_engine) fn flush_deferred_gdn_replay_slots(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -1452,7 +1388,6 @@ impl LiveQwen4Engine {
         let mut log = CONCURRENT_SPEC_REPLAY_ROWS as i32;
         let mut layers = CONCURRENT_GDN_LAYERS as i32;
         let mut c_a = c as i32;
-        // SAFETY: Arguments match `gdn_flush_deferred_replay_v34_sm120` (9 args).
         unsafe {
             let mut args = kernel_args![
                 p_live, p_alt, p_kv, p_gb, p_adv, stride, log, layers, c_a
@@ -1470,7 +1405,6 @@ impl LiveQwen4Engine {
         if let Some(spec) = pool.spec.as_mut() {
             spec.deferred_gdn.mark_flushed(&dirty_slot_ids, &mut spec.ssm_bank);
         }
-        // Live SSM bank changed for flushed slots: force `stage_concurrent_slot_tables` to refresh.
         pool.row_slots.clear();
         Ok(())
     }
@@ -1518,9 +1452,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// The round's Engram rows on `stream`: row `c * k + j`'s n-gram window is the slot's last
-    /// 3 history tokens (ending with the anchor) then drafts `0..j`, in the reused
-    /// `engram_window_tokens` buffer. Returns the host milliseconds spent.
     pub(in crate::gpu_engine) fn upload_spec_engram_rows(
         &mut self,
         rows: &[DecodeRow<'_>],
@@ -1543,11 +1474,6 @@ impl LiveQwen4Engine {
         Ok(t_engram.elapsed().as_secs_f64() * 1e3)
     }
 
-    /// Batched DFlash2 context ingest: compacts the tap rows of `runs` (`(src_row, dst_row,
-    /// rows)` of [`concurrent_spec_tap_runs`]) from the BF16 `[B_max, 10240]` taps (first half
-    /// of `dflash2_verify_taps`) into its second half, then `fc` -> `hidden_norm` -> per
-    /// layer `kv` + K norm / RoPE written into ring slot `rows[i].ring_slot` at
-    /// `rows[i].ring_pos`. Launch-only (the row tables are pageable uploads).
     pub(in crate::gpu_engine) fn launch_spec_ingest(
         &self,
         spec: &ConcurrentSpecPool,
@@ -1569,12 +1495,33 @@ impl LiveQwen4Engine {
         }
         let k = &self.kernels;
         let stream = dl.stream;
-        let pos: Vec<i32> = rows.iter().map(|r| r.ring_pos).collect();
-        let slots: Vec<i32> = rows.iter().map(|r| r.ring_slot).collect();
-        self.mem_ops
-            .memcpy_htod_async(spec.d_row_pos.device_ptr(), i32_slice_as_bytes(&pos), stream)?;
-        self.mem_ops
-            .memcpy_htod_async(spec.d_row_slots.device_ptr(), i32_slice_as_bytes(&slots), stream)?;
+        let half = (spec.b_max * 2 * 4).max(256);
+        let pos_bytes = total * 4;
+        {
+            let mut ctrl_guard = spec
+                .ingest_ctrl_pinned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = ctrl_guard.1;
+            ctrl_guard.1 ^= 1;
+            let base = slot * half;
+            let buf = &mut ctrl_guard.0.as_mut_slice()[base..base + pos_bytes * 2];
+            for (i, r) in rows.iter().enumerate() {
+                buf[i * 4..(i + 1) * 4].copy_from_slice(&r.ring_pos.to_le_bytes());
+                buf[pos_bytes + i * 4..pos_bytes + (i + 1) * 4]
+                    .copy_from_slice(&r.ring_slot.to_le_bytes());
+            }
+            self.mem_ops.memcpy_htod_async(
+                spec.d_row_pos.device_ptr(),
+                &buf[..pos_bytes],
+                stream,
+            )?;
+            self.mem_ops.memcpy_htod_async(
+                spec.d_row_slots.device_ptr(),
+                &buf[pos_bytes..pos_bytes * 2],
+                stream,
+            )?;
+        }
         let row_bytes = DFLASH2_TAP_ROW_ELEMS * 2;
         let taps = spec.dflash2_verify_taps.device_ptr();
         let compact = taps + (spec.b_max * row_bytes) as u64;
@@ -1620,13 +1567,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// `[c, k - 1, 32]` draft distributions of a hybrid round for the stochastic verify,
-    /// stream-ordered after the draft. `K = 8` uses the selector's own `[c, 7]` rows in
-    /// place; wider rounds use the candidate buffers (draft-stage scratch, dead once the
-    /// selector ran), into which the selector's 7 rows per slot are re-strided to `[c, k - 1]`
-    /// (one 2D DtoD copy per buffer, only when DFlash2 ran). Then every slot's rows
-    /// `dirac_from[c]..k - 1` get Dirac rows (one 2D host upload per buffer and run of slots
-    /// sharing `dirac_from`, see [`dirac_row_runs`]).
     pub(in crate::gpu_engine) fn stage_hybrid_draft_rows(
         &self,
         spec: &ConcurrentSpecPool,
@@ -1689,23 +1629,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// One concurrent speculative round over `rows` (`C = 2..=spec_slots`, admitted by
-    /// [`Self::can_run_concurrent_spec_rows`]), drafted by the 3-stage lossless hybrid
-    /// planner:
-    /// - Stage A: each slot's chained grammar literal + suffix continuation; when every slot
-    ///   has [`HYBRID_STAGE_A_MIN_TOKENS`] such tokens the DFlash2 draft and its readback are
-    ///   skipped and every row is a Dirac row;
-    /// - Stage B: otherwise the batched DFlash2 draft (7 drafts per slot, one 896-byte
-    ///   readback);
-    /// - Stage C: per slot, a Stage A burst overrides DFlash2, a short grammar prefix owns
-    ///   its rows on Dirac rows, or grammar + suffix on the virtual tail behind DFlash2's drafts
-    ///   extends them, up to `K - 1 = 15` (see [`hybrid_slot_drafts`]).
-    ///
-    /// Then ONE 40-layer verify forward over `B = C * k` rows (`k = 8 / 12 / 16`, see
-    /// [`select_hybrid_spec_k`]), batched `lm_head` + lossless stochastic verify (each slot
-    /// stops at its own draft count via `slot_draft_lens`), zero-sync rollback to each slot's
-    /// `num_accepted`, SSM bank flip, one accept readback, then the batched DFlash2 context
-    /// ingest of the accepted rows. Returns `1..=k` tokens per row, in row order.
     pub(in crate::gpu_engine) fn decode_concurrent_spec_step(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -1714,31 +1637,29 @@ impl LiveQwen4Engine {
         slot_grammars: &[Option<crate::json_grammar::JsonGrammarState>],
         samplers: &mut [Option<TokenSampler>],
     ) -> Result<Vec<Vec<i32>>> {
-        // DFlash2 drafts `draft_blk - 1` tokens per slot (block rows at stride `draft_blk`,
-        // compact `4` when `initial_target_k <= 4` without grammar or `8` otherwise); verify
-        // runs `k` rows per slot (`2..=16`), with per-slot draft counts via `slot_draft_lens`.
         const K: usize = CONCURRENT_SPEC_K;
         let c = rows.len();
         let stream = self.backend.raw_stream();
-        // `QWEN4_PROFILE_VERIFY_LAYERS`: arm the per-layer profile on its warmed round.
         let round = self.spec_rounds_run;
         self.spec_rounds_run += 1;
         if self.verify_layer_prof_pending.as_ref().is_some_and(|(_, arm)| arm.fires(round, c)) {
             self.verify_layer_prof = self.verify_layer_prof_pending.take().map(|(prof, _)| prof);
         }
-        let shared_first_page = if c >= 4 {
-            rows.first().and_then(|r| r.page_table.first().copied()).filter(|&p0| {
-                rows.iter().skip(1).all(|r| r.page_table.first() == Some(&p0))
-            })
+        let shared_prefix = if c >= 4 {
+            let tables: Vec<&[u32]> = rows.iter().map(|r| r.page_table).collect();
+            let count = common_prefix_page_count(&tables);
+            rows.first()
+                .and_then(|r| r.page_table.first().copied())
+                .filter(|_| count > 0)
+                .map(|p0| (p0, count))
         } else {
             None
         };
         if stream == self.backend.primary_raw_stream() {
-            self.update_concurrent_l2_pin(pool, c, shared_first_page);
+            self.update_concurrent_l2_pin(pool, c, shared_prefix);
         }
         let t_round_total = Instant::now();
         let t_draft = Instant::now();
-        // Widest K every slot has KV pages, context room, and verify scratch for.
         let k_fit = [CONCURRENT_SPEC_MAX_K, CONCURRENT_SPEC_MID_K, K, 6, 4, 2]
             .into_iter()
             .find(|&k| self.can_run_concurrent_spec_memory_bounds_rows(pool, rows, k))
@@ -1750,13 +1671,6 @@ impl LiveQwen4Engine {
         let cap = widest_concurrent_spec_k_for_cap(c, max_rows, max_rows)
             .min(k_fit)
             .saturating_sub(1);
-        // Per-slot speculation mode: penalized slots (`!can_use_gpu_stochastic_sampling`) and
-        // uninitialized-ring slots ride inside this SAME 40-layer pass at
-        // `slot_draft_lens[ci] = 0` (`k_i = 1`), with penalized slots resampled on host from
-        // `scratch.x_in[ci * k]` so they never poison healthy slots in the batch.
-        // Cooldown (`LowAcceptance`) slots already pay for all `K` rows once `spec_mode` is
-        // elected, so they continue drafting (`SpecDraft`) for free accepted tokens and early
-        // EMA recovery.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PerSlotMode {
             SpecDraft,
@@ -1788,8 +1702,6 @@ impl LiveQwen4Engine {
                 PerSlotMode::SpecDraft
             })
             .collect();
-        // Stage A: every slot's deterministic burst (hard grammar forced span, then legacy
-        // lookahead literal, then suffix tokens).
         let now_pat = Instant::now();
         let tok = Arc::clone(&self.tokenizer);
         let any_session_pat = rows.iter().any(|r| {
@@ -1855,20 +1767,20 @@ impl LiveQwen4Engine {
                     .collect()
             })
             .unwrap_or_default();
-        let initial_target_k = super::select_adaptive_spec_k_v10(
-            &burst_lens,
-            &burst_lens,
-            &slot_emas,
-            (max_rows, c, k_fit),
-            self.wave3c.concurrent_spec_max_k,
-            self.hardware_profile.unified_memory,
-        );
         let any_slot_grammar = rows.iter().any(|r| {
             slot_grammars
                 .get(r.slot)
                 .and_then(Option::as_ref)
                 .is_some()
         });
+        let constrained_batch = constrained_verify_batch(rows, slot_grammars, slot_drafts);
+        let initial_target_k = self.select_concurrent_width(
+            &burst_lens,
+            &burst_lens,
+            &slot_emas,
+            (max_rows, c, k_fit),
+            constrained_batch,
+        );
         let draft_blk = super::select_dflash2_draft_block_size(initial_target_k, any_slot_grammar);
         let draft_d = draft_blk - 1;
         let skip_draft = super::hybrid_all_covered_for_k(&burst_lens, initial_target_k);
@@ -1882,7 +1794,6 @@ impl LiveQwen4Engine {
             .as_ref()
             .map(|sp| sp.spec_slots)
             .ok_or_else(|| anyhow!("concurrent speculative step without a speculative pool"))?;
-        // Live / alt SSM tables `[30, spec_slots]` (row c of layer lin at lin * spec_slots + c).
         let mut live_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
         let mut alt_tbl = vec![0u64; CONCURRENT_GDN_LAYERS * spec_slots];
         for lin in 0..CONCURRENT_GDN_LAYERS {
@@ -1898,8 +1809,6 @@ impl LiveQwen4Engine {
         let Some(spec) = pool.spec.as_mut() else {
             bail!("concurrent speculative step without a speculative pool");
         };
-        // Per-slot sampling controls: the draft selector draws at Philox step `s`, the
-        // verify at `s + 1`, and the slot's counter advances by 2 every round.
         let mut sample_f32 = vec![0f32; 2 * spec_slots * 3];
         let mut rng_u32 = vec![0u32; 2 * spec_slots * 4];
         let safe_greedy = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
@@ -1939,8 +1848,6 @@ impl LiveQwen4Engine {
             .enumerate()
             .map(|(ci, (&s, &p))| {
                 if row_modes[ci] == PerSlotMode::MissingRingAnchor {
-                    // Clamp context start to `base_pos` so V31 partial-ring attention never
-                    // reads uninitialized ring positions while this slot rides at k_i = 1.
                     p.max(0)
                 } else {
                     spec.dflash2_coverage
@@ -2017,8 +1924,6 @@ impl LiveQwen4Engine {
                 stream,
             )?;
         }
-        // The round's single shortlist upload: last round's accepted tokens plus these
-        // anchors, in one rebuild, packed into the same mapped batch.
         spec.shortlist_appendix.add_tokens_for_slots(
             slots.iter().zip(&anchors).map(|(&slot, anchor)| (slot, std::slice::from_ref(anchor))),
         );
@@ -2039,20 +1944,29 @@ impl LiveQwen4Engine {
         }
         self.flush_mapped_ctrl_slices(stream)?;
 
-        // Stage B: batched DFlash2 draft (Graph A replay once this `c` ran eagerly and
-        // captured), then the 896-byte draft readback; skipped when Stage A covered every
-        // slot.
-        let dflash2_drafts: Option<Vec<i32>> = if skip_draft {
-            None
-        } else {
-            let _nvtx_draft = crate::nvtx::range(c"draft");
+        let draft_bytes = c * draft_d * 4;
+        let draft_range = (!skip_draft).then(|| crate::nvtx::range(c"draft"));
+        if !skip_draft {
             self.launch_spec_draft_graphed(spec, c, draft_blk)?;
-            let draft_bytes = c * draft_d * 4;
             self.mem_ops.memcpy_dtoh_async(
                 &mut spec.pinned_readback.as_mut_slice()[..draft_bytes],
                 spec.d_draft_ids.device_ptr(),
                 stream,
             )?;
+        }
+        let slot_caps: Vec<usize> = rows
+            .iter()
+            .zip(&bursts)
+            .map(|(r, burst)| {
+                let (ema_emit, rounds) = spec.slot_spec_trackers
+                    .get(r.slot)
+                    .map_or((4.0, 0), |tr| (tr.ema_emit, tr.rounds));
+                allocate_per_slot_draft_cap(ema_emit, rounds, burst.tokens.len(), cap)
+            })
+            .collect();
+        let dflash2_drafts: Option<Vec<i32>> = if skip_draft {
+            None
+        } else {
             self.backend.synchronize()?;
             Some(
                 spec.pinned_readback.as_slice()[..draft_bytes]
@@ -2061,21 +1975,13 @@ impl LiveQwen4Engine {
                     .collect(),
             )
         };
-        // Stage C: per-slot override / splice / post-DFlash2 extension.
+        drop(draft_range);
         let session_patterns_guard2 = any_session_pat.then(|| {
             self.session_patterns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         let session_patterns_ref2 = session_patterns_guard2.as_deref();
-        let slot_tracker_stats: Vec<(f32, u32)> = rows
-            .iter()
-            .map(|r| {
-                spec.slot_spec_trackers
-                    .get(r.slot)
-                    .map_or((4.0, 0), |tr| (tr.ema_emit, tr.rounds))
-            })
-            .collect();
         let plans: Vec<HybridSlotDraft> = rows
             .iter()
             .enumerate()
@@ -2086,13 +1992,7 @@ impl LiveQwen4Engine {
                     }
                     PerSlotMode::SpecDraft => {}
                 }
-                let (ema_emit, rounds) = slot_tracker_stats[ci];
-                let slot_cap = allocate_per_slot_draft_cap(
-                    ema_emit,
-                    rounds,
-                    bursts[ci].tokens.len(),
-                    cap,
-                );
+                let slot_cap = slot_caps[ci];
                 let dflash2 = dflash2_drafts.as_ref().map(|d| &d[ci * draft_d..(ci + 1) * draft_d]);
                 let st = slot_drafts.get(r.slot).and_then(Option::as_ref);
                 let mut plan = hybrid_slot_drafts(dflash2, &bursts[ci], slot_cap, |base| match st {
@@ -2153,17 +2053,14 @@ impl LiveQwen4Engine {
             any_active_grammar_pre,
             max_burst_len,
         ));
-        let k = super::select_adaptive_spec_k_v10(
+        let k = self.select_concurrent_width(
             &burst_lens,
             &lens,
             &slot_emas,
             (max_rows, c, grammar_k_fit),
-            self.wave3c.concurrent_spec_max_k,
-            self.hardware_profile.unified_memory,
+            constrained_batch,
         );
         let (drafts, slot_lens, dirac_from) = pack_hybrid_round(&plans, k);
-        // Text decode: t = h = w. Pack drafts, lens, RoPE positions, and tokens into one
-        // zero-copy mapped batch instead of 6 separate pageable `cuMemcpyHtoDAsync_v2` calls.
         let rope = concurrent_spec_verify_positions(rows.iter().map(|r| r.rope_pos), k);
         let tokens = concurrent_spec_verify_tokens(&anchors, &drafts, k);
         let pos_t_ptr = self.scratch.pos_t.device_ptr();
@@ -2205,16 +2102,11 @@ impl LiveQwen4Engine {
         );
         let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
 
-        // Stages 3-5.1: embed + Layer 0, the Engram upload overlapping Layer 0, PLE + Layers
-        // 1..40, `lm_head` + verify, rollback, as captured graphs once this round shape ran
-        // eagerly (see `concurrent_spec_verify_plan`, `SpecGraphCache`).
         let w4a4_moe = should_use_w4a4_prefill_moe(
             (c * k) as i32,
             self.wave3c.w4a4_prefill_min_b,
             self.use_sm120,
         );
-        // Split-KV partitions for the longest slot's `kv_len + k` causal scan, when the merge
-        // kernel is loaded and the partials fit the drafter's split-KV buffers.
         let max_kv_len = rows.iter().map(|r| r.kv_len).max().unwrap_or(0) + k;
         let want_splits = super::choose_paged_verify_splits_for_sm(
             max_kv_len,
@@ -2262,9 +2154,6 @@ impl LiveQwen4Engine {
         let mut stage2_capture_failed = false;
         let mut capture_ok = action != SpecGraphAction::Eager;
         let mut verify_grammar_mask: Option<(u64, usize)> = None;
-        // Launch parallel CPU grammar bitmask computation on idle cores RIGHT NOW — before
-        // VerifyLayer0 + VerifyRest (~20-40 ms GPU work) — so 100% of mask construction is
-        // hidden behind the 40-layer GPU forward pass!
         let mut grammar_mask_job: Option<crate::json_grammar::PendingGrammarMasks> =
             has_active_grammar.then(|| {
                 let vocab = Arc::clone(&self.grammar_vocab);
@@ -2301,14 +2190,12 @@ impl LiveQwen4Engine {
                     let Some((_, ev)) = self.spec_engram_overlap.as_ref() else {
                         bail!("Engram overlap stage without an Engram event");
                     };
-                    // SAFETY: `side` is the live Engram stream in this context.
                     unsafe { ev.record_on_raw(side)? };
                 }
                 SpecVerifyStage::WaitEngram => {
                     let Some((_, ev)) = self.spec_engram_overlap.as_ref() else {
                         bail!("Engram wait stage without an Engram event");
                     };
-                    // SAFETY: `stream` is the engine's live main stream in this context.
                     unsafe { ev.wait_on_raw_stream(stream)? };
                 }
                 SpecVerifyStage::VerifyLayer0
@@ -2325,8 +2212,6 @@ impl LiveQwen4Engine {
                     let Some(g) = stage.graph_stage() else {
                         bail!("{stage:?} is not a graph stage");
                     };
-                    // Join the background parallel grammar bitmask job (overlapped behind
-                    // VerifyLayer0 + VerifyRest) and memcpy into pinned staging before Stage 2.
                     if g == 2 && has_active_grammar {
                         let t_gwait = Instant::now();
                         let row_masks = if let Some(handle) = grammar_mask_job.take() {
@@ -2388,9 +2273,6 @@ impl LiveQwen4Engine {
                         stage2_failed,
                     ) {
                         SpecStageExec::MaskedEager => {
-                            // Fixed-VA masked Stage-2 CUDA Graph capture/replay: `upload_grammar_masks`
-                            // writes into the stable `d_vocab_mask` buffer, so capturing/replaying
-                            // Stage-2 masked eliminates ALL `MaskedEager` graph breaks on JSON/Tools!
                             if let Some((mask_ptr, _)) = verify_grammar_mask
                                 && action != SpecGraphAction::Eager
                                 && capture_ok
@@ -2418,7 +2300,6 @@ impl LiveQwen4Engine {
                                     continue;
                                 }
                             }
-                            // Fallback: run masked Stage-2 eagerly when capture is disabled or fails.
                             ran_masked_eager = true;
                             self.launch_spec_lmhead_verify_masked(spec, (c, k), verify_grammar_mask)?;
                             continue;
@@ -2578,9 +2459,6 @@ impl LiveQwen4Engine {
             }
         }
 
-        // 5.2 + 5.3: read back 1,152-byte accept counts, then commit SSM banks (flipping
-        // unconditionally when standalone V25_GDN_REPLAY ran, or via DeferredGdnReplayTracker
-        // when V34_GDN_VERIFY_DEFERRED_REPLAY deferred partial-acceptance replay).
         let Some(spec) = pool.spec.as_mut() else {
             bail!("concurrent speculative step without a speculative pool");
         };
@@ -2597,7 +2475,6 @@ impl LiveQwen4Engine {
         self.mem_ops
             .memcpy_dtoh_async(&mut num_rb[..c * 4], spec.d_num_accepted.device_ptr(), stream)?;
         self.backend.synchronize()?;
-        // Exact GPU time of each stage from the 4 events the sync above already covers.
         let ev = &self.spec_stage_events;
         let verify_ms = f64::from(ev.elapsed_ms(SPEC_EV_BEFORE_VERIFY, SPEC_EV_AFTER_FORWARD)?);
         let lmhead_ms = f64::from(ev.elapsed_ms(SPEC_EV_AFTER_FORWARD, SPEC_EV_AFTER_LMHEAD)?);
@@ -2641,10 +2518,6 @@ impl LiveQwen4Engine {
                 );
             }
         }
-        // Exact host resampling for penalized / logit_bias / min_p+top_p slots riding at
-        // `slot_draft_lens[ci] = 0` (`k_i = 1`). Row `ci * k` already committed the exact
-        // anchor KV/SSM state (which depends only on the input token, not the sampled output),
-        // and `scratch.x_in[ci * k]` still holds its exact post-40-layer hidden state.
         let x_f32_anchor = self.scratch.x_in.device_ptr();
         for (ci, &mode) in row_modes.iter().enumerate() {
             if mode != PerSlotMode::HostPenaltyAnchor {
@@ -2700,13 +2573,6 @@ impl LiveQwen4Engine {
             counts[ci] = 1;
         }
         if !has_active_grammar {
-            // Unmasked verify guard: if a thinking-grammar slot's final (unconsumed) bonus or
-            // rejected-draft correction token happens to be EOS, resample that single row from
-            // `scratch.x_in` under `p(x | x != EOS)` (exact on a bonus token; on the negligible
-            // edge case of a rejected draft whose residual `norm(max(0, p - q))` drew EOS
-            // despite near-zero thinking EOS probability, replaces that single token without
-            // subtracting `q`) so KV/SSM/grammar state stays aligned and EOS never terminates
-            // before `</think>` + JSON.
             let eos_rows = super::spec_thinking_eos_rows(
                 &slots,
                 &accepted,
@@ -2757,7 +2623,6 @@ impl LiveQwen4Engine {
             self.wave3c.suffix_k12_rounds += 1;
         }
 
-        // 5.4: batched DFlash2 context ingest of every slot's accepted rows.
         let t_ingest = Instant::now();
         let ingest_rows = concurrent_spec_ingest_rows(&slots, &base_pos, &counts, k);
         let runs = concurrent_spec_tap_runs(&counts, k);
@@ -2775,7 +2640,6 @@ impl LiveQwen4Engine {
             spec.dflash2_coverage[slot].advance(pos as usize, n);
             if let Some(tr) = spec.slot_spec_trackers.get_mut(slot) {
                 if self.sched_mode == crate::adaptive_ecu::SchedMode::AlwaysSpec {
-                    // Never enter cooldown under explicit AlwaysSpec mode.
                 } else if slot_lens[ci] > 0 {
                     if fixed_threshold {
                         tr.record_spec_round_for_hw(n, c, unified);
@@ -2804,8 +2668,6 @@ impl LiveQwen4Engine {
                 }
             }
         }
-        // One rebuild for every slot's accepted tokens; the next round's single upload (or a
-        // release) carries them to the device before the next draft reads the shortlist.
         spec.shortlist_appendix.add_tokens_for_slots(
             slots.iter().zip(&accepted).map(|(&slot, toks)| (slot, toks.as_slice())),
         );
@@ -2850,24 +2712,23 @@ impl LiveQwen4Engine {
             bail!("concurrent decode step needs 1..={MAX_CONCURRENT_SLOTS} rows, got {c}");
         }
         let stream = self.backend.raw_stream();
-        let shared_first_page = if c >= 4 {
-            rows.first().and_then(|r| r.page_table.first().copied()).filter(|&p0| {
-                rows.iter().skip(1).all(|r| r.page_table.first() == Some(&p0))
-            })
+        let shared_prefix = if c >= 4 {
+            let tables: Vec<&[u32]> = rows.iter().map(|r| r.page_table).collect();
+            let count = common_prefix_page_count(&tables);
+            rows.first()
+                .and_then(|r| r.page_table.first().copied())
+                .filter(|_| count > 0)
+                .map(|p0| (p0, count))
         } else {
             None
         };
         if stream == self.backend.primary_raw_stream() {
-            self.update_concurrent_l2_pin(pool, c, shared_first_page);
+            self.update_concurrent_l2_pin(pool, c, shared_prefix);
         }
 
-        // Flush any deferred GDN replay logs before slots run plain concurrent decode.
         let plain_slot_ids: Vec<usize> = rows.iter().map(|r| r.slot).collect();
         self.flush_deferred_gdn_replay_slots(pool, &plain_slot_ids)?;
-        // 1. + 2. Per-row slot state pointer tables and page tables.
         self.stage_concurrent_slot_tables(pool, rows)?;
-        // 3. Tokens, mRoPE positions (text decode: t = h = w) and KV lengths staged through
-        // `pool.step_ctrl_pinned` (zero per-step pageable driver staging copies).
         const TOKS_OFF: usize = 0;
         const POS_OFF: usize = MAX_CONCURRENT_SLOTS * 4;
         const LENS_OFF: usize = MAX_CONCURRENT_SLOTS * 8;
@@ -2875,9 +2736,6 @@ impl LiveQwen4Engine {
         const PLE_OFF: usize = MAX_CONCURRENT_SLOTS * 16;
         const ENGRAM_OFF: usize = MAX_CONCURRENT_SLOTS * 16 + CONCURRENT_PLE_PTR_TABLE_BYTES;
         let ple_active = self.ssd_engram.is_some() && self.ple_layer1.is_some();
-        // Cliff-aware bucketed graph shape (`[1,2,4,8,12,16,24,32,48,64]`): pad rows `c..graph_b`
-        // onto `dummy_ssm_layer` / `dummy_conv_layer` / `dummy_ple_conv` / `dummy_kv_page_id`
-        // so live slots are never touched while eliminating mid-request graph LRU thrash.
         let b_cliff = (self.wave3c.w4a4_prefill_min_b.max(1) as usize).saturating_sub(1);
         let graph_bucket = if self.use_cuda_graphs && self.concurrent_graphs_env {
             concurrent_decode_graph_bucket(c, b_cliff, MAX_CONCURRENT_SLOTS)
@@ -2892,7 +2750,6 @@ impl LiveQwen4Engine {
         } else {
             Vec::new()
         };
-        // Ensure padded rows `c..run_b` have valid dummy page_tables[row][0] = dummy_kv_page_id.
         if run_b > c {
             let dummy_page = [pool.dummy_kv_page_id];
             let dummy_bytes = pool.dummy_kv_page_id.to_le_bytes();
@@ -2939,8 +2796,6 @@ impl LiveQwen4Engine {
             0
         };
         self.ecu_telemetry.record_concurrent_step(false, plain_attn_splits, 0);
-        // Alternate double-buffered pinned control staging (`step_ctrl_pinned[0/1]`) so host
-        // writes for step N+1 never race step N's in-flight H2D transfers.
         let buf_idx = pool.step_ctrl_buf_idx;
         pool.step_ctrl_buf_idx ^= 1;
         {
@@ -3034,8 +2889,6 @@ impl LiveQwen4Engine {
                 let (prefetch, _) = self.engram_lookup_io(histories.len());
                 prefetch_engram_rows(rt, prefetch, &histories);
             }
-            // Host Engram lookup + H2D before the forward, so the forward (and its graph)
-            // only reads the fixed `ple_engram_in` buffer.
             self.upload_engram_rows(&histories)?;
         }
         if ple_ptrs_indirect {
@@ -3047,8 +2900,6 @@ impl LiveQwen4Engine {
             )?;
         }
 
-        // Launch parallel CPU grammar mask building BEFORE the 40-layer forward pass so mask
-        // computation overlaps 100% behind GPU execution on plain concurrent decode too!
         let has_active_grammar_pre =
             super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
         let prebuilt_masks_job: Option<crate::json_grammar::PendingGrammarMasks> =
@@ -3067,9 +2918,6 @@ impl LiveQwen4Engine {
                 )
             });
 
-        // 4. + 5. Embedding, 40 layers at B = run_b, final HC mix: one graph launch per step
-        // once `(bucket, plain_attn_splits)` is captured, eager otherwise (with a 1-step eager
-        // warmup per bucket before capture and per-key retry budget on capture error).
         let final_x_fp16 = match graph_bucket {
             Some(bucket) if !pool.graph_failures.is_disabled(&(bucket, plain_attn_splits)) => {
                 let gkey = (bucket, plain_attn_splits);
@@ -3080,14 +2928,10 @@ impl LiveQwen4Engine {
                         concurrent_graph_reusable(&g.ple_states, &ple_states, ple_ptrs_indirect)
                     });
                 if !reusable && pool.warmed_buckets.insert(gkey) {
-                    // First step at this `(bucket, plain_attn_splits)` warms up lazy cubin /
-                    // cuBLASLt plans eagerly before capturing the CUDA Graph on the next step.
                     self.launch_concurrent_forward(pool, bucket, &ple_states, plain_attn_splits)?
                 } else {
                     if !reusable {
                         pool.decode_graphs.remove(&gkey);
-                        // Evict oldest graph BEFORE capturing/uploading the replacement so a
-                        // memory-constrained card never transiently holds MAX + 1 graphs.
                         if let Some(evicted) = lru_evict_before_insert(
                             &mut pool.decode_graph_lru,
                             gkey,
@@ -3173,7 +3017,6 @@ impl LiveQwen4Engine {
                 self.grammar_mask_steps_total.saturating_add(1);
             res
         });
-        // 6. Sample ONLY the `C` live decode rows (`0..c`) via batched V31 masked / fused top-32 / full logits.
         self.sample_concurrent_decode_rows(
             pool,
             rows,
@@ -3195,13 +3038,6 @@ impl LiveQwen4Engine {
     ) -> Result<Vec<i32>> {
         let c = rows.len();
         let stream = self.backend.raw_stream();
-        // 6. Fused NVFP4 lm_head top-32 per <= 16-row sweep (eager: the sweeps reuse one
-        // partials buffer). The `[n, full_lmhead_partials, 32]` partials are merged to `[n, 32]` on the GPU
-        // (pinned `[n, 32]` readback instead of every raw partial), then sampled per slot on the host.
-        // Rows with active history penalties skip the top-32 and sample from full logits (6c).
-        // 6a. Batched Stage-1 Top-32 path: used whenever `C >= 16` with `128x4` scales, OR
-        // whenever any row has a JSON grammar (pre-top-32 GPU masking!); its `[C, nvb, 32]`
-        // partials are merged on the GPU the same way.
         let has_active_grammar = super::rows_need_grammar_masks(rows.iter().map(|r| r.slot), slot_grammars);
         let row_masks: Option<Vec<Arc<[u32]>>> = if prebuilt_masks.is_some() {
             prebuilt_masks
@@ -3243,10 +3079,15 @@ impl LiveQwen4Engine {
                 gpu_mask,
             )?
         {
-            // GPU merge of the `[C, nvb, 32]` raw partials (best first, ties to the lower id)
-            // under neutral params, then a `C * 260`-byte pinned readback of the final ids,
-            // probs and lens: no host copy or sort of the raw partials.
-            self.upload_gpu_sample_ctrl(0, &concurrent_topk_reduce_sampling(), 0, 0)?;
+            let read_ids = self.greedy_id_readback_enabled && rows.iter().all(|row| concurrent_can_read_sampled_id(
+                row.sampling,
+                slot_grammars.get(row.slot).and_then(Option::as_ref).is_some(),
+            ));
+            let mut reduce_sampling = concurrent_topk_reduce_sampling();
+            if read_ids {
+                reduce_sampling.temperature = 0.0;
+            }
+            self.upload_gpu_sample_ctrl(0, &reduce_sampling, 0, 0)?;
             let s = &self.scratch;
             let out = [
                 s.target_topk_ids.device_ptr(),
@@ -3259,17 +3100,31 @@ impl LiveQwen4Engine {
                 (spec.lmhead_stage1_vals.device_ptr(), spec.lmhead_stage1_ids.device_ptr()),
                 (num_partials as i32, LMHEAD_TOPK_MAX_K as i32),
                 0,
-                (out[0], out[1], out[2], 0),
+                (out[0], out[1], out[2], if read_ids { s.concurrent_sampled_ids.device_ptr() } else { 0 }),
                 c as i32,
             )?;
             let rb = pool.topk_readback.as_mut_slice();
-            for ((off, len), src) in concurrent_topk_readback_spans(c).into_iter().zip(out) {
-                self.mem_ops.memcpy_dtoh_async(&mut rb[off..off + len], src, stream)?;
+            if read_ids {
+                self.mem_ops.memcpy_dtoh_async(
+                    &mut rb[..concurrent_sampled_readback_bytes(c)],
+                    s.concurrent_sampled_ids.device_ptr(), stream,
+                )?;
+            } else {
+                for ((off, len), src) in concurrent_topk_readback_spans(c).into_iter().zip(out) {
+                    self.mem_ops.memcpy_dtoh_async(&mut rb[off..off + len], src, stream)?;
+                }
             }
             self.backend.synchronize()?;
             let rb = pool.topk_readback.as_slice();
             for (i, row) in rows.iter().enumerate() {
                 if full_rows.contains(&i) {
+                    continue;
+                }
+                if read_ids {
+                    next[i] = i32::from_le_bytes(rb[i * 4..i * 4 + 4].try_into()?);
+                    if next[i] < 0 {
+                        bail!("GPU greedy reduction returned no token for row {i}");
+                    }
                     continue;
                 }
                 let cands = concurrent_topk_readback_row(rb, i);
@@ -3308,9 +3163,6 @@ impl LiveQwen4Engine {
                 }
             }
         } else if row_masks.is_some() || full_rows.len() == c {
-            // Every row samples from full logits: an active JSON grammar without the V31
-            // masked Stage-1 kernel or spec pool (NEVER fall through to unmasked fused
-            // top-32!), or penalties active on every row (the top-32 would go unused).
             full_rows = (0..c).collect();
         } else {
             self.sample_concurrent_rows_fused_top32(
@@ -3328,8 +3180,6 @@ impl LiveQwen4Engine {
             full_rows.dedup();
         }
 
-        // 6c. Full-vocabulary logits for the remaining rows, sampled exactly like
-        // single-stream decode (penalties over every token, then the grammar mask's veto).
         if !full_rows.is_empty() {
             self.sample_concurrent_rows_full_logits(
                 rows,
@@ -3343,10 +3193,6 @@ impl LiveQwen4Engine {
         Ok(next)
     }
 
-    /// Samples every row of a concurrent plain step not in `skip_rows` from the fused NVFP4
-    /// `lm_head` top-32 of its sweep ([`concurrent_fused_lmhead_chunks`]: up to 16 rows per
-    /// vocabulary sweep), GPU-reduced to a pinned readback when the reduce kernel is loaded,
-    /// raw partials merged on the host otherwise.
     pub(in crate::gpu_engine) fn sample_concurrent_rows_fused_top32(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -3359,8 +3205,17 @@ impl LiveQwen4Engine {
         let c = rows.len();
         let stream = self.backend.raw_stream();
         let gpu_reduce = self.kernels.gpu_topk_softmax_filter_reduce.is_some();
+        let read_ids = self.greedy_id_readback_enabled && gpu_reduce && rows.iter().enumerate().filter(|(r, _)| !skip_rows.contains(r))
+            .all(|(_, row)| concurrent_can_read_sampled_id(
+                row.sampling,
+                slot_grammars.get(row.slot).and_then(Option::as_ref).is_some(),
+            ));
         if gpu_reduce {
-            self.upload_gpu_sample_ctrl(0, &concurrent_topk_reduce_sampling(), 0, 0)?;
+            let mut reduce_sampling = concurrent_topk_reduce_sampling();
+            if read_ids {
+                reduce_sampling.temperature = 0.0;
+            }
+            self.upload_gpu_sample_ctrl(0, &reduce_sampling, 0, 0)?;
         }
         let ctx = self.dense_ctx();
         let x_f32 = self.scratch.x_in.device_ptr();
@@ -3370,7 +3225,7 @@ impl LiveQwen4Engine {
             if (r0..r0 + n).all(|r| skip_rows.contains(&r)) {
                 continue;
             }
-            let all_greedy = gpu_reduce
+            let all_greedy = read_ids
                 && (r0..r0 + n)
                     .filter(|r| !skip_rows.contains(r))
                     .all(|r| {
@@ -3405,17 +3260,31 @@ impl LiveQwen4Engine {
                     ctx.sm_grid.full_lmhead_partials,
                     chunk_top_k,
                     0,
-                    (out[0], out[1], out[2], 0),
+                    (out[0], out[1], out[2], if read_ids { s.concurrent_sampled_ids.device_ptr() } else { 0 }),
                     n as i32,
                 )?;
                 let rb = pool.topk_readback.as_mut_slice();
-                for ((off, len), src) in concurrent_topk_readback_spans(n).into_iter().zip(out) {
-                    self.mem_ops.memcpy_dtoh_async(&mut rb[off..off + len], src, stream)?;
+                if read_ids {
+                    self.mem_ops.memcpy_dtoh_async(
+                        &mut rb[..concurrent_sampled_readback_bytes(n)],
+                        s.concurrent_sampled_ids.device_ptr(), stream,
+                    )?;
+                } else {
+                    for ((off, len), src) in concurrent_topk_readback_spans(n).into_iter().zip(out) {
+                        self.mem_ops.memcpy_dtoh_async(&mut rb[off..off + len], src, stream)?;
+                    }
                 }
                 self.backend.synchronize()?;
                 let rb = pool.topk_readback.as_slice();
                 for i in 0..n {
                     if skip_rows.contains(&(r0 + i)) {
+                        continue;
+                    }
+                    if read_ids {
+                        next[r0 + i] = i32::from_le_bytes(rb[i * 4..i * 4 + 4].try_into()?);
+                        if next[r0 + i] < 0 {
+                            bail!("GPU greedy reduction returned no token for row {}", r0 + i);
+                        }
                         continue;
                     }
                     let row = &rows[r0 + i];
@@ -3506,10 +3375,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Samples `full_rows` (ascending) of a concurrent plain step from full `[VOCAB_SIZE]`
-    /// logits of the final hidden rows in `scratch.x_in` ([`full_logits_row_spans`]: one
-    /// dense `lm_head` launch and readback per 8-row chunk holding any of them), each through
-    /// [`sample_full_logits_row`] with its grammar mask when the step has one.
     pub(in crate::gpu_engine) fn sample_concurrent_rows_full_logits(
         &mut self,
         rows: &[DecodeRow<'_>],

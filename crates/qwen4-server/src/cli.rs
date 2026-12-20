@@ -51,7 +51,7 @@ impl Default for CliArgs {
             bind: DEFAULT_BIND_ADDR.parse().expect("valid default socket addr"),
             model_path: None,
             draft_model_path: None,
-            kv_cache_dtype: KvCacheDType::BF16,
+            kv_cache_dtype: KvCacheDType::FP8E4M3,
             max_context: DEFAULT_MAX_CONTEXT_TOKENS,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             chunk_size: DEFAULT_CHUNK_SIZE,
@@ -164,7 +164,7 @@ impl CliArgs {
          --bind <IP:PORT> (default 127.0.0.1:8896)\n  \
          --model-path <PATH>\n  \
          --draft-model-path <PATH>\n  \
-         --kv-cache-dtype bf16|fp8 (default bf16)\n  \
+         --kv-cache-dtype bf16|fp8 (default fp8)\n  \
          --max-context <TOKENS> (default 300000)\n  \
          --max-concurrency <STREAMS> (default 16)\n  \
          --chunk-size <TOKENS> (default 8192)\n  \
@@ -283,7 +283,8 @@ mod tests {
         let parsed = CliArgs::parse_from(Vec::<String>::new()).unwrap();
         assert_eq!(parsed.role, EngineRole::Hybrid);
         assert_eq!(parsed.bind, "127.0.0.1:8896".parse().unwrap());
-        assert_eq!(parsed.kv_cache_dtype, KvCacheDType::BF16);
+        assert_eq!(parsed.kv_cache_dtype, KvCacheDType::FP8E4M3);
+        assert!(CliArgs::usage().contains("(default fp8)"));
         assert_eq!(parsed.max_context, 300_000);
         assert_eq!(parsed.max_concurrency, 16);
         assert_eq!(parsed.chunk_size, 8_192);

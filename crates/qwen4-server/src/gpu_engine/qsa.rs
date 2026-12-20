@@ -1,16 +1,8 @@
 
-
 use super::config_and_types::*;
 
-
-/// QSA indexer cache length below [`HIGH_VRAM_THRESHOLD_BYTES`]: `raw_k_buf` is indexed by
-/// absolute position, so it needs one row per covered token; 32,768 tokens cost 200 MiB
-/// (160 MiB raw + 40 MiB pooled) instead of 400 MiB at 64K on a 32 GB card.
 pub const QSA_MAX_TOKENS_BELOW_48_GIB: usize = 32_768;
 
-/// Tokens the single-stream QSA indexer caches cover: `QWEN4_QSA_MAX_SEQ_LEN` when set, else
-/// the context capped to [`QSA_MAX_TOKENS_BELOW_48_GIB`] below 48 GiB; never past `max_seq_len`.
-/// Chunks past the covered tokens keep dense attention.
 pub fn qsa_max_tokens(override_tokens: Option<usize>, max_seq_len: usize, total_vram_bytes: usize) -> usize {
     let default = if total_vram_bytes >= HIGH_VRAM_THRESHOLD_BYTES {
         max_seq_len
@@ -19,57 +11,30 @@ pub fn qsa_max_tokens(override_tokens: Option<usize>, max_seq_len: usize, total_
     };
     override_tokens.unwrap_or(default).min(max_seq_len)
 }
-/// Causal length up to which the QSA indexer selects every block (`V26_QSA_DENSE_LEN`), so the
-/// dense FlashAttention computes the same result.
 pub const QSA_DENSE_LEN: usize = 2048;
-/// Top-k key blocks per query of the QSA indexer (`V26_QSA_SEL`, 4 tokens per block).
 pub const QSA_SELECTED_BLOCKS: usize = 512;
-/// Tokens per pooled QSA key block.
 pub const QSA_BLOCK_TOKENS: usize = 4;
-/// `[q heads 0..3 x 128 | k head x 128]` columns of `index_qk_proj`.
 pub const QSA_INDEX_QK_DIM: usize = 640;
-/// QSA indexer head dimension.
 pub const QSA_HEAD_DIM: usize = 128;
-/// Upper bound on the grid of `qsa_indexer_score_topk_v26_sm120` (2x SMs up to 188-SM RTX PRO 6000
-/// = 376 CTAs; RTX 5090 170 SMs uses 340 CTAs).
 pub const QSA_SCORE_MAX_GRID: usize = 376;
 
-/// Grid width for QSA indexer scoring at chunk size `b` on a GPU with `sm_count` SMs.
 pub fn qsa_score_grid_for_sm(sm_count: usize, b: usize) -> usize {
     let tiles = b.div_ceil(16).max(1);
     tiles.min((2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID))
 }
 
-/// `true` when a prefill chunk runs the QSA indexer: always for text-only chunks, and for
-/// chunks holding image tokens when `QWEN4_QSA_MULTIMODAL` is on.
 pub fn qsa_chunk_eligible(qsa_multimodal: bool, has_mm: bool) -> bool {
     qsa_multimodal || !has_mm
 }
 
-/// KV positions the QSA indexer records for a `b`-row chunk at `start_pos`: contiguous for text
-/// and image chunks alike (the indexer keys by KV row, not by mRoPE position).
 pub fn qsa_chunk_positions(start_pos: i32, b: i32) -> Vec<i32> {
     (start_pos..start_pos + b).collect()
 }
 
-/// QSA indexer decision for one single-stream forward of `b` rows at `start_pos`, given
-/// `valid_len` indexed positions and a `max_tokens` cache: `None` keeps dense attention and
-/// skips the indexer (decode / verify forwards of `<= 8` rows, a chunk that would leave a gap
-/// of unindexed keys, or positions past the cache); `Some(sparse)` runs the indexer, and the
-/// sparse attention when the chunk ends past [`QSA_DENSE_LEN`]. After `Some`, the caller sets
-/// `valid_len = start_pos + b`.
-/// Default scheduler QSA sparse prefill cutoff on unified-memory GB10 (`sm_121a`): keeps tiled
-/// Tensor-Core dense FlashAttention (`v34`) active through 12K tokens (where it beats 1-query/CTA
-/// `v26` sparse prefill by up to 3.5x) while keeping the QSA pooled-K index warm for decode and
-/// longer prompts.
 pub const QSA_UMA_GB10_PREFILL_MIN_LEN: usize = 4_096;
 
-/// Default scheduler QSA sparse prefill cutoff on discrete Blackwell GPUs (`RTX 5090`):
-/// 2-query-paired native FP8 QSA sparse prefill beats dense FlashAttention past 4K tokens.
 pub const QSA_DISCRETE_PREFILL_MIN_LEN: usize = 4_096;
 
-/// Resolves the scheduler/ECU cutoff past which prefill switches from dense FlashAttention to QSA
-/// sparse attention (clamped `>= QSA_DENSE_LEN`).
 pub fn resolve_qsa_prefill_min_len(unified_memory: bool, env_override: Option<usize>) -> usize {
     let default_len = if unified_memory {
         QSA_UMA_GB10_PREFILL_MIN_LEN
@@ -79,25 +44,13 @@ pub fn resolve_qsa_prefill_min_len(unified_memory: bool, env_override: Option<us
     env_override.unwrap_or(default_len).max(QSA_DENSE_LEN)
 }
 
-/// Default minimum context position (`8,192`) above which single-stream decode activates QSA
-/// sparse attention over the top-512 compressed 4:1 blocks (2,048 tokens) + recent local window,
-/// cutting 512K..1M KV DRAM reads by 15x-30x (`QWEN4_QSA_DECODE_MIN_POS`, `0` disables).
 pub const QSA_DECODE_SPARSE_MIN_POS: usize = 8_192;
-/// Number of recent compressed 4-token blocks (`16 * 4 = 64` tokens) unconditionally pinned via
-/// `+INFINITY` in `qsa_indexer_score_topk_decode_local_v35_sm120`.
 pub const QSA_DECODE_LOCAL_WINDOW_BLOCKS: i32 = 16;
 
-/// Resolves `QWEN4_QSA_DECODE_MIN_POS` (`None` -> `8,192`, `Some(0)` disables sparse decode).
 pub fn resolve_qsa_decode_min_pos(env_override: Option<usize>) -> usize {
     env_override.unwrap_or(QSA_DECODE_SPARSE_MIN_POS)
 }
 
-/// QSA sparse decode plan for single-stream decode/verify (`1 <= b <= MAX_DECODE_BATCH`):
-/// - Returns `None` if `min_pos == 0`, `b` is outside `1..=MAX_DECODE_BATCH`, `start_pos > valid_len`
-///   (index gap), or `start_pos + b > max_tokens`.
-/// - Returns `Some(true)` once `start_pos + b > min_pos.max(QSA_DENSE_LEN)` so decode runs QSA
-///   indexer + sparse attention over 2,048 selected tokens instead of scanning the full KV cache.
-/// - Returns `Some(false)` below `min_pos` so dense decode stays active while QSA keys remain contiguous.
 pub fn qsa_decode_plan(
     valid_len: usize,
     start_pos: usize,
@@ -112,9 +65,6 @@ pub fn qsa_decode_plan(
     (start_pos <= valid_len && end <= max_tokens).then(|| end > min_pos.max(QSA_DENSE_LEN))
 }
 
-/// Scheduler-parameterized QSA indexer plan: returns `Some(false)` when the indexer keeps
-/// `pooled_k_cache` warm while prefill stays on tiled Tensor-Core dense attention, and
-/// `Some(true)` once `start_pos + b` exceeds `qsa_prefill_min_len`.
 pub fn qsa_forward_plan_at(
     valid_len: usize,
     start_pos: usize,
@@ -131,14 +81,10 @@ pub fn qsa_forward_plan(valid_len: usize, start_pos: usize, b: usize, max_tokens
     qsa_forward_plan_at(valid_len, start_pos, b, max_tokens, QSA_DENSE_LEN)
 }
 
-/// `true` when QSA sparse prefill should run the 2-query-paired native FP8 `m16n8k32` kernel
-/// (`full_attn_flash_fp8_qsa_sparse_prefill_pair2_v34_sm120`) filling all 16 MMA rows.
 pub fn should_use_v34_qsa_sparse_prefill_pair2(use_sm120: bool, b: i32, loaded: bool) -> bool {
     use_sm120 && loaded && b >= 2
 }
 
-/// Returns `true` when QSA `index_qk_proj` can read `ctx.x_bf16_tmp` directly in cuBLAS BF16 GEMM
-/// (skipping 10 `f32_to_bf16_vec` launches per prefill chunk).
 pub fn should_use_hc_bf16_for_qsa_indexer(
     b: i32,
     has_cublas: bool,
@@ -148,22 +94,15 @@ pub fn should_use_hc_bf16_for_qsa_indexer(
     b >= 8 && has_cublas && qsa_weight_is_bf16 && x_bf16_ready
 }
 
-/// `true` when the QSA prefill indexer should run the BF16 Tensor-Core 16-query tiled scorer
-/// + 2-pass uint16 top-512 radix selector (`qsa_indexer_score_topk_tc_v34_sm120`).
 pub fn should_use_v34_qsa_score_topk_tc(use_sm120: bool, b: i32, loaded: bool) -> bool {
     use_sm120 && loaded && b >= 16
 }
 
-/// Maximum VRAM budget (192 MiB) for `QsaGpu::score` scratch on 32 GiB discrete GPUs so 64K
-/// context saturates all `340` CTAs (`2 CTAs/SM`) while 256K stays strictly bounded in VRAM.
 pub const QSA_SCORE_SCRATCH_MAX_BYTES_DISCRETE: usize = 192 * 1024 * 1024;
-/// Maximum VRAM budget (4 GiB) for `QsaGpu::score` scratch on 80+ GiB discrete GPUs (RTX PRO 6000
-/// 96 GB), running all `256` `BM=32` 1-pass QSA indexer tiles of `B=8192` in 1 single wave at 1M!
+pub const RTX5090_QSA_SCORE_BYTES: usize = 512 * 1024 * 1024;
 pub const QSA_SCORE_SCRATCH_MAX_BYTES_HIGH_VRAM: usize = 4 * 1024 * 1024 * 1024;
-/// Maximum VRAM budget (2 GiB) for `QsaGpu::score` scratch on `48..80 GiB` discrete GPUs.
 pub const QSA_SCORE_SCRATCH_MAX_BYTES_MID_HIGH_VRAM: usize = 2 * 1024 * 1024 * 1024;
 
-/// VRAM-scaled ceiling for `QsaGpu::score` scratch on discrete GPUs.
 pub fn qsa_score_scratch_max_bytes_for_vram(total_vram_bytes: usize) -> usize {
     if total_vram_bytes >= 80 * 1024 * 1024 * 1024 {
         QSA_SCORE_SCRATCH_MAX_BYTES_HIGH_VRAM
@@ -174,18 +113,10 @@ pub fn qsa_score_scratch_max_bytes_for_vram(total_vram_bytes: usize) -> usize {
     }
 }
 
-/// Number of `u32` rows allocated in `QsaGpu::score` for a 32 GiB discrete budget:
-/// - On 48-SM GB10 (`sm_count < 120`): preserves `(qsa_score_grid * 3).min(QSA_SCORE_MAX_GRID)` = 288.
-/// - On wide discrete GPUs (`sm_count >= 120`, RTX 5090): allocates `qsa_score_grid * 8` (`2720`
-///   u32 rows = `340 * 16` u16 rows = `170 MiB` at 64K, capped at `192 MiB`) so 16-query TC
-///   scoring runs at full `340 CTAs (2 CTAs/SM)` through 64K instead of starving 102/170 SMs at 40K.
 pub fn qsa_score_scratch_rows_for_ctx(sm_count: usize, max_blocks: usize) -> usize {
     qsa_score_scratch_rows_for_ctx_and_vram(sm_count, max_blocks, 32 * 1024 * 1024 * 1024)
 }
 
-/// VRAM-aware [`qsa_score_scratch_rows_for_ctx`]: on `>= 48 GiB` discrete GPUs (such as 96 GiB
-/// RTX PRO 6000), raises the scratch cap to 2-3 GiB so 256K, 512K, and 1M QSA prefill saturate
-/// all `2 * sm_count` CTAs (`376` on 188-SM PRO 6000) instead of starving at 42-48 CTAs.
 pub fn qsa_score_scratch_rows_for_ctx_and_vram(
     sm_count: usize,
     max_blocks: usize,
@@ -199,7 +130,17 @@ pub fn qsa_score_scratch_rows_for_ctx_and_vram(
             base_ideal
         };
         let row_bytes = max_blocks.max(1).saturating_mul(4);
-        let budget = qsa_score_scratch_max_bytes_for_vram(total_vram_bytes);
+        let budget = if sm_count == qwen4_core::RTX5090_SM_COUNT
+            && (31 * 1024 * 1024 * 1024..HIGH_VRAM_THRESHOLD_BYTES).contains(&total_vram_bytes)
+        {
+            if max_blocks == 500_000 / QSA_BLOCK_TOKENS {
+                768 * 1024 * 1024
+            } else {
+                RTX5090_QSA_SCORE_BYTES
+            }
+        } else {
+            qsa_score_scratch_max_bytes_for_vram(total_vram_bytes)
+        };
         let cap_rows = (budget / row_bytes).max(qsa_score_grid(sm_count));
         ideal.min(cap_rows)
     } else {
@@ -211,8 +152,6 @@ pub fn qsa_score_scratch_rows(sm_count: usize) -> usize {
     (qsa_score_grid(sm_count) * 3).min(QSA_SCORE_MAX_GRID)
 }
 
-/// Safe `(grid, score_stride)` for `qsa_indexer_score_topk_tc_v34_sm120`: `stride` is a multiple
-/// of 32 covering `nb_max` and `grid` is strictly bounded so `grid * 16 * stride * 2 <= scratch`.
 pub fn qsa_tc_score_grid_and_stride(
     sm_count: usize,
     b: usize,
@@ -237,9 +176,6 @@ pub fn qsa_tc_score_grid_and_stride(
     (aligned_grid.max(1), stride)
 }
 
-/// Device bytes of the single-stream QSA indexer cache for `max_tokens` positions over the 10
-/// full-attention layers: `raw_k_buf [max_tokens, 128]` + `pooled_k_cache [max_tokens / 4, 128]`
-/// F32 per layer.
 pub fn qsa_indexer_cache_bytes(max_tokens: usize) -> usize {
     qwen4_core::NUM_FULL_ATTENTION_LAYERS
         * (max_tokens + max_tokens / QSA_BLOCK_TOKENS)
@@ -247,7 +183,6 @@ pub fn qsa_indexer_cache_bytes(max_tokens: usize) -> usize {
         * 4
 }
 
-/// Device bytes of the BF16 single-stream QSA indexer cache (`raw_k` + `pooled_k` in BF16 = 400 MiB at 131K).
 pub fn qsa_indexer_cache_bytes_bf16(max_tokens: usize) -> usize {
     qwen4_core::NUM_FULL_ATTENTION_LAYERS
         * (max_tokens + max_tokens / QSA_BLOCK_TOKENS)
@@ -255,7 +190,13 @@ pub fn qsa_indexer_cache_bytes_bf16(max_tokens: usize) -> usize {
         * 2
 }
 
-/// `true` when the single-stream QSA indexer can store `raw_k`, `pooled_k`, and `idx_q` in BF16.
+pub fn qsa_indexer_cache_bytes_fp8(max_tokens: usize, alignment: usize) -> usize {
+    let blocks = max_tokens.div_ceil(QSA_BLOCK_TOKENS);
+    let raw = (blocks * QSA_BLOCK_TOKENS * QSA_HEAD_DIM * 2).next_multiple_of(alignment);
+    let pooled = (blocks * QSA_HEAD_DIM).next_multiple_of(alignment);
+    qwen4_core::NUM_FULL_ATTENTION_LAYERS * (raw + pooled + blocks * 4)
+}
+
 pub fn should_use_v34_qsa_bf16_cache(
     use_sm120: bool,
     prep_bf16_loaded: bool,
@@ -264,9 +205,6 @@ pub fn should_use_v34_qsa_bf16_cache(
     use_sm120 && prep_bf16_loaded && score_bf16_loaded
 }
 
-/// Returns `true` when wide discrete Blackwell GPUs (`sm_count >= 120`) should dispatch the
-/// Wave 4A Token-1 QSA sparse flash attention kernel (`1` query = exact `N=8` GQA in `m16n8k32`,
-/// ZERO union bloat -> always `<= 64` KV tiles, 4 Q-regs, double-buffered `s_kv[2]`, 4 CTAs/SM!).
 pub fn should_use_qsa_sparse_tok1_v36(
     use_sm120: bool,
     sm_count: usize,
@@ -276,15 +214,11 @@ pub fn should_use_qsa_sparse_tok1_v36(
     use_sm120 && loaded && sm_count >= W4A4_WIDE_GPU_MIN_SMS && b >= 64
 }
 
-/// Launch grid `(pad128(max(b, b_gemm)), 2, 1)` for `full_attn_flash_fp8_qsa_sparse_tok1_bf16g_quant_v36_sm120`.
 pub fn full_attn_flash_qsa_tok1_grid(b: i32, b_gemm: i32) -> (u32, u32, u32) {
     let rows_padded = (b.max(b_gemm).max(1) as usize).div_ceil(128) * 128;
     (rows_padded as u32, 2, 1)
 }
 
-/// Safe `(grid, score_stride)` for Wave 4D 1-pass `BM=32` FP8 QSA indexer
-/// (`qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120`): strictly bounded so
-/// `grid * 32 * stride * 2 <= score_u32_rows * max_blocks * 4`.
 pub fn qsa_bm32_grid_and_stride(
     sm_count: usize,
     b: usize,
@@ -309,8 +243,6 @@ pub fn qsa_bm32_grid_and_stride(
     (aligned_grid.max(1), stride)
 }
 
-/// Returns `true` when wide discrete Blackwell GPUs (`sm_count >= 120`) should dispatch the
-/// Wave 4D 1-pass `BM=32` FP8 QSA indexer (2x fewer `pooled_k` reads, half regs, 0 SMEM atomics).
 pub fn should_use_qsa_bm32_1pass_v36(
     use_sm120: bool,
     sm_count: usize,
@@ -321,16 +253,11 @@ pub fn should_use_qsa_bm32_1pass_v36(
     use_sm120 && loaded && sm_count >= W4A4_WIDE_GPU_MIN_SMS && b >= 32 && max_pos >= 2048
 }
 
-/// Device bytes of the per-forward QSA scratch for `max_b` rows and `max_tokens` positions:
-/// `index_qk [B, 640]`, `idx_q [B, 4, 128]` F32, `selected_blocks [B, 512]`, `num_selected`,
-/// `positions [B]` i32 and the `[grid, max_tokens / 4]` u32 score scratch.
 pub fn qsa_scratch_bytes(max_b: usize, max_tokens: usize) -> usize {
     max_b * (QSA_INDEX_QK_DIM + 4 * QSA_HEAD_DIM + QSA_SELECTED_BLOCKS + 2) * 4
         + QSA_SCORE_MAX_GRID * (max_tokens / QSA_BLOCK_TOKENS) * 4
 }
 
-/// `gridDim.x` of the QSA indexer scorers: `2 x SMs`, capped by [`QSA_SCORE_MAX_GRID`] (the
-/// `[grid, max_blocks]` score scratch rows).
 pub fn qsa_score_grid(sm_count: usize) -> usize {
     (2 * sm_count).clamp(1, QSA_SCORE_MAX_GRID)
 }
@@ -340,92 +267,61 @@ mod cuda_part {
     use super::*;
     use super::super::LiveQwen4Engine;
     use super::super::config_and_types::cuda_reexports::*;
-    
-    
+
     use super::super::spec_and_grammar::cuda_reexports::*;
-    
+
     use super::super::boot_and_vmm::*;
-    
-    
-    
+
     use super::super::moe_and_layers::*;
     use std::path::Path;
-    
-    
-    
 
     use anyhow::{Context, Result, bail};
-    
+
     use qwen4_core::{
         FULL_ATTENTION_INTERVAL, HIDDEN_SIZE, NUM_LAYERS,
     };
-    
+
     use qwen4_kernels::{
         ComputeBackend, CudaBackend, DeviceBuffer,
     };
-    
+
     use qwen4_weights::{
         LoadFilter, SafetensorsIndex,
     };
-    
-    
 
-    
-    
-    
-    
-    
-    
-
-
-    /// QSA indexer weights of one full-attention layer.
     pub(in crate::gpu_engine) struct QsaLayerGpu {
-        /// `[640, 2048]` (4 query heads x 128 | 1 key head x 128).
         pub(in crate::gpu_engine) index_qk_proj: DenseWeight,
-        pub(in crate::gpu_engine) q_norm: GpuView, // [128] bf16
-        pub(in crate::gpu_engine) k_norm: GpuView, // [128] bf16
+        pub(in crate::gpu_engine) q_norm: GpuView,
+        pub(in crate::gpu_engine) k_norm: GpuView,
     }
 
-    /// Single-stream QSA indexer state: weights of the 10 full-attention layers, per-layer
-    /// ElasticVMM-backed raw / 4-token pooled key caches over `max_tokens` positions (mapping
-    /// only active context chunks so idle VRAM drops ~6 GiB while keeping fixed VAs for CUDA
-    /// Graphs!), optional FP8 E4M3 pooled-key scales (2x less DRAM at 1M!), and Split-K Top-512
-    /// 188-SM scratch.
     pub(in crate::gpu_engine) struct QsaGpu {
         pub(in crate::gpu_engine) layers: Vec<QsaLayerGpu>,
-        /// Checkpoint fallback storage of the indexer weights (`None` when read from the `.q4bin`).
         pub(in crate::gpu_engine) _weights_buf: Option<DeviceBuffer>,
         pub(in crate::gpu_engine) max_tokens: usize,
-        pub(in crate::gpu_engine) raw_k: Vec<ElasticKvBacking>,             // 10 x [max_tokens, 128] bf16/f32
-        pub(in crate::gpu_engine) pooled_k: Vec<ElasticKvBacking>,          // 10 x [max_tokens / 4, 128] fp8/bf16/f32
-        pub(in crate::gpu_engine) pooled_k_scales: Option<Vec<DeviceBuffer>>, // 10 x [max_tokens / 4] f32 (when fp8_cache)
-        pub(in crate::gpu_engine) qk: DeviceBuffer,                         // [max_b, 640] f32
-        pub(in crate::gpu_engine) idx_q: DeviceBuffer,                      // [max_b, 4, 128] bf16/f32
-        pub(in crate::gpu_engine) positions: DeviceBuffer,                  // [max_b] i32
-        pub(in crate::gpu_engine) selected: DeviceBuffer,                   // [max_b, 512] i32
-        pub(in crate::gpu_engine) num_selected: DeviceBuffer,               // [max_b] i32
-        pub(in crate::gpu_engine) score: ElasticKvBacking,                  // [score_scratch_rows, max_tokens / 4] u32 (lazy)
-        pub(in crate::gpu_engine) splitk_hi_hist: DeviceBuffer,             // [8, 256] u32 (8 KiB, zeroed at alloc & self-reset)
-        pub(in crate::gpu_engine) splitk_lo_hist: DeviceBuffer,             // [8, 256] u32 (8 KiB, zeroed at alloc & self-reset)
-        pub(in crate::gpu_engine) splitk_meta: DeviceBuffer,                // [8, 4] i32 (128 B, zeroed at alloc & self-reset)
-        pub(in crate::gpu_engine) splitk_eq_buf: DeviceBuffer,              // [8, 4096] u32 (128 KiB, L2-resident tie cache)
+        pub(in crate::gpu_engine) raw_k: Vec<ElasticKvBacking>,
+        pub(in crate::gpu_engine) pooled_k: Vec<ElasticKvBacking>,
+        pub(in crate::gpu_engine) pooled_k_scales: Option<Vec<DeviceBuffer>>,
+        pub(in crate::gpu_engine) qk: DeviceBuffer,
+        pub(in crate::gpu_engine) idx_q: DeviceBuffer,
+        pub(in crate::gpu_engine) positions: DeviceBuffer,
+        pub(in crate::gpu_engine) selected: DeviceBuffer,
+        pub(in crate::gpu_engine) num_selected: DeviceBuffer,
+        pub(in crate::gpu_engine) score: ElasticKvBacking,
+        pub(in crate::gpu_engine) splitk_hi_hist: DeviceBuffer,
+        pub(in crate::gpu_engine) splitk_lo_hist: DeviceBuffer,
+        pub(in crate::gpu_engine) splitk_meta: DeviceBuffer,
+        pub(in crate::gpu_engine) splitk_eq_buf: DeviceBuffer,
         pub(in crate::gpu_engine) score_grid: u32,
         pub(in crate::gpu_engine) score_scratch_rows: u32,
         pub(in crate::gpu_engine) sm_count: usize,
-        /// When `true`, `raw_k` and `idx_q` are 2-byte BF16 (instead of FP32).
         pub(in crate::gpu_engine) bf16_cache: bool,
-        /// When `true`, `pooled_k` is 1-byte FP8 E4M3 + per-block F32 scales (`pooled_k_scales`),
-        /// halving 1M QSA indexer DRAM bandwidth (`640 MB -> 320 MB`).
         pub(in crate::gpu_engine) fp8_cache: bool,
-        /// Positions `0..valid_len` of the caches hold the keys of the current KV cache.
         pub(in crate::gpu_engine) valid_len: usize,
     }
 
     impl QsaGpu {
-        /// Ensures physical 2 MiB VMM backing is mapped for `end_tokens` across all 10 layers
-        /// and score scratch (fixed VAs -> 100% CUDA-Graph safe!).
-        pub(in crate::gpu_engine) fn ensure_mapped(&mut self, end_tokens: usize, is_prefill_tc: bool, b: usize) -> Result<()> {
-            let clamped = end_tokens.min(self.max_tokens);
+        fn key_cache_bytes(&self, clamped: usize) -> (usize, usize) {
             let blocks = clamped.div_ceil(QSA_BLOCK_TOKENS);
             let raw_elem = if self.bf16_cache { 2 } else { 4 };
             let pool_elem = if self.fp8_cache {
@@ -435,8 +331,27 @@ mod cuda_part {
             } else {
                 4
             };
-            let raw_bytes = clamped * QSA_HEAD_DIM * raw_elem;
-            let pool_bytes = blocks * QSA_HEAD_DIM * pool_elem;
+            (
+                clamped * QSA_HEAD_DIM * raw_elem,
+                blocks * QSA_HEAD_DIM * pool_elem,
+            )
+        }
+
+        pub(in crate::gpu_engine) fn ensure_key_caches_mapped(&mut self, end_tokens: usize) -> Result<()> {
+            let clamped = end_tokens.min(self.max_tokens);
+            let (raw_bytes, pool_bytes) = self.key_cache_bytes(clamped);
+            for rk in &mut self.raw_k {
+                rk.ensure_mapped(raw_bytes)?;
+            }
+            for pk in &mut self.pooled_k {
+                pk.ensure_mapped(pool_bytes)?;
+            }
+            Ok(())
+        }
+
+        pub(in crate::gpu_engine) fn ensure_mapped(&mut self, end_tokens: usize, is_prefill_tc: bool, b: usize) -> Result<()> {
+            let clamped = end_tokens.min(self.max_tokens);
+            let (raw_bytes, pool_bytes) = self.key_cache_bytes(clamped);
             for rk in &mut self.raw_k {
                 rk.ensure_mapped(raw_bytes)?;
             }
@@ -469,7 +384,6 @@ mod cuda_part {
                     tc_bytes
                 }
             } else {
-                // Split-K decode writes `[B, max_blocks]` u16 (`<= 4 MiB` at 1M!).
                 (b.max(MAX_DECODE_BATCH) * max_blocks * 2)
                     .max((self.score_grid as usize).min(b.max(1)) * max_blocks * 4)
             };
@@ -477,7 +391,6 @@ mod cuda_part {
             Ok(())
         }
 
-        /// Reclaims physical 2 MiB VMM pages above the idle 16K baseline when resetting state.
         pub(in crate::gpu_engine) fn reclaim_idle(&mut self) {
             let raw_elem = if self.bf16_cache { 2 } else { 4 };
             let pool_elem = if self.fp8_cache {
@@ -498,8 +411,6 @@ mod cuda_part {
             let _ = self.score.reclaim_idle_above(32 * 1024 * 1024);
         }
 
-        /// Layer `full_idx`'s indexer context for one forward (`sparse`: run the selection and
-        /// the sparse attention).
         pub(in crate::gpu_engine) fn layer_ctx(&self, full_idx: usize, sparse: bool) -> QsaLayerCtx<'_> {
             let l = &self.layers[full_idx];
             QsaLayerCtx {
@@ -531,9 +442,6 @@ mod cuda_part {
         }
     }
 
-    /// Loads the QSA indexer of every full-attention layer: from the `.q4bin` when it carries
-    /// them, else from `checkpoint_dir`'s safetensors into one device buffer (~26 MB). `None`
-    /// when neither has them (the engine then keeps dense attention).
     pub(in crate::gpu_engine) fn load_qsa_indexer_weights(
         flat_img: &DeviceFlatWeights,
         checkpoint_dir: &Path,
@@ -606,10 +514,6 @@ mod cuda_part {
         Ok(Some((layers, Some(dev))))
     }
 
-    /// Allocates the single-stream QSA indexer caches (`max_tokens` positions, a multiple of 4)
-    /// and the `max_b`-row scratch around `layers`, backing large caches (`raw_k`, `pooled_k`,
-    /// `score`) with ElasticVMM lazy physical pages so idle VRAM drops by ~6 GiB while keeping
-    /// permanent virtual addresses for CUDA Graphs.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu_engine) fn alloc_qsa_gpu(
         backend: &CudaBackend,
@@ -709,8 +613,6 @@ mod cuda_part {
         })
     }
 
-    /// One full-attention layer's QSA indexer weights and the single-stream indexer buffers
-    /// (`raw_k` / `pooled_k` already offset to this layer).
     #[derive(Clone, Copy)]
     pub(in crate::gpu_engine) struct QsaLayerCtx<'a> {
         pub(in crate::gpu_engine) index_qk_proj: &'a DenseWeight,
@@ -732,18 +634,10 @@ mod cuda_part {
         pub(in crate::gpu_engine) splitk_eq_buf: u64,
         pub(in crate::gpu_engine) score_scratch_rows: u32,
         pub(in crate::gpu_engine) sm_count: usize,
-        /// `pooled_k` is stored in 1-byte FP8 E4M3 with per-block F32 scales (`pooled_k_scales`).
         pub(in crate::gpu_engine) fp8_cache: bool,
-        /// Run the block selection and the sparse attention (`start_pos + b > 2048`).
         pub(in crate::gpu_engine) sparse: bool,
     }
 
-    /// QSA indexer of one full-attention layer for a `b`-row single-stream prefill chunk (input
-    /// `x_in`, positions already in `qsa.positions`): `index_qk = x_in @ index_qk_proj^T`
-    /// (`[B, 640]`), per-head GemmaRMSNorm + partial RoPE into `idx_q` and the layer's raw /
-    /// 4-token pooled key caches, then (only when `qsa.sparse`) the exact top-512 block selection
-    /// the sparse attention reads, one per query (`[B, 512]`): query `i`'s selection depends only
-    /// on its own index query and the blocks at or before its position, so prefill stays causal.
     pub(in crate::gpu_engine) fn dispatch_qsa_indexer(
         ctx: &DenseCtx<'_>,
         qsa: &QsaLayerCtx<'_>,
@@ -782,7 +676,6 @@ mod cuda_part {
         let mut p_ph = s.pos_h.device_ptr() + (row_offset * 4) as u64;
         let mut p_pw = s.pos_w.device_ptr() + (row_offset * 4) as u64;
         let mut p_pool_sc = qsa.pooled_k_scales;
-        // SAFETY: Arguments match `qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120` (14 args).
         unsafe {
             let mut args = kernel_args![
                 p_qk, p_qn, p_kn, p_pos, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool,
@@ -829,7 +722,6 @@ mod cuda_part {
                 qsa.score_scratch_rows as usize,
             );
             let mut score_stride = stride as i32;
-            // SAFETY: Arguments match `qsa_indexer_score_topk_tc_fp8_bm32_1pass_v36_sm120` (11 args).
             unsafe {
                 let mut args = kernel_args![
                     p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
@@ -865,7 +757,6 @@ mod cuda_part {
                 qsa.score_scratch_rows as usize,
             );
             let mut score_stride = stride as i32;
-            // SAFETY: Arguments match `qsa_indexer_score_topk_tc_fp8_v35_sm120` (11 args).
             unsafe {
                 let mut args = kernel_args![
                     p_idx_q, p_pool, p_pool_sc, p_pos, p_slot, p_score, p_sel, p_nsel,
@@ -890,9 +781,6 @@ mod cuda_part {
         bail!("FP8 QSA cache requires V35 FP8 TC prefill or Split-K decode kernels")
     }
 
-    /// Fixed-grid 188-SM Native Blackwell FP8 Tensor Core (`mma_m16n8k32_e4m3_f32_v34`) Split-K
-    /// decode scorer + fused 1-launch Top-512 radix select, ascending bitonic sort & histogram
-    /// self-reset (`score_splitk_tc_fp8 -> topk_select_sort_v36`). 100% CUDA-Graph capture safe!
     pub(in crate::gpu_engine) fn dispatch_qsa_decode_splitk_fp8(
         ctx: &DenseCtx<'_>,
         qsa: &QsaLayerCtx<'_>,
@@ -920,8 +808,6 @@ mod cuda_part {
         let mut b_arg = b;
         let score_grid = (qsa.sm_count.saturating_mul(2).max(1)) as u32;
         let select_splits = (qsa.sm_count.div_ceil(b.max(1) as usize)).clamp(1, 64) as u32;
-        // SAFETY: Argument lists match `qsa_decode_score_splitk_tc_fp8_v35_sm120` (9 args)
-        // and `qsa_decode_topk_select_sort_v36_sm120` (10 args) verbatim.
         unsafe {
             let mut score_args = kernel_args![
                 p_idx_q,
@@ -968,9 +854,6 @@ mod cuda_part {
         Ok(())
     }
 
-    /// CUDA-Graph-safe `_devpos` QSA indexer for single-stream FP8 sparse decode (`B = 1..=8`):
-    /// projects `x_in -> index_qk`, updates FP8 `raw_k`/`pooled_k` using device `pos_ptrs`, and
-    /// selects top-512 blocks across all 188 SMs with fixed grid dimensions.
     pub(in crate::gpu_engine) fn dispatch_qsa_indexer_devpos(
         ctx: &DenseCtx<'_>,
         qsa: &QsaLayerCtx<'_>,
@@ -994,7 +877,6 @@ mod cuda_part {
         let mut max_tokens = qsa.max_tokens;
         let mut eps = 1e-6f32;
         let mut b_arg = b;
-        // SAFETY: Arguments match `qsa_indexer_prep_pool_mrope3d_fp8_v35_sm120` (14 args).
         unsafe {
             let mut args = kernel_args![
                 p_qk, p_qn, p_kn, p_pt, p_ph, p_pw, p_slot, p_idx_q, p_raw, p_pool, p_pool_sc,
@@ -1021,8 +903,6 @@ mod cuda_part {
             }
         }
 
-        /// Packs `[10, valid_blocks, 128]` F32 QSA pooled keys into a compact BF16 scratch buffer
-        /// (640 B/tok) using `qsa_pooled_k_f32_to_bf16_sm120`, returning `(device_ptr, bytes, valid_len)`.
         pub(in crate::gpu_engine) fn pack_qsa_pooled_k_compact(&mut self, prompt_len: usize) -> Result<Option<(u64, usize, usize)>> {
             let Some(qsa) = self.wave3c.qsa.as_ref() else {
                 return Ok(None);
@@ -1067,8 +947,6 @@ mod cuda_part {
             Ok(None)
         }
 
-        /// Unpacks compact BF16 QSA pooled keys from `src_bf16_dev` back into `self.wave3c.qsa.pooled_k`
-        /// and sets `q.valid_len = valid_len` so restored snapshots keep sparse O(N) QSA active.
         pub(in crate::gpu_engine) fn restore_qsa_pooled_k_from_dev(&mut self, src_bf16_dev: u64, bytes: usize, valid_len: usize) -> Result<bool> {
             let Some(qsa) = self.wave3c.qsa.as_mut() else {
                 return Ok(false);

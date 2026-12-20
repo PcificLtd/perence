@@ -1,11 +1,3 @@
-//! Dual-Spark ConnectX-7 RoCE v2 RDMA weight broadcast tool.
-//!
-//! Streams a full 21.5 GB (40-layer Qwen4 `fp8-dense`) weight image directly from one DGX Spark's
-//! 2 MiB-aligned hugepage buffer into the peer Spark's 2 MiB-aligned hugepage ATS buffer using
-//! one-sided pipelined `IBV_WR_RDMA_WRITE` across one or more Queue Pairs and ConnectX-7 ports
-//! (`roceP2p1s0f1`, `rocep1s0f1`), with zero SSD I/O on the receiver and full-payload FNV-1a
-//! 64-bit integrity verification.
-
 #[cfg(feature = "rdma")]
 mod app {
     use std::collections::VecDeque;
@@ -383,7 +375,6 @@ mod app {
             .clamp(1, 24)
     }
 
-    /// Deterministic high-bandwidth parallel pattern generator for synthetic 21.5 GB weight images.
     fn fill_deterministic_pattern_parallel(buf: &mut [u8]) {
         let threads = worker_thread_count();
         let total_blocks = buf.len().div_ceil(HASH_BLOCK_BYTES);
@@ -402,7 +393,6 @@ mod app {
                     for b in first_block..last_block {
                         let start = b * HASH_BLOCK_BYTES;
                         let end = (start + HASH_BLOCK_BYTES).min(total_len);
-                        // SAFETY: `[start, end)` intervals are strictly disjoint across threads.
                         let dst = unsafe {
                             std::slice::from_raw_parts_mut(
                                 (base_addr + start) as *mut u8,
@@ -432,8 +422,6 @@ mod app {
         });
     }
 
-    /// Pre-faults 2 MiB transparent hugepages in parallel so `ibv_reg_mr` does not stall on
-    /// single-threaded demand paging.
     fn prefault_hugepages_parallel(buf: &mut [u8]) {
         let threads = worker_thread_count();
         let stride = (buf.len().div_ceil(threads))
@@ -451,7 +439,6 @@ mod app {
                 }
                 let end = (start + stride).min(total_len);
                 scope.spawn(move || {
-                    // SAFETY: Disjoint byte ranges inside `buf`.
                     let slice = unsafe {
                         std::slice::from_raw_parts_mut((base_addr + start) as *mut u8, end - start)
                     };
@@ -482,8 +469,6 @@ mod app {
         h
     }
 
-    /// Computes a deterministic 100%-byte-coverage FNV-1a 64-bit checksum over the entire payload
-    /// by hashing fixed 16 MiB blocks in parallel and folding block digests with FNV-1a 64-bit.
     pub fn fnv1a64_full_parallel(data: &[u8]) -> u64 {
         if data.is_empty() {
             return FNV_OFFSET_BASIS;
@@ -553,9 +538,6 @@ mod app {
                         for plan in plans {
                             let addr =
                                 (base_ptr_usize + slice.offset + plan.offset_in_slice) as *mut c_void;
-                            // SAFETY: `base_ptr_usize` points to a valid `MmapHugeAnon` /
-                            // `FlatWeightImage` buffer of length `>= total_bytes` that outlives
-                            // all `IbverbsTransport` handles created for this broadcast.
                             let reg = unsafe {
                                 transport
                                     .register_memory_region(
@@ -771,7 +753,6 @@ mod app {
         };
         send_json_line(&mut writer, &reply).await?;
 
-        // Drop QPs before dropping `dst_buf` so `ibv_dereg_mr` runs while memory is still mapped.
         drop(qps);
         drop(dst_buf);
 
@@ -925,7 +906,6 @@ mod app {
         };
         send_json_line(&mut writer, &init).await?;
 
-        // Register sender MRs concurrently while the receiver allocates and registers its buffer!
         let t_reg = Instant::now();
         let base_ptr_usize = payload.base_ptr_usize();
         let ib_devs = args.ib_devs.clone();

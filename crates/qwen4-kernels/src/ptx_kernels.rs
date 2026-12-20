@@ -1,19 +1,11 @@
-//! Native PTX / `cuda-rust` (`cutile-rs`) kernel source templates targeting Blackwell GB10 (`sm_121`)
-//! with compile-time `HIDDEN_SIZE = 2048` (fixing SGLang's hardcoded 2560 assumption) and L2
-//! cache CTA tile-swizzle helpers.
-
 use qwen4_core::{GB10_SHARED_MEM_PER_SM_BYTES, GB10_SM_COUNT, HIDDEN_SIZE};
 
 pub const PTX_TARGET_ARCH: &str = "sm_121";
 pub const PTX_ISA_VERSION: &str = "8.8";
 pub const KERNEL_HIDDEN_SIZE: usize = HIDDEN_SIZE;
 
-/// Compile-time check that the kernel hidden size matches Qwen4-35B-A3B (2048, never 2560).
 const _: () = assert!(KERNEL_HIDDEN_SIZE == 2048);
 
-/// PTX 8.8 (`sm_121`) fused RMSNorm + 4-stream Hyper-Connections gather/mix for `HIDDEN_SIZE = 2048`.
-/// Keeps the 2048-element mixed vector and warp reduction partials in shared memory (9 KiB/CTA) so
-/// intermediate activations never spill to unified LPDDR5X.
 pub const PTX_FUSED_RMSNORM_HC_MIX: &str = r#".version 8.8
 .target sm_121
 .address_size 64
@@ -173,8 +165,6 @@ L_EXIT:
 }
 "#;
 
-/// PTX 8.8 (`sm_121`) fused Qwen4 PLE n-gram gating (`abs -> clamp(1e-6) -> sqrt -> sign -> sigmoid * value`)
-/// parameterized for `HIDDEN_SIZE = 2048` with `.cs` streaming cache hints.
 pub const PTX_FUSED_PLE_GATE_VALUE: &str = r#".version 8.8
 .target sm_121
 .address_size 64
@@ -244,8 +234,6 @@ L_PLE_DONE:
 }
 "#;
 
-/// PTX 8.8 (`sm_121`) fused Partial RoPE (`rotary_dim = 64` of `FULL_HEAD_DIM = 256`) + BF16
-/// paged KV cache scatter-write.
 pub const PTX_FUSED_PARTIAL_ROPE_KV_SCATTER: &str = r#".version 8.8
 .target sm_121
 .address_size 64
@@ -349,7 +337,6 @@ L_SCATTER_BF16:
 }
 "#;
 
-/// Tile dimensions for `NVIDIA/cuda-rust` (`cutile-rs`) tile-level kernel scheduling on `sm_121`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileShape {
     pub m: u32,
@@ -357,7 +344,6 @@ pub struct TileShape {
     pub k: u32,
 }
 
-/// Static launch metadata for each `sm_121` PTX kernel template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtxKernelSpec {
     pub entry_name: &'static str,
@@ -369,7 +355,6 @@ pub struct PtxKernelSpec {
     pub ptx_source: &'static str,
 }
 
-/// Return the compile-time metadata and PTX source for the 3 implemented `sm_121` PTX kernels.
 pub fn all_kernel_specs() -> [PtxKernelSpec; 3] {
     let specs = [
         PtxKernelSpec {
@@ -418,11 +403,6 @@ pub fn all_kernel_specs() -> [PtxKernelSpec; 3] {
     specs
 }
 
-/// L2-friendly grouped CTA swizzle mapping linear block index `cta_id` in `0..(grid_m * grid_n)`
-/// bijectively to `(pid_m, pid_n)` in `(0..grid_m) x (0..grid_n)`.
-///
-/// Grouping `group_size_m` consecutive M-tiles across the N dimension keeps simultaneously running
-/// CTAs on GB10's 48 SMs reading overlapping activation/weight tiles inside the 24 MiB L2 cache.
 pub fn swizzle_cta_id(cta_id: u32, grid_m: u32, grid_n: u32, group_size_m: u32) -> (u32, u32) {
     if grid_m == 0 || grid_n == 0 {
         return (0, 0);
@@ -438,7 +418,6 @@ pub fn swizzle_cta_id(cta_id: u32, grid_m: u32, grid_n: u32, group_size_m: u32) 
     (pid_m, pid_n)
 }
 
-/// Exact inverse of [`swizzle_cta_id`], recovering linear `cta_id` from `(pid_m, pid_n)`.
 pub fn unswizzle_cta_id(
     pid_m: u32,
     pid_n: u32,
@@ -456,7 +435,6 @@ pub fn unswizzle_cta_id(
     group_id * eff_group * grid_n + pid_n * actual_group_m + (pid_m - first_pid_m)
 }
 
-/// Recommended `group_size_m` tuned for GB10's 48 SMs and 24 MiB L2 cache.
 pub fn recommended_swizzle_group_m(grid_m: u32, grid_n: u32) -> u32 {
     if grid_m == 0 {
         return 1;
@@ -464,7 +442,6 @@ pub fn recommended_swizzle_group_m(grid_m: u32, grid_n: u32) -> u32 {
     if grid_n == 0 {
         return 1;
     }
-    // Keep one wave (48 SMs) concentrated across ~8 M-rows so L2 hit rate stays high.
     let target = if (grid_m * grid_n) as usize >= GB10_SM_COUNT {
         8
     } else {
@@ -473,17 +450,10 @@ pub fn recommended_swizzle_group_m(grid_m: u32, grid_n: u32) -> u32 {
     target.min(grid_m).max(1)
 }
 
-/// Configuration for Blackwell Programmatic Dependent Launch (PDL) overlap between consecutive
-/// kernels in a GB10 (`sm_121`) decode layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PdlConfig {
-    /// Master enable flag; when `false`, base PTX is returned unmodified.
     pub enabled: bool,
-    /// Emit `griddepcontrol.wait;` after the parameter-load preamble so this dependent kernel
-    /// overlaps setup with the producer's tail before reading producer global writes.
     pub wait_on_primary: bool,
-    /// Emit `griddepcontrol.launch_dependents;` prior to every `ret;` so the next kernel in the
-    /// stream can begin preamble/weight prefetch while this kernel completes tail cleanup.
     pub launch_dependents: bool,
 }
 
@@ -522,15 +492,44 @@ impl PdlConfig {
 }
 
 impl PtxKernelSpec {
-    /// Render this kernel's `sm_121` PTX source with optional Blackwell PDL directives.
+    pub fn with_target(&self, target_arch: &str) -> String {
+        ptx_for_target(self.ptx_source, target_arch)
+    }
+
     pub fn with_pdl(&self, config: PdlConfig) -> String {
         pdl_enabled_ptx(self.ptx_source, config)
     }
+
+    pub fn with_target_and_pdl(&self, target_arch: &str, config: PdlConfig) -> String {
+        let targeted = ptx_for_target(self.ptx_source, target_arch);
+        pdl_enabled_ptx(&targeted, config)
+    }
 }
 
-/// Emit Blackwell PTX 8.8 `griddepcontrol.wait;` and/or `griddepcontrol.launch_dependents;`
-/// directives into `base_ptx` according to `config`. When PDL is disabled, returns `base_ptx`
-/// unchanged.
+pub fn ptx_for_target(base_ptx: &str, target_arch: &str) -> String {
+    let target = target_arch.trim();
+    if target.is_empty() || target == PTX_TARGET_ARCH {
+        return base_ptx.to_string();
+    }
+    let replacement = format!(".target {target}");
+    let mut out_lines: Vec<String> = Vec::with_capacity(base_ptx.lines().count());
+    let mut replaced = false;
+    for line in base_ptx.lines() {
+        if !replaced && line.trim_start().starts_with(".target ") {
+            let leading_len = line.len() - line.trim_start().len();
+            out_lines.push(format!("{}{}", &line[..leading_len], replacement));
+            replaced = true;
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    let mut rendered = out_lines.join("\n");
+    if base_ptx.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered
+}
+
 pub fn pdl_enabled_ptx(base_ptx: &str, config: PdlConfig) -> String {
     if !config.enabled || (!config.wait_on_primary && !config.launch_dependents) {
         return base_ptx.to_string();
@@ -538,8 +537,6 @@ pub fn pdl_enabled_ptx(base_ptx: &str, config: PdlConfig) -> String {
 
     let lines: Vec<&str> = base_ptx.lines().collect();
 
-    // Insert `griddepcontrol.wait;` right after the parameter-load preamble so the dependent
-    // kernel overlaps its `ld.param` setup with the producer's tail before reading global data.
     let wait_after_idx = if config.wait_on_primary {
         lines
             .iter()

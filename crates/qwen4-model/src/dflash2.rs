@@ -1,11 +1,3 @@
-//! 5-layer DFlash2 sliding-window speculative draft model and lossless block verifier.
-//! Includes:
-//! - Strictly bounded `qwen4_cache::DFlash2StreamCache` (`sliding_window = 2048` = 10 MiB/stream)
-//! - Clean BF16 SSM + KV + draft-cache rollback on rejected suffixes
-//! - Hack #2: `PromptLookupDrafter` (zero-compute verbatim suffix-match speculation on repeated prompts/code)
-//! - Hack #3: `AdaptiveDraftController` (confidence + rolling acceptance gated draft depth: 8 / 2 / 0)
-//! - Hack #6: Low-rank vocab shortlisting (`selector_rank`, `selector_top_k`) avoiding full-vocab scans
-
 use std::collections::VecDeque;
 
 use qwen4_cache::draft_cache::DFlash2StreamCache;
@@ -16,10 +8,6 @@ use crate::forward::{KvCacheStorage, Qwen4Model, SequenceState};
 use crate::layers::{DeterministicRng, matmul_batch, matvec, rms_norm_vec, silu};
 use crate::{ModelError, Result};
 
-/// Hack #2: Prompt Lookup Decoding (suffix-match speculation).
-/// Checks whether the last `ngram_size` tokens (ending with `anchor_token`) match an earlier
-/// span in the context history; if matched, proposes up to `max_len` verbatim continuation tokens
-/// directly from the prompt with zero neural draft compute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptLookupDrafter {
     pub ngram_size: usize,
@@ -40,9 +28,6 @@ impl PromptLookupDrafter {
         }
     }
 
-    /// Searches `token_history` backwards for the most recent occurrence of the trailing
-    /// `ngram_size`-gram formed by `[token_history.., anchor_token]` and returns up to
-    /// `max_len.min(self.max_draft_len)` verbatim continuation tokens immediately following it.
     pub fn propose_from_history(
         &self,
         token_history: &[u32],
@@ -55,7 +40,6 @@ impl PromptLookupDrafter {
         }
         let n = self.ngram_size;
         let full_len = token_history.len() + 1;
-        // Need at least an earlier occurrence plus 1 continuation token before the trailing suffix
         if full_len <= n {
             return None;
         }
@@ -65,8 +49,6 @@ impl PromptLookupDrafter {
         needle.extend_from_slice(&token_history[token_history.len() - hist_needed..]);
         needle.push(anchor_token);
 
-        // Scan backwards from the latest earlier position that has at least 1 continuation token
-        // before the current suffix starts.
         let latest_match_start = token_history.len().checked_sub(n)?;
         for start in (0..=latest_match_start).rev() {
             let candidate_end = start + n;
@@ -82,9 +64,6 @@ impl PromptLookupDrafter {
     }
 }
 
-/// Hack #3: Confidence-Gated Adaptive Draft Depth Controller.
-/// Tracks a rolling window of verification acceptance ratios and combines it with the draft
-/// model's top-1 confidence score to dynamically scale speculative depth (`8` / `2` / `0`).
 #[derive(Debug, Clone)]
 pub struct AdaptiveDraftController {
     window_size: usize,
@@ -123,7 +102,6 @@ impl AdaptiveDraftController {
         }
     }
 
-    /// Records the result of a speculative verification step (`matched` out of `proposed`).
     pub fn record_verification(&mut self, matched: usize, proposed: usize) {
         if proposed == 0 {
             return;
@@ -135,7 +113,6 @@ impl AdaptiveDraftController {
         self.history.push_back(ratio);
     }
 
-    /// Mean acceptance ratio over the rolling window (returns `1.0` before the first observation).
     pub fn rolling_acceptance_rate(&self) -> f32 {
         if self.history.is_empty() {
             return 1.0;
@@ -144,8 +121,6 @@ impl AdaptiveDraftController {
         sum / (self.history.len() as f32)
     }
 
-    /// Chooses the speculative draft depth (`max_draft_len` = 8, `reduced_draft_len` = 2, or `0`)
-    /// based on both the draft model's top-1 confidence score and rolling acceptance history.
     pub fn recommend_draft_len(&self, draft_top1_confidence: f32) -> usize {
         let conf = draft_top1_confidence.clamp(0.0, 1.0);
         let accept_rate = self.rolling_acceptance_rate();
@@ -167,8 +142,6 @@ impl AdaptiveDraftController {
     }
 }
 
-/// Detailed draft proposal returned by `DFlash2DraftModel::propose_block_detailed`,
-/// exposing the per-slot low-rank candidate shortlists and top-1 confidence score.
 #[derive(Debug, Clone)]
 pub struct DraftProposal {
     pub tokens: Vec<u32>,
@@ -177,27 +150,19 @@ pub struct DraftProposal {
     pub lm_head_rows_evaluated: usize,
 }
 
-/// Mutable KV + SSM + DFlash2 cache pools passed into `DFlash2DraftModel::verify_and_accept_block`.
 pub struct VerifyPools<'a> {
     pub kv_storage: &'a mut KvCacheStorage,
     pub ssm_pool: &'a mut SsmStatePool,
     pub draft_cache: &'a mut DFlash2StreamCache,
 }
 
-/// Result of verifying a proposed draft block against the target `Qwen4Model`.
 #[derive(Debug, Clone)]
 pub struct VerifyBlockResult {
-    /// Accepted token IDs: longest matching draft prefix followed by 1 bonus/corrected target token.
     pub accepted_tokens: Vec<u32>,
-    /// Number of draft tokens that matched target argmax (`0..=draft_tokens.len()`).
     pub matched_draft_count: usize,
-    /// Bonus or corrected token sampled from the target logits immediately after the matched prefix.
     pub bonus_token: u32,
-    /// Number of rejected draft tokens rolled back (`draft_tokens.len() - matched_draft_count`).
     pub rejected_draft_count: usize,
-    /// Tapped target hidden states at the last accepted position for the next DFlash2 proposal step.
     pub tapped_hidden_states: Vec<Vec<f32>>,
-    /// Target logits at the last accepted position.
     pub final_logits: Vec<f32>,
 }
 
@@ -330,10 +295,6 @@ impl DraftLayer {
     }
 }
 
-/// 5-layer DFlash2 sliding-window speculative draft model strictly using `DFlash2StreamCache`
-/// (`sliding_window = 2048`), proposing up to `block_size = 8` candidate tokens via low-rank
-/// vocab shortlisting (`selector_rank`, `selector_top_k`) and performing lossless speculative
-/// verification + SSM/KV/draft-cache rollback.
 #[derive(Debug, Clone)]
 pub struct DFlash2DraftModel {
     config: DFlash2Config,
@@ -343,11 +304,8 @@ pub struct DFlash2DraftModel {
     target_fusion_norm: Vec<f32>,
     layers: Vec<DraftLayer>,
     final_norm_weight: Vec<f32>,
-    /// Low-rank hidden -> selector subspace projection (`[selector_rank, hidden_size]`).
     selector_down: Vec<f32>,
-    /// Low-rank vocabulary selector keys (`[vocab_size, selector_rank]`).
     selector_vocab_keys: Vec<f32>,
-    /// Full-rank LM head evaluated ONLY on the `selector_top_k` shortlisted candidate rows.
     lm_head: Vec<f32>,
 }
 
@@ -399,13 +357,13 @@ impl DFlash2DraftModel {
         &self.config
     }
 
-    /// Hack #6: Low-rank candidate shortlist selector (`selector_rank`, `selector_top_k`).
-    /// Selects the top `selector_top_k.min(vocab_size)` vocabulary IDs in low-rank space
-    /// so the draft LM head never scans the full vocabulary.
     pub fn select_shortlist(&self, normed_hidden: &[f32]) -> Vec<u32> {
         let h = self.config.hidden_size;
         let rank = self.config.selector_rank;
         let k = self.config.selector_top_k.min(self.vocab_size);
+        if k == 0 {
+            return Vec::new();
+        }
 
         let mut query_lr = vec![0.0f32; rank];
         matvec(&self.selector_down, rank, h, normed_hidden, &mut query_lr);
@@ -419,13 +377,15 @@ impl DFlash2DraftModel {
             }
             scored.push((tok as u32, dot));
         }
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        scored.into_iter().take(k).map(|(tok, _)| tok).collect()
+        let cmp = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        if k < scored.len() {
+            scored.select_nth_unstable_by(k - 1, cmp);
+            scored.truncate(k);
+        }
+        scored.sort_by(cmp);
+        scored.into_iter().map(|(tok, _)| tok).collect()
     }
 
-    /// Proposes `draft_len` candidate tokens (`<= config.block_size`) using low-rank vocab
-    /// shortlisting, returning tokens, per-slot shortlists, top-1 confidence, and exact
-    /// LM-head row evaluation count.
     pub fn propose_block_detailed(
         &self,
         anchor_token: u32,
@@ -511,7 +471,6 @@ impl DFlash2DraftModel {
                 &mut normed,
             );
 
-            // Evaluate full LM head strictly on the `selector_top_k` shortlisted candidate rows!
             let shortlist = self.select_shortlist(&normed);
             let mut candidate_logits = Vec::with_capacity(shortlist.len());
             let mut max_logit = f32::NEG_INFINITY;
@@ -553,8 +512,6 @@ impl DFlash2DraftModel {
         })
     }
 
-    /// Proposes `config.block_size` (8) candidate draft tokens conditioned on `anchor_token`,
-    /// tapped target hidden states (`target_layer_ids`), and the bounded `DFlash2StreamCache` window.
     pub fn propose_block(
         &self,
         anchor_token: u32,
@@ -570,8 +527,6 @@ impl DFlash2DraftModel {
         Ok(proposal.tokens)
     }
 
-    /// Unified speculative drafter combining Hack #2 (`PromptLookupDrafter` first),
-    /// Hack #3 (`AdaptiveDraftController` depth gating), and Hack #6 (shortlisted DFlash2).
     pub fn propose_adaptive_speculative(
         &self,
         token_history: &[u32],
@@ -581,13 +536,11 @@ impl DFlash2DraftModel {
         lookup: &PromptLookupDrafter,
         controller: &AdaptiveDraftController,
     ) -> Result<Vec<u32>> {
-        // Hack #2: Try zero-compute prompt suffix lookup first
         let max_len = controller.max_draft_len.min(self.config.block_size);
         if let Some(verbatim) = lookup.propose_from_history(token_history, anchor_token, max_len) {
             return Ok(verbatim);
         }
 
-        // Hack #6 + #3: Run shortlisted DFlash2 and gate final draft length by confidence + rolling acceptance
         let pre_len = draft_cache.total_tokens_seen();
         let proposal = self.propose_block_detailed(
             anchor_token,
@@ -600,12 +553,6 @@ impl DFlash2DraftModel {
         Ok(proposal.tokens.into_iter().take(depth).collect())
     }
 
-    /// Lossless speculative block verification:
-    /// 1. Snapshots BF16 SSM + conv + PLE state before verification.
-    /// 2. Verifies `[anchor_token, draft_tokens...]` in ONE single target forward pass.
-    /// 3. Accepts the longest matching prefix of `draft_tokens` + 1 bonus/corrected token from target logits.
-    /// 4. Rolls back rejected suffix cleanly across `SsmStatePool`, `SequenceState`, and `DFlash2StreamCache`,
-    ///    releasing the temporary snapshot slot with zero leaks.
     pub fn verify_and_accept_block(
         &self,
         target: &Qwen4Model,
@@ -667,23 +614,19 @@ impl DFlash2DraftModel {
             draft_cache.rollback_to(pre_draft_len + 1 + matched)?;
 
             let accepted_prefix = &verify_input[..=matched];
-            let mut last_tapped = Vec::new();
-            let mut last_logits = Vec::new();
-            for (idx, &tok) in accepted_prefix.iter().enumerate() {
-                let taps = if idx + 1 == accepted_prefix.len() {
-                    self.config.target_layer_ids.as_slice()
-                } else {
-                    &[]
-                };
-                let step = target.decode_verify_block(&[tok], seq, kv_storage, ssm_pool, taps)?;
-                last_tapped = step.tapped_hidden_states;
-                last_logits = step
-                    .token_logits
-                    .into_iter()
-                    .last()
-                    .ok_or_else(|| ModelError::InvalidState("empty replay logits".to_string()))?;
-            }
-            (last_tapped, last_logits)
+            let replay = target.replay_accepted_prefix(
+                accepted_prefix,
+                seq,
+                kv_storage,
+                ssm_pool,
+                &self.config.target_layer_ids,
+            )?;
+            let last_logits = replay
+                .token_logits
+                .into_iter()
+                .last()
+                .ok_or_else(|| ModelError::InvalidState("empty replay logits".to_string()))?;
+            (replay.tapped_hidden_states, last_logits)
         } else {
             ssm_pool.release(checkpoint.ssm_snapshot_slot)?;
             let last_logits = verify_out

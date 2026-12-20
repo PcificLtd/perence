@@ -1,5 +1,3 @@
-//! Tool-aware frozen system-prompt GPU state snapshots (`.q4state`) and host-RAM / VRAM residency bank.
-
 use qwen4_core::KvCacheDType;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -11,18 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-/// Binary magic header for `.q4state` frozen tool state files.
 pub const STATE_SNAPSHOT_MAGIC: [u8; 8] = *b"Q4STAT01";
-/// Binary format version for `.q4state`.
 pub const STATE_SNAPSHOT_VERSION: u32 = 1;
-/// Fixed header boundary in bytes (4 KiB, naturally 256-byte aligned for the payload).
 pub const HEADER_BOUNDARY_BYTES: usize = 4096;
-/// Required byte alignment for every binary tensor section inside the payload.
 pub const PAYLOAD_SECTION_ALIGN: usize = 256;
-/// Default host-RAM cache budget for `ToolStateBank` (512 MiB).
-pub const DEFAULT_MAX_HOST_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_HOST_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-const HEADER_PREFIX_BYTES: usize = 16; // 8 magic + 4 version + 4 json_len
+const HEADER_PREFIX_BYTES: usize = 16;
 const FNV1A64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -52,14 +45,12 @@ pub enum StateSnapshotError {
     FingerprintMismatch { stored: u64, expected: u64 },
 }
 
-/// Byte offset (256-byte aligned, relative to payload start at file offset 4096) and byte length of a binary section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SectionSpan {
     pub offset: usize,
     pub len: usize,
 }
 
-/// JSON-serialized metadata header stored in the first 4 KiB of a `.q4state` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSnapshotHeader {
     pub version: u32,
@@ -84,27 +75,17 @@ pub struct StateSnapshotHeader {
     pub ple_conv_bytes: SectionSpan,
     pub prompt_tokens_bytes: SectionSpan,
     pub payload_checksum_fnv1a64: u64,
-    /// Optional hardware-accelerated parallel CRC32C checksum over the payload bytes. When
-    /// present, [`FrozenToolState::load_from_file`] verifies it across the P-core pool instead of
-    /// running serial single-core FNV-1a; `None` falls back to `payload_checksum_fnv1a64`.
     #[serde(default)]
     pub payload_checksum_crc32c: Option<u32>,
-    /// Fingerprint of the weights + kernels that produced this state. `0` means unfingerprinted
-    /// (legacy files written before this field existed), and is omitted from the JSON header.
     #[serde(default)]
     pub weights_fingerprint: u64,
-    /// Optional compact BF16 QSA indexer pooled K cache (`[num_full_layers, blocks, 128]` BF16,
-    /// 640 B/tok) so restoring a snapshot preserves sparse attention without dense O(N^2) fallback.
     #[serde(default)]
     pub qsa_pooled_k_bytes: SectionSpan,
-    /// Valid token prefix length covered by `qsa_pooled_k_bytes` (0 when absent).
     #[serde(default)]
     pub qsa_valid_len: usize,
 }
 
 impl StateSnapshotHeader {
-    /// Rejects a snapshot produced by different weights or kernels. A stored or expected
-    /// fingerprint of `0` means "not fingerprinted" and is accepted, so legacy files keep loading.
     pub fn validate_fingerprint(&self, expected: u64) -> Result<(), StateSnapshotError> {
         if self.weights_fingerprint == 0 || expected == 0 || self.weights_fingerprint == expected {
             return Ok(());
@@ -115,8 +96,6 @@ impl StateSnapshotHeader {
         })
     }
 
-    /// Strict fingerprint check for live serving: when `expected != 0`, rejects unfingerprinted
-    /// (`0`) snapshots as well as mismatched fingerprints so stale `.q4state` files cannot load.
     pub fn validate_fingerprint_strict(&self, expected: u64) -> Result<(), StateSnapshotError> {
         if expected == 0 || self.weights_fingerprint == expected {
             return Ok(());
@@ -127,7 +106,6 @@ impl StateSnapshotHeader {
         })
     }
 
-    /// Serializes the header into standards-compliant JSON compatible with `serde_json`.
     pub fn to_json(&self) -> String {
         let mut out = String::with_capacity(640);
         out.push('{');
@@ -209,7 +187,6 @@ impl StateSnapshotHeader {
         out
     }
 
-    /// Parses a JSON-encoded [`StateSnapshotHeader`].
     pub fn from_json(json: &str) -> Result<Self, String> {
         let mut parser = JsonParser::new(json);
         let header = parser.parse_header()?;
@@ -236,7 +213,6 @@ impl StateSnapshotHeader {
     }
 }
 
-/// Exact FNV-1a 64-bit hash over a byte slice.
 pub fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
     let mut hash = FNV1A64_OFFSET_BASIS;
     for &b in bytes {
@@ -246,11 +222,8 @@ pub fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Reflected Castagnoli CRC32C polynomial (`0x82F6_3B78`).
 const CRC32C_POLY: u32 = 0x82F6_3B78;
 
-/// Software Castagnoli CRC32C over `bytes` starting from an uninverted `init_crc` (pass `0` for
-/// a fresh checksum).
 pub fn crc32c_sw(init_crc: u32, bytes: &[u8]) -> u32 {
     let mut crc = !init_crc;
     for &b in bytes {
@@ -313,20 +286,16 @@ unsafe fn crc32c_x86_hw(init_crc: u32, bytes: &[u8]) -> u32 {
     !crc32
 }
 
-/// Hardware-accelerated Castagnoli CRC32C (`__crc32cd` on ARMv8/Grace, `_mm_crc32_u64` on
-/// x86_64 SSE4.2, exact software fallback elsewhere).
 pub fn crc32c_hw(init_crc: u32, bytes: &[u8]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("crc") {
-            // SAFETY: Runtime feature check confirmed ARMv8 CRC32 instructions are available.
             return unsafe { crc32c_aarch64_hw(init_crc, bytes) };
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("sse4.2") {
-            // SAFETY: Runtime feature check confirmed SSE4.2 CRC32 instructions are available.
             return unsafe { crc32c_x86_hw(init_crc, bytes) };
         }
     }
@@ -352,8 +321,6 @@ fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
     }
 }
 
-/// Combines two Castagnoli CRC32C checksums `crc1 = crc32c(A)` and `crc2 = crc32c(B)` where
-/// `len2 = B.len()`, returning `crc32c(A || B)` in O(log(len2)) GF(2) matrix squarings.
 pub fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
     if len2 == 0 {
         return crc1;
@@ -390,11 +357,8 @@ pub fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
     crc1 ^ crc2
 }
 
-/// Minimum payload size (1 MiB) before splitting CRC32C across the P-core worker pool.
 const PARALLEL_CRC32C_MIN_BYTES: usize = 1024 * 1024;
 
-/// Computes exact hardware-accelerated CRC32C over `bytes`, parallelized across the dedicated
-/// P-core pool for payloads `>= 1 MiB` using GF(2) [`crc32c_combine`].
 pub fn crc32c_parallel(bytes: &[u8]) -> u32 {
     if bytes.len() < PARALLEL_CRC32C_MIN_BYTES {
         return crc32c_hw(0, bytes);
@@ -426,7 +390,6 @@ pub fn crc32c_parallel(bytes: &[u8]) -> u32 {
     combined
 }
 
-/// Exact FNV-1a 64-bit hash over frozen system prompt token IDs (little-endian `i32` bytes).
 pub fn fnv1a64_tokens(tokens: &[i32]) -> u64 {
     let mut hash = FNV1A64_OFFSET_BASIS;
     for &tok in tokens {
@@ -438,7 +401,6 @@ pub fn fnv1a64_tokens(tokens: &[i32]) -> u64 {
     hash
 }
 
-/// Borrowed tensor slices used to construct a [`FrozenToolState`].
 #[derive(Clone)]
 pub struct FrozenToolStateInput<'a> {
     pub tool_id: String,
@@ -458,20 +420,14 @@ pub struct FrozenToolStateInput<'a> {
     pub ple_conv: Option<&'a [u8]>,
 }
 
-/// In-memory owner of a frozen tool snapshot header and contiguous 256-byte-aligned binary payload.
-///
-/// A state marked with [`Self::with_zeroize_on_drop`] (a decrypted or assembled blind checkpoint)
-/// overwrites its plaintext tensor bytes and prompt tokens before its memory is freed, and so do
-/// its clones.
 #[derive(Debug, Clone)]
 pub struct FrozenToolState {
     header: StateSnapshotHeader,
-    payload: Vec<u8>,
+    payload: Arc<Vec<u8>>,
     prompt_tokens: Vec<i32>,
     zeroize_on_drop: bool,
 }
 
-/// Equality is over the snapshot contents; whether a copy zeroizes on drop is not part of it.
 impl PartialEq for FrozenToolState {
     fn eq(&self, other: &Self) -> bool {
         self.header == other.header
@@ -491,7 +447,6 @@ impl Drop for FrozenToolState {
 }
 
 impl FrozenToolState {
-    /// Packs tensor sections at 256-byte aligned boundaries and builds a verified [`FrozenToolState`].
     pub fn build(input: FrozenToolStateInput<'_>) -> Result<Self, StateSnapshotError> {
         if input.tool_id.trim().is_empty() {
             return Err(StateSnapshotError::InvalidInput(
@@ -527,7 +482,6 @@ impl FrozenToolState {
             .len()
             .checked_mul(4)
             .ok_or_else(|| StateSnapshotError::InvalidInput("prompt_tokens size overflow".into()))?;
-        // The serialized prompt is customer text: wipe this temporary copy when it goes.
         let mut prompt_raw = Zeroizing::new(Vec::with_capacity(prompt_bytes_len));
         for &tok in input.prompt_tokens {
             prompt_raw.extend_from_slice(&tok.to_le_bytes());
@@ -602,35 +556,28 @@ impl FrozenToolState {
 
         Ok(Self {
             header,
-            payload,
+            payload: Arc::new(payload),
             prompt_tokens: input.prompt_tokens.to_vec(),
             zeroize_on_drop: false,
         })
     }
 
-    /// Marks this state (and every clone made from it) to zeroize its plaintext on drop.
     pub fn with_zeroize_on_drop(mut self) -> Self {
         self.zeroize_on_drop = true;
         self
     }
 
-    /// Whether this state zeroizes its plaintext on drop (it holds blind-run data).
     pub fn zeroizes_on_drop(&self) -> bool {
         self.zeroize_on_drop
     }
 
-    /// Overwrites every tensor byte and prompt token with zeros. Lengths and the header are kept,
-    /// so the state stays well-formed but carries no customer data.
     pub fn zeroize_payload(&mut self) {
-        self.payload.as_mut_slice().zeroize();
+        if let Some(buf) = Arc::get_mut(&mut self.payload) {
+            buf.as_mut_slice().zeroize();
+        }
         self.prompt_tokens.as_mut_slice().zeroize();
     }
 
-    /// Stamps the weights + kernels fingerprint that produced this state into its header.
-    /// Fast in-RAM builder for ephemeral L2 session restores (`decode_session_payload`):
-    /// packs all sections plus optional `qsa_pooled_k` in a single allocation and skips the
-    /// two redundant byte-by-byte serial FNV-1a64 + CRC32C passes over 100+ MiB of host RAM
-    /// (on-disk SSD reads already verified hardware CRC32C before calling this).
     pub fn build_ephemeral(
         input: FrozenToolStateInput<'_>,
         qsa: Option<(&[u8], usize)>,
@@ -735,7 +682,7 @@ impl FrozenToolState {
         Ok(Self {
             header,
             prompt_tokens: input.prompt_tokens.to_vec(),
-            payload,
+            payload: Arc::new(payload),
             zeroize_on_drop: false,
         })
     }
@@ -745,8 +692,6 @@ impl FrozenToolState {
         self
     }
 
-    /// Clones this frozen state under a new `(tool_id, release)` key while keeping its exact
-    /// payload bytes, checksums, and `weights_fingerprint`.
     pub fn clone_with_key(&self, tool_id: String, release: String) -> Self {
         let mut header = self.header.clone();
         header.tool_id = tool_id;
@@ -754,13 +699,11 @@ impl FrozenToolState {
         Self {
             header,
             prompt_tokens: self.prompt_tokens.clone(),
-            payload: self.payload.clone(),
+            payload: Arc::clone(&self.payload),
             zeroize_on_drop: self.zeroize_on_drop,
         }
     }
 
-    /// Appends a compact BF16 QSA indexer pooled-K cache section (`[num_full_layers, blocks, 128]`)
-    /// at 256-byte alignment and updates `qsa_valid_len` and `payload_checksum_fnv1a64`.
     pub fn with_qsa_pooled_k(
         mut self,
         qsa_pooled_k: &[u8],
@@ -769,11 +712,12 @@ impl FrozenToolState {
         if qsa_pooled_k.is_empty() || qsa_valid_len == 0 {
             return Ok(self);
         }
-        let span = append_aligned_section(&mut self.payload, qsa_pooled_k);
+        let payload = Arc::make_mut(&mut self.payload);
+        let span = append_aligned_section(payload, qsa_pooled_k);
         self.header.qsa_pooled_k_bytes = span;
         self.header.qsa_valid_len = qsa_valid_len;
-        self.header.payload_checksum_crc32c = Some(crc32c_parallel(&self.payload));
-        self.header.payload_checksum_fnv1a64 = fnv1a64_bytes(&self.payload);
+        self.header.payload_checksum_crc32c = Some(crc32c_parallel(payload));
+        self.header.payload_checksum_fnv1a64 = fnv1a64_bytes(payload);
         let total_header = HEADER_PREFIX_BYTES + self.header.to_json().len();
         if total_header > HEADER_BOUNDARY_BYTES {
             return Err(StateSnapshotError::HeaderTooLarge {
@@ -848,8 +792,6 @@ impl FrozenToolState {
         self.section(self.header.prompt_tokens_bytes)
     }
 
-    /// Exact prefix verification (length + FNV-1a 64-bit hash + token-by-token equality) so a
-    /// stale or mismatched snapshot can never corrupt generation.
     pub fn matches_prefix(&self, tokens: &[i32]) -> bool {
         let len = self.header.prompt_token_len;
         if len == 0 || tokens.len() < len || self.prompt_tokens.len() != len {
@@ -860,7 +802,6 @@ impl FrozenToolState {
             && prefix == self.prompt_tokens.as_slice()
     }
 
-    /// Atomically persists the `.q4state` file (write sibling temp file, fsync, atomic rename).
     pub fn save_atomic(&self, path: &Path) -> Result<(), StateSnapshotError> {
         let json = self.header.to_json();
         let json_bytes = json.as_bytes();
@@ -923,7 +864,6 @@ impl FrozenToolState {
         Ok(())
     }
 
-    /// Reads and validates only the 4 KiB header block without loading tensor payloads into RAM.
     pub fn load_header_only(path: &Path) -> Result<StateSnapshotHeader, StateSnapshotError> {
         let mut file = File::open(path)?;
         let mut header_block = [0u8; HEADER_BOUNDARY_BYTES];
@@ -943,9 +883,6 @@ impl FrozenToolState {
         parse_header_block(&header_block, path)
     }
 
-    /// Loads a `.q4state` snapshot from disk using a single exact-sized payload allocation
-    /// (zero `Vec` reallocations and zero duplicate payload copy), optionally verifying the full
-    /// payload FNV-1a checksum.
     pub fn load_from_file(
         path: &Path,
         verify_checksum: bool,
@@ -1036,14 +973,13 @@ impl FrozenToolState {
 
         Ok(Self {
             header,
-            payload,
+            payload: Arc::new(payload),
             prompt_tokens,
             zeroize_on_drop: false,
         })
     }
 }
 
-/// Unique key identifying a tool snapshot by `(tool_id, release)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ToolStateKey {
     pub tool_id: String,
@@ -1077,8 +1013,6 @@ struct CachedSnapshot {
     bytes: usize,
 }
 
-/// Manages a directory of `<tool>_v<release>.q4state` snapshots, an LRU host-RAM cache,
-/// and active VRAM residency tracking.
 #[derive(Debug)]
 pub struct ToolStateBank {
     dir: PathBuf,
@@ -1095,7 +1029,6 @@ pub struct ToolStateBank {
 }
 
 impl ToolStateBank {
-    /// Opens a tool state directory, indexing all valid `.q4state` headers without loading payloads.
     pub fn open(
         dir: impl Into<PathBuf>,
         max_host_bytes: usize,
@@ -1119,13 +1052,11 @@ impl ToolStateBank {
         Ok(bank)
     }
 
-    /// Configures whether disk loads verify the full payload FNV-1a checksum (default: `true`).
     pub fn with_verify_checksum(mut self, verify: bool) -> Self {
         self.verify_checksum_on_load = verify;
         self
     }
 
-    /// Optionally configures a VRAM byte budget when multiple tool snapshots may stay resident concurrently.
     pub fn with_vram_budget_bytes(mut self, budget_bytes: usize) -> Self {
         self.vram_budget_bytes = Some(budget_bytes);
         self
@@ -1151,7 +1082,6 @@ impl ToolStateBank {
         self.host_cache.len()
     }
 
-    /// Returns a deterministic list of all snapshots currently resident in host RAM cache.
     pub fn host_cached_snapshots(&self) -> Vec<(ToolStateKey, Arc<FrozenToolState>)> {
         let mut out: Vec<(ToolStateKey, Arc<FrozenToolState>)> = self
             .host_cache
@@ -1174,8 +1104,6 @@ impl ToolStateBank {
         self.resident_vram_keys.iter().any(|k| k == key)
     }
 
-    /// Marks `key` as the currently active snapshot in VRAM (replacing previous single-tool VRAM
-    /// residency unless a multi-tool `vram_budget_bytes` fits multiple snapshots).
     pub fn mark_active_vram(&mut self, key: ToolStateKey) {
         self.active_vram_key = Some(key.clone());
         match self.vram_budget_bytes {
@@ -1218,7 +1146,6 @@ impl ToolStateBank {
             .sum()
     }
 
-    /// Atomically saves a snapshot as `<tool>_v<release>.q4state`, indexes it, and caches it in host RAM.
     pub fn save_snapshot(&mut self, state: FrozenToolState) -> Result<PathBuf, StateSnapshotError> {
         fs::create_dir_all(&self.dir)?;
         let key = ToolStateKey::new(
@@ -1241,8 +1168,6 @@ impl ToolStateBank {
         Ok(path)
     }
 
-    /// Registers a baked snapshot in the in-memory index and host RAM cache first (so subsequent
-    /// requests always match it even on read-only storage), then best-effort persists it to disk.
     pub fn save_or_register_in_memory(
         &mut self,
         state: FrozenToolState,
@@ -1273,7 +1198,6 @@ impl ToolStateBank {
         }
     }
 
-    /// Re-scans the directory for `.q4state` files and updates the header index.
     pub fn refresh(&mut self) -> Result<usize, StateSnapshotError> {
         if !self.dir.exists() {
             self.discovered.clear();
@@ -1310,9 +1234,6 @@ impl ToolStateBank {
         Ok(count)
     }
 
-    /// Loads all uncached discovered `.q4state` snapshots from disk in parallel via
-    /// `std::thread::scope` into `host_cache` (respecting `max_host_bytes`), returning the number
-    /// of snapshots newly loaded into host RAM.
     pub fn preload_all(&mut self, verify_checksum: bool) -> anyhow::Result<usize> {
         if self.max_host_bytes == 0 || self.discovered.is_empty() {
             return Ok(0);
@@ -1329,8 +1250,6 @@ impl ToolStateBank {
         }
         candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // Select only candidates that fit within `max_host_bytes` so we never waste disk I/O
-        // loading snapshots that would immediately be skipped or evicted.
         let mut planned_bytes = self.used_host_bytes;
         let mut to_load: Vec<(ToolStateKey, PathBuf)> = Vec::new();
         for (key, path) in candidates {
@@ -1393,14 +1312,6 @@ impl ToolStateBank {
         Ok(newly_loaded)
     }
 
-    /// Resolves the best matching [`FrozenToolState`] for a request:
-    /// 1. Checks explicit `(tool, release)` first (or latest matching release for `tool` when `release` is `None`).
-    /// 2. Falls back to matching `prompt_tokens` prefix hash across all discovered snapshots.
-    ///
-    /// Every candidate is verified with exact token-by-token [`FrozenToolState::matches_prefix`] so
-    /// a stale snapshot or hash collision can never be returned.
-    /// Strict tool-scoped lookup without cross-tool fallback. Used for tenant-scoped hibernated
-    /// `.q4state` snapshots so one tenant can never resolve another tenant's persisted state.
     pub fn resolve_exact_tool(
         &mut self,
         tool_id: &str,
@@ -1448,7 +1359,6 @@ impl ToolStateBank {
             return None;
         }
 
-        // 1. Explicit tool / release fast path
         if let Some(tool_id) = tool {
             if let Some(rel) = release {
                 let key = ToolStateKey::new(tool_id, rel);
@@ -1471,7 +1381,6 @@ impl ToolStateBank {
             }
         }
 
-        // 2. Fallback: prefix-hash match across all discovered snapshots (longest prefix first)
         let mut fallback_candidates: Vec<(usize, ToolStateKey)> = self
             .discovered
             .iter()
@@ -1504,7 +1413,6 @@ impl ToolStateBank {
         key: &ToolStateKey,
         prompt_tokens: &[i32],
     ) -> Option<Arc<FrozenToolState>> {
-        // Fast header-level hash pre-check before touching host cache or disk
         let meta = self.discovered.get(key)?;
         if meta.prompt_token_len == 0 || prompt_tokens.len() < meta.prompt_token_len {
             return None;
@@ -1513,13 +1421,11 @@ impl ToolStateBank {
             return None;
         }
 
-        // Check host-RAM cache first
         if self.host_cache.contains_key(key) {
             let state = self.touch_host_cache(key)?;
             return state.matches_prefix(prompt_tokens).then_some(state);
         }
 
-        // Lazy load from disk
         let path = meta.path.clone();
         let loaded = FrozenToolState::load_from_file(&path, self.verify_checksum_on_load).ok()?;
         if !loaded.matches_prefix(prompt_tokens) {
@@ -1736,10 +1642,6 @@ fn validate_header_spans(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Zero-dependency RFC 8259 JSON encoder / parser for StateSnapshotHeader
-// ---------------------------------------------------------------------------
-
 fn push_json_escaped_str(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
@@ -1870,7 +1772,6 @@ impl<'a> JsonParser<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                // UTF-16 surrogate pair
                                 if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
                                     return Err("unpaired high surrogate in JSON string".into());
                                 }
@@ -1898,7 +1799,6 @@ impl<'a> JsonParser<'a> {
                 }
                 c if c < 0x20 => return Err("unescaped control character in JSON string".into()),
                 _ => {
-                    // Decode full UTF-8 character starting at self.pos - 1
                     let start = self.pos - 1;
                     let remaining = std::str::from_utf8(&self.src[start..])
                         .map_err(|_| "invalid UTF-8 inside JSON string".to_string())?;
@@ -2493,7 +2393,6 @@ mod tests {
         let loaded = FrozenToolState::load_from_file(&path, true).unwrap();
         assert_eq!(loaded.mtp_last_hc(), mtp_last_hc.as_slice());
 
-        // Legacy v1 JSON header without `mtp_last_hc_bytes` must still parse cleanly with empty span.
         let legacy_json = built
             .header()
             .to_json()
@@ -2523,12 +2422,10 @@ mod tests {
         writer.save_snapshot(reviewer.clone()).unwrap();
         writer.save_snapshot(ask.clone()).unwrap();
 
-        // Single exact-sized allocation in load_from_file (no Vec growth slack).
         let loaded = FrozenToolState::load_from_file(&planner_path, true).unwrap();
         assert_eq!(loaded.payload.capacity(), loaded.payload.len());
         assert_eq!(loaded.full_k(), planner.full_k());
 
-        // Preload all 3 states in parallel when budget fits all 3.
         let mut bank = ToolStateBank::open(dir.path(), one_size * 4).unwrap();
         assert_eq!(bank.discovered_count(), 3);
         assert_eq!(bank.host_cached_count(), 0);
@@ -2538,29 +2435,24 @@ mod tests {
         assert_eq!(bank.host_cached_count(), 3);
         assert_eq!(bank.used_host_bytes(), one_size * 3);
 
-        // Calling preload_all again is a fast no-op (all already resident).
         assert_eq!(bank.preload_all(true).unwrap(), 0);
         assert_eq!(bank.host_cached_count(), 3);
 
-        // Resolving after preload hits host_cache with exact data.
         let resolved = bank
             .resolve_for_request(Some("reviewer"), Some("2.0.0"), reviewer.prompt_tokens())
             .expect("preloaded reviewer hit");
         assert_eq!(resolved.full_v(), reviewer.full_v());
 
-        // Respects max_host_bytes when budget only fits 2 of 3 snapshots.
         let mut tight_bank = ToolStateBank::open(dir.path(), one_size * 2).unwrap();
         let tight_loaded = tight_bank.preload_all(false).unwrap();
         assert_eq!(tight_loaded, 2);
         assert_eq!(tight_bank.host_cached_count(), 2);
         assert!(tight_bank.used_host_bytes() <= one_size * 2);
 
-        // Zero budget loads nothing.
         let mut zero_bank = ToolStateBank::open(dir.path(), 0).unwrap();
         assert_eq!(zero_bank.preload_all(false).unwrap(), 0);
         assert_eq!(zero_bank.host_cached_count(), 0);
 
-        // Corrupted file fails preload_all when verify_checksum = true.
         let mut bytes = fs::read(&planner_path).unwrap();
         bytes[HEADER_BOUNDARY_BYTES] ^= 0xFF;
         fs::write(&planner_path, &bytes).unwrap();
@@ -2574,7 +2466,6 @@ mod tests {
         let built = make_sample_state("planner", "2.0.0", 7, 1000);
         assert_eq!(built.header().weights_fingerprint, 0);
         assert!(!built.header().to_json().contains("weights_fingerprint"));
-        // Unfingerprinted legacy snapshots stay loadable by any engine build.
         assert!(built.header().validate_fingerprint(0xDEAD_BEEF).is_ok());
     }
 
@@ -2600,7 +2491,6 @@ mod tests {
                 .validate_fingerprint(0x1234_5678_9ABC)
                 .is_ok()
         );
-        // An engine that does not enforce a fingerprint passes 0.
         assert!(loaded.header().validate_fingerprint(0).is_ok());
         match loaded.header().validate_fingerprint(0x1111) {
             Err(StateSnapshotError::FingerprintMismatch { stored, expected }) => {
@@ -2622,7 +2512,6 @@ mod tests {
             .save_atomic(&path)
             .unwrap();
 
-        // Header-only discovery and full load must both refuse an engine built on weights B.
         let header = FrozenToolState::load_header_only(&path).unwrap();
         assert!(matches!(
             header.validate_fingerprint(fingerprint_b),
@@ -2633,7 +2522,6 @@ mod tests {
         assert!(loaded.header().validate_fingerprint(fingerprint_b).is_err());
         assert!(loaded.header().validate_fingerprint(fingerprint_a).is_ok());
 
-        // Strict validation rejects unfingerprinted (0) snapshots when engine has a fingerprint.
         let unfingerprinted = make_sample_state("planner", "2.0.0", 12, 4000);
         assert!(
             unfingerprinted
@@ -2671,7 +2559,6 @@ mod tests {
     #[test]
     fn save_or_register_in_memory_resolves_even_when_disk_save_fails() {
         let dir = TempDir::new("readonly_bank");
-        // Point the bank at a path under a regular file so `create_dir_all` / write fails cleanly.
         let blocker = dir.path().join("not_a_dir");
         fs::write(&blocker, b"x").unwrap();
         let unwritable = blocker.join("sub");
@@ -2715,12 +2602,10 @@ mod tests {
 
     #[test]
     fn hw_and_parallel_crc32c_match_castagnoli_vector_and_verify_q4state() {
-        // Standard RFC 3720 Castagnoli CRC32C check value for "123456789".
         assert_eq!(crc32c_sw(0, b"123456789"), 0xE306_9283);
         assert_eq!(crc32c_hw(0, b"123456789"), 0xE306_9283);
         assert_eq!(crc32c_parallel(b"123456789"), 0xE306_9283);
 
-        // Multi-megabyte payload exercises parallel P-core CRC32C + GF(2) combine.
         let mut big = vec![0u8; 3 * 1024 * 1024 + 137];
         for (i, b) in big.iter_mut().enumerate() {
             *b = ((i.wrapping_mul(31)) ^ (i >> 7)) as u8;
@@ -2731,12 +2616,10 @@ mod tests {
         assert_eq!(hw, sw, "HW CRC32C must match SW Castagnoli");
         assert_eq!(par, sw, "Parallel CRC32C combine must match SW Castagnoli");
 
-        // Verify split combine across odd boundaries.
         let a = &big[..1_000_003];
         let b = &big[1_000_003..];
         assert_eq!(crc32c_combine(crc32c_hw(0, a), crc32c_hw(0, b), b.len()), sw);
 
-        // Newly built FrozenToolState carries payload_checksum_crc32c and validates on load.
         let state = make_sample_state("crc32c-test", "1.0.0", 0x55, 64);
         assert!(state.header().payload_checksum_crc32c.is_some());
         let dir = TempDir::new("crc32c_roundtrip");
@@ -2790,4 +2673,33 @@ mod tests {
         assert_eq!(eph.header().payload_checksum_fnv1a64, 0);
     }
 
+    #[test]
+    fn default_max_host_bytes_holds_128k_fp8_snapshot_and_clone_with_key_shares_payload_arc() {
+        const { assert!(DEFAULT_MAX_HOST_BYTES >= 2 * 1024 * 1024 * 1024); }
+        let prompt = vec![1i32, 2, 3, 4];
+        let original = FrozenToolState::build(FrozenToolStateInput {
+            tool_id: "tool-a".to_string(),
+            release: "v1".to_string(),
+            prompt_tokens: &prompt,
+            next_rope_pos: 4,
+            kv_dtype: KvCacheDType::FP8E4M3,
+            num_full_layers: 10,
+            num_linear_layers: 30,
+            full_k: &[1u8; 64],
+            full_v: &[2u8; 64],
+            mtp_k: None,
+            mtp_v: None,
+            mtp_last_hc: None,
+            ssm: &[3u8; 64],
+            conv: &[4u8; 64],
+            ple_conv: None,
+        })
+        .expect("build sample state");
+        let cloned = original.clone_with_key("tool-b".to_string(), "v2".to_string());
+        assert!(
+            std::ptr::eq(original.payload().as_ptr(), cloned.payload().as_ptr()),
+            "clone_with_key must share payload allocation without copying"
+        );
+        assert_eq!(original.payload(), cloned.payload());
+    }
 }

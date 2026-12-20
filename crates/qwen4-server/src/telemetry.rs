@@ -1,14 +1,3 @@
-//! Zero-overhead per-turn GPU telemetry.
-//!
-//! The decode kernels stamp `%globaltimer` into a VRAM ring of [`GpuRoundStamp`] records (one per
-//! verify round). The host copies that ring and the 40 x 256 MoE routing histogram back ONCE at
-//! end-of-turn, after the last token is emitted, so no mid-turn synchronization is added. Every
-//! derived metric in [`TurnTraceSummary`] is computed off the critical path from those copies.
-//!
-//! A background [`NvmlPoller`] samples clocks, temperature, power, energy, throttle reasons and
-//! VRAM every 250 ms through `libnvidia-ml.so.1` loaded at runtime with `dlopen`, so there is no
-//! build-time NVML dependency; it is a clean no-op where the library is absent (macOS, CPU hosts).
-
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,30 +6,18 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-/// Bytes of one `PerenceRoundStamp` in `qwen4_sm120.cu` (`4 x u64 + 3 x f32 + u32`, 16-aligned).
 pub const GPU_ROUND_STAMP_BYTES: usize = 48;
-/// VRAM budget of the `%globaltimer` round ring.
 pub const TRACE_RING_BYTES: usize = 128 * 1024;
-/// Layers with a routed MoE block.
 pub const MOE_HIST_LAYERS: usize = 40;
-/// Routed experts per layer.
 pub const MOE_HIST_EXPERTS: usize = 256;
-/// Bytes of the `u32` MoE routing histogram (`40 * 256 * 4 = 40 KiB`).
 pub const MOE_HIST_BYTES: usize = MOE_HIST_LAYERS * MOE_HIST_EXPERTS * 4;
-/// Number of hottest `(layer, expert)` cells reported in [`TurnTraceSummary::top_experts`].
 pub const TOP_EXPERTS: usize = 8;
-/// Completed turns kept for `GET /debug/traces/recent`.
 pub const TRACE_RING_CAPACITY: usize = 64;
-/// Default NVML sampling cadence.
 pub const NVML_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// NVML samples retained (64 x 250 ms = 16 s of history).
 pub const HW_RING_SLOTS: usize = 64;
-/// Minimum host/GPU stall duration (ms) captured by [`FlightRecorder`].
 pub const FLIGHT_RECORDER_GAP_THRESHOLD_MS: f64 = 5.0;
-/// Maximum recent >5 ms gap events retained in [`FlightRecorder`].
 pub const FLIGHT_RECORDER_CAPACITY: usize = 128;
 
-/// Root cause classification for any >5 ms host/GPU stall recorded in [`FlightRecorder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GapCause {
@@ -53,7 +30,6 @@ pub enum GapCause {
     Other,
 }
 
-/// One >5 ms stall recorded by [`FlightRecorder`].
 #[derive(Debug, Clone, Serialize)]
 pub struct FlightGap {
     pub cause: GapCause,
@@ -62,8 +38,6 @@ pub struct FlightGap {
     pub detail: String,
 }
 
-/// Bounded ring of every host or GPU gap exceeding [`FLIGHT_RECORDER_GAP_THRESHOLD_MS`] (5 ms),
-/// tagged by [`GapCause`] so tail ITL/TTFT regressions are immediately attributable.
 #[derive(Debug, Default)]
 pub struct FlightRecorder {
     ring: VecDeque<FlightGap>,
@@ -108,26 +82,16 @@ impl FlightRecorder {
     }
 }
 
-/// One verify round stamped by the GPU. Mirrors `PerenceRoundStamp` in `qwen4_sm120.cu`
-/// byte-for-byte so the VRAM ring can be copied back and reinterpreted without a decode step.
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GpuRoundStamp {
-    /// Verify begin (`%globaltimer` ns).
     pub tvb: u64,
-    /// Verify end.
     pub tve: u64,
-    /// Draft begin (0 when the round had no MTP draft).
     pub tdb: u64,
-    /// Draft end.
     pub tde: u64,
-    /// Top-1 probability of the verified distribution.
     pub p1: f32,
-    /// Top-1 minus top-2 probability.
     pub margin: f32,
-    /// Entropy of the top-32 distribution (nats).
     pub ent: f32,
-    /// Round counter written by the kernel.
     pub round: u32,
 }
 
@@ -152,7 +116,6 @@ fn span_ns(begin: u64, end: u64) -> u64 {
 }
 
 impl GpuRoundStamp {
-    /// Parses one little-endian 48-byte record.
     pub fn from_le_bytes(raw: &[u8]) -> Option<Self> {
         if raw.len() < GPU_ROUND_STAMP_BYTES {
             return None;
@@ -169,17 +132,14 @@ impl GpuRoundStamp {
         })
     }
 
-    /// Verify duration, or 0 when the stamp is incomplete.
     pub fn verify_ns(&self) -> u64 {
         span_ns(self.tvb, self.tve)
     }
 
-    /// Draft duration, or 0 when the round had no draft.
     pub fn draft_ns(&self) -> u64 {
         span_ns(self.tdb, self.tde)
     }
 
-    /// First GPU timestamp of the round (draft begin when drafted, else verify begin).
     fn begin_ns(&self) -> u64 {
         if self.tdb != 0 {
             self.tdb.min(self.tvb)
@@ -188,21 +148,16 @@ impl GpuRoundStamp {
         }
     }
 
-    /// Last GPU timestamp of the round.
     fn end_ns(&self) -> u64 {
         self.tve.max(self.tde)
     }
 }
 
-/// Largest power-of-two slot count of [`GpuRoundStamp`] that fits in `bytes`
-/// (the kernel indexes the ring with `round & mask`).
 pub fn trace_ring_slots(bytes: usize) -> usize {
     let fit = bytes / GPU_ROUND_STAMP_BYTES;
     if fit == 0 { 0 } else { 1 << fit.ilog2() }
 }
 
-/// Decodes a ring copied back from VRAM into stamps ordered by `round`, dropping slots the
-/// kernel never closed (`tve == 0`).
 pub fn decode_trace_ring(raw: &[u8]) -> Vec<GpuRoundStamp> {
     let mut out: Vec<GpuRoundStamp> = raw
         .chunks_exact(GPU_ROUND_STAMP_BYTES)
@@ -213,7 +168,6 @@ pub fn decode_trace_ring(raw: &[u8]) -> Vec<GpuRoundStamp> {
     out
 }
 
-/// Host-side record of one decode round, stamped with a monotonic clock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct HostRoundRec {
     pub begin_ns: u64,
@@ -225,18 +179,14 @@ pub struct HostRoundRec {
     pub mtp_skipped: bool,
 }
 
-/// One NVML hardware sample.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct HwSample {
-    /// Milliseconds since the poller started.
     pub t_ms: u64,
     pub sm_clock_mhz: u32,
     pub mem_clock_mhz: u32,
     pub temp_c: u32,
     pub power_mw: u32,
-    /// Cumulative board energy since driver load (mJ).
     pub energy_mj: u64,
-    /// `nvmlClocksEventReasons` bitmask.
     pub throttle_reasons: u64,
     pub vram_used_bytes: u64,
     pub vram_free_bytes: u64,
@@ -273,15 +223,12 @@ impl HwSample {
     }
 }
 
-/// Hardware samples bracketing one turn.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct HwWindow {
     pub samples: Vec<HwSample>,
 }
 
 impl HwWindow {
-    /// Energy consumed across the window (mJ), from the cumulative counter; `None` with fewer
-    /// than two samples or an unsupported (zero) counter.
     pub fn energy_mj(&self) -> Option<u64> {
         let (first, last) = (self.samples.first()?, self.samples.last()?);
         if self.samples.len() < 2 || last.energy_mj == 0 {
@@ -290,7 +237,6 @@ impl HwWindow {
         last.energy_mj.checked_sub(first.energy_mj)
     }
 
-    /// Union of every throttle reason seen in the window.
     pub fn throttle_union(&self) -> u64 {
         self.samples
             .iter()
@@ -310,7 +256,6 @@ impl HwWindow {
     }
 }
 
-/// Cache state at end-of-turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct CacheSnap {
     pub session_cache_reused_tokens: usize,
@@ -321,7 +266,6 @@ pub struct CacheSnap {
     pub active_slots: usize,
 }
 
-/// Prefill-side GPU timings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct PrefillGpu {
     pub prompt_tokens: usize,
@@ -331,7 +275,6 @@ pub struct PrefillGpu {
     pub tok0_ms: f64,
 }
 
-/// HTTP-side phases measured by the server before the job reached the GPU worker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct HttpPhase {
     pub parse_ms: f64,
@@ -339,17 +282,14 @@ pub struct HttpPhase {
     pub queue_ms: f64,
 }
 
-/// Everything recorded for one turn. Built on the GPU worker, summarized off the critical path.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnTrace {
     pub request_id: String,
     pub completion_tokens: usize,
     pub reasoning_tokens: usize,
-    /// Monotonic ns at which each completion token was handed to the stream callback.
     pub token_emit_ns: Vec<u64>,
     pub gpu_rounds: Vec<GpuRoundStamp>,
     pub host_rounds: Vec<HostRoundRec>,
-    /// `[MOE_HIST_LAYERS * MOE_HIST_EXPERTS]` routing counts, empty when histograms are off.
     pub moe_hist: Vec<u32>,
     pub hw: HwWindow,
     pub cache: CacheSnap,
@@ -357,7 +297,6 @@ pub struct TurnTrace {
     pub http: HttpPhase,
 }
 
-/// One hot `(layer, expert)` cell of the MoE histogram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ExpertHeat {
     pub layer: u16,
@@ -365,7 +304,6 @@ pub struct ExpertHeat {
     pub count: u32,
 }
 
-/// Compact derived metrics serialized into `usage.x_perence`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct TurnTraceSummary {
     pub request_id: String,
@@ -391,7 +329,6 @@ pub struct TurnTraceSummary {
     pub http: HttpPhase,
 }
 
-/// Nearest-rank percentile (`p` in `0..=100`) of an ascending-sorted slice.
 pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -400,7 +337,6 @@ pub fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// Inter-token latencies (ms) between consecutive emit timestamps.
 pub fn inter_token_latencies_ms(emit_ns: &[u64]) -> Vec<f64> {
     emit_ns
         .windows(2)
@@ -408,12 +344,10 @@ pub fn inter_token_latencies_ms(emit_ns: &[u64]) -> Vec<f64> {
         .collect()
 }
 
-/// Sum of GPU busy time (verify + draft) across stamped rounds, in ns.
 pub fn gpu_active_ns(rounds: &[GpuRoundStamp]) -> u64 {
     rounds.iter().map(|r| r.verify_ns() + r.draft_ns()).sum()
 }
 
-/// Sum of idle gaps between consecutive GPU rounds (host-side work), in ns.
 pub fn host_gap_ns(rounds: &[GpuRoundStamp]) -> u64 {
     rounds
         .windows(2)
@@ -421,8 +355,6 @@ pub fn host_gap_ns(rounds: &[GpuRoundStamp]) -> u64 {
         .sum()
 }
 
-/// Top-`k` `(layer, expert)` cells by count; ties go to the lower layer, then the lower expert.
-/// Returns nothing unless `hist` holds the full `40 x 256` grid.
 pub fn top_experts(hist: &[u32], k: usize) -> Vec<ExpertHeat> {
     if hist.len() != MOE_HIST_LAYERS * MOE_HIST_EXPERTS {
         return Vec::new();
@@ -452,8 +384,6 @@ fn ratio(num: f64, den: f64) -> f64 {
 }
 
 impl TurnTrace {
-    /// Derives every reported metric. Wall decode time spans first to last emitted token, so
-    /// `tpot_ms` (time per output token) excludes time-to-first-token.
     pub fn summarize(&self) -> TurnTraceSummary {
         let gpu_ns = gpu_active_ns(&self.gpu_rounds);
         let wall_ns = match (self.token_emit_ns.first(), self.token_emit_ns.last()) {
@@ -497,7 +427,6 @@ impl TurnTrace {
     }
 }
 
-/// Fixed-capacity FIFO of recent turns for `GET /debug/traces/recent`.
 #[derive(Debug, Default)]
 pub struct TraceRingBuffer {
     entries: VecDeque<Arc<TurnTrace>>,
@@ -523,12 +452,10 @@ impl TraceRingBuffer {
         self.entries.is_empty()
     }
 
-    /// Oldest-first iteration.
     pub fn iter(&self) -> impl Iterator<Item = &Arc<TurnTrace>> {
         self.entries.iter()
     }
 
-    /// Oldest-first JSON array of turn summaries.
     pub fn recent_json(&self) -> serde_json::Value {
         serde_json::Value::Array(
             self.entries
@@ -539,16 +466,12 @@ impl TraceRingBuffer {
     }
 }
 
-/// Source of hardware samples; NVML in production, a fake in tests.
 pub trait HwSampler: Send {
     fn sample(&mut self) -> Option<HwSample>;
 }
 
 const HW_FIELDS: usize = 9;
 
-/// Single-writer ring of samples stored as atomics. The writer fills slot `n % HW_RING_SLOTS`
-/// and then publishes `n + 1`; readers only touch the `HW_RING_SLOTS - 1` newest published
-/// slots, so the slot being rewritten is never read.
 struct HwRing {
     published: AtomicU64,
     slots: Vec<[AtomicU64; HW_FIELDS]>,
@@ -588,7 +511,6 @@ impl HwRing {
     }
 }
 
-/// Background hardware poller publishing into a lock-free ring.
 pub struct NvmlPoller {
     available: bool,
     started: Instant,
@@ -598,7 +520,6 @@ pub struct NvmlPoller {
 }
 
 impl NvmlPoller {
-    /// Starts NVML polling of GPU 0 every 250 ms, or an inert poller when NVML cannot be loaded.
     pub fn start() -> Self {
         match nvml::NvmlSampler::open() {
             Some(sampler) => Self::start_with(Box::new(sampler), NVML_POLL_INTERVAL),
@@ -606,7 +527,6 @@ impl NvmlPoller {
         }
     }
 
-    /// Starts polling `sampler` every `interval` on a background thread.
     pub fn start_with(mut sampler: Box<dyn HwSampler>, interval: Duration) -> Self {
         let started = Instant::now();
         let stop = Arc::new(AtomicBool::new(false));
@@ -650,12 +570,10 @@ impl NvmlPoller {
         self.available
     }
 
-    /// Latest published sample.
     pub fn latest(&self) -> Option<HwSample> {
         self.ring.snapshot().pop()
     }
 
-    /// Retained samples with `t_ms` in `[from_ms, to_ms]`, oldest first.
     pub fn window(&self, from_ms: u64, to_ms: u64) -> HwWindow {
         HwWindow {
             samples: self
@@ -667,7 +585,6 @@ impl NvmlPoller {
         }
     }
 
-    /// Milliseconds since the poller started (the `t_ms` time base).
     pub fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -715,8 +632,6 @@ mod nvml {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    /// NVML entry points resolved from `libnvidia-ml.so.1`. The library handle is never closed:
-    /// the poller lives for the whole process and NVML keeps driver state behind it.
     pub(super) struct NvmlSampler {
         device: NvmlDevice,
         clock: FnClock,
@@ -727,23 +642,19 @@ mod nvml {
         memory: FnMem,
     }
 
-    // SAFETY: NVML handles are thread-safe and the sampler is used by one thread at a time.
     unsafe impl Send for NvmlSampler {}
 
     fn sym(lib: *mut c_void, name: &[u8]) -> Option<*mut c_void> {
-        // SAFETY: `lib` is a live dlopen handle and `name` is NUL-terminated.
         let p = unsafe { dlsym(lib, name.as_ptr().cast()) };
         (!p.is_null()).then_some(p)
     }
 
     impl NvmlSampler {
         pub(super) fn open() -> Option<Self> {
-            // SAFETY: NUL-terminated soname.
             let lib = unsafe { dlopen(c"libnvidia-ml.so.1".as_ptr(), RTLD_LAZY) };
             if lib.is_null() {
                 return None;
             }
-            // SAFETY: each symbol is transmuted to its documented NVML C signature.
             unsafe {
                 let init: FnInit = std::mem::transmute(sym(lib, b"nvmlInit_v2\0")?);
                 let handle: FnHandle =
@@ -788,7 +699,6 @@ mod nvml {
         fn sample(&mut self) -> Option<HwSample> {
             let mut s = HwSample::default();
             let mut mem = NvmlMemory::default();
-            // SAFETY: `self.device` is a valid NVML handle; every out-pointer is a live local.
             unsafe {
                 let ok = (self.clock)(self.device, NVML_CLOCK_SM, &mut s.sm_clock_mhz) == 0;
                 let _ = (self.clock)(self.device, NVML_CLOCK_MEM, &mut s.mem_clock_mhz);
@@ -814,7 +724,6 @@ mod nvml {
 mod nvml {
     use super::{HwSample, HwSampler};
 
-    /// NVML only ships on Linux hosts with the NVIDIA driver; elsewhere polling is a no-op.
     pub(super) struct NvmlSampler;
 
     impl NvmlSampler {
@@ -876,7 +785,6 @@ mod tests {
 
     #[test]
     fn trace_ring_slots_is_largest_power_of_two_that_fits() {
-        // 128 KiB / 48 B = 2730 records; the kernel masks with `round & (slots - 1)`.
         assert_eq!(trace_ring_slots(TRACE_RING_BYTES), 2048);
         assert_eq!(trace_ring_slots(48), 1);
         assert_eq!(trace_ring_slots(47), 0);
@@ -911,14 +819,12 @@ mod tests {
 
     #[test]
     fn gpu_active_and_host_gap_split_wall_time() {
-        // Round 0: draft 1000..1100, verify 1100..1300. Round 1: draft 1400..1450, verify 1450..1700.
         let rounds = [
             stamp(0, 1_000, 1_100, 1_100, 1_300),
             stamp(1, 1_400, 1_450, 1_450, 1_700),
         ];
         assert_eq!(gpu_active_ns(&rounds), 600);
         assert_eq!(host_gap_ns(&rounds), 100);
-        // Verify-only rounds (no draft) still bracket correctly.
         let rounds = [stamp(0, 0, 0, 1_000, 2_000), stamp(1, 0, 0, 2_500, 3_000)];
         assert_eq!(gpu_active_ns(&rounds), 1_500);
         assert_eq!(host_gap_ns(&rounds), 500);
@@ -968,7 +874,6 @@ mod tests {
                 },
             ]
         );
-        // Zero cells are never reported, and a short histogram is rejected.
         assert_eq!(top_experts(&hist, TOP_EXPERTS).len(), 4);
         assert!(top_experts(&hist[..10], TOP_EXPERTS).is_empty());
     }

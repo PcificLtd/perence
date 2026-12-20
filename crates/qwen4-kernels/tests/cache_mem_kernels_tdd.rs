@@ -77,7 +77,7 @@ fn vmm_allocation_plan_aligns_to_2mib_and_tracks_elastic_growth() {
 fn qsa_pooled_k_compact_bf16_roundtrip_is_640_bytes_per_token() {
     let num_layers = 10usize;
     let max_blocks = 16usize;
-    let valid_tokens = 32usize; // 8 blocks of 4 tokens
+    let valid_tokens = 32usize;
     let valid_blocks = valid_tokens / 4;
     let dim = 128usize;
 
@@ -91,7 +91,6 @@ fn qsa_pooled_k_compact_bf16_roundtrip_is_640_bytes_per_token() {
         }
     }
 
-    // Compact BF16 pack: [num_layers, valid_blocks, 128] bf16 = 10 * (valid_tokens / 4) * 128 * 2 = 640 * valid_tokens.
     let mut packed_bf16 = vec![0u16; num_layers * valid_blocks * dim];
     assert_eq!(packed_bf16.len() * 2, 640 * valid_tokens);
     for l in 0..num_layers {
@@ -276,8 +275,6 @@ mod gpu_cuda_tdd {
             .get_function("ssm_conv_copy_all_layers_sm120")
             .expect("ssm_conv_copy_all_layers_sm120");
 
-        // 10 full-attention layers, 4096 tokens = 256 pages of 16 tokens (scattered non-contiguously),
-        // plus 30 SSM (1 MiB) + 30 conv (96 KiB) + 1 PLE (288 KiB) = 61 recurrent regions.
         const FULL_LAYERS: usize = 10;
         const PAGES: usize = 256;
         const PAGE_ROWS: usize = 16;
@@ -286,7 +283,6 @@ mod gpu_cuda_tdd {
         const SC_ROW: usize = 8;
         const NUM_REGIONS: usize = 61;
 
-        // Non-contiguous page table (reversed + strided) to prevent any coalescing shortcut.
         let page_table: Vec<u32> = (0..PAGES)
             .map(|p| ((p * 37 + 13) % PAGES) as u32)
             .collect();
@@ -332,7 +328,6 @@ mod gpu_cuda_tdd {
             pvs_bufs.push(backend.alloc_device_bytes(sc_bytes).unwrap());
         }
 
-        // Recurrent state pools: 30 * 1 MiB + 30 * 96 KiB + 288 KiB.
         let ssm_src_pool = backend.alloc_device_bytes_raw(30 * 1024 * 1024).unwrap();
         let ssm_dst_pool = backend.alloc_device_bytes_raw(30 * 1024 * 1024).unwrap();
         let conv_src_pool = backend.alloc_device_bytes_raw(30 * 98_304).unwrap();
@@ -341,7 +336,6 @@ mod gpu_cuda_tdd {
         let ple_dst = backend.alloc_device_bytes_raw(294_912).unwrap();
 
         let stream = backend.raw_stream();
-        // Warmup & measure pre-fix loop (10 * 256 * 4 + 61 = 10,301 cuMemcpyDtoDAsync_v2 calls).
         let run_legacy_dtod = || {
             for l in 0..FULL_LAYERS {
                 for (p_idx, &phys) in page_table.iter().enumerate() {
@@ -425,7 +419,6 @@ mod gpu_cuda_tdd {
         }
         let legacy_ms = t_legacy.elapsed().as_secs_f64() * 1e3 / ITERS as f64;
 
-        // Now run post-fix 2-launch fused kernels using zero-copy PinnedMappedBuffer descriptors.
         let mut mapped = backend.alloc_pinned_mapped_bytes(1024 * 1024).unwrap();
         let stride = FULL_LAYERS * 8;
         let ssm_src_off = 8 * stride;
@@ -475,7 +468,6 @@ mod gpu_cuda_tdd {
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        // Zero destination paged KV before fused scatter so we prove fused scatter writes every byte.
         for l in 0..FULL_LAYERS {
             pk_bufs[l].copy_from_host(&vec![0u8; kv_bytes]).unwrap();
             pv_bufs[l].copy_from_host(&vec![0u8; kv_bytes]).unwrap();
@@ -534,7 +526,6 @@ mod gpu_cuda_tdd {
             backend.synchronize().unwrap();
         };
 
-        // Verify scatter (dir=0) -> clear contiguous -> gather (dir=1) matches original bytes bit-for-bit!
         launch_fused(0);
         for l in 0..FULL_LAYERS {
             ck_bufs[l].copy_from_host(&vec![0u8; kv_bytes]).unwrap();
@@ -591,10 +582,6 @@ mod gpu_cuda_tdd {
         let stream = backend.raw_stream();
         let gb10 = HardwareProfile::gb10_spark();
 
-        // Simulate real GB10 decode traffic: a 48 MiB streaming weight-read pass (> 24 MiB L2)
-        // interleaved between reads of the 16 MiB SSM / 16 MiB prefix KV working set, plus a
-        // 4 MiB hot auxiliary buffer (router/conv) to prove EvictFirst poisons non-pinned reads.
-        // All writes land in a 64 KiB L2-hot sink so DRAM writeback noise is eliminated.
         const REGION_BYTES: usize = 64 * 1024;
         let ssm_bytes = 16 * 1024 * 1024usize;
         let kv_bytes = 16 * 1024 * 1024usize;
@@ -608,9 +595,6 @@ mod gpu_cuda_tdd {
         let thrash_buf = backend.alloc_device_bytes(thrash_bytes).unwrap();
         let sink = backend.alloc_device_bytes(REGION_BYTES).unwrap();
 
-        // Two descriptor tables in zero-copy pinned-mapped memory:
-        // [0..32 KiB): target read table (up to 1024 regions)
-        // [32 KiB..64 KiB): 48 MiB weight-thrash table (768 regions)
         let mut mapped = backend.alloc_pinned_mapped_bytes(64 * 1024).unwrap();
         let thrash_regions = thrash_bytes / REGION_BYTES;
         let thrash_base_off = 32 * 1024usize;
@@ -701,7 +685,6 @@ mod gpu_cuda_tdd {
                         .unwrap();
                 }
             };
-            // Warmup target in L2, then thrash and time ONLY the target read via CUDA events.
             for _ in 0..3 {
                 launch_target();
             }
@@ -727,12 +710,10 @@ mod gpu_cuda_tdd {
             total_ms / REPS as f64
         };
 
-        // 1. Unpinned baseline under 48 MiB streaming weight thrash.
         backend.reset_stream_l2_persist_window().unwrap();
         let ssm_unpinned_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
         let kv_unpinned_ms = measure_under_thrash(kv_buf.device_ptr(), kv_bytes, true, &mut mapped);
 
-        // 2. Pre-fix bug: 8 MiB unused hc_streams pinned with miss_prop = EvictFirst.
         let buggy_win = L2PersistenceWindow {
             base_ptr: hc_unused.device_ptr(),
             num_bytes: 8 * 1024 * 1024,
@@ -743,7 +724,6 @@ mod gpu_cuda_tdd {
         backend.set_stream_l2_window(buggy_win).unwrap();
         let ssm_buggy_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
         let kv_buggy_ms = measure_under_thrash(kv_buf.device_ptr(), kv_bytes, true, &mut mapped);
-        // Also measure non-pinned 4 MiB hot auxiliary reads (no thrash) with EvictFirst vs Normal.
         let aux_evict_first_ms =
             measure_under_thrash(aux_buf.device_ptr(), aux_bytes, false, &mut mapped);
 
@@ -758,13 +738,11 @@ mod gpu_cuda_tdd {
         let aux_normal_ms =
             measure_under_thrash(aux_buf.device_ptr(), aux_bytes, false, &mut mapped);
 
-        // 3. Post-fix C=1: 16 MiB SSM pinned with miss_prop = Normal under 48 MiB thrash.
         let ssm_win = L2PersistenceWindow::for_profile(&gb10, ssm_buf.device_ptr(), ssm_bytes, 1.0);
         assert_eq!(ssm_win.miss_prop, L2CachePolicy::Normal);
         backend.set_stream_l2_window(ssm_win).unwrap();
         let ssm_fixed_ms = measure_under_thrash(ssm_buf.device_ptr(), ssm_bytes, true, &mut mapped);
 
-        // 4. Post-fix C>=4: 16 MiB shared prefix KV pinned with miss_prop = Normal under 48 MiB thrash.
         let kv_win = L2PersistenceWindow::for_profile(&gb10, kv_buf.device_ptr(), kv_bytes, 1.0);
         assert_eq!(kv_win.miss_prop, L2CachePolicy::Normal);
         backend.set_stream_l2_window(kv_win).unwrap();
@@ -824,7 +802,6 @@ mod gpu_cuda_tdd {
             host_slices.push(v);
         }
 
-        // Baseline: 20 separate pageable cuMemcpyHtoDAsync_v2 calls per round.
         const ROUNDS: usize = 200;
         for _ in 0..10 {
             for (d, h) in dsts.iter().zip(&host_slices) {
@@ -851,7 +828,6 @@ mod gpu_cuda_tdd {
         backend.synchronize().unwrap();
         let pageable_us = t_pageable.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64;
 
-        // Post-fix: zero-copy PinnedMappedBuffer + 1-launch copy_mapped_slices_sm120.
         let mut mapped = backend.alloc_pinned_mapped_bytes(64 * 1024).unwrap();
         for d in &mut dsts {
             d.copy_from_host(&vec![0u8; SLICE_BYTES]).unwrap();
@@ -929,8 +905,8 @@ mod gpu_cuda_tdd {
         let stream = backend.raw_stream();
 
         const NUM_LAYERS: usize = 10;
-        const MAX_BLOCKS: usize = 2048; // 8,192 tokens
-        const VALID_BLOCKS: usize = 1024; // 4,096 tokens
+        const MAX_BLOCKS: usize = 2048;
+        const VALID_BLOCKS: usize = 1024;
         const DIM: usize = 128;
 
         let mut host_src = vec![0.0f32; NUM_LAYERS * MAX_BLOCKS * DIM];
@@ -1047,7 +1023,6 @@ mod gpu_cuda_tdd {
             *b = ((i * 29 + 11) & 0xFF) as u8;
         }
 
-        // Post-fix: 2 MiB VMM elastic grow at fixed VA with 0 bytes copied.
         let mut vmm = backend.alloc_vmm_bytes(init_bytes, max_bytes).expect("alloc_vmm_bytes");
         let va_before = vmm.device_ptr();
         unsafe {
@@ -1070,7 +1045,6 @@ mod gpu_cuda_tdd {
         }
         assert_eq!(verify, pattern, "VMM grow must preserve existing bytes intact");
 
-        // Pre-fix baseline: cuMemAlloc(32 MiB) + cuMemcpyDtoD(4 MiB) + cuMemFree(4 MiB).
         let old = backend.alloc_device_bytes_raw(init_bytes).unwrap();
         let t_realloc = Instant::now();
         let new_buf = backend.alloc_device_bytes_raw(grow_bytes).unwrap();
@@ -1097,7 +1071,6 @@ mod gpu_cuda_tdd {
         const N_IMGS: usize = 64;
         const IMG_BYTES: usize = 4 * 1024 * 1024;
 
-        // Pre-fix: 64 live cuMemAlloc + cuMemFree calls for 4 MiB image embeddings.
         let t_alloc_free = Instant::now();
         for _ in 0..N_IMGS {
             let b = backend.alloc_device_bytes_raw(IMG_BYTES).unwrap();
@@ -1105,7 +1078,6 @@ mod gpu_cuda_tdd {
         }
         let alloc_free_ms = t_alloc_free.elapsed().as_secs_f64() * 1e3;
 
-        // Post-fix: single pre-allocated slab + zero-CUDA-call slice bump/free.
         let slab = backend.alloc_device_bytes_raw(IMG_BYTES * 8).unwrap();
         let t_slab = Instant::now();
         let mut ptr_sum = 0u64;
@@ -1116,7 +1088,6 @@ mod gpu_cuda_tdd {
         assert!(ptr_sum > 0);
         drop(slab);
 
-        // Pre-fix vs post-fix PinnedHostBuffer drop (cuMemFreeHost) stall on worker thread.
         let bufs_sync: Vec<_> = (0..4)
             .map(|_| backend.alloc_pinned_host_bytes(32 * 1024 * 1024).unwrap())
             .collect();

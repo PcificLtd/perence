@@ -1,12 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Discrete RTX 5090 NVML ECU Telemetry (575 W board cap, GDDR7 thermals, PCIe Gen4/5 link).
-//!
-//! Unlike the Spark GB10 unified-memory ECU, a discrete RTX 5090 has dedicated GDDR7 VRAM and
-//! independent host DDR5 RAM, so this governor never triggers UMA page-cache trimming or 35-45 W
-//! SoC eco caps.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -60,8 +51,6 @@ impl Rtx5090TelemetryEcu {
         }
     }
 
-    /// Evaluates a discrete NVML telemetry sample and returns the recommended speculation depth
-    /// and prefill chunk cap. Always keeps `trim_host_engram_page_cache == false`.
     pub fn evaluate(&self, sample: &DiscreteGpuSample, base_spec_k: usize) -> DiscreteEcuDecision {
         let base_k = base_spec_k.max(2);
         let limit_w = if sample.power_limit_w > 0.0 {
@@ -96,13 +85,11 @@ impl Rtx5090TelemetryEcu {
         DiscreteEcuDecision {
             regime: DiscreteEcuRegime::FullPerformance,
             max_spec_k: base_k,
-            max_prefill_chunk: 8_192,
+            max_prefill_chunk: 4_096,
             trim_host_engram_page_cache: false,
         }
     }
 
-    /// Queries live telemetry from `nvidia-smi` for GPU `device_index` without requiring `libnvml`
-    /// link-time dependencies on non-CUDA build hosts.
     pub fn poll_nvidia_smi(device_index: u32) -> Option<DiscreteGpuSample> {
         let out = std::process::Command::new("nvidia-smi")
             .args([

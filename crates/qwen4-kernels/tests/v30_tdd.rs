@@ -1,26 +1,7 @@
-//! V30 Blackwell sm_120a regression tests for `kernels/qwen4_sm120_v30.cuh`:
-//!   - source checks: the frozen 11-kernel `V30_KERNEL_ABI` (names, order, parameter counts,
-//!     launch bounds, one PDL wait + one PDL trigger), include position after V29, no duplicate
-//!     symbols, ABI parity with the kernels each V30 kernel widens, and the B <= 16 guards,
-//!   - exact CPU models of the new index math:
-//!       * PLE 9-tap conv history record / commit recovers the sequential conv state for every
-//!         advance adv = 1..=16,
-//!       * the 4-query-row attention CTAs cover every (token, query head) exactly once and their
-//!         split ranges partition [0, max_kv_len),
-//!       * the B = 9..=16 two-slab Tensor Core tiles and the lm_head warp rows cover every token
-//!         exactly once,
-//!       * the 2-warp GDN recurrence covers all 128 value columns of a head exactly once,
-//!       * the V28 16-row tile table consumed by the W4A4 m16 MoE kernels covers every routed
-//!         row once and fits the documented max_tiles bound.
-
 mod common;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-
-// ============================================================================
-// Source parsing (same conventions as v29_tdd.rs)
-// ============================================================================
 
 fn all_sm120_source() -> String {
     common::load_all_sm120_sources()
@@ -33,7 +14,6 @@ fn kernel_source(filename: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Removes `//` line comments and `/* */` block comments.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -145,8 +125,6 @@ fn expected_v30_kernels(src: &str) -> Vec<KernelSig> {
         .collect()
 }
 
-/// The frozen `V30_KERNEL_ABI` (first 2 kernels; the 3rd is `lmhead_nvfp4_w4a4_topk32_v30_sm120`):
-/// (name, parameter count, launch bounds, block roles).
 const V30_KERNEL_ABI: [(&str, usize, &str, usize); 2] = [
     ("full_attn_decode_fp8_batched4_v30_sm120", 13, "128,2", 1),
     ("lmhead_nvfp4_topk_b16_v30_sm120", 10, "128,4", 1),
@@ -161,8 +139,6 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
     for (sig, &(name, params, lb, roles)) in kernels.iter().zip(V30_KERNEL_ABI.iter()) {
         assert_eq!(sig.params.len(), params, "{name}: parameter count");
         assert_eq!(sig.launch_bounds, lb, "{name}: __launch_bounds__");
-        // One PDL wait and one trigger per block role (the V18 / V19 kernels split blocks into
-        // roles that each wait and trigger once).
         let waits = sig.body.matches("pdl_wait_primary();").count();
         let triggers = sig.body.matches("pdl_launch_dependents();").count();
         assert_eq!(waits, roles, "{name}: PDL waits");
@@ -170,7 +146,6 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         assert!(!sig.body.contains("asm"), "{name}: no inline PTX of its own");
     }
 
-    // qwen4_sm120.cu includes every cohesive sm120 domain header.
     let tu = kernel_source("qwen4_sm120.cu");
     let includes: Vec<&str> = tu
         .lines()
@@ -183,7 +158,6 @@ fn v30_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         .collect();
     assert_eq!(includes, expected_includes);
 
-    // No duplicate __global__ kernel definitions across sm120 headers.
     let mut seen_kernels = HashSet::new();
     for k in parse_kernels(&clean) {
         assert!(
@@ -225,7 +199,6 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     let old_sig = find_kernel(&src, "full_attn_decode_fp8_tc_b8_v20_sm120");
     assert_eq!(k[0].params, old_sig.params, "{}: ABI of full_attn_decode_fp8_tc_b8_v20_sm120", k[0].name);
 
-    // Every widened kernel accepts B = 1..=16 and nothing beyond.
     for idx in [0usize, 1] {
         let body = squash(&k[idx].body);
         assert!(body.contains("B>V30_MAX_B"), "{}: B <= 16 guard", k[idx].name);
@@ -236,15 +209,6 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
         );
     }
 
-    // Launch shapes documented next to each kernel.
-    for s in [
-        "Grid: (2, num_splits, (B + 3) / 4), Block: (128, 1, 1).",
-        "Grid: (510, 1, 1), Block: (128, 1, 1).",
-    ] {
-        assert!(src.contains(s), "missing launch shape `{s}`");
-    }
-
-    // Weight fragments are decoded once and feed both 8-row slabs.
     let helper = src
         .find("void nvfp4_tc_accum_b16_v30_sm120(")
         .expect("two-slab helper");
@@ -253,11 +217,6 @@ fn v30_kernels_keep_the_abi_of_the_kernels_they_widen() {
     assert_eq!(helper_body.matches("mma_m16n8k16_f16_v17_sm120(").count(), 2);
 }
 
-// ============================================================================
-// CPU models of the new index math
-// ============================================================================
-
-/// Sequential 9-tap conv state after feeding `xs` (newest row last).
 fn sequential_state(init: &[[f32; 4]; 9], xs: &[[f32; 4]]) -> [[f32; 4]; 9] {
     let mut st = *init;
     for x in xs {
@@ -267,8 +226,6 @@ fn sequential_state(init: &[[f32; 4]; 9], xs: &[[f32; 4]]) -> [[f32; 4]; 9] {
     st
 }
 
-/// `ple_conv_record_history_v30_sm120` then `ple_conv_commit_history_v30_sm120` for one CTA
-/// grid-striding over `total_channels` channels.
 fn record_commit(init: &[f32], x: &[f32], b: usize, c: usize, adv: usize, grid: usize) -> Vec<f32> {
     let mut hist = vec![f32::NAN; (9 + b) * c];
     for blk in 0..grid {
@@ -327,7 +284,6 @@ fn v30_ple_history_commit_recovers_the_sequential_state_for_every_advance() {
             }
         }
     }
-    // 8192 channels: the (32, 1, 1) grid and the ceil(C / 256) grid touch every channel once.
     let c = 8192usize;
     let init: Vec<f32> = (0..9 * c).map(|i| i as f32).collect();
     let x: Vec<f32> = (0..16 * c).map(|i| -(i as f32)).collect();
@@ -353,7 +309,6 @@ fn v30_attention_4row_ctas_cover_every_query_once_and_splits_partition_the_kv() 
                     }
                 }
             }
-            // Split boundaries cut from the CTA's union length (largest token of the group).
             for seq_pos in [0i64, 7, 24_575] {
                 let max_kv = seq_pos + 1 + (q_base as i64 + 3).min(b as i64 - 1);
                 for splits in [1i64, 3, 16, 32] {
@@ -376,7 +331,6 @@ fn v30_attention_4row_ctas_cover_every_query_once_and_splits_partition_the_kv() 
 #[test]
 fn v30_two_slab_tiles_and_lmhead_warp_rows_cover_every_token_once() {
     for b in 1..=16usize {
-        // m16n8k16 D tile: lane l, element j -> token 2 (l & 3) + (j & 1); slab s adds 8 s.
         let mut seen = vec![0u32; b];
         for slab in 0..2usize {
             if slab == 1 && b <= 8 {
@@ -394,7 +348,6 @@ fn v30_two_slab_tiles_and_lmhead_warp_rows_cover_every_token_once() {
         }
         assert!(seen.iter().all(|&n| n == 1), "tile tokens B={b}");
 
-        // lm_head: warp w owns rows w, w + 4, w + 8, w + 12.
         let mut rows = vec![0u32; b];
         for w in 0..4usize {
             for q in 0..4usize {
@@ -410,7 +363,6 @@ fn v30_two_slab_tiles_and_lmhead_warp_rows_cover_every_token_once() {
 
 #[test]
 fn v30_lmhead_b16_reads_and_writes_only_live_rows_at_b_9_to_15() {
-    // The concurrent plain step sweeps `B = 9..=15` rows (not a multiple of 16) in one launch.
     let src = all_sm120_source();
     let helper = squash(&strip_comments(&src[src.find("void nvfp4_tc_accum_b16_v30_sm120(").expect("helper")..]));
     let helper = &helper[..helper.find("constintn_chunks").expect("activation setup")];
@@ -424,14 +376,11 @@ fn v30_lmhead_b16_reads_and_writes_only_live_rows_at_b_9_to_15() {
 
     let (grid, top_k) = (564usize, 32usize);
     for b in 9..=15usize {
-        // Activation reads: lane group g reads token g (slab 0) and g + 8 (slab 1), padded
-        // tokens read row 0, so every load stays inside the `[B, K]` FP16 rows.
         for g in 0..8usize {
             let t0 = if g < b { g } else { 0 };
             let t1 = if g + 8 < b { g + 8 } else { 0 };
             assert!(t0 < b && t1 < b, "B={b} g={g}");
         }
-        // Partial writes: `[B, gridDim.x, top_k]`, live rows only, each once per block.
         let mut written = vec![0u32; b * grid * top_k];
         for blk in [0usize, grid - 1] {
             for w in 0..4usize {
@@ -486,7 +435,6 @@ fn v30_moe_m16_tile_table_covers_every_routed_row_and_fits_max_tiles() {
         for e in 0..256 {
             offsets[e + 1] = offsets[e] + counts[e];
         }
-        // moe_plan_tiles_m16_v28_sm120.
         let mut tiles = Vec::new();
         for e in 0..256 {
             for j in 0..counts[e].div_ceil(16) {
@@ -509,7 +457,6 @@ fn v30_moe_m16_tile_table_covers_every_routed_row_and_fits_max_tiles() {
 
 #[test]
 fn v30_moe_gate_up_weight_rows_fit_four_blocks_without_fragment_bank_conflicts() {
-    // A 64-byte row must still accept four aligned 16-byte copies.
     for row in 0..64 {
         let offsets: HashSet<_> = [0, 16, 32, 48]
             .map(|col| col ^ ((row & 6) << 3))
@@ -517,7 +464,6 @@ fn v30_moe_gate_up_weight_rows_fit_four_blocks_without_fragment_bank_conflicts()
             .collect();
         assert_eq!(offsets, HashSet::from([0, 16, 32, 48]));
     }
-    // Each warp reads four words in each of eight rows per MMA operand.
     for half in [0, 16, 32, 48] {
         let banks: HashSet<_> = (0..32)
             .map(|lane| {
@@ -563,8 +509,6 @@ fn v30_lmhead_reuses_weights_across_rows_and_preserves_v29_partials() {
 
     let better = |a: &(i32, usize), b: &(i32, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
     for (b, v, nvb) in [(17usize, 3usize, 32usize), (65, 511, 3), (256, 4097, 32)] {
-        // Many equal scores, including ties spanning weight tiles and the shortlist cutoff.
-        // None models NaN, which V29 and V30 skip.
         let score = |row, id| {
             let n: usize = row * 3 + id * 7;
             (!n.is_multiple_of(19)).then_some((n % 5) as i32)

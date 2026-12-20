@@ -1,20 +1,14 @@
-// Qwen4-VL Blackwell Vision Encoder (ViT) kernels and Layer-1 PLE / Engram n-gram gather/conv kernels.
 #pragma once
 
-// Exact Layer-1 PLE Engram kernel matching SGLang qwen4_exp.py lines 1575-1662 verbatim:
-//   - GemmaRMSNorm on Q & K -> dot / sqrt(2048) -> signed-sqrt gate -> sigmoid
-//   - gated_v = gate * ple_v -> GemmaRMSNorm BEFORE causal depthwise conv1d (k=4, dilation=3, state_len=9)
-//   - residual output: hc_streams[t, s] = q + gated_v + silu(conv_raw)
-// Grid: (4, 1, 1) (1 block per stream s=0..3, sequential over t=0..B-1), Block: (256, 1, 1).
 extern "C" __global__ void fused_ple_engram_layer1_exact_4x2048(
-    float* __restrict__ hc_streams,               // [B, 8192] f32 (in-place residual add)
-    const float* __restrict__ ple_k,              // [B, 8192] f32
-    const float* __restrict__ ple_v,              // [B, 2048] f32
-    const __nv_bfloat16* __restrict__ norm_q_w,   // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_k_w,   // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_conv_w,// [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ conv1d_w,   // [8192, 4] bf16 (causal depthwise k=4, dilation=3)
-    float* __restrict__ conv_state,               // [8192, 9] f32 (rolling last 9 normed gated_v tokens)
+    float* __restrict__ hc_streams,
+    const float* __restrict__ ple_k,
+    const float* __restrict__ ple_v,
+    const __nv_bfloat16* __restrict__ norm_q_w,
+    const __nv_bfloat16* __restrict__ norm_k_w,
+    const __nv_bfloat16* __restrict__ norm_conv_w,
+    const __nv_bfloat16* __restrict__ conv1d_w,
+    float* __restrict__ conv_state,
     float eps,
     int B
 ) {
@@ -31,23 +25,36 @@ extern "C" __global__ void fused_ple_engram_layer1_exact_4x2048(
 
     const float inv_sqrt_2048 = rsqrtf(2048.0f);
 
+    float s_st[8][9];
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int col0 = (tid << 2) + (p << 10);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int ch = s_base + col0 + e;
+            const int idx = (p << 2) + e;
+            const float* st_ptr = conv_state + (size_t)ch * 9;
+            #pragma unroll
+            for (int r = 0; r < 9; ++r) s_st[idx][r] = st_ptr[r];
+        }
+    }
+
     for (int t = 0; t < B; ++t) {
         const size_t t_stream_base = (size_t)t * 8192 + s_base;
         const size_t t_v_base = (size_t)t * 2048;
 
-        // 1-2. Compute GemmaRMSNorm denominators for q and k in one pair of reductions.
-        float q[8], k[8];
+        float4 qv4[2], kv4[2];
         float q_sq = 0.0f;
         float k_sq = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int col = tid + j * 256;
-            const float qv = hc_streams[t_stream_base + col];
-            const float kv = ple_k[t_stream_base + col];
-            q[j] = qv;
-            k[j] = kv;
-            q_sq = fmaf(qv, qv, q_sq);
-            k_sq = fmaf(kv, kv, k_sq);
+        for (int p = 0; p < 2; ++p) {
+            const int col0 = (tid << 2) + (p << 10);
+            const float4 qv = *reinterpret_cast<const float4*>(hc_streams + t_stream_base + col0);
+            const float4 kv = *reinterpret_cast<const float4*>(ple_k + t_stream_base + col0);
+            qv4[p] = qv;
+            kv4[p] = kv;
+            q_sq = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, fmaf(qv.w, qv.w, q_sq))));
+            k_sq = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, fmaf(kv.w, kv.w, k_sq))));
         }
 
         const float q_ws = warp_reduce_sum(q_sq);
@@ -69,14 +76,22 @@ extern "C" __global__ void fused_ple_engram_layer1_exact_4x2048(
         const float inv_q = s_scalar[0];
         const float inv_k = s_scalar[1];
 
-        // 3-4. Dot(q_norm, k_norm) / sqrt(2048) -> signed-sqrt gate -> sigmoid.
         float local_dot = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int ch = s_base + tid + j * 256;
-            const float qn = q[j] * inv_q * (1.0f + __bfloat162float(norm_q_w[ch]));
-            const float kn = k[j] * inv_k * (1.0f + __bfloat162float(norm_k_w[ch]));
-            local_dot = fmaf(qn, kn, local_dot);
+        for (int p = 0; p < 2; ++p) {
+            const int ch0 = s_base + (tid << 2) + (p << 10);
+            const uint2 nqr = *reinterpret_cast<const uint2*>(norm_q_w + ch0);
+            const uint2 nkr = *reinterpret_cast<const uint2*>(norm_k_w + ch0);
+            const __nv_bfloat162* nq2 = reinterpret_cast<const __nv_bfloat162*>(&nqr);
+            const __nv_bfloat162* nk2 = reinterpret_cast<const __nv_bfloat162*>(&nkr);
+            const float2 nq01 = __bfloat1622float2(nq2[0]);
+            const float2 nq23 = __bfloat1622float2(nq2[1]);
+            const float2 nk01 = __bfloat1622float2(nk2[0]);
+            const float2 nk23 = __bfloat1622float2(nk2[1]);
+            local_dot = fmaf(qv4[p].x * inv_q * (1.0f + nq01.x), kv4[p].x * inv_k * (1.0f + nk01.x), local_dot);
+            local_dot = fmaf(qv4[p].y * inv_q * (1.0f + nq01.y), kv4[p].y * inv_k * (1.0f + nk01.y), local_dot);
+            local_dot = fmaf(qv4[p].z * inv_q * (1.0f + nq23.x), kv4[p].z * inv_k * (1.0f + nk23.x), local_dot);
+            local_dot = fmaf(qv4[p].w * inv_q * (1.0f + nq23.y), kv4[p].w * inv_k * (1.0f + nk23.y), local_dot);
         }
 
         const float dot_ws = warp_reduce_sum(local_dot);
@@ -93,14 +108,14 @@ extern "C" __global__ void fused_ple_engram_layer1_exact_4x2048(
         __syncthreads();
         const float gate = s_scalar[0];
 
-        // 5-6. Compute gated_v = gate * ple_v and its GemmaRMSNorm denominator (BEFORE conv1d!).
         float gv_sq = 0.0f;
         #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int col = tid + j * 256;
-            const float gv = gate * ple_v[t_v_base + col];
-            k[j] = gv; // reuse k[] registers for gated_v
-            gv_sq = fmaf(gv, gv, gv_sq);
+        for (int p = 0; p < 2; ++p) {
+            const int col0 = (tid << 2) + (p << 10);
+            const float4 vv = *reinterpret_cast<const float4*>(ple_v + t_v_base + col0);
+            const float4 gv = make_float4(gate * vv.x, gate * vv.y, gate * vv.z, gate * vv.w);
+            kv4[p] = gv;
+            gv_sq = fmaf(gv.x, gv.x, fmaf(gv.y, gv.y, fmaf(gv.z, gv.z, fmaf(gv.w, gv.w, gv_sq))));
         }
 
         const float gv_ws = warp_reduce_sum(gv_sq);
@@ -113,56 +128,60 @@ extern "C" __global__ void fused_ple_engram_layer1_exact_4x2048(
         __syncthreads();
         const float inv_gv = s_scalar[0];
 
-        // 7-8. Apply norm_conv, causal depthwise conv1d (k=4, dilation=3) on rolling 9-token state,
-        //      and write hc_streams = q + gated_v + silu(conv_raw).
-        #pragma unroll 1
-        for (int j = 0; j < 8; ++j) {
-            const int col = tid + j * 256;
-            const int ch = s_base + col;
-            const float gv_val = k[j];
-            const float gv_norm = gv_val * inv_gv * (1.0f + __bfloat162float(norm_conv_w[ch]));
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int col0 = (tid << 2) + (p << 10);
+            const int ch0 = s_base + col0;
+            const uint2 ncr = *reinterpret_cast<const uint2*>(norm_conv_w + ch0);
+            const __nv_bfloat162* nc2 = reinterpret_cast<const __nv_bfloat162*>(&ncr);
+            const float2 nc01 = __bfloat1622float2(nc2[0]);
+            const float2 nc23 = __bfloat1622float2(nc2[1]);
+            const float gva[4] = { kv4[p].x, kv4[p].y, kv4[p].z, kv4[p].w };
+            const float nca[4] = { nc01.x, nc01.y, nc23.x, nc23.y };
+            const float qva[4] = { qv4[p].x, qv4[p].y, qv4[p].z, qv4[p].w };
+            float outv[4];
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int ch = ch0 + e;
+                const int idx = (p << 2) + e;
+                const float gv_norm = gva[e] * inv_gv * (1.0f + nca[e]);
+                const uint2 cw_raw = *reinterpret_cast<const uint2*>(conv1d_w + (size_t)ch * 4);
+                const __nv_bfloat162* cw2 = reinterpret_cast<const __nv_bfloat162*>(&cw_raw);
+                const float2 w01 = __bfloat1622float2(cw2[0]);
+                const float2 w23 = __bfloat1622float2(cw2[1]);
+                const float conv_raw = fmaf(
+                    s_st[idx][0], w01.x,
+                    fmaf(s_st[idx][3], w01.y, fmaf(s_st[idx][6], w23.x, gv_norm * w23.y))
+                );
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) s_st[idx][r] = s_st[idx][r + 1];
+                s_st[idx][8] = gv_norm;
+                outv[e] = qva[e] + gva[e] + silu_f(conv_raw);
+            }
+            *reinterpret_cast<float4*>(hc_streams + t_stream_base + col0) =
+                make_float4(outv[0], outv[1], outv[2], outv[3]);
+        }
+    }
 
-            const uint2 cw_raw = *reinterpret_cast<const uint2*>(conv1d_w + (size_t)ch * 4);
-            const __nv_bfloat162* cw2 = reinterpret_cast<const __nv_bfloat162*>(&cw_raw);
-            const float2 w01 = __bfloat1622float2(cw2[0]);
-            const float2 w23 = __bfloat1622float2(cw2[1]);
-
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int col0 = (tid << 2) + (p << 10);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int ch = s_base + col0 + e;
+            const int idx = (p << 2) + e;
             float* st_ptr = conv_state + (size_t)ch * 9;
-            const float s0 = st_ptr[0];
-            const float s1 = st_ptr[1];
-            const float s2 = st_ptr[2];
-            const float s3 = st_ptr[3];
-            const float s4 = st_ptr[4];
-            const float s5 = st_ptr[5];
-            const float s6 = st_ptr[6];
-            const float s7 = st_ptr[7];
-            const float s8 = st_ptr[8];
-
-            const float conv_raw = fmaf(s0, w01.x, fmaf(s3, w01.y, fmaf(s6, w23.x, gv_norm * w23.y)));
-
-            st_ptr[0] = s1;
-            st_ptr[1] = s2;
-            st_ptr[2] = s3;
-            st_ptr[3] = s4;
-            st_ptr[4] = s5;
-            st_ptr[5] = s6;
-            st_ptr[6] = s7;
-            st_ptr[7] = s8;
-            st_ptr[8] = gv_norm;
-
-            hc_streams[t_stream_base + col] = q[j] + gv_val + silu_f(conv_raw);
+            #pragma unroll
+            for (int r = 0; r < 9; ++r) st_ptr[r] = s_st[idx][r];
         }
     }
 }
 
-// dst[m, n] = src[m, n] + bf16(bias[n]) + (residual ? residual[m, n] : 0).
-// Safe for dst aliasing src or residual.
-// Grid: ((M * N_out + 255) / 256, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void vit_add_bias_residual_f32(
-    const float* __restrict__ src,          // [M, N_out] f32
-    const __nv_bfloat16* __restrict__ bias, // [N_out] bf16
-    const float* __restrict__ residual,     // [M, N_out] f32 or nullptr
-    float* __restrict__ dst,                // [M, N_out] f32
+    const float* __restrict__ src,
+    const __nv_bfloat16* __restrict__ bias,
+    const float* __restrict__ residual,
+    float* __restrict__ dst,
     int M,
     int N_out
 ) {
@@ -177,9 +196,6 @@ extern "C" __global__ void vit_add_bias_residual_f32(
     dst[idx] = v;
 }
 
-// Accepts raw FP8 E4M3 n-gram rows ([B, 2048] -> 4x smaller PCIe 5.0 H2D transfer) and
-// dequantizes to F32 on GPU using native Blackwell __nv_cvt_fp8x2_to_halfraw2 right before Layer 1 PLE.
-// Grid: ((total / 16 + 255) / 256, 1, 1) (grid-stride safe for any launch size), Block: (256, 1, 1).
 extern "C" __global__ void dequant_fp8_engram_to_f32(
     const uint8_t* __restrict__ src_fp8,
     float* __restrict__ dst_f32,
@@ -218,9 +234,6 @@ extern "C" __global__ void dequant_fp8_engram_to_f32(
     }
 }
 
-// Item E: Fast BF16 -> per-tensor FP8 E4M3 quantization for ViT weights & activations (enables
-// full-rate 214 TFLOPS FP8 Tensor Core ViT GEMMs on Blackwell GB10).
-// Step 1: reduce per-tensor absmax into `*d_scale = max(absmax / 448.0f, 1e-12f)`.
 extern "C" __global__ void vit_bf16_absmax_scale_f32(
     const __nv_bfloat16* __restrict__ src,
     float* __restrict__ d_scale,
@@ -231,7 +244,6 @@ extern "C" __global__ void vit_bf16_absmax_scale_f32(
     const int gid = blockIdx.x * blockDim.x + tid;
     const int stride = gridDim.x * blockDim.x;
     float local_max = 0.0f;
-    // Vectorized 16-byte (8x BF16) loads saturate LPDDR5X bandwidth on GB10.
     const int vec_n = total >> 3;
     const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src);
     for (int vi = gid; vi < vec_n; vi += stride) {
@@ -258,12 +270,10 @@ extern "C" __global__ void vit_bf16_absmax_scale_f32(
     }
     if (tid == 0) {
         const float scale = fmaxf(s_max[0] / 448.0f, 1e-12f);
-        // Atomic float max for non-negative floats via int bitcast.
         atomicMax(reinterpret_cast<int*>(d_scale), __float_as_int(scale));
     }
 }
 
-// Step 2: vectorized BF16 -> FP8 E4M3 quantization (`q = clamp(x / scale, -448, 448)`).
 extern "C" __global__ void vit_bf16_to_fp8_e4m3_tensor(
     const __nv_bfloat16* __restrict__ src,
     uint8_t* __restrict__ dst_fp8,
@@ -301,16 +311,12 @@ extern "C" __global__ void vit_bf16_to_fp8_e4m3_tensor(
     }
 }
 
-// V8-P1: GPU-side zero-rollback PLE 9-tap conv-state splice after MTP reject.
-//   - Splices `ple_conv_live[c, 0..8] = pre[c, adv..8] ++ post[c, 9 - verify_b .. 9 - verify_b + adv - 1]`
-//   - Buffers all 9 output taps in registers BEFORE storing so `ple_conv_live` MAY alias `ple_conv_post`!
-// Grid: (32, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void splice_ple_conv_state_after_reject_gpu(
-    const float* __restrict__ ple_conv_pre, // [8192, 9]
-    const float* ple_conv_post,             // [8192, 9] (may alias ple_conv_live!)
-    float* ple_conv_live,                   // [8192, 9] (may alias ple_conv_post!)
-    int verify_b,                           // 2..=8
-    int adv                                 // 1..verify_b
+    const float* __restrict__ ple_conv_pre,
+    const float* ple_conv_post,
+    float* ple_conv_live,
+    int verify_b,
+    int adv
 ) {
     pdl_wait_primary();
 
@@ -337,17 +343,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void splice_ple_conv_state_after
     pdl_launch_dependents();
 }
 
-// 3.2: BF16 Tensor Core varlen FlashAttention-2 for 27-block ViT (D = 72 padded to 80, H = 16):
-//   - Br = 64, Bc = 64, 4 warps = 128 threads (16 query rows/warp), fused 2D RoPE on Q/K load!
-//   - Accepts BF16 `qkv [N, 3456]` and writes BF16 `attn_out [N, 1152]` directly (100% pure BF16 ViT!).
-//   - Exact cu_seqlens per-image bidirectional isolation, zero cross-image leakage.
-// Grid: (16, (N + 63) / 64, 1), Block: (128, 1, 1). Static SMEM: ~30.5 KiB (<= 40 KiB, 3 blocks/SM!).
-extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm120(
-    const __nv_bfloat16* __restrict__ qkv,  // [N, 3456] bf16 (bias already applied)
-    const float* __restrict__ cos_tbl,      // [N, 36] f32
-    const float* __restrict__ sin_tbl,      // [N, 36] f32
-    const int32_t* __restrict__ cu_seqlens, // [num_imgs + 1] int32
-    __nv_bfloat16* __restrict__ attn_out,   // [N, 1152] bf16
+extern "C" __global__ __launch_bounds__(128, 3) void vit_2d_rope_attn_tc_bf16_sm120(
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    const int32_t* __restrict__ cu_seqlens,
+    __nv_bfloat16* __restrict__ attn_out,
     int num_imgs,
     int N
 ) {
@@ -358,22 +359,20 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
     if (h >= 16 || num_imgs <= 0 || q_start >= N) return;
 
     const int q_len = min(64, N - q_start);
-    const int tid = threadIdx.x;       // 0..127
-    const int warp_id = tid >> 5;      // 0..3
-    const int lane = tid & 31;         // 0..31
-    const int group_id = lane >> 2;    // 0..7
-    const int tid_in_grp = lane & 3;   // 0..3
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
     const float scale = rsqrtf(72.0f);
 
-    // Total static SMEM: 10240 + 10240 + 9504 + 256 + 256 + 8 = 30,504 B (~29.8 KiB <= 40 KiB!).
     __shared__ __align__(16) __nv_bfloat16 s_q[64][80];
     __shared__ __align__(16) __nv_bfloat16 s_k[64][80];
-    __shared__ __align__(16) __nv_bfloat16 s_v_T[72][66]; // stride 66 BF16 = 132 B = 33 banks (0 conflicts!)
+    __shared__ __align__(16) __nv_bfloat16 s_v_T[72][66];
     __shared__ int32_t s_seg_start[64];
     __shared__ int32_t s_seg_end[64];
     __shared__ int32_t s_tile_range[2];
 
-    // 1. Binary search cu_seqlens for all 64 query tokens in parallel.
     if (tid < 64) {
         const int qt = q_start + tid;
         if (qt < N) {
@@ -405,10 +404,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
         s_tile_range[1] = te;
     }
 
-    // 2. Cooperatively load + 2D-RoPE rotate Q [64, 72] -> s_q[64][80] (zero-pad dims 72..79).
     for (int idx = tid; idx < 64 * 40; idx += 128) {
         const int ql = idx / 40;
-        const int p  = idx - ql * 40; // 0..39
+        const int p  = idx - ql * 40;
         if (p < 36) {
             if (ql < q_len) {
                 const int qt = q_start + ql;
@@ -444,7 +442,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
     float m_hi = -3.402823466e+38f;
     float l_lo = 0.0f;
     float l_hi = 0.0f;
-    float o_acc[9][4]; // 9 * 8 = 72 exact ViT head_dim!
+    float o_acc[9][4];
     #pragma unroll
     for (int dt = 0; dt < 9; ++dt) {
         o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f; o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
@@ -453,7 +451,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
     for (int kb = tile_start; kb < tile_end; kb += 64) {
         const int tile_len = min(64, tile_end - kb);
 
-        // Cooperatively load + 2D-RoPE rotate K [64, 72] -> s_k[64][80] and V -> s_v_T[72][66]!
         for (int idx = tid; idx < 64 * 40; idx += 128) {
             const int kl = idx / 40;
             const int p  = idx - kl * 40;
@@ -484,7 +481,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
         }
         __syncthreads();
 
-        // S [16, 64] = Q [16, 80] @ K [64, 80]^T (5 k=16 MMA steps x 8 N-tiles).
         float s_sc[8][4];
         #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -508,7 +504,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
             }
         }
 
-        // Mask keys outside [seg_start, seg_end) and run online softmax across Bc = 64 keys.
         float t_max_lo = -3.402823466e+38f;
         float t_max_hi = -3.402823466e+38f;
         #pragma unroll
@@ -575,7 +570,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
         m_lo = new_m_lo;
         m_hi = new_m_hi;
 
-        // O [16, 72] += P [16, 64] @ V [64, 72] (4 k=16 MMA steps x 9 N-tiles).
         #pragma unroll
         for (int kp = 0; kp < 4; ++kp) {
             const int kl_base = kp * 16;
@@ -597,7 +591,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
         __syncthreads();
     }
 
-    // Write BF16 attn_out [N, 1152] directly!
     const float inv_l_lo = 1.0f / fmaxf(l_lo, 1e-6f);
     const float inv_l_hi = 1.0f / fmaxf(l_hi, 1e-6f);
     const int q_lo = q_start + r_lo_local;
@@ -621,17 +614,13 @@ extern "C" __global__ __launch_bounds__(128, 2) void vit_2d_rope_attn_tc_bf16_sm
     v9p_pdl_launch_dependents();
 }
 
-// 4.1a: Stage 1 of parallel Layer-1 PLE Engram prefill (replaces 4-block serial loop!).
-// Computes exact GemmaRMSNorm gate & inv_gv for every (stream s=0..3, token t=0..B-1) in parallel!
-// Writes compact `gate_inv [B, 4, 2]` (32 B/token -> 28.8 KiB at B=900, ZERO 29.5 MB workspace!).
-// Grid: (4, B, 1), Block: (256, 1, 1). Static SMEM: 72 B.
 extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_prep_gate_prefill_sm120(
-    const float* __restrict__ hc_streams,       // [B, 8192] f32
-    const float* __restrict__ ple_k,            // [B, 8192] f32
-    const float* __restrict__ ple_v,            // [B, 2048] f32
-    const __nv_bfloat16* __restrict__ norm_q_w, // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_k_w, // [8192] bf16 (Gemma 1 + w)
-    float* __restrict__ gate_inv_out,           // [B, 4, 2] f32: [gate, inv_gv]
+    const float* __restrict__ hc_streams,
+    const float* __restrict__ ple_k,
+    const float* __restrict__ ple_v,
+    const __nv_bfloat16* __restrict__ norm_q_w,
+    const __nv_bfloat16* __restrict__ norm_k_w,
+    float* __restrict__ gate_inv_out,
     float eps,
     int B,
     int unused_flags
@@ -730,16 +719,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_prep_gate
     v9p_pdl_launch_dependents();
 }
 
-// 4.1b: Stage 2 of parallel Layer-1 PLE Engram prefill (exact causal k=4 dilation=3 conv1d + SiLU + residual).
-// Matches `fused_ple_engram_layer1_exact_4x2048` 100% bit-for-bit across all 32 * B blocks in parallel!
-// Grid: (32, B, 1), Block: (256, 1, 1). Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_prefill_2d_sm120(
-    float* __restrict__ hc_streams,               // [B, 8192] f32 (in-place residual add)
-    const float* __restrict__ ple_v,              // [B, 2048] f32
-    const float* __restrict__ gate_inv,           // [B, 4, 2] f32 from prep_gate_prefill
-    const __nv_bfloat16* __restrict__ norm_conv_w,// [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ conv1d_w,   // [8192, 4] bf16 (causal k=4, dilation=3)
-    const float* __restrict__ conv_state,         // [8192, 9] f32 (pre-prefill rolling state)
+    float* __restrict__ hc_streams,
+    const float* __restrict__ ple_v,
+    const float* __restrict__ gate_inv,
+    const __nv_bfloat16* __restrict__ norm_conv_w,
+    const __nv_bfloat16* __restrict__ conv1d_w,
+    const float* __restrict__ conv_state,
     int B
 ) {
     v9p_pdl_wait_primary();
@@ -748,8 +734,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_prefill_2
     const int t = blockIdx.y;
     if (ch >= 8192 || t >= B) return;
 
-    const int s = ch >> 11;    // 0..3
-    const int col = ch & 2047; // 0..2047
+    const int s = ch >> 11;
+    const int col = ch & 2047;
     const float nw = 1.0f + __bfloat162float(norm_conv_w[ch]);
 
     const uint2 cw_raw = *reinterpret_cast<const uint2*>(conv1d_w + (size_t)ch * 4);
@@ -782,14 +768,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_prefill_2
     v9p_pdl_launch_dependents();
 }
 
-// 4.1c: Stage 3 of parallel Layer-1 PLE Engram prefill: shifts & populates rolling `conv_state [8192, 9]`.
-// Handles ANY B >= 1 (including B < 9!) bit-exact vs `fused_ple_engram_layer1_exact_4x2048`.
-// Grid: (32, 1, 1), Block: (256, 1, 1). Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_update_conv_sm120(
-    const float* __restrict__ ple_v,              // [B, 2048] f32
-    const float* __restrict__ gate_inv,           // [B, 4, 2] f32
-    const __nv_bfloat16* __restrict__ norm_conv_w,// [8192] bf16 (Gemma 1 + w)
-    float* __restrict__ conv_state,               // [8192, 9] f32 (updated in-place)
+    const float* __restrict__ ple_v,
+    const float* __restrict__ gate_inv,
+    const __nv_bfloat16* __restrict__ norm_conv_w,
+    float* __restrict__ conv_state,
     int B
 ) {
     v9p_pdl_wait_primary();
@@ -822,16 +805,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_update_co
     v9p_pdl_launch_dependents();
 }
 
-// 4.2: GPU bilinear interpolation of `pos_embed_bf16 [2304, 1152]` directly into `hidden_bf16 [N, 1152]`.
-// Replaces 14 MB CPU bilinear interp + 14 MB pageable H2D! Supports multi-image, multi-frame (t >= 1),
-// optional `patch_bias_bf16`, and in-place addition (`add_inplace != 0`).
-// Grid: (N, 1, 1), Block: (128, 1, 1). Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(128, 8) void vit_pos_embed_interp_bf16_sm120(
-    const __nv_bfloat16* __restrict__ pos_embed_bf16, // [2304, 1152] bf16 (48x48 grid)
-    const int32_t* __restrict__ grid_thw,             // [num_imgs, 3] int32 (t, h, w)
-    const int32_t* __restrict__ img_patch_offsets,    // [num_imgs + 1] int32
-    const __nv_bfloat16* __restrict__ patch_bias_bf16,// [1152] bf16 (nullable)
-    __nv_bfloat16* __restrict__ hidden_bf16,          // [N, 1152] bf16 (in/out)
+    const __nv_bfloat16* __restrict__ pos_embed_bf16,
+    const int32_t* __restrict__ grid_thw,
+    const int32_t* __restrict__ img_patch_offsets,
+    const __nv_bfloat16* __restrict__ patch_bias_bf16,
+    __nv_bfloat16* __restrict__ hidden_bf16,
     int num_imgs,
     int N,
     int add_inplace
@@ -841,7 +820,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void vit_pos_embed_interp_bf16_s
     const int patch_idx = blockIdx.x;
     if (patch_idx >= N || num_imgs <= 0) return;
 
-    // Binary search image index.
     int lo = 0;
     int hi = num_imgs;
     while (lo + 1 < hi) {
@@ -883,7 +861,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void vit_pos_embed_interp_bf16_s
     const size_t off11 = (size_t)(hc * 48 + wc) * 1152;
     __nv_bfloat16* dst_row = hidden_bf16 + (size_t)patch_idx * 1152;
 
-    // 1152 BF16 = 144 uint4 vectors (8 BF16s per vector).
     for (int v = threadIdx.x; v < 144; v += 128) {
         const int d = v << 3;
         const uint4 r00 = *reinterpret_cast<const uint4*>(pos_embed_bf16 + off00 + d);
@@ -933,18 +910,14 @@ extern "C" __global__ __launch_bounds__(128, 8) void vit_pos_embed_interp_bf16_s
     v9p_pdl_launch_dependents();
 }
 
-// 4.3: Pure-BF16 vectorized fused (optional +bias +residual + residual_out write) + LayerNorm -> BF16.
-// Replaces `vit_add_bias_residual_f32` + `vit_layernorm_f32` + `f32_to_bf16_vec` in ONE kernel!
-// Fast single-read register-resident path for D <= 2048 (covers D = 1152!) + vectorized uint4 path for D = 4608.
-// Grid: (N, 1, 1), Block: (256, 1, 1). Static SMEM: 40 B.
 extern "C" __global__ __launch_bounds__(256, 4) void vit_residual_add_ln_bf16_sm120(
-    const __nv_bfloat16* __restrict__ src,      // [N, D] bf16
-    const __nv_bfloat16* __restrict__ bias,     // [D] bf16 (nullable)
-    const __nv_bfloat16* __restrict__ residual, // [N, D] bf16 (nullable)
-    __nv_bfloat16* __restrict__ residual_out,   // [N, D] bf16 (nullable, may alias residual/src)
-    const __nv_bfloat16* __restrict__ ln_w,     // [D] bf16
-    const __nv_bfloat16* __restrict__ ln_b,     // [D] bf16
-    __nv_bfloat16* __restrict__ ln_out,         // [N, D] bf16
+    const __nv_bfloat16* __restrict__ src,
+    const __nv_bfloat16* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ residual,
+    __nv_bfloat16* __restrict__ residual_out,
+    const __nv_bfloat16* __restrict__ ln_w,
+    const __nv_bfloat16* __restrict__ ln_b,
+    __nv_bfloat16* __restrict__ ln_out,
     int N,
     int D,
     float eps
@@ -959,7 +932,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_residual_add_ln_bf16_sm
     const int lane = tid & 31;
 
     __shared__ float s_red[8];
-    __shared__ float s_stat[2]; // [mean, inv_std]
+    __shared__ float s_stat[2];
 
     const size_t row_off = (size_t)row * D;
     const __nv_bfloat16* src_row = src + row_off;
@@ -968,7 +941,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_residual_add_ln_bf16_sm
     __nv_bfloat16* out_row = ln_out + row_off;
 
     if ((D & 7) == 0 && D <= 2048) {
-        // Fast single-pass register-resident uint4 path (D = 1152 -> 144 uint4s, 0 second reads!).
         const int num_vec = D >> 3;
         float vals[8];
         float local_sum = 0.0f;
@@ -1051,7 +1023,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_residual_add_ln_bf16_sm
             *reinterpret_cast<uint4*>(out_row + d) = *reinterpret_cast<const uint4*>(out2);
         }
     } else {
-        // General path (handles D > 2048 such as merger D = 4608, or non-multiple-of-8 D).
         float local_sum = 0.0f;
         for (int i = tid; i < D; i += 256) {
             float v = __bfloat162float(src_row[i]);
@@ -1110,17 +1081,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_residual_add_ln_bf16_sm
     v9p_pdl_launch_dependents();
 }
 
-// 4.4: Pure-BF16 vectorized fused +bias + tanh/exact GELU -> BF16 (supports in-place src == dst!).
-// Replaces `vit_add_bias_gelu_{tanh,exact}_f32` + `f32_to_bf16_vec` in ONE vectorized uint4 kernel!
-// Grid: ((M * N_out / 8 + 255) / 256, 1, 1) (grid-stride safe for any launch), Block: (256, 1, 1).
-// Static SMEM: 0 B.
 extern "C" __global__ __launch_bounds__(256, 4) void vit_bias_gelu_bf16_sm120(
-    const __nv_bfloat16* __restrict__ src,  // [M, N_out] bf16 (may alias dst)
-    const __nv_bfloat16* __restrict__ bias, // [N_out] bf16
-    __nv_bfloat16* __restrict__ dst,        // [M, N_out] bf16
+    const __nv_bfloat16* __restrict__ src,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ dst,
     int M,
     int N_out,
-    int use_tanh                            // 1 = gelu_pytorch_tanh (MLP), 0 = exact erff GELU (merger)
+    int use_tanh
 ) {
     v9p_pdl_wait_primary();
 
@@ -1178,21 +1145,15 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_bias_gelu_bf16_sm120(
     v9p_pdl_launch_dependents();
 }
 
-// V14.1-3: multi-slot Layer-1 PLE Engram for a continuous batch of C rows in ONE launch. Row r of
-// the [C, 4, 2048] / [C, 2048] buffers runs the exact single-token body of
-// `fused_ple_engram_layer1_exact_4x2048` on its own slot conv state `conv_state_ptrs[r]` ([8192, 9]
-// f32). The pointer table lives in device memory, so slot rotations only rewrite the table and the
-// launch parameters stay fixed (CUDA Graph stable).
-// Grid: (4, C, 1) (block per stream s and row), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void fused_ple_engram_layer1_multi_slot_v14_sm120(
-    float* __restrict__ hc_streams,         // [C, 4, 2048] f32 (in-place)
-    const float* __restrict__ k_proj,       // [C, 4, 2048] f32
-    const float* __restrict__ v_proj,       // [C, 2048] f32
-    const __nv_bfloat16* __restrict__ norm_query, // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_key,   // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_conv,  // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ conv_w,     // [8192, 4] bf16 (causal depthwise k=4, dilation=3)
-    const uint64_t* __restrict__ conv_state_ptrs, // [C] device pointers to per-slot conv_state buffers
+    float* __restrict__ hc_streams,
+    const float* __restrict__ k_proj,
+    const float* __restrict__ v_proj,
+    const __nv_bfloat16* __restrict__ norm_query,
+    const __nv_bfloat16* __restrict__ norm_key,
+    const __nv_bfloat16* __restrict__ norm_conv,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const uint64_t* __restrict__ conv_state_ptrs,
     float eps,
     int C
 ) {
@@ -1217,7 +1178,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_ple_engram_layer1_mul
     const float* vp = v_proj + (size_t)row * 2048;
     float* conv_state = reinterpret_cast<float*>(conv_state_ptrs[row]);
 
-    // 1-2. GemmaRMSNorm denominators for q and k in one pair of reductions.
     float q[8], k[8];
     float q_sq = 0.0f;
     float k_sq = 0.0f;
@@ -1251,7 +1211,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_ple_engram_layer1_mul
     const float inv_q = s_scalar[0];
     const float inv_k = s_scalar[1];
 
-    // 3-4. Dot(q_norm, k_norm) / sqrt(2048) -> signed-sqrt gate -> sigmoid.
     float local_dot = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -1275,13 +1234,12 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_ple_engram_layer1_mul
     __syncthreads();
     const float gate = s_scalar[0];
 
-    // 5-6. gated_v = gate * v and its GemmaRMSNorm denominator (BEFORE conv1d).
     float gv_sq = 0.0f;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int col = tid + j * 256;
         const float gv = gate * vp[col];
-        k[j] = gv; // reuse k[] registers for gated_v
+        k[j] = gv;
         gv_sq = fmaf(gv, gv, gv_sq);
     }
 
@@ -1295,8 +1253,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_ple_engram_layer1_mul
     __syncthreads();
     const float inv_gv = s_scalar[0];
 
-    // 7-8. norm_conv, causal depthwise conv1d (k=4, dilation=3) on the rolling 9-entry state,
-    //      and hc = q + gated_v + silu(conv_raw).
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int col = tid + j * 256;
@@ -1338,25 +1294,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void fused_ple_engram_layer1_mul
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V25-7a: multi-slot K-token Layer-1 PLE Engram with conv history (no in-place state clobber).
-// ============================================================================
-// Block (s, c) runs `fused_ple_engram_layer1_multi_slot_v14_sm120` for rows c * K + k, k = 0..K-1.
-// History row i of slot c is conv_history_out[(c * (K + 9) + i) * 8192 + ch]:
-// [conv_state[ch * 9 + 0..8], gv_norm_0, ..., gv_norm_{K-1}][i], so token k's 9-entry window is
-// history rows k .. k + 8 (read back by the same thread that wrote them, no registers held across
-// tokens). conv_state_ptrs[c] is only read; V25-7b commits the post-adv window.
-// Grid: (4, C, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_verify_multi_slot_v25_sm120(
-    float* __restrict__ hc_streams,               // [C * K, 4, 2048] f32 (in-place)
-    const float* __restrict__ k_proj,             // [C * K, 4, 2048] f32
-    const float* __restrict__ v_proj,             // [C * K, 2048] f32
-    const __nv_bfloat16* __restrict__ norm_query, // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_key,   // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ norm_conv,  // [8192] bf16 (Gemma 1 + w)
-    const __nv_bfloat16* __restrict__ conv_w,     // [8192, 4] bf16 (k = 4, dilation = 3)
-    const uint64_t* __restrict__ conv_state_ptrs, // [C] -> [8192, 9] f32 (read-only here)
-    float* __restrict__ conv_history_out,         // [C, K + 9, 8192] f32
+    float* __restrict__ hc_streams,
+    const float* __restrict__ k_proj,
+    const float* __restrict__ v_proj,
+    const __nv_bfloat16* __restrict__ norm_query,
+    const __nv_bfloat16* __restrict__ norm_key,
+    const __nv_bfloat16* __restrict__ norm_conv,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const uint64_t* __restrict__ conv_state_ptrs,
+    float* __restrict__ conv_history_out,
     float eps,
     int C,
     int K
@@ -1497,15 +1444,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_engram_layer1_verify_mu
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V25-7b: commit the post-num_accepted[c] PLE conv window for ALL slots in one launch.
-// ============================================================================
-// conv_state_ptrs[c][ch * 9 + i] = history row adv + i (adv = num_accepted[c] clamped to 0..K).
-// Grid: (num_channels / 256, C, 1), Block: (256, 1, 1); num_channels = 8192.
 extern "C" __global__ __launch_bounds__(256, 4) void ple_conv_rollback_multi_slot_v25_sm120(
-    const float* __restrict__ conv_history,       // [C, K + 9, num_channels] f32
-    const uint64_t* __restrict__ conv_state_ptrs, // [C] -> [num_channels, 9] f32
-    const int32_t* __restrict__ num_accepted,     // [C] in 1..=K
+    const float* __restrict__ conv_history,
+    const uint64_t* __restrict__ conv_state_ptrs,
+    const int32_t* __restrict__ num_accepted,
     int num_channels,
     int C,
     int K
@@ -1526,24 +1468,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void ple_conv_rollback_multi_slo
     pdl_launch_dependents();
 }
 
-// V34-9: Native Blackwell FP8 `m16n8k32.e4m3` ViT GEMM (eliminates sm_80 WMMA in VisionEncoderGpu).
-// Reads BF16 X[M, K] and BF16 W[N, K], dynamically quantizes each 32-wide K-slice to FP8 E4M3
-// with per-row scales in SMEM, runs 4-warp `m16n8k32.e4m3` Tensor Core MMAs, rescales, and
-// writes BF16 (out_is_bf16 != 0) or F32 (out_is_bf16 == 0) output.
-// Tile: BM=32, BN=32, BK=32, 4 warps (2 M-warps x 2 N-warps, each owning 16x16).
-// Grid: (ceil(N / 32), ceil(M / 32), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_fp8_tc_v34_sm120(
-    const __nv_bfloat16* __restrict__ W_bf16, // [N, K] bf16
-    const __nv_bfloat16* __restrict__ X_bf16, // [M, K] bf16
-    __nv_bfloat16* __restrict__ Y_bf16,       // [M, N] bf16 (used when out_is_bf16 != 0)
-    float* __restrict__ Y_f32,                // [M, N] f32  (used when out_is_bf16 == 0)
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    __nv_bfloat16* __restrict__ Y_bf16,
+    float* __restrict__ Y_f32,
     int N,
     int M,
     int K,
     int out_is_bf16
 ) {
-    __shared__ __align__(16) uint8_t s_x[32][36]; // 32 rows x 32 FP8 bytes (padded +4)
-    __shared__ __align__(16) uint8_t s_w[32][36]; // 32 cols x 32 FP8 bytes (padded +4)
+    __shared__ __align__(16) uint8_t s_x[32][36];
+    __shared__ __align__(16) uint8_t s_w[32][36];
     __shared__ float s_xsc[32];
     __shared__ float s_wsc[32];
 
@@ -1554,8 +1490,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_fp8_tc_v34_sm120(
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    const int wm = warp >> 1; // 0..1 (16 M-rows)
-    const int wn = warp & 1;  // 0..1 (16 N-cols = 2x n8)
+    const int wm = warp >> 1;
+    const int wn = warp & 1;
     const int n0 = blockIdx.x * 32;
     const int m0 = blockIdx.y * 32;
     if (n0 >= N || m0 >= M) {
@@ -1570,12 +1506,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_fp8_tc_v34_sm120(
         acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
     }
 
-    // 4 threads cooperate per row of 32 elements (8 elems/thread) to quantize BF16 -> FP8 E4M3.
-    const int q_row = tid >> 2;        // 0..31
-    const int q_seg = (tid & 3) << 3;  // 0, 8, 16, 24
+    const int q_row = tid >> 2;
+    const int q_seg = (tid & 3) << 3;
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        // Quantize X tile [32, 32] BF16 -> FP8 E4M3 + per-row scale.
         {
             const int gr = m0 + q_row;
             float xv[8];
@@ -1597,7 +1531,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_fp8_tc_v34_sm120(
                 s_x[q_row][q_seg + i] = f32_to_fp8_e4m3_sm120(xv[i] * inv);
             }
         }
-        // Quantize W tile [32, 32] BF16 -> FP8 E4M3 + per-row scale.
         {
             const int gn = n0 + q_row;
             float wv[8];
@@ -1622,7 +1555,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_fp8_tc_v34_sm120(
         __syncthreads();
 
         const int mr = wm * 16 + g;
-        const int bo = t << 2; // 4 FP8 bytes = 4 K-elems
+        const int bo = t << 2;
         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_x[mr][bo]);
         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_x[mr + 8][bo]);
         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_x[mr][bo + 16]);
@@ -1676,18 +1609,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void vit_gemm_fp8_tc_v34_sm120(
     pdl_launch_dependents();
 }
 
-// 2. Fusion 1: GPU-VRAM (or GB10 ATS) FP8 Engram gather + dual F32/FP16 dequantization.
-//    Emits both `dst_f32 [B, 2048]` and optional `dst_fp16 [B, 2048]` in one single launch,
-//    eliminating standalone `f32_to_fp16_vec` before Layer-1 PLE key_proj / value_proj.
-// Grid: (batch_size, 16, 1), Block: (32, 1, 1).
 extern "C" __global__ void engram_gather_dequant_dual_f32_fp16_v35_sm120(
-    const int32_t* __restrict__ token_ngrams,   // [batch_size, 3] normalized (tok_t, prev1, prev2)
-    const uint64_t* __restrict__ shard_ptrs,    // [num_shards] GPU VRAM (or host ATS) base addresses
-    const int64_t* __restrict__ layer_mults,    // [3]
-    const int64_t* __restrict__ head_offsets,   // [16]
-    const int64_t* __restrict__ head_vocabs,    // [16]
-    float* __restrict__ dst_f32,                // [batch_size, 2048]
-    __half* __restrict__ dst_fp16,              // [batch_size, 2048] (nullable)
+    const int32_t* __restrict__ token_ngrams,
+    const uint64_t* __restrict__ shard_ptrs,
+    const int64_t* __restrict__ layer_mults,
+    const int64_t* __restrict__ head_offsets,
+    const int64_t* __restrict__ head_vocabs,
+    float* __restrict__ dst_f32,
+    __half* __restrict__ dst_fp16,
     uint64_t rows_per_shard,
     uint64_t total_rows,
     float weight_scale,
@@ -1754,8 +1683,8 @@ extern "C" __global__ void engram_gather_dequant_dual_f32_fp16_v35_sm120(
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void vit_resize_norm_patchify_rgb_v35_sm120(
-    const uint8_t* __restrict__ src_rgb, // [src_h, src_w, 3] interleaved RGB in VRAM
-    float* __restrict__ dst_patches,     // [num_patches, 1536] f32 in (bh, bw, mh, mw) order
+    const uint8_t* __restrict__ src_rgb,
+    float* __restrict__ dst_patches,
     int src_h,
     int src_w,
     int dst_h,
@@ -1768,7 +1697,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void vit_resize_norm_patchify_rg
     const int blocks_w = grid_w >> 1;
     const int num_patches = grid_h * grid_w;
     const int patch_idx = blockIdx.x;
-    const int tid = threadIdx.x; // 0..255 -> (ph, pw) in 16x16 patch
+    const int tid = threadIdx.x;
 
     if (patch_idx < num_patches && src_h > 0 && src_w > 0 && dst_h > 0 && dst_w > 0) {
         const int block_id = patch_idx >> 2;

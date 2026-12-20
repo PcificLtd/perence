@@ -899,19 +899,14 @@ name = "perence-5090"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "libc",
  "perence-probe",
- "qwen4-cache",
  "qwen4-core",
  "qwen4-kernels",
  "qwen4-server",
- "qwen4-weights",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -940,19 +935,25 @@ name = "perence-pro6000"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "libc",
  "perence-probe",
- "qwen4-cache",
  "qwen4-core",
  "qwen4-kernels",
  "qwen4-server",
- "qwen4-weights",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
- "tracing-subscriber",
+]
+
+[[package]]
+name = "perence-pro6000-v51"
+version = "5.1.0"
+dependencies = [
+ "anyhow",
+ "perence-pro6000",
+ "qwen4-core",
+ "qwen4-server",
+ "tokio",
 ]
 
 [[package]]
@@ -1075,7 +1076,6 @@ dependencies = [
 name = "qwen4-kernels"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bytemuck",
  "half",
  "libc",
@@ -1087,7 +1087,6 @@ dependencies = [
 name = "qwen4-model"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "half",
  "qwen4-cache",
  "qwen4-core",
@@ -1102,7 +1101,6 @@ dependencies = [
 name = "qwen4-rdma"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "libc",
  "qwen4-cache",
  "qwen4-core",
@@ -1110,7 +1108,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1145,7 +1142,6 @@ name = "qwen4-weights"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytemuck",
  "half",
  "libc",
  "memmap2",

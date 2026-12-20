@@ -1,9 +1,3 @@
-//! Wave 1A-2 (RTX PRO 6000 Blackwell sm_120a) TDD for the V25 batched multi-slot multi-token
-//! verify kernels in `kernels/qwen4_sm120_pro6000_verify.cuh`:
-//!   - source ABI checks (names, parameter counts, launch bounds, PDL hooks, 64-slot caps,
-//!     no duplicate symbols against `qwen4_sm120.cu`),
-//!   - exact CPU models of every kernel checked against sequential single-token references.
-
 mod common;
 
 use std::collections::HashSet;
@@ -15,10 +9,6 @@ use qwen4_kernels::{
     gdn_rmsnorm_silu_gate_d128_ref, gpu_mtp_stochastic_verify_ref,
     gpu_topk_softmax_filter_reduce_ref, philox_u01_ref,
 };
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
 
 fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -75,10 +65,6 @@ fn bf16_to_f32(v: &[bf16]) -> Vec<f32> {
     v.iter().map(|x| x.to_f32()).collect()
 }
 
-// ============================================================================
-// Source ABI checks
-// ============================================================================
-
 fn all_sm120_source() -> String {
     common::load_all_sm120_sources()
 }
@@ -96,8 +82,6 @@ fn expected_v25_kernels(src: &str) -> Vec<KernelSig> {
         .collect()
 }
 
-/// Removes `//` line comments and `/* */` block comments (CUDA sources here have no string
-/// literals containing `//` apart from `extern "C"`).
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -243,10 +227,6 @@ fn v25_has_64_slot_and_16_token_caps_and_no_16_slot_caps() {
     }
 }
 
-/// The engine uploads one explicit mRoPE position per verify row (`[C * K]`, row `c * K + k`),
-/// the same per-row layout every other attention prep kernel reads. With slot bases `[0, 64]` and
-/// `K = 4` that is `[0, 1, 2, 3, 64, 65, 66, 67]`; slot 1 must rotate at `64..=67`. Reading a
-/// per-slot base (`pos_t[c] + k`) from that layout would rotate slot 1 at `1..=4`.
 #[test]
 fn v25_prep_rotates_every_verify_row_at_its_own_uploaded_position() {
     let prep = expected_v25_kernels(&all_sm120_source())
@@ -290,11 +270,10 @@ fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
         "sigmoid_f",
         "f32_to_fp8_e4m3_sm120",
         "mrope_sincos_d64",
-        "mma_m16n8k16_f16_acc_v20_sm120",
-        "mma_m16n8k16_f16_v17_sm120",
-        "lds_u32_v20_sm120",
-        "pack_h2_v20_sm120",
-        "kv_tile_st_v20_sm120",
+        "mma_m16n8k32_e4m3_f32_v34",
+        "cp_async_cg_16b_l2_256b_zero_sm120a",
+        "transpose_4x4_bytes_v36",
+        "attn_sc16_swz_sm120a",
         "shfl_xor8_max_v20_sm120",
     ] {
         assert!(
@@ -313,13 +292,11 @@ fn v25_defines_no_symbol_already_in_the_including_translation_unit() {
 
 #[test]
 fn v25_kernels_keep_only_compile_time_indexed_register_arrays() {
-    // Zero-stack rule: per-thread arrays are only the fixed-size register tiles of the reference
-    // kernels, each indexed by fully unrolled loops.
     let allowed = [
         "s_reg[8]",
         "q[8]",
         "kv[8]",
-        "qf[4][4]",
+        "qf[2][4]",
         "o_acc[8][4]",
         "sc[2][4]",
     ];
@@ -348,10 +325,6 @@ fn v25_kernels_keep_only_compile_time_indexed_register_arrays() {
     }
 }
 
-// ============================================================================
-// V25-1 / V25-2: GDN conv1d + rollback
-// ============================================================================
-
 const GDN_CH: usize = 8192;
 
 fn gdn_conv_tap(s0: f32, s1: f32, s2: f32, x: f32, w: &[bf16]) -> f32 {
@@ -359,7 +332,6 @@ fn gdn_conv_tap(s0: f32, s1: f32, s2: f32, x: f32, w: &[bf16]) -> f32 {
     silu(s0.mul_add(w0, s1.mul_add(w1, s2.mul_add(w2, x * w3))))
 }
 
-/// Sequential single-token conv (`gdn_decode_multi_slot_v13_sm120` conv path): in-place shift.
 fn gdn_conv_step_ref(state: &mut [f32], conv_w: &[bf16], x: &[f32], y: &mut [f32]) {
     for (ch, (st, (&xv, yv))) in state
         .chunks_exact_mut(3)
@@ -373,7 +345,6 @@ fn gdn_conv_step_ref(state: &mut [f32], conv_w: &[bf16], x: &[f32], y: &mut [f32
     }
 }
 
-/// CPU model of `gdn_conv1d_silu_multi_slot_verify_v25_sm120` (states are read-only).
 fn gdn_conv1d_multi_slot_verify_model(
     qkv_raw: &[f32],
     conv_w: &[bf16],
@@ -402,7 +373,6 @@ fn gdn_conv1d_multi_slot_verify_model(
     }
 }
 
-/// CPU model of `gdn_conv_rollback_all30_multi_slot_v25_sm120`.
 fn gdn_conv_rollback_model(
     hist_pool: &[f32],
     state_table: &mut [Vec<f32>],
@@ -506,10 +476,6 @@ fn v25_gdn_conv_multi_slot_verify_and_rollback_match_sequential_bit_for_bit() {
     }
 }
 
-// ============================================================================
-// V25-3 / V25-4: GDN ping-pong verify + replay-on-reject
-// ============================================================================
-
 const GDN_STATE: usize = 32 * 128 * 128;
 const GDN_LOG_KV: usize = 48 * 128;
 
@@ -554,8 +520,6 @@ fn gdn_single_slot_verify(
     (ssm_out, raw, kv_log, gb_log)
 }
 
-/// CPU model of `gdn_verify_pingpong_multi_slot_v25_sm120` (pre-norm part): block (vh, tile, c)
-/// runs the V14 single-slot body over rows c * K .. c * K + K - 1 and logs into slot c's region.
 fn gdn_verify_multi_slot_model(
     inp: &GdnVerifyInputs<'_>,
     ssm_in: &[Vec<bf16>],
@@ -591,7 +555,6 @@ struct ReplayCfg {
     k: usize,
 }
 
-/// CPU model of `gdn_replay_all30_multi_slot_v25_sm120`.
 fn gdn_replay_multi_slot_model(
     cfg: &ReplayCfg,
     ssm_in_table: &[Vec<bf16>],
@@ -624,8 +587,6 @@ fn gdn_replay_multi_slot_model(
     }
 }
 
-/// Self-resetting arrival counter of V25-3: 16 column blocks per (slot, head); the 16th applies
-/// the norm gate and resets the counter for the next launch.
 #[test]
 fn v25_gdn_head_done_counter_elects_one_gate_block_per_slot_head_and_self_resets() {
     let c_count = 64usize;
@@ -690,9 +651,6 @@ fn v25_gdn_verify_replay_on_reject_and_bank_flip_on_full_accept_match_sequential
         };
         let v = gdn_verify_multi_slot_model(&inp, &ssm_in, cfg.k, cfg.max_log_steps);
 
-        // Fused V14 per-head RMSNorm + sigmoid(z) gate over all C * K rows. Convention: the
-        // Qwen4 GDN output gate is out = RMSNorm(y) * norm_w * sigmoid(z) (no extra `z *`
-        // factor, so not SiLU); `gdn_rmsnorm_silu_gate_d128` keeps the historical "silu" name.
         let mut gated = vec![0.0f32; rows * 4096];
         gdn_rmsnorm_silu_gate_d128_ref(&v.raw_out, &z, &norm_w, &mut gated, rows).unwrap();
         for c in 0..cfg.c_count {
@@ -757,7 +715,6 @@ fn v25_gdn_verify_replay_on_reject_and_bank_flip_on_full_accept_match_sequential
                 );
                 assert_eq!(committed, &v.ssm_out[c]);
             }
-            // Same-math oracle: a verify of exactly adv rows (f32 working state).
             let (direct, direct_raw, _, _) =
                 gdn_single_slot_verify(&inp, c * cfg.k..c * cfg.k + adv, &ssm_in[c]);
             assert_allclose(
@@ -772,7 +729,6 @@ fn v25_gdn_verify_replay_on_reject_and_bank_flip_on_full_accept_match_sequential
                 &direct_raw,
                 &format!("raw_out prefix l{layer} c{c}"),
             );
-            // Sequential single-token oracle (BF16 state round trip after every token).
             let mut seq = ssm_in[c].clone();
             for t in 0..adv {
                 let row = c * cfg.k + t;
@@ -789,10 +745,6 @@ fn v25_gdn_verify_replay_on_reject_and_bank_flip_on_full_accept_match_sequential
         }
     }
 }
-
-// ============================================================================
-// V25-5 / V25-6: paged FP8 KV scatter + causal multi-slot verify attention
-// ============================================================================
 
 const ATTN_D: usize = 256;
 
@@ -813,7 +765,6 @@ impl PagedKv {
     }
 }
 
-/// V13 / V25-5 per-head dynamic FP8 quantization: scale = amax / 448 (1 when ~0).
 fn quantize_head_v25(src: &[f32]) -> (Vec<u8>, f32) {
     let amax = src.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
     let scale = if amax > 1e-30 {
@@ -830,8 +781,6 @@ fn quantize_head_v25(src: &[f32]) -> (Vec<u8>, f32) {
     )
 }
 
-/// CPU model of the V25-5 KV scatter for verify row (c, k): position p = seq_lens[c] + k.
-/// Returns the dequantized (K, V) head pair written, for the logical-order oracle.
 fn prep_scatter_model(
     kv: &mut PagedKv,
     c: usize,
@@ -854,7 +803,6 @@ fn prep_scatter_model(
     )
 }
 
-/// Dequantized (K, V) head pair at one logical position.
 type DequantKv = (Vec<f32>, Vec<f32>);
 
 struct AttnPartial {
@@ -863,8 +811,6 @@ struct AttnPartial {
     o: Vec<f32>,
 }
 
-/// CPU model of one (kvh, split, c, tok_pair) block of `full_attn_paged_fp8_verify_tc_v25_sm120`
-/// for one row: exact online softmax over this split's KV range, gathered through the page table.
 fn attn_split_partial(
     kv: &PagedKv,
     q: &[f32],
@@ -905,7 +851,6 @@ struct VerifyAttnCfg {
     num_splits: usize,
 }
 
-/// CPU model of the full V25-6 grid (2, num_splits, C * ceil(K / 2)) + split-KV reduce.
 fn verify_attn_model(
     cfg: &VerifyAttnCfg,
     kv: &PagedKv,
@@ -999,7 +944,6 @@ fn v25_paged_fp8_verify_attention_matches_exact_causal_attention() {
     let num_pages = 32usize;
     let page_rows = num_pages << page_shift;
 
-    // Non-contiguous, interleaved physical pages (deterministic permutation of 0..32).
     let perm: Vec<i32> = (0..num_pages)
         .map(|i| ((i * 13 + 5) % num_pages) as i32)
         .collect();
@@ -1022,7 +966,6 @@ fn v25_paged_fp8_verify_attention_matches_exact_causal_attention() {
         page_shift,
     };
 
-    // Logical-order oracle cache: logical[c][p][kvh] = (K, V) dequantized.
     let mut logical: Vec<Vec<[DequantKv; 2]>> = vec![Vec::new(); c_count];
     let mut used_rows = HashSet::new();
     for c in 0..c_count {
@@ -1046,7 +989,6 @@ fn v25_paged_fp8_verify_attention_matches_exact_causal_attention() {
     let q_rot = deterministic_vec(rows * 16 * ATTN_D, 77, 0.25);
     let gate = deterministic_vec(rows * 16 * ATTN_D, 78, 2.0);
 
-    // Exact causal oracle in f64: token tok of slot c sees logical positions 0 ..= base + tok.
     let mut expected = vec![0.0f32; rows * 16 * ATTN_D];
     for c in 0..c_count {
         for tok in 0..k {
@@ -1130,14 +1072,9 @@ fn v25_prep_scatter_writes_token_k_at_base_plus_k_without_touching_the_prefix() 
             assert!(kv.k_scales[row * 2] > 0.0 && kv.v_scales[row * 2 + 1] > 0.0);
         }
     }
-    // Slot 0 token 2 -> p = 16 -> second page (2) row 0; slot 2 token 3 -> p = 33 -> page 8 row 1.
     assert_eq!(kv.row(0, 16), 2 << page_shift);
     assert_eq!(kv.row(2, 33), (8 << page_shift) + 1);
 }
-
-// ============================================================================
-// V25-7: PLE Engram conv history + rollback
-// ============================================================================
 
 const PLE_CH: usize = 8192;
 
@@ -1149,8 +1086,6 @@ struct PleWeights {
     eps: f32,
 }
 
-/// Per-stream gate pipeline of `fused_ple_engram_layer1_multi_slot_v14_sm120`: returns the
-/// GemmaRMSNorm'd conv input `gv_norm[2048]` and `q + gated_v` (pre-conv residual).
 fn ple_stream_pre_conv(
     w: &PleWeights,
     s: usize,
@@ -1195,7 +1130,6 @@ fn ple_conv_raw(w: &PleWeights, ch: usize, s0: f32, s3: f32, s6: f32, x: f32) ->
     )
 }
 
-/// Sequential single-token V14 PLE: in-place 9-entry shift register.
 fn ple_token_ref(w: &PleWeights, hc: &mut [f32], kp: &[f32], vp: &[f32], state: &mut [f32]) {
     for s in 0..4 {
         let (gv_norm, resid) = ple_stream_pre_conv(w, s, hc, kp, vp);
@@ -1210,7 +1144,6 @@ fn ple_token_ref(w: &PleWeights, hc: &mut [f32], kp: &[f32], vp: &[f32], state: 
     }
 }
 
-/// CPU model of `ple_engram_layer1_verify_multi_slot_v25_sm120` (states read-only).
 fn ple_verify_multi_slot_model(
     w: &PleWeights,
     hc_streams: &mut [f32],
@@ -1252,7 +1185,6 @@ fn ple_verify_multi_slot_model(
     }
 }
 
-/// CPU model of `ple_conv_rollback_multi_slot_v25_sm120`.
 fn ple_rollback_model(hist: &[f32], states: &mut [Vec<f32>], num_accepted: &[i32], k: usize) {
     for (c, (st, &acc)) in states.iter_mut().zip(num_accepted).enumerate() {
         let adv = acc.clamp(0, k as i32) as usize;
@@ -1325,16 +1257,10 @@ fn v25_ple_multi_slot_verify_and_rollback_match_sequential_bit_for_bit() {
     }
 }
 
-// ============================================================================
-// V25-8 / V25-9: Stage-1 logits Top-32 + C-slot lossless stochastic verify
-// ============================================================================
-
 fn topk_cmp(a: &(f32, i32), b: &(f32, i32)) -> std::cmp::Ordering {
-    // GPU order: value descending (IEEE `>`, so -0 == +0), then lower id first.
     b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1))
 }
 
-/// CPU model of `gpu_logits_topk32_stage1_v25_sm120`.
 fn topk_stage1_model(logits: &[f32], n: usize, top_k: usize, nbpr: usize) -> (Vec<f32>, Vec<i32>) {
     let b_rows = logits.len() / n;
     let mut vals = vec![f32::NEG_INFINITY; b_rows * nbpr * top_k];
@@ -1381,7 +1307,6 @@ fn v25_stage1_partials_merge_to_the_exact_row_topk() {
         (4096, 2, 20, 16),
     ] {
         let mut logits = deterministic_vec(n * b_rows, n as u64 + top_k as u64, 8.0);
-        // Exact ties across slices (lower id must win) and NaNs (must be skipped).
         for b in 0..b_rows {
             for &i in &[5usize, n / 2, n - 3, n / 3] {
                 logits[b * n + i] = 50.0;
@@ -1446,7 +1371,6 @@ struct DraftBatch<'a> {
     stride_k: usize,
 }
 
-/// CPU model of `lmhead_stoch_verify_multi_slot_v25_sm120` (block c = slot c).
 fn stoch_verify_multi_slot_model(
     parts: &PartialsView<'_>,
     sampling: &[SlotSampling],
@@ -1520,7 +1444,6 @@ fn v25_greedy_multi_slot_verify_matches_argmax_chain_per_slot() {
         .map(|r| argmax(&logits[r * n..(r + 1) * n]))
         .collect();
 
-    // slot 0: all drafts match (adv = K); slots 1/2/3 diverge at j = 2 / 0 / K - 2.
     let diverge = [usize::MAX, 2, 0, k - 2];
     let mut tokens = vec![-5i32; c_count * draft_stride_k];
     for c in 0..c_count {
@@ -1582,9 +1505,6 @@ fn v25_greedy_multi_slot_verify_matches_argmax_chain_per_slot() {
     }
 }
 
-/// Independent dense-logit implementation of lossless speculative sampling at temperature T:
-/// p = softmax(top-32(logits) / T); accept d with prob min(1, p(d) / q(d)); on reject sample
-/// (p - q)_+ / Z; after K - 1 accepts sample the bonus from p_K. Same Philox substreams.
 fn dense_rejection_sample(
     logit_rows: &[Vec<f32>],
     drafts: &[i32],
@@ -1655,8 +1575,6 @@ struct DraftDists {
     as_pairs: Vec<Vec<Vec<(i32, f32)>>>,
 }
 
-/// Draft distribution of 8 tokens per (slot, position) built from the target's own top
-/// candidates in a shuffled order, so acceptance and rejection both occur.
 fn make_draft_dists(
     top_ids: &[Vec<i32>],
     c_count: usize,
@@ -1714,7 +1632,6 @@ fn v25_stochastic_multi_slot_verify_t02_matches_exact_rejection_sampling() {
                 top_k_eff: 32,
             })
             .collect();
-        // Drafts sampled from q with a substream the verifier never uses (40).
         let mut tokens = vec![-1i32; c_count * stride_k];
         for (c, smp) in sampling.iter().enumerate() {
             for j in 0..kd {
@@ -1775,8 +1692,6 @@ fn v25_stochastic_multi_slot_verify_t02_matches_exact_rejection_sampling() {
 
 #[test]
 fn v25_stochastic_verify_is_lossless_first_token_distribution_equals_target() {
-    // One draft (K = 2): the first emitted token must be distributed exactly as the filtered
-    // target p_0 regardless of q (Leviathan et al. 2023), measured over 20,000 Philox steps.
     let (k, n, top_k, nbpr) = (2usize, 48usize, 32usize, 4usize);
     let mut logits = deterministic_vec(k * n, 4242, 0.35);
     for (i, v) in logits.iter_mut().take(n).enumerate() {

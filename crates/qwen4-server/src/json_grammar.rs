@@ -1,8 +1,3 @@
-//! Multi-stream hard-constrained JSON Schema grammar engine and fast vocabulary bitmask compiler.
-//!
-//! Pure-Rust incremental JSON Schema pushdown automaton and pre-indexed vocabulary bitmask builder
-//! designed for Perence's concurrent batched decode and speculative verification.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, PoisonError};
@@ -12,17 +7,15 @@ use serde_json::Value;
 const MAX_COMPILE_DEPTH: usize = 12;
 const MAX_COMPILE_NODES: usize = 2_048;
 const MAX_ACTIVE_BRANCHES: usize = 64;
+const MAX_STRUCTURAL_WS_BYTES: usize = 32;
 const MAX_TRAILING_WS_BYTES: usize = 2;
-/// Masks kept per vocabulary. A 248K-token mask is 31 KiB, so the cache holds at most ~16 MiB.
 const MAX_CACHED_MASKS: usize = 512;
 
-/// Number of 32-bit mask words required to cover `vocab_size` tokens.
 #[inline]
 pub fn vocab_mask_words(vocab_size: usize) -> usize {
     vocab_size.div_ceil(32)
 }
 
-/// Set bit `id` in a packed 32-bit vocabulary bitmask.
 #[inline]
 pub fn mask_set(mask: &mut [u32], id: usize) {
     let w = id >> 5;
@@ -31,26 +24,20 @@ pub fn mask_set(mask: &mut [u32], id: usize) {
     }
 }
 
-/// Query whether bit `id` is allowed in a packed 32-bit vocabulary bitmask.
 #[inline]
 pub fn mask_is_allowed(mask: &[u32], id: usize) -> bool {
     let w = id >> 5;
     w < mask.len() && ((mask[w] >> (id & 31)) & 1) != 0
 }
 
-/// Immutable compiled object schema shared via `Arc` so branch cloning stays O(1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectSpec {
     pub properties: BTreeMap<String, SchemaNode>,
-    /// Required keys first, then remaining declared keys.
     pub ordered_keys: Vec<String>,
     pub required: Vec<String>,
-    /// Schema for keys not listed in `properties`; `None` forbids them. JSON Schema leaves
-    /// objects open unless `additionalProperties` says otherwise.
     pub additional_properties: Option<SchemaNode>,
 }
 
-/// Immutable compiled array schema shared via `Arc`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArraySpec {
     pub items: SchemaNode,
@@ -58,7 +45,6 @@ pub struct ArraySpec {
     pub max_items: Option<usize>,
 }
 
-/// `minimum` / `maximum` limits of a number, each optionally exclusive.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NumBounds {
     pub min: Option<f64>,
@@ -68,8 +54,6 @@ pub struct NumBounds {
 }
 
 impl NumBounds {
-    /// Reads `minimum`, `maximum`, `exclusiveMinimum` and `exclusiveMaximum`, accepting both the
-    /// numeric exclusive form and the older boolean modifier.
     fn from_schema(node: &Value) -> Option<Self> {
         let num = |k: &str| node.get(k).and_then(Value::as_f64);
         let flag = |k: &str| node.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -96,13 +80,10 @@ impl NumBounds {
             && self.max.is_none_or(|m| if self.max_exclusive { x < m } else { x <= m })
     }
 
-    /// Whether the closed interval `[lo, hi]` shares a point with these bounds. Endpoints are
-    /// treated as reachable, so prefix checks err towards keeping a token.
     fn meets(&self, lo: f64, hi: f64) -> bool {
         lo <= hi && self.min.is_none_or(|m| hi >= m) && self.max.is_none_or(|m| lo <= m)
     }
 
-    /// The same limits applied to `-x`, so negative values can reuse the positive-side logic.
     fn negated(&self) -> Self {
         Self {
             min: self.max.map(|m| -m),
@@ -112,7 +93,6 @@ impl NumBounds {
         }
     }
 
-    /// The closed range of integers inside these bounds, as floats (`±inf` when unbounded).
     fn integer_range(&self) -> (f64, f64) {
         let lo = self.min.map_or(f64::NEG_INFINITY, |m| {
             if self.min_exclusive { m.floor() + 1.0 } else { m.ceil() }
@@ -124,9 +104,6 @@ impl NumBounds {
     }
 }
 
-/// Resolved, normalized JSON Schema node supporting `$ref`/`$defs`, union type arrays,
-/// `properties`, `required`, typed `additionalProperties`, `items`, `enum`, `const`, numeric
-/// `minimum`/`maximum`, `anyOf`, `oneOf` (exactly one branch), and `allOf`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaNode {
     Any,
@@ -136,20 +113,17 @@ pub enum SchemaNode {
     Number(Option<NumBounds>),
     String {
         enum_values: Option<Arc<Vec<String>>>,
+        min_length: usize,
     },
     Const(Arc<Value>),
     Enum(Arc<Vec<Value>>),
     Array(Arc<ArraySpec>),
     Object(Arc<ObjectSpec>),
-    /// `anyOf`: the value matches at least one branch.
     Union(Arc<Vec<SchemaNode>>),
-    /// `oneOf`: the value matches exactly one branch.
     OneOf(Arc<Vec<SchemaNode>>),
 }
 
 impl SchemaNode {
-    /// Deterministic structural hash of this compiled schema so independent HTTP requests carrying
-    /// the same JSON Schema share one [`SharedMaskCache`] instead of keying by `Arc::as_ptr`.
     pub fn content_hash(&self) -> u64 {
         fn hash_value(v: &Value, h: &mut DefaultHasher) {
             std::mem::discriminant(v).hash(h);
@@ -178,7 +152,8 @@ impl SchemaNode {
             match node {
                 SchemaNode::Any | SchemaNode::Null | SchemaNode::Boolean => {}
                 SchemaNode::Integer(b) | SchemaNode::Number(b) => bounds_bits(b).hash(h),
-                SchemaNode::String { enum_values } => {
+                SchemaNode::String { enum_values, min_length } => {
+                    min_length.hash(h);
                     if let Some(vals) = enum_values {
                         true.hash(h);
                         vals.as_slice().hash(h);
@@ -225,9 +200,6 @@ impl SchemaNode {
         h.finish()
     }
 
-    /// Compiles a raw JSON Schema [`Value`] into a normalized [`SchemaNode`], resolving
-    /// local `#/$defs/...` and `#/definitions/...` references safely under strict depth and
-    /// total-node budgets so pathological recursive schemas cannot exhaust CPU or RAM.
     pub fn from_json_schema(root: &Value) -> Self {
         let mut budget = MAX_COMPILE_NODES;
         Self::compile_node(root, root, 0, &mut budget)
@@ -263,10 +235,13 @@ impl SchemaNode {
             && !arr.is_empty()
         {
             if arr.iter().all(Value::is_string) {
+                let min_length = node.get("minLength").and_then(Value::as_u64).unwrap_or(0) as usize;
                 return Self::String {
+                    min_length,
                     enum_values: Some(Arc::new(
                         arr.iter()
                             .filter_map(Value::as_str)
+                            .filter(|v| v.chars().count() >= min_length)
                             .map(ToString::to_string)
                             .collect(),
                     )),
@@ -296,7 +271,6 @@ impl SchemaNode {
                             ordered.push(k.clone());
                         }
                     }
-                    // Any closed part closes the merge; otherwise the first typed rule applies.
                     addl = match (addl, &spec.additional_properties) {
                         (None, _) | (_, None) => None,
                         (Some(Self::Any), Some(typed)) => Some(typed.clone()),
@@ -370,7 +344,10 @@ impl SchemaNode {
             "boolean" => Self::Boolean,
             "integer" => Self::Integer(NumBounds::from_schema(node)),
             "number" => Self::Number(NumBounds::from_schema(node)),
-            "string" => Self::String { enum_values: None },
+            "string" => Self::String {
+                enum_values: None,
+                min_length: node.get("minLength").and_then(Value::as_u64).unwrap_or(0) as usize,
+            },
             "array" => {
                 let items = node
                     .get("items")
@@ -435,48 +412,26 @@ impl SchemaNode {
     }
 }
 
-/// Pre-indexed vocabulary metadata built once at engine startup for fast bitmask generation.
 #[derive(Debug, Clone)]
 pub struct GrammarVocab {
     pub vocab_size: usize,
     pub mask_words: usize,
-    /// Raw byte piece for every token ID (including multi-byte UTF-8 byte fragments so CJK/emoji
-    /// tokens are preserved in both unconstrained and constrained strings).
     pub raw_pieces: Vec<Vec<u8>>,
-    /// Decoded UTF-8 piece for each token ID (empty only for non-UTF-8 fragments or specials).
     pub pieces: Vec<String>,
-    /// Token IDs that represent EOS / turn end (`<|im_end|>`, `<|endoftext|>`).
     pub eos_ids: Vec<usize>,
-    /// Precomputed bitmask of tokens containing ONLY plain JSON string bytes (no `"`, `\`, or
-    /// ASCII control bytes `< 0x20`). Includes valid UTF-8 byte-fragment tokens (`>= 0x80`).
     pub plain_string_mask: Vec<u32>,
-    /// Tokens containing ONLY JSON whitespace (` `, `\t`, `\r`, `\n`) of length
-    /// `<= MAX_TRAILING_WS_BYTES`, offered after a completed root while the allowance lasts.
     pub whitespace_ids: Vec<usize>,
-    /// Precomputed bitmask of ALL vocabulary tokens `0..vocab_size` (used for unconstrained rows,
-    /// so batching never drops any token from another request!).
     pub all_tokens_mask: Arc<[u32]>,
-    /// Every token except EOS: a structured request still inside `<think>` may not end before
-    /// its answer.
     pub non_eos_mask: Arc<[u32]>,
-    /// Precomputed bitmask allowing only EOS tokens (used once the root JSON value is complete).
     pub eos_only_mask: Arc<[u32]>,
-    /// Precomputed candidate IDs starting with a valid JSON escape character (`"\/bfnrtu`).
     pub escape_candidates: Vec<usize>,
-    /// Precomputed candidate IDs starting with an ASCII hex digit (`0-9a-fA-F`).
     pub hex_candidates: Vec<usize>,
-    /// Compact subset of token IDs whose first non-whitespace byte is JSON punctuation, quote,
-    /// digit, sign, or literal prefix (`t/f/n`) — excludes ordinary space-prefixed English words!
     pub structural_candidates: Vec<usize>,
-    /// Token IDs valid inside a JSON string that include quotes or escape backslashes.
     pub string_boundary_candidates: Vec<usize>,
-    /// Fast first-byte bucket index (`first_byte -> token IDs`) for O(matching) restricted-string
-    /// / enum / key masking without scanning all 248K vocabulary tokens.
     by_first_byte: Vec<Vec<usize>>,
 }
 
 impl GrammarVocab {
-    /// Builds fast vocabulary indices directly from a loaded [`crate::qwen4_tokenizer::Qwen4Tokenizer`].
     pub fn from_tokenizer(tok: &crate::qwen4_tokenizer::Qwen4Tokenizer) -> Self {
         let vocab_size = tok.vocab_size();
         let mut raw_pieces = Vec::with_capacity(vocab_size);
@@ -502,13 +457,11 @@ impl GrammarVocab {
         Self::build_raw(raw_pieces, eos_ids)
     }
 
-    /// Convenience builder from UTF-8 `String` pieces (used in unit tests).
     pub fn build(pieces: Vec<String>, eos_ids: Vec<usize>) -> Self {
         let raw_pieces = pieces.into_iter().map(String::into_bytes).collect();
         Self::build_raw(raw_pieces, eos_ids)
     }
 
-    /// Builds fast vocabulary indices from raw token byte slices and EOS token IDs.
     pub fn build_raw(raw_pieces: Vec<Vec<u8>>, eos_ids: Vec<usize>) -> Self {
         let vocab_size = raw_pieces.len();
         let mask_words = vocab_mask_words(vocab_size);
@@ -524,7 +477,6 @@ impl GrammarVocab {
         let mut by_first_byte = vec![Vec::new(); 256];
         let eos_set: HashSet<usize> = eos_ids.iter().copied().collect();
 
-        // Every valid token ID in `0..vocab_size` is allowed for unconstrained / thinking rows!
         for id in 0..vocab_size {
             mask_set(&mut all_tokens_mask, id);
         }
@@ -569,9 +521,6 @@ impl GrammarVocab {
             }
 
             if !all_ws {
-                // Skip leading JSON whitespace to inspect the first meaningful byte: this excludes
-                // ~150K space-prefixed English prose words while keeping `" {"`, `" \""`, `" true"`,
-                // `" null"`, `" 123"`, numbers, punctuation, and mid-literal continuations.
                 let trimmed = bytes
                     .iter()
                     .copied()
@@ -582,8 +531,6 @@ impl GrammarVocab {
                         | b'0'..=b'9',
                     ) => true,
                     Some(b't' | b'r' | b'u' | b'e' | b'E' | b'f' | b'a' | b'l' | b's' | b'n') => {
-                        // Only keep tokens whose trimmed prefix could be part of `true`, `false`,
-                        // `null`, or scientific notation (`e+`/`e-`/`e0..9`) — skip long English words!
                         let rest = &bytes[bytes
                             .iter()
                             .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -621,7 +568,6 @@ impl GrammarVocab {
         }
     }
 
-    /// Returns raw byte slice for `token_id`, empty if out of range.
     #[inline]
     pub fn raw_piece(&self, token_id: i32) -> &[u8] {
         self.raw_pieces
@@ -631,8 +577,6 @@ impl GrammarVocab {
     }
 }
 
-/// Returns `true` if `s` starts with a fragment of `true`, `false`, `null`, or exponent syntax
-/// (`e`/`E` followed by sign/digit), optionally followed by JSON delimiter bytes.
 fn is_json_literal_or_exp_fragment(s: &[u8]) -> bool {
     if s.is_empty() {
         return false;
@@ -698,11 +642,9 @@ enum Frame {
         is_key: bool,
         escaped: bool,
         unicode_left: u8,
-        /// Code unit accumulated from the hex digits of the current `\uXXXX` escape.
         unicode_acc: u16,
-        /// A `\uD800`..`\uDBFF` high surrogate still waiting for its low half.
         high_surrogate: Option<u16>,
-        /// Decoded UTF-8 bytes of a key or restricted string (escapes already resolved).
+        min_remaining: usize,
         buf: Vec<u8>,
         allowed: Option<Arc<Vec<String>>>,
     },
@@ -710,15 +652,12 @@ enum Frame {
         integer_only: bool,
         phase: NumPhase,
         bounds: Option<NumBounds>,
-        /// The number's bytes so far, kept only when `bounds` must be checked.
         text: Vec<u8>,
     },
     Literal {
         expected: Arc<[u8]>,
         pos: usize,
     },
-    /// Records which `oneOf` branch the frames above it belong to. It reaches the top once that
-    /// value is complete; the next byte (or end of input) pops it and checks exclusivity.
     OneOf {
         alt: usize,
     },
@@ -760,19 +699,16 @@ impl NumPhase {
     }
 }
 
-/// What happened to one output stack while stepping a byte, for cross-branch checks.
-enum StepEvent {
-    /// A `oneOf` value under `key` completed through branch `alt`.
-    OneOf { out: usize, key: Vec<Frame>, alt: usize },
-    /// The byte was whitespace after the completed root value.
-    Trailing { out: usize },
+struct OneOfCompletion {
+    out: usize,
+    key: Vec<Frame>,
+    alt: usize,
 }
 
 fn is_json_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// Whether some completion of the number prefix `text` (in `phase`) satisfies `bounds`.
 fn number_prefix_viable(text: &[u8], integer_only: bool, phase: NumPhase, bounds: &NumBounds) -> bool {
     let neg = text.first() == Some(&b'-');
     let body = if neg { &text[1..] } else { text };
@@ -804,8 +740,6 @@ fn number_prefix_viable(text: &[u8], integer_only: bool, phase: NumPhase, bounds
     if mantissa == 0.0 {
         return bounds.contains(0.0);
     }
-    // Exponents `e` with `mantissa * 10^e` inside `side`, widened slightly so rounding never
-    // strands a prefix; the completed number is checked exactly.
     let log_m = mantissa.log10();
     let e_lo = match side.min {
         Some(m) if m > 0.0 => (m.log10() - log_m - 1e-9).ceil(),
@@ -820,7 +754,6 @@ fn number_prefix_viable(text: &[u8], integer_only: bool, phase: NumPhase, bounds
     let exp_neg = exp.first() == Some(&b'-');
     let exp_digits = exp.strip_prefix(b"-").or_else(|| exp.strip_prefix(b"+")).unwrap_or(exp);
     match exp_digits.iter().position(|&d| d != b'0') {
-        // Only zeros (or no digits) so far: any exponent on the chosen side is reachable.
         None if exp.is_empty() => e_lo <= e_hi,
         None if exp_neg => e_lo <= e_hi.min(0.0),
         None => e_lo.max(0.0) <= e_hi,
@@ -835,8 +768,6 @@ fn digits_value(digits: &[u8]) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Whether an integer whose decimal digits start with `v` (`v >= 1`, negated when `neg`) can
-/// fall in the closed range `[lo, hi]`: `v` itself, or `[v*10^k, (v+1)*10^k - 1]` for `k >= 1`.
 fn int_prefix_meets(v: f64, neg: bool, lo: f64, hi: f64) -> bool {
     let mut scale = 1.0f64;
     for k in 0..=400 {
@@ -853,8 +784,6 @@ fn int_prefix_meets(v: f64, neg: bool, lo: f64, hi: f64) -> bool {
     false
 }
 
-/// Whether a positive number whose significant digits start with `significant` can satisfy
-/// `side`: those numbers form the bands `[0.S, 0.S + 10^-len) * 10^e` for every exponent `e`.
 fn band_meets(significant: &[u8], side: &NumBounds) -> bool {
     let Some(max) = side.max else {
         return true;
@@ -877,22 +806,12 @@ fn band_meets(significant: &[u8], side: &NumBounds) -> bool {
     })
 }
 
-/// Per-slot incremental JSON Schema parser and constraint state.
-///
-/// Supports reasoning blocks (`<think>...</think>`): while `in_thinking` is true, every token
-/// except end-of-response is permitted until `think_close_id` is observed, so a structured
-/// request cannot finish before its answer; from the very next token onward, the automaton
-/// strictly enforces the compiled JSON Schema until completion, then permits at most 2 trailing
-/// whitespace bytes and EOS.
 #[derive(Debug, Clone)]
 pub struct JsonGrammarState {
     in_thinking: bool,
     think_close_id: Option<i32>,
     trailing_ws_bytes: usize,
-    /// Active parser branches (normally 1; >1 only when exploring a `Union` / `anyOf` prefix).
     branches: Vec<Vec<Frame>>,
-    /// Request-scoped mask cache shared across clones/rollbacks of this request and dropped when
-    /// the request exits, so generated text and schema literals never persist across requests.
     mask_cache: Arc<MaskCache>,
 }
 
@@ -905,18 +824,13 @@ impl PartialEq for JsonGrammarState {
     }
 }
 
-/// Shared, thread-safe grammar bitmask cache that may be reused across requests sharing the same
-/// schema within an isolated non-ZDR scope (or kept private to a single ZDR request).
 pub type SharedMaskCache = Arc<MaskCache>;
 
 impl JsonGrammarState {
-    /// Creates a fresh per-slot grammar state for `schema` with a private request-scoped mask cache.
     pub fn new(schema: SchemaNode, start_in_thinking: bool, think_close_id: Option<i32>) -> Self {
         Self::new_with_shared_cache(schema, start_in_thinking, think_close_id, Arc::default())
     }
 
-    /// Creates a grammar state backed by `mask_cache` so identical schemas within one non-ZDR
-    /// tenant scope share precomputed 31 KiB token masks instead of rebuilding them per request.
     pub fn new_with_shared_cache(
         schema: SchemaNode,
         start_in_thinking: bool,
@@ -932,7 +846,6 @@ impl JsonGrammarState {
         }
     }
 
-    /// Number of grammar-state masks currently cached for this request.
     #[cfg(test)]
     fn cached_mask_count(&self) -> usize {
         self.mask_cache.read().len
@@ -946,7 +859,6 @@ impl JsonGrammarState {
         self.think_close_id
     }
 
-    /// Returns `true` when at least one branch has cleanly completed the root JSON value.
     pub fn is_complete(&self) -> bool {
         if self.in_thinking {
             return false;
@@ -962,9 +874,7 @@ impl JsonGrammarState {
         finished.iter().zip(&alive).any(|(&f, &a)| f && a)
     }
 
-    /// Ends `stack` at end of input: a trailing number completes, then every `oneOf` marker
-    /// pops (recorded in `events`), and the root must be done.
-    fn finish_stack(mut stack: Vec<Frame>, out: usize, events: &mut Vec<StepEvent>) -> bool {
+    fn finish_stack(mut stack: Vec<Frame>, out: usize, events: &mut Vec<OneOfCompletion>) -> bool {
         if let Some(Frame::Number { phase, bounds, text, .. }) = stack.last() {
             if !phase.is_terminal() || !Self::number_in_bounds(text, bounds.as_ref()) {
                 return false;
@@ -973,7 +883,7 @@ impl JsonGrammarState {
         }
         while let Some(&Frame::OneOf { alt }) = stack.last() {
             stack.pop();
-            events.push(StepEvent::OneOf {
+            events.push(OneOfCompletion {
                 out,
                 key: stack.clone(),
                 alt,
@@ -991,17 +901,11 @@ impl JsonGrammarState {
         })
     }
 
-    /// Marks dead every output whose `oneOf` value matched more than one branch. Inner (longer
-    /// key) instances are resolved first so an ambiguous inner `oneOf` cannot also void an
-    /// outer one whose other branch still matches exactly once.
-    fn exclusive_oneof(outputs: usize, events: &[StepEvent]) -> Vec<bool> {
+    fn exclusive_oneof(outputs: usize, events: &[OneOfCompletion]) -> Vec<bool> {
         let mut alive = vec![true; outputs];
         let mut oneofs: Vec<(usize, &[Frame], usize)> = events
             .iter()
-            .filter_map(|e| match e {
-                StepEvent::OneOf { out, key, alt } => Some((*out, key.as_slice(), *alt)),
-                StepEvent::Trailing { .. } => None,
-            })
+            .map(|e| (e.out, e.key.as_slice(), e.alt))
             .collect();
         oneofs.sort_by_key(|o| std::cmp::Reverse(o.1.len()));
         let mut handled = vec![false; oneofs.len()];
@@ -1028,29 +932,24 @@ impl JsonGrammarState {
         alive
     }
 
-    /// Steps every `(stack, trailing whitespace)` branch by byte `b`, dropping outputs that
-    /// break `oneOf` exclusivity or exceed the trailing-whitespace allowance.
     fn step_all(branches: &[(Vec<Frame>, usize)], b: u8) -> Vec<(Vec<Frame>, usize)> {
         let mut out = Vec::new();
         let mut events = Vec::new();
         let mut base_ws = Vec::new();
         for (stack, ws) in branches {
-            let start = out.len();
             Self::step_byte(stack.clone(), b, &mut out, &mut events);
-            let base = if stack.is_empty() { *ws } else { 0 };
-            base_ws.resize(base_ws.len() + (out.len() - start), base);
+            base_ws.resize(out.len(), *ws);
         }
         let alive = Self::exclusive_oneof(out.len(), &events);
-        let mut trailing = vec![0usize; out.len()];
-        for e in &events {
-            if let StepEvent::Trailing { out } = e {
-                trailing[*out] = 1;
-            }
-        }
         let mut next: Vec<(Vec<Frame>, usize)> = Vec::with_capacity(out.len());
         for (i, stack) in out.into_iter().enumerate() {
-            let ws = if stack.is_empty() { base_ws[i] + trailing[i] } else { 0 };
-            if !alive[i] || ws > MAX_TRAILING_WS_BYTES {
+            let ws = if is_json_ws(b) && !matches!(stack.last(), Some(Frame::String { .. })) {
+                base_ws[i] + 1
+            } else {
+                0
+            };
+            let limit = if stack.is_empty() { MAX_TRAILING_WS_BYTES } else { MAX_STRUCTURAL_WS_BYTES };
+            if !alive[i] || ws > limit {
                 continue;
             }
             match next.iter_mut().find(|(s, _)| *s == stack) {
@@ -1062,12 +961,11 @@ impl JsonGrammarState {
         next
     }
 
-    /// Steps all branches through `bytes`; `None` when no branch accepts them.
     fn step_bytes(&self, bytes: &[u8]) -> Option<Vec<(Vec<Frame>, usize)>> {
         let mut cur: Vec<(Vec<Frame>, usize)> = self
             .branches
             .iter()
-            .map(|st| (st.clone(), if st.is_empty() { self.trailing_ws_bytes } else { 0 }))
+            .map(|st| (st.clone(), self.trailing_ws_bytes))
             .collect();
         for &b in bytes {
             cur = Self::step_all(&cur, b);
@@ -1078,14 +976,10 @@ impl JsonGrammarState {
         Some(cur)
     }
 
-    /// Advances the grammar state by one emitted token `(token_id, piece_text)`.
-    /// Returns `false` if the token is illegal under the schema (leaving state unchanged).
     pub fn advance_token(&mut self, token_id: i32, piece: &str, is_eos: bool) -> bool {
         self.advance_bytes(token_id, piece.as_bytes(), is_eos)
     }
 
-    /// Advances the grammar state by one emitted token's raw bytes (supports multi-byte UTF-8
-    /// byte-fragment tokens seamlessly).
     pub fn advance_bytes(&mut self, token_id: i32, bytes: &[u8], is_eos: bool) -> bool {
         if self.in_thinking {
             if is_eos {
@@ -1107,7 +1001,6 @@ impl JsonGrammarState {
         };
         self.trailing_ws_bytes = next
             .iter()
-            .filter(|(st, _)| st.is_empty())
             .map(|&(_, ws)| ws)
             .min()
             .unwrap_or(0);
@@ -1115,12 +1008,10 @@ impl JsonGrammarState {
         true
     }
 
-    /// Tests whether a token's UTF-8 string piece is legal from the current state without mutating.
     pub fn allows_token(&self, token_id: i32, piece: &str, is_eos: bool) -> bool {
         self.allows_bytes(token_id, piece.as_bytes(), is_eos)
     }
 
-    /// Tests whether a token's raw bytes are legal from the current state without mutating.
     pub fn allows_bytes(&self, _token_id: i32, bytes: &[u8], is_eos: bool) -> bool {
         #[cfg(test)]
         CANDIDATE_CHECKS.with(|n| n.set(n.get() + 1));
@@ -1133,9 +1024,6 @@ impl JsonGrammarState {
         if bytes.is_empty() {
             return false;
         }
-        // Zero-allocation fast path for the common single-branch JSON states (free string,
-        // enum/key string, literal) so `build_token_mask` avoids cloning `Vec<Vec<Frame>>` per
-        // byte across thousands of candidate tokens.
         if self.branches.len() == 1 {
             match self.branches[0].last() {
                 Some(Frame::String {
@@ -1178,16 +1066,12 @@ impl JsonGrammarState {
         self.step_bytes(bytes).is_some()
     }
 
-    /// Non-blocking cache probe: returns a cached mask if present without computing or waking workers.
     fn try_cached_mask(&self) -> Option<Arc<[u32]>> {
         let hash = state_hash(self.trailing_ws_bytes, &self.branches);
         let guard = self.mask_cache.read();
         guard.touch_shared(hash, self.trailing_ws_bytes, &self.branches, &self.mask_cache.clock)
     }
 
-    /// Packed 32-bit allowed-token bitmask over `vocab`. A state seen before within this request
-    /// (a rolled-back draft, a repeated array element, or the next step of an unchanged prefix) is
-    /// served from the request's own cache without re-checking any candidate token.
     pub fn build_token_mask(&self, vocab: &GrammarVocab) -> Arc<[u32]> {
         if self.in_thinking {
             return Arc::clone(&vocab.non_eos_mask);
@@ -1196,13 +1080,10 @@ impl JsonGrammarState {
             .get_or_compute(self.trailing_ws_bytes, &self.branches, || self.compute_token_mask(vocab))
     }
 
-    /// Computes the mask by checking candidate tokens against this state, without the cache.
     fn compute_token_mask(&self, vocab: &GrammarVocab) -> Vec<u32> {
         if self.in_thinking {
             return vocab.non_eos_mask.to_vec();
         }
-        // Complete with no further non-whitespace continuation possible: EOS, or whitespace that
-        // still fits the trailing allowance.
         if self.branches.len() == 1 && self.branches[0].is_empty() {
             let mut mask = vocab.eos_only_mask.to_vec();
             let remaining = MAX_TRAILING_WS_BYTES.saturating_sub(self.trailing_ws_bytes);
@@ -1213,8 +1094,6 @@ impl JsonGrammarState {
             }
             return mask;
         }
-        // Fast path: ALL branches are inside a free-form (non-enum, non-key) JSON string, not
-        // mid-escape (handles both single-branch strings and multi-branch `anyOf` object strings!).
         let all_free_string = !self.branches.is_empty()
             && self.branches.iter().all(|st| {
                 matches!(
@@ -1237,9 +1116,6 @@ impl JsonGrammarState {
             }
             return mask;
         }
-        // General position: every live branch contributes the candidates its next byte could
-        // start, and each candidate is then checked against the whole state, so a token legal
-        // in any branch stays legal.
         let mut mask = if self.is_complete() {
             vocab.eos_only_mask.to_vec()
         } else {
@@ -1266,9 +1142,6 @@ impl JsonGrammarState {
                         match cand.as_bytes().strip_prefix(buf.as_slice()) {
                             Some([]) => first_bytes[b'"' as usize] = true,
                             Some([next, ..]) => {
-                                // Any remaining character in an allowed string may be encoded
-                                // via a JSON escape (`\uXXXX`, `\/`, `\"`, `\\`, `\n`, ...)
-                                // whenever `buf` is at a UTF-8 character boundary.
                                 if on_char_boundary {
                                     first_bytes[b'\\' as usize] = true;
                                 }
@@ -1315,7 +1188,6 @@ impl JsonGrammarState {
                 check(id, &mut mask);
             }
         }
-        // Safety net: a position none of the candidate lists covers scans the whole vocabulary.
         if mask.iter().all(|&w| w == 0) {
             for (id, raw) in vocab.raw_pieces.iter().enumerate() {
                 if !raw.is_empty() && self.allows_bytes(id as i32, raw, false) {
@@ -1329,8 +1201,6 @@ impl JsonGrammarState {
         mask
     }
 
-    /// Returns a deterministic multi-byte forced span when the next structural characters are
-    /// uniquely determined by the schema (e.g. `{"key":`, `,"next_key":`, or `}`).
     pub fn deterministic_forced_text(&self) -> Option<String> {
         if self.in_thinking || self.branches.len() != 1 {
             return None;
@@ -1357,7 +1227,6 @@ impl JsonGrammarState {
 
     fn unique_forced_byte(&self) -> Option<u8> {
         let stack = self.branches.first()?;
-        // A completed `oneOf` value hands the next byte to the frame beneath its marker.
         let top = stack.iter().rev().find(|f| !matches!(f, Frame::OneOf { .. }))?;
         match top {
             Frame::Value(SchemaNode::Object(_)) => Some(b'{'),
@@ -1429,22 +1298,20 @@ impl JsonGrammarState {
         }
     }
 
-    fn step_byte(mut stack: Vec<Frame>, b: u8, out: &mut Vec<Vec<Frame>>, ev: &mut Vec<StepEvent>) {
+    fn step_byte(mut stack: Vec<Frame>, b: u8, out: &mut Vec<Vec<Frame>>, ev: &mut Vec<OneOfCompletion>) {
         let Some(top) = stack.pop() else {
             if is_json_ws(b) {
                 out.push(stack);
-                ev.push(StepEvent::Trailing { out: out.len() - 1 });
             }
             return;
         };
         match top {
             Frame::OneOf { alt } => {
-                // The value above this marker is complete; `b` belongs to the enclosing frame.
                 let start = out.len();
                 let key = stack.clone();
                 Self::step_byte(stack, b, out, ev);
                 for i in start..out.len() {
-                    ev.push(StepEvent::OneOf {
+                    ev.push(OneOfCompletion {
                         out: i,
                         key: key.clone(),
                         alt,
@@ -1479,7 +1346,7 @@ impl JsonGrammarState {
                                     seen,
                                     phase: ObjPhase::ExpectColon,
                                 });
-                                stack.push(Self::open_string(true, allowed));
+                                stack.push(Self::open_string(true, allowed, 0));
                                 out.push(stack);
                             }
                         }
@@ -1581,12 +1448,11 @@ impl JsonGrammarState {
                 unicode_left,
                 unicode_acc,
                 high_surrogate,
+                min_remaining,
                 mut buf,
                 allowed,
             } => {
                 let tracked = is_key || allowed.is_some();
-                // Appends a decoded character to a tracked buffer; `false` when no allowed
-                // value starts with the result.
                 let push_char = |buf: &mut Vec<u8>, c: char| {
                     if tracked {
                         let mut utf8 = [0u8; 4];
@@ -1601,8 +1467,10 @@ impl JsonGrammarState {
                                 unicode_left: u8,
                                 unicode_acc: u16,
                                 high_surrogate: Option<u16>| {
+                    let decoded = !escaped && unicode_left == 0 && high_surrogate.is_none() && b & 0xc0 != 0x80;
                     let mut stack = stack.clone();
                     stack.push(Frame::String {
+                        min_remaining: min_remaining.saturating_sub(usize::from(decoded)),
                         is_key,
                         escaped,
                         unicode_left,
@@ -1618,11 +1486,38 @@ impl JsonGrammarState {
                         return;
                     };
                     let unit = (unicode_acc << 4) | digit as u16;
+                    let shift = (unicode_left - 1) * 4;
+                    if let Some(values) = &allowed {
+                        let Ok(prefix) = std::str::from_utf8(&buf) else { return };
+                        let matches = values.iter().any(|value| {
+                            let Some(rest) = value.strip_prefix(prefix) else { return false };
+                            let mut units = rest.encode_utf16();
+                            if let Some(high) = high_surrogate
+                                && units.next() != Some(high)
+                            {
+                                return false;
+                            }
+                            units.next().is_some_and(|want| want >> shift == unit)
+                        });
+                        if !matches {
+                            return;
+                        }
+                    } else {
+                        let first = unit << shift;
+                        let last = first | ((1u16 << shift) - 1);
+                        let possible = if high_surrogate.is_some() {
+                            last >= 0xdc00 && first <= 0xdfff
+                        } else {
+                            first < 0xdc00 || last > 0xdfff
+                        };
+                        if !possible {
+                            return;
+                        }
+                    }
                     if unicode_left > 1 {
                         next(buf, false, unicode_left - 1, unit, high_surrogate);
                         return;
                     }
-                    // A full `\uXXXX` code unit: surrogates must arrive as a high/low pair.
                     let decoded = match (high_surrogate, unit) {
                         (Some(high), 0xDC00..=0xDFFF) => char::from_u32(
                             0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00),
@@ -1661,13 +1556,15 @@ impl JsonGrammarState {
                     return;
                 }
                 if high_surrogate.is_some() {
-                    // Only the `\u` of the matching low surrogate may follow a high surrogate.
                     if b == b'\\' {
                         next(buf, true, 0, 0, high_surrogate);
                     }
                     return;
                 }
                 if b == b'"' {
+                    if min_remaining > 0 {
+                        return;
+                    }
                     if let Some(ref allow) = allowed
                         && !allow.iter().any(|cand| cand.as_bytes() == buf.as_slice())
                     {
@@ -1767,8 +1664,9 @@ impl JsonGrammarState {
         }
     }
 
-    fn open_string(is_key: bool, allowed: Option<Arc<Vec<String>>>) -> Frame {
+    fn open_string(is_key: bool, allowed: Option<Arc<Vec<String>>>, min_remaining: usize) -> Frame {
         Frame::String {
+            min_remaining,
             is_key,
             escaped: false,
             unicode_left: 0,
@@ -1834,6 +1732,7 @@ impl JsonGrammarState {
                     stack,
                     SchemaNode::String {
                         enum_values: Some(Arc::new(vec![s.clone()])),
+                        min_length: 0,
                     },
                     b,
                     out,
@@ -1853,7 +1752,7 @@ impl JsonGrammarState {
                     SchemaNode::Null,
                     SchemaNode::Boolean,
                     SchemaNode::Number(None),
-                    SchemaNode::String { enum_values: None },
+                    SchemaNode::String { enum_values: None, min_length: 0 },
                     SchemaNode::Array(Arc::new(ArraySpec {
                         items: SchemaNode::Any,
                         min_items: 0,
@@ -1901,9 +1800,9 @@ impl JsonGrammarState {
                 });
                 out.push(stack);
             }
-            SchemaNode::String { enum_values } => {
+            SchemaNode::String { enum_values, min_length } => {
                 if b == b'"' {
-                    stack.push(Self::open_string(false, enum_values));
+                    stack.push(Self::open_string(false, enum_values, min_length));
                     out.push(stack);
                 }
             }
@@ -1931,14 +1830,6 @@ impl JsonGrammarState {
     }
 }
 
-/// Bounded cache of compiled [`SchemaNode`] trees keyed by exact serialized schema JSON bytes
-/// (zero hash-collision risk).
-/// Allowed-token masks already built over one vocabulary. Each entry stores the complete grammar
-/// state that produced it (every branch's full frame stack plus the trailing-whitespace count),
-/// and a lookup compares that state exactly, so two states sharing a 64-bit hash can never share
-/// a mask. Bounded to [`MAX_CACHED_MASKS`] entries; the least recently used entry is evicted.
-/// Uses an `RwLock` + atomic LRU clock so concurrent worker threads on identical schemas never
-/// serialize on cache hits.
 #[derive(Default)]
 pub struct MaskCache {
     entries: std::sync::RwLock<MaskCacheEntries>,
@@ -1958,7 +1849,6 @@ struct CachedMask {
     last_used: std::sync::atomic::AtomicU64,
 }
 
-/// A clone is a different vocabulary instance, so it starts with an empty cache.
 impl Clone for MaskCache {
     fn clone(&self) -> Self {
         Self::default()
@@ -1984,7 +1874,6 @@ impl MaskCache {
         self.clock.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
 
-    /// Returns the cached mask for this exact state, or computes it outside the lock and keeps it.
     fn get_or_compute(
         &self,
         trailing_ws_bytes: usize,
@@ -2000,7 +1889,6 @@ impl MaskCache {
         }
         let mask: Arc<[u32]> = compute().into();
         let mut entries = self.write();
-        // Another thread may have built the same state meanwhile; keep the first copy.
         if let Some(existing) = entries.touch_shared(hash, trailing_ws_bytes, branches, &self.clock) {
             return existing;
         }
@@ -2060,8 +1948,6 @@ impl MaskCacheEntries {
     }
 }
 
-/// Hash of a grammar state, consistent with [`same_state`]: equal states hash equally.
-/// Schema subtrees contribute only their shape, since [`same_state`] settles equality.
 fn state_hash(trailing_ws_bytes: usize, branches: &[Vec<Frame>]) -> u64 {
     let mut h = DefaultHasher::new();
     trailing_ws_bytes.hash(&mut h);
@@ -2093,10 +1979,11 @@ fn hash_frame(frame: &Frame, h: &mut DefaultHasher) {
             unicode_left,
             unicode_acc,
             high_surrogate,
+            min_remaining,
             buf,
             allowed,
         } => {
-            (is_key, escaped, unicode_left, unicode_acc, high_surrogate, buf).hash(h);
+            (is_key, escaped, unicode_left, unicode_acc, high_surrogate, min_remaining, buf).hash(h);
             allowed.as_ref().map(|a| a.len()).hash(h);
         }
         Frame::Number {
@@ -2117,7 +2004,7 @@ fn hash_node(node: &SchemaNode, h: &mut DefaultHasher) {
     match node {
         SchemaNode::Any | SchemaNode::Null | SchemaNode::Boolean | SchemaNode::Const(_) => {}
         SchemaNode::Integer(bounds) | SchemaNode::Number(bounds) => bounds_bits(bounds).hash(h),
-        SchemaNode::String { enum_values } => enum_values.as_ref().map(|v| v.len()).hash(h),
+        SchemaNode::String { enum_values, min_length } => (enum_values.as_ref().map(|v| v.len()), min_length).hash(h),
         SchemaNode::Enum(values) => values.len().hash(h),
         SchemaNode::Array(spec) => (spec.min_items, spec.max_items).hash(h),
         SchemaNode::Object(spec) => spec.properties.len().hash(h),
@@ -2125,13 +2012,10 @@ fn hash_node(node: &SchemaNode, h: &mut DefaultHasher) {
     }
 }
 
-/// Bounds compared by their exact bits, so `0.0` and `-0.0` never share an entry.
 fn bounds_bits(bounds: &Option<NumBounds>) -> Option<(Option<u64>, bool, Option<u64>, bool)> {
     bounds.map(|b| (b.min.map(f64::to_bits), b.min_exclusive, b.max.map(f64::to_bits), b.max_exclusive))
 }
 
-/// Whether two `(trailing whitespace, branches)` pairs are the same grammar state. Shared schema
-/// `Arc`s match by pointer first; otherwise their contents are compared in full.
 fn same_state((ws_a, a): (usize, &[Vec<Frame>]), (ws_b, b): (usize, &[Vec<Frame>])) -> bool {
     ws_a == ws_b
         && a.len() == b.len()
@@ -2166,6 +2050,7 @@ fn same_frame(a: &Frame, b: &Frame) -> bool {
                 unicode_left,
                 unicode_acc,
                 high_surrogate,
+                min_remaining,
                 buf,
                 allowed,
             },
@@ -2175,12 +2060,13 @@ fn same_frame(a: &Frame, b: &Frame) -> bool {
                 unicode_left: unicode_left2,
                 unicode_acc: unicode_acc2,
                 high_surrogate: high_surrogate2,
+                min_remaining: min_remaining2,
                 buf: buf2,
                 allowed: allowed2,
             },
         ) => {
-            (is_key, escaped, unicode_left, unicode_acc, high_surrogate, buf)
-                == (is_key2, escaped2, unicode_left2, unicode_acc2, high_surrogate2, buf2)
+            (is_key, escaped, unicode_left, unicode_acc, high_surrogate, min_remaining, buf)
+                == (is_key2, escaped2, unicode_left2, unicode_acc2, high_surrogate2, min_remaining2, buf2)
                 && same_strings(allowed, allowed2)
         }
         (
@@ -2218,7 +2104,10 @@ fn same_node(a: &SchemaNode, b: &SchemaNode) -> bool {
         (SchemaNode::Integer(x), SchemaNode::Integer(y)) | (SchemaNode::Number(x), SchemaNode::Number(y)) => {
             bounds_bits(x) == bounds_bits(y)
         }
-        (SchemaNode::String { enum_values: x }, SchemaNode::String { enum_values: y }) => same_strings(x, y),
+        (
+            SchemaNode::String { enum_values: x, min_length: a },
+            SchemaNode::String { enum_values: y, min_length: b },
+        ) => a == b && same_strings(x, y),
         (SchemaNode::Const(x), SchemaNode::Const(y)) => Arc::ptr_eq(x, y) || same_value(x, y),
         (SchemaNode::Enum(x), SchemaNode::Enum(y)) => {
             Arc::ptr_eq(x, y) || (x.len() == y.len() && x.iter().zip(y.iter()).all(|(v, w)| same_value(v, w)))
@@ -2260,9 +2149,6 @@ fn same_strings(a: &Option<Arc<Vec<String>>>, b: &Option<Arc<Vec<String>>>) -> b
     }
 }
 
-/// Constants match when they serialize identically, because the grammar matches a constant by
-/// exactly that text. Numbers compare by their printed form, keeping `1` and `1.0` (and `0.0` and
-/// `-0.0`) apart where `Value`'s own equality would not.
 fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x.to_string() == y.to_string(),
@@ -2276,8 +2162,6 @@ fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Returns the longest prefix length of `drafts` accepted sequentially by `grammar`, so single-
-/// stream optimistic speculation never spends verify rows on schema-illegal draft suffixes.
 pub fn prune_drafts_against_grammar(
     grammar: &JsonGrammarState,
     vocab: &GrammarVocab,
@@ -2301,8 +2185,6 @@ pub fn prune_drafts_against_grammar(
     valid
 }
 
-/// Builds the `[slot_grammars.len() * k]` verify grammar bitmasks in parallel across idle CPU
-/// cores. Designed to run concurrently on a background thread while the GPU executes Layers 0..39.
 pub fn build_verify_grammar_masks_parallel(
     vocab: &Arc<GrammarVocab>,
     slot_grammars: &[Option<JsonGrammarState>],
@@ -2325,6 +2207,9 @@ pub fn build_verify_grammar_masks_parallel(
             row_masks[ci * k] = Arc::clone(&vocab.non_eos_mask);
         } else {
             work.push((ci * k, g_state.clone()));
+        }
+        if d_stride == 0 {
+            continue;
         }
         let mut sim = g_state.clone();
         let mut alive = true;
@@ -2352,8 +2237,6 @@ pub fn build_verify_grammar_masks_parallel(
     if work.is_empty() {
         return row_masks;
     }
-    // Wave 4.9D: Resolve cache hits inline (zero threadpool wakeup!) and deduplicate cold states
-    // across concurrent slots sharing a schema so 8 slots compute each distinct mask ONCE, not 8x!
     let mut unique_work: Vec<(usize, JsonGrammarState)> = Vec::new();
     let mut unique_hashes: Vec<u64> = Vec::new();
     let mut fanout: Vec<Vec<usize>> = Vec::new();
@@ -2382,12 +2265,7 @@ pub fn build_verify_grammar_masks_parallel(
     if unique_work.is_empty() {
         return row_masks;
     }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(16)
-        .min(unique_work.len());
-    if workers <= 1 {
+    if unique_work.len() == 1 || global_grammar_mask_pool().worker_txs.len() == 1 {
         for (ui, st) in unique_work {
             let mask = st.build_token_mask(vocab);
             for &row_idx in &fanout[ui] {
@@ -2405,8 +2283,6 @@ pub fn build_verify_grammar_masks_parallel(
     row_masks
 }
 
-/// Asynchronous handle for a verify grammar bitmask batch submitted to the persistent worker pool
-/// (zero per-step `pthread_create` overhead on Strict JSON `C=8`).
 pub struct PendingGrammarMasks {
     rx: std::sync::mpsc::Receiver<Vec<Arc<[u32]>>>,
 }
@@ -2417,9 +2293,6 @@ impl PendingGrammarMasks {
     }
 }
 
-/// Submits [`build_verify_grammar_masks_parallel`] onto a persistent background dispatcher thread
-/// so the GPU worker can overlap CPU mask building behind Layers 0..39 without spawning OS threads
-/// on every decode step.
 pub fn submit_verify_grammar_masks_async(
     vocab: Arc<GrammarVocab>,
     slot_grammars: Vec<Option<JsonGrammarState>>,
@@ -2450,7 +2323,8 @@ struct GrammarDispatchJob {
 
 struct GrammarWorkerTask {
     vocab: Arc<GrammarVocab>,
-    chunk: Vec<(usize, JsonGrammarState)>,
+    work: Arc<Vec<(usize, JsonGrammarState)>>,
+    range: std::ops::Range<usize>,
     reply: std::sync::mpsc::SyncSender<Vec<(usize, Arc<[u32]>)>>,
 }
 
@@ -2464,7 +2338,7 @@ impl GrammarMaskThreadPool {
         let num_workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 16);
+            .clamp(1, 16);
         let mut worker_txs = Vec::with_capacity(num_workers);
         for idx in 0..num_workers {
             let (tx, rx) = std::sync::mpsc::channel::<GrammarWorkerTask>();
@@ -2472,10 +2346,9 @@ impl GrammarMaskThreadPool {
                 .name(format!("qwen4-grammar-{idx}"))
                 .spawn(move || {
                     while let Ok(task) = rx.recv() {
-                        let out: Vec<(usize, Arc<[u32]>)> = task
-                            .chunk
-                            .into_iter()
-                            .map(|(row_idx, st)| (row_idx, st.build_token_mask(&task.vocab)))
+                        let out = task.work[task.range]
+                            .iter()
+                            .map(|(row_idx, st)| (*row_idx, st.build_token_mask(&task.vocab)))
                             .collect();
                         let _ = task.reply.send(out);
                     }
@@ -2509,26 +2382,25 @@ impl GrammarMaskThreadPool {
         work: Vec<(usize, JsonGrammarState)>,
     ) -> Vec<(usize, Arc<[u32]>)> {
         let n_workers = self.worker_txs.len().min(work.len()).max(1);
-        let chunk_size = work.len().div_ceil(n_workers);
-        let mut iter = work.into_iter();
+        let chunk_size = work.len().div_ceil(n_workers).max(1);
+        let work = Arc::new(work);
         let mut receivers = Vec::with_capacity(n_workers);
-        for tx in self.worker_txs.iter().take(n_workers) {
-            let chunk: Vec<(usize, JsonGrammarState)> = iter.by_ref().take(chunk_size).collect();
-            if chunk.is_empty() {
-                break;
-            }
+        for (tx, start) in self.worker_txs.iter().zip((0..work.len()).step_by(chunk_size)) {
+            let range = start..(start + chunk_size).min(work.len());
             let (reply, rx) = std::sync::mpsc::sync_channel(1);
             let _ = tx.send(GrammarWorkerTask {
                 vocab: Arc::clone(vocab),
-                chunk,
+                work: Arc::clone(&work),
+                range: range.clone(),
                 reply,
             });
-            receivers.push(rx);
+            receivers.push((rx, range));
         }
-        let mut out = Vec::new();
-        for rx in receivers {
-            if let Ok(part) = rx.recv() {
-                out.extend(part);
+        let mut out = Vec::with_capacity(work.len());
+        for (rx, range) in receivers {
+            match rx.recv() {
+                Ok(part) => out.extend(part),
+                Err(_) => out.extend(work[range].iter().map(|(i, st)| (*i, st.build_token_mask(vocab)))),
             }
         }
         out
@@ -2568,8 +2440,6 @@ impl JsonGrammarCache {
     }
 }
 
-// Counts `allows_bytes` simulations on this thread, so tests can prove a mask was served
-// without re-checking any candidate.
 #[cfg(test)]
 thread_local! {
     static CANDIDATE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2582,52 +2452,50 @@ mod tests {
 
     fn test_vocab() -> GrammarVocab {
         let mut raw: Vec<Vec<u8>> = [
-            "<|im_end|>", // 0 (EOS)
-            "<think>",    // 1
-            "</think>",   // 2
-            "{",          // 3
-            "}",          // 4
-            "[",          // 5
-            "]",          // 6
-            ":",          // 7
-            ",",          // 8
-            "\"",         // 9
-            " ",          // 10
-            "status",     // 11
-            "ok",         // 12
-            "fail",       // 13
-            "score",      // 14
-            "100",        // 15
-            "null",       // 16
-            "true",       // 17
-            "false",      // 18
-            "hello",      // 19
-            "bad_key",    // 20
-            "\\n",        // 21
-            "\\",         // 22
-            "/",          // 23
-            "b",          // 24
-            "u",          // 25
-            "00",         // 26
-            "e9",         // 27
-            "AF",         // 28
-            "café",       // 29
-            "日本語",      // 30
-            " apple",     // 31 (space-prefixed English word, NOT structural)
-            "42",         // 32
-            "99",         // 33
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "{",
+            "}",
+            "[",
+            "]",
+            ":",
+            ",",
+            "\"",
+            " ",
+            "status",
+            "ok",
+            "fail",
+            "score",
+            "100",
+            "null",
+            "true",
+            "false",
+            "hello",
+            "bad_key",
+            "\\n",
+            "\\",
+            "/",
+            "b",
+            "u",
+            "00",
+            "e9",
+            "AF",
+            "café",
+            "日本語",
+            " apple",
+            "42",
+            "99",
         ]
         .into_iter()
         .map(|s| s.as_bytes().to_vec())
         .collect();
-        // Add incomplete multi-byte UTF-8 byte fragments for CJK '中' (E4 B8 AD) at IDs 34, 35, 36.
-        raw.push(vec![0xE4]); // 34
-        raw.push(vec![0xB8]); // 35
-        raw.push(vec![0xAD]); // 36
+        raw.push(vec![0xE4]);
+        raw.push(vec![0xB8]);
+        raw.push(vec![0xAD]);
         GrammarVocab::build_raw(raw, vec![0])
     }
 
-    /// `true` when `text` is a complete value accepted by `schema`.
     fn accepts(schema: serde_json::Value, text: &[u8]) -> bool {
         let mut g = JsonGrammarState::new(SchemaNode::from_json_schema(&schema), false, None);
         g.advance_bytes(0, text, false) && g.is_complete()
@@ -2693,8 +2561,6 @@ mod tests {
         assert!(accepts(nested.clone(), br#"{"v":"y"}"#));
         assert!(!accepts(nested.clone(), br#"{"v":"x"}"#));
         assert!(accepts(nested, br#"{"v":1}"#));
-        // The outer `oneOf` matches exactly once even though its first branch is an ambiguous
-        // inner `oneOf`.
         let layered = json!({"oneOf":[
             {"oneOf":[{"type":"string"},{"const":"a"}]},
             {"const":"a"}
@@ -2753,6 +2619,41 @@ mod tests {
     }
 
     #[test]
+    fn unicode_escape_prefix_must_still_reach_an_allowed_character() {
+        let schema = json!({"type":"object","properties":{
+            "confidence":{"type":"number"},"policy_tags":{"type":"array"},"verdict":{"type":"string"}
+        },"additionalProperties":false});
+        let mut g = JsonGrammarState::new(SchemaNode::from_json_schema(&schema), false, None);
+        assert!(g.advance_bytes(0, br#"{"confidence":0.95,"\u00"#, false));
+        let vocab = GrammarVocab::build(vec!["9".into(), "70".into(), "76".into()], vec![]);
+        let mask = g.build_token_mask(&vocab);
+        assert!(!mask_is_allowed(&mask, 0));
+        assert!(mask_is_allowed(&mask, 1));
+        assert!(mask_is_allowed(&mask, 2));
+        assert!(!g.advance_bytes(0, b"9", false));
+        assert!(g.advance_bytes(0, br#"70olicy_tags":[]}"#, false));
+        assert!(g.is_complete());
+
+        let restricted = SchemaNode::from_json_schema(&json!({"enum":["a😀","aé"]}));
+        let mut g = JsonGrammarState::new(restricted, false, None);
+        assert!(g.advance_bytes(0, br#""a\u"#, false));
+        assert!(!g.allows_bytes(0, b"00f", false));
+        assert!(g.allows_bytes(0, b"00e9", false));
+        assert!(!g.allows_bytes(0, b"d83c", false));
+        assert!(g.advance_bytes(0, br#"D83D\u"#, false));
+        assert!(!g.allows_bytes(0, b"DF", false));
+        assert!(g.advance_bytes(0, br#"de00""#, false));
+        assert!(g.is_complete());
+
+        let mut free = JsonGrammarState::new(SchemaNode::Any, false, None);
+        assert!(free.advance_bytes(0, br#""\u"#, false));
+        assert!(!free.allows_bytes(0, b"dc", false));
+        assert!(free.advance_bytes(0, br#"d801\u"#, false));
+        assert!(!free.allows_bytes(0, b"0", false));
+        assert!(free.allows_bytes(0, b"dc", false));
+    }
+
+    #[test]
     fn area4_surrogate_pairs_are_accepted_only_when_paired() {
         let s = json!({"type":"string"});
         assert!(accepts(s.clone(), br#""\uD83D\uDE00""#));
@@ -2772,6 +2673,54 @@ mod tests {
         assert!(g.advance_bytes(2, b"\"", false));
         assert!(g.allows_bytes(1, b"h", false));
         assert!(mask_is_allowed(&g.build_token_mask(&vocab), 1));
+    }
+
+    #[test]
+    fn min_length_counts_decoded_characters_across_draft_tokens() {
+        let item = json!({"type": "string", "minLength": 3});
+        let list = json!({"type": "array", "items": item});
+        assert!(!accepts(list.clone(), br#"["one","a"]"#));
+        assert!(!accepts(list.clone(), r#"["é中"]"#.as_bytes()));
+        assert!(!accepts(list.clone(), br#"["\ud83d\ude00\n"]"#));
+        assert!(accepts(list, br#"["\ud83d\ude00\nX"]"#));
+        assert!(!accepts(json!({"enum": ["a", "abc"], "minLength": 2}), br#""a""#));
+
+        let vocab = test_vocab();
+        let schema = SchemaNode::from_json_schema(&item);
+        assert_ne!(schema.content_hash(), SchemaNode::from_json_schema(&json!({"type":"string"})).content_hash());
+        let mut g = JsonGrammarState::new(schema, false, None);
+        assert!(g.advance_bytes(9, b"\"", false));
+        for id in [34, 35, 36] {
+            assert!(g.advance_bytes(id, vocab.raw_piece(id), false));
+        }
+        assert!(g.advance_token(21, "\\n", false));
+        let short = g.clone();
+        assert!(!mask_is_allowed(&g.build_token_mask(&vocab), 9));
+        assert!(g.advance_token(10, " ", false));
+        assert!(mask_is_allowed(&g.build_token_mask(&vocab), 9));
+        assert!(!mask_is_allowed(&short.build_token_mask(&vocab), 9));
+    }
+
+    #[test]
+    fn structural_whitespace_cannot_consume_the_answer_budget() {
+        let vocab = test_vocab();
+        let mut g = JsonGrammarState::new(SchemaNode::Any, false, None);
+        assert!(g.advance_bytes(0, br#"{"status""#, false));
+        assert!(mask_is_allowed(&g.build_token_mask(&vocab), 10));
+        for _ in 0..8 {
+            assert!(g.advance_bytes(0, b" \t\r\n", false));
+        }
+        let mask = g.build_token_mask(&vocab);
+        assert!(!mask_is_allowed(&mask, 10));
+        assert!(mask_is_allowed(&mask, 7));
+        assert!(!g.advance_bytes(10, b" ", false));
+        assert!(g.advance_bytes(7, b":", false));
+        assert!(g.advance_bytes(0, b" \n    \"", false));
+        assert!(g.advance_bytes(0, &[b' '; 128], false));
+        assert!(mask_is_allowed(&g.build_token_mask(&vocab), 10));
+        assert!(g.advance_bytes(0, b"\"}  ", false));
+        assert!(g.is_complete());
+        assert!(!g.advance_bytes(10, b" ", false));
     }
 
     #[test]
@@ -2823,7 +2772,6 @@ mod tests {
         assert!(after.advance_bytes(1, b"</think>", false));
         let mask = if active { after.build_token_mask(&vocab) } else { vocab.all_tokens_mask.clone() };
         assert!(!mask_is_allowed(&mask, 2));
-        // When no draft crosses </think> or EOS, verify runs unmasked.
         let drafts_inside = [2i32, 2, 2];
         assert!(!crate::gpu_engine::spec_rows_need_grammar_masks(&[0], &drafts_inside, 4, &slots, &vocab.eos_ids));
     }
@@ -2838,8 +2786,6 @@ mod tests {
         assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0);
     }
 
-    /// Fragments that reach every grammar position the parity schemas below can produce:
-    /// keys, escapes and surrogates, numbers, literals, whitespace and multi-byte text.
     fn parity_vocab() -> GrammarVocab {
         let pieces = [
             "<|im_end|>", "</think>", "{", "}", "[", "]", ":", ",", "\"", " ", "  ", "\n", "\\",
@@ -2890,7 +2836,6 @@ mod tests {
         ]
     }
 
-    /// Deterministic linear congruential generator, so every walk is reproducible.
     fn lcg(seed: &mut u64) -> usize {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as usize
@@ -2916,7 +2861,6 @@ mod tests {
                         if vocab.eos_ids.contains(&id) {
                             break;
                         }
-                        // `</think>` ends thinking, so prefer it once in a while to reach the answer.
                         let id = if state.is_in_thinking() && lcg(&mut seed).is_multiple_of(3) { 1 } else { id };
                         assert!(state.advance_bytes(id as i32, &vocab.raw_pieces[id], false), "{schema}");
                         history.push(state.clone());
@@ -2924,7 +2868,6 @@ mod tests {
                             state = history[lcg(&mut seed) % history.len()].clone();
                         }
                     }
-                    // Revisited and rolled-back states are served from the cache unchanged.
                     for earlier in &history {
                         assert_eq!(
                             &*earlier.build_token_mask(&vocab),
@@ -2940,8 +2883,6 @@ mod tests {
 
     #[test]
     fn mask_cache_key_matches_exactly_the_states_that_are_equal() {
-        // Every answer-phase state the parity walks reach, including escapes, surrogate halves,
-        // number prefixes, `oneOf` tags, seen keys and trailing whitespace.
         let vocab = parity_vocab();
         let mut seed = 0xc0ffee_u64;
         let mut states: Vec<JsonGrammarState> = Vec::new();
@@ -2979,7 +2920,6 @@ mod tests {
                 }
             }
         }
-        // Equal states built separately (fresh `Arc`s for allowed keys and literals) still match.
         for state in &states {
             let twin = distinct.iter().find(|d| **d == state).unwrap();
             let (ka, kb) = (key(state), key(twin));
@@ -2990,8 +2930,6 @@ mod tests {
 
     #[test]
     fn mask_cache_key_separates_frames_that_differ_in_any_single_field() {
-        // A key string frame: `(escaped, unicode_left, unicode_acc, high_surrogate)`, text so far
-        // and allowed keys.
         let string = |is_key, (escaped, unicode_left, unicode_acc, high_surrogate), buf: &[u8], allowed: Option<&str>| {
             Frame::String {
                 is_key,
@@ -2999,6 +2937,7 @@ mod tests {
                 unicode_left,
                 unicode_acc,
                 high_surrogate,
+                min_remaining: 0,
                 buf: buf.to_vec(),
                 allowed: allowed.map(|a| Arc::new(vec![a.to_string()])),
             }
@@ -3077,7 +3016,6 @@ mod tests {
         for (a, b) in &pairs {
             let (sa, sb) = (stacks(a), stacks(b));
             assert!(!same_state((0, &sa), (0, &sb)), "{a:?} and {b:?} must not share a mask");
-            // Rebuilt copies of the same frame, with their own `Arc`s, still share one.
             for f in [a, b] {
                 let rebuilt = vec![vec![Frame::Value(SchemaNode::Null), f.clone()]];
                 assert!(same_state((0, &stacks(f)), (0, &rebuilt)));
@@ -3142,7 +3080,6 @@ mod tests {
         assert!(g.is_in_thinking());
         let think_mask = g.build_token_mask(&vocab);
         assert!(mask_is_allowed(&think_mask, 19));
-        // Byte fragments MUST remain allowed during <think> and on unconstrained rows!
         assert!(mask_is_allowed(&think_mask, 34));
         assert!(mask_is_allowed(&think_mask, 35));
         assert!(mask_is_allowed(&think_mask, 36));
@@ -3151,29 +3088,29 @@ mod tests {
         assert!(!g.is_in_thinking());
 
         let m0 = g.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m0, 3)); // `{`
-        assert!(!mask_is_allowed(&m0, 0)); // EOS forbidden before root object
-        assert!(!mask_is_allowed(&m0, 19)); // prose forbidden
+        assert!(mask_is_allowed(&m0, 3));
+        assert!(!mask_is_allowed(&m0, 0));
+        assert!(!mask_is_allowed(&m0, 19));
         assert!(g.advance_token(3, "{", false));
 
         let m1 = g.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m1, 9)); // `"`
-        assert!(!mask_is_allowed(&m1, 4)); // `}` forbidden while required keys missing
+        assert!(mask_is_allowed(&m1, 9));
+        assert!(!mask_is_allowed(&m1, 4));
         assert!(g.advance_token(9, "\"", false));
 
         let m_key = g.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m_key, 11)); // `status`
-        assert!(mask_is_allowed(&m_key, 14)); // `score`
-        assert!(!mask_is_allowed(&m_key, 20)); // `bad_key` blocked!
+        assert!(mask_is_allowed(&m_key, 11));
+        assert!(mask_is_allowed(&m_key, 14));
+        assert!(!mask_is_allowed(&m_key, 20));
         assert!(g.advance_token(11, "status", false));
         assert!(g.advance_token(9, "\"", false));
         assert!(g.advance_token(7, ":", false));
         assert!(g.advance_token(9, "\"", false));
 
         let m_enum = g.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m_enum, 12)); // `ok`
-        assert!(mask_is_allowed(&m_enum, 13)); // `fail`
-        assert!(!mask_is_allowed(&m_enum, 19)); // `hello` blocked!
+        assert!(mask_is_allowed(&m_enum, 12));
+        assert!(mask_is_allowed(&m_enum, 13));
+        assert!(!mask_is_allowed(&m_enum, 19));
         assert!(g.advance_token(12, "ok", false));
         assert!(g.advance_token(9, "\"", false));
         assert!(g.advance_token(8, ",", false));
@@ -3183,18 +3120,17 @@ mod tests {
         assert!(g.advance_token(7, ":", false));
 
         let m_score = g.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m_score, 15)); // `100`
-        assert!(mask_is_allowed(&m_score, 16)); // `null`
-        assert!(!mask_is_allowed(&m_score, 17)); // `true` blocked!
+        assert!(mask_is_allowed(&m_score, 15));
+        assert!(mask_is_allowed(&m_score, 16));
+        assert!(!mask_is_allowed(&m_score, 17));
         assert!(g.advance_token(16, "null", false));
         assert!(g.advance_token(4, "}", false));
 
         assert!(g.is_complete());
         let m_done = g.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m_done, 0)); // EOS allowed!
-        assert!(!mask_is_allowed(&m_done, 19)); // extra text blocked!
-        assert!(!mask_is_allowed(&m_done, 3)); // second JSON object blocked!
-        // Trailing whitespace is bounded to at most MAX_TRAILING_WS_BYTES!
+        assert!(mask_is_allowed(&m_done, 0));
+        assert!(!mask_is_allowed(&m_done, 19));
+        assert!(!mask_is_allowed(&m_done, 3));
         assert!(g.advance_token(10, " ", false));
         assert!(g.advance_token(10, " ", false));
         assert!(!g.advance_token(10, " ", false));
@@ -3237,7 +3173,6 @@ mod tests {
     #[test]
     fn non_ascii_keys_enums_escapes_hex_and_cjk_byte_fragments_work() {
         let vocab = test_vocab();
-        // 1. Non-ASCII UTF-8 object key and enum value (`café` -> `日本語`).
         let schema_utf8 = SchemaNode::from_json_schema(&json!({
             "type": "object",
             "properties": {
@@ -3262,11 +3197,9 @@ mod tests {
         assert!(g.advance_token(4, "}", false));
         assert!(g.is_complete());
 
-        // 2. Escapes `\\`, `\/`, `\b`, `\u00e9`, `\uAFAF` and CJK byte-fragment tokens inside a string.
         let schema_str = SchemaNode::from_json_schema(&json!({ "type": "string" }));
         let mut gs = JsonGrammarState::new(schema_str, false, None);
         assert!(gs.advance_token(9, "\"", false));
-        // Multi-byte UTF-8 byte fragments (0xE4, 0xB8, 0xAD) must be allowed inside strings!
         let m_str = gs.build_token_mask(&vocab);
         assert!(mask_is_allowed(&m_str, 34));
         assert!(mask_is_allowed(&m_str, 35));
@@ -3274,7 +3207,6 @@ mod tests {
         assert!(gs.advance_bytes(34, &[0xE4], false));
         assert!(gs.advance_bytes(35, &[0xB8], false));
         assert!(gs.advance_bytes(36, &[0xAD], false));
-        // Backslash escapes `\\`, `\/`, `\b`, `\u00e9`!
         assert!(gs.advance_token(22, "\\", false));
         let m_esc = gs.build_token_mask(&vocab);
         assert!(mask_is_allowed(&m_esc, 22), "`\\\\` must be allowed");
@@ -3283,9 +3215,9 @@ mod tests {
         assert!(mask_is_allowed(&m_esc, 25), "`\\u` must be allowed");
         assert!(gs.advance_token(25, "u", false));
         let m_hex1 = gs.build_token_mask(&vocab);
-        assert!(mask_is_allowed(&m_hex1, 26)); // `00`
-        assert!(mask_is_allowed(&m_hex1, 27)); // `e9`
-        assert!(mask_is_allowed(&m_hex1, 28)); // `AF`
+        assert!(mask_is_allowed(&m_hex1, 26));
+        assert!(mask_is_allowed(&m_hex1, 27));
+        assert!(mask_is_allowed(&m_hex1, 28));
         assert!(gs.advance_token(26, "00", false));
         assert!(gs.advance_token(27, "e9", false));
         assert!(gs.advance_token(9, "\"", false));
@@ -3294,7 +3226,6 @@ mod tests {
 
     #[test]
     fn recursive_ref_schema_stays_bounded_and_numeric_const_is_exact() {
-        // Recursive 3-way $ref would blow up to 3^16 nodes without a node budget!
         let cyclic = json!({
             "type": "object",
             "properties": {
@@ -3306,7 +3237,6 @@ mod tests {
         let compiled = SchemaNode::from_json_schema(&cyclic);
         assert!(matches!(compiled, SchemaNode::Object(_)));
 
-        // Exact numeric const `42` rejects `99`.
         let vocab = test_vocab();
         let num_const = SchemaNode::from_json_schema(&json!({ "const": 42 }));
         let mut g = JsonGrammarState::new(num_const, false, None);
@@ -3316,7 +3246,6 @@ mod tests {
         assert!(g.advance_token(32, "42", false));
         assert!(g.is_complete());
 
-        // Space-prefixed ordinary English words are excluded from compact structural candidates.
         assert!(!vocab.structural_candidates.contains(&31));
     }
 
@@ -3343,7 +3272,6 @@ mod tests {
         assert!(req1.advance_bytes(0, br#"{"secret_tag":"#, false));
         let m1 = req1.build_token_mask(&vocab);
 
-        // Speculative verify clones of the SAME request share its mask cache.
         let req1_clone = req1.clone();
         CANDIDATE_CHECKS.with(|n| n.set(0));
         let m1_clone = req1_clone.build_token_mask(&vocab);
@@ -3352,7 +3280,6 @@ mod tests {
         drop(req1);
         drop(req1_clone);
 
-        // A second independent request on the same shared vocab must NOT see req1's cache.
         let mut req2 = JsonGrammarState::new(schema, false, None);
         assert!(req2.advance_bytes(0, br#"{"secret_tag":"#, false));
         CANDIDATE_CHECKS.with(|n| n.set(0));
@@ -3394,7 +3321,6 @@ mod tests {
             b"\"\\u0061".to_vec(),
             b"\"a\\/".to_vec(),
         ];
-        // Add all single ASCII bytes 0x20..=0x7E
         for b in 0x20u8..=0x7Eu8 {
             pieces.push(vec![b]);
         }
@@ -3444,6 +3370,28 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_grammar_worker_cannot_leave_rows_unrestricted() {
+        let vocab = Arc::new(parity_vocab());
+        let (dispatch_tx, _) = std::sync::mpsc::channel();
+        let (lost, _) = std::sync::mpsc::channel();
+        let (interrupted, rx) = std::sync::mpsc::channel::<GrammarWorkerTask>();
+        let worker = std::thread::spawn(move || drop(rx.recv().unwrap()));
+        let pool = GrammarMaskThreadPool { dispatch_tx, worker_txs: vec![lost, interrupted] };
+        let work = vec![
+            (0, JsonGrammarState::new(SchemaNode::Boolean, false, None)),
+            (1, JsonGrammarState::new(SchemaNode::Null, false, None)),
+        ];
+        let expected: Vec<_> = work.iter().map(|(i, state)| (*i, state.compute_token_mask(&vocab))).collect();
+        let masks = pool.run_batch(&vocab, work);
+        worker.join().unwrap();
+        assert_eq!(masks.len(), expected.len());
+        for ((row, mask), (idx, reference)) in masks.iter().zip(expected) {
+            assert_eq!(*row, idx);
+            assert_eq!(mask.as_ref(), reference);
+        }
+    }
+
+    #[test]
     fn tdd_shared_schema_mask_cache_and_parallel_verify_masks() {
         let vocab = Arc::new(parity_vocab());
         let schema_json = json!({
@@ -3478,7 +3426,6 @@ mod tests {
         assert_eq!(CANDIDATE_CHECKS.with(|n| n.get()), 0, "second request hits shared schema MaskCache");
         assert!(Arc::ptr_eq(&m1, &m2));
 
-        // Parallel verify bitmask batch builder must match sequential bit-for-bit.
         let slot_grammars = vec![Some(st1.clone()), None, Some(st2.clone())];
         let k = 4usize;
         let drafts = vec![0i32; slot_grammars.len() * (k - 1)];
@@ -3491,8 +3438,6 @@ mod tests {
     #[test]
     fn wave4_9_unbounded_array_mask_cache_and_parallel_dedup_tdd() {
         let vocab = Arc::new(parity_vocab());
-        // 1. Unbounded array (`max_items: None`) saturates `count` at `min_items.max(1)` so
-        //    elements 1, 2, 3, ... share ONE MaskCache entry without recomputing 30K candidates!
         let schema = SchemaNode::from_json_schema(&json!({
             "type": "array",
             "items": { "type": "string" }
@@ -3513,7 +3458,6 @@ mod tests {
         assert!(Arc::ptr_eq(&m_elem1, &m_elem2));
         assert_eq!(g.cached_mask_count(), count_after_elem1);
 
-        // Bounded `maxItems: 2` still strictly enforces the 2-item ceiling.
         let bounded = SchemaNode::from_json_schema(&json!({
             "type": "array",
             "items": { "type": "string" },
@@ -3524,7 +3468,6 @@ mod tests {
         assert!(!gb.advance_bytes(0, b",", false), "maxItems=2 must reject a third element");
         assert!(gb.advance_bytes(0, b"]", false));
 
-        // 2. Parallel verify batch deduplicates identical cold states across 8 concurrent slots!
         let mc_cold: SharedMaskCache = Arc::default();
         let base_cold = JsonGrammarState::new_with_shared_cache(schema, false, None, Arc::clone(&mc_cold));
         let slot_grammars = vec![Some(base_cold); 8];
@@ -3532,7 +3475,6 @@ mod tests {
         let drafts = vec![0i32; 8 * (k - 1)];
         let par_masks = build_verify_grammar_masks_parallel(&vocab, &slot_grammars, &drafts, k, &[]);
         assert_eq!(par_masks.len(), 32);
-        // All 8 slots' anchor row 0 must point to the exact same Arc<[u32]> mask!
         for c in 1..8 {
             assert!(
                 Arc::ptr_eq(&par_masks[0], &par_masks[c * k]),

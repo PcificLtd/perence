@@ -1,17 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! WebSocket incremental prefix prefill protocol (`/v1/ws/prefill`).
-//!
-//! Allows clients (such as OpenCode) to open a persistent WebSocket session before a request is
-//! submitted:
-//! 1. Send `{"type": "system", ...}` to prefill and cache the system prompt, tools, and prior
-//!    conversation turns in GPU VRAM and the prefix cache.
-//! 2. Stream `{"type": "draft", "text": "..."}` frames as the user types; the server holds back
-//!    unstable trailing partial words so BPE tokenization remains an exact prefix of the final
-//!    `/v1/chat/completions` request, and incrementally prefills only the newly committed tokens
-//!    into hot GPU VRAM (`live_single_prefix`).
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -34,15 +20,12 @@ use crate::qwen4_chat::{
 use crate::qwen4_tokenizer::Qwen4Tokenizer;
 
 pub const WS_PREFILL_PROTOCOL_VERSION: &str = "perence-ws-prefill-v2";
-/// Default draft prefill threshold aligned to 1 exact FP8 KV page (`16` tokens).
 pub const DEFAULT_MIN_DRAFT_DELTA_TOKENS: usize = qwen4_core::DEFAULT_PAGE_SIZE;
 pub const DEFAULT_WS_CACHE_TTL_SECS: u64 = 600;
 
-/// Client-to-server WebSocket JSON frame for `/v1/ws/prefill`, `/v1/ws`, and `/v1/ws/session`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsPrefillClientMsg {
-    /// Declare and prefill the system prompt (and optional prior history + tools).
     System {
         #[serde(default)]
         session_id: Option<String>,
@@ -73,7 +56,6 @@ pub enum WsPrefillClientMsg {
         #[serde(default)]
         cache_ttl_secs: Option<u64>,
     },
-    /// Pre-encode and cache an attached image (e.g. a listing photo) while the user types.
     Image {
         #[serde(default)]
         session_id: Option<String>,
@@ -82,7 +64,6 @@ pub enum WsPrefillClientMsg {
         #[serde(default)]
         sha256: Option<String>,
     },
-    /// Incrementally prefill the user's in-progress draft text on top of the active base prefix.
     Draft {
         #[serde(default)]
         session_id: Option<String>,
@@ -97,8 +78,6 @@ pub enum WsPrefillClientMsg {
         #[serde(default)]
         min_delta_tokens: Option<usize>,
     },
-    /// User pressed Enter: promote the prefilled state straight into decode and stream tokens
-    /// back over this same WebSocket connection.
     Commit {
         #[serde(default)]
         session_id: Option<String>,
@@ -137,21 +116,17 @@ pub enum WsPrefillClientMsg {
         #[serde(default)]
         interactive: Option<bool>,
     },
-    /// Cancel an in-flight `commit` generation without closing the WebSocket.
     Cancel {
         #[serde(default)]
         session_id: Option<String>,
     },
-    /// Clear the in-progress draft buffer while keeping cached system/history prefixes intact.
     Reset {
         #[serde(default)]
         session_id: Option<String>,
     },
-    /// Keep-alive ping.
     Ping,
 }
 
-/// Server-to-client WebSocket JSON frame for `/v1/ws/prefill`, `/v1/ws`, and `/v1/ws/session`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsPrefillServerMsg {
@@ -229,7 +204,6 @@ pub enum WsPrefillServerMsg {
     },
 }
 
-/// Result of planning a `draft` update against the session's active base prefix and last prefill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftPlan {
     Prefill {
@@ -243,12 +217,6 @@ pub enum DraftPlan {
     },
 }
 
-/// Returns the BPE-safe committed prefix of an in-progress user draft.
-///
-/// In byte-level BPE (Qwen2/Qwen3/Qwen4), spaces attach to the start of the following word.
-/// Holding back the trailing partial word AND any whitespace immediately preceding it guarantees
-/// that tokenizing the returned slice produces an exact token-for-token prefix of the completed
-/// sentence once the user finishes typing.
 pub fn stable_draft_prefix(raw: &str, finalize: bool) -> &str {
     if finalize {
         return raw;
@@ -259,8 +227,6 @@ pub fn stable_draft_prefix(raw: &str, finalize: bool) -> &str {
     raw[..last_ws_idx].trim_end_matches(char::is_whitespace)
 }
 
-/// Validates RFC 6455 WebSocket upgrade headers and builds the `HTTP/1.1 101 Switching Protocols`
-/// handshake response string.
 pub fn build_ws_upgrade_response(headers: &[(String, String)]) -> Result<String, &'static str> {
     let mut has_upgrade_ws = false;
     let mut has_conn_upgrade = false;
@@ -318,8 +284,6 @@ fn parse_tool_choice_value(v: &serde_json::Value) -> Result<ToolChoice, String> 
     Err(format!("unsupported tool_choice value: {v}"))
 }
 
-/// Per-connection session state tracking the rendered system/history base tokens, incremental
-/// draft tokenization cache, and privacy/contract metadata.
 #[derive(Debug)]
 pub struct WsPrefillSessionState {
     pub session_id: Option<String>,
@@ -346,7 +310,6 @@ impl Default for WsPrefillSessionState {
     }
 }
 
-/// System prompt and session metadata passed to [`WsPrefillSessionState::apply_system`].
 #[derive(Debug, Clone, Default)]
 pub struct WsSystemParams {
     pub session_id: Option<String>,
@@ -365,8 +328,6 @@ pub struct WsSystemParams {
     pub cache_ttl_secs: Option<u64>,
 }
 
-/// Normalizes a WebSocket `image` frame's `url` / `sha256` fields into the image reference URL
-/// understood by `resolve_image_urls`.
 pub fn normalize_ws_image_ref(url: Option<&str>, sha256: Option<&str>) -> Option<String> {
     if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(u.to_string());
@@ -474,17 +435,10 @@ impl WsPrefillSessionState {
         }
     }
 
-    /// Incrementally tokenizes `stable` from the last cached whitespace-separated boundary so
-    /// forward typing does `O(delta)` tokenization work instead of re-encoding the entire draft
-    /// from byte 0. Falls back to full tokenization whenever an edit attaches punctuation directly
-    /// onto the previous word or mutates earlier text.
     fn tokenize_stable_incremental(&mut self, stable: &str, tok: &Qwen4Tokenizer) -> Vec<i32> {
         if stable == self.last_stable_text && !self.last_stable_tokens.is_empty() {
             return self.last_stable_tokens.clone();
         }
-        // `QWEN4_PAT_STR` branch 4 (` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`) merges trailing punctuation
-        // with following `\r`/`\n` bytes. Only extend incrementally when no regex piece can cross
-        // the boundary: alphanumeric -> any whitespace, or non-whitespace -> horizontal whitespace.
         let can_extend = !self.last_stable_text.is_empty()
             && !self.last_stable_tokens.is_empty()
             && stable.starts_with(&self.last_stable_text)
@@ -575,7 +529,6 @@ impl WsPrefillSessionState {
             });
         }
 
-        // Diverged (user backspaced/edited) or finalized: prefill from the deepest cached checkpoint.
         let common = full
             .iter()
             .zip(&self.last_prefilled_tokens)
@@ -588,8 +541,6 @@ impl WsPrefillSessionState {
         })
     }
 
-    /// Resolves the effective [`ReasoningEffort`] for a `commit` frame, inheriting the session's
-    /// system-configured effort whenever the commit omits both overrides.
     pub fn resolve_commit_effort(
         &self,
         enable_thinking: Option<bool>,
@@ -602,9 +553,6 @@ impl WsPrefillSessionState {
         }
     }
 
-    /// Builds the exact final prompt token sequence for `commit` (matching
-    /// `Qwen4ChatEncoder::encode_segments(..., add_generation_prompt: true)` token for token,
-    /// including `<|vision_start|><|image_pad|><|vision_end|>` placeholders for attached images).
     pub fn plan_commit(
         &mut self,
         text: Option<String>,
@@ -664,7 +612,6 @@ impl WsPrefillSessionState {
     }
 }
 
-/// Engine metadata handed to [`serve_ws_session_stream`] once `prefill_ready` fires.
 #[derive(Clone)]
 pub struct WsReadyInfo {
     pub tokenizer: Arc<Qwen4Tokenizer>,
@@ -673,7 +620,6 @@ pub struct WsReadyInfo {
     pub vision_enabled: bool,
 }
 
-/// Request handed to the GPU prefill dispatcher.
 #[derive(Debug, Clone)]
 pub struct WsPrefillDispatch {
     pub session_id: Option<String>,
@@ -687,7 +633,6 @@ pub struct WsPrefillDispatch {
     pub cache_snapshot: bool,
 }
 
-/// Request handed to the ViT prewarm dispatcher when a photo arrives during typing.
 #[derive(Debug, Clone)]
 pub struct WsImageDispatch {
     pub session_id: Option<String>,
@@ -700,7 +645,6 @@ pub struct WsImageDispatch {
     pub ttl_secs: u64,
 }
 
-/// Result returned after pre-encoding or confirming an attached image.
 #[derive(Debug, Clone)]
 pub struct WsImageAckStats {
     pub sha256: String,
@@ -708,7 +652,6 @@ pub struct WsImageAckStats {
     pub encode_ms: f64,
 }
 
-/// Request handed to the GPU generation dispatcher on `commit` (Enter).
 #[derive(Debug, Clone)]
 pub struct WsCommitDispatch {
     pub session_id: Option<String>,
@@ -740,7 +683,6 @@ pub struct WsCommitDispatch {
     pub stop_flag: Arc<AtomicBool>,
 }
 
-/// Streamed events emitted by a `commit` generation back onto the same WebSocket.
 #[derive(Debug, Clone)]
 pub enum WsCommitEvent {
     Token {
@@ -759,7 +701,6 @@ pub enum WsCommitEvent {
     Error(String),
 }
 
-/// Backend hooks for full-lifecycle WebSocket sessions (`/v1/ws`, `/v1/ws/prefill`, `/v1/ws/session`).
 pub trait WsSessionBackend: Send + Sync {
     fn prefill(
         &self,
@@ -774,7 +715,7 @@ pub trait WsSessionBackend: Send + Sync {
     fn commit(
         &self,
         req: WsCommitDispatch,
-    ) -> Pin<Box<dyn Future<Output = Result<mpsc::UnboundedReceiver<WsCommitEvent>, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<mpsc::Receiver<WsCommitEvent>, String>> + Send + '_>>;
 }
 
 async fn send_ws_json<S>(ws: &mut WebSocketStream<S>, msg: &WsPrefillServerMsg) -> bool
@@ -791,7 +732,7 @@ struct WsSessionBuffers {
     pending_images: Vec<PendingImageFrame>,
     pending_draft: Option<PendingDraftMeta>,
     pending_commit: Option<PendingCommitFrame>,
-    active_commit: Option<(Arc<AtomicBool>, mpsc::UnboundedReceiver<WsCommitEvent>)>,
+    active_commit: Option<(Arc<AtomicBool>, mpsc::Receiver<WsCommitEvent>)>,
 }
 
 struct PendingImageFrame {
@@ -896,14 +837,6 @@ where
     }
 }
 
-/// Runs a full-lifecycle WebSocket session over an already-upgraded stream.
-///
-/// - If `wait_ready` is still booting, immediately announces `session_state: "waking"` (never
-///   HTTP `503`), answers `ping` frames, and buffers `system`, `image`, latest-wins `draft`, and
-///   `commit` frames until `prefill_ready` fires.
-/// - Once ready, continuously reads frames in `tokio::select!` even while a GPU prefill or token
-///   stream is running, collapsing rapid `draft` updates latest-wins and honoring `cancel`
-///   immediately.
 pub async fn serve_ws_session_stream<S, ReadyFut>(stream: S, wait_ready: ReadyFut)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -974,12 +907,8 @@ where
     let mut inflight_prefill: Option<InflightPrefillFut> = None;
 
     loop {
-        // Drive pending buffered work whenever the GPU lane for this socket is idle.
         while inflight_prefill.is_none() && buffers.active_commit.is_none() {
             if let Some(sys) = buffers.pending_system.take() {
-                // Preserve any draft text that arrived AFTER `system` while booting or waiting for
-                // an earlier in-flight prefill (`enqueue_msg_into_buffers` already cleared stale
-                // pre-system draft text when this `system` frame arrived).
                 let post_system_draft =
                     if buffers.pending_draft.is_some() || buffers.pending_commit.is_some() {
                         std::mem::take(&mut session.draft_text)
@@ -1484,7 +1413,6 @@ where
             if session_id.is_some() {
                 session.session_id = session_id.clone();
             }
-            // Commit supersedes any pending draft update.
             buffers.pending_draft = None;
             buffers.pending_commit = Some(PendingCommitFrame {
                 session_id,
@@ -1509,79 +1437,6 @@ where
             true
         }
     }
-}
-
-/// Runs the legacy `/v1/ws/prefill` WebSocket session over an already-upgraded stream.
-///
-/// The `dispatch_prefill` callback runs the prefill on the GPU worker (or a mock in tests).
-pub async fn serve_ws_prefill_stream<S, F, Fut>(
-    stream: S,
-    tokenizer: Arc<Qwen4Tokenizer>,
-    model_name: String,
-    max_seq_len: usize,
-    dispatch_prefill: F,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-    F: FnMut(WsPrefillDispatch) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<PrefixPrefillStats, String>> + Send + 'static,
-{
-    struct ClosureBackend<F> {
-        f: tokio::sync::Mutex<F>,
-    }
-
-    impl<F, Fut> WsSessionBackend for ClosureBackend<F>
-    where
-        F: FnMut(WsPrefillDispatch) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<PrefixPrefillStats, String>> + Send + 'static,
-    {
-        fn prefill(
-            &self,
-            req: WsPrefillDispatch,
-        ) -> Pin<Box<dyn Future<Output = Result<PrefixPrefillStats, String>> + Send + '_>> {
-            Box::pin(async move {
-                let fut = {
-                    let mut guard = self.f.lock().await;
-                    (guard)(req)
-                };
-                fut.await
-            })
-        }
-
-        fn prewarm_image(
-            &self,
-            _req: WsImageDispatch,
-        ) -> Pin<Box<dyn Future<Output = Result<WsImageAckStats, String>> + Send + '_>> {
-            Box::pin(async move {
-                Err("image prewarm is not configured on this prefill-only stream".to_string())
-            })
-        }
-
-        fn commit(
-            &self,
-            _req: WsCommitDispatch,
-        ) -> Pin<
-            Box<
-                dyn Future<Output = Result<mpsc::UnboundedReceiver<WsCommitEvent>, String>>
-                    + Send
-                    + '_,
-            >,
-        > {
-            Box::pin(async move {
-                Err("commit generation is not configured on this prefill-only stream".to_string())
-            })
-        }
-    }
-
-    let info = WsReadyInfo {
-        tokenizer,
-        model_name,
-        max_seq_len,
-        vision_enabled: false,
-    };
-    let backend: Arc<dyn WsSessionBackend> = Arc::new(ClosureBackend {
-        f: tokio::sync::Mutex::new(dispatch_prefill),
-    });
-    serve_ws_session_stream(stream, async move { Some((info, backend)) }).await;
 }
 
 #[cfg(test)]
@@ -1688,7 +1543,6 @@ mod tests {
             .expect("apply_system");
         session.mark_prefilled(sys_tokens.clone());
 
-        // Simulate user typing gradually, then submitting the final prompt via /v1/chat/completions.
         let plan1 = session
             .plan_draft(
                 Some("Explain how the radix ".to_string()),
@@ -1724,7 +1578,6 @@ mod tests {
         );
         session.mark_prefilled(draft2_tokens.clone());
 
-        // Now user finishes typing "Perence." and hits Enter -> live /v1/chat/completions.
         let final_user = "Explain how the radix prefix cache works in Perence.";
         let live_opts = ChatEncodeOptions {
             add_generation_prompt: true,
@@ -1882,7 +1735,6 @@ mod tests {
         let server_tok = Arc::clone(&tok);
         let server_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
-            // Read raw HTTP upgrade request and reply with `build_ws_upgrade_response`.
             let mut raw = Vec::new();
             let mut buf = [0u8; 4096];
             loop {
@@ -1905,16 +1757,17 @@ mod tests {
             sock.write_all(resp.as_bytes()).await.expect("write 101");
             sock.flush().await.expect("flush 101");
 
-            let live_vram = Arc::new(tokio::sync::Mutex::new(Vec::<i32>::new()));
-            serve_ws_prefill_stream(
-                sock,
-                server_tok,
-                "qwen4-35b-a3b".to_string(),
-                500_000,
-                move |req| {
-                    let live = Arc::clone(&live_vram);
-                    async move {
-                        let mut guard = live.lock().await;
+            struct MockPrefillBackend {
+                live_vram: tokio::sync::Mutex<Vec<i32>>,
+            }
+            impl WsSessionBackend for MockPrefillBackend {
+                fn prefill(
+                    &self,
+                    req: WsPrefillDispatch,
+                ) -> Pin<Box<dyn Future<Output = Result<PrefixPrefillStats, String>> + Send + '_>>
+                {
+                    Box::pin(async move {
+                        let mut guard = self.live_vram.lock().await;
                         let used_live_vram = !guard.is_empty() && req.tokens.starts_with(&guard);
                         let reused = if used_live_vram { guard.len() } else { 0 };
                         let prefilled = req.tokens.len().saturating_sub(reused);
@@ -1929,10 +1782,45 @@ mod tests {
                             restore_ms: 0.0,
                             cache_tier: Some("live_vram".to_string()),
                         })
-                    }
-                },
-            )
-            .await;
+                    })
+                }
+                fn prewarm_image(
+                    &self,
+                    _req: WsImageDispatch,
+                ) -> Pin<Box<dyn Future<Output = Result<WsImageAckStats, String>> + Send + '_>>
+                {
+                    Box::pin(async move {
+                        Err("image prewarm is not configured on this prefill-only stream"
+                            .to_string())
+                    })
+                }
+                fn commit(
+                    &self,
+                    _req: WsCommitDispatch,
+                ) -> Pin<
+                    Box<
+                        dyn Future<Output = Result<mpsc::Receiver<WsCommitEvent>, String>>
+                            + Send
+                            + '_,
+                    >,
+                > {
+                    Box::pin(async move {
+                        Err("commit generation is not configured on this prefill-only stream"
+                            .to_string())
+                    })
+                }
+            }
+
+            let info = WsReadyInfo {
+                tokenizer: server_tok,
+                model_name: "qwen4-35b-a3b".to_string(),
+                max_seq_len: 500_000,
+                vision_enabled: false,
+            };
+            let backend: Arc<dyn WsSessionBackend> = Arc::new(MockPrefillBackend {
+                live_vram: tokio::sync::Mutex::new(Vec::new()),
+            });
+            serve_ws_session_stream(sock, async move { Some((info, backend)) }).await;
         });
 
         let url = format!("ws://{addr}/v1/ws/prefill");
@@ -1940,7 +1828,6 @@ mod tests {
             .await
             .expect("ws connect");
 
-        // 1. Expect Ready banner with 500k context window.
         let first = client.next().await.expect("ready").expect("ok");
         let ready: WsPrefillServerMsg =
             serde_json::from_str(first.to_text().expect("text")).expect("parse ready");
@@ -1953,7 +1840,6 @@ mod tests {
             }
         );
 
-        // 2. Send system prompt -> cached_snapshot = true, full prefill.
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -1988,7 +1874,6 @@ mod tests {
             other => panic!("expected system PrefillAck, got {other:?}"),
         };
 
-        // 3. Send incremental draft -> reuses 100% of system tokens from hot VRAM!
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2023,7 +1908,6 @@ mod tests {
             other => panic!("expected draft 1 PrefillAck, got {other:?}"),
         };
 
-        // 4. Send more typed words -> reuses system + draft 1 from hot VRAM!
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2055,7 +1939,6 @@ mod tests {
             other => panic!("expected draft 2 PrefillAck, got {other:?}"),
         }
 
-        // 5. Ping -> Pong, Reset -> ResetAck, Close cleanly.
         client
             .send(WsMessage::Text(r#"{"type":"ping"}"#.to_string().into()))
             .await
@@ -2114,8 +1997,6 @@ mod tests {
             session.mark_prefilled(tokens);
         }
 
-        // Verify `plan_commit` produces exact token-for-token parity with `Qwen4ChatEncoder`
-        // (`add_generation_prompt: true`).
         let final_text = "Explain how the hello world works in Perence.";
         let commit_tokens = session
             .plan_commit(Some(final_text.to_string()), None, None, None, None, &tok)
@@ -2199,7 +2080,7 @@ mod tests {
             ) -> std::pin::Pin<
                 Box<
                     dyn Future<
-                            Output = Result<mpsc::UnboundedReceiver<WsCommitEvent>, String>,
+                            Output = Result<mpsc::Receiver<WsCommitEvent>, String>,
                         > + Send
                         + '_,
                 >,
@@ -2207,16 +2088,16 @@ mod tests {
                 Box::pin(async move {
                     let prompt_len = req.prompt_tokens.len();
                     *self.commit_tokens_seen.lock().await = Some(req.prompt_tokens);
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    let _ = tx.send(WsCommitEvent::Token {
+                    let (tx, rx) = mpsc::channel(4);
+                    let _ = tx.try_send(WsCommitEvent::Token {
                         delta: "Hello".to_string(),
                         reasoning_delta: None,
                     });
-                    let _ = tx.send(WsCommitEvent::Token {
+                    let _ = tx.try_send(WsCommitEvent::Token {
                         delta: " world".to_string(),
                         reasoning_delta: None,
                     });
-                    let _ = tx.send(WsCommitEvent::Done {
+                    let _ = tx.try_send(WsCommitEvent::Done {
                         finish_reason: "stop".to_string(),
                         prompt_tokens: prompt_len,
                         completion_tokens: 2,
@@ -2271,14 +2152,12 @@ mod tests {
             .await
             .expect("ws connect during boot");
 
-        // 1. Server immediately accepts and announces waking state (never 503).
         let msg0: WsPrefillServerMsg = serde_json::from_str(
             client.next().await.expect("waking").expect("ok").to_text().expect("txt"),
         )
         .expect("parse waking");
         assert!(matches!(msg0, WsPrefillServerMsg::SessionState { ref state, .. } if state == "waking"));
 
-        // 2. While still waking, ping responds immediately, and system + image + 3 rapid drafts buffer.
         client
             .send(WsMessage::Text(r#"{"type":"ping"}"#.to_string().into()))
             .await
@@ -2328,7 +2207,6 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
-        // 3. Engine reaches prefill_ready!
         let backend: Arc<dyn WsSessionBackend> = Arc::new(MockBackend {
             prefill_calls: Arc::clone(&prefill_calls),
             image_calls: Arc::clone(&image_calls),
@@ -2346,7 +2224,6 @@ mod tests {
             )))
             .ok();
 
-        // Expect Ready -> system PrefillAck -> ImageAck -> ONLY latest draft (seq=3) PrefillAck.
         let mut received = Vec::new();
         for _ in 0..4 {
             let raw = client.next().await.expect("frame").expect("ok");
@@ -2368,11 +2245,9 @@ mod tests {
             WsPrefillServerMsg::PrefillAck { ref stage, seq: Some(3), .. } if stage == "draft"
         ));
 
-        // Coalescing verified: only 2 prefills ran (system + seq=3), NOT 4!
         assert_eq!(prefill_calls.lock().await.len(), 2);
         assert_eq!(image_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 4. Send commit on the SAME WebSocket and receive streamed tokens + Done!
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2464,17 +2339,17 @@ mod tests {
             ) -> std::pin::Pin<
                 Box<
                     dyn Future<
-                            Output = Result<mpsc::UnboundedReceiver<WsCommitEvent>, String>,
+                            Output = Result<mpsc::Receiver<WsCommitEvent>, String>,
                         > + Send
                         + '_,
                 >,
             > {
                 Box::pin(async move {
-                    let (tx, rx) = mpsc::unbounded_channel();
+                    let (tx, rx) = mpsc::channel(4);
                     let stop_flag = req.stop_flag;
                     let cancel_observed = Arc::clone(&self.cancel_observed);
                     tokio::spawn(async move {
-                        let _ = tx.send(WsCommitEvent::Token {
+                        let _ = tx.try_send(WsCommitEvent::Token {
                             delta: "Start".to_string(),
                             reasoning_delta: None,
                         });
@@ -2541,7 +2416,6 @@ mod tests {
         let (mut client, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         let _ready = client.next().await.unwrap().unwrap();
 
-        // System first.
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2556,7 +2430,6 @@ mod tests {
             .unwrap();
         let _sys_ack = client.next().await.unwrap().unwrap();
 
-        // Send draft 1 (blocks on gate), then rapid drafts 2, 3, 4 while draft 1 is in flight.
         for (seq, text) in [
             (1u64, "Explain "),
             (2, "Explain how "),
@@ -2589,10 +2462,8 @@ mod tests {
             serde_json::from_str(client.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert!(matches!(ack1, WsPrefillServerMsg::PrefillAck { seq: Some(1), .. }));
         assert!(matches!(ack2, WsPrefillServerMsg::PrefillAck { seq: Some(4), .. }));
-        // Only draft 1 and coalesced draft 4 ran (drafts 2 & 3 were dropped!).
         assert_eq!(draft_dispatches.lock().await.len(), 2);
 
-        // Commit then immediately cancel mid-stream.
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2618,7 +2489,6 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         assert!(cancel_observed.load(Ordering::SeqCst));
 
-        // Socket stays alive after cancel!
         client
             .send(WsMessage::Text(r#"{"type":"ping"}"#.to_string().into()))
             .await
@@ -2651,8 +2521,6 @@ mod tests {
         for b in 0u8..=255u8 {
             ranks.insert(vec![b], b as i32);
         }
-        // Explicit multi-byte BPE merge for `!\n` that `QWEN4_PAT_STR` groups into one piece
-        // (` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`).
         ranks.insert(b"!\n".to_vec(), 256);
         ranks.insert(b"Hello".to_vec(), 257);
         ranks.insert(b"world".to_vec(), 258);
@@ -2679,11 +2547,9 @@ mod tests {
             )
             .expect("apply_system");
 
-        // Draft caches `Hello!` as the last stable prefix (followed by trailing space).
         let _ = session
             .plan_draft(Some("Hello! ".to_string()), None, false, Some(1), &tok)
             .expect("draft");
-        // Commit extends `Hello!` with `\nworld`.
         let ws_tokens = session
             .plan_commit(
                 Some("Hello!\nworld".to_string()),
@@ -2790,7 +2656,7 @@ mod tests {
             ) -> std::pin::Pin<
                 Box<
                     dyn std::future::Future<
-                            Output = Result<mpsc::UnboundedReceiver<WsCommitEvent>, String>,
+                            Output = Result<mpsc::Receiver<WsCommitEvent>, String>,
                         > + Send
                         + '_,
                 >,
@@ -2798,8 +2664,8 @@ mod tests {
                 let cap = Arc::clone(&self.captured);
                 Box::pin(async move {
                     *cap.lock().await = Some(req);
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    let _ = tx.send(WsCommitEvent::Done {
+                    let (tx, rx) = mpsc::channel(4);
+                    let _ = tx.try_send(WsCommitEvent::Done {
                         finish_reason: "stop".to_string(),
                         prompt_tokens: 1,
                         completion_tokens: 0,
@@ -2852,7 +2718,6 @@ mod tests {
                 .unwrap();
         let _ready_msg = client.next().await.unwrap().unwrap();
 
-        // System frame disables thinking (`enable_thinking: false`).
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2868,7 +2733,6 @@ mod tests {
             .unwrap();
         let _sys_ack = client.next().await.unwrap().unwrap();
 
-        // Attach one URL image and one sha256-only image.
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2895,7 +2759,6 @@ mod tests {
             .unwrap();
         let _img_ack2 = client.next().await.unwrap().unwrap();
 
-        // Commit omits `enable_thinking` and `reasoning_effort` (must inherit Off!).
         client
             .send(WsMessage::Text(
                 serde_json::json!({
@@ -2930,7 +2793,6 @@ mod tests {
             ]
         );
 
-        // Prompt tokens must match Qwen4ChatEncoder with 2 image parts + text + thinking off.
         let expected_msgs = vec![
             ChatMessage::system("Describe attached images."),
             ChatMessage {

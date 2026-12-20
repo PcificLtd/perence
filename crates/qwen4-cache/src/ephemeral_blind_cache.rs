@@ -1,25 +1,3 @@
-//! Two-factor blind encrypted RAM cache for per-run state that must survive between turns
-//! without the server being able to read it while the client is away.
-//!
-//! Every sealed object needs two independent secrets to decrypt:
-//!
-//! 1. the client-held `client_key` (sent per request in `x-perence-cache-key`), which this cache
-//!    never stores, indexes, or logs; only a salted HKDF confirmation tag of it is kept, and
-//! 2. a server-held random [`ObjectEraseSecret`] per sealed object, which lives only in RAM.
-//!
-//! Zeroizing the erase secrets (on [`EphemeralRunCache::delete_run`], expiry, or budget eviction)
-//! makes any retained ciphertext permanently undecryptable even to a holder of the client key,
-//! so deletion is a cryptographic erasure of 32 bytes per object rather than a memory scrub.
-//!
-//! Nothing here touches disk. Runs live at most [`MAX_RUN_TTL_SECS`] from creation, each object
-//! at most its own sealing request's lifetime within that, and a deleted run leaves a
-//! content-free tombstone until its original deadline so a late retry cannot recreate it.
-//!
-//! Runs are keyed by `(tenant_id, run_id)`, so independent tenants can use the same local run
-//! name side by side; the tenant and client-key checks still apply within each run.
-//!
-//! Time is passed in as unix seconds so tests can move it.
-
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
@@ -35,24 +13,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::run_fence::{RunDeletionFence, RunGeneration};
 
-/// Version bound into every chunk's AAD.
 pub const FORMAT_VERSION: u16 = 1;
-/// Plaintext bytes per AES-256-GCM chunk (256 KiB).
 pub const CHUNK_BYTES: usize = 256 * 1024;
-/// Hard ceiling on a run's lifetime, counted from its creation.
-pub const MAX_RUN_TTL_SECS: u64 = 300;
-/// Full AES-GCM authentication tag per chunk.
+pub const MAX_RUN_TTL_SECS: u64 = 3600;
 pub const TAG_BYTES: usize = 16;
-/// Upper bound on every identifier (tenant, run, tool, release, object id).
 pub const MAX_FIELD_BYTES: usize = 1024;
 
 const CLIENT_SUBKEY_LABEL: &[u8] = b"perence-kv-v1";
 const OBJECT_KEY_LABEL: &[u8] = b"perence-object-v1";
 const CONFIRM_LABEL: &[u8] = b"perence-confirm-v1";
-/// Most threads one object's chunk encryption or decryption fans out to.
 const PARALLEL_CRYPTO_THREADS: usize = 8;
-/// Objects with fewer chunks (under 2 MiB) are processed inline: spawning threads would cost
-/// more than the AES-GCM work it splits.
 const PARALLEL_CRYPTO_MIN_CHUNKS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,15 +72,11 @@ pub enum BlindCacheError {
     MemoryProtectionUnavailable(String),
 }
 
-/// What protection erase-secret pages get from the OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryProtectionMode {
-    /// No `madvise` / `mlock` calls.
     #[default]
     Off,
-    /// Try `MADV_DONTDUMP` + `mlock`; carry on if the container forbids them.
     BestEffort,
-    /// Refuse to seal unless both protections succeed.
     Strict,
 }
 
@@ -122,12 +88,10 @@ pub struct MemoryProtectionStatus {
 
 #[derive(Debug, Clone)]
 pub struct EphemeralRunCacheConfig {
-    /// Budget for sealed ciphertext plus tags across all runs.
     pub max_bytes: usize,
     pub memory_protection: MemoryProtectionMode,
 }
 
-/// Identity and model binding shared by every object in a run.
 #[derive(Debug, Clone, Copy)]
 pub struct RunBinding<'a> {
     pub tenant_id: &'a str,
@@ -142,13 +106,9 @@ pub struct SealRequest<'a> {
     pub binding: RunBinding<'a>,
     pub kind: ObjectKind,
     pub object_id: &'a str,
-    /// Requested lifetime of the object, clamped to [`MAX_RUN_TTL_SECS`] and to the run's
-    /// deadline (which a seal that creates the run sets from it); `0` stores nothing.
     pub ttl_secs: u64,
     pub turn: Option<u64>,
     pub now_unix: u64,
-    /// The deletion fence and the ticket the sealing request was admitted with: a seal whose
-    /// run was deleted after that admission is refused, even when no run existed to tombstone.
     pub deletion_fence: Option<(&'a RunDeletionFence, RunGeneration)>,
 }
 
@@ -168,15 +128,9 @@ pub enum SealOutcome {
         chunk_count: u32,
         expires_at_unix: u64,
     },
-    /// `ttl_secs == 0`: the client asked that nothing outlive the request.
     SkippedZeroTtl,
 }
 
-/// Server-held second factor of one sealed object.
-///
-/// When OS memory protection is requested, secrets live in dedicated page-aligned `mmap` slabs
-/// rather than the general malloc heap so empty pages are cleanly `munlock`ed and `munmap`ped
-/// without leaking locked pages across requests.
 struct ObjectEraseSecret {
     storage: SecretStorage,
 }
@@ -191,8 +145,6 @@ enum SecretStorage {
     },
 }
 
-// SAFETY: `Slab` uniquely owns its 32-byte slot inside a slab page that remains mapped until
-// this `ObjectEraseSecret` returns the slot in `Drop`.
 unsafe impl Send for SecretStorage {}
 unsafe impl Sync for SecretStorage {}
 
@@ -249,27 +201,20 @@ struct SealedObject {
 
 #[derive(Debug)]
 struct StoredObject {
-    /// Shared so an open can take the ciphertext out from under the cache lock with a refcount
-    /// bump instead of a copy.
     sealed: Arc<SealedObject>,
     erase_secret: ObjectEraseSecret,
 }
 
-/// AES-256-GCM key of one object generation, wiped on drop.
 type ObjectKey = Zeroizing<[u8; 32]>;
 
-/// A run's identity in the cache: `(tenant_id, run_id)`.
 type RunKey = (String, String);
 
 fn run_key(tenant_id: &str, run_id: &str) -> RunKey {
     (tenant_id.to_owned(), run_id.to_owned())
 }
 
-/// Everything a seal reserved under the lock, carried across the unlocked encryption phase.
 struct SealPlan {
     run_key: RunKey,
-    /// `created_seq` of the run at reservation time, so a run deleted and recreated while this
-    /// seal was encrypting is not mistaken for the original.
     run_seq: u64,
     created_run: bool,
     object_id: String,
@@ -288,6 +233,8 @@ struct RunState {
     manifest_sha256: [u8; 32],
     expires_at_unix: u64,
     created_seq: u64,
+    last_access_seq: u64,
+    access_count: u64,
     confirm_salt: [u8; 32],
     confirm_tag: [u8; 32],
     latest_turn: Option<u64>,
@@ -296,13 +243,11 @@ struct RunState {
     bytes: usize,
 }
 
-/// RAM-only, two-factor encrypted per-run cache. Wrap in a `Mutex` to share across tasks; every
-/// mutation takes `&mut self`, so `delete_run` is atomic with respect to seals and opens.
 #[derive(Debug)]
 pub struct EphemeralRunCache {
     config: EphemeralRunCacheConfig,
+    max_run_ttl_secs: u64,
     runs: HashMap<RunKey, RunState>,
-    /// `(tenant_id, run_id) -> original deadline`. Holds no key or content.
     tombstones: HashMap<RunKey, u64>,
     bytes_used: usize,
     seq: u64,
@@ -312,11 +257,21 @@ impl EphemeralRunCache {
     pub fn new(config: EphemeralRunCacheConfig) -> Self {
         Self {
             config,
+            max_run_ttl_secs: MAX_RUN_TTL_SECS,
             runs: HashMap::new(),
             tombstones: HashMap::new(),
             bytes_used: 0,
             seq: 0,
         }
+    }
+
+    pub fn with_max_run_ttl_secs(mut self, max_run_ttl_secs: u64) -> Self {
+        self.max_run_ttl_secs = max_run_ttl_secs.max(1);
+        self
+    }
+
+    pub fn max_run_ttl_secs(&self) -> u64 {
+        self.max_run_ttl_secs
     }
 
     pub fn bytes_used(&self) -> usize {
@@ -331,8 +286,6 @@ impl EphemeralRunCache {
         self.tombstones.len()
     }
 
-    /// Encrypts `plaintext` under `client_key` and a fresh server erase secret, creating the run
-    /// on first use. Re-sealing an `object_id` replaces it with a new generation.
     pub fn seal_object(
         &mut self,
         client_key: &[u8; 32],
@@ -347,8 +300,6 @@ impl EphemeralRunCache {
         self.finish_seal(plan, chunks, req.deletion_fence)
     }
 
-    /// Validates and authorizes the seal, creates the run if needed, reserves a generation, and
-    /// derives the object key. Returns `None` for `ttl_secs == 0`.
     fn begin_seal(
         &mut self,
         client_key: &[u8; 32],
@@ -356,7 +307,7 @@ impl EphemeralRunCache {
         total_len: usize,
     ) -> Result<Option<(SealPlan, ObjectKey)>, BlindCacheError> {
         validate_binding(&req.binding, req.object_id)?;
-        let ttl_secs = req.ttl_secs.min(MAX_RUN_TTL_SECS);
+        let ttl_secs = req.ttl_secs.min(self.max_run_ttl_secs);
         if ttl_secs == 0 {
             return Ok(None);
         }
@@ -420,7 +371,6 @@ impl EphemeralRunCache {
             kind: req.kind,
             object_id: req.object_id.to_owned(),
             generation,
-            // A later, shorter-lived turn never inherits the run's longer deadline.
             expires_at_unix: run.expires_at_unix.min(now.saturating_add(ttl_secs)),
             total_len: total_len as u64,
             chunk_count: chunk_count_u32,
@@ -440,16 +390,12 @@ impl EphemeralRunCache {
         Ok(Some((plan, object_key)))
     }
 
-    /// Stores the encrypted chunks unless the run was deleted (here or through the fence),
-    /// replaced, or advanced past this seal's turn meanwhile; a discarded plan's erase secret
-    /// is zeroized on drop.
     fn finish_seal(
         &mut self,
         plan: SealPlan,
         chunks: Vec<SealedChunk>,
         deletion_fence: Option<(&RunDeletionFence, RunGeneration)>,
     ) -> Result<SealOutcome, BlindCacheError> {
-        // `begin_seal` cleared any expired tombstone, so one present now means `delete_run`.
         if self.tombstones.contains_key(&plan.run_key) {
             return Err(BlindCacheError::RunClosed);
         }
@@ -472,11 +418,11 @@ impl EphemeralRunCache {
         self.bytes_used -= freed;
         let needed = plan.needed;
         while self.bytes_used + needed > self.config.max_bytes {
-            let Some(oldest) = self
+            let Some(victim) = self
                 .runs
                 .iter()
                 .filter(|(id, _)| **id != plan.run_key)
-                .min_by_key(|(_, r)| r.created_seq)
+                .min_by_key(|(_, r)| (r.access_count >= 2, r.last_access_seq, r.created_seq))
                 .map(|(id, _)| id.clone())
             else {
                 self.drop_empty_created_run(&plan);
@@ -485,9 +431,11 @@ impl EphemeralRunCache {
                     max_bytes: self.config.max_bytes,
                 });
             };
-            self.remove_run(&oldest);
+            self.remove_run(&victim);
         }
 
+        self.seq += 1;
+        let access_seq = self.seq;
         let run = self
             .runs
             .get_mut(&plan.run_key)
@@ -495,6 +443,8 @@ impl EphemeralRunCache {
         let generation = plan.header.generation;
         let chunk_count = plan.header.chunk_count;
         let expires_at_unix = plan.header.expires_at_unix;
+        run.last_access_seq = access_seq;
+        run.access_count = run.access_count.saturating_add(1);
         run.objects.insert(
             plan.object_id,
             StoredObject {
@@ -518,7 +468,6 @@ impl EphemeralRunCache {
         })
     }
 
-    /// Undoes the run a refused seal created, unless another seal has stored into it since.
     fn drop_empty_created_run(&mut self, plan: &SealPlan) {
         if plan.created_run
             && self
@@ -530,8 +479,6 @@ impl EphemeralRunCache {
         }
     }
 
-    /// Authenticates the run and the client key, then decrypts the object into a buffer that
-    /// zeroizes itself on drop. Any chunk failing authentication wipes the partial buffer.
     pub fn open_object(
         &mut self,
         client_key: &[u8; 32],
@@ -544,7 +491,6 @@ impl EphemeralRunCache {
         Ok(plaintext)
     }
 
-    /// Authorizes the open and returns a shared handle to the ciphertext plus its object key.
     fn begin_open(
         &mut self,
         client_key: &[u8; 32],
@@ -596,14 +542,17 @@ impl EphemeralRunCache {
 
     fn finish_open(&mut self, req: OpenRequest<'_>) {
         let key = run_key(req.binding.tenant_id, req.binding.run_id);
-        if let (Some(turn), Some(run)) = (req.turn, self.runs.get_mut(&key)) {
-            run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
+        self.seq += 1;
+        let access_seq = self.seq;
+        if let Some(run) = self.runs.get_mut(&key) {
+            run.last_access_seq = access_seq;
+            run.access_count = run.access_count.saturating_add(1);
+            if let Some(turn) = req.turn {
+                run.latest_turn = Some(run.latest_turn.map_or(turn, |t| t.max(turn)));
+            }
         }
     }
 
-    /// Closes the run: zeroizes every erase secret (making retained ciphertext undecryptable),
-    /// drops the ciphertexts, and leaves a content-free tombstone until the run's original
-    /// deadline. Returns `false` if the tenant has no such run.
     pub fn delete_run(&mut self, tenant_id: &str, run_id: &str) -> bool {
         let key = run_key(tenant_id, run_id);
         let Some(deadline) = self.runs.get(&key).map(|r| r.expires_at_unix) else {
@@ -614,9 +563,6 @@ impl EphemeralRunCache {
         true
     }
 
-    /// Closes the run after its declared final turn, as [`Self::delete_run`] does, but only for
-    /// a caller that proves it holds the run's client key: a request whose key failed to open
-    /// the run is no evidence that it owns it.
     pub fn close_run(
         &mut self,
         client_key: &[u8; 32],
@@ -632,8 +578,6 @@ impl EphemeralRunCache {
         Ok(())
     }
 
-    /// Erases and frees every run past its deadline and every object past its own deadline,
-    /// and drops expired tombstones. Returns the number of runs evicted.
     pub fn evict_expired(&mut self, now_unix: u64) -> usize {
         self.tombstones
             .retain(|_, &mut deadline| now_unix < deadline);
@@ -686,6 +630,8 @@ impl RunState {
             manifest_sha256: b.manifest_sha256,
             expires_at_unix: now_unix.saturating_add(ttl_secs),
             created_seq,
+            last_access_seq: created_seq,
+            access_count: 0,
             confirm_salt,
             confirm_tag,
             latest_turn: None,
@@ -695,7 +641,6 @@ impl RunState {
         })
     }
 
-    /// Tenant, then constant-time key confirmation, then model binding, then turn order.
     fn authorize(
         &self,
         client_key: &[u8; 32],
@@ -717,7 +662,6 @@ impl RunState {
         Ok(())
     }
 
-    /// Tenant, then constant-time confirmation of the client key.
     fn confirm_owner(
         &self,
         client_key: &[u8; 32],
@@ -734,7 +678,6 @@ impl RunState {
         Ok(())
     }
 
-    /// Erases and drops one object; returns the bytes freed.
     fn remove_object(&mut self, object_id: &str) -> Option<usize> {
         let mut old = self.objects.remove(object_id)?;
         old.erase_secret.erase();
@@ -780,7 +723,6 @@ impl ObjectEraseSecret {
                             ptr,
                         },
                     };
-                    // SAFETY: `out` uniquely owns the 32-byte slot at `ptr`.
                     let bytes = unsafe { &mut *ptr };
                     fill_random(&mut bytes[..])?;
                     Ok(out)
@@ -803,7 +745,6 @@ impl ObjectEraseSecret {
             SecretStorage::Heap(secret) => secret,
             #[cfg(unix)]
             SecretStorage::Slab { ptr, .. } => {
-                // SAFETY: slot remains mapped and exclusively owned for the lifetime of `self`.
                 unsafe { &**ptr }
             }
         }
@@ -814,7 +755,6 @@ impl ObjectEraseSecret {
             SecretStorage::Heap(secret) => secret.zeroize(),
             #[cfg(unix)]
             SecretStorage::Slab { ptr, .. } => {
-                // SAFETY: slot remains mapped and exclusively owned for the lifetime of `self`.
                 unsafe { (&mut **ptr).zeroize() };
             }
         }
@@ -831,8 +771,6 @@ struct ProtectedSlabPage {
     live_count: usize,
 }
 
-// SAFETY: `ProtectedSlabPage` pointers are only handed out to unique `ObjectEraseSecret` owners
-// and unmapped only when `live_count == 0`.
 #[cfg(unix)]
 unsafe impl Send for ProtectedSlabPage {}
 
@@ -858,18 +796,14 @@ impl ProtectedSecretSlab {
             }
             if let Some(slot_idx) = page.free_slots.pop() {
                 page.live_count += 1;
-                // SAFETY: `slot_idx * 32 + 32 <= page.len` and `base` is page-aligned (>= 32).
                 let ptr = unsafe { page.base.add(slot_idx * 32) as *mut [u8; 32] };
                 return Ok((page_id, slot_idx, ptr));
             }
         }
-        // Allocate a dedicated anonymous page isolated from the general allocator heap.
-        // SAFETY: sysconf has no memory-safety preconditions.
         let page_size = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
             p if p > 0 => p as usize,
             _ => 4096,
         };
-        // SAFETY: anonymous private mmap with valid length and protection flags.
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -889,7 +823,6 @@ impl ProtectedSecretSlab {
         let base = raw as *mut u8;
         #[cfg(target_os = "linux")]
         let (excluded, locked) = {
-            // SAFETY: `[base, base + page_size)` is a freshly mapped anonymous page.
             let excluded =
                 unsafe { libc::madvise(base as *mut libc::c_void, page_size, libc::MADV_DONTDUMP) }
                     == 0;
@@ -900,7 +833,6 @@ impl ProtectedSecretSlab {
         let (excluded, locked) = (false, false);
 
         if strict && !(excluded && locked) {
-            // SAFETY: release the freshly mapped page before returning an error.
             unsafe {
                 if locked {
                     let _ = libc::munlock(base as *const libc::c_void, page_size);
@@ -944,7 +876,6 @@ impl ProtectedSecretSlab {
             false
         };
         if should_unmap && let Some(page) = self.pages.remove(&page_id) {
-            // SAFETY: `live_count == 0`, so no `ObjectEraseSecret` references this page anymore.
             unsafe {
                 if page.locked_in_ram {
                     let _ = libc::munlock(page.base as *const libc::c_void, page.len);
@@ -966,7 +897,6 @@ fn secret_slab() -> &'static Mutex<ProtectedSecretSlab> {
     SLAB.get_or_init(|| Mutex::new(ProtectedSecretSlab::new()))
 }
 
-/// Number of dedicated protected slab pages currently mapped for [`ObjectEraseSecret`] slots.
 #[cfg(all(test, unix))]
 pub(crate) fn protected_secret_slab_page_count() -> usize {
     secret_slab().lock().unwrap().page_count()
@@ -982,7 +912,6 @@ impl SealedObject {
 }
 
 impl ObjectHeader {
-    /// Length-prefixed big-endian encoding of every field plus the chunk's position.
     fn aad(&self, chunk_idx: u32, chunk_len: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&self.format_version.to_be_bytes());
@@ -1002,7 +931,6 @@ impl ObjectHeader {
     }
 }
 
-/// `true` without a fence; otherwise whether no deletion of the run followed the admission.
 fn fence_admits(
     deletion_fence: Option<(&RunDeletionFence, RunGeneration)>,
     tenant_id: &str,
@@ -1030,7 +958,6 @@ fn validate_binding(b: &RunBinding<'_>, object_id: &str) -> Result<(), BlindCach
 }
 
 fn push_field(out: &mut Vec<u8>, field: &[u8]) {
-    // Fields are capped at MAX_FIELD_BYTES, so the length always fits in a u32.
     out.extend_from_slice(&(field.len() as u32).to_be_bytes());
     out.extend_from_slice(field);
 }
@@ -1091,15 +1018,12 @@ fn chunk_range(idx: usize, total_len: usize) -> Range<usize> {
     start..(start + CHUNK_BYTES).min(total_len)
 }
 
-/// `[0u8; 8] || chunk_idx (big-endian u32)`. Reuse across objects is safe because every
-/// object generation gets a fresh random salt and erase secret, hence a unique key.
 fn chunk_nonce(chunk_idx: u32) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     nonce[8..].copy_from_slice(&chunk_idx.to_be_bytes());
     nonce
 }
 
-/// Threads to split `chunk_count` chunks across: inline below [`PARALLEL_CRYPTO_MIN_CHUNKS`].
 fn crypto_workers(chunk_count: usize, max_threads: usize) -> usize {
     if chunk_count < PARALLEL_CRYPTO_MIN_CHUNKS {
         1
@@ -1108,21 +1032,6 @@ fn crypto_workers(chunk_count: usize, max_threads: usize) -> usize {
     }
 }
 
-/// Starts one chunk encryption or decryption worker on the service's CPUs, so an object opened
-/// on the pinned GPU worker still spreads across cores instead of sharing the worker's one.
-fn spawn_crypto_worker<'scope, T: Send + 'scope>(
-    scope: &'scope std::thread::Scope<'scope, '_>,
-    work: impl FnOnce() -> T + Send + 'scope,
-) -> std::thread::ScopedJoinHandle<'scope, T> {
-    scope.spawn(|| {
-        crate::thread_affinity::restore_service_cpus();
-        work()
-    })
-}
-
-/// Encrypts every chunk of `plaintext`. Each chunk has its own nonce and AAD, so splitting the
-/// chunks across threads produces exactly the ciphertext and tags a single thread would. All
-/// threads share one borrowed cipher, so no copy of the key schedule is made per thread.
 fn encrypt_chunks(
     key: &[u8; 32],
     header: &ObjectHeader,
@@ -1151,29 +1060,24 @@ fn encrypt_chunks(
     if workers == 1 {
         return (0..chunk_count).map(seal_one).collect();
     }
+    let pool = crate::thread_affinity::p_core_pool();
+    let workers = workers.min(pool.worker_count()).max(1);
     let per_worker = chunk_count.div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..chunk_count)
-            .step_by(per_worker)
-            .map(|first| {
-                let seal_one = &seal_one;
-                spawn_crypto_worker(scope, move || {
-                    (first..(first + per_worker).min(chunk_count))
-                        .map(seal_one)
-                        .collect::<Result<Vec<_>, _>>()
-                })
-            })
-            .collect();
-        let mut chunks = Vec::with_capacity(chunk_count);
-        for handle in handles {
-            chunks.extend(handle.join().expect("chunk encryption worker panicked")?);
-        }
-        Ok(chunks)
-    })
+    let groups = chunk_count.div_ceil(per_worker);
+    let nested = pool.parallel_try_map(groups, |group| {
+        let first = group * per_worker;
+        let end = (first + per_worker).min(chunk_count);
+        (first..end)
+            .map(seal_one)
+            .collect::<Result<Vec<_>, BlindCacheError>>()
+    })?;
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for group in nested {
+        chunks.extend(group);
+    }
+    Ok(chunks)
 }
 
-/// Checks the object's shape before anything is allocated, so a forged `total_len` cannot
-/// force a huge buffer. Returns the plaintext length.
 fn check_structure(sealed: &SealedObject) -> Result<usize, BlindCacheError> {
     let h = &sealed.header;
     let total_len = usize::try_from(h.total_len).map_err(|_| BlindCacheError::IntegrityFailure)?;
@@ -1193,8 +1097,6 @@ fn check_structure(sealed: &SealedObject) -> Result<usize, BlindCacheError> {
     Ok(total_len)
 }
 
-/// Decrypts and authenticates every chunk, in parallel for large objects. Any chunk failing
-/// authentication wipes the whole output buffer.
 fn decrypt_chunks(
     key: &[u8; 32],
     sealed: &SealedObject,
@@ -1219,37 +1121,42 @@ fn decrypt_chunks(
         }
     };
     let mut out = Zeroizing::new(vec![0u8; total_len]);
-    let mut dsts: Vec<&mut [u8]> = out.chunks_mut(CHUNK_BYTES).collect();
-    if dsts.is_empty() {
-        // An empty object is still one authenticated (empty) chunk.
-        dsts.push(&mut []);
-    }
-    let workers = crypto_workers(dsts.len(), max_threads);
+    let chunk_count = sealed.chunks.len();
+    let workers = crypto_workers(chunk_count, max_threads);
     let authentic = if workers == 1 {
+        let mut dsts: Vec<&mut [u8]> = out.chunks_mut(CHUNK_BYTES).collect();
+        if dsts.is_empty() {
+            dsts.push(&mut []);
+        }
         dsts.iter_mut()
             .enumerate()
             .all(|(idx, dst)| open_one(idx, dst))
     } else {
-        let per_worker = dsts.len().div_ceil(workers);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = dsts
-                .chunks_mut(per_worker)
-                .enumerate()
-                .map(|(group, group_dsts)| {
-                    let open_one = &open_one;
-                    spawn_crypto_worker(scope, move || {
-                        group_dsts
-                            .iter_mut()
-                            .enumerate()
-                            .all(|(j, dst)| open_one(group * per_worker + j, dst))
-                    })
-                })
-                .collect();
-            // Workers not joined after a failure are still joined when the scope ends.
-            handles
-                .into_iter()
-                .all(|handle| handle.join().expect("chunk decryption worker panicked"))
-        })
+        let pool = crate::thread_affinity::p_core_pool();
+        let workers = workers.min(pool.worker_count()).max(1);
+        let per_worker = chunk_count.div_ceil(workers);
+        let groups = chunk_count.div_ceil(per_worker);
+        let out_base = out.as_mut_ptr() as usize;
+        let ok = std::sync::atomic::AtomicBool::new(true);
+        pool.parallel_for(groups, |group| {
+            let first = group * per_worker;
+            let end = (first + per_worker).min(chunk_count);
+            for idx in first..end {
+                let start_byte = idx * CHUNK_BYTES;
+                let end_byte = (start_byte + CHUNK_BYTES).min(total_len);
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (out_base + start_byte) as *mut u8,
+                        end_byte - start_byte,
+                    )
+                };
+                if !open_one(idx, dst) {
+                    ok.store(false, std::sync::atomic::Ordering::Release);
+                    break;
+                }
+            }
+        });
+        ok.load(std::sync::atomic::Ordering::Acquire)
     };
     if !authentic {
         out.zeroize();
@@ -1276,12 +1183,6 @@ fn fill_random(buf: &mut [u8]) -> Result<(), BlindCacheError> {
 #[cfg(test)]
 type SealPhase2Hook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// [`EphemeralRunCache`] shareable across threads by `&self`, holding its lock only for
-/// bookkeeping. Each seal and open runs in three phases: authorize and reserve under the lock,
-/// encrypt or decrypt every 256 KiB chunk with the lock released (in parallel for objects of
-/// 2 MiB or more), then publish or record the result under the lock. A large seal therefore no
-/// longer stalls opens of other runs for the length of its encryption, and a `delete_run` that
-/// lands mid-encryption wins: the finished ciphertext is discarded and its erase secret wiped.
 pub struct ConcurrentEphemeralRunCache {
     inner: Mutex<EphemeralRunCache>,
     #[cfg(test)]
@@ -1323,7 +1224,6 @@ impl ConcurrentEphemeralRunCache {
         self.lock().tombstone_count()
     }
 
-    /// Same contract as [`EphemeralRunCache::seal_object`], with encryption done unlocked.
     pub fn seal_object(
         &self,
         client_key: &[u8; 32],
@@ -1340,7 +1240,6 @@ impl ConcurrentEphemeralRunCache {
         self.lock().finish_seal(plan, chunks, req.deletion_fence)
     }
 
-    /// Same contract as [`EphemeralRunCache::open_object`], with decryption done unlocked.
     pub fn open_object(
         &self,
         client_key: &[u8; 32],
@@ -1353,12 +1252,10 @@ impl ConcurrentEphemeralRunCache {
         Ok(plaintext)
     }
 
-    /// See [`EphemeralRunCache::delete_run`]. A seal of this run still encrypting is discarded.
     pub fn delete_run(&self, tenant_id: &str, run_id: &str) -> bool {
         self.lock().delete_run(tenant_id, run_id)
     }
 
-    /// See [`EphemeralRunCache::close_run`].
     pub fn close_run(
         &self,
         client_key: &[u8; 32],
@@ -1368,12 +1265,10 @@ impl ConcurrentEphemeralRunCache {
         self.lock().close_run(client_key, tenant_id, run_id)
     }
 
-    /// See [`EphemeralRunCache::evict_expired`].
     pub fn evict_expired(&self, now_unix: u64) -> usize {
         self.lock().evict_expired(now_unix)
     }
 
-    /// Installs a callback run at the start of every seal's unlocked encryption phase.
     #[cfg(test)]
     fn set_seal_phase2_hook(&self, hook: Box<dyn Fn(&str) + Send + Sync>) {
         *self.seal_phase2_hook.lock().unwrap() = Some(Arc::from(hook));
@@ -1388,12 +1283,6 @@ impl ConcurrentEphemeralRunCache {
     }
 }
 
-/// Best-effort: excludes the pages holding `region` from core dumps (`MADV_DONTDUMP`) and
-/// pins them in RAM (`mlock`) so a secret is never written to swap. Unprivileged containers
-/// often refuse `mlock`; that is reported in the status, or as an error when `strict`.
-///
-/// The pages are never unlocked, because a heap page can hold several secrets and `mlock` does
-/// not nest; the lock is released when the process exits.
 #[cfg(target_os = "linux")]
 pub fn protect_secret_region(
     region: &[u8],
@@ -1405,7 +1294,6 @@ pub fn protect_secret_region(
             locked_in_ram: true,
         });
     }
-    // SAFETY: sysconf has no memory-safety preconditions.
     let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
         p if p > 0 => p as usize,
         _ => 4096,
@@ -1413,12 +1301,8 @@ pub fn protect_secret_region(
     let addr = region.as_ptr() as usize;
     let start = addr & !(page - 1);
     let len = (addr + region.len()).div_ceil(page) * page - start;
-    // SAFETY: [start, start + len) covers only whole pages that contain `region`, which is a
-    // live borrowed allocation, so the range is mapped. madvise(MADV_DONTDUMP) and mlock change
-    // dump and paging attributes only and never touch page contents.
     let excluded_from_core_dumps =
         unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_DONTDUMP) } == 0;
-    // SAFETY: as above.
     let locked_in_ram = unsafe { libc::mlock(start as *const libc::c_void, len) } == 0;
     let status = MemoryProtectionStatus {
         excluded_from_core_dumps,
@@ -1433,7 +1317,6 @@ pub fn protect_secret_region(
     Ok(status)
 }
 
-/// `MADV_DONTDUMP` is Linux-only; elsewhere nothing is protected, and `strict` refuses.
 #[cfg(not(target_os = "linux"))]
 pub fn protect_secret_region(
     _region: &[u8],
@@ -1459,11 +1342,6 @@ mod tests {
     const MANIFEST: [u8; 32] = [0xAB; 32];
     const T0: u64 = 1_800_000_000;
 
-    /// On 64-bit Arm, the AES-256 cipher and the POLYVAL authenticator inside AES-GCM must be the
-    /// run-time-detected ARMv8 instruction backends, not the software fallbacks that run about
-    /// nine times slower on every checkpoint seal and open.
-    /// A checkpoint opened on the pinned GPU worker must decrypt across the service's CPUs, not
-    /// on the one core its workers would otherwise inherit.
     #[cfg(target_os = "linux")]
     #[test]
     fn crypto_workers_started_by_a_pinned_thread_use_the_service_cpus() {
@@ -1477,8 +1355,6 @@ mod tests {
             let seen = std::thread::scope(|scope| {
                 spawn_crypto_worker(scope, CpuSet::of_current_thread).join().unwrap()
             });
-            // Service CPUs explicitly exclude the pinned GPU worker core so crypto workers
-            // fan out across all remaining cores without preempting the GPU worker.
             assert_eq!(seen, Some(service.without(cpu)));
         })
         .join()
@@ -1580,8 +1456,6 @@ mod tests {
         Arc::make_mut(sealed)
     }
 
-    // ---------------- 1. Round trips ----------------
-
     #[test]
     fn small_empty_and_multi_chunk_objects_round_trip_exactly() {
         let mut c = cache();
@@ -1599,9 +1473,7 @@ mod tests {
             sealed.chunks[2].ciphertext.len(),
             700 * 1024 - 2 * CHUNK_BYTES
         );
-        // Ciphertext is not the plaintext.
         assert_ne!(&sealed.chunks[0].ciphertext[..], &pattern(CHUNK_BYTES)[..]);
-        // An empty object still carries one authenticated chunk.
         assert_eq!(stored(&mut c, ("acme", "run-1"), "empty").chunks.len(), 1);
     }
 
@@ -1625,8 +1497,6 @@ mod tests {
         assert_eq!(c.bytes_used(), 6 + TAG_BYTES);
     }
 
-    // ---------------- 2. Wrong key ----------------
-
     #[test]
     fn wrong_client_key_cannot_open_or_write_into_a_run() {
         let mut c = cache();
@@ -1639,16 +1509,12 @@ mod tests {
             seal(&mut c, &KEY_B, ("acme", "r"), "other", b"x", T0 + 1).unwrap_err(),
             BlindCacheError::WrongKey
         );
-        // The confirmation tag is not the key itself.
         assert_ne!(c.runs[&run_key("acme", "r")].confirm_tag, KEY_A);
     }
-
-    // ---------------- 3. Cross-tenant ----------------
 
     #[test]
     fn other_tenant_with_same_run_id_and_key_is_refused() {
         let mut c = cache();
-        // (a) Independent tenants use the same local run name side by side, even with one key.
         seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", b"acme data", T0).unwrap();
         seal(
             &mut c,
@@ -1680,7 +1546,6 @@ mod tests {
             );
         }
 
-        // (b) Tenant B never reaches tenant A's object, even with the same run id and key.
         seal(
             &mut c,
             &KEY_A,
@@ -1703,7 +1568,6 @@ mod tests {
             open_sealed(&forged, &KEY_A, &secret).unwrap_err(),
             BlindCacheError::IntegrityFailure
         );
-        // Each binding's key is verified independently of the other tenant's run.
         assert_eq!(
             open(&mut c, &KEY_B, ("globex", "r"), "ckpt", T0 + 3).unwrap_err(),
             BlindCacheError::WrongKey
@@ -1713,7 +1577,6 @@ mod tests {
             BlindCacheError::WrongKey
         );
 
-        // Deleting one tenant's run leaves the others untouched.
         assert!(c.delete_run("globex", "r"));
         assert_eq!(
             open(&mut c, &KEY_A, ("globex", "r"), "ckpt", T0 + 4).unwrap_err(),
@@ -1762,7 +1625,6 @@ mod tests {
             panic!("fresh run is live");
         };
         let mut c = cache();
-        // The run holds nothing yet; deleting it still advances its generation.
         fence.delete("acme", "r", now);
         assert!(!c.delete_run("acme", "r"));
         let req = SealRequest {
@@ -1774,7 +1636,6 @@ mod tests {
             BlindCacheError::RunClosed
         );
         assert_eq!(c.run_count(), 0);
-        // Another tenant's run of the same name is not fenced.
         let other = SealRequest {
             deletion_fence: Some((&fence, admitted)),
             ..seal_req(binding("globex", "r"), "ckpt", T0)
@@ -1793,14 +1654,12 @@ mod tests {
         c.seal_object(&KEY_A, short("short", 5, T0 + 1), b"s")
             .unwrap();
         assert!(open(&mut c, &KEY_A, ("acme", "r"), "short", T0 + 5).is_ok());
-        // The sweep erases the expired object while its run lives on.
         assert_eq!(c.evict_expired(T0 + 6), 0);
         assert_eq!(c.bytes_used(), 1 + TAG_BYTES);
         assert_eq!(
             open(&mut c, &KEY_A, ("acme", "r"), "short", T0 + 6).unwrap_err(),
             BlindCacheError::NotFound
         );
-        // An open past the object's deadline refuses it even before a sweep.
         c.seal_object(&KEY_A, short("short", 2, T0 + 6), b"t")
             .unwrap();
         assert_eq!(
@@ -1813,7 +1672,6 @@ mod tests {
 
     #[test]
     fn subkeys_are_bound_to_tenant_run_and_kind() {
-        // Splicing acme's ciphertext under globex's header must not authenticate.
         let mut c = cache();
         seal(&mut c, &KEY_A, ("acme", "r1"), "ckpt", b"acme data", T0).unwrap();
         seal(&mut c, &KEY_A, ("globex", "r2"), "ckpt", b"globex dat", T0).unwrap();
@@ -1824,8 +1682,6 @@ mod tests {
             BlindCacheError::IntegrityFailure
         );
     }
-
-    // ---------------- 4. Tampering ----------------
 
     #[test]
     fn any_tampering_is_an_integrity_failure_with_no_plaintext() {
@@ -1863,8 +1719,6 @@ mod tests {
             );
         }
     }
-
-    // ---------------- 5. Manifest / binding ----------------
 
     #[test]
     fn model_upgrade_or_other_binding_is_a_manifest_mismatch() {
@@ -1912,10 +1766,8 @@ mod tests {
         );
     }
 
-    // ---------------- 6. Expiry ----------------
-
     #[test]
-    fn ttl_is_clamped_to_five_minutes_and_expired_runs_are_refused() {
+    fn ttl_is_clamped_to_max_run_ttl_and_expired_runs_are_refused() {
         let mut c = cache();
         let req = SealRequest {
             ttl_secs: 24 * 3600,
@@ -1929,11 +1781,10 @@ mod tests {
                 expires_at_unix: T0 + MAX_RUN_TTL_SECS
             }
         );
-        // A later seal does not extend the absolute lifetime.
         seal(&mut c, &KEY_A, ("acme", "long"), "more", b"m", T0 + 200).unwrap();
-        assert!(open(&mut c, &KEY_A, ("acme", "long"), "ckpt", T0 + 299).is_ok());
+        assert!(open(&mut c, &KEY_A, ("acme", "long"), "ckpt", T0 + MAX_RUN_TTL_SECS - 1).is_ok());
         assert_eq!(
-            open(&mut c, &KEY_A, ("acme", "long"), "more", T0 + 300).unwrap_err(),
+            open(&mut c, &KEY_A, ("acme", "long"), "more", T0 + MAX_RUN_TTL_SECS).unwrap_err(),
             BlindCacheError::RunExpired
         );
 
@@ -1996,8 +1847,6 @@ mod tests {
         assert_eq!(expires_at_unix, T0 + 2);
     }
 
-    // ---------------- 7. Cryptographic erasure ----------------
-
     #[test]
     fn delete_run_erases_secrets_and_tombstones_the_run_until_its_deadline() {
         let mut c = cache();
@@ -2015,12 +1864,10 @@ mod tests {
         assert_eq!(c.bytes_used(), 0);
         assert_eq!(c.run_count(), 0);
 
-        // (a) The run is closed, not merely missing.
         assert_eq!(
             open(&mut c, &KEY_A, ("acme", "r"), "ckpt", T0 + 2).unwrap_err(),
             BlindCacheError::RunClosed
         );
-        // (b) A late retry cannot recreate it before the original deadline.
         assert_eq!(
             seal(&mut c, &KEY_A, ("acme", "r"), "ckpt", &data, T0 + 299).unwrap_err(),
             BlindCacheError::RunClosed
@@ -2039,15 +1886,12 @@ mod tests {
             .is_ok()
         );
 
-        // (c) Client key + zeroed erase secret cannot decrypt the retained ciphertext.
         assert_eq!(retained.salt, retained_salt);
         assert_eq!(
             open_sealed(&retained, &KEY_A, &[0u8; 32]).unwrap_err(),
             BlindCacheError::IntegrityFailure
         );
     }
-
-    // ---------------- Turns ----------------
 
     #[test]
     fn stale_turns_are_rejected() {
@@ -2057,7 +1901,6 @@ mod tests {
             ..seal_req(binding("acme", "r"), "ckpt", T0)
         };
         c.seal_object(&KEY_A, at_turn(2), b"t2").unwrap();
-        // Several objects may be sealed within one turn.
         c.seal_object(
             &KEY_A,
             SealRequest {
@@ -2095,8 +1938,6 @@ mod tests {
         );
     }
 
-    // ---------------- Budget ----------------
-
     #[test]
     fn budget_evicts_oldest_runs_first() {
         let per_object = 1000 + TAG_BYTES;
@@ -2120,8 +1961,6 @@ mod tests {
         );
         assert!(!c.runs.contains_key(&run_key("acme", "r4")));
     }
-
-    // ---------------- Memory protection ----------------
 
     #[test]
     fn best_effort_memory_protection_never_panics() {
@@ -2158,8 +1997,6 @@ mod tests {
         assert_eq!(format!("{s:?}"), "ObjectEraseSecret([REDACTED])");
     }
 
-    // ---------------- Concurrent (lock-free crypto) cache ----------------
-
     use std::sync::{Barrier, mpsc};
     use std::time::Duration;
 
@@ -2170,7 +2007,6 @@ mod tests {
         })
     }
 
-    /// Makes the next Phase-2 seal of `run_id` wait at `entered`, then at `release`.
     fn pause_seal_of(
         c: &ConcurrentEphemeralRunCache,
         run_id: &'static str,
@@ -2213,7 +2049,6 @@ mod tests {
         };
         entered.wait();
 
-        // Run A is now parked inside Phase 2. Opening Run B must not wait for it.
         let (tx, rx) = mpsc::channel();
         let opener = {
             let c = Arc::clone(&c);
@@ -2293,8 +2128,6 @@ mod tests {
             })
         };
         entered.wait();
-        // While acme's seal is mid-encryption, globex creates and reads its own run of the
-        // same name; the pause hook only gates the first seal to arrive.
         *c.seal_phase2_hook.lock().unwrap() = None;
         c.seal_object(
             &KEY_B,
@@ -2394,7 +2227,6 @@ mod tests {
             memory_protection: MemoryProtectionMode::BestEffort,
         });
         let data = pattern(1024);
-        // Seal 200 distinct objects so multiple slots share the dedicated protected slab page(s).
         for i in 0..200u32 {
             let obj = format!("obj-{i}");
             c.seal_object(&KEY_A, seal_req(binding("acme", "r"), &obj, T0), &data)
@@ -2405,11 +2237,8 @@ mod tests {
             (1..=4).contains(&peak_pages),
             "200 32-byte secrets should pack densely into dedicated slab pages, got {peak_pages}"
         );
-        // Deleting the run erases and frees every secret, allowing empty slab pages to munlock+munmap.
         c.delete_run("acme", "r");
         drop(c);
-        // If no other parallel test holds BestEffort secrets, page count returns to 0;
-        // verify our own fresh isolated secrets allocate and release cleanly.
         let before = protected_secret_slab_page_count();
         let secrets: Vec<_> = (0..16)
             .map(|_| ObjectEraseSecret::generate(MemoryProtectionMode::BestEffort).unwrap())
@@ -2432,8 +2261,6 @@ mod tests {
             None
         }
 
-        // Serialize against parallel ephemeral_blind_cache tests so process-wide VmLck reflects
-        // only this test's isolated ProtectedSecretSlab allocations and munlock+munmap frees.
         let _global_guard = secret_slab().lock().unwrap_or_else(|e| e.into_inner());
         let baseline_kb = read_vmlck_kb().unwrap_or(0);
         let mut slab = ProtectedSecretSlab::new();
@@ -2453,7 +2280,6 @@ mod tests {
             "[BENCH_P2_19_MLOCK] 256 ObjectEraseSecrets: baseline_VmLck={} KiB, peak_VmLck={} KiB ({} slab pages), after_drop_VmLck={} KiB",
             baseline_kb, peak_kb, peak_pages, after_kb
         );
-        // 256 secrets pack into <= 4 slab pages instead of 256 leaked OS pages (1,024+ KiB).
         assert!(
             peak_kb <= baseline_kb + 64,
             "256 slabbed secrets should lock <= 64 KiB, got peak={peak_kb} vs baseline={baseline_kb}"
@@ -2461,6 +2287,26 @@ mod tests {
         assert!(
             after_kb <= baseline_kb,
             "dropping secrets must munlock+munmap slab pages (after={after_kb} KiB > baseline={baseline_kb} KiB)"
+        );
+    }
+
+    #[test]
+    fn coding_session_ttl_exceeds_300s_and_budget_eviction_prefers_lru_and_hot_runs() {
+        const { assert!(MAX_RUN_TTL_SECS >= 3600); }
+        let per_object = 1000 + TAG_BYTES;
+        let mut c = cache_with(2 * per_object, MemoryProtectionMode::Off).with_max_run_ttl_secs(600);
+        seal(&mut c, &KEY_A, ("acme", "r1"), "o", &[1; 1000], T0).unwrap();
+        seal(&mut c, &KEY_A, ("acme", "r2"), "o", &[2; 1000], T0 + 1).unwrap();
+        assert!(open(&mut c, &KEY_A, ("acme", "r1"), "o", T0 + 2).is_ok());
+
+        seal(&mut c, &KEY_A, ("acme", "r3"), "o", &[3; 1000], T0 + 3).unwrap();
+        assert!(
+            open(&mut c, &KEY_A, ("acme", "r1"), "o", T0 + 4).is_ok(),
+            "recently accessed / hot run r1 must survive eviction ahead of idle r2"
+        );
+        assert_eq!(
+            open(&mut c, &KEY_A, ("acme", "r2"), "o", T0 + 4).unwrap_err(),
+            BlindCacheError::NotFound
         );
     }
 }

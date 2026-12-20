@@ -1,5 +1,3 @@
-//! GB10 SSD-backed `mmap` PLE/Engram n-gram table with page prefetching and 1 GiB sliced RSS trimming.
-
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
@@ -10,13 +8,10 @@ use memmap2::Mmap;
 use crate::WeightsError;
 use crate::nvfp4::fp8_e4m3_to_f32;
 
-/// Canonical 4 KiB page granularity used for deduplicated page-prefetch accounting.
 pub const OS_PAGE_SIZE: usize = 4096;
 
-/// 1 GiB slice granularity for `madvise(MADV_DONTNEED)` trimming to avoid Linux `mmap_lock` stalls.
 pub const DEFAULT_TRIM_SLICE_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Odd 64-bit mixing primes used for multi-head multiplicative-XOR n-gram hashing.
 const HEAD_PRIMES: [u64; 8] = [
     0x9E37_79B9_7F4A_7C15,
     0xBF58_476D_1CE4_E5B9,
@@ -39,7 +34,6 @@ const POS_PRIMES: [u64; 8] = [
     0xF135_7AEA_2E62_A9C5,
 ];
 
-/// Multi-head multiplicative-XOR n-gram hasher matching Qwen4 PLE/Engram lookup indexing.
 #[derive(Debug, Clone)]
 pub struct NgramHasher {
     pub ngram_size: usize,
@@ -65,7 +59,6 @@ impl NgramHasher {
         })
     }
 
-    /// Computes one row index per head for a single n-gram token window.
     pub fn hash_ngram(&self, window: &[u32]) -> Vec<usize> {
         let mut indices = Vec::with_capacity(self.heads_per_ngram);
         for head in 0..self.heads_per_ngram {
@@ -78,7 +71,6 @@ impl NgramHasher {
                 acc ^= (tok as u64).wrapping_add(1).wrapping_mul(pos_mul);
                 acc = acc.rotate_left(27).wrapping_mul(HEAD_PRIMES[0]);
             }
-            // Final avalanche mix (SplitMix64 finalizer).
             acc ^= acc >> 30;
             acc = acc.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             acc ^= acc >> 27;
@@ -89,7 +81,6 @@ impl NgramHasher {
         indices
     }
 
-    /// Computes all n-gram row indices for a sequence of token IDs (left-padded sliding window).
     pub fn hash_sequence(&self, tokens: &[u32]) -> Vec<usize> {
         let mut all_rows = Vec::with_capacity(tokens.len() * self.heads_per_ngram);
         let mut window = vec![0u32; self.ngram_size];
@@ -105,10 +96,6 @@ impl NgramHasher {
     }
 }
 
-/// Computes the sorted, deduplicated list of page indices touched by `rows`.
-///
-/// Supports rows smaller than `page_size` (multiple rows sharing a page) as well as rows
-/// larger than `page_size` (spanning multiple contiguous pages).
 pub fn pages_for_rows(rows: &[usize], row_bytes: usize, page_size: usize) -> Vec<usize> {
     if rows.is_empty() || row_bytes == 0 || page_size == 0 {
         return Vec::new();
@@ -128,7 +115,6 @@ pub fn pages_for_rows(rows: &[usize], row_bytes: usize, page_size: usize) -> Vec
     pages
 }
 
-/// Coalesces a sorted slice of unique page indices into contiguous `(start_page, page_count)` runs.
 pub fn coalesce_page_runs(sorted_pages: &[usize]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut iter = sorted_pages.iter().copied();
@@ -150,7 +136,6 @@ pub fn coalesce_page_runs(sorted_pages: &[usize]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// Telemetry returned by `EngramTable::prefetch_rows`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefetchStats {
     pub pages_requested: usize,
@@ -159,7 +144,6 @@ pub struct PrefetchStats {
     pub platform_supported: bool,
 }
 
-/// Telemetry returned by `EngramTable::trim_rss` / `EngramTable::trim_rss_with_slice_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrimStats {
     pub slices_trimmed: usize,
@@ -167,7 +151,6 @@ pub struct TrimStats {
     pub slice_bytes_used: usize,
 }
 
-/// Read-only SSD-backed `mmap` PLE/Engram embedding table.
 #[derive(Debug)]
 pub struct EngramTable {
     #[cfg(target_os = "linux")]
@@ -178,7 +161,6 @@ pub struct EngramTable {
 }
 
 impl EngramTable {
-    /// Opens a flat binary n-gram table on disk and maps it read-only.
     pub fn open(path: &Path, row_bytes: usize) -> Result<Self, WeightsError> {
         if row_bytes == 0 {
             return Err(WeightsError::InvalidEngramTable(
@@ -196,14 +178,10 @@ impl EngramTable {
             )));
         }
 
-        // SAFETY: The Engram table is an immutable read-only weight file mapped for lookup.
         let mmap = unsafe { Mmap::map(&file)? };
 
         #[cfg(target_os = "linux")]
         if should_advise_hugepage(file_len) {
-            // Best-effort THP hint on >= 2 MiB Engram tables to cut 4 KiB minor page faults
-            // and TLB pressure on unified-memory hosts without blocking on unavailable THP.
-            // SAFETY: `mmap.as_ptr()` and `mmap.len()` describe the valid mapped region.
             unsafe {
                 let _ = libc::madvise(
                     mmap.as_ptr() as *mut libc::c_void,
@@ -234,7 +212,6 @@ impl EngramTable {
         self.mmap.len()
     }
 
-    /// Returns a zero-copy byte slice for `row_idx`.
     pub fn lookup_row(&self, row_idx: usize) -> Result<&[u8], WeightsError> {
         if row_idx >= self.num_rows {
             return Err(WeightsError::InvalidEngramTable(format!(
@@ -246,7 +223,6 @@ impl EngramTable {
         Ok(&self.mmap[start..start + self.row_bytes])
     }
 
-    /// Decodes an FP8 E4M3 row into `f32` scaled by `scale`.
     pub fn lookup_row_f32(&self, row_idx: usize, scale: f32) -> Result<Vec<f32>, WeightsError> {
         let raw = self.lookup_row(row_idx)?;
         Ok(raw
@@ -255,7 +231,6 @@ impl EngramTable {
             .collect())
     }
 
-    /// Gathers raw bytes for `row_indices` into a contiguous staging buffer `out`.
     pub fn gather_rows(
         &self,
         row_indices: &[usize],
@@ -269,8 +244,6 @@ impl EngramTable {
         Ok(())
     }
 
-    /// Advises the OS to prefetch the deduplicated 4 KiB pages covering `rows`
-    /// (`posix_fadvise(POSIX_FADV_WILLNEED)` on Linux; safe no-op fallback on macOS).
     pub fn prefetch_rows(&self, rows: &[usize]) -> Result<PrefetchStats, WeightsError> {
         let max_pages = self.mmap.len().div_ceil(OS_PAGE_SIZE);
         let mut pages = pages_for_rows(rows, self.row_bytes, OS_PAGE_SIZE);
@@ -310,13 +283,10 @@ impl EngramTable {
         })
     }
 
-    /// Trims mapped RSS in 1 GiB slices using `madvise(MADV_DONTNEED)` so Linux 6.x folios
-    /// never exhaust unified RAM without stalling `mmap_lock`.
     pub fn trim_rss(&self) -> Result<TrimStats, WeightsError> {
         self.trim_rss_with_slice_bytes(DEFAULT_TRIM_SLICE_BYTES)
     }
 
-    /// Trims mapped RSS in slices of at least `slice_bytes` (rounded up to the host OS page size).
     pub fn trim_rss_with_slice_bytes(
         &self,
         slice_bytes: usize,
@@ -342,8 +312,6 @@ impl EngramTable {
 
             #[cfg(unix)]
             {
-                // SAFETY: `offset` is a multiple of `os_page`, `mmap.as_ptr()` is page-aligned,
-                // and `offset + chunk_len <= self.mmap.len()`.
                 let ptr = unsafe { self.mmap.as_ptr().add(offset) } as *mut libc::c_void;
                 let rc = unsafe { libc::madvise(ptr, chunk_len, libc::MADV_DONTNEED) };
                 if rc != 0 {
@@ -359,8 +327,6 @@ impl EngramTable {
 
             #[cfg(target_os = "linux")]
             {
-                // On Linux 6.x, also advise the backing page cache so clean file-backed folios
-                // are released back to the unified memory pool between 1 GiB slices.
                 let rc = unsafe {
                     libc::posix_fadvise(
                         self.file.as_raw_fd(),
@@ -390,8 +356,6 @@ impl EngramTable {
     }
 }
 
-/// Returns `true` when a mapped Engram table is large enough (`>= 2 MiB`) to benefit from
-/// Linux `MADV_HUGEPAGE` transparent hugepage backing (up to 512x fewer 4 KiB minor faults).
 pub const fn should_advise_hugepage(len_bytes: usize) -> bool {
     len_bytes >= 2 * 1024 * 1024
 }
@@ -399,7 +363,6 @@ pub const fn should_advise_hugepage(len_bytes: usize) -> bool {
 fn host_os_page_size() -> usize {
     #[cfg(unix)]
     {
-        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no memory safety preconditions.
         let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if sz > 0 {
             return sz as usize;

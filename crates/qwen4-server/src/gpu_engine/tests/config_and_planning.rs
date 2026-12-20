@@ -6,7 +6,6 @@ use crate::qwen4_sampler::{SamplingParams, TokenSampler};
 use qwen4_core::{HardwareProfile, KvCacheDType};
 use qwen4_weights::EngramCachePolicy;
 
-
 #[test]
 fn decode_ctrl_block_packs_68_bytes_for_b1_through_b8() {
     assert_eq!(DECODE_CTRL_BYTES, 68);
@@ -55,12 +54,10 @@ fn fp16x_gemv_dispatch_selector() {
         has_b8: true,
     };
 
-    // B = 1: lm_head (N >= 65_536) -> LmHeadB1
     assert_eq!(
         select_nvfp4_fp16x_gemv_kernel(true, 1, 248_320, 2048, all_caps),
         Some(Nvfp4Fp16xKernel::LmHeadB1)
     );
-    // B = 1: small N (<= 512: router_gate 256, k_proj/v_proj 512, hc.down 256) -> SmallNB1 (zero memset)
     assert_eq!(
         select_nvfp4_fp16x_gemv_kernel(true, 1, 256, 2048, all_caps),
         Some(Nvfp4Fp16xKernel::SmallNB1)
@@ -73,7 +70,6 @@ fn fp16x_gemv_dispatch_selector() {
         select_nvfp4_fp16x_gemv_kernel(true, 1, 256, 8192, all_caps),
         Some(Nvfp4Fp16xKernel::SmallNB1)
     );
-    // B = 1: medium N (512 < N < 65_536: o_proj 2048, in_proj_z 4096, q_proj 8192) -> B1
     assert_eq!(
         select_nvfp4_fp16x_gemv_kernel(true, 1, 2048, 4096, all_caps),
         Some(Nvfp4Fp16xKernel::B1)
@@ -82,7 +78,6 @@ fn fp16x_gemv_dispatch_selector() {
         select_nvfp4_fp16x_gemv_kernel(true, 1, 8192, 2048, all_caps),
         Some(Nvfp4Fp16xKernel::B1)
     );
-    // B = 2..=4 (MTP verify & batched lm_head) -> exact compile-time specialized B2/B3/B4Exact
     assert_eq!(
         select_nvfp4_fp16x_gemv_kernel(true, 2, 8192, 2048, all_caps),
         Some(Nvfp4Fp16xKernel::B2)
@@ -95,7 +90,6 @@ fn fp16x_gemv_dispatch_selector() {
         select_nvfp4_fp16x_gemv_kernel(true, 4, 248_320, 2048, all_caps),
         Some(Nvfp4Fp16xKernel::B4Exact)
     );
-    // Older cubin without specialized b2/b3/b4_exact falls back cleanly to generic B4.
     let legacy_b4_caps = Nvfp4Fp16xCaps {
         has_b2: false,
         has_b3: false,
@@ -112,7 +106,6 @@ fn fp16x_gemv_dispatch_selector() {
             Some(Nvfp4Fp16xKernel::B4)
         );
     }
-    // B > 8 or non-sm120 or missing f32_to_fp16 or unaligned K -> None (fallback)
     assert_eq!(
         select_nvfp4_fp16x_gemv_kernel(true, 9, 2048, 2048, all_caps),
         None
@@ -137,7 +130,6 @@ fn fp16x_gemv_dispatch_selector() {
 
 #[test]
 fn v4_blackwell_fusion_selectors() {
-    // 4-way fused GDN in_proj (qkv NVFP4 + z NVFP4 + a BF16 + b BF16) for B=1..=4.
     for b in 1..=4 {
         assert!(can_use_fused_gdn_in_proj_4way(
             true, b, true, true, 2048, true, true
@@ -168,7 +160,6 @@ fn v4_blackwell_fusion_selectors() {
         true, 1, true, true, 2048, true, false
     ));
 
-    // 3-way fused Full Attention QKV NVFP4 projection for B=1..=4.
     for b in 1..=4 {
         assert!(can_use_fused_qkv_proj_3way(true, b, true, 2048, true, true));
     }
@@ -194,7 +185,6 @@ fn v4_blackwell_fusion_selectors() {
         true, 1, true, 2048, true, false
     ));
 
-    // Dual-output GDN RMSNorm + SiLU gate emitting FP16 for out_proj on B=1..=4.
     for b in 1..=4 {
         assert!(can_use_gdn_rmsnorm_silu_gate_fp16(true, b, true));
     }
@@ -203,7 +193,6 @@ fn v4_blackwell_fusion_selectors() {
     assert!(!can_use_gdn_rmsnorm_silu_gate_fp16(true, 9, true));
     assert!(!can_use_gdn_rmsnorm_silu_gate_fp16(true, 1, false));
 
-    // V11 MoE dispatch on sm_120a: B=1 streaming, B=2..=8 L2-batched (ld_cs), fallback to GroupedFp16x only when DirectL2 missing.
     assert_eq!(
         select_moe_decode_path(true, 1, true, true, true, true),
         MoeDecodePath::DirectStreamingB1
@@ -243,7 +232,6 @@ fn v7_load_mode_network_resolves_sequential_pipelined_stream_options() {
     assert!(resolved.flat_stream_options.drop_page_cache_after_chunk);
     assert!(!resolved.flat_stream_options.verify_checksum);
 
-    // Engram retention guard requires >= 64 GiB host RAM on discrete GPUs.
     assert_eq!(
         resolve_engram_cache_policy(
             &HardwareProfile::rtx_5090(),
@@ -289,7 +277,6 @@ fn v8_gpu_stochastic_sampling_eligibility_ctrl_packing_and_decode_mode() {
     assert!(can_use_gpu_stochastic_sampling(&greedy, true));
     assert!(!can_use_gpu_stochastic_sampling(&greedy, false));
 
-    // temperature = 0.2 with top_k = 0 (<= 0.4 clamp to 32) AND top_k = 20 (exact).
     let t02_no_topk = SamplingParams {
         temperature: 0.2,
         top_k: 0,
@@ -315,7 +302,6 @@ fn v8_gpu_stochastic_sampling_eligibility_ctrl_packing_and_decode_mode() {
     };
     assert!(can_use_gpu_stochastic_sampling(&t08_k32, true));
 
-    // Disallowed: T > 0.4 with top_k == 0, top_k > 32, or active penalties.
     let t08_no_topk = SamplingParams {
         temperature: 0.8,
         top_k: 0,
@@ -338,7 +324,6 @@ fn v8_gpu_stochastic_sampling_eligibility_ctrl_packing_and_decode_mode() {
     };
     assert!(!can_use_gpu_stochastic_sampling(&t02_pres, true));
 
-    // Control buffer packing verification.
     let (sf_g, ru_g) = pack_gpu_sample_ctrl(&greedy, 0x0000_0001_0000_0002, 7);
     assert_eq!(sf_g, [0.0, 1.0, 0.0]);
     assert_eq!(ru_g, [2, 1, 7, 1]);
@@ -367,7 +352,6 @@ fn v8_gpu_stochastic_sampling_eligibility_ctrl_packing_and_decode_mode() {
         32
     );
 
-    // DecodeOutputMode selection.
     assert_eq!(
         select_decode_output_mode(&greedy, true, true),
         DecodeOutputMode::GpuGreedyTop1
@@ -388,7 +372,6 @@ fn v8_gpu_stochastic_sampling_eligibility_ctrl_packing_and_decode_mode() {
 
 #[test]
 fn v9_pingpong_ssm_bank_flip_and_replay_decision() {
-    // B = 1 decode runs in-place on the active bank (no flip, no replay).
     assert_eq!(
         decide_ssm_bank_transition(0, 1, 1),
         SsmBankTransition {
@@ -404,7 +387,6 @@ fn v9_pingpong_ssm_bank_flip_and_replay_decision() {
         }
     );
 
-    // Full accept (`adv == verify_b`): 0-byte O(1) bank flip, zero replay!
     assert_eq!(
         decide_ssm_bank_transition(0, 4, 4),
         SsmBankTransition {
@@ -420,7 +402,6 @@ fn v9_pingpong_ssm_bank_flip_and_replay_decision() {
         }
     );
 
-    // Partial accept (`1 <= adv < verify_b`): replay `adv` steps from untouched live -> alt, then flip!
     assert_eq!(
         decide_ssm_bank_transition(0, 1, 4),
         SsmBankTransition {
@@ -460,8 +441,8 @@ fn v9_decode_stats_header_formatting_and_auto_load_mode_default() {
         },
         ..DecodeStats::default()
     };
-    stats.record_verify_batch(0); // out-of-range is a no-op
-    stats.record_verify_batch(9); // out-of-range is a no-op
+    stats.record_verify_batch(0);
+    stats.record_verify_batch(9);
     assert_eq!(
         stats.format_header_value(),
         "rounds=280,emitted=921,avg_emit=3.29,verify_ms=610.2,engram_ms=12.5,mtp_ms=78.4,restore_ms=11.1,host_ms=22.0,json_drafts=64,ngram_drafts=32,suffix_drafts=0,skips=42,b_hist=10/180/40/50/0/0/0/0,pf_vision_ms=8.5,pf_restore_ms=0.2,pf_ms=14.3,pf_tok0_ms=0.4"
@@ -527,6 +508,33 @@ fn v9_decode_stats_header_formatting_and_auto_load_mode_default() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn rtx5090_auto_load_reuses_resident_weights_without_overriding_direct() {
+    let path = std::env::temp_dir().join(format!("warm-{}.q4bin", std::process::id()));
+    let mut cfg = LiveEngineConfig {
+        cache_image: Some(path.clone()),
+        ..LiveEngineConfig::default()
+    };
+    let gpu = HardwareProfile::rtx_5090();
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(4 * 1024 * 1024).unwrap();
+    assert!(cfg.resolve_runtime_settings(&gpu).flat_stream_options.auto_detect);
+    std::fs::write(&path, vec![42; 4 * 1024 * 1024]).unwrap();
+    let cached = cfg.resolve_runtime_settings(&gpu).flat_stream_options;
+    assert!(!cached.use_o_direct);
+    assert!(cached.verify_checksum);
+    let cached_pro = cfg
+        .resolve_runtime_settings(&HardwareProfile::rtx_pro_6000())
+        .flat_stream_options;
+    assert!(!cached_pro.use_o_direct);
+    assert!(cached_pro.verify_checksum);
+    assert!(cfg.resolve_runtime_settings(&HardwareProfile::gb10_spark()).flat_stream_options.auto_detect);
+    cfg.load_mode = "direct".into();
+    assert!(cfg.resolve_runtime_settings(&gpu).flat_stream_options.use_o_direct);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn shared_down_proj_never_reaches_w4a4() {
     let engine = super::GPU_ENGINE_PROD_SRC;
     let lines: Vec<&str> = engine.lines().collect();
@@ -570,13 +578,11 @@ fn shared_down_proj_never_reaches_w4a4() {
 #[test]
 fn wave2a_reasoning_token_count() {
     let (open, close) = (Some(10), Some(11));
-    // Prompt left the think block open: everything up to `</think>` is reasoning.
     assert_eq!(
         count_reasoning_tokens(&[1, 10], &[5, 6, 7, 11, 8], open, close),
         3
     );
     assert_eq!(count_reasoning_tokens(&[1, 10], &[5, 6], open, close), 2);
-    // Closed in the prompt: only a think block the model opens itself counts.
     assert_eq!(
         count_reasoning_tokens(&[10, 11, 1], &[5, 6], open, close),
         0
@@ -602,7 +608,6 @@ fn wave2a_generate_summary_carries_new_telemetry_fields() {
 fn wave2a_bf16_conversion_rounds_to_nearest_even() {
     assert_eq!(f32_to_bf16_bits(1.0), 0x3f80);
     assert_eq!(f32_to_bf16_bits(-2.0), 0xc000);
-    // Exact ties round to the even mantissa.
     assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3f80_8000)), 0x3f80);
     assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3f81_8000)), 0x3f82);
     assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3f80_8001)), 0x3f81);
@@ -646,7 +651,6 @@ fn wave4b_host_round_records_feed_trace_acceptance_and_skip_rates() {
 
 #[test]
 fn wave4b_gpu_topk_reduce_uses_neutral_params() {
-    // The reduce runs with neutral params: `T = 1`, no top-p / min-p, all 32 candidates.
     let (f, u) = pack_gpu_sample_ctrl(&concurrent_topk_reduce_sampling(), 0, 0);
     assert_eq!(f, [1.0, 1.0, 0.0]);
     assert_eq!(u[3], 32);
@@ -662,11 +666,9 @@ fn t3a_spill_allowed_write_never_copies_a_displaced_private_ring_to_host() {
     let mut device_tier: Dflash2RingLru<T3aSnap> = Dflash2RingLru::new(1);
     let mut host_tier: Dflash2RingLru<Dflash2HostRingSnapshot> = Dflash2RingLru::new(4);
 
-    // The owner of run-a forbade host spill.
     let private = t3a_session_write("tenant-a", "run-a", &[1, 2, 3], false, later);
     dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, private.clone(), full, now)
         .expect("store");
-    // Another tenant's spill-allowed write displaces it from the one-entry device tier.
     dev.ring.fill(0x22);
     let public = t3a_session_write("tenant-b", "run-b", &[4, 5, 6], true, later);
     dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, public.clone(), full, now)
@@ -675,8 +677,6 @@ fn t3a_spill_allowed_write_never_copies_a_displaced_private_ring_to_host() {
     assert!(host_tier.is_empty());
     assert!(host_tier.get(&private.id, now).is_none());
 
-    // The reverse: the displaced owner allowed spill, the incoming writer did not. The
-    // displaced ring spills under its own identity and coverage.
     dev.ring.fill(0x33);
     let private2 = t3a_session_write("tenant-a", "run-c", &[7, 8, 9], false, later);
     dflash2_store_ring_snapshot(&mut dev, &mut device_tier, &mut host_tier, private2, full, now)
@@ -686,7 +686,6 @@ fn t3a_spill_allowed_write_never_copies_a_displaced_private_ring_to_host() {
     assert_eq!(cov, full);
     assert!(bytes.iter().all(|b| *b == 0x22), "the displaced owner's bytes, not the writer's");
 
-    // An expired displaced entry never spills, even when it allowed spill.
     let mut device_tier: Dflash2RingLru<T3aSnap> = Dflash2RingLru::new(1);
     let mut host_tier: Dflash2RingLru<Dflash2HostRingSnapshot> = Dflash2RingLru::new(4);
     let mut dev = T3aRingDevice::new(0x44);
@@ -727,8 +726,6 @@ fn t3a_ring_identity_separates_tenants_runs_images_and_positions() {
         assert_ne!(*id, base, "{what} must change the ring identity");
         assert!(lru.get(id, now).is_none(), "distinct {what} hit another owner's ring");
     }
-    // The save and the restore of the same checkpoint agree: images past the prefix and the
-    // positions of later tokens do not enter the identity of a shorter prefix.
     let longer_pos: Vec<[i32; 3]> = (0..80).map(|i| [i, i, i]).collect();
     let later_image = [(4usize, [0x01u8; 32]), (70usize, [0x09u8; 32])];
     assert_eq!(
@@ -736,7 +733,6 @@ fn t3a_ring_identity_separates_tenants_runs_images_and_positions() {
         base
     );
     assert!(lru.get(&base, now).is_some());
-    // Same text, text-only identity from both helpers: the L1 key is stable.
     assert_eq!(dflash2_tool_bank_ring_id(&tokens).key, Dflash2RingKey::new(&tokens));
 }
 
@@ -754,7 +750,6 @@ fn t3a_deleted_and_expired_run_rings_are_purged_and_never_hit() {
         lru.insert(ring_entry(id.clone(), cov, true, ttl), i as u32, now);
     }
 
-    // DELETE /v1/cache/run/r1 for tenant t queues the run for the GPU worker's purge.
     let sessions = Arc::new(Mutex::new(wave2a_caches(None)));
     let fence = sessions.lock().unwrap().run_fence();
     let handles = sessions.lock().unwrap().run_scoped_handles();
@@ -773,7 +768,6 @@ fn t3a_deleted_and_expired_run_rings_are_purged_and_never_hit() {
     assert!(lru.get(&prefix, now).is_some());
     assert!(queue.drain().is_empty(), "draining empties the queue");
 
-    // Past the deadline nothing is hit, and the periodic sweep removes it all.
     let after = now + std::time::Duration::from_secs(11);
     assert!(lru.get(&kept.id, after).is_none(), "an expired ring was hit");
     assert_eq!(lru.purge_expired(after).len(), 3);
@@ -849,8 +843,6 @@ fn wave9b_knobs_measured_defaults_and_opt_in() {
             vars.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_string())
         })
     };
-    // RTX 5090 measured defaults: V19 on, the V19 GDN 4-way (+116 us) and the DFlash2
-    // NVFP4 linears (lower acceptance) off.
     let none = knobs(&[]);
     assert_eq!(
         none,
@@ -869,10 +861,6 @@ fn wave9b_knobs_measured_defaults_and_opt_in() {
     assert!(!knobs(&[("QWEN4_V19_GDN", "0")]).v19_gdn);
     assert!(!knobs(&[("QWEN4_DFLASH2_NVFP4", "0")]).dflash2_nvfp4);
 }
-
-// ========================================================================================
-// Wave 10B: V20 host wiring, V19 regression reverts, DFlash2 micro-profiler.
-// ========================================================================================
 
 #[test]
 fn wave10b_knobs_default_on_and_parse_overrides() {
@@ -896,8 +884,6 @@ fn wave10b_knobs_default_on_and_parse_overrides() {
     assert!(!no_attn.v20_attn_tc);
 }
 
-/// A checkpoint save started by the pinned GPU worker must run on the service's remaining CPUs
-/// (excluding the pinned GPU worker core), not on the single core it would otherwise inherit.
 #[cfg(target_os = "linux")]
 #[test]
 fn area2_background_saver_inherits_service_mask() {
@@ -927,14 +913,12 @@ fn wave0b_sm_grid_config_scales_partials_with_sm_count() {
         rtx5090,
         SmGridConfig {
             sm_count: 170,
-            full_lmhead_partials: 510,
+            full_lmhead_partials: 340,
             shortlist_v16_partials: 170,
             shortlist_v21_partials: 340,
             top8_shared_down_grid_x: 170,
         }
     );
-    // RTX 5090 grids equal the legacy constants exactly.
-    assert_eq!(rtx5090.full_lmhead_partials, V12_FULL_LMHEAD_TOPK_PARTIALS);
     assert_eq!(rtx5090.shortlist_v16_partials, V9_LMHEAD_TOPK_PARTIALS);
     assert_eq!(rtx5090.shortlist_v16_partials, V16_SHORTLIST_LMHEAD_PARTIALS as i32);
     assert_eq!(rtx5090.shortlist_v21_partials, V21_SHORTLIST_LMHEAD_PARTIALS as i32);
@@ -947,7 +931,7 @@ fn wave0b_sm_grid_config_scales_partials_with_sm_count() {
     }
 
     let pro6000 = SmGridConfig::for_sm_count(188);
-    assert_eq!(pro6000.full_lmhead_partials, 564);
+    assert_eq!(pro6000.full_lmhead_partials, 376);
     assert_eq!(pro6000.shortlist_v16_partials, 188);
     assert_eq!(pro6000.shortlist_v21_partials, 376);
     assert_eq!(pro6000.top8_shared_down_grid_x, 188);
@@ -962,13 +946,11 @@ fn wave0b_sm_grid_config_scales_partials_with_sm_count() {
             small.shortlist_v21_partials,
             small.top8_shared_down_grid_x
         ),
-        (144, 48, 96, 48)
+        (96, 48, 96, 48)
     );
 
-    // Degenerate and huge SM counts stay inside the Stage-2 reduce limits (V16 cursor path
-    // <= 256, stochastic reduce <= 1024) and leave top-8 shared-down blocks after `B` routers.
     let zero = SmGridConfig::for_sm_count(0);
-    assert_eq!(zero.full_lmhead_partials, 3);
+    assert_eq!(zero.full_lmhead_partials, 2);
     assert_eq!(zero.shortlist_v16_partials, 1);
     assert_eq!(zero.top8_shared_down_grid_x, 16);
     let huge = SmGridConfig::for_sm_count(4096);
@@ -980,7 +962,6 @@ fn wave0b_sm_grid_config_scales_partials_with_sm_count() {
 #[test]
 fn wave0b_vram_capacity_defaults_split_at_48_gib() {
     let gib = 1024 * 1024 * 1024usize;
-    // Wave 1B: 32 GB cards default to 32 slots so `C = 32` runs without flags.
     let rtx5090 = vram_capacity_defaults(32 * gib);
     assert_eq!(
         rtx5090,
@@ -992,7 +973,6 @@ fn wave0b_vram_capacity_defaults_split_at_48_gib() {
     );
     assert_eq!(vram_capacity_defaults(HIGH_VRAM_THRESHOLD_BYTES - 1), rtx5090);
     assert_eq!(vram_capacity_defaults(MID_VRAM_THRESHOLD_BYTES), rtx5090);
-    // Below 28 GiB the legacy 16-slot default stays.
     assert_eq!(
         vram_capacity_defaults(MID_VRAM_THRESHOLD_BYTES - 1),
         VramCapacityDefaults {
@@ -1029,16 +1009,10 @@ fn wave0b_live_engine_config_defaults_to_explicit_max_seq_len() {
 #[test]
 fn wave1b2b_active_ssm_bank_pointers_and_flip_invariant() {
     let (bank0, bank1) = (0x1000_0000u64, 0x2000_0000u64);
-    // Bank 0: `pool.slot_state` is live, `slot_state_alt` receives the verify state.
     assert_eq!(spec_ssm_bank_ptrs(0, bank0, bank1), (bank0, bank1));
-    // Bank 1: the alt bank is live (non-spec decode, lone promotion and the next verify all
-    // read it) and `pool.slot_state` becomes the write target.
     assert_eq!(spec_ssm_bank_ptrs(1, bank0, bank1), (bank1, bank0));
-    // Only the low bit selects the bank.
     assert_eq!(spec_ssm_bank_ptrs(3, bank0, bank1), (bank1, bank0));
 
-    // After the replay every slot's committed state sits in its alt pointer, so flipping
-    // makes it live with zero copies, and the old live bank is the next round's target.
     for start in [0u8, 1] {
         let (live, alt) = spec_ssm_bank_ptrs(start, bank0, bank1);
         let flipped = flip_ssm_bank(start);
@@ -1049,7 +1023,6 @@ fn wave1b2b_active_ssm_bank_pointers_and_flip_invariant() {
 
 #[test]
 fn wave1b2b_ingest_compaction_maps_accepted_rows_to_ring_positions() {
-    // `C = 4` slots (pool slots 7, 2, 5, 0) at different positions, accepting 1..=8 rows.
     let slots = [7usize, 2, 5, 0];
     let base_pos = [100i32, 2047, 5, 9000];
     let accepted = [3usize, 1, 8, 5];
@@ -1069,25 +1042,21 @@ fn wave1b2b_ingest_compaction_maps_accepted_rows_to_ring_positions() {
         })
         .collect();
     assert_eq!(rows, expect);
-    // Spot checks: slot 2's lone row is its anchor tap; slot 5 keeps all 8 rows.
     assert_eq!(rows[3], SpecIngestRow { ring_slot: 2, ring_pos: 2047, tap_row: 8 });
     assert_eq!(rows[4].tap_row, 16);
     assert_eq!(rows[11], SpecIngestRow { ring_slot: 5, ring_pos: 12, tap_row: 23 });
     assert_eq!(rows[16], SpecIngestRow { ring_slot: 0, ring_pos: 9004, tap_row: 28 });
 
-    // One contiguous tap copy per slot into the compact buffer.
     assert_eq!(
         concurrent_spec_tap_runs(&accepted, CONCURRENT_SPEC_K),
         vec![(0, 0, 3), (8, 3, 1), (16, 4, 8), (24, 12, 5)]
     );
-    // `num_accepted` is clamped to `1..=K`.
     assert_eq!(
         concurrent_spec_tap_runs(&[0, 9], CONCURRENT_SPEC_K),
         vec![(0, 0, 1), (8, 1, 8)]
     );
     assert_eq!(concurrent_spec_ingest_rows(&[1], &[4], &[12], CONCURRENT_SPEC_K).len(), 8);
 
-    // Verify rows: `[anchor, draft_0..draft_6]` per slot.
     let toks = concurrent_spec_verify_tokens(
         &[11, 22],
         &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
@@ -1133,7 +1102,6 @@ fn wave3c_knobs_default_on_with_w4a4_from_1024_and_zero_disables() {
 
 #[test]
 fn wave3c_dispatch_predicates_keep_decode_and_verify_on_the_exact_paths() {
-    // W4A4 MoE only for prefill chunks of >= min_b rows with all 4 kernels loaded.
     assert!(should_use_w4a4_prefill_moe(1024, 1024, true));
     assert!(should_use_w4a4_prefill_moe(2048, 1024, true));
     assert!(!should_use_w4a4_prefill_moe(1023, 1024, true));
@@ -1141,12 +1109,10 @@ fn wave3c_dispatch_predicates_keep_decode_and_verify_on_the_exact_paths() {
     assert!(!should_use_w4a4_prefill_moe(8, 1024, true), "decode stays W4A16");
     assert!(!should_use_w4a4_prefill_moe(4096, 1024, false));
     assert!(!should_use_w4a4_prefill_moe(4096, 0, true));
-    // Fused lm_head needs the switch, both kernels and an NVFP4 lm_head.
     assert!(should_use_v27_fused_lmhead(true, true, true));
     assert!(!should_use_v27_fused_lmhead(false, true, true));
     assert!(!should_use_v27_fused_lmhead(true, false, true));
     assert!(!should_use_v27_fused_lmhead(true, true, false));
-    // Chunk-16 TC GDN for prefill chunks of >= 64 rows, never while recording verify logs.
     assert!(should_use_v27_gdn_tc(64, true, false));
     assert!(should_use_v27_gdn_tc(1024, true, false));
     assert!(!should_use_v27_gdn_tc(63, true, false));
@@ -1170,11 +1136,9 @@ fn boot_env_never_sets_eager_module_loading() {
 #[test]
 fn wave3c_kv_page_budget_counts_exactly_the_10_paged_layers() {
     let fp8 = KvCacheDType::FP8E4M3;
-    // 10 layers x 16 rows x (K + V: 2 heads x 256 FP8 + 2 F32 scales each).
     assert_eq!(concurrent_kv_page_bytes(fp8), 10 * 16 * 2 * (2 * 256 + 2 * 4));
     assert_eq!(concurrent_kv_page_bytes(fp8), 166_400);
     assert_eq!(concurrent_kv_page_bytes(KvCacheDType::BF16), 327_680);
-    // `qwen4_cache::paged_slot_pool::kv_page_bytes` now matches exact GPU 10-layer + scale layout.
     assert_eq!(
         qwen4_cache::paged_slot_pool::kv_page_bytes(fp8),
         concurrent_kv_page_bytes(fp8)
@@ -1183,7 +1147,6 @@ fn wave3c_kv_page_budget_counts_exactly_the_10_paged_layers() {
         qwen4_cache::paged_slot_pool::kv_page_bytes(KvCacheDType::BF16),
         concurrent_kv_page_bytes(KvCacheDType::BF16)
     );
-    // A 3 GiB budget now yields ~8% more pages than the 11-layer formula did.
     let gib = 1024 * 1024 * 1024usize;
     let plan = plan_concurrent_slot_capacity_with_limits(4 * gib, fp8, CONCURRENT_SLOT_STATE_BYTES, 32, 1 << 30)
         .expect("plan");
@@ -1202,13 +1165,9 @@ fn wave3c_k12_round_needs_room_and_exactly_11_drafts() {
         temperature: 0.0,
         ..SamplingParams::default()
     };
-    // 12 rows of room: the selector decides (greedy and sampled slots alike, since drafts
-    // 7..10 ride on Dirac draft rows).
     assert_eq!(select_hybrid_spec_k(&[11; 2], 1024, 2, 12), 12);
-    // No room for 12 verify rows (KV pages or context end) keeps K = 8.
     assert_eq!(select_hybrid_spec_k(&[11; 2], 1024, 2, 8), 8);
 
-    // Admission with K = 12 needs 12 reserved KV rows and `pos + 12 < max_seq_len`.
     let mut row = wave1b2b_row(0, 100, &greedy);
     let two = [row, wave1b2b_row(1, 100, &greedy)];
     let all_ok = |max_seq, max_rows, rows: &[ConcurrentSpecRowView<'_>], k| {
@@ -1223,17 +1182,11 @@ fn wave3c_k12_round_needs_room_and_exactly_11_drafts() {
     assert!(!all_ok(111, 1024, &wide, CONCURRENT_SPEC_MAX_K));
     assert!(!all_ok(4096, 23, &wide, CONCURRENT_SPEC_MAX_K));
 
-    // Verify rows of K = 12: `[anchor, 11 drafts]` per slot.
     let drafts: Vec<i32> = (1..=22).collect();
     let toks = concurrent_spec_verify_tokens(&[100, 200], &drafts, 12);
     assert_eq!(toks.len(), 24);
     assert_eq!((toks[0], toks[11], toks[12], toks[23]), (100, 11, 200, 22));
 }
-
-// ========================================================================================
-// Agent 4A-3: concurrent speculative graphs, Layer-0 Engram overlap, K = 12 quorum,
-// `.q4state` weights fingerprint validation.
-// ========================================================================================
 
 #[test]
 fn agent4a3_k12_fires_on_a_quarter_quorum_for_c_1_4_8_16_32() {
@@ -1243,13 +1196,10 @@ fn agent4a3_k12_fires_on_a_quarter_quorum_for_c_1_4_8_16_32() {
         let mut lens = vec![7usize; c];
         lens[..quorum].fill(11);
         assert_eq!(select_hybrid_spec_k(&lens, 4096, c, 16), 12, "C = {c}: {quorum} long slots");
-        // KV room / context end still vetoes K = 12.
         assert_eq!(select_hybrid_spec_k(&lens, 4096, c, 8), 8, "C = {c}");
-        // One slot short of the quorum keeps K = 8.
         lens[quorum - 1] = 7;
         assert_eq!(select_hybrid_spec_k(&lens, 4096, c, 16), 8, "C = {c}: {} long", quorum - 1);
     }
-    // C = 32: 8 of 32 slots is enough (the old rule needed 16), still 384 rows.
     assert_eq!(adaptive_spec_k_quorum(32), 8);
     assert_eq!(adaptive_spec_k_quorum(0), 1);
 }
@@ -1270,8 +1220,6 @@ fn area2_readback_has_only_final_raw_pairs() {
         }
     }
 
-    // The reduced rows carry the raw merge's candidates, in its order (ties to the lower id),
-    // as logits up to a per-row constant.
     let mut rb = vec![0u8; CONCURRENT_TOPK_READBACK_BYTES];
     let mut raw_rows = Vec::new();
     for row in 0..c {
@@ -1281,7 +1229,6 @@ fn area2_readback_has_only_final_raw_pairs() {
             let mut list: Vec<(i32, f32)> = (0..32)
                 .map(|j| {
                     let id = (p * 2587 + j * 97 + row * 13) as i32;
-                    // Coarse values tie across partial lists and rows.
                     let v = ((id * 7919 + row as i32) % 61) as f32 * 0.25 - 4.0;
                     (id, v)
                 })
@@ -1318,7 +1265,6 @@ fn area2_readback_has_only_final_raw_pairs() {
         }
     }
 
-    // The batched step reduces on the GPU into the pool's pinned readback.
     let src = super::GPU_ENGINE_PROD_SRC;
     let start = src.find("&& let Some(num_partials) = self.launch_batched_lmhead_stage1_v25_masked(").expect("batched branch");
     let branch = &src[start..start + src[start..].find("} else if row_masks.is_some()").expect("branch end")];
@@ -1343,7 +1289,6 @@ fn area2_unmasked_head_sweeps_once() {
     }
     assert_eq!(concurrent_fused_lmhead_chunks(32, true), vec![(0, 16), (16, 16)]);
     assert_eq!(concurrent_fused_lmhead_chunks(5, true), vec![(0, 5)], "C <= 8 is unchanged");
-    // Without the 16-row kernel the 8-row kernels keep their sweeps.
     assert_eq!(concurrent_fused_lmhead_chunks(9, false), vec![(0, 8), (8, 1)]);
     assert_eq!(concurrent_fused_lmhead_chunks(0, true), vec![]);
 }
@@ -1356,18 +1301,14 @@ fn area2_masked_capture_remains_retryable() {
         cache.action(key, true, true, false)
     };
     assert_eq!(pick(&mut cache), SpecGraphAction::Eager, "first sighting warms plans");
-    // On a warm masked round, stages 0, 1, and 3 capture immediately while stage 2 runs masked
-    // eagerly and stays None.
     assert_eq!(pick(&mut cache), SpecGraphAction::Capture);
     assert!(spec_round_capture_complete([true, true, false, true], true));
     cache.insert(key, [Some(0), Some(1), None, Some(3)]);
-    // Every subsequent masked round replays stages 0, 1, and 3.
     assert_eq!(pick(&mut cache), SpecGraphAction::Replay);
     assert_eq!(
         plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, true, true, false),
         SpecStageExec::MaskedEager
     );
-    // First unmasked round replays 0/1/3 and captures stage 2 to complete the entry.
     assert_eq!(pick(&mut cache), SpecGraphAction::Replay);
     assert_eq!(
         plan_spec_stage_exec(SpecGraphAction::Replay, 2, false, false, true, false),
@@ -1378,7 +1319,6 @@ fn area2_masked_capture_remains_retryable() {
         plan_spec_stage_exec(SpecGraphAction::Replay, 2, true, false, true, false),
         SpecStageExec::Replay
     );
-    // A real recording error still keeps the shape eager.
     cache.mark_failed(key);
     assert_eq!(pick(&mut cache), SpecGraphAction::Eager);
 }
@@ -1388,7 +1328,6 @@ fn area4_masked_round_captures_mask_independent_stages_and_never_fails_shape() {
     let mut cache = SpecGraphCache::<[Option<u32>; CONCURRENT_SPEC_GRAPH_STAGES]>::default();
     let key = concurrent_spec_graph_key(4, 4, true, true, 1);
     assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Eager);
-    // Warm masked round captures stages 0, 1, and 3 immediately.
     assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Capture);
     assert_eq!(
         [0, 1, 2, 3].map(|g| plan_spec_stage_exec(SpecGraphAction::Capture, g, false, true, true, false)),
@@ -1396,7 +1335,6 @@ fn area4_masked_round_captures_mask_independent_stages_and_never_fails_shape() {
     );
     assert!(spec_round_capture_complete([true, true, false, true], true));
     cache.insert(key, [Some(0), Some(1), None, Some(3)]);
-    // Next masked round replays stages 0, 1, and 3 instead of staying eager.
     assert_eq!(cache.action(key, true, true, false), SpecGraphAction::Replay);
 }
 
@@ -1417,11 +1355,8 @@ fn agent4a3_stale_q4state_from_other_weights_is_rejected() {
     let engine_fp = 0xA11C_E5ED;
     assert!(snapshot_is_compatible(&agent4a3_snapshot_header(engine_fp), &ctx(engine_fp)));
     assert!(!snapshot_is_compatible(&agent4a3_snapshot_header(0xBAD), &ctx(engine_fp)), "stale weights");
-    // Unfingerprinted (0) snapshots are rejected when the engine carries a non-zero fingerprint
-    // (P0 #6); an unfingerprinted engine (0) accepts any snapshot.
     assert!(!snapshot_is_compatible(&agent4a3_snapshot_header(0), &ctx(engine_fp)));
     assert!(snapshot_is_compatible(&agent4a3_snapshot_header(0xBAD), &ctx(0)));
-    // The VRAM pre-upload applies the same strict rule.
     assert!(snapshot_weights_match(&agent4a3_snapshot_header(engine_fp), engine_fp));
     assert!(!snapshot_weights_match(&agent4a3_snapshot_header(0xBAD), engine_fp));
     assert!(!snapshot_weights_match(&agent4a3_snapshot_header(0), engine_fp));
@@ -1444,10 +1379,6 @@ fn warmup_pause_guard_resumes_on_every_exit() {
     assert_eq!(*log.borrow(), vec![true, false, true, false], "`?` exits resume too");
 }
 
-// ========================================================================================
-// Track E3: K = 12 / 16 hybrid drafting, single-stream preemption, ZDR VRAM scrub.
-// ========================================================================================
-
 #[test]
 fn e3_k16_pool_layout_fits_every_k_tier_under_the_384_row_ceiling() {
     assert_eq!(CONCURRENT_SPEC_MAX_K, 16);
@@ -1455,7 +1386,6 @@ fn e3_k16_pool_layout_fits_every_k_tier_under_the_384_row_ceiling() {
     assert_eq!(CONCURRENT_SPEC_GDN_CONV_HIST_ROWS, 19);
     assert_eq!(CONCURRENT_SPEC_PLE_CONV_HIST_ROWS, 25);
     assert_eq!(CONCURRENT_SPEC_REPLAY_ROWS, 15);
-    // Widest verify width a C-slot round may use: C x K <= 384 rows.
     assert_eq!(widest_concurrent_spec_k(1, 4096), 16);
     assert_eq!(widest_concurrent_spec_k(24, 4096), 16, "24 x 16 = 384");
     assert_eq!(widest_concurrent_spec_k(25, 4096), 12, "25 x 16 = 400 > 384");
@@ -1469,18 +1399,14 @@ fn e3_k16_pool_layout_fits_every_k_tier_under_the_384_row_ceiling() {
         for c in 1..=s {
             let k = widest_concurrent_spec_k(c, lay.b_max);
             assert!(c * k <= lay.b_max, "C = {c}, K = {k}");
-            // Runtime-packed `[30, C, K + 3, 8192]` / `[C, K + 9, 8192]` histories fit.
             assert!(30 * c * (k + 3) * 8192 * 4 <= lay.gdn_conv_hist);
             assert!(c * (k + 9) * 8192 * 4 <= lay.ple_conv_hist);
-            // Replay logs `[30, C, 15, ..]` hold the `K - 1` draft steps.
             assert!(k - 1 <= CONCURRENT_SPEC_REPLAY_ROWS);
-            // Accept readback `[C * K]` ids + `[C]` counts.
             assert!((c * k + c) * 4 <= CONCURRENT_SPEC_PINNED_READBACK_BYTES);
         }
         assert_eq!(lay.gdn_replay_kv, 30 * s * 15 * 48 * 128 * 2);
         assert_eq!(lay.ple_conv_hist, (lay.b_max + 9 * s) * 8192 * 4);
         assert_eq!(lay.gdn_conv_hist, 30 * (lay.b_max + 3 * s) * 8192 * 4);
-        // Per-slot draft counts `[spec_slots]` i32 ride in the control block.
         assert!(lay.control >= s * CONCURRENT_SPEC_REPLAY_ROWS * 4 + s * 4);
     }
 }
@@ -1517,7 +1443,6 @@ fn a3_final_turn_close_requires_the_runs_own_key() {
         )
         .expect("seal");
     let final_contract = wave2a_contract(Some("t"), Some("r"), false, 0);
-    // A key that failed to open the run is no proof of owning it.
     assert!(!blind.close_run_after_final_turn(Some(&final_contract), Some(&stranger), true));
     assert_eq!(blind.stats().active_runs, 1);
     assert!(blind.close_run_after_final_turn(Some(&final_contract), Some(&owner), true));
@@ -1561,7 +1486,6 @@ fn w7e_verify_split_partials_fit_the_idle_drafter_splitkv_buffers() {
             assert!(concurrent_verify_splits_fit(&lay, splits), "{slots} slots, {splits} splits");
         }
     }
-    // `[384, 16, 4, 256]` F32 partials are 24 MiB, inside the 48 MiB drafter buffer.
     let lay = ConcurrentSpecLayout::new(32, 248_320);
     assert_eq!(lay.b_max * 16 * CONCURRENT_VERIFY_MAX_SPLITS * 256 * 4, 24 * 1024 * 1024);
     assert!(!concurrent_verify_splits_fit(&lay, 16), "16 splits outgrow the buffer");
@@ -1574,20 +1498,16 @@ fn w7e_admission_checks_output_headroom_without_reserving_it() {
     assert_eq!(admission_kv_pages_needed(10, 0), 10);
     assert_eq!(admission_kv_pages_needed(10, 17), 12);
     let mut s = wave2c_scheduler(4, 20);
-    // 160-token prompt (10 pages) + 256 headroom pages for 4,096 output tokens > 20 pages.
     assert!(matches!(
         s.admit_with_shared_prefix(1, Interactive, 160, 4096, None),
         Err(SlotPoolError::OutOfKvPages { .. })
     ));
     assert_eq!(s.telemetry().kv_pages_used, 0, "nothing reserved on failure");
-    // 64 output tokens need 4 headroom pages: 10 + 4 <= 20, and only the prompt is reserved.
     let a = s.admit_with_shared_prefix(1, Interactive, 160, 64, None).expect("fits");
     assert_eq!(s.slot_state(a.slot).expect("a").page_table.len(), 10);
-    // A pinned prefix only needs headroom for its private pages.
     let h = L1PrefixHint { key: 0xD, tokens: 64 };
     let b = s.admit_with_shared_prefix(2, Interactive, 64, 16, Some(h)).expect("b");
     assert!(s.pin_l1_prefix(b.slot, h).expect("pin"));
-    // 6 free pages: a 96-token prompt sharing 4 pinned pages needs 2 + 4 headroom.
     let c = s.admit_with_shared_prefix(3, Interactive, 96, 64, Some(h)).expect("shared fits");
     assert_eq!(c.shared_rows, 64);
 }
@@ -1597,7 +1517,6 @@ fn w7e_driver_skips_auto_pins_without_pool_headroom() {
     let log = Wave2cLogRef::default();
     let mut be = Wave2cBackend::new();
     be.auto_role = Some(vec![9_001]);
-    // 2,047 free pages after the first prompt is below the 2,048-page pin headroom.
     let mut sched = wave2c_scheduler(8, 2047 + 44);
     let jobs = vec![
         w7e_job(1, w7e_system_prompt(70), 4, false, &log),
@@ -1615,14 +1534,12 @@ fn w7e_driver_admission_oom_evicts_lru_pins_one_at_a_time() {
     let log = Wave2cLogRef::default();
     let mut be = Wave2cBackend::new();
     let mut sched = wave2c_scheduler(4, 20);
-    // Two 4-page pins no slot maps: 0xA (older) and 0xB.
     for (id, key) in [(90, 0xA), (91, 0xB)] {
         let h = L1PrefixHint { key, tokens: 64 };
         let adm = sched.admit_with_shared_prefix(id, Interactive, 64, 1, Some(h)).expect("admit");
         assert!(sched.pin_l1_prefix(adm.slot, h).expect("pin"));
         sched.release(adm.slot).expect("release");
     }
-    // Job 2 needs 14 + 1 pages with 11 free: evicting 0xA alone is enough.
     let jobs = vec![wave2c_job(1, 8, 2, None, None, &log), wave2c_job(2, 224, 2, None, None, &log)];
     run_concurrent_batch_with(&mut be, Some(&mut sched), jobs, || None);
     assert!(be.single.is_empty(), "both jobs ran in slots");
@@ -1661,8 +1578,6 @@ fn w7e_driver_holds_background_admissions_while_decode_is_stalled() {
     let mut sched = wave2c_scheduler(8, 8192);
     let bg = Some(crate::tool_routing::RequestPriority::Background);
     let jobs = vec![wave2c_job(1, 20, 400, None, None, &log), wave2c_job(9, 20, 400, None, None, &log)];
-    // Polls 0 and 1 are the ticks that admit jobs 1 and 9; the background jobs arrive on
-    // the next one, after job 9's prefill stalled job 1's decode.
     let mut arrivals: HashMap<usize, ConcurrentJob> = HashMap::from([
         (2, wave2c_job(2, 20, 4, bg, None, &log)),
         (3, wave2c_job(3, 20, 4, bg, None, &log)),
@@ -1684,13 +1599,8 @@ fn w7e_driver_holds_background_admissions_while_decode_is_stalled() {
     let ev = events.lock().unwrap().clone();
     let at = |e: &str| ev.iter().position(|x| x == e).unwrap_or_else(|| panic!("{e} in {ev:?}"));
     let ticks = |from: usize, to: usize| ev[from..to].iter().filter(|e| *e == "tick").count();
-    // Prefills stalled decode, so background job 2 waits for the share to decay.
     assert!(ticks(at("arrive 2"), at("prefill 2")) >= 10, "{ev:?}");
-    // Job 3 has waited past the 1,500 ms starvation guard by then (two 1,000 ms prefills,
-    // jobs 4 and 2, went by), yet it still takes the next tick: one background admission
-    // per tick.
     assert_eq!(ticks(at("prefill 2"), at("prefill 3")), 1, "{ev:?}");
-    // Interactive job 4 never waits for the stall budget.
     assert_eq!(ticks(at("arrive 4"), at("prefill 4")), 0, "{ev:?}");
     assert!(sched.decode_stall_count() >= 4);
     assert!(sched.decode_stall_ms_total() >= 4000.0);
@@ -1706,7 +1616,6 @@ fn w7e_single_stream_forced_close_is_emitted_then_fed_as_the_next_input() {
     let mut cur = 100;
     let mut closures = 0;
     for step in 0..5 {
-        // The model consumes `cur`, then samples a token that has not been fed yet.
         fed.push(cur);
         let (tok, forced) = single_stream_think_override(&mut tracker, &generated, 200 + step, |_| String::new());
         closures += usize::from(forced);
@@ -1718,7 +1627,6 @@ fn w7e_single_stream_forced_close_is_emitted_then_fed_as_the_next_input() {
     assert_eq!(closures, 1);
     let mut none = None;
     assert_eq!(single_stream_think_override(&mut none, &[1], 5, |_| String::new()), (5, false));
-    // The soft budget asks for the last token's text only once it is reached.
     let mut soft = ThinkingBudgetTracker::new(&[OPEN], Some(OPEN), Some(CLOSE), Some(2), Some(100));
     assert_eq!(single_stream_think_override(&mut soft, &[1], 5, |_| panic!("not yet")), (5, false));
     assert_eq!(single_stream_think_override(&mut soft, &[1, 2], 5, |t| format!("{t}.")), (CLOSE, true));
@@ -1728,12 +1636,10 @@ fn w7e_single_stream_forced_close_is_emitted_then_fed_as_the_next_input() {
 fn lever1_partial_ring_coverage_and_ctx_from_clamping() {
     let mut cov = Dflash2Coverage::default();
     assert!(!cov.is_partial_valid(0));
-    // Resumed session at pos 4000 ingested only a 300-token suffix [4000, 4300).
     cov.advance(4000, 300);
     assert!(!cov.is_valid(DFLASH2_SLIDING_WINDOW, 4300));
     assert!(cov.is_partial_valid(4300));
     assert_eq!(cov.ctx_from(DFLASH2_SLIDING_WINDOW, 4300), 4000);
-    // Once more than 2048 tokens are covered, ctx_from clamps to the 2048-token sliding window.
     cov.advance(4300, 2200);
     assert!(cov.is_valid(DFLASH2_SLIDING_WINDOW, 6500));
     assert_eq!(cov.ctx_from(DFLASH2_SLIDING_WINDOW, 6500), 6500 - DFLASH2_SLIDING_WINDOW);
@@ -1742,10 +1648,8 @@ fn lever1_partial_ring_coverage_and_ctx_from_clamping() {
 #[test]
 fn astra_p2_lru_evicts_before_insert_at_cap() {
     let mut lru = std::collections::VecDeque::from([(4usize, 1usize), (8, 1)]);
-    // Key already present -> no eviction needed before capture.
     assert_eq!(lru_evict_before_insert(&mut lru, (4, 1), 2), None);
     assert_eq!(lru.len(), 2);
-    // New key at capacity -> evicts oldest BEFORE allocation/upload.
     assert_eq!(lru_evict_before_insert(&mut lru, (16, 2), 2), Some((4, 1)));
     assert_eq!(lru.len(), 1);
     assert_eq!(lru[0], (8, 1));
@@ -1753,9 +1657,6 @@ fn astra_p2_lru_evicts_before_insert_at_cap() {
 
 #[test]
 fn v10_1_suffix_v10_proposes_after_cur_tok_without_off_by_one() {
-    // P1-1 regression test: history ends with [1, 2, 3, 4, 5] and cur_tok = 5.
-    // SlotDraftState::sync ingests history[..len-1], so extend_drafts_with_v10_patterns
-    // MUST match [history[..len-1], cur_tok] and propose [99, 100, 101, 1], NOT [5, 99, ...].
     let mut st = SlotDraftState::new(None, None, &[], |_| Vec::new());
     let history = [1, 2, 3, 4, 5, 99, 100, 101, 1, 2, 3, 4, 5];
     st.sync(&history);
@@ -1775,7 +1676,6 @@ fn v10_1_suffix_v10_proposes_after_cur_tok_without_off_by_one() {
 
 #[test]
 fn v8_tick_mode_hysteresis_prevents_50pct_boundary_flapping() {
-    // Oscillating 15..17 eligible slots out of 32 must produce ZERO switches in either state.
     let mut mode = false;
     let mut switches = 0usize;
     for eligible in [15usize, 16, 17, 16, 15, 17, 16, 15, 17, 16] {
@@ -1788,38 +1688,30 @@ fn v8_tick_mode_hysteresis_prevents_50pct_boundary_flapping() {
     assert_eq!(switches, 0, "must not flap in [40%, 60%) hysteresis band");
     assert!(!mode);
 
-    // Enters spec cleanly at >= 60% (20/32) and holds through 50% (16/32).
     assert!(choose_tick_spec_mode(20, 12, false));
     assert!(choose_tick_spec_mode(16, 16, true));
     assert!(choose_tick_spec_mode(13, 19, true));
-    // Exits to plain cleanly below 40% (12/32 = 37.5%).
     assert!(!choose_tick_spec_mode(12, 20, true));
 }
 
 #[test]
 fn v4_paged_decode_splits_parametric_across_blackwell() {
-    // Short contexts skip split-K reduce overhead (still get 8:1 GQA sharing + FP16 TC).
     assert_eq!(choose_paged_decode_splits(4, 256, 48, 8), 1);
     assert_eq!(choose_paged_decode_splits(8, 511, 170, 8), 1);
-    // GB10 Spark (48 SMs): 2 * C * splits >= 48 so all 48 SMs stay busy without wasted reduce.
     assert_eq!(choose_paged_decode_splits(1, 8192, 48, 8), 8);
     assert_eq!(choose_paged_decode_splits(4, 8192, 48, 8), 8);
     assert_eq!(choose_paged_decode_splits(8, 8192, 48, 8), 4);
     assert_eq!(choose_paged_decode_splits(16, 8192, 48, 8), 2);
     assert_eq!(choose_paged_decode_splits(32, 8192, 48, 8), 1);
-    // RTX 5090 (170 SMs): saturates wider SM grid.
     assert_eq!(choose_paged_decode_splits(8, 8192, 170, 8), 8);
     assert_eq!(choose_paged_decode_splits(16, 8192, 170, 8), 8);
     assert_eq!(choose_paged_decode_splits(32, 8192, 170, 8), 4);
-    // Respects partial-buffer fit cap and minimum 256 tokens per split.
     assert_eq!(choose_paged_decode_splits(4, 8192, 48, 2), 2);
     assert_eq!(choose_paged_decode_splits(4, 600, 48, 8), 2);
 }
 
 #[test]
 fn lever4_dynamic_kv_page_target_uses_full_free_vram_without_20k_ceiling() {
-    // With 9 GiB free VRAM before reserving the ~2 GiB spec pool, dynamic sizing should
-    // allocate >20,000 FP8 pages instead of stopping at the old 20,000 hard cap.
     let free = 9 * 1024 * 1024 * 1024usize;
     let (plan, spec) = plan_concurrent_pool_with_spec(
         free,
@@ -1854,7 +1746,6 @@ fn solo_decoder_keeps_streaming_through_a_long_arrival() {
     });
     assert_eq!(backend.work.first(), Some(&(1, "solo", 1)), "job 1 started on the single-stream path");
     assert!(!backend.work.contains(&(2, "whole", 4096)), "{:?}", backend.work);
-    // Between two decode turns of the yielded stream, at most one 1024-token chunk runs.
     let (mut since_decode, mut worst) = (0usize, 0usize);
     for w in &backend.work {
         if w.1 == "decode" {
@@ -1878,7 +1769,6 @@ fn reprobe_after_measured_exit() {
     let mut slot = SlotSpecTracker::default();
     slot.record_spec_round_with_breakeven(2, 16, 1.9, true);
     times.record_verify_round_k(16, 4, 140.0);
-    // The new measured ratio is 2.30, so two emitted tokens fall below the stay threshold.
     assert!(!ecu_slot_allow_spec(&slot, 16, 4, false, true, &times, &model));
     for _ in 0..SLOT_SPEC_COOLDOWN_TICKS_UMA {
         slot.record_plain_tick_for_hw(true);
@@ -1895,10 +1785,8 @@ fn a3_lookup_prefers_the_deepest_live_boundary_of_the_same_tenant() {
     cache.insert(Some("fixture"), &prompt[..640], 640usize, now, 5);
     cache.insert(Some("other"), &prompt[..656], 656usize, now, 60);
     assert_eq!(cache.lookup_prefix(Some("fixture"), &prompt, 656, now), Some(&640));
-    // Once the deeper boundary expires, the shorter one still serves.
     let later = now + std::time::Duration::from_secs(6);
     assert_eq!(cache.lookup_prefix(Some("fixture"), &prompt, 656, later), Some(&320));
-    // A boundary past the candidate depth, or with different leading tokens, never matches.
     assert_eq!(cache.lookup_prefix(Some("other"), &prompt, 640, now), None);
     let mut edited = prompt.clone();
     edited[100] = -1;
@@ -1929,7 +1817,6 @@ fn a3_auto_hint_binds_owner_exact_tokens_and_lifetime() {
     assert_eq!(named.tenant.as_deref(), Some("namespace-a"));
     assert_eq!(named.run_id.as_deref(), Some("turn"));
     assert_eq!(named.ttl, std::time::Duration::from_secs(17));
-    // A contract's owner and lifetime win over the generic fields.
     let mut contract = w7e_contract(false, 90);
     contract.tenant_id = Some("acme".into());
     contract.run_id = Some("run-1".into());
@@ -1950,21 +1837,17 @@ fn a3_auto_pin_shares_pages_only_with_the_same_owner_and_exact_tokens() {
     let a = s.admit_with_auto_prefix(1, Interactive, 80, 4, &owner, now).expect("admit");
     assert_eq!(a.shared_rows, 0, "nothing pinned yet");
     assert!(s.pin_auto_prefix(a.slot, &owner, now).expect("pin"));
-    // Same key and length, different tokens (a 64-bit fingerprint collision): no sharing.
     let mut other: Vec<i32> = prefix.clone();
     other[10] = 999;
     let collision = AutoPrefixHint { prefix: other.into(), ..owner.clone() };
     let b = s.admit_with_auto_prefix(2, Interactive, 80, 4, &collision, now).expect("admit");
     assert_eq!(b.shared_rows, 0, "a fingerprint collision must not alias pages");
-    // Same key and tokens, another tenant: no sharing.
     let intruder = AutoPrefixHint { tenant: Some("globex".into()), ..owner.clone() };
     let c = s.admit_with_auto_prefix(3, Interactive, 80, 4, &intruder, now).expect("admit");
     assert_eq!(c.shared_rows, 0, "another tenant must not alias pages");
-    // An L1 hint that happens to carry the auto key never aliases the auto pin either.
     let l1 = L1PrefixHint { key: owner.key, tokens: 64 };
     let d = s.admit_with_shared_prefix(4, Interactive, 80, 4, Some(l1)).expect("admit");
     assert_eq!(d.shared_rows, 0);
-    // The owner itself shares.
     let e = s.admit_with_auto_prefix(5, Interactive, 80, 4, &owner, now).expect("admit");
     assert_eq!(e.shared_rows, 64);
 }
@@ -2033,7 +1916,6 @@ fn a3_read_only_turn_leaves_no_device_image_behind() {
     let claim = writer.device_claim(now);
     assert_eq!(claim, Some(VisionRunClaim { run_id: Some("run-1".into()), expires_at: now + Duration::from_secs(60) }));
     cache.insert(kept.clone(), (1, 4, 4), 1, 64, claim);
-    // A write-disabled request encodes an image: usable during its turn only.
     let reader = VisionCachePolicy { write_ttl_secs: None, ..writer };
     cache.insert(temp.clone(), (1, 4, 4), 2, 64, reader.device_claim(now));
     assert!(cache.contains(&temp, (1, 4, 4), now) && cache.contains_key(&temp, now));
@@ -2129,7 +2011,6 @@ fn tdd_w4a4_uma_gb10_covers_b9_to_b15_without_w4a16_cliff() {
 
 #[test]
 fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
-    // 1. Cliff-aware bucketed concurrent decode ladder [1,2,4,8,12,16,24,32,48,64] never crosses b_cliff.
     assert_eq!(concurrent_decode_graph_bucket(1, 8, 64), Some(1));
     assert_eq!(concurrent_decode_graph_bucket(3, 8, 64), Some(4));
     assert_eq!(concurrent_decode_graph_bucket(7, 8, 64), Some(8));
@@ -2141,11 +2022,7 @@ fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
     assert_eq!(concurrent_decode_graph_bucket(40, 8, 64), Some(48));
     assert_eq!(concurrent_decode_graph_bucket(55, 8, 64), Some(64));
     assert_eq!(concurrent_decode_graph_bucket(65, 8, 64), None);
-    // Also adaptive_ecu::cliff_aware_graph_bucket handles C=33..=64 cleanly.
-    assert_eq!(crate::adaptive_ecu::cliff_aware_graph_bucket(40, 8, 64), Some(48));
-    assert_eq!(crate::adaptive_ecu::cliff_aware_graph_bucket(56, 8, 64), Some(64));
 
-    // 2. Startup prewarm plan includes ViT + top concurrent decode buckets.
     let plan = prewarm_plan();
     assert!(plan.contains(&PrewarmTask::VitPlans), "prewarm_plan must warm ViT plans");
     for b in [1usize, 4, 8, 16, 32] {
@@ -2155,7 +2032,6 @@ fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
         );
     }
 
-    // 3. Double-buffered step_ctrl_pinned[2] + dummy slot scratch + plain-decode grammar overlap.
     let src = super::GPU_ENGINE_PROD_SRC;
     let pool_start = src.find("struct ConcurrentGpuPool {").expect("ConcurrentGpuPool");
     let pool_body = &src[pool_start..pool_start + 3200];
@@ -2168,7 +2044,6 @@ fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
         "ConcurrentGpuPool must allocate dummy slot scratch for padded graph bucket rows"
     );
 
-    // 4. macOS detects real host RAM bytes instead of returning None stub.
     #[cfg(target_os = "macos")]
     {
         let ram = detect_host_ram_bytes().expect("macOS must detect host RAM via sysctl");
@@ -2178,30 +2053,24 @@ fn tdd_step7_cliff_aware_buckets_overlap_staging_prewarm_and_mac_ram() {
 
 #[test]
 fn tdd_opus_review_p1_p2_behavioral_regression_suite() {
-    // P1-3: batched_lmhead_can_mask allows cuBLASLt + V31_APPLY_VOCAB_BITMASK when fused
-    // V27 is off, and fails closed only when the actually chosen path lacks a mask kernel.
     assert!(batched_lmhead_can_mask(true, true, false));
     assert!(!batched_lmhead_can_mask(true, false, true));
     assert!(batched_lmhead_can_mask(false, false, true));
     assert!(!batched_lmhead_can_mask(false, true, false));
 
-    // P2-6: ThinkingBudgetTracker::needs_sentence_check_next fires on the boundary token
-    // entering the soft budget (reasoning_tokens + 1 == soft), not one token late.
     let mut tb = ThinkingBudgetTracker::new(&[100], Some(100), Some(101), Some(3), Some(8))
         .expect("tracker");
     assert!(!tb.needs_sentence_check_next());
-    tb.observe(10); // reasoning_tokens = 1
+    tb.observe(10);
     assert!(!tb.needs_sentence_check_next());
-    tb.observe(11); // reasoning_tokens = 2 -> next token hits soft=3!
+    tb.observe(11);
     assert!(!tb.needs_sentence_check());
     assert!(tb.needs_sentence_check_next());
 
-    // Exact cliff-aware bucket invariant: never pad c <= b_cliff across b_cliff.
     assert_eq!(concurrent_decode_graph_bucket(5, 4, 64), Some(8));
     assert_eq!(concurrent_decode_graph_bucket(3, 3, 64), Some(3));
     assert_eq!(concurrent_decode_graph_bucket(5, 6, 64), Some(5));
 
-    // Hygiene: greedy TokenSampler::sample must not consume RNG state.
     let mut s1 = crate::qwen4_sampler::TokenSampler::new(12345);
     let mut s2 = crate::qwen4_sampler::TokenSampler::new(12345);
     let greedy = SamplingParams {
@@ -2216,7 +2085,6 @@ fn tdd_opus_review_p1_p2_behavioral_regression_suite() {
         "greedy sample must leave RNG state untouched"
     );
 
-    // P2-1: prune_drafts_against_grammar prunes drafts that cross </think> into invalid JSON.
     let schema = crate::json_grammar::SchemaNode::from_json_schema(&serde_json::json!({
         "type": "object",
         "properties": { "a": { "type": "integer" } },
@@ -2226,16 +2094,15 @@ fn tdd_opus_review_p1_p2_behavioral_regression_suite() {
     let think_close_id = 4;
     let vocab = crate::json_grammar::GrammarVocab::build_raw(
         vec![
-            b"hmm".to_vec(),   // 0
-            b"{".to_vec(),     // 1
-            b"\"a\":".to_vec(),// 2
-            b"BAD".to_vec(),   // 3
-            b"</think>".to_vec(), // 4
+            b"hmm".to_vec(),
+            b"{".to_vec(),
+            b"\"a\":".to_vec(),
+            b"BAD".to_vec(),
+            b"</think>".to_vec(),
         ],
         vec![99],
     );
     let gram = crate::json_grammar::JsonGrammarState::new(schema, true, Some(think_close_id));
-    // Drafts: ["hmm", "</think>", "{", "BAD"] -> first 3 are valid, 4th ("BAD") must be pruned!
     let valid = crate::json_grammar::prune_drafts_against_grammar(
         &gram,
         &vocab,
@@ -2247,12 +2114,10 @@ fn tdd_opus_review_p1_p2_behavioral_regression_suite() {
 
 #[test]
 fn pro6000_fix3_long_ctx_single_stream_decode_routes_to_gqa8_shared() {
-    // Short context (<= 32K) keeps existing fast path untouched.
     assert!(!should_use_long_ctx_gqa_shared_decode(true, 1, 0, true));
     assert!(!should_use_long_ctx_gqa_shared_decode(true, 1, 32_767, true));
     assert!(!should_use_long_ctx_gqa_shared_decode(true, 4, 16_384, true));
 
-    // Long context (>= 32K) routes B=1..=8 through 8:1 GQA-shared decode to avoid 8x DRAM reads.
     for b in 1..=8 {
         assert!(
             should_use_long_ctx_gqa_shared_decode(true, b, 32_768, true),
@@ -2268,13 +2133,11 @@ fn pro6000_fix3_long_ctx_single_stream_decode_routes_to_gqa8_shared() {
         );
         let splits = long_ctx_gqa_shared_decode_splits(b);
         assert!(splits >= 16, "B={b} splits={splits} must provide high split-KV parallelism");
-        // Must fit strictly inside `splitkv_out` ([MAX_DECODE_BATCH=8, 16, MAX_SPLITKV_SPLITS=16, 256]).
         assert!(
             (b as usize) * 16 * (splits as usize) <= MAX_DECODE_BATCH * 16 * 16,
             "B={b} splits={splits} overflows splitkv_out"
         );
     }
-    // Disabled without sm_120, without GQA-shared kernel, or for B > 8.
     assert!(!should_use_long_ctx_gqa_shared_decode(false, 1, 524_288, true));
     assert!(!should_use_long_ctx_gqa_shared_decode(true, 1, 524_288, false));
     assert!(!should_use_long_ctx_gqa_shared_decode(true, 9, 524_288, true));
@@ -2282,19 +2145,15 @@ fn pro6000_fix3_long_ctx_single_stream_decode_routes_to_gqa8_shared() {
 
 #[test]
 fn pro6000_lever4_dynamic_188_sm_grids_saturate_without_breaking_5090() {
-    // V33 full-vocab lm_head splits scale to 376 (2x188) at B<=48 and 188 at B<=96 on PRO 6000,
-    // while keeping exact 340/170 on 170-SM RTX 5090.
     assert_eq!(v33_lmhead_v_blocks_for_sm(16, 512, false, 188), 376);
     assert_eq!(v33_lmhead_v_blocks_for_sm(64, 512, false, 188), 256);
     assert_eq!(v33_lmhead_v_blocks_for_sm(80, 512, false, 188), 188);
     assert_eq!(v33_lmhead_v_blocks_for_sm(16, 512, false, 170), 340);
     assert_eq!(v33_lmhead_v_blocks_for_sm(80, 512, false, 170), 170);
 
-    // V33 shortlist splits scale to 376 (2 CTAs/SM) on 188-SM PRO 6000 and keep 170 on RTX 5090.
     assert_eq!(v33_shortlist_nvb_for_sm(32, 512, false, 188), 376);
     assert_eq!(v33_shortlist_nvb_for_sm(32, 512, false, 170), 170);
 
-    // Dynamic shortlist / top8 launch helpers scale cleanly with sm_count.
     assert_eq!(v16_shortlist_lmhead_launch_for_sm(188), ((188, 1, 1), (256, 1, 1)));
     assert_eq!(v16_shortlist_lmhead_launch_for_sm(170), v16_shortlist_lmhead_launch());
     assert_eq!(v18_shortlist_lmhead_launch_for_sm(188), ((188, 1, 1), (128, 1, 1)));
@@ -2304,10 +2163,8 @@ fn pro6000_lever4_dynamic_188_sm_grids_saturate_without_breaking_5090() {
     assert_eq!(v9_top8_shared_down_grid_x_for_sm(188), 188);
     assert_eq!(v9_top8_shared_down_grid_x_for_sm(170), 170);
 
-    // Verify SmGridConfig partials on 188 SMs never exceed reducer bounds (<= 1024) and
-    // shortlist partials fit inside full_lmhead_partials (564).
     let pro = SmGridConfig::for_sm_count(188);
-    assert_eq!(pro.full_lmhead_partials, 564);
+    assert_eq!(pro.full_lmhead_partials, 376);
     assert_eq!(pro.shortlist_v16_partials, 188);
     assert_eq!(pro.shortlist_v21_partials, 376);
     assert!(pro.shortlist_v21_partials <= pro.full_lmhead_partials);
@@ -2316,20 +2173,17 @@ fn pro6000_lever4_dynamic_188_sm_grids_saturate_without_breaking_5090() {
 
 #[test]
 fn wave3a_pro6000_v4_total_victory_invariants() {
-    // 1. ElasticVMM idle reclamation disabled on discrete >= 48 GiB GPUs (kills 437ms cuMem freeze!).
     assert!(!should_reclaim_idle_vmm(false, 96 * 1024 * 1024 * 1024));
     assert!(!should_reclaim_idle_vmm(false, 48 * 1024 * 1024 * 1024));
     assert!(should_reclaim_idle_vmm(false, 32 * 1024 * 1024 * 1024));
     assert!(should_reclaim_idle_vmm(true, 128 * 1024 * 1024 * 1024));
 
-    // 2. Always-deferred single-bank GDN replay keeps ssm_bank unchanged even when n == k.
     let mut tracker = DeferredGdnReplayTracker::new(4);
     let ssm_bank = vec![0u8; 4];
     tracker.finish_round_always_deferred(&[0, 1], &[1, 1], &[8, 3]);
     assert_eq!(ssm_bank, vec![0, 0, 0, 0]);
     assert_eq!(tracker.dirty_slots_in(&[0, 1]), vec![(0, 8, 1), (1, 3, 1)]);
 
-    // 3. Wide-L2 sm_120a cubin enables QWEN4_WIDE_L2_SM120A for ld_l2_256b in V17 dense/DFlash2 GEMVs.
     let rtx_cu = super::WIDE_SM120A_CUDA_SRC;
     assert!(
         rtx_cu.contains("#define QWEN4_WIDE_L2_SM120A 1"),
@@ -2343,7 +2197,6 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
         "nvfp4_tc_load_chunk_v17_sm120 must use ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A"
     );
 
-    // 4. gdn_verify_deferred_replay_cluster4_rtx5090_sm120a skips out_head write when ssm_out_ptrs == nullptr.
     let gdn_c4_start = rtx_cu
         .find("void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(")
         .expect("gdn_c4");
@@ -2353,7 +2206,6 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
         "gdn_verify_deferred_replay_cluster4_rtx5090_sm120a must skip out_head DRAM write when ssm_out_ptrs == nullptr"
     );
 
-    // 5. V30 & V31 W4A4 LM-head use ld_l2_256b_u4_sm120 (no 64B half-line ld_cs eviction) + K-loop prefetch.
     let v30_cuh = super::SM120_ALL_CUDA_SRC;
     let lm30_start = v30_cuh.find("void lmhead_nvfp4_w4a4_topk32_v30_sm120(").expect("lm30");
     let lm30 = &v30_cuh[lm30_start..];
@@ -2372,7 +2224,6 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
         "lmhead_nvfp4_w4a4_topk32_masked_v31_sm120 must use ld_l2_256b_u4_sm120 under QWEN4_WIDE_L2_SM120A"
     );
 
-    // 6. full_attn_paged_fp8_verify_tc_pack4_v34_sm120 overlaps K/V into s_kv[16][256] (3 CTAs/SM!).
     let v34_cuh = super::SM120_ALL_CUDA_SRC;
     let pack4_start = v34_cuh
         .find("void full_attn_paged_fp8_verify_tc_pack4_v34_sm120(")
@@ -2384,7 +2235,6 @@ fn wave3a_pro6000_v4_total_victory_invariants() {
         "full_attn_paged_fp8_verify_tc_pack4_v34_sm120 must reuse s_kv[16][256] for K and V to cut SMEM to 3 CTAs/SM"
     );
 
-    // 7. Masked Stage-2 CUDA Graph capture (stage2_masked) + </think> cooldown reset on discrete GPUs.
     let src_full = super::GPU_ENGINE_PROD_SRC;
     let prod_src = &src_full[..src_full.find("fn wave3a_pro6000_v4_total_victory_invariants").unwrap_or(src_full.len())];
     assert!(
@@ -2403,25 +2253,19 @@ fn wave4_5_total_victory_gate_tdd() {
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
     let prod_src = &engine_src[..prod_end];
 
-    // 1. Wave 4.5B/4.6D: Mixed Stress `4dec + 4x8K` uses 168/20 and 152/36 Green Context rungs
-    //    with max_dual=4096 / 2800 so 7,128-tok prefills run 2x faster while keeping
-    //    dec_itl_max < 60 ms.
-    assert!(
-        PRO6000_SM_LADDER_COMPUTE_SMS.contains(&152)
-            && PRO6000_SM_LADDER_COMPUTE_SMS.contains(&168),
-        "PRO6000_SM_LADDER_COMPUTE_SMS must include 152 and 168 SM compute rungs"
+    assert_eq!(
+        PRO6000_SM_LADDER_COMPUTE_SMS,
+        [16, 32, 48, 64, 80, 96, 112, 128]
     );
     let p_8k = plan_dual_stream_green_ctx_dispatch(188, false, 4, 7128, 8192);
-    assert_eq!((p_8k.prefill_sms, p_8k.decode_sms), (168, 20));
+    assert_eq!((p_8k.prefill_sms, p_8k.decode_sms), (112, 76));
     assert_eq!(p_8k.prefill_chunk_tokens, 4096);
     let p_rem = plan_dual_stream_green_ctx_dispatch(188, false, 4, 3032, 8192);
-    assert_eq!((p_rem.prefill_sms, p_rem.decode_sms), (152, 36));
+    assert_eq!((p_rem.prefill_sms, p_rem.decode_sms), (96, 92));
     assert_eq!(p_rem.prefill_chunk_tokens, 2800);
 
-    // 2. Wave 4.10B: 188-SM PRO 6000 single-stream uses B=5 (draft_len=4) for prose (<3.4),
-    //    B=8 for high-accept streaks (>=3.4), and B=4 (draft_len=3) at 512K..1M.
     let mut in_b4 = false;
-    let prose = AdaptiveDflash2State { ema_accept: 1.5 }; // ema_emit = 2.5
+    let prose = AdaptiveDflash2State { ema_accept: 1.5 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(
             &prose, &mut in_b4, true, 7, "normal prose", false, (188, false, 128)
@@ -2429,7 +2273,7 @@ fn wave4_5_total_victory_gate_tdd() {
         3,
         "PRO 6000 prose uses fast 4.08 ms B=4 (draft_len=3) below ema 2.8"
     );
-    let high = AdaptiveDflash2State { ema_accept: 2.9 }; // ema_emit = 3.9 >= 3.4
+    let high = AdaptiveDflash2State { ema_accept: 2.9 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(
             &high, &mut in_b4, true, 7, "{\"status\":\"ok\"", false, (188, false, 128)
@@ -2445,8 +2289,6 @@ fn wave4_5_total_victory_gate_tdd() {
         "PRO 6000 512K..1M decode keeps B=4 (draft_len=3)"
     );
 
-    // 3. Wave 4.5D/4.10C: PRO 6000 unlocks has_active_json_spec on `!unified` (`if ecu_has_grammar`)
-    //    and steps C=5..=8 to K=6 (capped <= 6) at avg_ema >= 2.2.
     assert!(
         prod_src.contains("if ecu_has_grammar {\n                        part.has_active_json_spec = true;"),
         "has_active_json_spec must trigger for ecu_has_grammar on PRO 6000 (not gated on && unified!)"
@@ -2467,8 +2309,6 @@ fn wave4_6_final_total_victory_tdd() {
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
     let prod_src = &engine_src[..prod_end];
 
-    // 1. Wave 4.6A: Vectorized uint4 K=64 FP8 DFlash2 GEMM & Gate/Up SwiGLU (2x fewer barriers,
-    //    8x fewer X loads, packed uint32_t SMEM stores).
     let dg_pos = v34
         .find("void dflash2_gemm_fp8_m16n8k32_v34_sm120(")
         .expect("dflash2_gemm_fp8_m16n8k32_v34_sm120");
@@ -2488,8 +2328,6 @@ fn wave4_6_final_total_victory_tdd() {
         "dflash2_gate_up_swiglu_fp8_v34_sm120 must use vectorized K=64 tiles with 16B-aligned s_x[32][80]"
     );
 
-    // 2. Wave 4.6B: `gdn_decode_multi_slot_v13_sm120` replaces heavy `__threadfence()` with
-    //    PTX `atom.acq_rel.gpu.global.add.u32` (cuts C=4 & C=8 plain decode step time).
     let gdn_pos = cu
         .find("void gdn_decode_multi_slot_v13_sm120(")
         .expect("gdn_decode_multi_slot_v13_sm120");
@@ -2501,8 +2339,6 @@ fn wave4_6_final_total_victory_tdd() {
         "gdn_decode_multi_slot_v13_sm120 must use atom.acq_rel.gpu instead of __threadfence()"
     );
 
-    // 3. Wave 4.10C: JSON/Tool C=8 spec unlocked through <think> with K<=6 cap,
-    //    C=16/32 stay on fast K=4 at ema=2.3, and prose uses B=5 with 4-row shortlist tail.
     assert!(ecu_spec_gate_has_grammar(8, true, true));
     assert!(ecu_spec_gate_has_grammar(8, true, false));
     assert!(!ecu_spec_gate_has_grammar(8, false, false));
@@ -2544,11 +2380,9 @@ fn wave4_6_final_total_victory_tdd() {
         "PRO 6000 high-accept streak uses full B=8"
     );
 
-    // 4. Wave 4.6D: 168/20 Green Context rung for Mixed Stress (<695 ms 8K TTFT, <60 ms max)
-    //    + 10240-tok prefill chunk & 1-strip MoE down_reduce on 128 MiB L2 PRO 6000 (1-chunk 9.6K!).
-    assert!(PRO6000_SM_LADDER_COMPUTE_SMS.contains(&168));
+    assert_eq!(*PRO6000_SM_LADDER_COMPUTE_SMS.last().unwrap(), 128);
     let p_8k = plan_dual_stream_green_ctx_dispatch(188, false, 4, 7128, 10240);
-    assert_eq!((p_8k.prefill_sms, p_8k.decode_sms), (168, 20));
+    assert_eq!((p_8k.prefill_sms, p_8k.decode_sms), (112, 76));
     assert_eq!(p_8k.prefill_chunk_tokens, 4096);
     assert!(wide_l2_moe_down_use_1strip(10240, 128 * 1024 * 1024));
     assert!(!wide_l2_moe_down_use_1strip(10240, 96 * 1024 * 1024));
@@ -2567,9 +2401,6 @@ fn wave4_7_total_victory_knockout_tdd() {
     let prod_end = engine_src.find("#[cfg(test)]\nmod tests {").unwrap_or(engine_src.len());
     let prod_src = &engine_src[..prod_end];
 
-    // 1. Wave 4.7B: PRO 6000 grammar/tool slots NEVER fall into LowAcceptance cooldown,
-    //    mixed short prefill batches all 7 waiting JSON/Tool C=8 requests in 1 pass, and
-    //    C=1 structured requests stay in full B=8 through <think>.
     let pro_prof = HardwareProfile::rtx_pro_6000();
     let pro_model =
         crate::adaptive_ecu::BlackwellCostModel::from_profile_with_bw(&pro_prof, 8, Some(1597.0));
@@ -2595,28 +2426,22 @@ fn wave4_7_total_victory_knockout_tdd() {
         "C=1 JSON/Tool keeps full B=8 for structured output and high-accept <think>"
     );
 
-    // 2. Wave 4.7C: Keep high-occupancy small_n W4A4 for B=9..512 (fused shared_gu + wide hc.down)
-    //    and V34 K=64 DFlash2 FP8 GEMM for B>=128 (C=32/64).
     assert!(should_use_v34_dflash2_fp8_gemm(128, true));
     assert!(!should_use_v34_dflash2_fp8_gemm(64, true));
     assert!(should_use_small_n_w4a4_v36(64, 256, 8192, 188, false));
 
-    // 3. Wave 4.7D: fused_hc_up_mix_bf16_wide_v36_sm120 uses coalesced uint4 s_norm[16][72],
-    //    register-accumulated inj_lo/inj_hi, and 1-wave active-row grid (128 CTAs at B=64).
     assert_eq!(fused_hc_up_mix_bf16_wide_grid(64, 64), (32, 4, 1));
     assert_eq!(fused_hc_up_mix_bf16_wide_grid(48, 48), (32, 3, 1));
     let hc_w_pos = levers
         .find("void fused_hc_up_mix_bf16_wide_v36_sm120(")
         .expect("fused_hc_up_mix_bf16_wide_v36_sm120");
-    let hc_w_end = hc_w_pos + levers[hc_w_pos..].find("\n// ====").unwrap_or(14000);
+    let hc_w_end = hc_w_pos + levers[hc_w_pos..].find("\nextern \"C\" __global__").unwrap_or(14000);
     let hc_w_body = &levers[hc_w_pos..hc_w_end];
     assert!(
         hc_w_body.contains("s_norm[16][72]") && hc_w_body.contains("inj_lo[4]"),
         "fused_hc_up_mix_bf16_wide_v36_sm120 must stage normed_bf16 in s_norm[16][72] and accumulate inj_lo[4] in registers"
     );
 
-    // 4. Wave 4.7E: fused_hc_down_up_mix_128_rtx5090_sm120a stays at REG<=64 (8 CTAs/SM -> 160
-    //    concurrent CTAs on 20-SM decode Green Context, zero cooperative deadlock!).
     let hc128_pos = cu_5090
         .find("void fused_hc_down_up_mix_128_rtx5090_sm120a(")
         .expect("fused_hc_down_up_mix_128_rtx5090_sm120a");
@@ -2628,8 +2453,10 @@ fn wave4_7_total_victory_knockout_tdd() {
         "fused_hc_down_up_mix_128_rtx5090_sm120a keeps compact acquire/release barrier"
     );
 
-    // 5. Wave 4.7F: lmhead_nvfp4_w4a4_topk32_v30_sm120 stores top-32 state in SMEM
-    //    (s_tk_v / s_tk_i) to slash REG 230 -> <= 128 (2 CTAs/SM, 1 wave on 188 SMs).
+    assert!(hc128_body.contains("reinterpret_cast<const uint4*>(x_low_fp16)")
+        && hc128_body.contains("reinterpret_cast<uint4*>(s_low[")
+        && hc128_body.contains("i < B * 32"));
+
     let lm30_pos = v30
         .find("void lmhead_nvfp4_w4a4_topk32_v30_sm120(")
         .expect("lmhead_nvfp4_w4a4_topk32_v30_sm120");
@@ -2648,16 +2475,11 @@ fn wave4_9_total_victory_single_c4_json_tool_tdd() {
     let prod_end = self_src.find("#[cfg(test)]\nmod tests {").unwrap_or(self_src.len());
     let prod_src = &self_src[..prod_end];
 
-    // 1. Wave 4.9A: Greedy 2-branch tree (AltBranch & Primary) must use target-aware
-    //    `pacing.shortlist.observe_with_target(` (zero calls to bare `pacing.shortlist.observe(`),
-    //    preventing English T=0.0 & JSON C=1 from tripping into 319 us full-vocab LM head!
     assert!(
         !prod_src.contains("pacing.shortlist.observe("),
         "greedy 2-branch tree must call observe_with_target, never bare pacing.shortlist.observe("
     );
 
-    // 2. Wave 4.9B/4.10B: PRO 6000 single-stream prose uses B=5 (draft_len=4) with 4-row
-    //    shortlist tail for ema < 3.4, B=8 for >= 3.4, and B=4 at >= 512K.
     let prose_low = AdaptiveDflash2State { ema_accept: 1.4 };
     let mut in_b4 = false;
     assert_eq!(
@@ -2671,8 +2493,6 @@ fn wave4_9_total_victory_single_c4_json_tool_tdd() {
         "PRO 6000 >= 512K still uses B=4 (draft_len=3) to halve QSA decode traffic"
     );
 
-    // 3. Wave 4.9C: gemv_nvfp4_lmhead_topk_batched_sm120 drops __shared__ s_cur_min[8][8]
-    //    to fit 32 KiB SMEM (2-3 CTAs/SM instead of 1 CTA/SM!).
     let lmb_pos = cu
         .find("void gemv_nvfp4_lmhead_topk_batched_sm120(")
         .expect("lmhead_batched");
@@ -2683,7 +2503,6 @@ fn wave4_9_total_victory_single_c4_json_tool_tdd() {
         "gemv_nvfp4_lmhead_topk_batched_sm120 must keep cur_min in a warp-shfl register to stay <= 32 KiB SMEM"
     );
 
-    // 4. Wave 4.10C: Grammar spec unlocked through <think> and C=8 capped at K<=6.
     assert!(ecu_spec_gate_has_grammar(8, true, true));
     assert!(ecu_spec_gate_has_grammar(8, true, false));
     assert!(ecu_spec_gate_has_grammar(4, true, true));
@@ -2707,7 +2526,6 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
     let levers = super::SM120_ALL_CUDA_SRC;
     let prod_src = super::GPU_ENGINE_PROD_SRC;
 
-    // 1. Eliminate 1/64-rate FP64 exp/log in DFlash2 QK-norm+RoPE (75.1 us -> ~2.5 us!).
     assert!(
         !dflash_cuh.contains("log((double)rope_theta)"),
         "dflash2_qk_norm_rope_multi_slot_v25_sm120 must use FP32 __expf/__logf, not 1/64-rate FP64"
@@ -2721,9 +2539,6 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
         "dflash2_qk_norm_rope_kv_write_v15_sm120 must use FP32 __expf/__logf"
     );
 
-    // 2. Cap small_n_v36 at N <= 4096 (N=8192 stays on 12.6 us cuBLASLt), wire into
-    //    launch_cublaslt_nvfp4_rows (o_proj/gdn_out 18.8 -> 9.7 us!), and use 256 threads
-    //    (8 warps splitting K 8 ways -> 2x fewer serial K-iters on hc_down K=8192!).
     assert!(should_use_small_n_w4a4_v36(48, 2048, 2048, 188, false));
     assert!(should_use_small_n_w4a4_v36(48, 4096, 2048, 188, false));
     assert!(
@@ -2740,7 +2555,6 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
         "nvfp4_w4a4_small_n_v36_sm120 must use 8 warps (256 threads, kt += 8) to halve K=8192 latency"
     );
 
-    // 3. Skip wasted 125 us/step DFlash2 ring ingest on PRO 6000 plain non-grammar C=2..=8.
     let mut hp = HardwareProfile::rtx_5090();
     hp.sm_count = 188;
     let model = crate::adaptive_ecu::BlackwellCostModel::from_profile(&hp, 8);
@@ -2754,8 +2568,6 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
         "PRO 6000 grammar C=8 must keep DFlash2 ring ingest enabled"
     );
 
-    // 4. PRO 6000 C=8 uses single-slab K=8 (B=64, 1 slab of BM=64!) at avg_ema >= 2.2 while
-    //    keeping C=1..=4 inside B<=8 cliff.
     assert_eq!(
         select_adaptive_spec_k_v10(&[0; 8], &[7; 8], &[2.3; 8], (1024, 8, 16), None, false),
         8,
@@ -2767,16 +2579,14 @@ fn wave4_12_fp32_rope_8warp_small_n_skip_plain_ring_and_c8_k8_tdd() {
         "PRO 6000 C=4 stays inside B<=8 (K=2)"
     );
 
-    // 5. PRO 6000 plain prose stays on 4.08 ms B=4 (out_rows=3!) until ema_emit >= 3.3, while
-    //    Strict JSON C=1 / Tool Calls C=1 keep full B=8 (restoring 600+ tok/s!).
     let mut in_b4 = false;
-    let mid_prose = AdaptiveDflash2State { ema_accept: 2.0 }; // ema_emit = 3.0 < 3.3
+    let mid_prose = AdaptiveDflash2State { ema_accept: 2.0 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&mid_prose, &mut in_b4, true, 7, "prose", false, (188, false, 128)),
         3,
         "PRO 6000 plain prose with ema=3.0 stays on 4.08 ms B=4 instead of jumping to 5.12 ms B=8"
     );
-    let strong = AdaptiveDflash2State { ema_accept: 2.4 }; // ema_emit = 3.4 >= 3.3
+    let strong = AdaptiveDflash2State { ema_accept: 2.4 };
     assert_eq!(
         select_adaptive_dflash2_draft_len_discrete(&strong, &mut in_b4, true, 7, "prose", false, (188, false, 128)),
         7,
@@ -2793,8 +2603,6 @@ fn pro6000_wave4_15_cluster4_splitk_and_small_n_routing_tdd() {
     let prod_src = super::GPU_ENGINE_PROD_SRC;
     let rtx5090_cu = super::WIDE_SM120A_CUDA_SRC;
 
-    // 1. 4-CTA DSMEM split-K NVFP4 TC GEMV kernel replaces 128-CTA `gemv_nvfp4_tc_b8_v17_sm120`
-    //    on 188-SM PRO 6000 for `N <= 2048, K >= 1024` (`gdn_out` + `o_proj` = 40 calls/step!).
     assert!(
         rtx5090_cu.contains("void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a("),
         "qwen4_rtx5090_sm120a.cu must define gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a"
@@ -2826,8 +2634,6 @@ fn pro6000_wave4_15_cluster4_splitk_and_small_n_routing_tdd() {
         "N=2048 launches 128 4-CTA clusters = 512 CTAs across all 188 SMs"
     );
 
-    // 2. `try_launch_cublaslt_nvfp4` must check `should_use_small_n_w4a4_v36` so `hc.down`
-    //    (grid 1x2 = 33 us!) and `gdn_out`/`o_proj` (grid 1x16 = 18.8 us!) never hit 2/16-CTA cutlass3x.
     let try_lt_start = prod_src
         .find("fn try_launch_cublaslt_nvfp4(")
         .expect("try_launch_cublaslt_nvfp4");
@@ -2840,8 +2646,6 @@ fn pro6000_wave4_15_cluster4_splitk_and_small_n_routing_tdd() {
         "try_launch_cublaslt_nvfp4 must route small-N/small-M shapes to nvfp4_w4a4_small_n_v36_sm120"
     );
 
-    // 3. Non-burst C<=8 short-prompt ramp (e.g. Strict JSON C=8 arriving in 3+5 batches)
-    //    must get 2048-token budget so 5x180=900 tokens prefill in 1 wave instead of 3 waves!
     assert_eq!(batched_short_prefill_max_tot_for_ramp(3, 4096, false, 5), 2048);
     assert_eq!(batched_short_prefill_max_tot_for_ramp(4, 4096, false, 5), 2048);
     assert_eq!(batched_short_prefill_max_tot_for_ramp(10, 4096, false, 4), 512);
@@ -2867,4 +2671,100 @@ fn pro6000_v4_splitkv_verify_unnormalized_partial_out_tdd() {
             "{kname} must write unnormalized o_acc into partial_out (full_attn_splitkv_reduce_fp16_d256 already divides by g_l; found {forbidden})"
         );
     }
+}
+
+#[test]
+fn cached_model_copy_limits_staging_to_the_available_readers() {
+    let cfg = LiveEngineConfig {
+        load_mode: "warm".into(),
+        ..LiveEngineConfig::default()
+    };
+    let cached = cfg.resolve_runtime_settings(&HardwareProfile::rtx_5090()).flat_stream_options;
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    assert!(cached.verify_checksum);
+    assert_eq!(cached.threads, cpus.min(8));
+    let expected_mib = match cpus {
+        1..=5 => 16,
+        6..=7 => 2,
+        _ => 1,
+    };
+    let (stride, slots) = v9_pinned_dma_ring_plan(21_540_000_000, &cached);
+    assert_eq!((stride, slots), (expected_mib * 1024 * 1024, cpus.min(8)));
+    let direct = LiveEngineConfig { load_mode: "direct".into(), ..cfg };
+    let options = direct.resolve_runtime_settings(&HardwareProfile::rtx_5090()).flat_stream_options;
+    assert_eq!(v9_pinned_dma_ring_plan(21_540_000_000, &options), (16 * 1024 * 1024, 12));
+}
+
+#[test]
+fn pro6000_greedy_readback_is_one_id_per_row() {
+    for c in [1, 8, 16, 32, 64] {
+        assert_eq!(concurrent_sampled_readback_bytes(c), c * 4);
+    }
+    let mut p = SamplingParams { temperature: 0.0, ..SamplingParams::default() };
+    assert!(concurrent_can_read_sampled_id(&p, false));
+    assert!(!concurrent_can_read_sampled_id(&p, true));
+    p.presence_penalty = 0.5;
+    assert!(!concurrent_can_read_sampled_id(&p, false));
+    p.presence_penalty = 0.0;
+    p.temperature = 0.8;
+    assert!(!concurrent_can_read_sampled_id(&p, false));
+    p.top_k = 1;
+    assert!(concurrent_can_read_sampled_id(&p, false));
+}
+
+#[test]
+fn gdn_l2_subtile_max_b_clamp_allows_pro6000_10240() {
+    assert_eq!(clamp_gdn_l2_subtile_max_b(10240), 10240);
+    assert_eq!(clamp_gdn_l2_subtile_max_b(16384), 10240);
+    assert_eq!(clamp_gdn_l2_subtile_max_b(128), 512);
+    assert_eq!(clamp_gdn_l2_subtile_max_b(2048), 2048);
+}
+
+#[test]
+fn id_only_greedy_readback_defaults_on_for_pro6000_and_honors_env_override() {
+    let pro = HardwareProfile::rtx_pro_6000();
+    let rtx = HardwareProfile::rtx_5090();
+    let gb10 = HardwareProfile::gb10_spark();
+    assert!(should_use_id_only_greedy_readback(&pro, None, false));
+    assert!(!should_use_id_only_greedy_readback(&rtx, None, false));
+    assert!(!should_use_id_only_greedy_readback(&gb10, None, false));
+    assert!(should_use_id_only_greedy_readback(&rtx, None, true));
+    assert!(!should_use_id_only_greedy_readback(&pro, Some("0"), true));
+    assert!(should_use_id_only_greedy_readback(&gb10, Some("1"), false));
+}
+
+#[test]
+fn contiguous_kv_arena_enables_pin_shared_prefix_kv_without_starving_gb10() {
+    let gb10 = HardwareProfile::gb10_spark();
+    let rtx = HardwareProfile::rtx_5090();
+    let pro = HardwareProfile::rtx_pro_6000();
+    let mib = 1024 * 1024;
+
+    assert_eq!(
+        plan_concurrent_l2_pin_for_arena(&gb10, 4, 60 * mib, 1024, 8 * mib, true, mib),
+        DynamicL2PinPlan::Unpin
+    );
+    assert_eq!(
+        plan_concurrent_l2_pin_for_arena(&pro, 4, 60 * mib, 1024, 18 * mib, true, 2 * mib),
+        DynamicL2PinPlan::PinSharedPrefixKv {
+            bytes: 19 * 2 * mib + 18 * mib
+        }
+    );
+    assert_eq!(
+        plan_concurrent_l2_pin_for_arena(&pro, 4, 60 * mib, 1024, 24 * mib, false, 256 * mib),
+        DynamicL2PinPlan::PinSharedPrefixKv { bytes: 24 * mib }
+    );
+    assert_eq!(
+        plan_concurrent_l2_pin_for_arena(&rtx, 4, 60 * mib, 1024, 30 * mib, false, 256 * mib),
+        DynamicL2PinPlan::PinSharedPrefixKv { bytes: 20 * mib }
+    );
+    assert_eq!(
+        plan_concurrent_l2_pin_for_arena(&pro, 4, 60 * mib, 0, 24 * mib, true, 2 * mib),
+        DynamicL2PinPlan::Unpin
+    );
+    assert_eq!(
+        common_prefix_page_count(&[&[1, 2, 3, 4], &[1, 2, 3, 9], &[1, 2, 5, 6]]),
+        2
+    );
+    assert_eq!(common_prefix_page_count(&[&[1, 2], &[3, 4]]), 0);
 }

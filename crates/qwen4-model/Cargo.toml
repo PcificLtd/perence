@@ -10,7 +10,6 @@ default = []
 cuda = ["qwen4-kernels/cuda"]
 
 [dependencies]
-anyhow.workspace = true
 half.workspace = true
 qwen4-cache.workspace = true
 qwen4-core.workspace = true

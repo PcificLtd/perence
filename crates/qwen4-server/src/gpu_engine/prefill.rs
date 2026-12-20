@@ -26,14 +26,8 @@ use super::qsa::*;
 use super::boot_and_vmm::*;
 use super::moe_and_layers::*;
 
-
-
 impl LiveQwen4Engine {
 
-    /// 1-launch GPU page-gather/scatter (`kv_fp8_scatter_gather_all_layers_sm120`) +
-    /// 1-launch SSM/conv/PLE copy (`ssm_conv_copy_all_layers_sm120`) via `kv_transfer_mapped`,
-    /// replacing up to 57,862 tiny `cuMemcpyDtoDAsync_v2` calls. `direction == 0` scatters
-    /// contiguous single-stream -> paged slot; `direction == 1` gathers paged slot -> single.
     pub(in crate::gpu_engine) fn try_launch_kv_ssm_transfer_fused(
         &mut self,
         pool: &ConcurrentGpuPool,
@@ -60,11 +54,6 @@ impl LiveQwen4Engine {
         const MAX_REGIONS: usize = CONCURRENT_GDN_LAYERS * 2 + 1;
         let descs = super::expand_kv_copy_descs_16row(copies);
 
-        // Layout inside `kv_transfer_mapped` (1 MiB zero-copy DEVICEMAP):
-        //   [0..640)     8 * 10 * u64 KV layer pointer tables (ck, cv, cks, cvs, pk, pv, pks, pvs)
-        //   [640..1664)  64 * u64 ssm/conv/ple src_ptrs + 64 * u64 dst_ptrs
-        //   [1664..1920) 64 * u32 ssm/conv/ple byte_lens
-        //   [2048..)     descs.len() * 16 bytes (`[u32; 4]` per 16-row tile)
         const KV_TBL_BYTES: usize = 8 * FULL_LAYERS * 8;
         const SSM_SRC_OFF: usize = KV_TBL_BYTES;
         const SSM_DST_OFF: usize = SSM_SRC_OFF + 64 * 8;
@@ -189,7 +178,6 @@ impl LiveQwen4Engine {
             let mut p_desc = base_dev + DESC_OFF as u64;
             let mut num_descs = descs.len() as i32;
             let mut dir = direction;
-            // SAFETY: Kernel arguments match `kv_fp8_scatter_gather_all_layers_sm120` (11 args).
             unsafe {
                 let mut args: [*mut c_void; 11] = [
                     (&mut p_ck as *mut u64).cast(),
@@ -224,7 +212,6 @@ impl LiveQwen4Engine {
             let mut p_len = base_dev + SSM_LEN_OFF as u64;
             let mut n_reg = reg_idx as i32;
             let mut bpr = 4i32;
-            // SAFETY: Kernel arguments match `ssm_conv_copy_all_layers_sm120` (5 args).
             unsafe {
                 let mut args: [*mut c_void; 5] = [
                     (&mut p_src as *mut u64).cast(),
@@ -243,16 +230,12 @@ impl LiveQwen4Engine {
             }
         }
         if let Some(ref ev) = self.kv_transfer_done {
-            // SAFETY: `stream` is `self.backend.raw_stream()`.
             unsafe { ev.record_on_raw(stream)? };
         }
         self.kv_transfer_in_flight = true;
         Ok(true)
     }
 
-    /// Moves the single-stream state a prefill just produced into `slot` using 1-launch GPU
-    /// page-scatter (`kv_fp8_scatter_gather_all_layers_sm120` + `ssm_conv_copy_all_layers_sm120`),
-    /// falling back to `cuMemcpyDtoDAsync` only if the cubin predates those kernels.
     pub(in crate::gpu_engine) fn copy_prefill_state_to_slot(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -327,14 +310,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Hands a freshly prefilled `slot` to the concurrent speculative pool (no-op without
-    /// one or for `slot >= spec_slots`): DtoD-copies the single-stream DFlash2 ring into the
-    /// slot's ring with its coverage, resets the slot to SSM bank 0 and registers the last
-    /// 256 prompt tokens in the shortlist appendix. (The slot's seeded suffix matcher lives in
-    /// its [`SlotDraftState`].)
-    /// The verify conv history needs no seeding: the GDN and PLE verify kernels write each
-    /// slot's live conv taps into history rows `0..3` / `0..9` before the rollback reads
-    /// them. Stream-ordered after [`Self::copy_prefill_state_to_slot`].
     pub(in crate::gpu_engine) fn handoff_prefill_to_spec(
         &self,
         pool: &mut ConcurrentGpuPool,
@@ -367,8 +342,6 @@ impl LiveQwen4Engine {
         }
         spec.ssm_bank[slot] = 0;
         spec.rng[slot] = None;
-        // Last, so a failed handoff (never paired with `release_slot`) leaves no prompt
-        // tokens behind in the appendix.
         let recent = &prompt_tokens
             [prompt_tokens.len().saturating_sub(CONCURRENT_SPEC_PROMPT_SHORTLIST_TOKENS)..];
         spec.shortlist_appendix.register_slot(slot, recent);
@@ -379,8 +352,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Parks an in-flight background prefill's `0..prefilled_rows` single-stream state into
-    /// its reserved slot so an arriving Interactive request can prefill immediately.
     pub(in crate::gpu_engine) fn park_bg_prefill_to_slot(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -412,8 +383,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Restores a parked background prefill's `0..prefilled_rows` state from its slot back to
-    /// the single-stream buffers so chunked prefill can resume seamlessly.
     pub(in crate::gpu_engine) fn resume_bg_prefill_from_slot(
         &mut self,
         pool: &ConcurrentGpuPool,
@@ -423,8 +392,6 @@ impl LiveQwen4Engine {
     ) -> Result<()> {
         self.copy_slot_state_to_single_stream(pool, slot, page_table, prefilled_rows)?;
         self.cur_pos = prefilled_rows as i32;
-        // The intervening request overwrote the single-stream QSA indexer raw_k/pooled_k
-        // buffers; invalidate QSA so resumed prefill chunks never score stale indexer keys.
         self.invalidate_qsa();
         self.mtp_kv_valid_len = 0;
         if let Some(ref cur) = self.bg_prefill
@@ -452,9 +419,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Advances a text-only background prompt's prefill by at most `chunk_limit` tokens on the
-    /// single-stream buffers, returning `Ok(None)` when more chunks remain or
-    /// `Ok(Some((tok0, summary)))` on the final chunk.
     pub(in crate::gpu_engine) fn step_bg_prefill_chunk(
         &mut self,
         slot: usize,
@@ -472,6 +436,7 @@ impl LiveQwen4Engine {
             );
         }
         self.backend.make_current()?;
+        self.ensure_prompt_vmm_mapped(prompt_len)?;
         let engram_rt = self.ssd_engram.clone();
         let _engram_pause = WarmupPauseGuard::new(move |paused| {
             if let Some(rt) = &engram_rt {
@@ -482,7 +447,6 @@ impl LiveQwen4Engine {
         let now_inst = Instant::now();
         let static_prefix_policy = super::resolve_static_prefix_policy(ext);
 
-        // First chunk initializes single-stream state (including ViT vision embeddings + L1 / L2 / static system prefix restore).
         if expected_cursor == 0 || self.bg_prefill.as_ref().is_none_or(|c| c.slot != slot) {
             self.bg_prefill = None;
             let t_start = now_inst;
@@ -514,8 +478,6 @@ impl LiveQwen4Engine {
                 mm_pinned_guards = guards;
                 prefill_breakdown.vision_us = vis_us;
             }
-            // Concurrent prefill/decode uses DFlash2 (never MTP), so snapshots without MTP KV
-            // are always valid here.
             let mtp_active = false;
             let ple_active = self.ple_layer1.is_some();
             let compat_ctx = SnapshotCompatCtx {
@@ -556,7 +518,10 @@ impl LiveQwen4Engine {
                 self.unified_radix_cache
                     .lookup_longest(tenant_id, &input.prompt_tokens, now_inst)
                     .map(|hit| Arc::clone(hit.ssm_slot_data))
-                    .filter(|st| snapshot_is_compatible(st.header(), &compat_ctx))
+                    .filter(|st| {
+                        snapshot_is_compatible(st.header(), &compat_ctx)
+                            && super::should_restore_radix_snapshot(prompt_len, st.header())
+                    })
             });
             let draft_prefix_state = static_prefix_policy.and_then(|(tenant_id, _, _)| {
                 self.draft_resident_pool
@@ -583,7 +548,6 @@ impl LiveQwen4Engine {
             let mut state_restore_ms = 0.0f64;
             let mut prefix_reused_tokens = 0usize;
             let mut session_cache_reused_tokens = 0usize;
-            // Ring identity of the checkpoint the prefix came from.
             let mut ring_id: Option<Dflash2RingId> = None;
             let start = if use_static_prefix
                 && let Some(state) = best_static_or_radix
@@ -663,19 +627,17 @@ impl LiveQwen4Engine {
             }
             let bg_next_rope_pos = mrope_next_pos(&input.pos_t, &input.pos_h, &input.pos_w);
             self.next_rope_pos = bg_next_rope_pos;
-            let checkpoint_split = if ext.contract.is_none() && chunk_limit == 0 {
-                // Wave 9B: Concurrent generic mixed prefill (Bursty / Soak) skips synchronous
-                // pre-tok0 L2 checkpoint splits so the final tail chunk fuses directly onto
-                // active decode with zero 185 ms stall (single-stream Multi-Turn & explicit
-                // contract sessions keep full checkpoint splits!).
-                None
-            } else {
-                session
-                    .as_ref()
-                    .filter(|sp| sp.save)
-                    .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
-                    .filter(|&d| d > start)
-            };
+            let checkpoint_split = session
+                .as_ref()
+                .filter(|sp| sp.save)
+                .and_then(|_| safe_session_checkpoint_depth(&input.prompt_tokens))
+                .filter(|&d| {
+                    if ext.contract.is_none() {
+                        prompt_len <= 5120 && super::should_split_generic_session_checkpoint(d, start)
+                    } else {
+                        d > start
+                    }
+                });
             let static_prefix_split = match (static_prefix_policy, static_prefix_depth) {
                 (Some((tenant_id, _, true)), Some(d))
                     if d > start
@@ -915,9 +877,6 @@ impl LiveQwen4Engine {
         Ok(Some((tok0_opt, summary)))
     }
 
-    /// Exact inverse of [`Self::copy_prefill_state_to_slot`]: 1-launch GPU page-gather +
-    /// 1-launch SSM/conv/PLE copy from paged concurrent `slot` back into contiguous
-    /// single-stream buffers (SSM bank 0).
     pub(in crate::gpu_engine) fn copy_slot_state_to_single_stream(
         &mut self,
         pool: &ConcurrentGpuPool,
@@ -988,15 +947,6 @@ impl LiveQwen4Engine {
         Ok(())
     }
 
-    /// Unified ragged mixed prefill + decode forward pass: runs `[C decode rows | P prefill rows]`
-    /// through ONE 40-layer pass, sharing all 35B dense/MoE weights while dispatching multi-slot
-    /// paged decode ops for rows `0..C` and single-stream prefill ops for rows `C..C+P`.
-    /// Returns `None` on chunk 0 (not yet initialized), the final chunk, or checkpoint split
-    /// boundaries so standalone `step_bg_prefill_chunk` handles state handoff cleanly.
-    /// Item 6C: Batched front-door short-prompt prefill (`2 <= N <= 8`, `<= 512` tok/prompt,
-    /// total `<= 2048` tokens). Runs ONE 40-layer forward pass sharing all dense/HC/QKV/MoE
-    /// weight reads while isolating per-prompt PLE, GDN, causal full-attention KV pages,
-    /// grammar-masked `tok0` sampling, and DFlash2 rings.
     pub(in crate::gpu_engine) fn prefill_slots_batched_cuda(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -1052,7 +1002,6 @@ impl LiveQwen4Engine {
             }
             pool.row_slots.clear();
 
-            // Zero each slot's bank-0 SSM, conv, and PLE conv states asynchronously.
             for &(slot, _) in slots {
                 for lin in 0..CONCURRENT_GDN_LAYERS {
                     let ssm_ptr = pool.slot_ssm_bank_ptrs(slot, lin).0;
@@ -1071,7 +1020,6 @@ impl LiveQwen4Engine {
                 }
             }
 
-            // Pack tokens, per-prompt 0..len_i positions, and isolated Engram n-gram windows.
             let mut toks = Vec::with_capacity(total_b);
             let mut pos_t = Vec::with_capacity(total_b);
             let mut pos_h = Vec::with_capacity(total_b);
@@ -1128,12 +1076,10 @@ impl LiveQwen4Engine {
                 self.upload_engram_rows(&histories)?;
             }
 
-            // 1. Unified embedding over all `B_tot` tokens.
             let mut p_emb = self.embed_tokens.device_ptr();
             let mut p_tok = self.scratch.token_ids.device_ptr();
             let mut p_hc = self.scratch.hc_streams.device_ptr();
             let mut b_arg = total_b as i32;
-            // SAFETY: Kernel arguments match `embed_tokens_to_hc4` (4 args).
             unsafe {
                 let mut args = kernel_args![p_emb, p_tok, p_hc, b_arg];
                 self.kernels.embed_tokens_to_hc4.launch(
@@ -1157,7 +1103,6 @@ impl LiveQwen4Engine {
                 };
             }
 
-            // 2. Unified 40-layer forward pass sharing 100% of dense/HC/QKV/MoE weights!
             let base_ctx = self.dense_ctx();
             let enter_bf16_hc = should_enter_v34_bf16_hc_after_layer0(
                 self.use_sm120,
@@ -1267,8 +1212,6 @@ impl LiveQwen4Engine {
                 )?;
             }
 
-            // 3. Gather each prompt's last row `off_i + len_i - 1` into rows `0..N`, run
-            //    `final_hc` on those `N` rows, and sample `tok0` in ONE batched `lm_head`!
             let hc_base = self.scratch.hc_streams_ptr(hc_state.streams);
             for (i, &last_r) in last_rows.iter().enumerate() {
                 if last_r != i {
@@ -1306,7 +1249,6 @@ impl LiveQwen4Engine {
                 None,
             )?;
 
-            // Populate DFlash2 rings for each slot from the captured `d.taps` rows `[off_i..off_i+len_i]`.
             if self.dflash2.is_some() && pool.spec.is_some() {
                 for (&(off, len), (&(slot, _), job)) in row_slices.iter().zip(slots.iter().zip(jobs)) {
                     if let Some(ref mut d) = self.dflash2 {
@@ -1344,9 +1286,6 @@ impl LiveQwen4Engine {
         Some(res)
     }
 
-    /// Wave 9B: Fuses `C` active decode rows (`0..C`) + `1..=MAX_BATCHED_SHORT_PREFILL`
-    /// arriving short prompts (`C..C+sum(len_i)`) into ONE 40-layer forward pass, sampling
-    /// both the `C` decode tokens and all `N` `tok0`s in ONE batched `lm_head` call!
     pub(in crate::gpu_engine) fn step_mixed_short_prefill_decode_cuda(
         &mut self,
         pool: &mut ConcurrentGpuPool,
@@ -1716,8 +1655,6 @@ impl LiveQwen4Engine {
                 )?;
             }
 
-            // Keep decode rows `0..C` in place and gather each short prompt's last row
-            // `last_rows[i] >= C + i` into `C..C+N`, then sample all `C + N` in ONE pass!
             let hc_base = self.scratch.hc_streams_ptr(hc_state.streams);
             for (i, &last_r) in last_rows.iter().enumerate() {
                 let dst_r = c + i;
@@ -1888,7 +1825,6 @@ impl LiveQwen4Engine {
             self.flush_deferred_gdn_replay_slots(pool, &mixed_slot_ids)?;
             self.stage_concurrent_slot_tables(pool, decode_rows)?;
 
-            // Stage combined tokens, 3D mRoPE positions, and paged decode seq_lens.
             let mut toks = Vec::with_capacity(total_b);
             let mut pt = Vec::with_capacity(total_b);
             let mut ph = Vec::with_capacity(total_b);
@@ -2010,7 +1946,6 @@ impl LiveQwen4Engine {
                 }
             }
 
-            // 1. Unified embedding over all `B = C + P` rows (multimodal-safe!).
             let mut p_emb = self.embed_tokens.device_ptr();
             let mut p_tok = self.scratch.token_ids.device_ptr();
             let mut p_hc = self.scratch.hc_streams.device_ptr();
@@ -2026,7 +1961,6 @@ impl LiveQwen4Engine {
                 )?;
                 let mut p_mm = cur.mm_embeds_ptr;
                 let mut p_slot = self.scratch.mm_slot_for_tok.device_ptr();
-                // SAFETY: Kernel arguments match `embed_tokens_with_mm_to_hc4`.
                 unsafe {
                     let mut args: [*mut c_void; 6] = [
                         (&mut p_emb as *mut u64).cast(),
@@ -2045,7 +1979,6 @@ impl LiveQwen4Engine {
                     )?;
                 }
             } else {
-                // SAFETY: Kernel arguments match `embed_tokens_to_hc4`.
                 unsafe {
                     let mut args: [*mut c_void; 4] = [
                         (&mut p_emb as *mut u64).cast(),
@@ -2063,12 +1996,8 @@ impl LiveQwen4Engine {
                 }
             }
 
-            // Wave 9A: QSA indexer for mixed prefill chunks contiguous with indexed keys.
             let qsa_multimodal = self.wave3c.qsa_multimodal;
             let qsa_min_len = self.wave3c.qsa_prefill_min_len;
-            // Wave 9A: For small mixed chunks (`p_rows <= 384`), dense BF16+FP8 FlashAttn beats
-            // running the QSA indexer + top-512 radix select up through 8,192 tokens (~3-5 ms/pass
-            // faster on Bursty 16-req's 5.7K prompts); longer prompts (> 8K) still run QSA sparse!
             let qsa_sparse = match self.wave3c.qsa.as_mut() {
                 Some(q)
                     if cur.prompt_len > 8192
@@ -2094,7 +2023,6 @@ impl LiveQwen4Engine {
                 _ => None,
             };
 
-            // 2. Unified 40-layer forward over `B = C + P` rows (with V34 BF16 HC for total_b >= 128!).
             let base_ctx = self.dense_ctx();
             let enter_bf16_hc = should_enter_v34_bf16_hc_after_layer0(
                 self.use_sm120,
@@ -2127,7 +2055,6 @@ impl LiveQwen4Engine {
                         let mut p_cs_tbl = pool.ple_conv_ptrs.device_ptr();
                         let mut eps = 1e-6f32;
                         let mut c_arg = c as i32;
-                        // SAFETY: Kernel arguments match `fused_ple_engram_layer1_multi_slot_v14_sm120`.
                         unsafe {
                             let mut args: [*mut c_void; 10] = [
                                 (&mut p_hc_p as *mut u64).cast(),
@@ -2166,7 +2093,6 @@ impl LiveQwen4Engine {
                             let mut p_cs = ple_ptr;
                             let mut eps = 1e-6f32;
                             let mut one = 1i32;
-                            // SAFETY: Kernel arguments match `fused_ple_engram_layer1_exact_4x2048`.
                             unsafe {
                                 let mut args: [*mut c_void; 10] = [
                                     (&mut p_hc_i as *mut u64).cast(),
@@ -2263,8 +2189,6 @@ impl LiveQwen4Engine {
                 )?;
             }
 
-            // 3. Final HC mix: rows `0..C` for active decode slots, plus row `total_b - 1`
-            //    copied into row `C` when `is_last` (Wave 9B fused final tail chunk!).
             let sample_n = if is_last { c + 1 } else { c };
             if is_last && total_b - 1 != c {
                 let hc_base = self.scratch.hc_streams_ptr(hc_state.streams);
@@ -2360,7 +2284,6 @@ impl LiveQwen4Engine {
         Some(res)
     }
 
-    /// Backward-compatible wrapper over [`Self::prefill_prefix_only_ext`].
     pub fn prefill_prefix_only(
         &mut self,
         tokens: &[i32],
@@ -2377,14 +2300,6 @@ impl LiveQwen4Engine {
         })
     }
 
-    /// Prefills ONLY `req.tokens` (text-only, no decode/sampling), checking the full 4-tier
-    /// cache hierarchy:
-    /// 1. Hot VRAM continuation (`live_single_prefix`, `0.00 ms`).
-    /// 2. Multi-tenant `draft_resident_pool` (for concurrent typing sessions).
-    /// 3. Durable L1 `ToolStateBank` (`.q4state` explicit contract or hibernated tenant state,
-    ///    `< 0.1 ms` VRAM DtoD).
-    /// 4. L2 `static_prefix_cache` and `unified_radix_cache` (plus `session_caches` /
-    ///    `blind_cache` when `run_id` is supplied).
     pub fn prefill_prefix_only_ext(
         &mut self,
         req: &super::WsPrefillEngineRequest<'_>,
@@ -2416,7 +2331,6 @@ impl LiveQwen4Engine {
         let ttl_secs = req.ttl_secs.max(1);
         let ttl = std::time::Duration::from_secs(ttl_secs);
 
-        // 1. Hot VRAM continuation check (`0.00 ms` restore copy when extending the live prefix).
         let live_match = self.live_single_prefix.as_ref().and_then(|live| {
             if live.expires_at.is_some_and(|exp| now >= exp) {
                 return None;
@@ -2479,7 +2393,6 @@ impl LiveQwen4Engine {
             }
             live_depth
         } else {
-            // 2. Multi-tier restore: draft_resident_pool -> L1 ToolStateBank -> L2 caches.
             self.live_single_prefix = None;
             self.vram_state_clean_key = None;
             let pos_all: Vec<i32> = (0..total_tokens as i32).collect();
@@ -2591,7 +2504,8 @@ impl LiveQwen4Engine {
                 let radix_hit = self
                     .unified_radix_cache
                     .lookup_longest_inclusive(tenant_id, tokens, now)
-                    .map(|hit| Arc::clone(hit.ssm_slot_data));
+                    .map(|hit| Arc::clone(hit.ssm_slot_data))
+                    .filter(|st| super::should_restore_radix_snapshot(tokens.len(), st.header()));
                 consider("l2_radix", false, radix_hit);
             }
 
@@ -2632,9 +2546,6 @@ impl LiveQwen4Engine {
 
         let aligned_radix_end = (total_tokens / qwen4_core::DEFAULT_PAGE_SIZE)
             * qwen4_core::DEFAULT_PAGE_SIZE;
-        // Split at `aligned_radix_end` when saving a snapshot or when a draft adds >= 16
-        // tokens (1 exact FP8 KV page) so `unified_radix_cache` holds a 16-token-aligned
-        // checkpoint for backspace recovery and multi-tenant concurrent reuse.
         let mut radix_split = if allow_cache_write
             && aligned_radix_end > start
             && (cache_snapshot || prefilled_tokens >= super::WS_DRAFT_RADIX_CHECKPOINT_MIN_TOKENS)

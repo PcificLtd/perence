@@ -1,8 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Selective safetensors loader, horizontal weight fusion, NVFP4 packing, and SSD-backed Engram mmap.
-
 pub mod engram;
 pub mod expert_layout;
 pub mod flat_image;
@@ -50,7 +45,6 @@ pub use ssd_engram_runtime::{
     SsdEngramRuntime, SyntheticEngramConfig,
 };
 
-/// Errors produced by `qwen4-weights` loading, fusion, quantization, and mmap operations.
 #[derive(Debug, Error)]
 pub enum WeightsError {
     #[error("I/O error: {0}")]

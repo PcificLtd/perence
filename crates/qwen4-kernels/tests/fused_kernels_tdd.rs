@@ -57,7 +57,6 @@ fn tdd_fused_rmsnorm_hc_mix_matches_unfused_reference_at_h2048() {
     let hc_weights = deterministic_vec(num_tokens * HC_COUNT, 17, 0.8);
     let norm_weight = deterministic_vec(HIDDEN_SIZE, 23, 1.2);
 
-    // Naive unfused reference: step 1 materialize mixed, step 2 compute RMS, step 3 scale.
     let mut expected = vec![0.0f32; num_tokens * HIDDEN_SIZE];
     for t in 0..num_tokens {
         let mut mixed = vec![0.0f32; HIDDEN_SIZE];
@@ -79,7 +78,6 @@ fn tdd_fused_rmsnorm_hc_mix_matches_unfused_reference_at_h2048() {
     fused_rmsnorm_hc_mix(&params, &streams, &hc_weights, &norm_weight, &mut actual).unwrap();
     assert_allclose(&actual, &expected, 1e-5, 1e-5, "fused_rmsnorm_hc_mix");
 
-    // Verify ComputeBackend dispatch on CpuBackend produces identical output.
     let backend = CpuBackend;
     let mut backend_out = vec![0.0f32; num_tokens * HIDDEN_SIZE];
     backend
@@ -96,7 +94,6 @@ fn tdd_fused_ple_gate_value_matches_unfused_reference_at_h2048() {
     assert_ne!(params.hidden_size, 2560);
 
     let mut gate = deterministic_vec(num_tokens * HIDDEN_SIZE, 31, 4.0);
-    // Explicitly test edge values: zero, tiny positive/negative below clamp(1e-6), large values.
     gate[0] = 0.0;
     gate[1] = 1e-9;
     gate[2] = -1e-9;
@@ -128,7 +125,6 @@ fn tdd_fused_ple_gate_value_matches_unfused_reference_at_h2048() {
     fused_ple_gate_value(&params, &gate, &value, &mut actual).unwrap();
     assert_allclose(&actual, &expected, 1e-6, 1e-6, "fused_ple_gate_value");
 
-    // Zero gate must give sigmoid(0.0) = 0.5 * value[0].
     assert!((actual[0] - 0.5 * value[0]).abs() < 1e-6);
 }
 
@@ -149,7 +145,6 @@ fn tdd_fused_partial_rope_kv_scatter_rotates_64_of_256_and_scatters_bf16() {
     let total_slots = 2 * DEFAULT_PAGE_SIZE;
     let slot_mapping = vec![3usize, DEFAULT_PAGE_SIZE + 3, 12, total_slots - 4];
 
-    // Naive unfused reference RoPE on first 64 dims only.
     let mut expected_q = q_init.clone();
     let mut expected_k = k_init.clone();
     let half = params.rotary_dim / 2;
@@ -197,7 +192,6 @@ fn tdd_fused_partial_rope_kv_scatter_rotates_64_of_256_and_scatters_bf16() {
     assert_allclose(&q, &expected_q, 1e-5, 1e-5, "partial_rope_q");
     assert_allclose(&k, &expected_k, 1e-5, 1e-5, "partial_rope_k");
 
-    // Trailing 192 dimensions (64..256) must be bit-identical to inputs.
     for (t, &slot) in slot_mapping.iter().enumerate() {
         for qh in 0..NUM_ATTENTION_HEADS {
             let base = (t * NUM_ATTENTION_HEADS + qh) * FULL_HEAD_DIM;
@@ -207,7 +201,6 @@ fn tdd_fused_partial_rope_kv_scatter_rotates_64_of_256_and_scatters_bf16() {
                 "unrotated Q dims must be untouched"
             );
         }
-        // Check BF16 paged KV scatter slots.
         for kvh in 0..NUM_KV_HEADS {
             let src = (t * NUM_KV_HEADS + kvh) * FULL_HEAD_DIM;
             let dst = (slot * NUM_KV_HEADS + kvh) * FULL_HEAD_DIM;
@@ -221,7 +214,6 @@ fn tdd_fused_partial_rope_kv_scatter_rotates_64_of_256_and_scatters_bf16() {
 
 #[test]
 fn tdd_nvfp4_e2m1_and_fp8_e4m3_codecs_and_fused_swiglu_gemv() {
-    // Verify all 16 NVFP4 E2M1 codes.
     let expected_lut = [
         0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     ];
@@ -233,14 +225,12 @@ fn tdd_nvfp4_e2m1_and_fp8_e4m3_codecs_and_fused_swiglu_gemv() {
         }
     }
 
-    // Verify FP8 E4M3 exact round-trip for key scale values.
     for &s in &[0.25f32, 0.5, 1.0, 1.5, 2.0, 4.0, 16.0, 448.0] {
         let bits = encode_fp8_e4m3(s);
         let decoded = decode_fp8_e4m3(bits);
         assert!((decoded - s).abs() < 1e-6, "fp8 e4m3 roundtrip failed for {s}: got {decoded}");
     }
 
-    // Test fused SwiGLU NVFP4 GEMV at real MoE expert dimensions: [512 x 2048].
     let rows = MOE_INTERMEDIATE_SIZE;
     let cols = HIDDEN_SIZE;
     assert_eq!(rows, 512);
@@ -253,7 +243,6 @@ fn tdd_nvfp4_e2m1_and_fp8_e4m3_codecs_and_fused_swiglu_gemv() {
     let gate_q = Nvfp4Matrix::quantize(rows, cols, &gate_raw).unwrap();
     let up_q = Nvfp4Matrix::quantize(rows, cols, &up_raw).unwrap();
 
-    // Naive unfused dequantize -> two GEMVs -> silu(gate) * up.
     let dequant_row = |mat: &Nvfp4Matrix, r: usize| -> Vec<f32> {
         let mut row = vec![0.0f32; mat.cols];
         let groups = mat.cols / NVFP4_GROUP_SIZE;
@@ -292,7 +281,6 @@ fn tdd_nvfp4_e2m1_and_fp8_e4m3_codecs_and_fused_swiglu_gemv() {
 
 #[test]
 fn tdd_fused_linear_attn_8_token_matches_8_sequential_1_token_steps() {
-    // Use real 128x128 head state (32 KiB/head in BF16), 2 k-heads -> 4 v-heads for fast exact test.
     let num_tokens = 8usize;
     let num_k_heads = 2usize;
     let num_v_heads = 4usize;
@@ -314,7 +302,6 @@ fn tdd_fused_linear_attn_8_token_matches_8_sequential_1_token_steps() {
     let q = deterministic_vec(num_tokens * num_k_heads * key_dim, 71, 0.25);
     let k = deterministic_vec(num_tokens * num_k_heads * key_dim, 73, 0.25);
     let v = deterministic_vec(num_tokens * num_v_heads * val_dim, 79, 0.5);
-    // Decay alpha in (0.7, 0.99), beta in (0.1, 0.9).
     let decay: Vec<f32> = deterministic_vec(num_tokens * num_v_heads, 83, 0.14)
         .into_iter()
         .map(|x| 0.85 + x)
@@ -325,7 +312,6 @@ fn tdd_fused_linear_attn_8_token_matches_8_sequential_1_token_steps() {
         .collect();
     let initial_state = deterministic_vec(num_v_heads * key_dim * val_dim, 97, 0.2);
 
-    // 1) Run 8 sequential 1-token steps.
     let mut seq_state = initial_state.clone();
     let mut seq_out = vec![0.0f32; num_tokens * num_v_heads * val_dim];
     let params_1 = LinearAttnParams {
@@ -345,7 +331,6 @@ fn tdd_fused_linear_attn_8_token_matches_8_sequential_1_token_steps() {
         fused_linear_attn_step(&params_1, &mut step_io).unwrap();
     }
 
-    // 2) Run fused 8-token DFlash2 verify pass in one state-resident call.
     let mut fused_state = initial_state.clone();
     let mut fused_out = vec![0.0f32; num_tokens * num_v_heads * val_dim];
     let mut fused_io = LinearAttnIo {
@@ -362,7 +347,6 @@ fn tdd_fused_linear_attn_8_token_matches_8_sequential_1_token_steps() {
     assert_allclose(&fused_out, &seq_out, 1e-6, 1e-6, "linear_attn_8tok_out");
     assert_allclose(&fused_state, &seq_state, 1e-6, 1e-6, "linear_attn_8tok_state");
 
-    // 3) Verify BF16 persistent state pass (32 KiB/head) stays within BF16 tolerance.
     let mut state_bf16: Vec<bf16> = initial_state.iter().map(|&x| bf16::from_f32(x)).collect();
     let mut bf16_out = vec![0.0f32; num_tokens * num_v_heads * val_dim];
     let mut bf16_io = LinearAttnBf16Io {
@@ -380,7 +364,6 @@ fn tdd_fused_linear_attn_8_token_matches_8_sequential_1_token_steps() {
 
 #[test]
 fn tdd_qsa_sparse_attention_selects_top_2048_and_matches_unfused_softmax() {
-    // Sequence longer than INDEXER_BUDGET (2048): 2,600 tokens = 650 micro-blocks > 512 budget blocks.
     let seq_len = 2600usize;
     let params = QsaSparseAttnParams::qwen4(seq_len);
     assert_eq!(params.indexer_budget, INDEXER_BUDGET);
@@ -395,7 +378,6 @@ fn tdd_qsa_sparse_attention_selects_top_2048_and_matches_unfused_softmax() {
 
     let num_logical_pages = seq_len.div_ceil(DEFAULT_PAGE_SIZE);
     let num_phys_pages = num_logical_pages + 4;
-    // Reverse + permute page table to ensure paged lookup actually uses page_table indirection.
     let page_table: Vec<usize> = (0..num_logical_pages)
         .map(|p| num_phys_pages - 1 - p)
         .collect();
@@ -418,7 +400,6 @@ fn tdd_qsa_sparse_attention_selects_top_2048_and_matches_unfused_softmax() {
         .map(bf16::from_f32)
         .collect();
 
-    // Naive unfused indexer scoring and top-k selection.
     let mut block_scores: Vec<(usize, f32)> = (0..num_blocks)
         .map(|b| {
             let mut score = 0.0f32;
@@ -466,7 +447,6 @@ fn tdd_qsa_sparse_attention_selects_top_2048_and_matches_unfused_softmax() {
     }
     assert_eq!(expected_tokens.len(), INDEXER_BUDGET);
 
-    // Naive unfused full softmax over the selected BF16 KV tokens.
     let gqa_group = NUM_ATTENTION_HEADS / NUM_KV_HEADS;
     let mut expected_out = vec![0.0f32; NUM_ATTENTION_HEADS * FULL_HEAD_DIM];
     for qh in 0..NUM_ATTENTION_HEADS {
@@ -548,7 +528,6 @@ fn tdd_ptx_kernels_target_sm121_h2048_and_swizzle_is_bijection() {
         );
     }
 
-    // Verify swizzle_cta_id is a bijection across divisible and non-divisible grids.
     let cases = [
         (1u32, 1u32, 1u32),
         (4, 6, 2),
@@ -662,8 +641,6 @@ fn tdd_shape_and_bounds_validation_returns_typed_errors() {
 #[cfg(feature = "cuda")]
 #[test]
 fn tdd_cuda_backend_reports_unavailable_cleanly_without_driver() {
-    // On hosts without libcuda.so (such as local macOS), CudaBackend::new must fail gracefully
-    // with CudaUnavailable rather than failing to link or panicking.
     let res = qwen4_kernels::CudaBackend::new(0);
     if let Err(err) = res {
         assert!(
@@ -676,7 +653,6 @@ fn tdd_cuda_backend_reports_unavailable_cleanly_without_driver() {
 #[test]
 fn tdd_pdl_ptx_emission_inserts_wait_before_launch_dependents_and_ret() {
     for spec in all_kernel_specs() {
-        // Base PTX constants must stay completely untouched.
         assert!(
             !spec.ptx_source.contains("griddepcontrol"),
             "base PTX constant for {} must remain clean",
@@ -707,8 +683,6 @@ fn tdd_pdl_ptx_emission_inserts_wait_before_launch_dependents_and_ret() {
             );
         }
 
-        // Every `ret;` exit must be preceded by `griddepcontrol.launch_dependents;`,
-        // and `wait` must precede the first `launch_dependents`.
         let first_launch_pos = full
             .find("griddepcontrol.launch_dependents;")
             .expect("missing griddepcontrol.launch_dependents");
@@ -726,12 +700,10 @@ fn tdd_pdl_ptx_emission_inserts_wait_before_launch_dependents_and_ret() {
             spec.entry_name
         );
 
-        // Producer-only mode emits only launch_dependents (no wait).
         let prod = pdl_enabled_ptx(spec.ptx_source, PdlConfig::producer_only());
         assert!(!prod.contains("griddepcontrol.wait;"));
         assert!(prod.contains("griddepcontrol.launch_dependents;"));
 
-        // Consumer-only mode emits only wait (no launch_dependents).
         let cons = pdl_enabled_ptx(spec.ptx_source, PdlConfig::consumer_only());
         assert!(cons.contains("griddepcontrol.wait;"));
         assert!(!cons.contains("griddepcontrol.launch_dependents;"));
@@ -745,7 +717,6 @@ fn tdd_pdl_disabled_leaves_base_ptx_identical_and_clean() {
         assert_eq!(disabled, spec.ptx_source);
         assert!(!disabled.contains("griddepcontrol"));
 
-        // Enabled=true with both flags false also leaves PTX untouched.
         let noop = pdl_enabled_ptx(
             spec.ptx_source,
             PdlConfig {
@@ -760,8 +731,6 @@ fn tdd_pdl_disabled_leaves_base_ptx_identical_and_clean() {
 
 #[test]
 fn tdd_pdl_launch_attrs_and_cuda_attribute_id() {
-    // CUDA 12/13 Driver API cuda.h: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6
-    // (0x08 is CU_LAUNCH_ATTRIBUTE_PRIORITY).
     assert_eq!(
         CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
         0x0000_0006
@@ -800,7 +769,6 @@ fn tdd_partial_rope_ptx_synchronizes_cta_between_partner_load_and_inplace_store(
         partner_load < bar_sync && bar_sync < inplace_store,
         "bar.sync 0 must sit strictly between partner load and in-place K write to prevent warp 0/1 data race"
     );
-    // Ensure threads >= 64 do not branch past bar.sync 0 (which would deadlock the CTA).
     assert!(
         !ptx[..bar_sync].contains("bra L_SCATTER_BF16"),
         "threads >= 64 must not branch past bar.sync 0 before reaching the CTA barrier"

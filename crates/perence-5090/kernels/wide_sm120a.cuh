@@ -1,4 +1,3 @@
-// Wide-SM discrete Blackwell (RTX 5090 / RTX PRO 6000, sm_120a) cluster and 2-strip overlay kernels.
 #pragma once
 
 namespace rtx5090 {
@@ -82,17 +81,15 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
     constexpr int G_SHIFT = (NUM_STRIPS == 1) ? 3 : 2;
     constexpr int G_MASK = N_GROUPS_PER_STRIP - 1;
 
-    // Stage ALL K=512 mid_packed (16 KiB) + mid_scales (2 KiB) once in SMEM and reuse across
-    // 4 consecutive N-blocks (256 output cols), slashing mid_packed reads & bsearches by 4x!
-    // Half-row s_out[32][64] (8 KiB) keeps total static SMEM at 31.15 KiB -> 3 CTAs/SM (768 thr/SM).
     __shared__ __align__(128) uint8_t s_a_full[64][256];
     __shared__ __align__(16) uint8_t s_asc_full[64][32];
-    __shared__ __align__(128) uint8_t s_w[64][64];
-    __shared__ __align__(16) uint8_t s_wsc[64][8];
+    __shared__ __align__(128) uint8_t s_w[2][64][64];
+    __shared__ __align__(16) uint8_t s_wsc[2][64][8];
     __shared__ __align__(16) int32_t s_tok[64];
     __shared__ __align__(16) int32_t s_ts[64];
     __shared__ __align__(16) float s_scale[64];
-    __shared__ __align__(16) float s_out[32][64];
+    __shared__ __align__(16) float s_out[16][64];
+    const uint64_t evict_pol = createpolicy_l2_evict_first_sm120();
 
     pdl_wait_primary();
 
@@ -134,7 +131,6 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
             }
             __syncthreads();
 
-            // Load ALL 4 K-tiles of mid_packed + mid_scales ONCE for this M=64 tile.
             const int ts_ar = s_ts[ar];
             const bool live_ar = (ts_ar >= 0);
             const size_t a_base = live_ar ? ((size_t)ts_ar * 256 + ac) : 0u;
@@ -171,30 +167,32 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
 
                 const size_t w_row_off = ((size_t)e * 2048 + n_base + ar) * 256 + ac;
                 const size_t sc_row_off = ((size_t)e * 2048 + n_base + ar) * 32;
-                const uint4* w_ptr0 = reinterpret_cast<const uint4*>(down_u8 + w_row_off);
-                const uint2* wsc_ptr0 = reinterpret_cast<const uint2*>(down_sc + sc_row_off);
-                uint4 p_w = ld_l2_256b_u4_sm120(w_ptr0);
-                uint2 p_wsc = (ac == 0)
-                    ? (cache_w ? *wsc_ptr0 : ld_cs_u2_sm120(wsc_ptr0))
-                    : make_uint2(0u, 0u);
+                auto stage_w = [&](int kt) {
+                    const int st = kt & 1;
+                    const size_t nk = (size_t)kt * 64;
+                    const size_t nks = (size_t)kt * 8;
+                    if (cache_w) {
+                        cp_async_cg_16b_l2_256b_zero_sm120a(&s_w[st][ar][sw_ac], down_u8 + w_row_off + nk, true);
+                    } else {
+                        cp_async_cg_16b_evict_first_5090(&s_w[st][ar][sw_ac], down_u8 + w_row_off + nk, evict_pol);
+                    }
+                    if (ac == 0) {
+                        cp_async_ca_8b_5090(&s_wsc[st][ar][0], down_sc + sc_row_off + nks);
+                    }
+                    v9p_cp_async_commit();
+                };
 
+                stage_w(0);
                 #pragma unroll 1
                 for (int kt = 0; kt < 4; ++kt) {
-                    *reinterpret_cast<uint4*>(&s_w[ar][sw_ac]) = p_w;
-                    if (ac == 0) {
-                        *reinterpret_cast<uint2*>(&s_wsc[ar][0]) = p_wsc;
+                    const int st = kt & 1;
+                    if (kt + 1 < 4) {
+                        stage_w(kt + 1);
+                        v9p_cp_async_wait<1>();
+                    } else {
+                        v9p_cp_async_wait<0>();
                     }
                     __syncthreads();
-
-                    if (kt + 1 < 4) {
-                        const size_t nk = (size_t)(kt + 1) * 64;
-                        const size_t nks = (size_t)(kt + 1) * 8;
-                        p_w = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(down_u8 + w_row_off + nk));
-                        if (ac == 0) {
-                            const uint2* wsc_ptr_n = reinterpret_cast<const uint2*>(down_sc + sc_row_off + nks);
-                            p_wsc = cache_w ? *wsc_ptr_n : ld_cs_u2_sm120(wsc_ptr_n);
-                        }
-                    }
 
                     const int kt_off = kt << 6;
                     const int kts_off = kt << 3;
@@ -216,9 +214,9 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
                         #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
                             const int n = (nw << 4) + (nt << 3) + g;
-                            const uint32_t b0 = lds_b32_v26(&s_w[n][v26_swz64(n, bo)]);
-                            const uint32_t b1 = lds_b32_v26(&s_w[n][v26_swz64(n, bo + 16)]);
-                            const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[n][so]);
+                            const uint32_t b0 = lds_b32_v26(&s_w[st][n][v26_swz64(n, bo)]);
+                            const uint32_t b1 = lds_b32_v26(&s_w[st][n][v26_swz64(n, bo + 16)]);
+                            const uint32_t sfb = *reinterpret_cast<const uint32_t*>(&s_wsc[st][n][so]);
                             #pragma unroll
                             for (int mt = 0; mt < 2; ++mt) {
                                 mma_nvfp4_m16n8k64_v26(
@@ -231,43 +229,42 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
                     __syncthreads();
                 }
 
-                // Half-row coalesced SMEM epilogue: stage 32 rows at a time into s_out[32][64]
-                // and emit 256-byte (2 full L2 lines) coalesced red.relaxed.gpu.global.add.v2.f32!
                 const int col_v2 = n_base + (lane << 1);
                 #pragma unroll
                 for (int half_mg = 0; half_mg < 2; ++half_mg) {
-                    if (mg == half_mg) {
-                        #pragma unroll
-                        for (int mt = 0; mt < 2; ++mt) {
-                            const int lr0 = (mt << 4) + g;
-                            const int lr1 = lr0 + 8;
-                            const int r0 = (half_mg << 5) + lr0;
-                            const int r1 = (half_mg << 5) + lr1;
+                    #pragma unroll
+                    for (int mt = 0; mt < 2; ++mt) {
+                        const int r_base = (half_mg << 5) + (mt << 4);
+                        if (r_base >= tile_m) continue;
+                        if (mg == half_mg) {
+                            const int r0 = r_base + g;
+                            const int r1 = r0 + 8;
                             const float sc0 = (r0 < tile_m) ? s_scale[r0] : 0.0f;
                             const float sc1 = (r1 < tile_m) ? s_scale[r1] : 0.0f;
                             #pragma unroll
                             for (int nt = 0; nt < 2; ++nt) {
                                 const int lc = (nw << 4) + (nt << 3) + (t << 1);
-                                *reinterpret_cast<float2*>(&s_out[lr0][lc]) =
+                                *reinterpret_cast<float2*>(&s_out[g][lc]) =
                                     make_float2(acc[mt][nt][0] * sc0, acc[mt][nt][1] * sc0);
-                                *reinterpret_cast<float2*>(&s_out[lr1][lc]) =
+                                *reinterpret_cast<float2*>(&s_out[g + 8][lc]) =
                                     make_float2(acc[mt][nt][2] * sc1, acc[mt][nt][3] * sc1);
                             }
                         }
-                    }
-                    __syncthreads();
+                        __syncthreads();
 
-                    const int r_base = half_mg << 5;
-                    const int lim = min(32, max(0, tile_m - r_base));
-                    #pragma unroll 1
-                    for (int lr = warp; lr < lim; lr += 8) {
-                        const int tok = s_tok[r_base + lr];
-                        if (tok >= 0) {
-                            const float2 v = *reinterpret_cast<const float2*>(&s_out[lr][lane << 1]);
-                            red_global_add_v2_f32_sm120a(block_out + (size_t)tok * 2048ULL + col_v2, v.x, v.y);
+                        const int lim = min(16, tile_m - r_base);
+                        #pragma unroll 1
+                        for (int lr = warp; lr < lim; lr += 8) {
+                            const int tok = s_tok[r_base + lr];
+                            if (tok >= 0) {
+                                const float2 v = *reinterpret_cast<const float2*>(&s_out[lr][lane << 1]);
+                                red_global_add_v2_f32_sm120a(block_out + (size_t)tok * 2048ULL + col_v2, v.x, v.y);
+                            }
+                        }
+                        if (r_base + 16 < tile_m) {
+                            __syncthreads();
                         }
                     }
-                    __syncthreads();
                 }
             }
         }
@@ -276,10 +273,8 @@ __device__ __forceinline__ void moe_w4a4_tma_down_reduce_wide_l2_impl(
     pdl_launch_dependents();
 }
 
-}  // namespace rtx5090
+}
 
-// 1-strip 96 MiB L2 down-reduce for RTX 5090 (`B <= 4096`: full 32 MiB block_out in 96 MiB L2,
-// exposing 8x more parallel N-blocks per wave across 170 SMs).
 extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_rtx5090_sm120a(
     const uint8_t* __restrict__ down_u8,
     const uint8_t* __restrict__ down_sc,
@@ -300,7 +295,6 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_rt
     );
 }
 
-// 2-strip 96 MiB L2 down-reduce for RTX 5090 (`B > 4096`: 32 MiB per strip at B=8192).
 extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_2strip_rtx5090_sm120a(
     const uint8_t* __restrict__ down_u8,
     const uint8_t* __restrict__ down_sc,
@@ -321,43 +315,35 @@ extern "C" __global__ __launch_bounds__(256, 3) void moe_w4a4_tma_down_reduce_2s
     );
 }
 
-// ============================================================================
-// Batch 2 (RTX 5090): 4-CTA Blackwell Cluster GDN Verify + RMSNorm + SiLU Gate
-// ============================================================================
-// - Grid: (32, 4, 1) = 128 CTAs (32 clusters of 4 CTAs), Block: (256, 1, 1), Cluster: (1, 4, 1).
-// - Each CTA owns 32 contiguous BF16 columns = 64 B (two full 32B GDDR7 sectors, 100% coalesced).
-// - Zero `__threadfence()`, zero `atomicAdd(head_done)`, zero `raw_out` VRAM round-trip:
-//   the 4 CTAs in each head's cluster exchange partial `sum(y^2)` via Blackwell DSMEM
-//   (`cluster_sync_sm120` + `ld_dsmem_f32_sm120`) and write `out_fp16` directly from SMEM.
 extern "C" __global__ __cluster_dims__(1, 4, 1) __launch_bounds__(256, 4)
 void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
-    const float* __restrict__ qkv,             // [B, 8192] (2048 Q | 2048 K | 4096 V)
-    const float* __restrict__ a_proj,          // [B, 32]
-    const float* __restrict__ b_proj,          // [B, 32]
-    const __nv_bfloat16* __restrict__ A_log,   // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias, // [32] bf16
-    const __nv_bfloat16* __restrict__ ssm_in,  // [32, 128, 128] bf16 (S_live, read-only)
-    __nv_bfloat16* __restrict__ ssm_out,       // [32, 128, 128] bf16 (S_alt)
-    __nv_bfloat16* __restrict__ replay_kv_log, // [B-1, 48, 128] bf16 (nullable)
-    float* __restrict__ replay_gb_log,         // [B-1, 64] f32 (nullable)
-    const float* __restrict__ z,               // [B, 32, 128] f32
-    const __nv_bfloat16* __restrict__ norm_w,  // [128] bf16 (non-shifted)
-    float* __restrict__ out,                   // [B, 32, 128] f32 (nullable)
-    __half* __restrict__ out_fp16,             // [B, 32, 128] fp16 (nullable)
+    const float* __restrict__ qkv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    const __nv_bfloat16* __restrict__ ssm_in,
+    __nv_bfloat16* __restrict__ ssm_out,
+    __nv_bfloat16* __restrict__ replay_kv_log,
+    float* __restrict__ replay_gb_log,
+    const float* __restrict__ z,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float* __restrict__ out,
+    __half* __restrict__ out_fp16,
     int B,
     int tree_alt7
 ) {
-    const int vh = blockIdx.x;       // 0..31
-    const int col_tile = blockIdx.y; // 0..3 (cluster rank 0..3)
+    const int vh = blockIdx.x;
+    const int col_tile = blockIdx.y;
     if (vh >= 32 || col_tile >= 4 || B <= 0 || B > 8) return;
 
-    const int dv_base = col_tile << 5; // 32 contiguous columns (64 B full sectors)
+    const int dv_base = col_tile << 5;
     const int kh = vh >> 1;
-    const int tid = threadIdx.x;       // 0..255
-    const int warp_id = tid >> 5;      // 0..7 (k_grp = 0..7)
-    const int lane = tid & 31;         // 0..31 (local column 0..31)
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
-    __shared__ __align__(16) __nv_bfloat16 s_state[128][32]; // 8 KiB BF16 state tile
+    __shared__ __align__(16) __nv_bfloat16 s_state[128][32];
     __shared__ float s_q[128];
     __shared__ float s_k[128];
     __shared__ float s_q_wsq[4];
@@ -375,10 +361,9 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
 
     pdl_wait_primary();
 
-    // 64B full-sector coalesced load of [128, 32] BF16 state: 4 threads/row x 16B = 64B/row!
     {
-        const int r0 = tid >> 2;       // 0..63
-        const int c4 = (tid & 3) << 3; // 0, 8, 16, 24
+        const int r0 = tid >> 2;
+        const int c4 = (tid & 3) << 3;
         *reinterpret_cast<uint4*>(&s_state[r0][c4]) =
             *reinterpret_cast<const uint4*>(in_head_ptr + (size_t)r0 * 128 + dv_base + c4);
         *reinterpret_cast<uint4*>(&s_state[r0 + 64][c4]) =
@@ -410,11 +395,15 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
 
         const float inv_q = rsqrtf(s_q_wsq[0] + s_q_wsq[1] + s_q_wsq[2] + s_q_wsq[3] + 1e-6f) * q_scale;
         const float inv_k = rsqrtf(s_k_wsq[0] + s_k_wsq[1] + s_k_wsq[2] + s_k_wsq[3] + 1e-6f);
-
+        if (tid < 128) {
+            s_q[tid] *= inv_q;
+            s_k[tid] *= inv_k;
+        }
         const float x_a = a_proj[(size_t)t * 32 + vh] + dt_b;
         const float sp = (x_a > 20.0f) ? x_a : log1pf(__expf(x_a));
         const float decay = __expf(a_exp * sp);
         const float beta = sigmoid_f(b_proj[(size_t)t * 32 + vh]);
+        __syncthreads();
 
         const bool log_step = (tree_alt7 != 0 && B == 8) ? (t < 6 || t == 7) : (t + 1 < B);
         if (log_step) {
@@ -422,7 +411,7 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
                 const size_t kv_t_base = (size_t)t * (48 * 128);
                 if (((vh & 1) == 0) && col_tile == 0 && tid < 128) {
                     replay_kv_log[kv_t_base + (size_t)kh * 128 + tid] =
-                        __float2bfloat16(s_k[tid] * inv_k);
+                        __float2bfloat16(s_k[tid]);
                 }
                 if (tid < 32) {
                     replay_kv_log[kv_t_base + (size_t)(16 + vh) * 128 + dv_base + tid] =
@@ -441,7 +430,7 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
         for (int r = 0; r < 16; ++r) {
             const int ki = warp_id + (r << 3);
             s_reg[r] *= decay;
-            pred_v = fmaf(s_reg[r], s_k[ki] * inv_k, pred_v);
+            pred_v = fmaf(s_reg[r], s_k[ki], pred_v);
         }
         s_red_v[warp_id][lane] = pred_v;
         __syncthreads();
@@ -456,8 +445,8 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
             const int ki = warp_id + (r << 3);
-            s_reg[r] = fmaf(s_k[ki] * inv_k, delta, s_reg[r]);
-            y = fmaf(s_reg[r], s_q[ki] * inv_q, y);
+            s_reg[r] = fmaf(s_k[ki], delta, s_reg[r]);
+            y = fmaf(s_reg[r], s_q[ki], y);
         }
         s_red_y[warp_id][lane] = y;
         __syncthreads();
@@ -510,7 +499,6 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
         }
     }
 
-    // Store final post-(B-1) state with 64B full-sector coalesced stores (non-tree mode).
     if (!(tree_alt7 != 0 && B == 8)) {
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
@@ -525,7 +513,6 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
             *reinterpret_cast<const uint4*>(&s_state[r0 + 64][c4]);
     }
 
-    // 4-CTA Blackwell cluster DSMEM RMSNorm + SiLU gate directly from SMEM (zero threadfence!).
     cluster_sync_sm120();
 
     if (warp_id < B) {
@@ -549,31 +536,23 @@ void fused_gdn_verify_pingpong_cluster4_rtx5090_sm120a(
     pdl_launch_dependents();
 }
 
-
-// ============================================================================
-// Batch 2 (RTX 5090): 128-CTA Single-Launch Fused `hc_down + hc_up_mix` (B=1..=8)
-// ============================================================================
-// - Grid: (128, 1, 1), Block: (128, 1, 1). STRICTLY for full-GPU 170-SM RTX 5090 (128 < 170 SMs,
-//   100% resident simultaneously so the 16-tile arrival barrier cannot deadlock).
-// - Eliminates 79 kernel launches per decode step vs the 2-kernel V21 path and extends fusion
-//   across all B = 1..=8 (including B = 2..=4).
 extern "C" __global__ __launch_bounds__(128, 4)
 void fused_hc_down_up_mix_128_rtx5090_sm120a(
-    const uint8_t* __restrict__ W_down_u8,    // [256, 4096] packed NVFP4 (K = 8192)
-    const uint8_t* __restrict__ W_down_scale, // [256, 512] FP8 E4M3
+    const uint8_t* __restrict__ W_down_u8,
+    const uint8_t* __restrict__ W_down_scale,
     float down_tensor_scale,
-    const __half* X_fp16,                     // [B, 8192]
-    const uint8_t* __restrict__ W_up_u8,      // [8192, 128] packed NVFP4 (K = 256)
-    const uint8_t* __restrict__ W_up_scale,   // [8192, 16] FP8 E4M3
+    const __half* X_fp16,
+    const uint8_t* __restrict__ W_up_u8,
+    const uint8_t* __restrict__ W_up_scale,
     float up_tensor_scale,
-    const float* __restrict__ normed,         // [B, 8192] f32
-    float* __restrict__ out,                  // [B, 2048] f32 (nullable)
-    __half* __restrict__ out_fp16,            // [B, 2048] fp16 (nullable)
-    float* __restrict__ partials_f32,         // [8, 8, 256] f32 split-K scratch
-    __half* __restrict__ x_low_fp16,          // [B, 256] fp16 post-SiLU handoff
-    uint32_t* __restrict__ done_u32,          // [18] u32 arrival counters (self-resetting)
-    int B,                                    // 1 <= B <= 8
-    int _reserved_n                           // 256
+    const float* __restrict__ normed,
+    float* __restrict__ out,
+    __half* __restrict__ out_fp16,
+    float* __restrict__ partials_f32,
+    __half* __restrict__ x_low_fp16,
+    uint32_t* __restrict__ done_u32,
+    int B,
+    int _reserved_n
 ) {
     __shared__ __align__(16) __half s_low[8][272];
     __shared__ __align__(16) float s_red[4][4][32][4];
@@ -583,8 +562,8 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
-    const int row_tile = static_cast<int>(blockIdx.x) >> 3; // 0..15
-    const int k_slice = static_cast<int>(blockIdx.x) & 7;   // 0..7
+    const int row_tile = static_cast<int>(blockIdx.x) >> 3;
+    const int k_slice = static_cast<int>(blockIdx.x) & 7;
     const int row_base = row_tile * 16;
 
     Nvfp4TcStreamV17Sm120 st_down = nvfp4_tc_begin_v17_sm120(
@@ -631,7 +610,6 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
         }
     }
 
-    // Prefetch W_up tiles while waiting on the remaining 15 row tiles (~150 ns on 170+ SMs).
     const int col_base = static_cast<int>(blockIdx.x) * 16;
     Nvfp4TcStreamV17Sm120 st_up[4];
     #pragma unroll
@@ -647,8 +625,9 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     }
     __syncthreads();
 
-    for (int i = tid; i < B * 256; i += 128) {
-        s_low[i >> 8][i & 255] = __ldcg(&x_low_fp16[i]);
+    for (int i = tid; i < B * 32; i += 128) {
+        reinterpret_cast<uint4*>(s_low[i >> 5])[i & 31] =
+            __ldcg(reinterpret_cast<const uint4*>(x_low_fp16) + i);
     }
     __syncthreads();
     if (tid == 0) {
@@ -687,32 +666,21 @@ void fused_hc_down_up_mix_128_rtx5090_sm120a(
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// Batch 3 (RTX 5090): 4-CTA Cluster Router + Shared Gate/Up (196 CTAs, DSMEM)
-// ============================================================================
-// - Drop-in ABI of `fused_router_and_shared_gate_up_tc_b8_v18_sm120` (16 args).
-// - Grid: ((16 + (N_sh + 15) / 16 + 1) * 4, 1, 1) = 196 CTAs for N_sh = 512 (49 clusters of 4 CTAs,
-//   all 196 CTAs resident simultaneously on 170-SM RTX 5090 at LB(128, 4) = 680 slots).
-// - Router clusters [0..16): 4-way split-K across the 4 CTAs (K/4 = 512 per CTA -> 4x parallelism),
-//   reduced in Blackwell DSMEM (`ld_dsmem_f32_sm120`) with zero global scratch / zero atomics.
-// - Shared gate/up clusters [16..48): ranks 0,1 compute W_sh_gate (K/2 each) while ranks 2,3
-//   compute W_sh_up (K/2 each) SIMULTANEOUSLY (4x less work/CTA vs V18's serial gate+up!).
-// - Shared scalar gate cluster 48: 4-way split-K across 4 CTAs reduced in DSMEM.
 extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
 void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
-    const __nv_bfloat16* __restrict__ W_router_bf16, // [256, K] bf16
-    const uint8_t* __restrict__ W_sh_gate_u8,        // [N_sh, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_sh_gate_sc,        // [N_sh, K/16] FP8 E4M3
+    const __nv_bfloat16* __restrict__ W_router_bf16,
+    const uint8_t* __restrict__ W_sh_gate_u8,
+    const uint8_t* __restrict__ W_sh_gate_sc,
     float sh_gate_ts,
-    const uint8_t* __restrict__ W_sh_up_u8,          // [N_sh, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_sh_up_sc,          // [N_sh, K/16] FP8 E4M3
+    const uint8_t* __restrict__ W_sh_up_u8,
+    const uint8_t* __restrict__ W_sh_up_sc,
     float sh_up_ts,
-    const __nv_bfloat16* __restrict__ sh_gate_w,     // [K] bf16
-    const float* __restrict__ x_f32,                 // [B, K] f32
-    const __half* __restrict__ x_fp16,               // [B, K] f16
-    float* __restrict__ router_logits,               // [B, 256] f32
-    float* __restrict__ sh_mid,                      // [B, N_sh] f32
-    float* __restrict__ sh_gate_scalar,              // [B] f32
+    const __nv_bfloat16* __restrict__ sh_gate_w,
+    const float* __restrict__ x_f32,
+    const __half* __restrict__ x_fp16,
+    float* __restrict__ router_logits,
+    float* __restrict__ sh_mid,
+    float* __restrict__ sh_gate_scalar,
     int N_sh,
     int K,
     int B
@@ -728,10 +696,9 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
 
-    // 1. Shared scalar gate cluster (4-way split-K over K).
     if (cluster_id == 16 + sh_clusters) {
         __shared__ float s_g[8][4];
-        const int slice_v16 = K >> 6; // (K / 4) / 16
+        const int slice_v16 = K >> 6;
         const int base_v16 = rank * slice_v16;
         pdl_wait_primary();
         for (int b = 0; b < B; ++b) {
@@ -778,7 +745,6 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
     const int col = ((l & 3) << 1) | (j & 1);
     const int local_row = (l >> 2) + ((j >> 1) << 3);
 
-    // 2. Shared gate/up clusters: ranks 0,1 split-K gate; ranks 2,3 split-K up in parallel!
     if (cluster_id >= 16) {
         const int row_base = (cluster_id - 16) * 16;
         const int k_half = rank & 1;
@@ -808,7 +774,6 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
         return;
     }
 
-    // 3. Router clusters [0..16): 4-way split-K over K = 2048 -> 512 per CTA (4x parallelism).
     const int g = lane >> 2;
     const int t = lane & 3;
     const int row_base = cluster_id * 16;
@@ -822,10 +787,10 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
 
     uint4 wl0 = make_uint4(0u, 0u, 0u, 0u), wl1 = wl0, wh0 = wl0, wh1 = wl0;
     if (warp_id < n_chunks) {
-        wl0 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_lo + (warp_id << 6)));
-        wl1 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_lo + (warp_id << 6)) + 1);
-        wh0 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_hi + (warp_id << 6)));
-        wh1 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_hi + (warp_id << 6)) + 1);
+        wl0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_lo + (warp_id << 6)));
+        wl1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_lo + (warp_id << 6)) + 1);
+        wh0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_hi + (warp_id << 6)));
+        wh1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_hi + (warp_id << 6)) + 1);
     }
     pdl_wait_primary();
 
@@ -835,10 +800,10 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
         const uint32_t lq[8] = {wl0.x, wl0.y, wl0.z, wl0.w, wl1.x, wl1.y, wl1.z, wl1.w};
         const uint32_t hq[8] = {wh0.x, wh0.y, wh0.z, wh0.w, wh1.x, wh1.y, wh1.z, wh1.w};
         if (c + 4 < n_chunks) {
-            wl0 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_lo + ((c + 4) << 6)));
-            wl1 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_lo + ((c + 4) << 6)) + 1);
-            wh0 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_hi + ((c + 4) << 6)));
-            wh1 = ld_cs_u4_sm120(reinterpret_cast<const uint4*>(w_hi + ((c + 4) << 6)) + 1);
+            wl0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_lo + ((c + 4) << 6)));
+            wl1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_lo + ((c + 4) << 6)) + 1);
+            wh0 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_hi + ((c + 4) << 6)));
+            wh1 = ld_l2_256b_u4_sm120(reinterpret_cast<const uint4*>(w_hi + ((c + 4) << 6)) + 1);
         }
         #pragma unroll
         for (int jj = 0; jj < 4; ++jj) {
@@ -866,60 +831,50 @@ void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a(
     pdl_launch_dependents();
 }
 
-
-// ============================================================================
-// Batch 5 (RTX 5090): 4-CTA Blackwell Cluster Multi-Slot Deferred-Replay GDN Verify
-// ============================================================================
-// Exact 20-arg drop-in replacement for `gdn_verify_deferred_replay_v34_sm120`:
-// - Grid: (32, 4, C) = 128*C CTAs (32*C clusters of 4 CTAs), Block: (256, 1, 1), Cluster: (1, 4, 1).
-// - Each CTA owns 32 contiguous BF16 columns = 64 B (two full 32B GDDR7 sectors, 100% coalesced).
-// - Eliminates the serial `sub=0..1` double-loop (2x fewer Q/K/decay/beta recomputations & barriers),
-//   keeps `s_reg[16]` hot from Phase A directly into Phase B, and replaces global `__threadfence()`
-//   + `atomicAdd(head_done)` + `out` VRAM round-trip with Blackwell DSMEM `ld_dsmem_f32_sm120`.
 extern "C" __global__ __cluster_dims__(1, 4, 1) __launch_bounds__(256, 4)
 void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
-    const float* __restrict__ qkv_post_conv,                        // [C * K, 8192]
-    const float* __restrict__ a_proj,                               // [C * K, 32]
-    const float* __restrict__ b_proj,                               // [C * K, 32]
-    const __nv_bfloat16* __restrict__ a_log,                        // [32] bf16
-    const __nv_bfloat16* __restrict__ dt_bias,                      // [32] bf16
-    __nv_bfloat16* const* __restrict__ ssm_in_ptrs,                 // [C] (live bank; Phase A writes S_commit)
-    __nv_bfloat16* const* __restrict__ ssm_out_ptrs,                // [C] (alt bank; Phase B writes post-K)
-    const __nv_bfloat16* const* __restrict__ prev_replay_kv_ptrs,   // [C] nullable
-    const float* const* __restrict__ prev_replay_gb_ptrs,           // [C] nullable
-    const int32_t* __restrict__ prev_adv,                           // [C] nullable
-    __nv_bfloat16* const* __restrict__ replay_kv_out_ptrs,          // [C]
-    float* const* __restrict__ replay_gb_out_ptrs,                  // [C]
-    const float* __restrict__ z_buf,                                // [C * K, 4096]
-    const __nv_bfloat16* __restrict__ norm_w,                       // [128]
-    float* __restrict__ out,                                        // [C * K, 4096] (nullable)
-    __half* __restrict__ out_fp16,                                  // [C * K, 4096] (nullable)
-    uint32_t* __restrict__ head_done,                               // unused (kept for 20-arg ABI parity)
+    const float* __restrict__ qkv_post_conv,
+    const float* __restrict__ a_proj,
+    const float* __restrict__ b_proj,
+    const __nv_bfloat16* __restrict__ a_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    __nv_bfloat16* const* __restrict__ ssm_in_ptrs,
+    __nv_bfloat16* const* __restrict__ ssm_out_ptrs,
+    const __nv_bfloat16* const* __restrict__ prev_replay_kv_ptrs,
+    const float* const* __restrict__ prev_replay_gb_ptrs,
+    const int32_t* __restrict__ prev_adv,
+    __nv_bfloat16* const* __restrict__ replay_kv_out_ptrs,
+    float* const* __restrict__ replay_gb_out_ptrs,
+    const float* __restrict__ z_buf,
+    const __nv_bfloat16* __restrict__ norm_w,
+    float* __restrict__ out,
+    __half* __restrict__ out_fp16,
+    uint32_t* __restrict__ head_done,
     int C,
     int K,
     int max_log_steps
 ) {
     (void)head_done;
-    const int vh = blockIdx.x;       // 0..31
-    const int col_tile = blockIdx.y; // 0..3 (cluster rank 0..3)
-    const int c = blockIdx.z;        // 0..C-1
+    const int vh = blockIdx.x;
+    const int col_tile = blockIdx.y;
+    const int c = blockIdx.z;
     if (vh >= 32 || col_tile >= 4 || c >= C || K < 1 || K > V25_MAX_K) return;
 
     const int kh = vh >> 1;
-    const int dv_base = col_tile << 5; // 32 contiguous BF16 columns = 64B full sectors
-    const int tid = threadIdx.x;       // 0..255
-    const int warp_id = tid >> 5;      // 0..7 (k_grp = 0..7)
-    const int lane = tid & 31;         // 0..31 (local col 0..31)
+    const int dv_base = col_tile << 5;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
-    __shared__ __align__(16) __nv_bfloat16 s_state[128][32]; // 8,192 B
-    __shared__ float s_q[128];                               //   512 B
-    __shared__ float s_k[128];                               //   512 B
-    __shared__ float s_q_wsq[4];                             //    16 B
-    __shared__ float s_k_wsq[4];                             //    16 B
-    __shared__ float s_red_v[8][32];                         // 1,024 B
-    __shared__ float s_red_y[8][32];                         // 1,024 B
-    __shared__ float s_y_out[V25_MAX_K][32];                 // 2,048 B
-    __shared__ float s_part_sq[V25_MAX_K];                   //    64 B
+    __shared__ __align__(16) __nv_bfloat16 s_state[128][32];
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_q_wsq[4];
+    __shared__ float s_k_wsq[4];
+    __shared__ float s_red_v[8][32];
+    __shared__ float s_red_y[8][32];
+    __shared__ float s_y_out[V25_MAX_K][32];
+    __shared__ float s_part_sq[V25_MAX_K];
 
     pdl_wait_primary();
 
@@ -928,12 +883,9 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
         ? (ssm_out_ptrs[c] + (size_t)vh * 128 * 128)
         : nullptr;
 
-    // 64B full-sector coalesced load of [128, 32] BF16 state (4 threads/row x 16B = 64B/row).
-    // At C >= 32 (64 MiB SSM/layer across 30 layers), stream with `ld_cs_u4_sm120` so SSM reads do
-    // not evict MoE weights and activations from the 128 MiB L2 cache.
     {
-        const int r0 = tid >> 2;       // 0..63
-        const int c4 = (tid & 3) << 3; // 0, 8, 16, 24
+        const int r0 = tid >> 2;
+        const int c4 = (tid & 3) << 3;
         const uint4* p0 = reinterpret_cast<const uint4*>(in_head + (size_t)r0 * 128 + dv_base + c4);
         const uint4* p1 = reinterpret_cast<const uint4*>(in_head + (size_t)(r0 + 64) * 128 + dv_base + c4);
         *reinterpret_cast<uint4*>(&s_state[r0][c4]) = (C >= 32) ? ld_cs_u4_sm120(p0) : *p0;
@@ -953,7 +905,6 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
     const __nv_bfloat16* p_kv = (n_prev > 0) ? prev_replay_kv_ptrs[c] : nullptr;
     const float* p_gb = (n_prev > 0) ? prev_replay_gb_ptrs[c] : nullptr;
 
-    // Phase A: Single-pass 32-col deferred replay in registers + coalesced 64B store of S_commit.
     if (n_prev > 0 && p_kv != nullptr && p_gb != nullptr) {
         for (int t = 0; t < n_prev; ++t) {
             const size_t kv_t_base = (size_t)t * (48 * 128);
@@ -1009,7 +960,6 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
     const float dt_b = __bfloat162float(dt_bias[vh]);
     const float q_scale = rsqrtf(128.0f);
 
-    // Phase B: Single-pass 32-col K-token verify directly from hot s_reg[16].
     for (int k_step = 0; k_step < K; ++k_step) {
         const size_t row_idx = (size_t)c * K + k_step;
         const float* qkv_r = qkv_post_conv + row_idx * 8192;
@@ -1097,8 +1047,6 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
         }
     }
 
-    // 64B full-sector coalesced store of final post-K state into out_head (skipped in always-deferred
-    // single-bank mode where ssm_out_ptrs == nullptr, saving 1.92 GiB/round at C=64!).
     if (out_head != nullptr) {
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
@@ -1115,7 +1063,6 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
         }
     }
 
-    // 4-CTA Blackwell cluster DSMEM RMSNorm + sigmoid(z) gate directly from SMEM (zero threadfence!).
     cluster_sync_sm120();
 
     const float nw = __bfloat162float(norm_w[dv_base + lane]);
@@ -1138,57 +1085,44 @@ void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a(
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// Batch 6 (RTX 5090): 4-CTA Blackwell Cluster Wide HC Inject + RMSNorm (B=1..=16)
-// ============================================================================
-// Exact 9-arg drop-in replacement for `fused_hc_inject_rmsnorm_fp16_bf16_sm120` (the #1 hottest
-// kernel in Perence at ~622K launches, previously SM-starved at 4..32 CTAs on 170-SM RTX 5090):
-// - Grid: (16, B, 1) = 16*B CTAs (64 CTAs at B=4, 128 CTAs at B=8, 256 CTAs at B=16 = 4x wider!),
-//   Block: (128, 1, 1), Cluster: (4, 1, 1).
-// - Phase 1 splits the 8192-elem BF16 inject dot across 4 CTAs (2048 elems/CTA = 2 passes of 8)
-//   and reduces in Blackwell DSMEM (`ld_dsmem_f32_sm120`) with zero global atomics.
-// - Phase 2 splits the 2048-elem stream update + Gemma RMSNorm across the same 4 CTAs (512 elems
-//   = 1 float4/thread!), reduces sum(v^2) in DSMEM, and emits both F32 and FP16 outputs before
-//   `cluster_sync_sm120(); pdl_launch_dependents();`.
 extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
 void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
-    const __nv_bfloat16* __restrict__ inject_w_bf16,    // [4, 8192] bf16
-    const float* __restrict__ prev_hc_normed,           // [B, 8192] f32 (disjoint from next_hc_normed)
-    const float* __restrict__ block_out,                // [B, 2048] f32
-    float* __restrict__ hc_streams,                     // [B, 4, 2048] f32 (updated IN-PLACE)
-    const __nv_bfloat16* __restrict__ next_norm_w_bf16, // [4, 2048] bf16 (Gemma 1 + w)
-    float* __restrict__ next_hc_normed,                 // [B, 8192] f32 (nullable, disjoint from prev)
-    __half* __restrict__ next_hc_normed_fp16,           // [B, 8192] fp16 (nullable)
+    const __nv_bfloat16* __restrict__ inject_w_bf16,
+    const float* __restrict__ prev_hc_normed,
+    const float* __restrict__ block_out,
+    float* __restrict__ hc_streams,
+    const __nv_bfloat16* __restrict__ next_norm_w_bf16,
+    float* __restrict__ next_hc_normed,
+    __half* __restrict__ next_hc_normed_fp16,
     float eps,
     int B
 ) {
-    const int s = static_cast<int>(blockIdx.x) >> 2;    // 0..3
-    const int rank = static_cast<int>(blockIdx.x) & 3;  // 0..3 (cluster rank)
-    const int b = static_cast<int>(blockIdx.y);         // 0..B-1
+    const int s = static_cast<int>(blockIdx.x) >> 2;
+    const int rank = static_cast<int>(blockIdx.x) & 3;
+    const int b = static_cast<int>(blockIdx.y);
     if (s >= 4 || b >= B || B <= 0) return;
 
-    const int tid = threadIdx.x;  // 0..127
-    const int warp_id = tid >> 5; // 0..3
-    const int lane = tid & 31;    // 0..31
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
 
     __shared__ float s_red[4];
     __shared__ float s_part_dot;
     __shared__ float s_part_sq;
 
-    // Hoist first 128-bit inject weight load above `pdl_wait_primary()`.
     const uint4* w_row = reinterpret_cast<const uint4*>(inject_w_bf16 + (size_t)s * 8192);
-    const int vec_base = rank * 256; // 256 uint4s = 2048 BF16 elems per rank
+    const int vec_base = rank * 256;
     const uint4 w0_raw = w_row[vec_base + tid];
+    const uint4 w1_raw = w_row[vec_base + 128 + tid];
 
     pdl_wait_primary();
 
-    // Phase 1: 4-way split dot(inject_w_bf16[s, rank*2048..+2048], prev_hc_normed[b, ...]).
     const float* prev_tok = prev_hc_normed + (size_t)b * 8192;
     float dot = 0.0f;
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const int vec_idx = vec_base + pass * 128 + tid;
-        const uint4 raw = (pass == 0) ? w0_raw : w_row[vec_idx];
+        const uint4 raw = (pass == 0) ? w0_raw : w1_raw;
         const __nv_bfloat162* bf2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
         const float2 w0 = __bfloat1622float2(bf2[0]);
         const float2 w1 = __bfloat1622float2(bf2[1]);
@@ -1215,7 +1149,6 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
         (ld_dsmem_f32_sm120(&s_part_dot, 2u) + ld_dsmem_f32_sm120(&s_part_dot, 3u));
     const float alpha = 2.0f * sigmoid_f(tot * 0.25f);
 
-    // Phase 2: 4-way split stream update + register-resident Gemma RMSNorm (512 cols/rank = 4 cols/thread).
     const int col = (rank << 9) + (tid << 2);
     const size_t stream_off = (size_t)b * 8192 + (size_t)s * 2048 + col;
     const float4 bo = *reinterpret_cast<const float4*>(block_out + (size_t)b * 2048 + col);
@@ -1266,24 +1199,13 @@ void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// 8. 4-CTA Cluster DSMEM Split-K NVFP4 x FP16 Tensor-Core GEMV (B = 1..8)
-// ============================================================================
-// Replaces the 128-CTA `gemv_nvfp4_tc_b8_v17_sm120` for `N <= 2048, K >= 1024`
-// (`gdn_out` and `o_proj`, `[2048, 4096]`, 40 calls/step) on 188-SM RTX PRO 6000.
-// Launches `4 * (N / 16) = 512` CTAs across all 188 SMs in 4-CTA DSMEM clusters
-// (`128` clusters at `LB(128, 4)` = 752 slots): each rank accumulates `K / 4`
-// (`1024` elems = 16 K-tiles) via `nvfp4_tc_accum_v17_sm120`, then rank 0 reduces
-// all 4 peers directly in hardware DSMEM (`ld_dsmem_f32_sm120`) with zero atomics
-// and zero global scratch!
-// Grid: ((N / 16) * 4, 1, 1), Block: (128, 1, 1). Requires N % 16 == 0, K % 256 == 0.
 extern "C" __global__ __cluster_dims__(4, 1, 1) __launch_bounds__(128, 4)
 void gemv_nvfp4_tc_b8_splitk_cluster4_rtx5090_sm120a(
-    const uint8_t* __restrict__ W_u8,    // [N, K/2] packed NVFP4
-    const uint8_t* __restrict__ W_scale, // [N, K/16] FP8 E4M3
+    const uint8_t* __restrict__ W_u8,
+    const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,   // [B, K]
-    float* __restrict__ Y,               // [B, N]
+    const __half* __restrict__ X_fp16,
+    float* __restrict__ Y,
     int N,
     int K,
     int B

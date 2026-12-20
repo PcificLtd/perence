@@ -1,25 +1,14 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Dedicated `perence-5090` serving binary for NVIDIA GeForce RTX 5090 (`sm_120a`, 170 SMs,
-//! 96 MiB L2 / 60 MiB persisting, 32 GiB GDDR7).
-//!
-//! Pre-allocates the static Green Context SM partition bank (`170/0`, `40/130`, `72/98`) inside
-//! the scheduler at startup, computes the unified 32 GiB VRAM plan (`64K` default, cleanly
-//! expandable to `256K`), configures the 96 MiB L2 / 60 MiB persisting arena and 1.73 TB/s GDDR7
-//! kernel defaults, and runs the OpenAI-compatible serving loop.
-
 use perence_5090::{
     RTX5090_L2_BYTES, RTX5090_POWER_LIMIT_W, RTX5090_SM_COUNT, RTX5090_TOTAL_VRAM_BYTES,
     green_ctx_scheduler::GreenCtxSchedulerBank,
-    kernel_tuning::Rtx5090KernelTuning,
     l2_arena::{L2ArenaConfig, rtx5090_gdn_l2_subtile_max_b},
-    shm_telemetry::{
-        DEFAULT_SHM_TELEMETRY_PATH, spawn_shm_telemetry_publisher,
-        spawn_shm_telemetry_publisher_with_opts,
-    },
+    shm_telemetry::{DEFAULT_SHM_TELEMETRY_PATH, spawn_shm_telemetry_publisher_with_opts},
     telemetry_ecu::Rtx5090TelemetryEcu,
     vram_planner::{Rtx5090VramPlan, Rtx5090VramRequest, plan_rtx5090_vram},
+};
+#[cfg(feature = "cuda")]
+use perence_5090::{
+    kernel_tuning::Rtx5090KernelTuning, shm_telemetry::spawn_shm_telemetry_publisher,
 };
 
 const STARTUP_BANNER: &str = concat!(
@@ -96,6 +85,7 @@ where
             "--context-profile" => {
                 if let Some(val) = iter.next() {
                     max_seq_len = match val.as_ref().to_ascii_lowercase().as_str() {
+                        "500k" => 500_000,
                         "256k" => 262_144,
                         "128k" => 131_072,
                         _ => 65_536,
@@ -105,6 +95,7 @@ where
             other => {
                 if let Some(val) = other.strip_prefix("--context-profile=") {
                     max_seq_len = match val.to_ascii_lowercase().as_str() {
+                        "500k" => 500_000,
                         "256k" => 262_144,
                         "128k" => 131_072,
                         _ => 65_536,
@@ -124,8 +115,7 @@ where
     }
 }
 
-/// Removes `perence-5090`-only wrapper flags before forwarding CLI arguments to the shared
-/// `qwen4_server::live_server` parser so wrapper options never fail with exit code 2.
+#[cfg(any(feature = "cuda", test))]
 fn strip_wrapper_only_args<I, S>(args: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -150,14 +140,12 @@ where
     out
 }
 
-/// Computes the RTX 5090 environment defaults applied before the serving runtime boots.
-/// Any variable already set by the caller takes precedence.
 fn compute_rtx5090_env_defaults(
     plan: &Rtx5090VramPlan,
-    tuning: &Rtx5090KernelTuning,
     l2_bytes: usize,
 ) -> Vec<(&'static str, String)> {
     let gdn_subtile = rtx5090_gdn_l2_subtile_max_b(l2_bytes, false);
+    let prompt_chunk = 2048usize;
     vec![
         ("SWIZZLE_NVFP4_SCALES", "1".to_string()),
         ("NVFP4_LM_HEAD", "1".to_string()),
@@ -166,44 +154,60 @@ fn compute_rtx5090_env_defaults(
         ("QWEN4_GDN_L2_SUBTILE_MAX_B", gdn_subtile.to_string()),
         ("QWEN4_MAX_CONCURRENT_SLOTS", plan.max_concurrent_slots.to_string()),
         ("MAX_SEQ_LEN", plan.max_seq_len.to_string()),
-        ("QWEN4_QSA_MAX_SEQ_LEN", plan.max_seq_len.min(65_536).to_string()),
+        ("QWEN4_QSA_MAX_SEQ_LEN", plan.max_seq_len.to_string()),
         ("QWEN4_W4A4_PREFILL_MIN_B", "9".to_string()),
+        ("QWEN4_V17_TC_MIN_B", "4".to_string()),
         ("QWEN4_V30_MOE_M16", "1".to_string()),
         ("QWEN4_V30_LMHEAD", "1".to_string()),
         ("QWEN4_V21_DFLASH2_CONV", "1".to_string()),
-        ("QWEN4_MAX_PREFILL_CHUNK", "8192".to_string()),
+        ("QWEN4_MAX_PREFILL_CHUNK", prompt_chunk.to_string()),
+        ("QWEN4_BG_PREFILL_CHUNK", "512".to_string()),
+        ("QWEN4_L2_ARENA_MODE", "ssm-only".to_string()),
+        ("QWEN4_ID_ONLY_GREEDY_READBACK", "1".to_string()),
         ("QWEN4_DUAL_STREAM_GREEN_CTX", "1".to_string()),
         ("QWEN4_SCHED_MODE", "ecu-adaptive".to_string()),
-        ("QWEN4_PDL", if tuning.enable_pdl_graph_chaining { "1" } else { "0" }.to_string()),
     ]
+}
+
+fn host_swap_flag_warning(enable_host_swap: bool) -> Option<&'static str> {
+    enable_host_swap.then_some(
+        "[perence-5090] warning: --enable-host-swap is currently planner-only and is not wired into qwen4_server::live_server",
+    )
+}
+
+fn run_shm_bridge_only(opts: &Rtx5090BootOverrides, bridge_port: u16) -> anyhow::Result<()> {
+    let req = Rtx5090VramRequest {
+        total_vram_bytes: RTX5090_TOTAL_VRAM_BYTES,
+        max_seq_len: opts.max_seq_len,
+        enable_host_swap: opts.enable_host_swap,
+        ..Rtx5090VramRequest::default()
+    };
+    let plan = plan_rtx5090_vram(req)?;
+    let shm_path = std::env::var("PERENCE_SHM_TELEMETRY_PATH")
+        .unwrap_or_else(|_| DEFAULT_SHM_TELEMETRY_PATH.to_string());
+    let handle = spawn_shm_telemetry_publisher_with_opts(
+        std::path::Path::new(&shm_path),
+        opts.shm_bridge_engine_name.clone(),
+        bridge_port,
+        opts.shm_bridge_log_file.clone().map(std::path::PathBuf::from),
+        plan,
+        L2ArenaConfig::default(),
+        GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT),
+    );
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "cuda"))]
 fn main() -> anyhow::Result<()> {
     let opts = parse_boot_overrides(std::env::args().skip(1));
+    if let Some(msg) = host_swap_flag_warning(opts.enable_host_swap) {
+        eprintln!("{msg}");
+    }
     if let Some(bridge_port) = opts.shm_bridge_only_port {
-        let req = Rtx5090VramRequest {
-            total_vram_bytes: RTX5090_TOTAL_VRAM_BYTES,
-            max_seq_len: opts.max_seq_len,
-            enable_host_swap: opts.enable_host_swap,
-            ..Rtx5090VramRequest::default()
-        };
-        let plan = plan_rtx5090_vram(req)?;
-        let shm_path = std::env::var("PERENCE_SHM_TELEMETRY_PATH")
-            .unwrap_or_else(|_| DEFAULT_SHM_TELEMETRY_PATH.to_string());
-        let handle = spawn_shm_telemetry_publisher_with_opts(
-            std::path::Path::new(&shm_path),
-            opts.shm_bridge_engine_name.clone(),
-            bridge_port,
-            opts.shm_bridge_log_file.map(std::path::PathBuf::from),
-            plan,
-            L2ArenaConfig::default(),
-            GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT),
-        );
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        return Ok(());
+        return run_shm_bridge_only(&opts, bridge_port);
     }
 
     if !opts.show_help {
@@ -216,20 +220,9 @@ fn main() -> anyhow::Result<()> {
         ..Rtx5090VramRequest::default()
     };
     if let Ok(plan) = plan_rtx5090_vram(req) {
-        let tuning = Rtx5090KernelTuning::for_rtx5090();
-        let env_defaults = compute_rtx5090_env_defaults(&plan, &tuning, RTX5090_L2_BYTES);
+        let env_defaults = compute_rtx5090_env_defaults(&plan, RTX5090_L2_BYTES);
         let ecu = Rtx5090TelemetryEcu::new(RTX5090_POWER_LIMIT_W);
         let bank = GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT);
-        let _l2 = L2ArenaConfig::default();
-        let _shm_path = DEFAULT_SHM_TELEMETRY_PATH;
-        let _ = spawn_shm_telemetry_publisher as fn(_, _, _, _, _) -> _;
-        let _ = spawn_shm_telemetry_publisher_with_opts as fn(_, _, _, _, _, _, _) -> _;
-        let _ = (
-            opts.shm_bridge_only_port,
-            &opts.shm_bridge_engine_name,
-            &opts.shm_bridge_log_file,
-            strip_wrapper_only_args(std::env::args().skip(1)),
-        );
         eprintln!(
             "Planned RTX 5090 profile: ctx={} slots={} kv_pages={} ({} defaults, {} SMs, ECU {:.0}W)",
             plan.max_seq_len,
@@ -250,79 +243,19 @@ fn main() -> anyhow::Result<()> {
 #[cfg(feature = "cuda")]
 fn main() -> anyhow::Result<()> {
     let opts = parse_boot_overrides(std::env::args().skip(1));
+    if let Some(msg) = host_swap_flag_warning(opts.enable_host_swap) {
+        eprintln!("{msg}");
+    }
     if let Some(bridge_port) = opts.shm_bridge_only_port {
-        let req = Rtx5090VramRequest {
-            total_vram_bytes: RTX5090_TOTAL_VRAM_BYTES,
-            max_seq_len: opts.max_seq_len,
-            enable_host_swap: opts.enable_host_swap,
-            ..Rtx5090VramRequest::default()
-        };
-        let plan = plan_rtx5090_vram(req)?;
-        let shm_path = std::env::var("PERENCE_SHM_TELEMETRY_PATH")
-            .unwrap_or_else(|_| DEFAULT_SHM_TELEMETRY_PATH.to_string());
-        let handle = spawn_shm_telemetry_publisher_with_opts(
-            std::path::Path::new(&shm_path),
-            opts.shm_bridge_engine_name.clone(),
-            bridge_port,
-            opts.shm_bridge_log_file.map(std::path::PathBuf::from),
-            plan,
-            L2ArenaConfig::default(),
-            GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT),
-        );
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        return Ok(());
+        return run_shm_bridge_only(&opts, bridge_port);
     }
 
     if !opts.show_help {
         eprintln!("{STARTUP_BANNER}");
     }
 
-    // 1. Probe RTX 5090 hardware, pre-allocate Green Context SM bank inside the scheduler,
-    //    and compute the 32 GiB VRAM plan BEFORE spawning any Tokio worker threads.
-    let mut l2_bytes = RTX5090_L2_BYTES;
-    let total_vram_bytes = RTX5090_TOTAL_VRAM_BYTES;
-    let mut _preallocated_green_bank: Option<
-        perence_5090::green_ctx_scheduler::CudaGreenCtxSchedulerBank,
-    > = None;
-
-    if !opts.show_help
-        && let Ok(backend) = qwen4_kernels::backend::CudaBackend::new(0)
-    {
-        use qwen4_kernels::backend::ComputeBackend as _;
-        let props = backend.device_properties();
-        l2_bytes = props.l2_cache_bytes;
-        match perence_5090::green_ctx_scheduler::CudaGreenCtxSchedulerBank::preallocate(&backend) {
-            Ok(bank) => {
-                let light = bank.plan.slot(
-                    perence_5090::green_ctx_scheduler::SmPartitionProfile::LightMixed,
-                );
-                let heavy = bank.plan.slot(
-                    perence_5090::green_ctx_scheduler::SmPartitionProfile::HeavyMixed,
-                );
-                eprintln!(
-                    "[perence-5090] Pre-allocated scheduler Green Context bank on {} SMs: \
-                     FullGpu={}/0, LightMixed={}/{} (live={}), HeavyMixed={}/{} (live={})",
-                    props.sm_count,
-                    props.sm_count,
-                    light.compute_sms,
-                    light.decode_sms,
-                    bank.light_mixed.is_some(),
-                    heavy.compute_sms,
-                    heavy.decode_sms,
-                    bank.heavy_mixed.is_some(),
-                );
-                _preallocated_green_bank = Some(bank);
-            }
-            Err(err) => {
-                eprintln!("[perence-5090] Green Context bank pre-allocation skipped: {err}");
-            }
-        }
-    }
-
     let req = Rtx5090VramRequest {
-        total_vram_bytes,
+        total_vram_bytes: RTX5090_TOTAL_VRAM_BYTES,
         max_seq_len: opts.max_seq_len,
         enable_host_swap: opts.enable_host_swap,
         ..Rtx5090VramRequest::default()
@@ -356,30 +289,23 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Apply RTX 5090 defaults while single-threaded (before Tokio runtime creation).
-    for (k, v) in compute_rtx5090_env_defaults(&plan, &tuning, l2_bytes) {
+    for (k, v) in compute_rtx5090_env_defaults(&plan, RTX5090_L2_BYTES) {
         if std::env::var_os(k).is_none() {
-            // SAFETY: Single-threaded startup before any background/Tokio threads are spawned.
             unsafe {
                 std::env::set_var(k, v);
             }
         }
     }
 
-    // Spawn ~5 Hz SHM telemetry publisher for `perence-probe` / PerenceUI SiliconView.
     let _shm_pub = if !opts.show_help {
         let shm_path = std::env::var("PERENCE_SHM_TELEMETRY_PATH")
             .unwrap_or_else(|_| DEFAULT_SHM_TELEMETRY_PATH.to_string());
-        let green_plan = _preallocated_green_bank
-            .as_ref()
-            .map(|b| b.plan.clone())
-            .unwrap_or_else(|| GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT));
         spawn_shm_telemetry_publisher(
             std::path::Path::new(&shm_path),
             opts.listen_port,
             plan.clone(),
             L2ArenaConfig::default(),
-            green_plan,
+            GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT),
         )
     } else {
         None
@@ -412,6 +338,8 @@ mod tests {
         let big = parse_boot_overrides(["--context-profile", "256k", "--enable-host-swap"]);
         assert_eq!(big.max_seq_len, 262_144);
         assert!(big.enable_host_swap);
+        assert_eq!(parse_boot_overrides(["--context-profile", "500k"]).max_seq_len, 500_000);
+        assert_eq!(parse_boot_overrides(["--context-profile=500k"]).max_seq_len, 500_000);
 
         let help = parse_boot_overrides(["--help"]);
         assert!(help.show_help);
@@ -420,13 +348,60 @@ mod tests {
     #[test]
     fn env_defaults_include_elastic_vmm_and_wide_l2_gdn_subtile() {
         let plan = plan_rtx5090_vram(Rtx5090VramRequest::default()).unwrap();
-        let tuning = Rtx5090KernelTuning::for_rtx5090();
-        let defs = compute_rtx5090_env_defaults(&plan, &tuning, RTX5090_L2_BYTES);
+        let defs = compute_rtx5090_env_defaults(&plan, RTX5090_L2_BYTES);
         assert!(defs.iter().any(|(k, v)| *k == "QWEN4_ELASTIC_VMM_KV" && v == "1"));
         assert!(defs.iter().any(|(k, v)| *k == "QWEN4_GDN_L2_SUBTILE_MAX_B" && v == "4096"));
         assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_CONCURRENT_SLOTS" && v == "32"));
-        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_PREFILL_CHUNK" && v == "8192"));
+        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_PREFILL_CHUNK" && v == "2048"));
+        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_BG_PREFILL_CHUNK" && v == "512"));
+        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_L2_ARENA_MODE" && v == "ssm-only"));
+        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_ID_ONLY_GREEDY_READBACK" && v == "1"));
         assert!(!defs.iter().any(|(k, _)| *k == "QWEN4_CONCURRENT_SPEC_MAX_K"));
+        assert!(
+            !defs.iter().any(|(k, _)| *k == "QWEN4_PDL"),
+            "dead QWEN4_PDL env var must not be exported while qwen4-server ignores it"
+        );
+    }
+
+    #[test]
+    fn dead_wrapper_flags_emit_explicit_warnings() {
+        assert!(host_swap_flag_warning(false).is_none());
+        let msg = host_swap_flag_warning(true).expect("must warn on planner-only --enable-host-swap");
+        assert!(msg.contains("planner-only"));
+    }
+
+    #[test]
+    fn rtx5090_four_row_verification_uses_tensor_cores() {
+        let plan = plan_rtx5090_vram(Rtx5090VramRequest::default()).unwrap();
+        let defs = compute_rtx5090_env_defaults(&plan, RTX5090_L2_BYTES);
+        assert!(defs.iter().any(|(k, v)| *k == "QWEN4_V17_TC_MIN_B" && v == "4"));
+        assert!(!defs.iter().any(|(k, _)| *k == "QWEN4_DFLASH2_DRAFT_LEN"));
+    }
+
+    #[test]
+    fn prompt_index_covers_every_position_in_each_profile() {
+        for max_seq_len in [65_536, 131_072, 262_144, 500_000] {
+            let plan = plan_rtx5090_vram(Rtx5090VramRequest {
+                max_seq_len,
+                ..Rtx5090VramRequest::default()
+            })
+            .unwrap();
+            let defs = compute_rtx5090_env_defaults(&plan, RTX5090_L2_BYTES);
+            assert!(defs.contains(&("QWEN4_QSA_MAX_SEQ_LEN", max_seq_len.to_string())));
+        }
+    }
+
+    #[test]
+    fn experimental_500k_uses_smaller_prompt_chunks_only_at_the_ceiling() {
+        for (max_seq_len, expected) in [(262_144, "2048"), (500_000, "2048")] {
+            let plan = plan_rtx5090_vram(Rtx5090VramRequest {
+                max_seq_len,
+                ..Rtx5090VramRequest::default()
+            })
+            .unwrap();
+            let defs = compute_rtx5090_env_defaults(&plan, RTX5090_L2_BYTES);
+            assert!(defs.iter().any(|(k, v)| *k == "QWEN4_MAX_PREFILL_CHUNK" && v == expected));
+        }
     }
 
     #[test]

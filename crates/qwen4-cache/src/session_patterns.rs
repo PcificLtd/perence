@@ -1,22 +1,3 @@
-//! Strictly in-memory, ZDR-safe per-session n-gram and token-pattern drafter.
-//!
-//! Structured and multi-turn workloads (JSON tool outputs, code edits, recurring entity IDs and
-//! schema keys) repeat multi-token sequences across turns of the same session. Matching the live
-//! suffix against the session's in-RAM pattern ring proposes exact, lossless continuations verified
-//! by the target model on Dirac rows (`p = 1.0`).
-//!
-//! ## Zero-Data-Retention (ZDR) & Memory-Safety Guarantees
-//! - **RAM-only, never persisted:** no disk I/O, no `Serialize` / `Deserialize`, no logging of raw
-//!   keys or tokens (`Debug` is redacted).
-//! - **Keyed hashing:** session identifiers are hashed with a per-process 256-bit random secret
-//!   (keyed SHA-256 digest), so raw tenant or user identifiers are never retained as plaintext map
-//!   keys.
-//! - **Strict zeroization:** every token ring and index entry is explicitly zero-filled (`zeroize`)
-//!   on `Drop`, session release (`refcount == 0` for ZDR), explicit deletion, TTL expiration, or
-//!   LRU eviction.
-//! - **ZDR isolation:** requests marked `zdr = true` (or without a session key) never read from or
-//!   write to the shared session store; they use an ephemeral per-request buffer wiped on drop.
-
 use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -24,26 +5,15 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
-/// Maximum tokens retained after compaction per session pattern ring (~16 KiB retained, up to
-/// ~32 KiB pre-compaction at `COMPACT_TRIGGER_TOKENS`).
 pub const MAX_SESSION_PATTERN_TOKENS: usize = 4096;
-/// Compaction watermark (`2x` cap) so single-token decode appends are amortized O(1) instead of
-/// rebuilding the index on every token once the ring reaches `MAX_SESSION_PATTERN_TOKENS`.
 const COMPACT_TRIGGER_TOKENS: usize = MAX_SESSION_PATTERN_TOKENS * 2;
-/// Maximum concurrent sessions kept in RAM (~2 MiB total token rings).
 pub const DEFAULT_MAX_PATTERN_SESSIONS: usize = 128;
-/// Default TTL for non-ZDR session pattern rings.
 pub const DEFAULT_SESSION_PATTERN_TTL: Duration = Duration::from_secs(600);
-/// Shortest gram indexed in the session pattern store.
 pub const SESSION_MIN_ORDER: usize = 3;
-/// Selective longer gram indexed first.
 pub const SESSION_LONG_ORDER: usize = 6;
-/// Maximum suffix length matched when ranking candidates.
 pub const SESSION_MAX_MATCH_ORDER: usize = 16;
-/// Most recent candidate end positions inspected per lookup (O(1) bounded hot path).
 pub const SESSION_MAX_CANDIDATES: usize = 32;
 
-/// Keyed 256-bit digest of `(tenant, session_id)` computed with a per-process random secret.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionPatternKey([u8; 32]);
 
@@ -53,7 +23,6 @@ impl fmt::Debug for SessionPatternKey {
     }
 }
 
-/// Proposal returned by [`SessionPatternStore::propose`].
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct SessionPatternProposal {
     pub tokens: Vec<i32>,
@@ -111,15 +80,12 @@ impl SessionPatternEntry {
         if incoming.is_empty() {
             return;
         }
-        // Fast path for prompts larger than the window: retain only the trailing cap once.
         if incoming.len() >= MAX_SESSION_PATTERN_TOKENS {
             let tail = &incoming[incoming.len() - MAX_SESSION_PATTERN_TOKENS..];
             self.wipe_in_place();
             self.append_and_index(tail);
             return;
         }
-        // Amortized O(1) compaction: append up to `2 * MAX_SESSION_PATTERN_TOKENS`, then compact
-        // back to `MAX_SESSION_PATTERN_TOKENS` once every 4096 tokens (~0.07 us/token amortized).
         if self.tokens.len() + incoming.len() > COMPACT_TRIGGER_TOKENS {
             let keep = MAX_SESSION_PATTERN_TOKENS.saturating_sub(incoming.len());
             let mut retained = if keep > 0 && self.tokens.len() > keep {
@@ -159,7 +125,7 @@ impl SessionPatternEntry {
         if max_drafts == 0 || qlen < SESSION_MIN_ORDER || tlen < SESSION_MIN_ORDER {
             return SessionPatternProposal::default();
         }
-        let mut best: Option<(usize, usize, usize)> = None; // (match_order, span_len, end_pos)
+        let mut best: Option<(usize, usize, usize)> = None;
         for (order, index) in [
             (SESSION_LONG_ORDER, &self.long_index),
             (SESSION_MIN_ORDER, &self.short_index),
@@ -206,7 +172,6 @@ impl Drop for SessionPatternEntry {
     }
 }
 
-/// Process-local, in-memory-only session pattern store with strict ZDR enforcement.
 pub struct SessionPatternStore {
     secret: [u8; 32],
     max_sessions: usize,
@@ -252,7 +217,6 @@ impl SessionPatternStore {
         }
     }
 
-    /// Computes a keyed SHA-256 session identifier that never exposes raw tenant/session IDs.
     pub fn derive_key(&self, tenant: Option<&str>, session_id: &str) -> SessionPatternKey {
         let mut h = Sha256::new();
         h.update(b"qwen4-session-pattern-v1:");
@@ -271,11 +235,6 @@ impl SessionPatternStore {
         SessionPatternKey(out)
     }
 
-    /// Registers an active turn against `key`, incrementing its live reference count.
-    /// ZDR entries are tagged `zdr_ephemeral = true` and wiped immediately when `end_turn`
-    /// drops `active_refs` to `0`. A turn never extends the ring's deadline, only shortens it:
-    /// the ring holds every turn's tokens, so it must expire by the earliest deadline among
-    /// them, and a short-lived turn never inherits an earlier turn's longer one.
     pub fn begin_turn(
         &mut self,
         key: SessionPatternKey,
@@ -300,7 +259,6 @@ impl SessionPatternStore {
         self.entries.insert(key, entry);
     }
 
-    /// Ingests prompt or accepted tokens into a live session's RAM-only ring.
     pub fn ingest(&mut self, key: SessionPatternKey, tokens: &[i32], now: Instant) {
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = now;
@@ -308,7 +266,6 @@ impl SessionPatternStore {
         }
     }
 
-    /// Queries the session's RAM-only pattern ring for a continuation of `query_tail`.
     pub fn propose(
         &self,
         key: SessionPatternKey,
@@ -325,9 +282,6 @@ impl SessionPatternStore {
         entry.propose(query_tail, max_drafts)
     }
 
-    /// Ends a turn; marks `final_turn_pending` sticky when `final_turn` is true, and wipes and
-    /// removes the session immediately once `active_refs` reaches `0` if it is ZDR-ephemeral or
-    /// marked for final-turn wipe.
     pub fn end_turn(&mut self, key: SessionPatternKey, final_turn: bool) {
         let should_remove = if let Some(entry) = self.entries.get_mut(&key) {
             if final_turn {
@@ -343,9 +297,6 @@ impl SessionPatternStore {
         }
     }
 
-    /// Closes the ring of a run whose final turn was declared, without registering a turn: a
-    /// final turn may not write, so it never binds to the ring itself. The ring is wiped now
-    /// when no turn holds it (`true`), else once the last holder ends. Creates nothing.
     pub fn close_final_turn(&mut self, key: SessionPatternKey) -> bool {
         let Some(entry) = self.entries.get_mut(&key) else {
             return false;
@@ -354,7 +305,6 @@ impl SessionPatternStore {
         entry.active_refs == 0 && self.remove(key)
     }
 
-    /// Immediately zeroes and deletes a session's pattern ring (e.g. `DELETE /v1/cache/run/{id}`).
     pub fn remove(&mut self, key: SessionPatternKey) -> bool {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.wipe_in_place();
@@ -364,7 +314,6 @@ impl SessionPatternStore {
         }
     }
 
-    /// Evicts and zeroizes all expired sessions (never evicts a session with active refs).
     pub fn evict_expired(&mut self, now: Instant) -> usize {
         let expired: Vec<SessionPatternKey> = self
             .entries
@@ -443,7 +392,6 @@ mod tests {
         assert_eq!(prop.tokens, vec![50, 60, 70, 80]);
         assert_eq!(prop.match_order, 4);
 
-        // Ending the ZDR turn wipes and deletes the entry immediately.
         store.end_turn(key, false);
         assert_eq!(store.session_count(), 0);
         assert!(store.propose(key, &[10, 20, 30, 40], 4, now).tokens.is_empty());
@@ -461,14 +409,12 @@ mod tests {
         store.ingest(key_a, &[101, 102, 103, 104, 105, 106, 201, 202, 203], now);
         store.end_turn(key_a, false);
 
-        // Turn 2 of tenant-a reuses the RAM pattern; tenant-b sees nothing.
         assert_eq!(
             store.propose(key_a, &[101, 102, 103, 104, 105, 106], 4, now).tokens,
             vec![201, 202, 203]
         );
         assert!(store.propose(key_b, &[101, 102, 103, 104, 105, 106], 4, now).tokens.is_empty());
 
-        // Final turn wipes immediately.
         store.begin_turn(key_a, Some(Duration::from_secs(120)), false, now);
         store.end_turn(key_a, true);
         assert_eq!(store.session_count(), 0);
@@ -489,7 +435,6 @@ mod tests {
         let dbg_prop = format!("{prop:?}");
         assert!(!dbg_prop.contains("9991"));
 
-        // Verify explicit in-place zeroization before clear.
         let mut entry = SessionPatternEntry::new(Instant::now(), Duration::from_secs(60), true);
         entry.ingest(&[42, 43, 44, 45, 46, 47]);
         let ptr = entry.tokens.as_ptr();
@@ -497,7 +442,6 @@ mod tests {
         assert!(cap >= 6);
         entry.wipe_in_place();
         assert!(entry.tokens.is_empty());
-        // SAFETY: `entry.tokens` still owns its allocation (`clear()` preserves capacity).
         let raw = unsafe { std::slice::from_raw_parts(ptr, 6) };
         assert_eq!(raw, &[0, 0, 0, 0, 0, 0], "wiped buffer must be zeroed in place");
     }
@@ -518,13 +462,11 @@ mod tests {
         store.ingest(k2, &[6, 7, 8, 9, 10], t0 + Duration::from_secs(1));
         store.end_turn(k2, false);
 
-        // Third session evicts LRU k1.
         store.begin_turn(k3, Some(Duration::from_secs(10)), false, t0 + Duration::from_secs(2));
         assert_eq!(store.session_count(), 2);
         assert!(store.propose(k1, &[1, 2, 3], 2, t0 + Duration::from_secs(2)).tokens.is_empty());
         store.end_turn(k3, false);
 
-        // TTL expiry wipes remaining inactive sessions.
         let evicted = store.evict_expired(t0 + Duration::from_secs(30));
         assert_eq!(evicted, 2);
         assert_eq!(store.session_count(), 0);
@@ -537,11 +479,9 @@ mod tests {
         let key = store.derive_key(Some("tenant-a"), "run-overlap");
         store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
         store.ingest(key, &[10, 20, 30, 40, 50, 60], now);
-        // Second overlapping turn starts and marks final_turn = true before turn 1 ends.
         store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
         store.end_turn(key, true);
         assert_eq!(store.session_count(), 1, "turn 1 is still active");
-        // When turn 1 finishes with final_turn = false, the sticky final_turn flag must still wipe.
         store.end_turn(key, false);
         assert_eq!(
             store.session_count(),
@@ -556,8 +496,6 @@ mod tests {
         let now = Instant::now();
         let key = store.derive_key(Some("tenant-a"), "long-session");
         store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
-        // Fill to MAX_SESSION_PATTERN_TOKENS, then ingest 5,000 individual decode tokens so we
-        // cross COMPACT_TRIGGER_TOKENS (8,192) and verify amortized O(1) compaction preserves recent patterns.
         let initial: Vec<i32> = (0..MAX_SESSION_PATTERN_TOKENS as i32).collect();
         store.ingest(key, &initial, now);
         let start = Instant::now();
@@ -570,7 +508,6 @@ mod tests {
             elapsed.as_millis() < 250,
             "5,000 single-token ingests across compaction took {elapsed:?} (must be amortized O(1), not O(N) rebuild per token)"
         );
-        // Recent repeating sequence must still be proposed accurately.
         let prop = store.propose(key, &[100_000, 100_001, 100_002, 100_003], 3, now);
         assert_eq!(prop.tokens, vec![100_004, 100_005, 100_006]);
     }
@@ -596,7 +533,6 @@ mod tests {
         store.ingest(key, &[1, 2, 3, 4], now);
         store.end_turn(key, false);
 
-        // An overlapping turn still holds the ring, so the close waits for it.
         store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
         assert!(!store.close_final_turn(key));
         assert_eq!(store.session_count(), 1);
@@ -607,7 +543,6 @@ mod tests {
             "the last reference applies the pending close"
         );
 
-        // With no live turn the ring goes at once; an absent ring creates nothing.
         store.begin_turn(key, Some(Duration::from_secs(60)), false, now);
         store.end_turn(key, false);
         assert!(store.close_final_turn(key));

@@ -1,9 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! 40-layer Qwen4-35B-A3B forward pass, Hyper-Connections, PLE/Engram, QSA, NVFP4 MoE,
-//! compact CUDA graph capture planner, and 5-layer DFlash2 speculative block verifier.
-
 pub mod cuda_graph;
 pub mod dflash2;
 pub mod forward;

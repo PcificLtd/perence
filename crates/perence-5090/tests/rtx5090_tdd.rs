@@ -1,20 +1,14 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
 use perence_5090::{
     RTX5090_HW_MAX_PERSISTING_L2_BYTES, RTX5090_L2_BYTES, RTX5090_SM_COUNT,
     RTX5090_TOTAL_VRAM_BYTES,
-    green_ctx_scheduler::{GreenCtxSchedulerBank, MixedDispatchMode, OverlapDecisionInputs, SmPartitionProfile},
-    kernel_tuning::{MoeKernelPath, Rtx5090KernelTuning},
+    green_ctx_scheduler::{GreenCtxSchedulerBank, SmPartitionProfile},
+    kernel_tuning::Rtx5090KernelTuning,
     l2_arena::{
         ColdWeightCachePolicy, L2ArenaConfig, L2ResidencyDirective, plan_rtx5090_l2_residency,
-        rtx5090_gdn_l2_subtile_max_b, rtx5090_moe_down_reduce_strips,
+        rtx5090_gdn_l2_subtile_max_b,
     },
     telemetry_ecu::{DiscreteEcuRegime, DiscreteGpuSample, Rtx5090TelemetryEcu},
-    vram_planner::{
-        QsaIndexerMode, Rtx5090VramRequest, build_elastic_vmm_plan, plan_rtx5090_vram,
-        should_swap_kv_instead_of_recompute,
-    },
+    vram_planner::{QsaIndexerMode, Rtx5090VramRequest, plan_rtx5090_vram},
 };
 use qwen4_core::KvCacheDType;
 
@@ -32,15 +26,10 @@ fn vram_planner_64k_default_is_unified_32_slots_and_fits_32gib() {
     assert!(plan.kv_pages >= 20_000, "64K pool must hold >= 320K tokens");
     assert!(plan.headroom_bytes >= 1536 * 1024 * 1024);
     assert!(plan.total_committed_bytes + plan.headroom_bytes <= RTX5090_TOTAL_VRAM_BYTES);
-
-    let vmm = build_elastic_vmm_plan(&plan);
-    assert_eq!(vmm.granularity, 2 * 1024 * 1024);
-    assert_eq!(vmm.pinned_tail_chunks, 1, "must reserve pinned dummy tail for CUDA Graphs");
-    assert!(vmm.reserved_bytes() >= plan.kv_pool_bytes);
 }
 
 #[test]
-fn vram_planner_256k_expands_cleanly_to_16_slots_compact_qsa_and_optional_swap() {
+fn vram_planner_256k_fits_32_slots_compact_qsa_and_optional_swap() {
     let req = Rtx5090VramRequest {
         max_seq_len: 262_144,
         enable_host_swap: true,
@@ -49,32 +38,62 @@ fn vram_planner_256k_expands_cleanly_to_16_slots_compact_qsa_and_optional_swap()
     };
     let plan = plan_rtx5090_vram(req).expect("256K plan must fit in 32 GiB");
     assert_eq!(plan.max_seq_len, 262_144);
-    assert_eq!(plan.max_concurrent_slots, 16);
+    assert_eq!(plan.max_concurrent_slots, 32);
     assert_eq!(plan.qsa_indexer_mode, QsaIndexerMode::CompactPaged);
-    assert!(
-        plan.qsa_indexer_bytes <= 256 * 1024 * 1024,
-        "compact/paged QSA indexer must stay <= 256 MiB at 256K"
-    );
+    assert_eq!(plan.qsa_indexer_bytes, 10 * (72 * 1024 * 1024 + 256 * 1024));
     assert!(plan.kv_pages * 16 >= 262_144, "pool must back at least one full 256K stream");
     assert!(plan.total_committed_bytes + plan.headroom_bytes <= RTX5090_TOTAL_VRAM_BYTES);
     assert!(plan.host_swap.enabled);
-    assert!(should_swap_kv_instead_of_recompute(
-        &plan.host_swap,
-        16_384,
-        KvCacheDType::FP8E4M3,
-        32_000.0
-    ));
-    assert!(!should_swap_kv_instead_of_recompute(
-        &plan.host_swap,
-        128,
-        KvCacheDType::FP8E4M3,
-        32_000.0
-    ));
 }
 
 #[test]
-fn green_ctx_scheduler_preallocates_5090_bank_and_enforces_safety_gates() {
-    let mut bank = GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT);
+fn experimental_500k_must_budget_a_full_stream_and_reject_an_undersized_card() {
+    let mut req = Rtx5090VramRequest {
+        max_seq_len: 500_000,
+        ..Rtx5090VramRequest::default()
+    };
+    let plan = plan_rtx5090_vram(req).expect("500K FP8 capacity");
+    assert_eq!(plan.max_concurrent_slots, 1, "500K needs the memory used by the concurrent pool");
+    assert!(plan.kv_pages * 16 >= 500_000);
+    assert!(plan.total_committed_bytes + plan.headroom_bytes <= req.total_vram_bytes);
+    req.total_vram_bytes = 26 * 1024 * 1024 * 1024;
+    assert!(plan_rtx5090_vram(req).is_err());
+}
+
+#[test]
+fn vram_planner_includes_conv_state_and_scales_down_to_one_slot_below_500k() {
+    let cfg = qwen4_core::Qwen4Config::qwen4_35b_a3b();
+    let per_slot = cfg.ssm_state_bytes_per_slot() + cfg.conv_state_bytes_per_slot();
+    let base_plan = plan_rtx5090_vram(Rtx5090VramRequest::default()).unwrap();
+    assert_eq!(base_plan.ssm_pool_bytes, 32 * per_slot);
+
+    let max_seq_len = 300_000usize;
+    let qsa = qwen4_server::gpu_engine::qsa_indexer_cache_bytes_fp8(
+        max_seq_len,
+        perence_5090::vram_planner::ELASTIC_VMM_GRANULARITY_BYTES,
+    );
+    let min_kv_bytes = (max_seq_len.div_ceil(16) * perence_5090::vram_planner::kv_page_bytes(KvCacheDType::FP8E4M3))
+        .div_ceil(perence_5090::vram_planner::ELASTIC_VMM_GRANULARITY_BYTES)
+        * perence_5090::vram_planner::ELASTIC_VMM_GRANULARITY_BYTES;
+    let tight_vram = 21_300 * 1024 * 1024
+        + perence_5090::vram_planner::MIN_VRAM_HEADROOM_BYTES
+        + qsa
+        + per_slot
+        + min_kv_bytes
+        + perence_5090::vram_planner::ELASTIC_VMM_GRANULARITY_BYTES;
+    let tight = plan_rtx5090_vram(Rtx5090VramRequest {
+        total_vram_bytes: tight_vram,
+        max_seq_len,
+        ..Rtx5090VramRequest::default()
+    })
+    .expect("must fall back to 1 slot instead of flooring at 2");
+    assert_eq!(tight.max_concurrent_slots, 1);
+    assert_eq!(tight.ssm_pool_bytes, per_slot);
+}
+
+#[test]
+fn green_ctx_scheduler_preallocates_5090_bank() {
+    let bank = GreenCtxSchedulerBank::preallocate_for_sm_count(RTX5090_SM_COUNT);
     assert_eq!(bank.total_sms, 170);
 
     let full = bank.slot(SmPartitionProfile::FullGpu);
@@ -85,66 +104,6 @@ fn green_ctx_scheduler_preallocates_5090_bank_and_enforces_safety_gates() {
     let heavy = bank.slot(SmPartitionProfile::HeavyMixed);
     assert_eq!(heavy.compute_sms + heavy.decode_sms, 170);
     assert!(heavy.decode_sms >= 96, "heavy split decode must retain >= 96 SMs for 1.73 TB/s");
-
-    // Short prompt (<= 512 tokens) -> V15 ragged inline mixing, no Green Context split
-    assert_eq!(
-        bank.decide_dispatch(OverlapDecisionInputs {
-            active_decode_slots: 4,
-            prefill_tokens: 384,
-            has_vision_vit: false,
-            is_bw_bound_prefill_moe: false,
-            kernel_has_spinlock: false,
-        }),
-        MixedDispatchMode::RaggedInline
-    );
-
-    // Long compute-bound prefill while decoding -> Green Context spatial overlap
-    assert_eq!(
-        bank.decide_dispatch(OverlapDecisionInputs {
-            active_decode_slots: 4,
-            prefill_tokens: 4096,
-            has_vision_vit: false,
-            is_bw_bound_prefill_moe: false,
-            kernel_has_spinlock: false,
-        }),
-        MixedDispatchMode::GreenContextOverlap(SmPartitionProfile::LightMixed)
-    );
-
-    // Very long prefill or ViT while decoding -> HeavyMixed (72/98)
-    assert_eq!(
-        bank.decide_dispatch(OverlapDecisionInputs {
-            active_decode_slots: 2,
-            prefill_tokens: 16_384,
-            has_vision_vit: true,
-            is_bw_bound_prefill_moe: false,
-            kernel_has_spinlock: false,
-        }),
-        MixedDispatchMode::GreenContextOverlap(SmPartitionProfile::HeavyMixed)
-    );
-
-    // BW+BW contention gate: NEVER overlap BW-bound prefill MoE with decode
-    assert_eq!(
-        bank.decide_dispatch(OverlapDecisionInputs {
-            active_decode_slots: 4,
-            prefill_tokens: 4096,
-            has_vision_vit: false,
-            is_bw_bound_prefill_moe: true,
-            kernel_has_spinlock: false,
-        }),
-        MixedDispatchMode::SerializedChunked
-    );
-
-    // Spinlock safety gate: NEVER overlap kernels with spinlocks
-    assert_eq!(
-        bank.decide_dispatch(OverlapDecisionInputs {
-            active_decode_slots: 4,
-            prefill_tokens: 4096,
-            has_vision_vit: false,
-            is_bw_bound_prefill_moe: false,
-            kernel_has_spinlock: true,
-        }),
-        MixedDispatchMode::SerializedChunked
-    );
 }
 
 #[test]
@@ -154,7 +113,6 @@ fn l2_arena_respects_60mib_hw_cap_pins_ssm_and_prefix_kv_and_widens_tiles() {
     assert_eq!(cfg.hw_max_persisting_l2_bytes, RTX5090_HW_MAX_PERSISTING_L2_BYTES);
 
     let ssm_per_slot = 30 * 1024 * 1024;
-    // C=1 pins full 30 MiB SSM + evict_first on cold experts
     assert_eq!(
         plan_rtx5090_l2_residency(&cfg, 1, ssm_per_slot, 0),
         L2ResidencyDirective::PinSsm {
@@ -162,7 +120,6 @@ fn l2_arena_respects_60mib_hw_cap_pins_ssm_and_prefix_kv_and_widens_tiles() {
             cold_experts: ColdWeightCachePolicy::EvictFirst,
         }
     );
-    // C=2 pins full 60 MiB SSM capped cleanly at 60 MiB hardware ceiling
     assert_eq!(
         plan_rtx5090_l2_residency(&cfg, 2, ssm_per_slot, 0),
         L2ResidencyDirective::PinSsm {
@@ -170,7 +127,6 @@ fn l2_arena_respects_60mib_hw_cap_pins_ssm_and_prefix_kv_and_widens_tiles() {
             cold_experts: ColdWeightCachePolicy::EvictFirst,
         }
     );
-    // C>=3 with shared prefix KV pins all-10-layer contiguous arena up to 60 MiB cap
     match plan_rtx5090_l2_residency(&cfg, 8, ssm_per_slot, 80 * 1024 * 1024) {
         L2ResidencyDirective::PinSharedPrefixKv {
             bytes,
@@ -185,31 +141,14 @@ fn l2_arena_respects_60mib_hw_cap_pins_ssm_and_prefix_kv_and_widens_tiles() {
         other => panic!("expected PinSharedPrefixKv, got {other:?}"),
     }
 
-    // Wider 96 MiB L2 kernel tiles vs 24 MiB GB10
     assert!(rtx5090_gdn_l2_subtile_max_b(RTX5090_L2_BYTES, true) >= 4096);
     assert_eq!(rtx5090_gdn_l2_subtile_max_b(24 * 1024 * 1024, true), 2048);
-    assert_eq!(rtx5090_moe_down_reduce_strips(RTX5090_L2_BYTES, 2048), 1);
-    assert_eq!(rtx5090_moe_down_reduce_strips(RTX5090_L2_BYTES, 8192), 2);
-    assert_eq!(rtx5090_moe_down_reduce_strips(24 * 1024 * 1024, 2048), 8);
 }
 
 #[test]
-fn kernel_tuning_calibrates_b_cliff_pdl_and_deep_speculation() {
+fn kernel_tuning_keeps_single_stream_spec_k_cap() {
     let tuning = Rtx5090KernelTuning::for_rtx5090();
-    assert_eq!(tuning.sm_count, 170);
-    assert!(tuning.enable_pdl_graph_chaining);
     assert!(tuning.max_spec_k_single_stream >= 12);
-    assert!(tuning.dflash2_tree_width >= 16);
-
-    assert_eq!(tuning.select_moe_path(1), MoeKernelPath::W4A16Direct);
-    assert_eq!(tuning.select_moe_path(8), MoeKernelPath::W4A16Direct);
-    assert_eq!(tuning.select_moe_path(32), MoeKernelPath::W4A16GroupedM16);
-    assert_eq!(tuning.select_moe_path(256), MoeKernelPath::W4A4FusedM16);
-    assert_eq!(tuning.select_moe_path(1024), MoeKernelPath::W4A4TmaM64WideL2);
-
-    assert!(tuning.recommended_spec_k(1, 512) >= 12);
-    assert!(tuning.recommended_spec_k(16, 512) >= 8);
-    assert!(!tuning.pdl_chained_boundaries().is_empty());
 }
 
 #[test]
@@ -251,17 +190,14 @@ fn engine_hooks_wide_l2_gdn_and_dynamic_l2_pin_and_kernel_overlay() {
         v27_gdn_workspace_chunks16_with_cap,
     };
 
-    // Wide-L2 GDN sub-tiling runs 4096 tokens in a single pass on RTX 5090 96 MiB L2.
     assert_eq!(v27_gdn_workspace_chunks16_with_cap(4096, 4096), 256);
     assert_eq!(gdn_prefill_subtile_slices_with_cap(4096, 4096), vec![(0, 4096)]);
-    // GB10 2048-token cap remains intact.
     assert_eq!(v27_gdn_workspace_chunks16_with_cap(4096, 2048), 128);
     assert_eq!(
         gdn_prefill_subtile_slices_with_cap(4096, 2048),
         vec![(0, 2048), (2048, 2048)]
     );
 
-    // Dynamic L2 pin honours RTX 5090 60 MiB hardware cap for C=1..2 SSM and C>=4 shared prefix KV.
     let rtx = HardwareProfile::rtx_5090();
     assert_eq!(rtx.max_persisting_l2_bytes, RTX5090_HW_MAX_PERSISTING_L2_BYTES);
     assert_eq!(
@@ -276,7 +212,6 @@ fn engine_hooks_wide_l2_gdn_and_dynamic_l2_pin_and_kernel_overlay() {
             bytes: 60 * 1024 * 1024
         }
     );
-    // GB10 remains capped to 16 MiB shared prefix KV and Unpin at C<=2.
     let gb10 = HardwareProfile::gb10_spark();
     assert_eq!(
         plan_dynamic_l2_pin(&gb10, 4, 30 * 1024 * 1024, true, 80 * 1024 * 1024),
@@ -285,7 +220,6 @@ fn engine_hooks_wide_l2_gdn_and_dynamic_l2_pin_and_kernel_overlay() {
         }
     );
 
-    // Kernel overlay layers cleanly on qwen4_sm120.cu and exports both wide-L2 down-reduce symbols.
     let manifest = include_str!("../kernels/qwen4_rtx5090_sm120a.cu");
     assert!(manifest.contains("#include \"../../qwen4-kernels/kernels/qwen4_sm120.cu\""));
     assert!(manifest.contains("#include \"wide_sm120a.cuh\""));
@@ -374,8 +308,6 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
         read_live_engine_shm_snapshot, LiveEngineShmSnapshot,
     };
 
-    // 1. GB10 Spark (unified memory, 48 SMs) keeps short prefills (< 1024) on FullGpu
-    //    and uses its dedicated 32/16 LightMixed split for 4K+ concurrent prefills (exp-036).
     let gb10_short = plan_dual_stream_green_ctx_dispatch(48, true, 4, 512, 4096);
     assert_eq!(gb10_short.mode, DualStreamSmMode::FullGpu);
     assert_eq!((gb10_short.decode_sms, gb10_short.prefill_sms), (48, 0));
@@ -385,7 +317,6 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
     assert_eq!((gb10.decode_sms, gb10.prefill_sms), (16, 32));
     assert!(gb10.use_dual_stream);
 
-    // 2. RTX 5090 solo decode or solo prefill -> FullGpu (170/0).
     let solo_dec = plan_dual_stream_green_ctx_dispatch(170, false, 8, 0, 4096);
     assert_eq!(solo_dec.mode, DualStreamSmMode::FullGpu);
     assert_eq!((solo_dec.decode_sms, solo_dec.prefill_sms), (170, 0));
@@ -396,14 +327,11 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
     assert_eq!((solo_pf.decode_sms, solo_pf.prefill_sms), (170, 0));
     assert!(!solo_pf.use_dual_stream);
 
-    // 3. BW+BW contention gate: short prefill (< 512 tokens) stays off dual-stream (uses V15 inline).
     let bw_gate = plan_dual_stream_green_ctx_dispatch(170, false, 4, 384, 4096);
     assert_eq!(bw_gate.mode, DualStreamSmMode::FullGpu);
     assert!(!bw_gate.use_dual_stream);
 
-    // 4. Light mixed (1..=4 active decode + prefill >= 512) -> LightMixed (40 prefill / 130 decode)
-    //    with Compute+BW chunk sizing and L2 cache isolation.
-    let light = plan_dual_stream_green_ctx_dispatch(170, false, 4, 8192, 4096);
+    let light = plan_dual_stream_green_ctx_dispatch(170, false, 4, 4096, 4096);
     assert_eq!(light.mode, DualStreamSmMode::LightMixed);
     assert!(light.use_dual_stream);
     assert_eq!((light.prefill_sms, light.decode_sms), (40, 130));
@@ -411,7 +339,6 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
     assert!(light.prefill_l2_streaming);
     assert!(light.decode_l2_persist);
 
-    // 5. Heavy mixed (>= 5 active decode + prefill >= 512) -> HeavyMixed (72 prefill / 98 decode).
     let heavy = plan_dual_stream_green_ctx_dispatch(170, false, 8, 8192, 4096);
     assert_eq!(heavy.mode, DualStreamSmMode::HeavyMixed);
     assert!(heavy.use_dual_stream);
@@ -420,11 +347,9 @@ fn dual_stream_green_ctx_planner_enforces_3state_sm_split_compute_bw_chunks_and_
     assert!(heavy.prefill_l2_streaming);
     assert!(heavy.decode_l2_persist);
 
-    // 6. Second decode activation scratch lane budget stays compact (< 400 MiB, inside 1.69 GiB ElasticVMM savings).
     let scratch_bytes = dual_stream_decode_scratch_budget_bytes(512);
     assert!((100 * 1024 * 1024..=400 * 1024 * 1024).contains(&scratch_bytes));
 
-    // 7. Live lock-free atomic telemetry propagates exact ground-truth SM split & L2 pin to SHM.
     publish_live_engine_shm_snapshot(LiveEngineShmSnapshot {
         decode_sms: 98,
         prefill_sms: 72,
@@ -466,10 +391,6 @@ fn batch1_l2_residency_lmhead_grids_moe_reuse_and_gdn_tiles() {
     let rtx = HardwareProfile::rtx_5090();
     let gb10 = HardwareProfile::gb10_spark();
 
-    // 1. Dynamic L2 pinning:
-    //    - Prefill (b >= 64) unpins SSM so 40K prefill gets the full 96 MiB L2 (40.5 MiB GDN WS + 32 MiB MoE).
-    //    - Single-stream decode (b <= 8) pins ONLY Bank 0 (30 MiB) so 66 MiB stays free for 36 MiB shortlist + ring KV.
-    //    - Concurrent layer-0-only PinSharedPrefixKv is disabled on RTX 5090 until 10-layer contiguous KV arena exists.
     assert_eq!(
         plan_single_stream_l2_pin_for_batch(&rtx, 4096, 30 * 1024 * 1024),
         DynamicL2PinPlan::Unpin
@@ -489,7 +410,6 @@ fn batch1_l2_residency_lmhead_grids_moe_reuse_and_gdn_tiles() {
         DynamicL2PinPlan::Unpin
     );
 
-    // 2. LM Head & Shortlist SM-scaled grid unstarvation (170/340 CTAs on RTX 5090 vs 96/48 on GB10).
     assert_eq!(v33_lmhead_v_blocks_for_sm(8, 512, false, 170), 340);
     assert_eq!(v33_lmhead_v_blocks_for_sm(64, 512, false, 170), 256);
     assert_eq!(v33_lmhead_v_blocks_for_sm(64, 512, true, 48), 96);
@@ -497,16 +417,12 @@ fn batch1_l2_residency_lmhead_grids_moe_reuse_and_gdn_tiles() {
     assert_eq!(v33_shortlist_nvb_for_sm(64, 512, false, 170), 170);
     assert_eq!(v33_shortlist_nvb_for_sm(64, 512, true, 48), 48);
 
-    // 3. GDN recurrence dv_tiles = 8 (256 CTAs) on RTX 5090 (>= 120 SMs), preserving GB10 = 2.
     assert_eq!(v27_gdn_recur_dv_tiles(170, 256), 8);
     assert_eq!(v27_gdn_recur_dv_tiles(48, 2048), 2);
 
-    // 4. Discrete QSA prefill cutoff lowered to 4096 (matches GB10 4096 after pair2 FP8 QSA).
     assert_eq!(resolve_qsa_prefill_min_len(false, None), 4_096);
     assert_eq!(resolve_qsa_prefill_min_len(true, None), 4_096);
 
-    // 5. Kernel source invariants for Batch 1 (V30_LM_MAX_SPLITS=340, v31 w_scales ld_cs,
-    //    v33 s_mid[4][64] & multi-chunk L2 reuse, 5090 cubin cache_w = e_cnt > 64).
     let common = include_str!("../../qwen4-kernels/kernels/sm120/common.cuh");
     assert!(common.contains("#define V30_LM_MAX_SPLITS 340"));
     let lmhead = include_str!("../../qwen4-kernels/kernels/sm120/lmhead.cuh");
@@ -522,18 +438,11 @@ fn batch1_l2_residency_lmhead_grids_moe_reuse_and_gdn_tiles() {
 fn batch2_decode_fusions_hc128_gdn_cluster4_dflash2_conv_and_full_attn_32splits() {
     use qwen4_server::gpu_engine::decode_full_attn_tc_splits_for_hw;
 
-    // 1. Adaptive Full-Attn splits: 32 splits on RTX 5090 (sm_count >= 120, batched4, b <= 4),
-    //    preserving GB10 = 24 and non-batched / b > 4 = 16.
     assert_eq!(decode_full_attn_tc_splits_for_hw(1, 170, false, true), 32);
     assert_eq!(decode_full_attn_tc_splits_for_hw(4, 170, false, true), 32);
     assert_eq!(decode_full_attn_tc_splits_for_hw(8, 170, false, true), 16);
     assert_eq!(decode_full_attn_tc_splits_for_hw(4, 48, true, true), 24);
 
-    // 2. Kernel source invariants for Batch 2:
-    //    - Full-attn splitkv_reduce guards nullable FP32 `out` write
-    //    - DFlash2 fused conv_proj+grouped_conv is group-local parallel (no single-CTA conv_done spin)
-    //    - RTX 5090 overlay exports 4-CTA cluster GDN verify (DSMEM, 64B full-sector, zero threadfence)
-    //      and 128-CTA single-launch fused HC down+up_mix (B=1..=8, zero dead x_low_fp16 write).
     let attn = include_str!("../../qwen4-kernels/kernels/sm120/attention.cuh");
     let dflash2 = include_str!("../../qwen4-kernels/kernels/sm120/dflash2.cuh");
     assert!(attn.contains("if (out != nullptr) {\n        out[out_idx] = val;\n    }"));
@@ -546,8 +455,6 @@ fn batch2_decode_fusions_hc128_gdn_cluster4_dflash2_conv_and_full_attn_32splits(
 
 #[test]
 fn batch3_v17_u4_load_router_cluster4_coalesced_conv_and_profile_moe_parity() {
-    // 1. V17 NVFP4 Tensor Core loader uses 128-bit uint4 streaming/evict-last loads + warp-broadcast
-    //    scales (4x fewer weight & scale LDGs) + shared 4-shuffle unpack helper across v17/v19/v30.
     let common = include_str!("../../qwen4-kernels/kernels/sm120/common.cuh");
     assert!(
         common.contains("nvfp4_tc_unpack_chunk_v17_sm120"),
@@ -562,22 +469,18 @@ fn batch3_v17_u4_load_router_cluster4_coalesced_conv_and_profile_moe_parity() {
         "V30 b16 accumulator must live in sm120/common.cuh and reuse nvfp4_tc_unpack_chunk_v17_sm120"
     );
 
-    // 2. Coalesced SMEM-staged conv_state & conv_ckpt stores in GDN 4-way conv.
     let gdn = include_str!("../../qwen4-kernels/kernels/sm120/gdn.cuh");
     assert!(
         gdn.contains("float s_conv[48]"),
         "GDN 4-way conv must stage 48-float conv_state/ckpt through coalesced SMEM"
     );
 
-    // 3. RTX 5090 4-CTA cluster router + shared gate/up kernel (196 CTAs = 49 x 4-CTA clusters,
-    //    4x parallelism on router and parallel gate+up via Blackwell DSMEM).
     let rtx_cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(
         rtx_cu.contains("void fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a("),
         "RTX 5090 overlay must export 4-CTA cluster router+shared_gu kernel"
     );
 
-    // 4. `/debug/profile` MoE parity: times live expert-major v33/v15 gate_up when v19_moe is active.
     let gpu_engine = read_gpu_engine_sources();
     assert!(
         gpu_engine.contains("fused_router_and_shared_gate_up_cluster4_rtx5090_sm120a"),
@@ -613,7 +516,6 @@ fn batch4_c16_lmhead_unstarve_discrete_ecu_single_probe_plain_ingest_skip_and_co
         v33_lmhead_v_blocks_for_sm, v33_shortlist_nvb_for_sm,
     };
 
-    // 1. Plain C=1..=16 stays on the 510-CTA V30_LMHEAD_TOPK_B16 kernel (only C>=17 uses batched).
     assert_eq!(CONCURRENT_BATCHED_LMHEAD_MIN_C, 17);
     assert!(v33_lmhead_v_blocks_for_sm(64, 512, false, 170) >= 170);
     assert!(v33_lmhead_v_blocks_for_sm(128, 512, false, 170) >= 128);
@@ -621,12 +523,9 @@ fn batch4_c16_lmhead_unstarve_discrete_ecu_single_probe_plain_ingest_skip_and_co
     assert_eq!(v33_shortlist_nvb_for_sm(64, 512, false, 170), 170);
     assert!(v33_shortlist_nvb_for_sm(128, 512, false, 170) >= 85);
 
-    // 2. Discrete RTX 5090 skips wasted 5-layer DFlash2 ring ingest during plain cooldown ticks.
     assert!(should_skip_plain_ring_ingest(false, true));
     assert!(!should_skip_plain_ring_ingest(false, false));
 
-    // 3. Discrete GPU re-probe storm fixed: single-shot probe without resetting EMA to 4.0,
-    //    longer cooldown (>= 32 ticks), and immediate re-cooldown on a single failed probe.
     const { assert!(SLOT_SPEC_COOLDOWN_TICKS >= 32) };
     let mut tr = SlotSpecTracker::default();
     for _ in 0..3 {
@@ -639,11 +538,9 @@ fn batch4_c16_lmhead_unstarve_discrete_ecu_single_probe_plain_ingest_skip_and_co
     assert_eq!(tr.cooldown, 0);
     assert!(tr.probe_pending, "discrete GPU must arm a single-shot probe");
     assert!(tr.ema_emit < 3.0, "discrete GPU must NOT reset EMA back to 4.0");
-    // Single failed probe re-enters cooldown immediately (no 3-round spike storm!).
     tr.record_spec_round_with_breakeven(1, 8, 2.5, false);
     assert_eq!(tr.cooldown, SLOT_SPEC_COOLDOWN_TICKS);
 
-    // 4. Compact K=4 on RTX 5090 for prose at C=4, 8, 16; expands on deterministic JSON bursts.
     let prose_bursts = [0usize; 16];
     let prose_lens = [7usize; 16];
     let prose_emas = [2.4f32; 16];
@@ -660,13 +557,11 @@ fn batch4_c16_lmhead_unstarve_discrete_ecu_single_probe_plain_ingest_skip_and_co
         "RTX 5090 deterministic JSON bursts must expand K >= 8"
     );
 
-    // 5. V34 BF16 HC prefill unlocked down to B=32 (after Batch 6 silu_f(x * 0.25f) parity fix).
     assert!(!should_use_v34_bf16_hc_prefill(true, 31, true));
     assert!(should_use_v34_bf16_hc_prefill(true, 32, true));
     assert!(should_use_v34_bf16_hc_prefill(true, 64, true));
     assert!(should_use_v34_bf16_hc_prefill(true, 128, true));
 
-    // 6. perence-5090 default env must NOT pin QWEN4_CONCURRENT_SPEC_MAX_K (lets adaptive K=4 run).
     let main_rs = include_str!("../src/main.rs");
     assert!(
         !main_rs.contains("(\"QWEN4_CONCURRENT_SPEC_MAX_K\","),
@@ -686,8 +581,6 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
     };
     use qwen4_core::HardwareProfile;
 
-    // 1. Discrete GPU moe_weight_bytes uses exact distinct-experts law U(B)/256 instead of 100%
-    //    cliff at B > 8, while GB10 UMA keeps its full-sweep UMA law untouched.
     let rtx5090 = BlackwellCostModel::from_profile(&HardwareProfile::rtx_5090(), 8);
     let gb10 = BlackwellCostModel::from_profile(&HardwareProfile::gb10_spark(), 8);
     let bytes_16_5090 = rtx5090.moe_weight_bytes(16);
@@ -700,12 +593,6 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
         "GB10 UMA B=16 MoE bytes must stay on full-sweep UMA law"
     );
 
-    // 2. Discrete GPU ECU:
-    //    - Uncalibrated plain_ms[c] == 0 at c >= 4 runs 1 plain calibration step first.
-    //    - Once calibrated, high breakeven (> 2.15 at C=4..8) blocks doomed rounds==0 warmup
-    //      spec probes (killing 3,813 wasted soak verify rounds), while grammar and probe_pending
-    //      still admit spec.
-    //    - Once calibrated at C=16 with favorable breakeven (<= 2.6), fresh slots immediately spec.
     let fresh = SlotSpecTracker::default();
     let cold_timers = OnlineStepTimers::default();
     assert!(
@@ -736,7 +623,7 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
 
     let mut soak_timers = OnlineStepTimers::default();
     soak_timers.record_plain_step(4, 4.4);
-    soak_timers.record_verify_round_k(4, 4, 12.8); // breakeven = 2.91 > 2.15
+    soak_timers.record_verify_round_k(4, 4, 12.8);
     assert!(
         !ecu_slot_allow_spec(&fresh, 4, 4, false, false, &soak_timers, &rtx5090),
         "calibrated discrete C=4 with breakeven > 2.15 must block doomed warmup spec rounds"
@@ -746,7 +633,7 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
         "discrete RTX 5090 grammar slots with breakeven > 2.15 stay plain instead of forcing slow spec"
     );
     soak_timers.record_plain_step(8, 5.65);
-    soak_timers.record_verify_round_k(8, 4, 17.6); // breakeven = 3.12 > 2.15
+    soak_timers.record_verify_round_k(8, 4, 17.6);
     assert!(
         !ecu_slot_allow_spec(&fresh, 8, 4, true, false, &soak_timers, &rtx5090),
         "discrete RTX 5090 C=8 grammar slots with breakeven > 2.15 stay plain instead of forcing slow spec"
@@ -786,15 +673,12 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
 
     let mut c16_timers = OnlineStepTimers::default();
     c16_timers.record_plain_step(16, 13.9);
-    c16_timers.record_verify_round_k(16, 4, 16.5); // breakeven = 1.19 <= 2.6
+    c16_timers.record_verify_round_k(16, 4, 16.5);
     assert!(
         ecu_slot_allow_spec(&fresh, 16, 4, false, false, &c16_timers, &rtx5090),
         "calibrated discrete C=16 with breakeven 1.19 must immediately allow spec"
     );
 
-    // 2b. ECU verify timer recording must IGNORE Eager warmup and Capture graph-instantiation
-    //     rounds (which cost 35-65 ms and poison verify_ms[16][4]), recording only steady-state
-    //     replayed rounds (or all rounds when CUDA graphs are disabled).
     assert!(!should_record_ecu_verify_round(true, true, false, false));
     assert!(should_record_ecu_verify_round(true, true, true, false));
     assert!(!should_record_ecu_verify_round(true, true, true, true));
@@ -811,18 +695,15 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
     assert_eq!(plan_mixed_prefill_tokens_for_hw(3, 1887, 4096, 2048, false, false), 1887);
     assert_eq!(plan_mixed_prefill_tokens_for_hw(3, 1887, 4096, 512, false, true), 509);
 
-    // 3. Dual-stream Green Context: keep 1K-2.4K soak prompts on fast 170-SM full-GPU chunked
-    //    prefill (no eager ungraphed decode slowdown / 89ms preemption freeze), while 4K-8K+
-    //    prompts (Mixed 4-dec + 4x 8K) still run simultaneous 40/130 and 72/98 SM splitting!
     let soak_2k = plan_dual_stream_green_ctx_dispatch(170, false, 4, 2400, 4096);
     assert_eq!(soak_2k.mode, DualStreamSmMode::FullGpu);
     assert!(!soak_2k.use_dual_stream);
     let mixed_8k = plan_dual_stream_green_ctx_dispatch(170, false, 4, 8192, 4096);
-    assert_eq!(mixed_8k.mode, DualStreamSmMode::LightMixed);
+    assert_eq!(mixed_8k.mode, DualStreamSmMode::MegaPrefillMixed);
+    assert_eq!((mixed_8k.prefill_sms, mixed_8k.decode_sms), (90, 80));
+    assert_eq!(mixed_8k.prefill_chunk_tokens, 2048);
     assert!(mixed_8k.use_dual_stream);
 
-    // 4. Compact BLK=4 DFlash2 draft when initial_target_k <= 4 (cuts C=16 shortlist from 112 -> 48
-    //    rows = 1 single 64-row slab!) + V34 BF16 HC unlocked at B >= 64 (C=16 K=4).
     assert_eq!(select_dflash2_draft_block_size(4, false), 4);
     assert_eq!(select_dflash2_draft_block_size(8, false), 8);
     assert_eq!(select_dflash2_draft_block_size(4, true), 8);
@@ -832,8 +713,6 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
     assert!(should_use_v34_fused_hc_up_mix(true, 64, true));
     assert!(!should_use_v34_fused_hc_up_mix(true, 32, true));
 
-    // 5. RTX 5090 overlay exports 4-CTA Blackwell cluster deferred-replay GDN verify kernel
-    //    (64B full-sector coalesced loads/stores, DSMEM RMSNorm, zero threadfence/atomicAdd).
     let rtx_cu = include_str!("../kernels/wide_sm120a.cuh");
     assert!(
         rtx_cu.contains("void gdn_verify_deferred_replay_cluster4_rtx5090_sm120a("),
@@ -855,7 +734,6 @@ fn batch5_c16_gdn_cluster4_compact_draft_b64_hc_and_soak_ecu_dual_stream_fixes()
 fn watchdog_layer1_static_and_layer2_kernel_coverage_tdd() {
     use qwen4_kernels::{KernelCoverageTable, global_kernel_coverage};
 
-    // 1. Layer 1 static watchdog passes cleanly on the workspace.
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -874,8 +752,6 @@ fn watchdog_layer1_static_and_layer2_kernel_coverage_tdd() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. Layer 2 lock-free KernelCoverageTable tracks registered 0-hit kernels, launch counts,
-    //    min/max grid CTAs, batch graph replays, health counters, and clean reset.
     let tbl = KernelCoverageTable::new();
     let s0 = tbl.register("moe_w4a4_tma_down_reduce_rtx5090_sm120a");
     let s1 = tbl.register("unused_fallback_kernel_sm120");
@@ -934,7 +810,6 @@ fn watchdog_layer1_static_and_layer2_kernel_coverage_tdd() {
 
 #[test]
 fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
-    // 1. Live B=2..8 BF16-slot MoE down-reduce kernel must pass profiler parity self-check.
     let g = qwen4_kernels::global_kernel_coverage();
     g.reset_counts();
     let s_bf16 = g.register("moe_nvfp4_down_reduce_bf16slot_v32_sm120");
@@ -952,8 +827,6 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
     );
     g.reset_counts();
 
-    // 2. All 4 custom RTX 5090 kernels must invoke `pdl_launch_dependents()` AFTER global output
-    //    stores (and after `done_u32` self-reset in `fused_hc_down_up_mix_128_rtx5090_sm120a`).
     let cu = include_str!("../kernels/wide_sm120a.cuh");
     for (fn_name, must_precede) in [
         (
@@ -993,8 +866,6 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
         );
     }
 
-    // 3. Single-stream graphed decode must restore L2 persistence (after b>=64 prefill unpin)
-    //    and record `record_l2_persist_c1_decode`, and concurrent loop exit must publish idle `0`.
     let engine_rs = read_gpu_engine_sources();
     let graph_launch_site = engine_rs
         .find(".expect(\"single graph captured above\")")
@@ -1017,9 +888,6 @@ fn watchdog_live_bugfixes_pdl_l2_idle_hygiene_and_moe_parity_tdd() {
 
 #[test]
 fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
-    // 1. Wide-SM 4-CTA cluster `fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a` scales from
-    //    (4, B) to (16, B) CTAs (64 CTAs at B=4, 128 CTAs at B=8) with DSMEM reductions and
-    //    `pdl_launch_dependents()` strictly AFTER all global output stores.
     let cu = include_str!("../kernels/wide_sm120a.cuh");
     let fn_sig = "void fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a(";
     let start = cu.find(fn_sig).expect("fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a present");
@@ -1038,7 +906,6 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
         "fused_hc_inject_rmsnorm_cluster4_rtx5090_sm120a must call pdl_launch_dependents() AFTER global stores"
     );
 
-    // 2. Numerical parity of 4-way cluster split dot + 4-way split RMSNorm vs monolithic formula.
     let n_dot = 8192usize;
     let n_stream = 2048usize;
     let eps = 1e-6_f32;
@@ -1076,8 +943,6 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
         assert!((y_mono - y_split).abs() < 1e-5);
     }
 
-    // 3. Widened `f32_to_fp16_vec` grid on discrete 170-SM RTX 5090 (64 threads/CTA for small
-    //    vectors so B=8 hits 64 CTAs and B=16 hits 128 CTAs; GB10 UMA unchanged at 256 threads).
     assert_eq!(
         qwen4_server::gpu_engine::f32_to_fp16_launch_dims(16_384, 170, false),
         ((64, 1, 1), (64, 1, 1))
@@ -1091,9 +956,6 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
         ((16, 1, 1), (256, 1, 1))
     );
 
-    // 4. `CudaBackend` graph capture/replay honors `raw_stream()` (Green Context decode stream)
-    //    and `decode_concurrent_step_on_green_ctx` uses per-tier graph caches + preserves primary
-    //    stream L2 tracking state without setting `self.use_cuda_graphs = false`.
     let backend_rs = include_str!("../../qwen4-kernels/src/backend.rs");
     let bgc = backend_rs
         .find("pub fn begin_graph_capture(&self)")
@@ -1125,4 +987,52 @@ fn batch6_wide_hc_inject_f32_to_fp16_green_ctx_graphs_and_l2_balance_tdd() {
         gc_body.contains("saved_l2_active"),
         "Green Context decode must save/restore primary-stream l2_persist_active so release/restore stays 1:1"
     );
+}
+
+#[test]
+fn only_the_serving_engine_allocates_live_gpu_partitions() {
+    let launcher = include_str!("../src/main.rs");
+    assert!(!launcher.contains("CudaGreenCtxSchedulerBank::preallocate"));
+    let server = include_str!("../../qwen4-server/src/gpu_engine/boot_and_vmm.rs");
+    assert!(server.contains("backend.create_green_context_pair(light_plan)"));
+    assert!(server.contains("backend.create_green_context_pair(heavy_plan)"));
+}
+
+#[test]
+fn quickstart_selects_the_discrete_kernel_entry_only_for_sm120() {
+    for (gpu, source) in [
+        ("5090", "crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu"),
+        ("gb10", "crates/qwen4-kernels/kernels/qwen4_sm120.cu"),
+    ] {
+        let output = std::process::Command::new("bash")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/quickstart.sh"))
+            .args(["--gpu", gpu, "--build-only", "--dry-run"])
+            .output()
+            .expect("run quickstart");
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains(&format!("-cubin {source} ")), "{stdout}");
+    }
+}
+
+#[test]
+fn mixed_decode_reserves_l2_before_overlap_and_reports_the_selected_stream() {
+    let src = include_str!("../../qwen4-server/src/gpu_engine/green_ctx_and_l2.rs");
+    let launch = src.split("fn try_launch_dual_stream_bg_prefill_cuda(").nth(1).unwrap()
+        .split("fn poll_dual_stream_bg_prefill_cuda(").next().unwrap();
+    let before_dispatch = launch.split("self.dispatch_40_layers(").next().unwrap();
+    assert!(before_dispatch.contains("self.restore_single_stream_l2_persist()"));
+    let snapshot = src.split("fn current_l2_pin_shm(").nth(1).unwrap()
+        .split("fn sync_live_shm_l2_and_publish(").next().unwrap();
+    assert!(snapshot.contains("in_flight.decode_l2_bytes"));
+}
+
+#[test]
+fn small_expert_groups_complete_without_cross_warp_barriers() {
+    let source = include_str!("../kernels/grouped_fp16.cuh");
+    let (_, small) = source.split_once("if (cnt <= 8)").expect("eight-route path");
+    let (body, _) = small.split_once("return;").expect("finish the small group");
+    assert!(body.contains("v9p_mma_m16n8k16_f16("));
+    assert!(body.contains("pdl_launch_dependents()"));
+    assert!(!body.contains("__syncthreads()"));
 }

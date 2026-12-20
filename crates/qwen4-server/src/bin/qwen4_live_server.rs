@@ -1,8 +1,3 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! Native async HTTP/1.1 OpenAI-compatible serving binary for `Qwen4-35B-A3B-NVFP4`.
-
 const STARTUP_BANNER: &str = concat!(
     "  [#][#][#][ ]   PERENCE v",
     env!("CARGO_PKG_VERSION"),
@@ -37,8 +32,6 @@ fn main() -> anyhow::Result<()> {
     if should_print_banner(std::env::args().skip(1)) {
         eprintln!("{STARTUP_BANNER}");
     }
-    // Discover CPU topology before spawning Tokio workers so every Tokio worker and blocking
-    // thread is kept off the dedicated GPU worker P-core (e.g. GB10 Cluster 1 cpu15).
     let service_cpus = qwen4_core::thread_affinity::host_topology()
         .service_cpus
         .clone();

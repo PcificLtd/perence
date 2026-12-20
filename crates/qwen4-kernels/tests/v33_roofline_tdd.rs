@@ -1,13 +1,3 @@
-//! Wave V11 (V33) GB10 Roofline Bandwidth Closure TDD suite.
-//!
-//! Covers:
-//! 1. Full-sector 16-BF16 (`8` col tiles, 32 B/sector coalesced) GDN verify & replay numerical
-//!    parity against the V25 8-BF16 (`16` col tiles, 16 B half-sector) reference.
-//! 2. Exact `moe_nvfp4_down_atomic_v32_sm120` half-warp atomic accumulation parity vs V19.
-//! 3. FP16 -> NVFP4 block-16 quantization + W4A4 shortlist `lm_head` gather parity.
-//! 4. CUDA source wiring assertions: `qwen4_sm120_v33.cuh`, 3-stage `v26_down` pipeline,
-//!    4-barrier `gdn_decode_multi_slot_v13_sm120`, and `V30_LM_MAX_SPLITS 96`.
-
 use std::path::PathBuf;
 
 fn kernels_dir() -> PathBuf {
@@ -16,9 +6,6 @@ fn kernels_dir() -> PathBuf {
 
 #[test]
 fn v33_gdn_full_sector_16bf16_matches_v25_8bf16_reference() {
-    // Compare 8 col_tiles x 16 BF16 cols (128 threads: k_grp = tid >> 4, col = tid & 15,
-    // 16 elements/thread) against 16 col_tiles x 8 BF16 cols (k_grp = tid >> 3, col = tid & 7,
-    // 8 elements/thread) across K = 4 verify steps.
     let mut state_v25 = vec![0.0f32; 128 * 128];
     let mut state_v33 = vec![0.0f32; 128 * 128];
     for ki in 0..128 {
@@ -40,7 +27,6 @@ fn v33_gdn_full_sector_16bf16_matches_v25_8bf16_reference() {
         let decay = 0.92f32;
         let beta = 0.35f32;
 
-        // V25 tile geometry: 16 col tiles x 8 cols (k_grp 0..15, r 0..7)
         for tile in 0..16usize {
             let dv_base = tile * 8;
             for col in 0..8usize {
@@ -61,10 +47,8 @@ fn v33_gdn_full_sector_16bf16_matches_v25_8bf16_reference() {
             }
         }
 
-        // V33 tile geometry: 8 col tiles x 16 cols (k_grp = tid >> 4 in 0..7, r in 0..15)
         for tile in 0..8usize {
             let dv_base = tile * 16;
-            // Verify every (ki, col) in 128x16 is visited exactly once by tid = 0..127, r = 0..15
             let mut s_reg = [[0.0f32; 16]; 128];
             for (tid, row) in s_reg.iter_mut().enumerate() {
                 let k_grp = tid >> 4;
@@ -159,22 +143,16 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
     assert!(all.contains("void fused_hc_up_mix_nvfp4_wide_v33_sm120("));
     assert!(all.contains("void moe_nvfp4_gate_up_swiglu_v33_sm120("));
 
-    // V33 HC up+mix uses 2-phase barrier-free sigmoid buffer and all-8-warps coalesced mix.
     assert!(all.contains("s_sig[V33_HC_BM][4][8]"));
     assert!(all.contains("for (int bi = warp_id; bi < tile; bi += 8)"));
 
-    // V33 MoE gate_up caches X_fp16 in conflict-free SMEM `s_x[4][256]` (no s_w bounce).
     assert!(all.contains("s_x[4][256]"));
 
-    // V30 lm_head supports up to 96 splits for full 48-SM 2-CTA/SM utilization on GB10.
     assert!(all.contains("V30_LM_MAX_SPLITS"));
 
-    // V26 down_proj uses 1-shot coalesced 16B-aligned padded `s_sw_all[64][48]` (zero conflict) with 6 CTAs/SM.
     assert!(all.contains("s_sw_all[64][48]"));
     assert!(all.contains("__launch_bounds__(128, 6) void moe_nvfp4_w4a4_down_tc_v26_sm120("));
 
-    // gdn_decode_multi_slot_v13_sm120 uses separate s_red_y to eliminate redundant barriers while
-    // keeping the pre-ticket barrier so all 4 warps finish conv reads before `atomicAdd`.
     let v13_start = gdn
         .find("void gdn_decode_multi_slot_v13_sm120(")
         .expect("gdn_decode_v13");
@@ -199,6 +177,5 @@ fn v33_cuda_sources_contain_full_sector_gdn_w4a4_shortlist_atomic_v32_and_3stage
         v13_body.matches("__syncthreads()").count()
     );
 
-    // V33 W4A4 shortlist matches V29 early-return behavior when d_short_len == 0.
     assert!(all.contains("if (slen <= 0) {"));
 }

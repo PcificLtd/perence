@@ -1,17 +1,3 @@
-//! Track K (V29, Blackwell sm_120a / sm_121a) TDD for `kernels/qwen4_sm120_v29.cuh`:
-//!   - source checks: kernel set, argument counts, launch bounds, PDL hooks, include position,
-//!     no duplicate symbols, ABI parity with the kernels each V29 kernel replaces, and body
-//!     parity where V29 keeps the predecessor's math unchanged (V7 HC inject, V27 lm_head,
-//!     V25 stochastic verify, V25 batched shortlist lm_head),
-//!   - exact CPU models checked against independent references:
-//!       * the BF16 shared-gate dot against an FP64 dot of the BF16-rounded activations,
-//!       * the HC inject + RMSNorm against FP64 for B past the old B <= 8 cap,
-//!       * the 16-token HC up_mix (FP16 packed-FMA emulation) against FP64,
-//!       * the 32-V-block lm_head partial Top-32 lists merging to the exact row Top-32,
-//!       * K = 16 multi-slot stochastic verify with per-slot draft counts against an
-//!         independent dense rejection sampler, plus first-token losslessness,
-//!       * the device-length shortlist lm_head replayed with one captured argument set.
-
 mod common;
 
 use std::cell::Cell;
@@ -25,10 +11,6 @@ use qwen4_kernels::{
     encode_fp8_e4m3, encode_nvfp4_e2m1, gpu_mtp_stochastic_verify_ref,
     gpu_topk_softmax_filter_reduce_ref, philox_u01_ref,
 };
-
-// ============================================================================
-// Shared helpers
-// ============================================================================
 
 struct Lcg(u64);
 
@@ -45,7 +27,6 @@ impl Lcg {
         (self.0 >> 32) as u32
     }
 
-    /// Uniform in [-scale, scale).
     fn sym(&mut self, scale: f32) -> f32 {
         let u = (self.next_u32() >> 8) as f32 / (1u32 << 24) as f32;
         (u * 2.0 - 1.0) * scale
@@ -83,7 +64,6 @@ fn rel_l2(actual: &[f32], expected: &[f64]) -> f64 {
     (num / den.max(1e-300)).sqrt()
 }
 
-/// GPU Top-K order: value descending, then lower id first.
 fn topk_cmp(a: &(f32, i32), b: &(f32, i32)) -> std::cmp::Ordering {
     b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1))
 }
@@ -100,7 +80,6 @@ fn exact_row_topk(row: &[f32], k: usize) -> Vec<(f32, i32)> {
     exact_topk(&pairs, k)
 }
 
-/// Merges `[n_lists, k]` padded (-inf / -1) partial lists into the global Top-K.
 fn merge_partials(vals: &[f32], ids: &[i32], k: usize) -> Vec<(f32, i32)> {
     let pairs: Vec<(f32, i32)> = vals
         .iter()
@@ -110,10 +89,6 @@ fn merge_partials(vals: &[f32], ids: &[i32], k: usize) -> Vec<(f32, i32)> {
         .collect();
     exact_topk(&pairs, k)
 }
-
-// ============================================================================
-// Source checks
-// ============================================================================
 
 fn all_sm120_source() -> String {
     common::load_all_sm120_sources()
@@ -126,7 +101,6 @@ fn kernel_source(filename: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Removes `//` line comments and `/* */` block comments.
 fn strip_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -267,7 +241,6 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         assert!(!sig.body.contains("asm"), "{name}: no inline PTX of its own");
     }
 
-    // qwen4_sm120.cu includes every cohesive sm120 domain header.
     let tu = kernel_source("qwen4_sm120.cu");
     let includes: Vec<&str> = tu
         .lines()
@@ -280,7 +253,6 @@ fn v29_cuh_abi_launch_bounds_pdl_include_and_no_duplicate_symbols() {
         .collect();
     assert_eq!(includes, expected_includes);
 
-    // No duplicate __global__ kernel definitions across sm120 headers.
     let mut seen_kernels = HashSet::new();
     for k in parse_kernels(&clean) {
         assert!(
@@ -330,7 +302,6 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
     let src = all_sm120_source();
     let k = expected_v29_kernels(&src);
 
-    // --- V29-1 shared gate: one warp per row, BF16-rounded activations, zero SMEM.
     let sg = &k[0];
     assert!(!sg.body.contains("__shared__"));
     assert_eq!(sg.body.matches("bf16_round_v29(").count(), 4);
@@ -345,9 +316,7 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
     ] {
         assert!(sg.body.contains(s), "shared gate: `{s}`");
     }
-    assert!(src.contains("Grid: ((B + 3) / 4, 1, 1), Block: (128, 1, 1)."));
 
-    // --- V29-2 HC inject: same ABI and same math as the V8-P0 kernel; PDL trigger at the end.
     let inj_old = find_kernel(&src, "fused_hc_inject_rmsnorm_fp16_bf16_sm120");
     assert_eq!(k[1].params, inj_old.params, "inject ABI");
     let norm = |b: &str| {
@@ -356,9 +325,7 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
             .replace("};}", "}}")
     };
     assert_eq!(norm(&k[1].body), norm(&inj_old.body), "inject math");
-    assert!(src.contains("Grid: (4, B, 1), Block: (256, 1, 1)."));
 
-    // --- V29-5 verify: K <= 16 and n_drafts = clamp(slot_draft_lens[c]).
     let ndecl = "constintn_drafts=(slot_draft_lens!=nullptr)?min(max(slot_draft_lens[c],0),k_drafts):k_drafts;";
     let ver_new = squash(&k[2].body);
     assert!(ver_new.contains(ndecl));
@@ -375,19 +342,11 @@ fn v29_kernels_keep_the_abi_and_math_of_the_kernels_they_replace() {
         assert!(ver_new.contains(s), "verify: `{s}`");
     }
 
-    // --- V29-6 shortlist: length behind a device pointer.
     let sl_new = squash(&k[3].body);
     let read = "pdl_wait_primary();constintshortlist_len=d_short_len[0];if(shortlist_len<=0)return;pdl_launch_dependents();";
     assert!(sl_new.contains(read), "length read after the PDL wait");
-    assert!(src.contains("Grid: (num_partials, (B + 7) / 8, 1), Block: (256, 1, 1)."));
 }
 
-// ============================================================================
-// V29-1: shared gate BF16 dot
-// ============================================================================
-
-/// CPU model of `shared_gate_bf16_dot_v29_sm120` for one row: lane-strided FP32 fma chains,
-/// then the 5-step XOR butterfly.
 fn shared_gate_model(w: &[bf16], x: &[f32]) -> f32 {
     let k = x.len();
     let mut lanes = [0.0f32; 32];
@@ -416,7 +375,6 @@ fn v29_shared_gate_dot_matches_bf16_gemm_reference_for_any_b() {
     let w: Vec<bf16> = rng.vec(k, 0.08).into_iter().map(bf16::from_f32).collect();
     for b in [1usize, 3, 4, 5, 9, 257] {
         let x = rng.vec(b * k, 3.0);
-        // Grid ((B + 3) / 4) x 4 warps covers every row exactly once.
         let mut hits = vec![0u32; b];
         for bx in 0..b.div_ceil(4) {
             for warp in 0..4 {
@@ -436,7 +394,6 @@ fn v29_shared_gate_dot_matches_bf16_gemm_reference_for_any_b() {
                 let t = f64::from(bf16_round(xv)) * f64::from(wv.to_f32());
                 (s + t, m + t.abs())
             });
-            // BF16 x BF16 products are exact in FP32; only the 2,048-term FP32 sum rounds.
             let tol = mag * 1e-6;
             assert!(
                 (f64::from(got) - want).abs() <= tol,
@@ -450,21 +407,16 @@ fn v29_shared_gate_dot_matches_bf16_gemm_reference_for_any_b() {
             rounding_gap += (unrounded - want).abs();
             tol_sum += tol;
         }
-        // The BF16 rounding of x is part of the cuBLAS contract, not noise.
         assert!(rounding_gap > 10.0 * tol_sum, "B = {b}: BF16 rounding visible");
     }
 }
 
-// ============================================================================
-// V29-2: HC inject + RMSNorm for any B
-// ============================================================================
-
 struct HcInjectCase {
-    inject_w: Vec<f32>,  // [4, 8192] (BF16 values)
-    prev: Vec<f32>,      // [B, 8192]
-    block_out: Vec<f32>, // [B, 2048]
-    streams: Vec<f32>,   // [B, 4, 2048]
-    norm_w: Vec<f32>,    // [4, 2048] (BF16 values)
+    inject_w: Vec<f32>,
+    prev: Vec<f32>,
+    block_out: Vec<f32>,
+    streams: Vec<f32>,
+    norm_w: Vec<f32>,
 }
 
 fn hc_inject_case(b: usize, seed: u64) -> HcInjectCase {
@@ -493,8 +445,6 @@ fn block_sum8(w: &[f32; 8]) -> f32 {
     (w[0] + w[1]) + (w[2] + w[3]) + ((w[4] + w[5]) + (w[6] + w[7]))
 }
 
-/// CPU model of `fused_hc_inject_rmsnorm_wide_v29_sm120` over the whole (4, B) grid.
-/// Returns (in-place streams, F32 normed, FP16 normed).
 fn hc_inject_model(c: &HcInjectCase, b: usize, eps: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let mut streams = c.streams.clone();
     let mut normed = vec![0.0f32; b * 8192];
@@ -583,20 +533,15 @@ fn v29_hc_inject_rmsnorm_wide_matches_fp64_past_the_b8_cap() {
                 .all(|(&h, &f)| h == f16_round(f)),
             "FP16 output is the RN cast of the F32 output"
         );
-        // Grid (4, B): every (token, stream) block exactly once, no B cap.
         let blocks: HashSet<(usize, usize)> =
             (0..b).flat_map(|t| (0..4).map(move |s| (s, t))).collect();
         assert_eq!(blocks.len(), 4 * b);
     }
 }
 
-// ============================================================================
-// V29-3: 16-token HC up_mix
-// ============================================================================
-
 struct Nvfp4Rows {
-    packed: Vec<u8>, // [rows, cols / 2]
-    scales: Vec<u8>, // [rows, cols / 16]
+    packed: Vec<u8>,
+    scales: Vec<u8>,
     cols: usize,
 }
 
@@ -641,7 +586,6 @@ fn hfma(a: f32, b: f32, c: f32) -> f32 {
     f16::from_f64(f64::from(a).mul_add(f64::from(b), f64::from(c))).to_f32()
 }
 
-/// One lane's packed __half2 chain: 8 half2 products over 16 weights starting at k0.
 fn half2_chain(w: &Nvfp4Rows, row: usize, k0: usize, xs: &[f32]) -> f32 {
     let mut a = [0.0f32; 2];
     for (e, acc) in a.iter_mut().enumerate() {
@@ -654,7 +598,6 @@ fn half2_chain(w: &Nvfp4Rows, row: usize, k0: usize, xs: &[f32]) -> f32 {
     a[0] + a[1]
 }
 
-/// CPU model of `fused_hc_up_mix_nvfp4_wide_v29_sm120` for one (token, col).
 fn hc_up_mix_model(w: &Nvfp4Rows, ts: f32, xs_h: &[f32], normed_t: &[f32], col: usize) -> f32 {
     let mut c = [0.0f32; 4];
     for (s, cs) in c.iter_mut().enumerate() {
@@ -674,7 +617,6 @@ fn hc_up_mix_model(w: &Nvfp4Rows, ts: f32, xs_h: &[f32], normed_t: &[f32], col: 
 
 #[test]
 fn v29_hc_up_mix_wide_tiles_cover_every_token_and_match_fp64() {
-    // Tile coverage: grid.y = ceil(B / 16), tile = min(16, B - m0), every token exactly once.
     for b in (1usize..=70).chain([2048]) {
         let mut hits = vec![0u32; b];
         for by in 0..b.div_ceil(16) {
@@ -724,17 +666,11 @@ fn v29_hc_up_mix_wide_tiles_cover_every_token_and_match_fp64() {
     assert!(err < 3e-3, "FP16 packed-FMA up_mix vs FP64: {err}");
 }
 
-// ============================================================================
-// V29-4: 32-V-block lm_head partial Top-32
-// ============================================================================
-
 fn resolve_nvb(num_v_blocks: i32) -> Option<usize> {
     let nvb = if num_v_blocks > 0 { num_v_blocks } else { 32 };
     (nvb <= 32).then_some(nvb as usize)
 }
 
-/// CPU model of the lm_head Top-32 epilogue over dense logits `[B, V]`:
-/// returns `[B, nvb, 32]` sorted partial lists (padding -inf / -1).
 fn lmhead_partials_model(logits: &[f32], v: usize, nvb: usize) -> (Vec<f32>, Vec<i32>) {
     let b = logits.len() / v;
     let chunk = v.div_ceil(nvb);
@@ -771,7 +707,7 @@ fn v29_lmhead_32_vblock_partials_merge_to_exact_top32() {
         let mut logits = rng.vec(v * b, 9.0);
         for r in 0..b {
             for &i in &[3usize, v / 2, v - 1] {
-                logits[r * v + i] = 77.0; // ties across V-blocks: lower id first
+                logits[r * v + i] = 77.0;
             }
             logits[r * v + 1] = f32::NAN;
         }
@@ -789,10 +725,6 @@ fn v29_lmhead_32_vblock_partials_merge_to_exact_top32() {
         }
     }
 }
-
-// ============================================================================
-// V29-5: K <= 16 multi-slot stochastic verify with per-slot draft counts
-// ============================================================================
 
 #[derive(Clone, Copy)]
 struct SlotSampling {
@@ -815,8 +747,6 @@ struct VerifyIo<'a> {
     slot_draft_lens: Option<&'a [i32]>,
 }
 
-/// CPU model of `lmhead_topk_stoch_reduce_verify_multi_slot_v29_sm120` (block c = slot c).
-/// Returns the accepted ids of every slot. Rows past n_c are never read.
 fn v29_verify_model(io: &VerifyIo<'_>, sampling: &[SlotSampling], k: usize) -> Option<Vec<Vec<i32>>> {
     if !(1..=16).contains(&k) || io.num_partials == 0 || io.num_partials > 1024 {
         return None;
@@ -871,8 +801,6 @@ fn v29_verify_model(io: &VerifyIo<'_>, sampling: &[SlotSampling], k: usize) -> O
     Some(out)
 }
 
-/// Independent dense-logit lossless speculative sampler (top-32 softmax at 1 / inv_temp,
-/// accept with min(1, p / q), residual (p - q)_+ on reject, bonus from the next row).
 fn dense_rejection_sample(rows: &[Vec<f32>], drafts: &[i32], q: &[Vec<(i32, f32)>], smp: &SlotSampling) -> Vec<i32> {
     let target = |row: &[f32]| -> Vec<(i32, f32)> {
         let top = exact_row_topk(row, 32);
@@ -919,8 +847,6 @@ fn dense_rejection_sample(rows: &[Vec<f32>], drafts: &[i32], q: &[Vec<(i32, f32)
 
 const POISON_ID: i32 = 999;
 
-/// `C * K` logit rows over `n` vocab entries; rows past each slot's n_c carry a huge logit at
-/// `POISON_ID` so any read of a padded row would surface it.
 fn verify_logits(c_count: usize, k: usize, n: usize, lens: &[usize], seed: u64, scale: f32) -> Vec<Vec<f32>> {
     let mut rng = Lcg::new(seed);
     (0..c_count * k)
@@ -972,8 +898,6 @@ fn v29_k16_verify_with_slot_draft_lens_matches_dense_rejection_sampling() {
         .map(|r| exact_row_topk(r, 32).iter().map(|e| e.1).collect())
         .collect();
 
-    // Draft distributions of 8 target candidates per valid position; padded positions point at
-    // POISON_ID with probability 1.
     let shape = [0.30f32, 0.22, 0.15, 0.11, 0.08, 0.06, 0.05, 0.03];
     let mut d_ids = vec![-1i32; c_count * stride_k * 32];
     let mut d_probs = vec![0.0f32; c_count * stride_k * 32];
@@ -1053,7 +977,6 @@ fn v29_k16_verify_with_slot_draft_lens_matches_dense_rejection_sampling() {
     assert!(slot0.len() >= 3, "K = 16 slot exercises early and long acceptance: {slot0:?}");
     assert!(seen_adv.contains(&(2, 1)), "n_c = 0 emits exactly the bonus token");
 
-    // Without slot_draft_lens every slot verifies all 15 drafts (V25 behaviour at K = 16).
     let full = [15i32; 4];
     let io_full = VerifyIo {
         vals: &vals,
@@ -1087,9 +1010,6 @@ fn v29_k16_verify_with_slot_draft_lens_matches_dense_rejection_sampling() {
 
 #[test]
 fn v25_verify_cap_is_raised_to_k16_with_v29_substreams_and_full_length_math() {
-    // Source: V25_MAX_K == V29_MAX_K == 16, the V25 reducer guards K with it and sizes its
-    // per-row shared buffers by it, and it draws accept / residual / bonus from j / j + 16 / 31
-    // (disjoint for every K <= 16, see the substream test above).
     let all_src = all_sm120_source();
     assert!(all_src.contains("#define V25_MAX_K 16"), "V25 verify cap still below K = 16");
     assert!(all_src.contains("#define V29_MAX_K 16"));
@@ -1106,13 +1026,9 @@ fn v25_verify_cap_is_raised_to_k16_with_v29_substreams_and_full_length_math() {
         assert!(ver.contains(s), "V29 verify: `{s}`");
     }
 
-    // Math: V25 (no slot_draft_lens) at K = 16 verifies all 15 drafts of every slot and matches
-    // the independent dense rejection sampler, including the full-accept bonus from row 15.
     let (c_count, k, n, nvb, stride_k) = (3usize, 16usize, 2048usize, 32usize, 15usize);
     let lens = vec![15usize; c_count];
     let mut rows = verify_logits(c_count, k, n, &lens, 4321, 0.6);
-    // A 1.0..2.0 peak on each row's argmax makes p(argmax) span ~0.2..0.65 against q = 0.4, so
-    // accept chains vary from early rejects to the full 15-draft + bonus path.
     let mut peak = Lcg::new(77);
     for row in rows.iter_mut() {
         let am = exact_row_topk(row, 1)[0].1 as usize;
@@ -1148,7 +1064,6 @@ fn v25_verify_cap_is_raised_to_k16_with_v29_substreams_and_full_length_math() {
                 top_k_eff: 32,
             })
             .collect();
-        // Drafts are each row's target argmax so long accept chains reach the K = 16 bonus.
         let tokens: Vec<i32> = (0..c_count * stride_k)
             .map(|s| pairs[s / stride_k][s % stride_k][0].0)
             .collect();
@@ -1185,7 +1100,6 @@ fn v29_greedy_k16_verify_follows_the_argmax_chain_up_to_each_slot_len() {
     let rows = verify_logits(c_count, k, n, &lens, 99, 6.0);
     let (vals, ids) = partials_of(&rows, nvb);
     let am: Vec<i32> = rows.iter().map(|r| exact_row_topk(r, 1)[0].1).collect();
-    // Slot 0 accepts all 15 drafts; slot 1 diverges at j = 4; slot 2 accepts its 2 drafts.
     let mut tokens = vec![POISON_ID; c_count * stride_k];
     for c in 0..c_count {
         for j in 0..lens[c] {
@@ -1219,8 +1133,6 @@ fn v29_greedy_k16_verify_follows_the_argmax_chain_up_to_each_slot_len() {
 
 #[test]
 fn v29_k16_verify_is_lossless_first_token_distribution_equals_target() {
-    // A K = 16 slot with n_c = 1: the first emitted token must follow the filtered target p_0
-    // whatever q is, and the 14 padded rows (poisoned) must never be read.
     let (k, n, nvb) = (16usize, 1024usize, 32usize);
     let rows = verify_logits(1, k, n, &[1], 4242, 0.35);
     let (vals, ids) = partials_of(&rows, nvb);
@@ -1283,13 +1195,6 @@ fn v29_k16_verify_is_lossless_first_token_distribution_equals_target() {
     }
 }
 
-// ============================================================================
-// V29-6: device-length shortlist lm_head (Graph A replay)
-// ============================================================================
-
-/// CPU model of the batched shortlist Stage-1 over precomputed shortlist logits `[B, len]`:
-/// partial bx holds shortlist entries idx with (idx / 8) % num_partials == bx (warp-strided
-/// sweep), Top-K by (value desc, vocab id asc), padding -inf / -1. `None` when nothing runs.
 fn shortlist_model(
     logits: &[Vec<f32>],
     shortlist_ids: &[i32],
@@ -1319,7 +1224,6 @@ fn shortlist_model(
     Some((vals, ids))
 }
 
-/// Kernel arguments captured once into the draft graph: the length lives behind a pointer.
 struct CapturedArgs {
     d_short_len: Rc<Cell<i32>>,
     num_partials: usize,
@@ -1344,7 +1248,7 @@ fn v29_dynlen_shortlist_replays_one_capture_as_the_shortlist_grows() {
     };
     assert!(replay(&args, &logits, &shortlist_ids).is_none(), "len 0: no writes");
     for len in [1i32, 9, 300, 2047, 4096] {
-        cell.set(len); // the only host write between replays
+        cell.set(len);
         let got = replay(&args, &logits, &shortlist_ids).unwrap();
         let want = shortlist_model(&logits, &shortlist_ids, len, 64, 32).unwrap();
         assert_eq!(got, want, "len {len}: same result as the by-value V25 launch");

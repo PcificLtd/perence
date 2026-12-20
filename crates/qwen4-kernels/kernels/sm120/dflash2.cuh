@@ -1,8 +1,5 @@
-// DFlash2 5-layer speculative drafter embeddings, FP8/BF16 projections, sliding-window attention, candidate selector, and control pack kernels.
 #pragma once
 
-// 1. Captures one target-layer FP32 hidden state as BF16 tap `tap_idx` of `[B, 5, H]`.
-// Grid: ((H + 255) / 256, B, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_capture_tap_v15_sm120(
     const float* __restrict__ x_in,
     __nv_bfloat16* __restrict__ taps_out,
@@ -19,8 +16,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_capture_tap_v15_sm1
     pdl_launch_dependents();
 }
 
-// 2. Draft block embedding: row 0 = anchor token, rows 1.. = mask token.
-// Grid: ((hidden_size + 255) / 256, block_size, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_embed_block_bf16_v15_sm120(
     const __nv_bfloat16* __restrict__ embed_table,
     const int32_t* __restrict__ d_anchor_token,
@@ -39,9 +34,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_embed_block_bf16_v1
     pdl_launch_dependents();
 }
 
-// 4. Qwen3 RMSNorm (`weight[h]` directly) with optional residual add, H <= 2048. Every thread
-//    holds its 8 values in registers, so `x`, `residual`, `out` and `residual_out` may alias.
-// Grid: (B, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_rmsnorm_bf16_v15_sm120(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ residual,
@@ -96,9 +88,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_rmsnorm_bf16_v15_sm
     pdl_launch_dependents();
 }
 
-// 5. `DFlashGroupedConv` (hidden 2048, 2 taps, 128 groups of 16): per-token effective kernel
-//    `base_kernel[side][t][h] + coeffs_all[b][side][t][h >> 4]`, causal tap 1 masked at block starts.
-// Grid: (8, B, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_grouped_conv_v15_sm120(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ coeffs_all,
@@ -127,8 +116,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_grouped_conv_v15_sm
     pdl_launch_dependents();
 }
 
-// 6. SwiGLU over `[B, 2 * inter]` (`gate | up`) -> `[B, inter]`.
-// Grid: ((inter + 255) / 256, B, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_swiglu_bf16_v15_sm120(
     const __nv_bfloat16* __restrict__ gate_up,
     __nv_bfloat16* __restrict__ out,
@@ -147,11 +134,6 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_swiglu_bf16_v15_sm1
     pdl_launch_dependents();
 }
 
-// 7. Q/K head RMSNorm + exact NeoX full RoPE (pairs (d, d + 64), inv_freq = theta^(-2 p / 128)).
-//    write_ctx == 0: in place on the `[B, 2560]` block QKV (Q heads, then K heads; V untouched).
-//    write_ctx == 1: `[B, 512]` (`K | V`) -> BF16 rings at slot `(start + b) & 2047`.
-//    The rotation angle is formed and range-reduced in FP64 so long positions keep full accuracy.
-// Grid: (write_ctx ? num_kv_heads : num_q_heads + num_kv_heads, B, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void dflash2_qk_norm_rope_kv_write_v15_sm120(
     __nv_bfloat16* __restrict__ qkv_or_kv,
     const __nv_bfloat16* __restrict__ q_norm_w,
@@ -216,8 +198,6 @@ extern "C" __global__ __launch_bounds__(128, 8) void dflash2_qk_norm_rope_kv_wri
     pdl_launch_dependents();
 }
 
-// 9. Log-sum-exp merge of `num_splits` FP32 attention partials -> BF16 `[B, 16, 128]`.
-// Grid: (16, B, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void dflash2_attn_splitkv_reduce_v15_sm120(
     const float* __restrict__ partial_out,
     const float* __restrict__ partial_m,
@@ -237,21 +217,18 @@ extern "C" __global__ __launch_bounds__(128, 8) void dflash2_attn_splitkv_reduce
         float L = 0.0f;
         float A = 0.0f;
         for (int s = 0; s < num_splits; ++s) {
-            const float e = __expf(partial_m[base + s] - mm);
-            L = fmaf(partial_l[base + s], e, L);
-            A = fmaf(partial_out[(size_t)(base + s) * 128 + d], e, A);
+            const float pl = partial_l[base + s];
+            if (pl > 0.0f) {
+                const float e = __expf(partial_m[base + s] - mm);
+                L = fmaf(pl, e, L);
+                A = fmaf(partial_out[(size_t)(base + s) * 128 + d], e, A);
+            }
         }
         out[(size_t)(qb * 16 + qh) * 128 + d] = __float2bfloat16(L > 0.0f ? A / L : 0.0f);
     }
     pdl_launch_dependents();
 }
 
-// 11. Exact `CandidateSelector` sequential walk (== full lattice + sample_path, scoring only the
-//     chosen predecessor row). Per step: `a = pred[prev] * proj[step]` staged in SMEM, one warp per
-//     candidate computes `<a, succ[cand]>` with 128-bit codebook loads, thread 0 picks argmax
-//     (greedy) or samples softmax(score * inv_temp) with Philox(rng[0], rng[1]; rng[2], step).
-//     Requires top_k in 1..32 and state_rank a multiple of 8 in 8..1024.
-// Grid: (1, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_walk_v15_sm120(
     const int32_t* __restrict__ cand_ids,
     const float* __restrict__ unary_logits,
@@ -321,72 +298,75 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_
                 dot = fmaf(x1.w, w67.y, dot);
             }
             dot = warp_reduce_sum_all_sm120(dot);
-            // `unary_logits` carries T=1 top-32 softmax probabilities from `gpu_topk_softmax_filter_reduce`;
-            // taking log(p) recovers `logit - logZ` (constant shift per row, invariant under argmax/softmax).
             if (lane == 0) s_scores[c] = __logf(fmaxf(unary_logits[(size_t)step * cand_stride + c], 1e-30f)) + dot;
         }
         __syncthreads();
 
-        if (tid == 0) {
+        if (warp == 0) {
             int chosen = 0;
+            float my_p = 0.0f;
+            const float my_s = (lane < top_k) ? s_scores[lane] : -3.402823466e38f;
             if (greedy) {
-                for (int c = 1; c < top_k; ++c) {
-                    if (s_scores[c] > s_scores[chosen]) chosen = c;
-                }
-                for (int c = 0; c < top_k; ++c) s_probs[c] = (c == chosen) ? 1.0f : 0.0f;
-            } else {
-                float mx = -3.402823466e38f;
-                for (int c = 0; c < top_k; ++c) mx = fmaxf(mx, s_scores[c] * inv_temp);
-                float sum = 0.0f;
-                for (int c = 0; c < top_k; ++c) {
-                    const float p = __expf(s_scores[c] * inv_temp - mx);
-                    s_probs[c] = p;
-                    sum += p;
-                }
-                for (int c = 0; c < top_k; ++c) s_probs[c] = s_probs[c] / sum;
-                const float u = philox_u01_sm120(d_rng_u32[0], d_rng_u32[1], d_rng_u32[2], (uint32_t)step);
-                float cum = 0.0f;
-                chosen = top_k - 1;
-                for (int c = 0; c < top_k; ++c) {
-                    cum += s_probs[c];
-                    if (u < cum) {
-                        chosen = c;
-                        break;
+                float bv = my_s;
+                int bi = (lane < top_k) ? lane : 32;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
                     }
                 }
+                chosen = bi;
+                my_p = (lane == chosen) ? 1.0f : 0.0f;
+            } else {
+                const float st = (lane < top_k) ? (my_s * inv_temp) : -3.402823466e38f;
+                float mx = st;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+                }
+                const float ep = (lane < top_k) ? __expf(st - mx) : 0.0f;
+                float sum = ep;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+                }
+                my_p = (lane < top_k) ? (ep / sum) : 0.0f;
+                float cum = my_p;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+                    if (lane >= off) cum += prev;
+                }
+                const float u = philox_u01_sm120(d_rng_u32[0], d_rng_u32[1], d_rng_u32[2], (uint32_t)step);
+                const uint32_t hit = __ballot_sync(0xffffffffu, (lane < top_k) && (u < cum));
+                chosen = (hit != 0u) ? (__ffs(hit) - 1) : (top_k - 1);
             }
-            s_chosen = cand[chosen];
+            const int tok = __shfl_sync(0xffffffffu, cand[(lane == chosen) ? lane : 0], chosen);
+            if (lane < top_k) {
+                out_topk_ids[step * 32 + lane] = cand[lane];
+                out_topk_probs[step * 32 + lane] = my_p;
+            }
+            if (lane == 0) {
+                out_draft_ids[step] = tok;
+                out_topk_lens[step] = top_k;
+                s_chosen = tok;
+            }
         }
         __syncthreads();
-
-        const int tok = s_chosen;
-        if (tid < top_k) {
-            out_topk_ids[step * 32 + tid] = cand[tid];
-            out_topk_probs[step * 32 + tid] = s_probs[tid];
-        }
-        if (tid == 0) {
-            out_draft_ids[step] = tok;
-            out_topk_lens[step] = top_k;
-        }
-        prev_tok = tok;
+        prev_tok = s_chosen;
         __syncthreads();
     }
     pdl_launch_dependents();
 }
 
-// 5. DFlash2 per-row FP8 E4M3 x BF16 Tensor Core GEMV (same ABI as dflash2_gemv_fp8_b8_v16_sm120).
-//    Per-row scaling lets the MMA accumulate in FP32 across ALL of K, so the k permutation is
-//    free: in chunk c, lane t loads W[row][64c + 16t .. +16) (one 16-byte load per row) and
-//    X[g][64c + 16t .. +16) (two 16-byte loads); MMA j uses weight bytes 4j..4j+3
-//    (a0 / a1 = k 16t+4j..+1, a2 / a3 = k 16t+4j+2..+3) and the matching BF16 pairs as b0 / b1.
-//    E4M3 -> BF16 is exact; the 4 warp tiles are summed in SMEM, scaled by row_scale[row] and
-//    stored as BF16 (`Y += val` in FP32 first when add_residual).
-// Grid: ((N + 15) / 16, 1, 1), Block: (128, 1, 1). N % 16 == 0, K % 64 == 0, 1 <= B <= 8.
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemv_fp8_tc_b8_v17_sm120(
-    const uint8_t* __restrict__ W_fp8,   // [N, K] FP8 E4M3
-    const float* __restrict__ row_scale, // [N]
-    const __nv_bfloat16* __restrict__ X, // [B, K] BF16
-    __nv_bfloat16* __restrict__ Y,       // [B, N] BF16
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ row_scale,
+    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* __restrict__ Y,
     int N,
     int K,
     int B,
@@ -467,16 +447,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemv_fp8_tc_b8_v17_
     }
 }
 
-// 5. DFlash2 BF16 x BF16 Tensor Core GEMV (same ABI and semantics as dflash2_gemv_bf16_b8_v15_sm120):
-//    in chunk c, lane t loads W[row][64c + 16t .. +16) (two 16-byte loads per row) and
-//    X[g][64c + 16t .. +16); MMA j uses BF16 pairs 2j (a0 / a1, b0) and 2j + 1 (a2 / a3, b1), i.e.
-//    k 16t + 4j .. +3. FP32 accumulation across all K, 4 warp tiles summed in SMEM, stored as
-//    BF16 (`Y += val` in FP32 first when add_residual).
-// Grid: ((N + 15) / 16, 1, 1), Block: (128, 1, 1). N % 16 == 0, K % 64 == 0, 1 <= B <= 8.
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemv_bf16_tc_b8_v18_sm120(
-    const __nv_bfloat16* __restrict__ W, // [N, K] BF16
-    const __nv_bfloat16* __restrict__ X, // [B, K] BF16
-    __nv_bfloat16* __restrict__ Y,       // [B, N] BF16
+    const __nv_bfloat16* __restrict__ W,
+    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* __restrict__ Y,
     int N,
     int K,
     int B,
@@ -501,10 +475,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemv_bf16_tc_b8_v18
     if (warp_id < n_chunks) {
         const uint4* pl = reinterpret_cast<const uint4*>(w_lo + (warp_id << 6) + (t << 4));
         const uint4* ph = reinterpret_cast<const uint4*>(w_hi + (warp_id << 6) + (t << 4));
+#ifdef QWEN4_WIDE_L2_SM120A
+        wl0 = ld_l2_256b_u4_sm120(pl);
+        wl1 = ld_l2_256b_u4_sm120(pl + 1);
+        wh0 = ld_l2_256b_u4_sm120(ph);
+        wh1 = ld_l2_256b_u4_sm120(ph + 1);
+#else
         wl0 = ld_cs_u4_sm120(pl);
         wl1 = ld_cs_u4_sm120(pl + 1);
         wh0 = ld_cs_u4_sm120(ph);
         wh1 = ld_cs_u4_sm120(ph + 1);
+#endif
     }
 
     pdl_wait_primary();
@@ -517,10 +498,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemv_bf16_tc_b8_v18
         if (c + 4 < n_chunks) {
             const uint4* pl = reinterpret_cast<const uint4*>(w_lo + ((c + 4) << 6) + (t << 4));
             const uint4* ph = reinterpret_cast<const uint4*>(w_hi + ((c + 4) << 6) + (t << 4));
+#ifdef QWEN4_WIDE_L2_SM120A
+            wl0 = ld_l2_256b_u4_sm120(pl);
+            wl1 = ld_l2_256b_u4_sm120(pl + 1);
+            wh0 = ld_l2_256b_u4_sm120(ph);
+            wh1 = ld_l2_256b_u4_sm120(ph + 1);
+#else
             wl0 = ld_cs_u4_sm120(pl);
             wl1 = ld_cs_u4_sm120(pl + 1);
             wh0 = ld_cs_u4_sm120(ph);
             wh1 = ld_cs_u4_sm120(ph + 1);
+#endif
         }
         uint4 xa = make_uint4(0u, 0u, 0u, 0u);
         uint4 xb = make_uint4(0u, 0u, 0u, 0u);
@@ -550,21 +538,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemv_bf16_tc_b8_v18
     }
 }
 
-// 7. dflash2_grouped_conv_v15_sm120 (side = 1) -> BF16 -> dflash2_rmsnorm_bf16_v15_sm120 in ONE
-//    launch, bit-identical to the two-launch sequence: block b computes the side-1 conv of token b
-//    (`coeffs` / `base_kernel` use the v15 `[B, 2, 2, 128]` / `[2, 2, 2048]` layouts; tap 1 reads
-//    x[b - 1] when b % block_size >= 1), rounds it to BF16, adds residual[b] (nullable) in FP32,
-//    stores residual_out[b] (nullable), then the v15 RMSNorm (`norm_w[h]` directly).
-//    residual_out may alias residual (block b only touches row b); x must not alias out.
-// Grid: (B, 1, 1), Block: (256, 1, 1). H == 2048.
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_grouped_conv_rmsnorm_v19_sm120(
-    const __nv_bfloat16* __restrict__ x,          // [B, 2048] BF16 (post-O or post-Down output)
-    const __nv_bfloat16* __restrict__ coeffs,     // [B, 2, 2, 128] BF16 (v15 coeffs_all; side 1 used)
-    const __nv_bfloat16* __restrict__ base_kernel,// [2, 2, 2048] BF16 (v15 base kernel; side 1 used)
-    const __nv_bfloat16* __restrict__ residual,   // [B, 2048] BF16 (nullable)
-    const __nv_bfloat16* __restrict__ norm_w,     // [2048] BF16 (direct Qwen3 weight)
-    __nv_bfloat16* __restrict__ out,              // [B, 2048] BF16
-    __nv_bfloat16* __restrict__ residual_out,     // [B, 2048] BF16 (nullable: bf16(conv(x)) + residual)
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ coeffs,
+    const __nv_bfloat16* __restrict__ base_kernel,
+    const __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    __nv_bfloat16* __restrict__ residual_out,
     int B,
     int block_size,
     int H,
@@ -618,14 +599,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_grouped_conv_rmsnor
 }
 
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_tc_b8_v21_sm120(
-    const __nv_bfloat16* __restrict__ qkv_blk, // [B, 2560] (Q: 0..2048, K: 2048..2304, V: 2304..2560)
-    const __nv_bfloat16* __restrict__ k_ring,  // [2048, 2, 128] bf16 ring buffer
-    const __nv_bfloat16* __restrict__ v_ring,  // [2048, 2, 128] bf16 ring buffer
-    const int32_t* __restrict__ d_prefix_len,  // [1] i32
-    __nv_bfloat16* __restrict__ out,           // [B, 16, 128] bf16 (num_splits == 1)
-    float* __restrict__ partial_out,           // [B, 16, num_splits, 128] f32
-    float* __restrict__ partial_m,             // [B, 16, num_splits] f32
-    float* __restrict__ partial_l,             // [B, 16, num_splits] f32
+    const __nv_bfloat16* __restrict__ qkv_blk,
+    const __nv_bfloat16* __restrict__ k_ring,
+    const __nv_bfloat16* __restrict__ v_ring,
+    const int32_t* __restrict__ d_prefix_len,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
     int num_splits,
     int is_causal
 ) {
@@ -658,7 +639,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int start0 = max(0, prefix + qb0 - 2047);
     const int start1 = max(0, prefix + (has_qb1 ? qb1 : qb0) - 2047);
 
-    // Q fragments of the 16 rows (row g: token qb0, row g + 8: token qb1; head 8 kvh + g).
     const __nv_bfloat16* q0 = qkv_blk + (size_t)qb0 * 2560 + (kvh * 8 + g) * 128 + 2 * t;
     const __nv_bfloat16* q1 = has_qb1 ? (q0 + 2560) : q0;
     uint32_t qf[8][4];
@@ -696,7 +676,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
             attn_kv_ld_v21_sm120(qkv_blk, k_ring, v_ring, (tile + 1) * 16 + ld_j, n_ctx, total, k_beg, kvh, ld_c, kr, vr);
         }
 
-        // S = Q . K^T (16 rows x 16 keys), FP32.
         float sc[2][4];
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
@@ -711,7 +690,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
             }
         }
 
-        // Mask: key idx < n_ctx is ring position k_beg + idx (row window start), else block key.
         float mx0 = -INFINITY, mx1 = -INFINITY;
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
@@ -746,7 +724,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
         m0 = mn0;
         m1 = mn1;
 
-        // P (BF16) as the A fragment of P . V: a0 / a2 = row g keys (2t | 2t + 8), a1 / a3 = row g + 8.
         float ps0 = 0.0f, ps1 = 0.0f;
         const uint32_t pa0 = f2_to_bf16x2_v21_sm120(__expf(sc[0][0] - mn0), __expf(sc[0][1] - mn0), ps0);
         const uint32_t pa1 = f2_to_bf16x2_v21_sm120(__expf(sc[0][2] - mn1), __expf(sc[0][3] - mn1), ps1);
@@ -779,11 +756,13 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     const int idx0 = r0 * num_splits + split;
     const int idx1 = r1 * num_splits + split;
     if (partial_out != nullptr) {
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int d = warp * 32 + nt * 8 + 2 * t;
-            *reinterpret_cast<float2*>(&partial_out[(size_t)idx0 * 128 + d]) = make_float2(o[nt][0], o[nt][1]);
-            *reinterpret_cast<float2*>(&partial_out[(size_t)idx1 * 128 + d]) = make_float2(o[nt][2], o[nt][3]);
+        if (total > 0) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int d = warp * 32 + nt * 8 + 2 * t;
+                *reinterpret_cast<float2*>(&partial_out[(size_t)idx0 * 128 + d]) = make_float2(o[nt][0], o[nt][1]);
+                *reinterpret_cast<float2*>(&partial_out[(size_t)idx1 * 128 + d]) = make_float2(o[nt][2], o[nt][3]);
+            }
         }
         if (warp == 0 && t == 0) {
             partial_m[idx0] = m0;
@@ -805,24 +784,18 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_bf16_t
     pdl_launch_dependents();
 }
 
-// 4. dflash2_gemv_bf16_tc_b8_v18_sm120 (conv_proj [512, 2048] -> BF16 coeffs_all [B, 512], both
-//    sides) + dflash2_grouped_conv_v15_sm120 (side) in one launch: every block runs its V18 16-row
-//    tile and counts itself in on conv_done; only the block that reads 31 (the last of the 32)
-//    re-arms the counter and applies the grouped conv to all B x 2048 elements, reading the fresh
-//    coefficients from L2. No block ever waits on another, so it cannot deadlock on any GPU.
-// Grid: (N / 16 = 32, 1, 1), Block: (128, 1, 1). N = 512, K = 2048, 1 <= B <= 8.
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_grouped_conv_v21_sm120(
-    const __nv_bfloat16* __restrict__ W_proj,      // [512, 2048] BF16
-    const __nv_bfloat16* __restrict__ X,           // [B, 2048] BF16 (b_norm)
-    __nv_bfloat16* __restrict__ coeffs_all,        // [B, 512] BF16 = [B, 2 sides, 2 taps, 128]
-    const __nv_bfloat16* __restrict__ base_kernel, // [4, 2048] BF16
-    __nv_bfloat16* __restrict__ conv_out,          // [B, 2048] BF16 grouped conv output of `side`
-    uint32_t* __restrict__ conv_done,              // unused (group-local parallel, zero atomics)
-    int N,                                         // 512
-    int K,                                         // 2048
-    int B,                                         // 1..=8
-    int side,                                      // 0 or 1
-    int block_size                                 // 8
+    const __nv_bfloat16* __restrict__ W_proj,
+    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* __restrict__ coeffs_all,
+    const __nv_bfloat16* __restrict__ base_kernel,
+    __nv_bfloat16* __restrict__ conv_out,
+    uint32_t* __restrict__ conv_done,
+    int N,
+    int K,
+    int B,
+    int side,
+    int block_size
 ) {
     (void)conv_done;
     __shared__ __align__(16) float s_red[4][32][4];
@@ -833,9 +806,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
-    // Group-local pairing: each CTA computes BOTH tap 0 and tap 1 for 8 consecutive groups of
-    // one side (`blk_side`), so all 16 CTAs of `side` apply grouped_conv in parallel straight
-    // from shared memory `s_coeff[8][2][8]` with zero atomics and zero `__threadfence()`.
     const int blk_side = static_cast<int>(blockIdx.x) >> 4;
     const int g0 = (static_cast<int>(blockIdx.x) & 15) << 3;
     const int row_t0 = blk_side * 256 + g0;
@@ -851,10 +821,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
     {
         const uint4* pl = reinterpret_cast<const uint4*>(w_lo + (warp_id << 6) + (t << 4));
         const uint4* ph = reinterpret_cast<const uint4*>(w_hi + (warp_id << 6) + (t << 4));
+#ifdef QWEN4_WIDE_L2_SM120A
+        wl0 = ld_l2_256b_u4_sm120(pl);
+        wl1 = ld_l2_256b_u4_sm120(pl + 1);
+        wh0 = ld_l2_256b_u4_sm120(ph);
+        wh1 = ld_l2_256b_u4_sm120(ph + 1);
+#else
         wl0 = ld_cs_u4_sm120(pl);
         wl1 = ld_cs_u4_sm120(pl + 1);
         wh0 = ld_cs_u4_sm120(ph);
         wh1 = ld_cs_u4_sm120(ph + 1);
+#endif
     }
 
     pdl_wait_primary();
@@ -867,10 +844,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
         if (c + 4 < n_chunks) {
             const uint4* pl = reinterpret_cast<const uint4*>(w_lo + ((c + 4) << 6) + (t << 4));
             const uint4* ph = reinterpret_cast<const uint4*>(w_hi + ((c + 4) << 6) + (t << 4));
+#ifdef QWEN4_WIDE_L2_SM120A
+            wl0 = ld_l2_256b_u4_sm120(pl);
+            wl1 = ld_l2_256b_u4_sm120(pl + 1);
+            wh0 = ld_l2_256b_u4_sm120(ph);
+            wh1 = ld_l2_256b_u4_sm120(ph + 1);
+#else
             wl0 = ld_cs_u4_sm120(pl);
             wl1 = ld_cs_u4_sm120(pl + 1);
             wh0 = ld_cs_u4_sm120(ph);
             wh1 = ld_cs_u4_sm120(ph + 1);
+#endif
         }
         uint4 xa = make_uint4(0u, 0u, 0u, 0u);
         uint4 xb = make_uint4(0u, 0u, 0u, 0u);
@@ -922,14 +906,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_conv_proj_and_group
     pdl_launch_dependents();
 }
 
-// 1. Multi-slot block embedding: row r = c * block_size + k takes the anchor token of slot c at
-//    k == 0 and mask_token_id elsewhere.
-// Grid: (8, C * block_size, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_embed_multi_slot_v25_sm120(
-    const __nv_bfloat16* __restrict__ embed_tokens, // [vocab, 2048]
-    const int32_t* __restrict__ d_anchor_tokens,    // [C]
+    const __nv_bfloat16* __restrict__ embed_tokens,
+    const int32_t* __restrict__ d_anchor_tokens,
     int32_t mask_token_id,
-    __nv_bfloat16* __restrict__ out,                // [C * block_size, 2048]
+    __nv_bfloat16* __restrict__ out,
     int C,
     int block_size
 ) {
@@ -945,18 +926,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_embed_multi_slot_v2
     pdl_launch_dependents();
 }
 
-// 2. Batched per-row FP8 E4M3 x BF16 Tensor Core GEMM (ABI of dflash2_gemv_fp8_tc_b8_v17_sm120,
-//    1 <= B <= 1024). Block (bx, by) owns rows bx * 16 .. +15 and tokens by * 32 .. +31 as four
-//    m16n8k16 sub-tiles mt (8 tokens each): every chunk's 16 x 64 weight tile is loaded and
-//    dequantized ONCE and feeds 4 MMAs per k-step (4x weight reuse, 16 FP32 accumulators). With
-//    more than one M tile the weights use __ldg so every by-slice hits L2 instead of HBM; with a
-//    single M tile they keep V17's evict-first stream. Per-lane fragment layout is V17's.
-// Grid: (N / 16, (B + 31) / 32, 1), Block: (128, 1, 1). N % 16 == 0, K % 64 == 0.
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_tc_batched_v25_sm120(
-    const uint8_t* __restrict__ W_fp8,   // [N, K] FP8 E4M3
-    const float* __restrict__ row_scale, // [N]
-    const __nv_bfloat16* __restrict__ X, // [B, K] BF16
-    __nv_bfloat16* __restrict__ Y,       // [B, N] BF16
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ row_scale,
+    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* __restrict__ Y,
     int N,
     int K,
     int B,
@@ -1052,14 +1026,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_tc_batched
     }
 }
 
-// 3. Batched BF16 x BF16 Tensor Core GEMM (ABI of dflash2_gemv_bf16_tc_b8_v18_sm120,
-//    1 <= B <= 1024): the 16 x 32 (4 x m16n8k16) tiling of kernel 2 with V18's BF16 fragments
-//    (conv_proj [512, 2048], hidden_proj [256, 2048]).
-// Grid: (N / 16, (B + 31) / 32, 1), Block: (128, 1, 1). N % 16 == 0, K % 64 == 0.
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_bf16_tc_batched_v25_sm120(
-    const __nv_bfloat16* __restrict__ W_bf16, // [N, K] BF16
-    const __nv_bfloat16* __restrict__ X,      // [B, K] BF16
-    __nv_bfloat16* __restrict__ Y,            // [B, N] BF16
+    const __nv_bfloat16* __restrict__ W_bf16,
+    const __nv_bfloat16* __restrict__ X,
+    __nv_bfloat16* __restrict__ Y,
     int N,
     int K,
     int B,
@@ -1149,19 +1119,14 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_bf16_tc_batche
     }
 }
 
-// 4. Multi-slot QK RMSNorm + FP64 range-reduced NeoX RoPE (math of
-//    dflash2_qk_norm_rope_kv_write_v15_sm120). Row b sits at position d_row_positions[b]:
-//    write_ctx == 0 rotates Q / K of C * block_size draft rows in place; write_ctx != 0 writes the
-//    rotated K and raw V of sum_c num_accepted[c] context rows into ring slot d_row_slots[b].
-// Grid: (write_ctx ? num_kv_heads : num_q_heads + num_kv_heads, total_rows, 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 8) void dflash2_qk_norm_rope_multi_slot_v25_sm120(
     __nv_bfloat16* __restrict__ qkv_or_kv,
     const __nv_bfloat16* __restrict__ q_norm_w,
     const __nv_bfloat16* __restrict__ k_norm_w,
     __nv_bfloat16* __restrict__ k_rings,
     __nv_bfloat16* __restrict__ v_rings,
-    const int32_t* __restrict__ d_row_slots,     // [total_rows] physical ring slot (write_ctx)
-    const int32_t* __restrict__ d_row_positions, // [total_rows] absolute token position
+    const int32_t* __restrict__ d_row_slots,
+    const int32_t* __restrict__ d_row_positions,
     int total_rows,
     int num_q_heads,
     int num_kv_heads,
@@ -1220,23 +1185,19 @@ extern "C" __global__ __launch_bounds__(128, 8) void dflash2_qk_norm_rope_multi_
     pdl_launch_dependents();
 }
 
-// 6. Multi-slot `CandidateSelector` walk: block c runs the exact
-//    dflash2_candidate_selector_walk_v15_sm120 walk on slot c's slices (candidates, unary probs,
-//    projected hidden, anchor, sampling params, Philox key, outputs). Codebooks are shared.
-// Grid: (C, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_walk_multi_slot_v25_sm120(
-    const int32_t* __restrict__ cand_ids,           // [C, num_steps, cand_stride]
-    const float* __restrict__ unary_logits,         // [C, num_steps, cand_stride]
-    const __nv_bfloat16* __restrict__ proj_hidden,  // [C, num_steps, state_rank]
+    const int32_t* __restrict__ cand_ids,
+    const float* __restrict__ unary_logits,
+    const __nv_bfloat16* __restrict__ proj_hidden,
     const __nv_bfloat16* __restrict__ pred_codebook,
     const __nv_bfloat16* __restrict__ succ_codebook,
-    const int32_t* __restrict__ d_anchor_token,     // [C]
-    const float* __restrict__ d_sample_f32,         // [C, 3]
-    const uint32_t* __restrict__ d_rng_u32,         // [C, 4]
-    int32_t* __restrict__ out_draft_ids,            // [C, num_steps]
-    int32_t* __restrict__ out_topk_ids,             // [C, num_steps, 32]
-    float* __restrict__ out_topk_probs,             // [C, num_steps, 32]
-    int32_t* __restrict__ out_topk_lens,            // [C, num_steps]
+    const int32_t* __restrict__ d_anchor_token,
+    const float* __restrict__ d_sample_f32,
+    const uint32_t* __restrict__ d_rng_u32,
+    int32_t* __restrict__ out_draft_ids,
+    int32_t* __restrict__ out_topk_ids,
+    float* __restrict__ out_topk_probs,
+    int32_t* __restrict__ out_topk_lens,
     int num_steps,
     int top_k,
     int cand_stride,
@@ -1309,61 +1270,70 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_candidate_selector_
         }
         __syncthreads();
 
-        if (tid == 0) {
+        if (warp == 0) {
             int chosen = 0;
+            float my_p = 0.0f;
+            const float my_s = (lane < top_k) ? s_scores[lane] : -3.402823466e38f;
             if (greedy) {
-                for (int c = 1; c < top_k; ++c) {
-                    if (s_scores[c] > s_scores[chosen]) chosen = c;
-                }
-                for (int c = 0; c < top_k; ++c) s_probs[c] = (c == chosen) ? 1.0f : 0.0f;
-            } else {
-                float mx = -3.402823466e38f;
-                for (int c = 0; c < top_k; ++c) mx = fmaxf(mx, s_scores[c] * inv_temp);
-                float sum = 0.0f;
-                for (int c = 0; c < top_k; ++c) {
-                    const float p = __expf(s_scores[c] * inv_temp - mx);
-                    s_probs[c] = p;
-                    sum += p;
-                }
-                for (int c = 0; c < top_k; ++c) s_probs[c] = s_probs[c] / sum;
-                const float u = philox_u01_sm120(rng[0], rng[1], rng[2], (uint32_t)step);
-                float cum = 0.0f;
-                chosen = top_k - 1;
-                for (int c = 0; c < top_k; ++c) {
-                    cum += s_probs[c];
-                    if (u < cum) {
-                        chosen = c;
-                        break;
+                float bv = my_s;
+                int bi = (lane < top_k) ? lane : 32;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
                     }
                 }
+                chosen = bi;
+                my_p = (lane == chosen) ? 1.0f : 0.0f;
+            } else {
+                const float st = (lane < top_k) ? (my_s * inv_temp) : -3.402823466e38f;
+                float mx = st;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+                }
+                const float ep = (lane < top_k) ? __expf(st - mx) : 0.0f;
+                float sum = ep;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum += __shfl_xor_sync(0xffffffffu, sum, off);
+                }
+                my_p = (lane < top_k) ? (ep / sum) : 0.0f;
+                float cum = my_p;
+                #pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const float prev = __shfl_up_sync(0xffffffffu, cum, off);
+                    if (lane >= off) cum += prev;
+                }
+                const float u = philox_u01_sm120(rng[0], rng[1], rng[2], (uint32_t)step);
+                const uint32_t hit = __ballot_sync(0xffffffffu, (lane < top_k) && (u < cum));
+                chosen = (hit != 0u) ? (__ffs(hit) - 1) : (top_k - 1);
             }
-            s_chosen = cand[chosen];
+            const int tok = __shfl_sync(0xffffffffu, cand[(lane == chosen) ? lane : 0], chosen);
+            if (lane < top_k) {
+                topk_ids[step * 32 + lane] = cand[lane];
+                topk_probs[step * 32 + lane] = my_p;
+            }
+            if (lane == 0) {
+                draft_ids[step] = tok;
+                topk_lens[step] = top_k;
+                s_chosen = tok;
+            }
         }
         __syncthreads();
-
-        const int tok = s_chosen;
-        if (tid < top_k) {
-            topk_ids[step * 32 + tid] = cand[tid];
-            topk_probs[step * 32 + tid] = s_probs[tid];
-        }
-        if (tid == 0) {
-            draft_ids[step] = tok;
-            topk_lens[step] = top_k;
-        }
-        prev_tok = tok;
+        prev_tok = s_chosen;
         __syncthreads();
     }
     pdl_launch_dependents();
 }
 
-// 7. Tail-row gather: rows 1 .. block_size - 1 of each slot of [C, block_size, 2048] BF16 ->
-//    contiguous [C * (block_size - 1), 2048] as BF16 (out_bf16) and / or FP16 (out_fp16), both
-//    nullable, in one launch (feeds hidden_proj and the batched shortlist lm_head).
-// Grid: (8, C * (block_size - 1), 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_gather_tail_rows_v25_sm120(
-    const __nv_bfloat16* __restrict__ src, // [C * block_size, 2048]
-    __nv_bfloat16* __restrict__ out_bf16,  // [C * (block_size - 1), 2048], nullable
-    __half* __restrict__ out_fp16,         // [C * (block_size - 1), 2048], nullable
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ out_bf16,
+    __half* __restrict__ out_fp16,
     int C,
     int block_size
 ) {
@@ -1382,27 +1352,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_gather_tail_rows_v2
     pdl_launch_dependents();
 }
 
-// ============================================================================
-// V29-6: batched DFlash2 shortlist lm_head Stage-1 Top-K with a device-resident shortlist length.
-// ============================================================================
-// gemv_nvfp4_shortlist_lmhead_topk_batched_v25_sm120 (same grid, weights, partial layout) with
-// shortlist_len = *d_short_len read after the PDL wait. Every kernel argument is then constant
-// across draft rounds, so the draft CUDA graph (Graph A) is captured once and replayed while the
-// host only rewrites the 4-byte length (and the id list) before each replay.
-// Static SMEM: 33,024 B.
-// Grid: (num_partials, (B + 7) / 8, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 2) void dflash2_shortlist_lmhead_dynlen_v29_sm120(
     const uint8_t* __restrict__ W_u8,
     const uint8_t* __restrict__ W_scale,
     float tensor_scale,
-    const __half* __restrict__ X_fp16,          // [B, K]
-    const int32_t* __restrict__ shortlist_ids,  // [*d_short_len] global vocab ids
-    const int32_t* __restrict__ d_short_len,    // [1] device-resident shortlist length
+    const __half* __restrict__ X_fp16,
+    const int32_t* __restrict__ shortlist_ids,
+    const int32_t* __restrict__ d_short_len,
     int K,
-    int B,                                      // 1..=512
-    int top_k,                                  // 1..=32
-    float* __restrict__ partial_vals,           // [B, gridDim.x, top_k]
-    int32_t* __restrict__ partial_ids           // [B, gridDim.x, top_k]
+    int B,
+    int top_k,
+    float* __restrict__ partial_vals,
+    int32_t* __restrict__ partial_ids
 ) {
     if (B < 1 || B > 1024 || top_k <= 0 || top_k > 32 || K <= 0 || K > 2048 || (K & 31) != 0 || blockDim.x != 256) return;
     const int b_base = blockIdx.y * 8;
@@ -1417,10 +1378,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_shortlist_lmhead_dy
     const float neg_inf = -__int_as_float(0x7f800000);
 
     __shared__ union {
-        __align__(16) uint4 s_x[8][256];   // 8 tokens x 2048 FP16 (swizzled)
+        __align__(16) uint4 s_x[8][256];
         struct {
-            float v[8][8][32];             // [token][warp] Top-K values
-            int32_t i[8][8][32];           // [token][warp] Top-K ids
+            float v[8][8][32];
+            int32_t i[8][8][32];
         } m;
     } smem;
     __shared__ float s_cur_min[8][8];
@@ -1497,7 +1458,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_shortlist_lmhead_dy
         }
     }
 
-    // All warps are done with smem.s_x before the unioned smem.m stash overwrites it.
     __syncthreads();
     #pragma unroll
     for (int b = 0; b < 8; ++b) {
@@ -1514,30 +1474,23 @@ extern "C" __global__ __launch_bounds__(256, 2) void dflash2_shortlist_lmhead_dy
     }
 }
 
-// ============================================================================
-// V33-5: 64-row-slab Blackwell W4A4 Tensor-Core dynamic-length DFlash2 shortlist lm_head.
-// Grid: (nvb, ceil(B / 64), 1), Block: (128, 1, 1).
-// Emits [B, nvb, 32] sorted partials consumed directly by `gpu_topk_softmax_filter_reduce`.
-// ============================================================================
 extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4a4_v33_sm120(
-    const uint8_t* __restrict__ act_packed,    // [B, 1024]
-    const uint8_t* __restrict__ act_scales,    // [B, 128]
-    const float* __restrict__ act_gs,          // [B]
-    const uint8_t* __restrict__ w_packed,      // [V, 1024]
-    const uint8_t* __restrict__ w_scales,      // [V, 128]
-    const float* __restrict__ w_ts,            // [1]
-    const int32_t* __restrict__ shortlist_ids, // [*d_short_len]
-    const int32_t* __restrict__ d_short_len,   // [1] device-resident shortlist length
-    float* __restrict__ out_vals,              // [B, nvb, 32]
-    int32_t* __restrict__ out_ids,             // [B, nvb, 32]
+    const uint8_t* __restrict__ act_packed,
+    const uint8_t* __restrict__ act_scales,
+    const float* __restrict__ act_gs,
+    const uint8_t* __restrict__ w_packed,
+    const uint8_t* __restrict__ w_scales,
+    const float* __restrict__ w_ts,
+    const int32_t* __restrict__ shortlist_ids,
+    const int32_t* __restrict__ d_short_len,
+    float* __restrict__ out_vals,
+    int32_t* __restrict__ out_ids,
     int B,
     int num_v_blocks
 ) {
     constexpr int M_TILES = V30_LM_BM / 16;
     constexpr int WARP_ROWS = 16 / 4;
     constexpr int K_STAGES = 2048 / 128;
-    // Wave 4.8A: Single-buffered register-pipelined loads + SMEM top-32 state (~44.5 KiB SMEM,
-    // REG <= 180 -> 2 CTAs/SM on Blackwell instead of 1 CTA/SM!).
     __shared__ __align__(16) uint8_t s_a[V30_LM_BM][V26_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_w[V27_LM_BN][V26_SMEM_ROW];
     __shared__ __align__(16) uint8_t s_sa[V30_LM_BM][8];
@@ -1670,7 +1623,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
             *reinterpret_cast<uint4*>(&s_w[ld_r0 + pass * 32][ld_col]) = wv[pass];
         }
         *reinterpret_cast<uint2*>(&s_sw[tid][0]) = sw;
-        // Stage next V-tile's shortlist IDs 15 K-stages ahead (shares existing barrier!).
         if ((it & 15) == 0 && vti + 1 < n_tiles) {
             const int nxt_vt = v_beg + (vti + 1) * V27_LM_BN;
             s_vid_tile[vs ^ 1][tid] = (nxt_vt + tid < v_end) ? shortlist_ids[nxt_vt + tid] : -1;
@@ -1773,16 +1725,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void dflash2_shortlist_lmhead_w4
     pdl_launch_dependents();
 }
 
-// V34-16: Native Blackwell FP8 `m16n8k32` multi-slot DFlash2 GEMM (exact 8-arg ABI of V25).
-// Wave 4.6A: Vectorized K=64 tiles with 16B-aligned, 0-bank-conflict `s_x[32][80]` / `s_w[32][80]`,
-// `uint4` 16B global loads for both `X_bf16` and `W_fp8`, hardware `__nv_cvt_float2_to_fp8x2`,
-// `uint4` SMEM stores, and 2x fewer `__syncthreads()` barriers + 2x fewer rescale FMAs!
-// Grid: (ceil(N / 32), ceil(B / 32), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_m16n8k32_v34_sm120(
-    const uint8_t* __restrict__ W_fp8,       // [N, K] fp8 e4m3
-    const float* __restrict__ W_scale,       // [N] f32 per-row scale
-    const __nv_bfloat16* __restrict__ X_bf16,// [B, K] bf16
-    __nv_bfloat16* __restrict__ Y_bf16,      // [B, N] bf16
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ W_scale,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    __nv_bfloat16* __restrict__ Y_bf16,
     int N,
     int K,
     int B,
@@ -1816,11 +1763,10 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_m16n8k32_v
     }
 
     const int q_row = tid >> 2;
-    const int q_seg = (tid & 3) << 4; // 0, 16, 32, 48
+    const int q_seg = (tid & 3) << 4;
     const bool k_aligned16 = ((K & 15) == 0);
 
     for (int k0 = 0; k0 < K; k0 += 64) {
-        // Quantize X[m0..m0+32, k0..k0+64] BF16 -> FP8 E4M3 + per-row dynamic scale (16 elems/thread).
         {
             const int gr = m0 + q_row;
             float xv[16];
@@ -1862,12 +1808,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_m16n8k32_v
             }
             *reinterpret_cast<uint4*>(&s_x[q_row][q_seg]) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
         }
-        // Load W_fp8[n0..n0+32, k0..k0+64] directly (16 bytes per thread via uint4).
         {
             const int gn = n0 + q_row;
             if (gn < N && k_aligned16 && k0 + q_seg + 16 <= K) {
-                *reinterpret_cast<uint4*>(&s_w[q_row][q_seg]) =
-                    *reinterpret_cast<const uint4*>(W_fp8 + (size_t)gn * K + k0 + q_seg);
+                const uint4* wp = reinterpret_cast<const uint4*>(W_fp8 + (size_t)gn * K + k0 + q_seg);
+#ifdef QWEN4_WIDE_L2_SM120A
+                *reinterpret_cast<uint4*>(&s_w[q_row][q_seg]) = ld_l2_256b_u4_sm120(wp);
+#else
+                *reinterpret_cast<uint4*>(&s_w[q_row][q_seg]) = ld_cs_u4_sm120(wp);
+#endif
             } else {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
@@ -1946,17 +1895,11 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gemm_fp8_m16n8k32_v
     pdl_launch_dependents();
 }
 
-// V34-18: Fused DFlash2 MLP gate_up FP8 `m16n8k32` + SwiGLU in ONE launch.
-// Wave 4.6A: Vectorized K=64 tiles with 16B-aligned, 0-bank-conflict `s_x[32][80]` / `s_wg[32][80]`
-// / `s_wu[32][80]`, `uint4` 16B global loads, hardware `__nv_cvt_float2_to_fp8x2`, and 2x fewer
-// `__syncthreads()` barriers + 2x fewer rescale FMAs!
-// W_gate_up_fp8 is `[2 * N_mid, K]` (rows 0..N_mid = gate, rows N_mid..2*N_mid = up).
-// Grid: (ceil(N_mid / 32), ceil(B / 32), 1), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gate_up_swiglu_fp8_v34_sm120(
-    const uint8_t* __restrict__ W_gu_fp8,    // [2 * N_mid, K] fp8 e4m3
-    const float* __restrict__ W_gu_scale,    // [2 * N_mid] f32
-    const __nv_bfloat16* __restrict__ X_bf16,// [B, K] bf16
-    __nv_bfloat16* __restrict__ Mid_bf16,    // [B, N_mid] bf16 (SwiGLU output)
+    const uint8_t* __restrict__ W_gu_fp8,
+    const float* __restrict__ W_gu_scale,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    __nv_bfloat16* __restrict__ Mid_bf16,
     int N_mid,
     int K,
     int B
@@ -1994,7 +1937,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gate_up_swiglu_fp8_
     }
 
     const int q_row = tid >> 2;
-    const int q_seg = (tid & 3) << 4; // 0, 16, 32, 48
+    const int q_seg = (tid & 3) << 4;
     const bool k_aligned16 = ((K & 15) == 0);
 
     for (int k0 = 0; k0 < K; k0 += 64) {
@@ -2042,10 +1985,15 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gate_up_swiglu_fp8_
         {
             const int gn = n0 + q_row;
             if (gn < N_mid && k_aligned16 && k0 + q_seg + 16 <= K) {
-                *reinterpret_cast<uint4*>(&s_wg[q_row][q_seg]) =
-                    *reinterpret_cast<const uint4*>(W_gu_fp8 + (size_t)gn * K + k0 + q_seg);
-                *reinterpret_cast<uint4*>(&s_wu[q_row][q_seg]) =
-                    *reinterpret_cast<const uint4*>(W_gu_fp8 + (size_t)(N_mid + gn) * K + k0 + q_seg);
+                const uint4* wgp = reinterpret_cast<const uint4*>(W_gu_fp8 + (size_t)gn * K + k0 + q_seg);
+                const uint4* wup = reinterpret_cast<const uint4*>(W_gu_fp8 + (size_t)(N_mid + gn) * K + k0 + q_seg);
+#ifdef QWEN4_WIDE_L2_SM120A
+                *reinterpret_cast<uint4*>(&s_wg[q_row][q_seg]) = ld_l2_256b_u4_sm120(wgp);
+                *reinterpret_cast<uint4*>(&s_wu[q_row][q_seg]) = ld_l2_256b_u4_sm120(wup);
+#else
+                *reinterpret_cast<uint4*>(&s_wg[q_row][q_seg]) = ld_cs_u4_sm120(wgp);
+                *reinterpret_cast<uint4*>(&s_wu[q_row][q_seg]) = ld_cs_u4_sm120(wup);
+#endif
             } else {
                 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
@@ -2132,22 +2080,17 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_gate_up_swiglu_fp8_
     pdl_launch_dependents();
 }
 
-// V34-19: DFlash2 multi-slot sliding-window attention with 1x Q@K^T + odd block_size support
-// (exact 14-arg ABI of V31 partial-ring attention). Only warp 0 computes Q@K^T once per tile
-// and broadcasts `s_p` to all 4 warps for P@V, cutting Q@K^T Tensor Core + SMEM reads by 4x!
-// Also safely supports odd `block_size` (masks `qb1 < block_size` instead of returning silently).
-// Grid: (2, num_splits, C * ceil(block_size / 2)), Block: (128, 1, 1).
 extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_1x_qkt_v34_sm120(
-    const __nv_bfloat16* __restrict__ qkv_blk, // [C * block_size, 2560]
-    const __nv_bfloat16* __restrict__ k_rings, // [slots][2048, 2, 128]
-    const __nv_bfloat16* __restrict__ v_rings, // [slots][2048, 2, 128]
-    const int32_t* __restrict__ d_prefix_lens, // [C]
-    const int32_t* __restrict__ d_ctx_from,    // [C]
-    const int32_t* __restrict__ d_slot_ids,    // [C]
-    __nv_bfloat16* __restrict__ out,           // [C * block_size, 16, 128]
-    float* __restrict__ partial_out,           // [C * block_size, 16, num_splits, 128]
-    float* __restrict__ partial_m,             // [C * block_size, 16, num_splits]
-    float* __restrict__ partial_l,             // [C * block_size, 16, num_splits]
+    const __nv_bfloat16* __restrict__ qkv_blk,
+    const __nv_bfloat16* __restrict__ k_rings,
+    const __nv_bfloat16* __restrict__ v_rings,
+    const int32_t* __restrict__ d_prefix_lens,
+    const int32_t* __restrict__ d_ctx_from,
+    const int32_t* __restrict__ d_slot_ids,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ partial_out,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
     int num_splits,
     int is_causal,
     int block_size,
@@ -2155,7 +2098,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_1x_qkt
 ) {
     __shared__ __align__(16) __nv_bfloat16 s_k[2][16 * V21_ATTN_STRIDE];
     __shared__ __align__(16) __nv_bfloat16 s_v[2][16 * V21_ATTN_STRIDE];
-    __shared__ __align__(16) uint32_t s_pa[32][4]; // broadcast 1x Q@K^T P-fragments to all 4 warps
+    __shared__ __align__(16) uint32_t s_pa[32][4];
     __shared__ float s_c0[8];
     __shared__ float s_c1[8];
     __shared__ float s_m0[8];
@@ -2200,7 +2143,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_1x_qkt
     const int start0 = max(ctx_from, max(0, prefix + qb0 - 2047));
     const int start1 = max(ctx_from, max(0, prefix + (has_qb1 ? qb1 : qb0) - 2047));
 
-    // Only warp 0 loads Q fragments and runs 1x Q@K^T (4x less Q@K^T work than V25/V31!).
     uint32_t qf[8][4];
     if (warp == 0) {
         const __nv_bfloat16* q0 = qkv_slot + (size_t)qb0 * 2560 + (kvh * 8 + g) * 128 + 2 * t;
@@ -2238,7 +2180,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_1x_qkt
             attn_kv_ld_v21_sm120(qkv_slot, k_ring, v_ring, (tile + 1) * 16 + ld_j, n_ctx, total, k_beg, kvh, ld_c, kr, vr);
         }
 
-        // Single-pass 1x Q@K^T + online softmax in warp 0, broadcast P fragments to all 4 warps.
         if (warp == 0) {
             float sc[2][4];
             #pragma unroll
@@ -2369,9 +2310,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void dflash2_attn_sliding_1x_qkt
     pdl_launch_dependents();
 }
 
-// V34-50: Direct vectorized BF16 -> FP16 conversion for single-stream DFlash2 lm_head input
-// (eliminates bf16 -> f32 -> fp16 double conversion and s.x_in round trip).
-// Grid: ((total + 2047) / 2048, 1, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256, 4) void dflash2_bf16_to_fp16_v34_sm120(
     const __nv_bfloat16* __restrict__ src,
     __half* __restrict__ dst,
@@ -2398,34 +2336,25 @@ extern "C" __global__ __launch_bounds__(256, 4) void dflash2_bf16_to_fp16_v34_sm
     pdl_launch_dependents();
 }
 
-// 14. Zero-Sync Single-Stream DFlash2 -> Verify Control & Engram Triple Packer
-//     (`pack_dflash2_verify_ctrl_v36_sm120`):
-//     Eliminates the mid-round `sync_and_read_i32_ids` (`cuStreamSynchronize` + 78.5 us CPU-GPU
-//     gap!) on plain single-stream decode by reading `mtp_draft_ids_dev[0..k]` directly on GPU,
-//     populating `d_decode_ctrl[0..17]` (`[cur_tok, draft_0..k, rope_pos..rope_pos+k, seq_pos]`),
-//     populating `d_ngrams[0..(k+1)*3]` (`[tok_t, prev1, prev2]` matching
-//     `SsdEngramRuntime::normalized_ngram_triple` byte-for-byte with EOS boundary reset), and
-//     optionally advancing `d_rng_u32[2]` (`step_counter`) for stochastic `T > 0` verify!
-//     Grid: (1, 1, 1), Block: (32, 1, 1).
 extern "C" __global__ void pack_dflash2_verify_ctrl_v36_sm120(
-    const int32_t* __restrict__ draft_ids, // [k] from dflash2_candidate_selector_walk
-    int32_t* __restrict__ d_decode_ctrl,   // [17] [tok0..7, pos0..7, seq_pos]
-    int32_t* __restrict__ d_ngrams,        // [(k+1)*3] nullable when PLE disabled
-    uint32_t* __restrict__ d_rng_u32,      // [4] nullable when greedy / no RNG update
+    const int32_t* __restrict__ draft_ids,
+    int32_t* __restrict__ d_decode_ctrl,
+    int32_t* __restrict__ d_ngrams,
+    uint32_t* __restrict__ d_rng_u32,
     int32_t prev2,
     int32_t prev1,
     int32_t cur_tok,
     int32_t rope_pos,
     int32_t seq_pos,
-    int32_t k,                             // 1 <= k <= 7 (verify_b = k + 1)
-    int32_t eos_id,                        // PLE_DEFAULT_EOS_TOKEN_ID (248044)
+    int32_t k,
+    int32_t eos_id,
     uint32_t verify_rng_step,
     int32_t update_rng
 ) {
     pdl_wait_primary();
     if (threadIdx.x == 0) {
         const int b = k + 1;
-        int32_t win[10]; // [prev2, prev1, cur_tok, draft_0..k-1]
+        int32_t win[10];
         win[0] = prev2;
         win[1] = prev1;
         win[2] = cur_tok;

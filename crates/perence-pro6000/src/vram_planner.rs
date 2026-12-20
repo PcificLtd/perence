@@ -1,43 +1,19 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Pcific Marketplaces Ltd
-
-//! 96 GB NVIDIA RTX PRO 6000 Blackwell Server Edition VRAM Budget Planner (`4K`..=`1M` context).
-//!
-//! Enforces four discrete-Blackwell Server Edition invariants:
-//! 1. Unified paged KV pool only (`duplicate_single_stream_kv_bytes == 0`), keeping all `1M`
-//!    context pages in a single ElasticVMM-backed pool.
-//! 2. Exact KV precision (`FP8E4M3` default, `BF16` opt-in; never 4-bit).
-//! 3. Full QSA indexer coverage up to `1M` tokens with zero 64K clamp, plus `1.5..=3.0 GiB` QSA
-//!    score scratch so all `188 SMs` (`376 CTAs`) stay saturated at `256K`, `512K`, and `1M`.
-//! 4. Native 1080p vision scratch (`1920 * 1088 = 2,088,960` px -> `2,040` LLM visual tokens) and
-//!    `C = 1..=64` concurrent slots (`30 MiB/slot` SSM + `10 MiB/slot` DFlash2 ring).
-
 use qwen4_core::{
     DEFAULT_PAGE_SIZE, FULL_HEAD_DIM, KvCacheDType, NUM_FULL_ATTENTION_LAYERS, NUM_KV_HEADS,
     Qwen4Config,
 };
-use qwen4_kernels::backend::ElasticVmmChunkPlan;
+use qwen4_server::gpu_engine::{qsa_indexer_cache_bytes_bf16, qsa_indexer_cache_bytes_fp8};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Minimum context length supported by the PRO 6000 planner (`4K`).
 pub const MIN_CONTEXT_TOKENS: usize = 4_096;
-/// Maximum context length supported by the PRO 6000 planner (`1M`).
 pub const MAX_CONTEXT_TOKENS: usize = 1_048_576;
-/// Default context length on 96 GB RTX PRO 6000 (`256K`; presets support `256K`, `512K`, `1M`).
 pub const DEFAULT_CONTEXT_TOKENS: usize = 262_144;
-/// Elastic VMM physical chunk granularity (`2 MiB`).
 pub const ELASTIC_VMM_GRANULARITY_BYTES: usize = 2 * 1024 * 1024;
-/// Reserved VRAM headroom for activations, CUDA Graphs, and cuBLASLt workspace (`2.0 GiB`).
 pub const MIN_VRAM_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
-/// Per-slot DFlash2 2,048-token sliding-window BF16 ring buffer (`10 MiB/slot`).
 pub const DFLASH2_RING_BYTES_PER_SLOT: usize = 10 * 1024 * 1024;
-/// Native 1080p ViT scratch budget (`512 MiB`, covering 2,040 merged visual tokens without 4K bloat).
 pub const VISION_1080P_SCRATCH_BYTES: usize = 512 * 1024 * 1024;
-/// Maximum QSA score scratch allocation (`3.0 GiB`, covering 376 CTAs x 8 rows at 1M context).
 pub const QSA_SCORE_SCRATCH_MAX_BYTES: usize = 3 * 1024 * 1024 * 1024;
-/// QSA indexer head dimension (`128`) and pooling block size (`4` tokens/block).
-const QSA_HEAD_DIM: usize = 128;
 const QSA_BLOCK_TOKENS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,7 +111,7 @@ impl Default for Pro6000VramRequest {
             max_seq_len: DEFAULT_CONTEXT_TOKENS,
             max_concurrent_slots: 64,
             kv_dtype: KvCacheDType::FP8E4M3,
-            qsa_bf16_cache: true,
+            qsa_bf16_cache: false,
             enable_vision: true,
             enable_host_swap: false,
             pcie_gen: 5,
@@ -143,7 +119,6 @@ impl Default for Pro6000VramRequest {
     }
 }
 
-/// Exact KV bytes per 16-token page across all 10 Qwen4 full-attention layers (K + V + FP8 scales).
 pub fn kv_page_bytes(kv_dtype: KvCacheDType) -> usize {
     let payload = NUM_FULL_ATTENTION_LAYERS
         * 2
@@ -158,23 +133,19 @@ pub fn kv_page_bytes(kv_dtype: KvCacheDType) -> usize {
     payload + scales
 }
 
-/// Exact KV bytes per single token across all 10 full-attention layers.
 pub fn kv_bytes_per_token(kv_dtype: KvCacheDType) -> usize {
     kv_page_bytes(kv_dtype) / DEFAULT_PAGE_SIZE
 }
 
-/// Exact full-context QSA indexer cache bytes across all 10 full-attention layers (`raw_k` +
-/// 4-token `pooled_k`), with NO 64K clamp on 96 GB PRO 6000.
 pub fn qsa_indexer_cache_bytes(max_seq_len: usize, bf16_cache: bool) -> usize {
-    let aligned_tokens = max_seq_len.div_ceil(QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS;
-    let pooled_blocks = aligned_tokens / QSA_BLOCK_TOKENS;
-    let elem_bytes = if bf16_cache { 2 } else { 4 };
-    NUM_FULL_ATTENTION_LAYERS * (aligned_tokens + pooled_blocks) * QSA_HEAD_DIM * elem_bytes
+    if bf16_cache {
+        let aligned_tokens = max_seq_len.div_ceil(QSA_BLOCK_TOKENS) * QSA_BLOCK_TOKENS;
+        qsa_indexer_cache_bytes_bf16(aligned_tokens)
+    } else {
+        qsa_indexer_cache_bytes_fp8(max_seq_len, ELASTIC_VMM_GRANULARITY_BYTES)
+    }
 }
 
-/// QSA score scratch bytes for full `2 * sm_count` CTA occupancy (`376` CTAs on 188-SM PRO 6000)
-/// across 16-query Tensor Core scoring (`376 * 8 = 3,008` u32 rows = `~1.47 GiB` at 512K and
-/// `~2.94 GiB` at 1M, capped at `3.0 GiB`).
 pub fn qsa_score_scratch_bytes(sm_count: usize, max_seq_len: usize) -> usize {
     let blocks = max_seq_len.div_ceil(QSA_BLOCK_TOKENS);
     let score_grid = (2 * sm_count).clamp(1, 2 * crate::RTX_PRO_6000_SM_COUNT);
@@ -184,7 +155,6 @@ pub fn qsa_score_scratch_bytes(sm_count: usize, max_seq_len: usize) -> usize {
     ideal_rows.min(cap_rows).saturating_mul(row_bytes)
 }
 
-/// Computes the 96 GB RTX PRO 6000 Blackwell Server Edition VRAM allocation plan (`4K..=1M`).
 pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, VramPlanError> {
     if !(MIN_CONTEXT_TOKENS..=MAX_CONTEXT_TOKENS).contains(&req.max_seq_len) {
         return Err(VramPlanError::UnsupportedContext(req.max_seq_len));
@@ -203,7 +173,6 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
             headroom_bytes,
         })?;
 
-    // Full QSA indexer coverage up to `req.max_seq_len` (no 64K clamp on 96 GB!).
     let qsa_covered_tokens = req.max_seq_len;
     let qsa_indexer_bytes = qsa_indexer_cache_bytes(qsa_covered_tokens, req.qsa_bf16_cache);
     let qsa_score_scratch_bytes =
@@ -219,7 +188,8 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
         0
     };
 
-    let ssm_per_slot = Qwen4Config::qwen4_35b_a3b().ssm_state_bytes_per_slot();
+    let cfg = Qwen4Config::qwen4_35b_a3b();
+    let ssm_per_slot = cfg.ssm_state_bytes_per_slot() + cfg.conv_state_bytes_per_slot();
     let page_bytes = kv_page_bytes(req.kv_dtype);
     let min_pages_for_one_context = req.max_seq_len.div_ceil(DEFAULT_PAGE_SIZE);
     let mut max_concurrent_slots = req.max_concurrent_slots;
@@ -310,36 +280,4 @@ pub fn plan_pro6000_vram(req: Pro6000VramRequest) -> Result<Pro6000VramPlan, Vra
         elastic_vmm_initial_mapped_bytes,
         host_swap,
     })
-}
-
-/// Builds the fixed-VA [`ElasticVmmChunkPlan`] with a permanently pinned dummy tail chunk so
-/// CUDA Graph capture pointers stay invariant during elastic 2 MiB physical grow/shrink.
-pub fn build_elastic_vmm_plan(plan: &Pro6000VramPlan) -> ElasticVmmChunkPlan {
-    ElasticVmmChunkPlan::new_with_pinned_tail(
-        plan.kv_pool_bytes,
-        plan.elastic_vmm_granularity_bytes,
-        plan.elastic_vmm_initial_mapped_bytes,
-    )
-}
-
-/// Returns `true` when restoring KV + SSM from pinned host DDR5 over PCIe Gen5 x16 is strictly
-/// faster (by >= 25% margin) than recomputing the prefix on the RTX PRO 6000.
-pub fn should_swap_kv_instead_of_recompute(
-    policy: &HostSwapPolicy,
-    prefix_tokens: usize,
-    kv_dtype: KvCacheDType,
-    prefill_tok_per_sec: f64,
-) -> bool {
-    if !policy.enabled
-        || prefix_tokens < policy.min_prefix_tokens_for_swap
-        || policy.pcie_h2d_gbps <= 0.0
-        || prefill_tok_per_sec <= 0.0
-    {
-        return false;
-    }
-    let ssm_bytes = Qwen4Config::qwen4_35b_a3b().ssm_state_bytes_per_slot();
-    let transfer_bytes = prefix_tokens * kv_bytes_per_token(kv_dtype) + ssm_bytes;
-    let swap_time_s = (transfer_bytes as f64 / (policy.pcie_h2d_gbps * 1e9)) + 0.002;
-    let recompute_time_s = prefix_tokens as f64 / prefill_tok_per_sec;
-    swap_time_s * 1.25 < recompute_time_s
 }

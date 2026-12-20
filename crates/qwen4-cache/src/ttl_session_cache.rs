@@ -1,20 +1,3 @@
-//! Client-controlled TTL session cache with Zero Data Retention (ZDR).
-//!
-//! Mirrors Anthropic `cache_control` and OpenAI `prompt_cache_key` / `prompt_cache_retention`:
-//! the client picks how long its prompt state may live, or asks that nothing outlive the request.
-//!
-//! * [`ConversationCheckpointStore`] (L2): sparse KV + SSM checkpoints at turn and 1024-token
-//!   boundaries, held in host RAM and spilled least-recently-used to local SSD.
-//! * [`VisionCacheStore`] (L3): pre-decode vision embeddings keyed by the raw image SHA-256, so a
-//!   hit skips image decode, resize, and the ViT.
-//!
-//! Time is passed in as [`SystemTime`] rather than read from a clock, because SSD files must carry
-//! a wall-clock expiry that survives a process restart, and because tests need to move time.
-//!
-//! SSD files hold plaintext prompt state, so they are created owner-only (`0600`, in a `0700`
-//! directory when the store creates it), removed when the store is dropped, and a file whose
-//! unlink fails stays recorded until a later eviction or expiry sweep removes it.
-
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -27,40 +10,33 @@ use zeroize::Zeroize;
 
 use crate::run_fence::{RunDeletionFence, RunGeneration};
 
-/// TTL applied when the client opts into caching without naming a duration (Anthropic's 5 min).
 pub const DEFAULT_EPHEMERAL_TTL: Duration = Duration::from_secs(300);
-/// Upper bound on any client-requested TTL.
 pub const DEFAULT_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
-/// Default hard cap on spilled SSD checkpoint files (16 GiB) so disk usage stays bounded.
 pub const DEFAULT_SSD_BUDGET_BYTES: usize = 16 * 1024 * 1024 * 1024;
-/// Spacing of automatic checkpoints inside long prefills.
 pub const CHECKPOINT_CHUNK_TOKENS: usize = 1024;
-/// Reserved run id under which a tenant keeps its static standard/category prefix checkpoints.
 pub const TENANT_STATIC_PREFIX_RUN_ID: &str = "__tenant_prefix__";
 
 const CHECKPOINT_FILE_EXT: &str = ".q4ckpt";
 const CHECKPOINT_TMP_EXT: &str = ".q4ckpt.tmp";
+const CHECKPOINT_INDEX_FILE: &str = "q4ckpt_index.q4idx";
+const CHECKPOINT_INDEX_TMP_EXT: &str = ".q4idx.tmp";
+const CHECKPOINT_INDEX_MAGIC: [u8; 8] = *b"Q4IDX001";
+const CHECKPOINT_INDEX_HEADER_BYTES: usize = 8 + 8 + 8 + 4;
 const CHECKPOINT_FILE_MAGIC: [u8; 8] = *b"Q4CKPT02";
-/// `magic(8) | expires_unix_ms(8) | payload_len(8) | crc32c(4) | aad_tag_sha256(32)`.
 const CHECKPOINT_FILE_HEADER_BYTES: usize = 8 + 8 + 8 + 4 + 32;
 
 static CHECKPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Hardware-accelerated CRC32C (Castagnoli polynomial `0x82F63B78`) with a bit-exact software
-/// fallback. Used for multi-megabyte ephemeral checkpoint integrity checks (~10-20 GB/s on
-/// ARMv8 CRC / x86_64 SSE4.2 vs ~300 MB/s for scalar SHA-256).
 pub fn crc32c(data: &[u8]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("crc") {
-            // SAFETY: feature detection confirmed ARMv8 CRC instructions are available.
             return unsafe { crc32c_aarch64(data) };
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("sse4.2") {
-            // SAFETY: feature detection confirmed SSE4.2 CRC32 instructions are available.
             return unsafe { crc32c_x86_64(data) };
         }
     }
@@ -151,10 +127,6 @@ pub enum SessionCacheError {
     CorruptedCheckpoint { path: PathBuf, reason: String },
 }
 
-// ---------------------------------------------------------------------------------------------
-// SHA-256 (FIPS 180-4), zero external dependencies.
-// ---------------------------------------------------------------------------------------------
-
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -166,7 +138,6 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Streaming SHA-256 hasher. `Clone` lets one pass over a prompt yield keys at many depths.
 #[derive(Debug, Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -219,7 +190,6 @@ impl Sha256 {
         let mut padding = [0u8; 72];
         padding[0] = 0x80;
         padding[pad_len..pad_len + 8].copy_from_slice(&bit_len.to_be_bytes());
-        // `update` would count the padding into total_len, which no longer matters.
         self.update(&padding[..pad_len + 8]);
         let mut out = [0u8; 32];
         for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
@@ -274,7 +244,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
-/// 256-bit content key: wide enough that accidental collisions are not a practical concern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key256(pub [u8; 32]);
 
@@ -284,20 +253,13 @@ impl Key256 {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Retention policy.
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheRetentionPolicy {
-    /// Nothing derived from the request is kept in RAM or on SSD after it finishes.
     ZeroDataRetention,
-    /// Kept for at most this long (clamped to the store's maximum).
     EphemeralTtl(Duration),
 }
 
 impl CacheRetentionPolicy {
-    /// ZDR always wins over a requested TTL; no TTL means [`DEFAULT_EPHEMERAL_TTL`].
     pub fn from_client(zero_data_retention: bool, requested_ttl: Option<Duration>) -> Self {
         if zero_data_retention {
             Self::ZeroDataRetention
@@ -306,7 +268,6 @@ impl CacheRetentionPolicy {
         }
     }
 
-    /// Effective lifetime, or `None` when nothing may be retained (ZDR or a zero TTL).
     pub fn clamped_ttl(self, max_ttl: Duration) -> Option<Duration> {
         match self {
             Self::ZeroDataRetention => None,
@@ -324,31 +285,17 @@ pub enum Tier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
-    /// The policy retains nothing (ZDR or zero TTL); zero bytes were written anywhere.
     SkippedZeroDataRetention,
     Stored(Tier),
-    /// Larger than the RAM budget with no SSD tier configured.
     Dropped,
-    /// The run was deleted after the saving request was admitted; nothing was written.
     SkippedDeletedRun,
 }
 
-// ---------------------------------------------------------------------------------------------
-// Prefix keys.
-// ---------------------------------------------------------------------------------------------
-
-/// Everything that determines the model state after a prompt prefix.
-///
-/// The key at depth `L` covers tokens `[0, L)`, the image hashes whose start position is below
-/// `L`, and those tokens' M-RoPE positions. An empty `mrope_positions` means text-only positions
-/// `(i, i, i)`; prompts with images must pass explicit positions.
 #[derive(Debug, Clone, Copy)]
 pub struct PrefixKeyInput<'a> {
-    /// Per-tenant secret, so equal prompts from different tenants never share a key.
     pub tenant_salt: &'a [u8],
     pub weights_fingerprint: u64,
     pub token_ids: &'a [i32],
-    /// `(token position, raw image SHA-256)`, strictly increasing positions.
     pub image_hashes: &'a [(usize, [u8; 32])],
     pub mrope_positions: &'a [[i32; 3]],
 }
@@ -374,13 +321,11 @@ impl PrefixKeyInput<'_> {
         Ok(())
     }
 
-    /// Key of the whole prefix.
     pub fn key(&self) -> Result<Key256, SessionCacheError> {
         let keys = self.keys_at(&[self.token_ids.len()])?;
         keys[0].ok_or_else(|| SessionCacheError::InvalidInput("unreachable depth".into()))
     }
 
-    /// Keys at each requested depth in one pass; `None` for depths beyond the prompt.
     pub fn keys_at(&self, depths: &[usize]) -> Result<Vec<Option<Key256>>, SessionCacheError> {
         self.validate()?;
         let mut order: Vec<usize> = (0..depths.len()).collect();
@@ -428,8 +373,6 @@ impl PrefixKeyInput<'_> {
     }
 }
 
-/// Checkpoint depths for a prompt: every turn boundary plus every 1024-token chunk boundary,
-/// deduplicated, ascending, within `1..=seq_len`.
 pub fn plan_checkpoint_depths(turn_boundaries: &[usize], seq_len: usize) -> Vec<usize> {
     let mut depths: Vec<usize> = turn_boundaries
         .iter()
@@ -452,27 +395,19 @@ fn unix_millis(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-// ---------------------------------------------------------------------------------------------
-// L2 conversation checkpoints.
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct CheckpointStoreConfig {
     pub ram_budget_bytes: usize,
-    /// Local SSD spill directory; `None` drops LRU overflow instead of spilling it.
     pub ssd_dir: Option<PathBuf>,
     pub max_ttl: Duration,
 }
 
-/// One checkpoint to store: the KV + SSM bytes after the first `depth` tokens of `prefix`.
 pub struct CheckpointPut<'a> {
     pub tenant_id: &'a str,
     pub run_id: &'a str,
     pub prefix: &'a PrefixKeyInput<'a>,
     pub depth: usize,
     pub payload: &'a [u8],
-    /// The deletion fence and the ticket the saving request was admitted with: a put whose run
-    /// was deleted after that admission stores nothing.
     pub deletion_fence: Option<(&'a RunDeletionFence, RunGeneration)>,
 }
 
@@ -536,8 +471,6 @@ struct CheckpointEntry {
     residence: Residence,
 }
 
-/// An SSD file whose entry was removed but whose unlink failed. It stays out of every lookup
-/// and keeps its bytes accounted until a retry removes the file.
 #[derive(Debug)]
 struct PendingUnlink {
     tenant_id: String,
@@ -549,6 +482,7 @@ struct PendingUnlink {
 #[derive(Debug)]
 pub struct ConversationCheckpointStore {
     config: CheckpointStoreConfig,
+    persist_across_restart: bool,
     ssd_budget_bytes: usize,
     entries: HashMap<Key256, CheckpointEntry>,
     pending_unlinks: HashMap<Key256, PendingUnlink>,
@@ -558,39 +492,54 @@ pub struct ConversationCheckpointStore {
 }
 
 impl ConversationCheckpointStore {
-    /// Opens the store. The index lives only in memory, so any checkpoint files left by an
-    /// earlier process (one that crashed before its drop cleanup) are unreachable and are
-    /// deleted rather than left past their TTL.
     pub fn new(config: CheckpointStoreConfig) -> Result<Self, SessionCacheError> {
+        Self::open_with_persistence(config, false)
+    }
+
+    pub fn open_with_persistence(
+        config: CheckpointStoreConfig,
+        persist_across_restart: bool,
+    ) -> Result<Self, SessionCacheError> {
         if let Some(dir) = &config.ssd_dir {
             create_private_dir(dir)?;
             for entry in fs::read_dir(dir)? {
                 let entry = entry?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.ends_with(CHECKPOINT_FILE_EXT) || name.ends_with(CHECKPOINT_TMP_EXT) {
+                let remove_ckpt = !persist_across_restart && name.ends_with(CHECKPOINT_FILE_EXT);
+                let remove_idx = !persist_across_restart && name == CHECKPOINT_INDEX_FILE;
+                if remove_ckpt
+                    || remove_idx
+                    || name.ends_with(CHECKPOINT_TMP_EXT)
+                    || name.ends_with(CHECKPOINT_INDEX_TMP_EXT)
+                {
                     fs::remove_file(entry.path())?;
                 }
             }
         }
-        Ok(Self {
+        let mut store = Self {
             config,
+            persist_across_restart,
             ssd_budget_bytes: DEFAULT_SSD_BUDGET_BYTES,
             entries: HashMap::new(),
             pending_unlinks: HashMap::new(),
             ram_bytes: 0,
             ssd_bytes: 0,
             tick: 0,
-        })
+        };
+        if persist_across_restart
+            && let Some(dir) = store.config.ssd_dir.clone()
+        {
+            store.load_index(&dir, SystemTime::now())?;
+        }
+        Ok(store)
     }
 
-    /// Sets the maximum total bytes retained in spilled `.q4ckpt` files on SSD.
     pub fn with_ssd_budget_bytes(mut self, ssd_budget_bytes: usize) -> Self {
         self.ssd_budget_bytes = ssd_budget_bytes;
         self
     }
 
-    /// Updates the maximum total bytes retained in spilled `.q4ckpt` files on SSD.
     pub fn set_ssd_budget_bytes(&mut self, ssd_budget_bytes: usize) {
         self.ssd_budget_bytes = ssd_budget_bytes;
     }
@@ -687,22 +636,23 @@ impl ConversationCheckpointStore {
                 residence,
             },
         );
+        let ssd_before = self.ssd_bytes;
         self.spill_ram_overflow()?;
         self.evict_ssd_overflow()?;
+        if self.persist_across_restart && (self.ssd_bytes != ssd_before || matches!(tier, Tier::Ssd))
+        {
+            self.save_index()?;
+        }
         Ok(PutOutcome::Stored(tier))
     }
 }
 
-/// Checkpoint payload and SHA-256 prefix key prepared completely outside the store mutex so
-/// [`ConversationCheckpointStore::put_preencoded_checkpoint_no_io`] performs only O(1) map
-/// metadata insertion under lock.
 #[derive(Debug, Clone)]
 pub struct PreencodedCheckpoint {
     pub prefix_key: Key256,
     pub payload: Arc<[u8]>,
 }
 
-/// Parameters for inserting a [`PreencodedCheckpoint`] without rehashing or copying under lock.
 #[derive(Debug)]
 pub struct PreencodedCheckpointPut<'a> {
     pub tenant_id: &'a str,
@@ -713,8 +663,6 @@ pub struct PreencodedCheckpointPut<'a> {
 }
 
 impl ConversationCheckpointStore {
-    /// Computes the SHA-256 prefix key and converts `payload` into a shared `Arc<[u8]>` outside
-    /// any store lock so large (30-300 MiB) checkpoint saves never stall concurrent readers.
     pub fn prepare_checkpoint_off_lock(
         prefix: &PrefixKeyInput<'_>,
         depth: usize,
@@ -738,8 +686,6 @@ impl ConversationCheckpointStore {
         })
     }
 
-    /// Inserts a pre-hashed, pre-allocated [`PreencodedCheckpoint`] into the in-memory index
-    /// without hashing, copying the payload, or performing file I/O under the store lock.
     pub fn put_preencoded_checkpoint_no_io(
         &mut self,
         policy: CacheRetentionPolicy,
@@ -789,7 +735,6 @@ impl ConversationCheckpointStore {
                     residence: Residence::Ram(payload_arc),
                 },
             );
-            // Select LRU overflow entries to spill asynchronously outside the lock.
             let mut ram_over = self.ram_bytes.saturating_sub(self.config.ram_budget_bytes);
             if ram_over > 0 {
                 if let Some(dir) = self.config.ssd_dir.clone() {
@@ -865,9 +810,6 @@ impl ConversationCheckpointStore {
         Ok((PutOutcome::Stored(tier), spills))
     }
 
-    /// Lock-free I/O variant of [`Self::put_checkpoint`]: inserts into the in-memory index
-    /// without performing any file I/O or CRC32C under the store lock. Returns any RAM overflow
-    /// entries to spill outside the lock via [`Self::execute_ssd_spill`] + [`Self::commit_ssd_spill`].
     pub fn put_checkpoint_no_io(
         &mut self,
         policy: CacheRetentionPolicy,
@@ -896,7 +838,6 @@ impl ConversationCheckpointStore {
         )
     }
 
-    /// Executes an SSD spill completely outside the store lock (CRC32C + atomic file write).
     pub fn execute_ssd_spill(spill: &PendingSsdSpill) -> Result<CompletedSsdSpill, SessionCacheError> {
         let path = write_checkpoint_file(
             &spill.dir,
@@ -914,12 +855,11 @@ impl ConversationCheckpointStore {
         })
     }
 
-    /// Commits a finished unlocked SSD spill back into the index. Matches exact `version` so a
-    /// concurrent replacement or locked spill can never be clobbered or unlinked.
     pub fn commit_ssd_spill(
         &mut self,
         completed: CompletedSsdSpill,
     ) -> Result<bool, SessionCacheError> {
+        let ssd_before = self.ssd_bytes;
         let committed = if let Some(entry) = self.entries.get_mut(&completed.id) {
             match &entry.residence {
                 Residence::Ram(bytes)
@@ -943,11 +883,12 @@ impl ConversationCheckpointStore {
             false
         };
         self.evict_ssd_overflow()?;
+        if self.persist_across_restart && (committed || self.ssd_bytes != ssd_before) {
+            self.save_index()?;
+        }
         Ok(committed)
     }
 
-    /// Rolls back a failed unlocked SSD spill (e.g. disk full) by evicting the overflow RAM entry
-    /// if its version still matches and `ram_bytes > ram_budget_bytes`, preventing unbounded RAM growth.
     pub fn abort_ssd_spill(&mut self, spill: &PendingSsdSpill) -> Result<(), SessionCacheError> {
         if self.ram_bytes > self.config.ram_budget_bytes
             && self
@@ -960,9 +901,6 @@ impl ConversationCheckpointStore {
         Ok(())
     }
 
-    /// Lock-free I/O variant of [`Self::lookup_best_for_request`]: returns RAM hits immediately
-    /// and SSD hits as a [`PendingSsdRead`] so the caller can read and verify the file via
-    /// [`Self::execute_ssd_read`] outside the store mutex.
     pub fn lookup_best_no_io(
         &mut self,
         tenant_id: &str,
@@ -997,7 +935,6 @@ impl ConversationCheckpointStore {
         }
     }
 
-    /// Reads and CRC32C+AAD verifies a pending SSD checkpoint completely outside the store lock.
     pub fn execute_ssd_read(pending: &PendingSsdRead) -> Result<CheckpointHit, SessionCacheError> {
         let payload = read_checkpoint_file(
             &pending.path,
@@ -1014,9 +951,6 @@ impl ConversationCheckpointStore {
         })
     }
 
-    /// Returns the deepest live checkpoint of `(tenant_id, run_id)` whose prefix key matches the
-    /// request at that depth. An edited token anywhere before a checkpoint changes its key, so an
-    /// edit falls back to the deepest checkpoint before the edit.
     pub fn lookup_deepest(
         &mut self,
         tenant_id: &str,
@@ -1030,9 +964,6 @@ impl ConversationCheckpointStore {
         }
     }
 
-    /// The live entry with the deepest matching prefix key among `runs` of `tenant_id`,
-    /// decided from the in-memory index alone: no checkpoint file is opened. On equal depth the
-    /// earlier run in `runs` wins.
     fn deepest_match(
         &self,
         tenant_id: &str,
@@ -1066,7 +997,6 @@ impl ConversationCheckpointStore {
             .map(|((_, _, id), _)| id))
     }
 
-    /// Materializes the chosen entry's payload: a refcount bump for RAM, one file read for SSD.
     fn read_hit(
         &mut self,
         id: &Key256,
@@ -1099,9 +1029,6 @@ impl ConversationCheckpointStore {
         })
     }
 
-    /// Removes every expired checkpoint from RAM and deletes its SSD file, and retries every
-    /// earlier failed unlink. Returns how many checkpoints are gone. Every entry is attempted
-    /// even when one unlink fails; the first failure is returned after the sweep.
     pub fn evict_expired(&mut self, now: SystemTime) -> Result<usize, SessionCacheError> {
         let mut ids: Vec<Key256> = self
             .entries
@@ -1113,10 +1040,6 @@ impl ConversationCheckpointStore {
         self.remove_all(&ids)
     }
 
-    /// Removes every checkpoint of `(tenant_id, run_id)` from RAM and deletes its SSD file.
-    /// RAM payloads are zeroed before they are dropped unless a caller still holds a
-    /// [`CheckpointHit`] sharing them, because zeroing would corrupt that caller's restore.
-    /// Returns the number removed.
     pub fn evict_run(&mut self, tenant_id: &str, run_id: &str) -> Result<usize, SessionCacheError> {
         let mut ids: Vec<Key256> = self
             .entries
@@ -1143,8 +1066,6 @@ impl ConversationCheckpointStore {
         self.remove_all(&ids)
     }
 
-    /// Depth of the checkpoint [`Self::lookup_best_for_request`] would return, from the index
-    /// alone: it never opens a checkpoint file.
     pub fn deepest_depth_for_request(
         &self,
         tenant_id: &str,
@@ -1157,11 +1078,6 @@ impl ConversationCheckpointStore {
             .map(|id| self.entries[&id].depth))
     }
 
-    /// Returns the deeper of the run's own checkpoint and the tenant's static prefix checkpoint
-    /// (stored under [`TENANT_STATIC_PREFIX_RUN_ID`]). Both are scoped to `tenant_id`, so one
-    /// tenant never reaches another's prefix. On a tie the run's own checkpoint wins. The winner
-    /// is chosen from the index before any file is opened, so only its payload is read and an
-    /// unreadable losing candidate never hides it.
     pub fn lookup_best_for_request(
         &mut self,
         tenant_id: &str,
@@ -1180,14 +1096,18 @@ impl ConversationCheckpointStore {
         self.tick
     }
 
-    /// Removes every id in `ids` (live entries and pending unlinks), attempting all of them;
-    /// returns how many are gone, or the first unlink failure.
     fn remove_all(&mut self, ids: &[Key256]) -> Result<usize, SessionCacheError> {
+        let ssd_before = self.ssd_bytes;
         let mut first_err = None;
         for id in ids {
             if let Err(err) = self.remove_entry(id) {
                 first_err.get_or_insert(err);
             }
+        }
+        if self.persist_across_restart && self.ssd_bytes != ssd_before
+            && let Err(err) = self.save_index()
+        {
+            first_err.get_or_insert(err);
         }
         match first_err {
             Some(err) => Err(err),
@@ -1195,9 +1115,279 @@ impl ConversationCheckpointStore {
         }
     }
 
-    /// Drops the entry from every lookup at once. Its SSD file is unlinked before its bytes are
-    /// released; if the unlink fails the file stays recorded as a pending unlink, retried by
-    /// the next removal of this id, eviction of its run, or expiry sweep.
+    pub fn flush_index(&self) -> Result<(), SessionCacheError> {
+        self.save_index()
+    }
+
+    fn flush_ram_to_ssd(&mut self, now: SystemTime) -> Result<usize, SessionCacheError> {
+        if !self.persist_across_restart {
+            return Ok(0);
+        }
+        let Some(dir) = self.config.ssd_dir.clone() else {
+            return Ok(0);
+        };
+        let expired: Vec<Key256> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| is_expired(e.expires_at, now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            let _ = self.remove_entry(&id);
+        }
+        let mut ram_candidates: Vec<(u64, Key256, usize)> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, e)| match &e.residence {
+                Residence::Ram(bytes) => Some((e.last_access, id, bytes.len())),
+                Residence::Ssd { .. } => None,
+            })
+            .collect();
+        ram_candidates.sort_unstable_by_key(|&(access, _, _)| std::cmp::Reverse(access));
+        let mut flushed = 0usize;
+        let mut first_err = None;
+        for (ram_access, id, len) in ram_candidates {
+            if len > self.ssd_budget_bytes {
+                continue;
+            }
+            while self.ssd_bytes.saturating_add(len) > self.ssd_budget_bytes {
+                let oldest_ssd = self
+                    .entries
+                    .iter()
+                    .filter_map(|(&eid, e)| match e.residence {
+                        Residence::Ssd { .. } => Some((e.last_access, eid)),
+                        Residence::Ram(_) => None,
+                    })
+                    .min_by_key(|&(access, _)| access);
+                match oldest_ssd {
+                    Some((ssd_access, ssd_id)) if ssd_access < ram_access => {
+                        if let Err(err) = self.remove_entry(&ssd_id) {
+                            first_err.get_or_insert(err);
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if self.ssd_bytes.saturating_add(len) > self.ssd_budget_bytes {
+                continue;
+            }
+            let Some((version, prefix_key, expires_at, payload)) =
+                self.entries.get(&id).and_then(|e| match &e.residence {
+                    Residence::Ram(bytes) => {
+                        Some((e.version, e.prefix_key, e.expires_at, Arc::clone(bytes)))
+                    }
+                    Residence::Ssd { .. } => None,
+                })
+            else {
+                continue;
+            };
+            match write_checkpoint_file(&dir, &id, version, &prefix_key, expires_at, &payload) {
+                Ok(path) => {
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.residence = Residence::Ssd { path, len };
+                        self.ram_bytes = self.ram_bytes.saturating_sub(len);
+                        self.ssd_bytes += len;
+                        flushed += 1;
+                    } else {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        if let Err(err) = self.save_index() {
+            first_err.get_or_insert(err);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(flushed),
+        }
+    }
+
+    fn save_index(&self) -> Result<(), SessionCacheError> {
+        if !self.persist_across_restart {
+            return Ok(());
+        }
+        let Some(dir) = &self.config.ssd_dir else {
+            return Ok(());
+        };
+        let index_path = dir.join(CHECKPOINT_INDEX_FILE);
+        let mut body = Vec::new();
+        let mut count = 0u64;
+        for (id, entry) in &self.entries {
+            let Residence::Ssd { path, len } = &entry.residence else {
+                continue;
+            };
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let tenant = entry.tenant_id.as_bytes();
+            let run = entry.run_id.as_bytes();
+            let fname = file_name.as_bytes();
+            let (Ok(tl), Ok(rl), Ok(fl)) = (
+                u32::try_from(tenant.len()),
+                u32::try_from(run.len()),
+                u32::try_from(fname.len()),
+            ) else {
+                continue;
+            };
+            body.extend_from_slice(&id.0);
+            body.extend_from_slice(&entry.prefix_key.0);
+            body.extend_from_slice(&(entry.depth as u64).to_le_bytes());
+            body.extend_from_slice(&unix_millis(entry.expires_at).to_le_bytes());
+            body.extend_from_slice(&entry.last_access.to_le_bytes());
+            body.extend_from_slice(&entry.version.to_le_bytes());
+            body.extend_from_slice(&(*len as u64).to_le_bytes());
+            body.extend_from_slice(&tl.to_le_bytes());
+            body.extend_from_slice(tenant);
+            body.extend_from_slice(&rl.to_le_bytes());
+            body.extend_from_slice(run);
+            body.extend_from_slice(&fl.to_le_bytes());
+            body.extend_from_slice(fname);
+            count += 1;
+        }
+        if count == 0 {
+            match fs::remove_file(&index_path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => return Ok(()),
+            }
+        }
+        let seq = CHECKPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("index.{}.{seq}{CHECKPOINT_INDEX_TMP_EXT}", std::process::id()));
+        let crc = crc32c(&body);
+        {
+            let mut f = create_private_file(&tmp)?;
+            f.write_all(&CHECKPOINT_INDEX_MAGIC)?;
+            f.write_all(&count.to_le_bytes())?;
+            f.write_all(&self.tick.to_le_bytes())?;
+            f.write_all(&crc.to_le_bytes())?;
+            f.write_all(&body)?;
+        }
+        fs::rename(&tmp, &index_path)?;
+        Ok(())
+    }
+
+    fn load_index(&mut self, dir: &Path, now: SystemTime) -> Result<(), SessionCacheError> {
+        let index_path = dir.join(CHECKPOINT_INDEX_FILE);
+        let mut raw = Vec::new();
+        match File::open(&index_path) {
+            Ok(mut f) => {
+                if f.read_to_end(&mut raw).is_err() {
+                    let _ = fs::remove_file(&index_path);
+                    return Ok(());
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+        if raw.len() < CHECKPOINT_INDEX_HEADER_BYTES
+            || raw[0..8] != CHECKPOINT_INDEX_MAGIC
+        {
+            let _ = fs::remove_file(&index_path);
+            return Ok(());
+        }
+        let count = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        let max_tick = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+        let stored_crc = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let body = &raw[CHECKPOINT_INDEX_HEADER_BYTES..];
+        if crc32c(body) != stored_crc {
+            let _ = fs::remove_file(&index_path);
+            return Ok(());
+        }
+        let mut cur = 0usize;
+        let mut dirty = false;
+        let read_exact = |cur: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = cur.checked_add(n)?;
+            let slice = body.get(*cur..end)?;
+            *cur = end;
+            Some(slice)
+        };
+        for _ in 0..count {
+            let (Some(id_b), Some(pk_b), Some(meta_b)) = (
+                read_exact(&mut cur, 32),
+                read_exact(&mut cur, 32),
+                read_exact(&mut cur, 40),
+            ) else {
+                dirty = true;
+                break;
+            };
+            let id = Key256(id_b.try_into().unwrap());
+            let prefix_key = Key256(pk_b.try_into().unwrap());
+            let depth = u64::from_le_bytes(meta_b[0..8].try_into().unwrap()) as usize;
+            let expires_ms = u64::from_le_bytes(meta_b[8..16].try_into().unwrap());
+            let last_access = u64::from_le_bytes(meta_b[16..24].try_into().unwrap());
+            let version = u64::from_le_bytes(meta_b[24..32].try_into().unwrap());
+            let len = u64::from_le_bytes(meta_b[32..40].try_into().unwrap()) as usize;
+            let read_str = |cur: &mut usize| -> Option<String> {
+                let n = u32::from_le_bytes(read_exact(cur, 4)?.try_into().unwrap()) as usize;
+                let s = std::str::from_utf8(read_exact(cur, n)?).ok()?;
+                Some(s.to_owned())
+            };
+            let (Some(tenant_id), Some(run_id), Some(file_name)) =
+                (read_str(&mut cur), read_str(&mut cur), read_str(&mut cur))
+            else {
+                dirty = true;
+                break;
+            };
+            if tenant_id.is_empty()
+                || run_id.is_empty()
+                || depth == 0
+                || entry_id(&tenant_id, &run_id, &prefix_key) != id
+                || !file_name.ends_with(CHECKPOINT_FILE_EXT)
+                || Path::new(&file_name).components().count() != 1
+            {
+                dirty = true;
+                continue;
+            }
+            let path = dir.join(&file_name);
+            let expires_at = UNIX_EPOCH + Duration::from_millis(expires_ms);
+            if is_expired(expires_at, now) {
+                let _ = fs::remove_file(&path);
+                dirty = true;
+                continue;
+            }
+            let expected_file_len = (CHECKPOINT_FILE_HEADER_BYTES as u64).saturating_add(len as u64);
+            let file_ok = fs::metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == expected_file_len);
+            if !file_ok {
+                dirty = true;
+                continue;
+            }
+            self.tick = self.tick.max(last_access).max(version);
+            if let Some(prev) = self.entries.insert(
+                id,
+                CheckpointEntry {
+                    tenant_id,
+                    run_id,
+                    depth,
+                    prefix_key,
+                    expires_at,
+                    last_access,
+                    version,
+                    residence: Residence::Ssd { path, len },
+                },
+            ) {
+                match prev.residence {
+                    Residence::Ram(b) => self.ram_bytes = self.ram_bytes.saturating_sub(b.len()),
+                    Residence::Ssd { len: plen, .. } => {
+                        self.ssd_bytes = self.ssd_bytes.saturating_sub(plen)
+                    }
+                }
+            }
+            self.ssd_bytes += len;
+        }
+        self.tick = self.tick.max(max_tick);
+        let ssd_before = self.ssd_bytes;
+        self.evict_ssd_overflow()?;
+        if dirty || self.ssd_bytes != ssd_before {
+            self.save_index()?;
+        }
+        Ok(())
+    }
+
     fn remove_entry(&mut self, id: &Key256) -> Result<(), SessionCacheError> {
         if let Some(entry) = self.entries.remove(id) {
             match entry.residence {
@@ -1219,7 +1409,6 @@ impl ConversationCheckpointStore {
             return Ok(());
         };
         match fs::remove_file(&pending.path) {
-            // A file someone else already deleted is the end state we want.
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
             _ => {
                 self.ssd_bytes -= pending.len;
@@ -1229,7 +1418,6 @@ impl ConversationCheckpointStore {
         }
     }
 
-    /// Moves least-recently-used RAM checkpoints to SSD (or drops them) until RAM fits.
     fn spill_ram_overflow(&mut self) -> Result<(), SessionCacheError> {
         while self.ram_bytes > self.config.ram_budget_bytes {
             let Some(id) = self
@@ -1267,7 +1455,6 @@ impl ConversationCheckpointStore {
         Ok(())
     }
 
-    /// Evicts least-recently-used SSD checkpoints until `self.ssd_bytes <= self.ssd_budget_bytes`.
     fn evict_ssd_overflow(&mut self) -> Result<(), SessionCacheError> {
         while self.ssd_bytes > self.ssd_budget_bytes {
             let Some(id) = self
@@ -1285,23 +1472,24 @@ impl ConversationCheckpointStore {
     }
 }
 
-/// Process-owned spill files go with the store on an orderly shutdown; [`ConversationCheckpointStore::new`]
-/// removes those a crash left behind.
 impl Drop for ConversationCheckpointStore {
     fn drop(&mut self) {
+        if self.persist_across_restart {
+            let pending: Vec<Key256> = self.pending_unlinks.keys().copied().collect();
+            let _ = self.remove_all(&pending);
+            let _ = self.flush_ram_to_ssd(SystemTime::now());
+            return;
+        }
         let ids: Vec<Key256> = self
             .entries
             .keys()
             .chain(self.pending_unlinks.keys())
             .copied()
             .collect();
-        // A file that cannot be removed now is removed by the next store opened on this directory.
         let _ = self.remove_all(&ids);
     }
 }
 
-/// The runs a request may restore from, in tie-break order: its own, then its tenant's static
-/// prefix.
 fn request_runs(run_id: &str) -> Vec<&str> {
     if run_id == TENANT_STATIC_PREFIX_RUN_ID {
         vec![run_id]
@@ -1310,8 +1498,6 @@ fn request_runs(run_id: &str) -> Vec<&str> {
     }
 }
 
-/// Creates the spill directory (and missing parents) owner-only on Unix; an existing directory
-/// keeps its permissions.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -1320,8 +1506,6 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// Opens `path` for writing, truncated, readable and writable by the owner only on Unix: new
-/// files are created `0600`, and a leftover file is narrowed to `0600` before any byte is written.
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -1361,11 +1545,6 @@ fn checkpoint_aad_tag(
     h.finalize()
 }
 
-/// Writes `magic | expires_unix_ms | payload_len | crc32c(payload) | aad_tag | payload` to a
-/// unique sibling temp file and renames it into place so readers never see a partial file.
-///
-/// Ephemeral `.q4ckpt` files are wiped on startup by [`ConversationCheckpointStore::new`], so
-/// `f.sync_all()` is intentionally omitted to avoid stalling request threads on SSD barriers.
 fn write_checkpoint_file(
     dir: &Path,
     id: &Key256,
@@ -1443,22 +1622,15 @@ fn read_checkpoint_file(
     Ok(payload.to_vec())
 }
 
-// ---------------------------------------------------------------------------------------------
-// L3 pre-decode vision cache.
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum VisionScope {
     Tenant(String),
-    /// Public assets every tenant may reuse.
     Shared,
 }
 
-/// Looked up from the raw (still encoded) image bytes, before any decode or resize.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VisionCacheKey {
     pub scope: VisionScope,
-    /// Bumped whenever resize / normalization / ViT weights change.
     pub preprocess_version: u32,
     pub raw_image_sha256: [u8; 32],
 }
@@ -1467,7 +1639,6 @@ pub struct VisionCacheKey {
 pub struct VisionEmbedding {
     pub grid_thw: [u32; 3],
     pub num_tokens: usize,
-    /// BF16 bit patterns, `num_tokens * hidden` elements.
     pub bf16_embeddings: Vec<u16>,
 }
 
@@ -1477,16 +1648,12 @@ impl VisionEmbedding {
     }
 }
 
-/// One owner's hold on an embedding: the run that stored or reused it (`None` for requests that
-/// name no run) and when that hold lapses.
 #[derive(Debug)]
 struct VisionClaim {
     run_id: Option<String>,
     expires_at: SystemTime,
 }
 
-/// An embedding lives while any claim on it does, so deleting one run drops only that run's
-/// claim and keeps a copy another owner stored independently.
 #[derive(Debug)]
 struct VisionEntry {
     embedding: Arc<VisionEmbedding>,
@@ -1532,8 +1699,6 @@ impl VisionCacheStore {
         self.entries.is_empty()
     }
 
-    /// Stores `embedding` under `key`, claimed by `run_id` until the policy's TTL. An embedding
-    /// already stored under `key` keeps its bytes and gains (or refreshes) that run's claim.
     pub fn put(
         &mut self,
         key: VisionCacheKey,
@@ -1617,13 +1782,10 @@ impl VisionCacheStore {
         Some(Arc::clone(&entry.embedding))
     }
 
-    /// Drops lapsed claims and every embedding left without one; returns how many embeddings went.
     pub fn evict_expired(&mut self, now: SystemTime) -> usize {
         self.drop_claims(|_, c| is_expired(c.expires_at, now))
     }
 
-    /// Drops the claims `run_id` of `tenant_id` holds and every embedding left without one;
-    /// returns how many embeddings went.
     pub fn evict_run(&mut self, tenant_id: &str, run_id: &str) -> usize {
         self.drop_claims(|key, c| {
             key.scope == VisionScope::Tenant(tenant_id.to_string())
@@ -1746,8 +1908,6 @@ mod tests {
         .unwrap()
     }
 
-    // ---------------- SHA-256 (RFC 6234 / FIPS 180-4 vectors) ----------------
-
     #[test]
     fn sha256_matches_fips_180_4_vectors() {
         assert_eq!(
@@ -1782,8 +1942,6 @@ mod tests {
         }
     }
 
-    // ---------------- Retention policy ----------------
-
     #[test]
     fn retention_policy_from_client_and_clamping() {
         assert_eq!(
@@ -1810,8 +1968,6 @@ mod tests {
             None
         );
     }
-
-    // ---------------- Prefix keys ----------------
 
     #[test]
     fn prefix_key_binds_salt_fingerprint_tokens_images_and_mrope() {
@@ -1841,7 +1997,6 @@ mod tests {
         assert_ne!(ka, with(Box::leak(Box::new(img_b))).key().unwrap());
         assert_ne!(ka, with(Box::leak(Box::new(img_moved))).key().unwrap());
 
-        // Text-only prompts imply M-RoPE positions (i, i, i), so spelling them out changes nothing.
         let implied = [[0, 0, 0], [1, 1, 1], [2, 2, 2], [3, 3, 3]];
         let explicit = PrefixKeyInput {
             mrope_positions: &implied,
@@ -1930,8 +2085,6 @@ mod tests {
         assert_eq!(plan_checkpoint_depths(&[], 1023), Vec::<usize>::new());
     }
 
-    // ---------------- L2 conversation checkpoints ----------------
-
     #[test]
     fn zero_data_retention_put_is_a_guaranteed_no_op() {
         let dir = TempDir::new("zdr");
@@ -1977,7 +2130,6 @@ mod tests {
         }
         assert_eq!(s.len(), 3);
 
-        // Trip 4 extends trip 3's transcript: deepest (2600) wins.
         let hit = s
             .lookup_deepest("acme", "planner-7", &prefix, t(10))
             .unwrap()
@@ -1987,7 +2139,6 @@ mod tests {
             (2600, 3, Tier::HostRam)
         );
 
-        // "Edit this": a token edited at position 2100 invalidates 2600, falls back to 2048.
         let mut edited = tokens.clone();
         edited[2100] = -1;
         let hit = s
@@ -1996,7 +2147,6 @@ mod tests {
             .unwrap();
         assert_eq!((hit.depth, hit.payload[0]), (2048, 2));
 
-        // A shorter request cannot use a checkpoint deeper than itself.
         let hit = s
             .lookup_deepest("acme", "planner-7", &text(b"t", &tokens[..2047]), t(10))
             .unwrap()
@@ -2046,7 +2196,6 @@ mod tests {
         let prefix = text(b"t", &tokens);
         put(&mut s, ttl(300), ("a", "r"), &prefix, 5, &[1; 100], t(0));
         put(&mut s, ttl(3600), ("a", "r"), &prefix, 10, &[2; 50], t(0));
-        // A TTL above the store maximum is clamped to 24 h.
         put(
             &mut s,
             ttl(30 * 24 * 3600),
@@ -2063,7 +2212,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hit.depth, 10);
-        // At t=3600 the 1 h checkpoint is expired (expiry is exclusive) and so is the 300 s one.
         assert!(
             s.lookup_deepest("a", "r", &prefix, t(3600))
                 .unwrap()
@@ -2099,7 +2247,6 @@ mod tests {
             put(&mut s, ttl(1000), ("a", "r"), &prefix, 20, &[2; 200], t(1)),
             PutOutcome::Stored(Tier::HostRam)
         );
-        // Depth 10 was least recently used, so it spilled to SSD.
         assert_eq!(s.ram_bytes(), 200);
         assert_eq!(s.ssd_bytes(), 200);
         let files = dir.files();
@@ -2111,7 +2258,6 @@ mod tests {
         assert_eq!((hit.depth, hit.tier), (10, Tier::Ssd));
         assert_eq!(&*hit.payload, &[1u8; 200][..]);
 
-        // Tampered SSD bytes are rejected, never returned.
         let path = dir.0.join(&files[0]);
         let mut raw = fs::read(&path).unwrap();
         let last = raw.len() - 1;
@@ -2136,7 +2282,6 @@ mod tests {
         assert_eq!(s.ssd_bytes(), 400);
         let files = dir.files();
         assert_eq!(files.len(), 2, "{files:?}");
-        // An external cleaner (tmpfs reaper, operator) already removed one spilled file.
         fs::remove_file(dir.0.join(&files[0])).unwrap();
 
         assert_eq!(s.evict_expired(t(200)).unwrap(), 2);
@@ -2155,7 +2300,6 @@ mod tests {
         put(&mut s, ttl(100), ("a", "r"), &prefix, 20, &[2; 200], t(1));
         assert_eq!(s.len(), 1);
         assert_eq!(s.ram_bytes(), 200);
-        // Touching the survivor keeps it; an oversize payload is never stored.
         assert_eq!(
             put(&mut s, ttl(100), ("a", "r"), &prefix, 30, &[3; 300], t(2)),
             PutOutcome::Dropped
@@ -2172,8 +2316,6 @@ mod tests {
         let _s = store(256, Some(&dir));
         assert_eq!(dir.files(), vec!["keep.txt".to_string()]);
     }
-
-    // ---------------- L3 vision cache ----------------
 
     fn emb(fill: u16) -> VisionEmbedding {
         VisionEmbedding {
@@ -2251,11 +2393,11 @@ mod tests {
 
         v.put(k1.clone(), None, ttl(10), emb(1), t(0)).unwrap();
         v.put(k2.clone(), None, ttl(100), emb(2), t(0)).unwrap();
-        assert!(v.lookup_by_hash(&k1, t(1)).is_some()); // k1 now most recent
-        v.put(k3.clone(), None, ttl(100), emb(3), t(2)).unwrap(); // evicts LRU k2
+        assert!(v.lookup_by_hash(&k1, t(1)).is_some());
+        v.put(k3.clone(), None, ttl(100), emb(3), t(2)).unwrap();
         assert!(v.lookup_by_hash(&k2, t(3)).is_none());
         assert!(v.lookup_by_hash(&k3, t(3)).is_some());
-        assert!(v.lookup_by_hash(&k1, t(10)).is_none()); // expired
+        assert!(v.lookup_by_hash(&k1, t(10)).is_none());
         assert_eq!(v.evict_expired(t(10)), 1);
         assert_eq!(v.len(), 1);
     }
@@ -2303,8 +2445,6 @@ mod tests {
         assert!(v.put(k, None, ttl(10), empty, t(0)).is_err());
     }
 
-    // ---------------- Run eviction and tenant static prefixes ----------------
-
     #[test]
     fn evict_run_removes_only_that_run_from_ram_and_ssd() {
         let dir = TempDir::new("evict_run");
@@ -2315,7 +2455,6 @@ mod tests {
         put(&mut s, ttl(100), ("a", "r1"), &prefix, 20, &[2; 50], t(1));
         put(&mut s, ttl(100), ("a", "r2"), &prefix, 30, &[3; 40], t(2));
         put(&mut s, ttl(100), ("b", "r1"), &prefix, 30, &[4; 40], t(3));
-        // r1's depth-10 checkpoint spilled to SSD.
         assert_eq!(dir.files().len(), 1);
 
         assert_eq!(s.evict_run("a", "r1").unwrap(), 2);
@@ -2352,21 +2491,18 @@ mod tests {
         put(&mut s, ttl(600), shared, &prefix, 50, &[9], t(0));
         put(&mut s, ttl(600), ("acme", "run-1"), &prefix, 20, &[1], t(0));
 
-        // The tenant's static prefix (50) is deeper than the run's own checkpoint (20).
         let hit = s
             .lookup_best_for_request("acme", "run-1", &prefix, t(1))
             .unwrap()
             .unwrap();
         assert_eq!((hit.depth, hit.payload[0]), (50, 9));
 
-        // A fresh run of the same tenant starts from the static prefix.
         let hit = s
             .lookup_best_for_request("acme", "run-new", &prefix, t(1))
             .unwrap()
             .unwrap();
         assert_eq!(hit.depth, 50);
 
-        // An edit inside the static prefix falls back to the run's own shallower checkpoint.
         let mut edited = tokens.clone();
         edited[30] = -1;
         let hit = s
@@ -2375,7 +2511,6 @@ mod tests {
             .unwrap();
         assert_eq!((hit.depth, hit.payload[0]), (20, 1));
 
-        // Once the run goes deeper than the static prefix, its own checkpoint wins.
         put(&mut s, ttl(600), ("acme", "run-1"), &prefix, 80, &[2], t(2));
         let hit = s
             .lookup_best_for_request("acme", "run-1", &prefix, t(3))
@@ -2388,7 +2523,6 @@ mod tests {
     fn tenant_static_prefix_never_crosses_tenants() {
         let mut s = store(1 << 20, None);
         let tokens: Vec<i32> = (0..100).collect();
-        // Even with an identical salt and prompt, tenant B never sees tenant A's prefix.
         let prefix = text(b"same-salt", &tokens);
         put(
             &mut s,
@@ -2416,8 +2550,6 @@ mod tests {
         );
     }
 
-    // ---------------- Disk hygiene: retryable unlink, owner-only spill, shutdown ----------------
-
     #[test]
     fn a3_failed_removal_preserves_a_retryable_index_entry() {
         let dir = TempDir::new("a3_retry");
@@ -2435,7 +2567,7 @@ mod tests {
         let file = dir.0.join(&dir.files()[0]);
         let backup = file.with_extension("backup");
         fs::rename(&file, &backup).unwrap();
-        fs::create_dir(&file).unwrap(); // Deterministic unlink fault, including as root.
+        fs::create_dir(&file).unwrap();
         assert!(cache.evict_run("fixture", "r").is_err());
         fs::remove_dir(&file).unwrap();
         fs::rename(backup, &file).unwrap();
@@ -2443,8 +2575,6 @@ mod tests {
         assert!(!file.exists());
     }
 
-    /// Runs in a child process whose file-creation mask is `022`, the common service default,
-    /// so the check is independent of the developer's shell and leaves other tests' mask alone.
     #[cfg(unix)]
     #[test]
     fn a3_new_spill_is_owner_only() {
@@ -2473,7 +2603,6 @@ mod tests {
             .output()
             .unwrap();
         let report = String::from_utf8_lossy(&child.stdout);
-        // The child must have run the check itself, not matched zero tests.
         assert!(
             child.status.success() && report.contains("1 passed"),
             "spill file is readable by group or others under umask 022:\n{report}"
@@ -2546,7 +2675,6 @@ mod tests {
             &[2],
             t(0),
         );
-        // With every file gone, only metadata can answer.
         for name in dir.files() {
             fs::remove_file(dir.0.join(name)).unwrap();
         }
@@ -2636,7 +2764,6 @@ mod tests {
         assert!(cache.ram_bytes() <= 32);
         assert!(cache.ssd_bytes() <= 64);
         assert_eq!(dir.files().len(), 2);
-        // Oldest spilled entry r1 must have been evicted to stay within 64-byte SSD budget.
         assert!(cache.lookup_deepest("t", "r1", &p1, t(4)).unwrap().is_none());
         assert!(cache.lookup_deepest("t", "r4", &p4, t(4)).unwrap().is_some());
     }
@@ -2693,7 +2820,6 @@ mod tests {
         let hit = ConversationCheckpointStore::execute_ssd_read(&pending).unwrap();
         assert_eq!(&*hit.payload, &[1u8; 32]);
 
-        // Tamper with expected prefix_key (simulating a swapped file across prefixes): AAD must fail.
         let mut forged = pending;
         forged.prefix_key.0[0] ^= 0xFF;
         assert!(matches!(
@@ -2725,8 +2851,6 @@ mod tests {
             .unwrap();
         assert!(spills0.is_empty());
 
-        // Trigger unlocked spill of r1 (version V1), execute it, then overwrite r1 with same-length
-        // payload (version V2) via locked put_checkpoint BEFORE committing V1.
         let (_, spills_v1) = cache
             .put_checkpoint_no_io(
                 ttl(60),
@@ -2744,7 +2868,6 @@ mod tests {
         assert_eq!(spills_v1.len(), 1);
         let done_v1 = ConversationCheckpointStore::execute_ssd_spill(&spills_v1[0]).unwrap();
 
-        // Replace r1 with a same-length payload (bumps version to V2, spills r2 to SSD).
         cache
             .put_checkpoint(
                 ttl(60),
@@ -2759,12 +2882,10 @@ mod tests {
                 t(2),
             )
             .unwrap();
-        // Committing stale V1 spill must return false and leave V2 intact!
         assert!(!cache.commit_ssd_spill(done_v1).unwrap());
         let hit = cache.lookup_best_for_request("t", "r1", &p1, t(3)).unwrap().unwrap();
         assert_eq!(&*hit.payload, &[0xCCu8; 32]);
 
-        // Abort path: if an unlocked spill fails (disk full), abort_ssd_spill evicts overflow RAM.
         let p3 = text(b"t", &[7, 8, 9]);
         let (_, spills_fail) = cache
             .put_checkpoint_no_io(
@@ -2791,7 +2912,6 @@ mod tests {
         use std::io::Write;
         use std::time::Instant;
 
-        // 1. Checksum speed: 16 MiB checkpoint payload (CRC32C HW vs SHA-256).
         let payload = vec![0x5Au8; 16 * 1024 * 1024];
         let t_sha = Instant::now();
         let mut h = Sha256::new();
@@ -2805,7 +2925,6 @@ mod tests {
         assert_ne!(sha_digest[0], 0xFF);
         assert_ne!(crc_val, 0);
 
-        // 2. NVMe spill latency: 4 MiB checkpoint write + rename without fsync vs with fsync.
         let dir = TempDir::new("p1_15_spill_bench");
         let spill_buf = vec![0xA5u8; 4 * 1024 * 1024];
         let p_nofsync = dir.0.join("spill_nofsync.q4ckpt");
@@ -2890,6 +3009,218 @@ mod tests {
                 assert_eq!(h.payload.as_ptr(), ptr_before, "Arc<[u8]> must be stored zero-copy");
             }
             LookupStep::NeedSsdRead(_) => panic!("expected HostRam hit"),
+        }
+    }
+
+    #[test]
+    fn persistent_store_preserves_q4ckpt_across_boot_and_drop_but_cleans_tmp() {
+        let dir = TempDir::new("persistent_q4ckpt");
+        let ckpt = dir.0.join("session_keep.q4ckpt");
+        let tmp = dir.0.join("session_partial.q4ckpt.tmp");
+        fs::write(&ckpt, b"persisted").unwrap();
+        fs::write(&tmp, b"partial").unwrap();
+
+        let store = ConversationCheckpointStore::open_with_persistence(
+            CheckpointStoreConfig {
+                ram_budget_bytes: 0,
+                ssd_dir: Some(dir.0.clone()),
+                max_ttl: Duration::from_secs(600),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(dir.files(), vec!["session_keep.q4ckpt".to_string()]);
+        drop(store);
+        assert_eq!(
+            dir.files(),
+            vec!["session_keep.q4ckpt".to_string()],
+            "clean shutdown with persistence enabled must not wipe .q4ckpt files"
+        );
+    }
+
+    #[test]
+    fn persistent_store_reloads_index_across_restart_and_persists_evictions() {
+        let dir = TempDir::new("persistent_reload");
+        let tokens: Vec<i32> = (0..128).collect();
+        let prefix = text(b"tenant-a", &tokens);
+        let payload = vec![0x5Au8; 64];
+        let now = SystemTime::now();
+
+        let cfg = CheckpointStoreConfig {
+            ram_budget_bytes: 0,
+            ssd_dir: Some(dir.0.clone()),
+            max_ttl: DEFAULT_MAX_TTL,
+        };
+        let mut s1 = ConversationCheckpointStore::open_with_persistence(cfg.clone(), true).unwrap();
+        assert_eq!(
+            s1.put_checkpoint(
+                ttl(3600),
+                CheckpointPut {
+                    tenant_id: "tenant-a",
+                    run_id: "run-1",
+                    prefix: &prefix,
+                    depth: 128,
+                    payload: &payload,
+                    deletion_fence: None,
+                },
+                now,
+            )
+            .unwrap(),
+            PutOutcome::Stored(Tier::Ssd)
+        );
+        assert_eq!(s1.ssd_bytes(), payload.len());
+        drop(s1);
+
+        let mut s2 = ConversationCheckpointStore::open_with_persistence(cfg.clone(), true).unwrap();
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2.ssd_bytes(), payload.len());
+        let hit = s2
+            .lookup_deepest("tenant-a", "run-1", &prefix, now)
+            .unwrap()
+            .expect("checkpoint must survive restart");
+        assert_eq!(hit.depth, 128);
+        assert_eq!(hit.tier, Tier::Ssd);
+        assert_eq!(hit.payload.as_ref(), payload.as_slice());
+
+        assert_eq!(s2.evict_run("tenant-a", "run-1").unwrap(), 1);
+        drop(s2);
+
+        let s3 = ConversationCheckpointStore::open_with_persistence(cfg, true).unwrap();
+        assert_eq!(s3.len(), 0);
+        assert_eq!(s3.ssd_bytes(), 0);
+    }
+
+    #[test]
+    fn persistent_store_skips_corrupt_index_and_expired_entries() {
+        let dir = TempDir::new("persistent_corrupt_expired");
+        let tokens: Vec<i32> = (0..64).collect();
+        let prefix = text(b"tenant-a", &tokens);
+        let cfg = CheckpointStoreConfig {
+            ram_budget_bytes: 0,
+            ssd_dir: Some(dir.0.clone()),
+            max_ttl: DEFAULT_MAX_TTL,
+        };
+        let mut s = ConversationCheckpointStore::open_with_persistence(cfg.clone(), true).unwrap();
+        let past = SystemTime::now() - Duration::from_secs(120);
+        s.put_checkpoint(
+            ttl(10),
+            CheckpointPut {
+                tenant_id: "tenant-a",
+                run_id: "run-old",
+                prefix: &prefix,
+                depth: 64,
+                payload: &[1u8; 32],
+                deletion_fence: None,
+            },
+            past,
+        )
+        .unwrap();
+        drop(s);
+
+        let reloaded = ConversationCheckpointStore::open_with_persistence(cfg.clone(), true).unwrap();
+        assert_eq!(reloaded.len(), 0);
+        assert_eq!(reloaded.ssd_bytes(), 0);
+        drop(reloaded);
+
+        fs::write(dir.0.join("q4ckpt_index.q4idx"), b"BADINDEX12345678").unwrap();
+        let recovered = ConversationCheckpointStore::open_with_persistence(cfg, true).unwrap();
+        assert_eq!(recovered.len(), 0);
+    }
+
+    #[test]
+    fn persistent_store_flushes_hot_ram_entries_to_ssd_on_drop_and_replays_after_restart() {
+        let dir = TempDir::new("persistent_flush_ram");
+        let tokens: Vec<i32> = (0..160).collect();
+        let p0 = text(b"tenant-a", &tokens[..64]);
+        let p1 = text(b"tenant-a", &tokens[..96]);
+        let p2 = text(b"tenant-a", &tokens[..128]);
+        let p_exp = text(b"tenant-a", &tokens[..160]);
+        let now = SystemTime::now();
+        let past = now - Duration::from_secs(120);
+        let cfg = CheckpointStoreConfig {
+            ram_budget_bytes: 1 << 20,
+            ssd_dir: Some(dir.0.clone()),
+            max_ttl: DEFAULT_MAX_TTL,
+        };
+        let mut s1 = ConversationCheckpointStore::open_with_persistence(cfg.clone(), true)
+            .unwrap()
+            .with_ssd_budget_bytes(160);
+        let save_pre = |s: &mut ConversationCheckpointStore,
+                        run_id: &str,
+                        prefix: &PrefixKeyInput<'_>,
+                        depth: usize,
+                        fill: u8,
+                        policy: CacheRetentionPolicy,
+                        at: SystemTime| {
+            let pre = ConversationCheckpointStore::prepare_checkpoint_off_lock(
+                prefix,
+                depth,
+                vec![fill; 64],
+            )
+            .unwrap();
+            let (out, spills) = s
+                .put_preencoded_checkpoint_no_io(
+                    policy,
+                    PreencodedCheckpointPut {
+                        tenant_id: "tenant-a",
+                        run_id,
+                        depth,
+                        pre,
+                        deletion_fence: None,
+                    },
+                    at,
+                )
+                .unwrap();
+            assert_eq!(out, PutOutcome::Stored(Tier::HostRam));
+            assert!(spills.is_empty());
+        };
+        save_pre(&mut s1, "run-expired", &p_exp, 160, 0xEE, ttl(10), past);
+        save_pre(&mut s1, "run-old", &p0, 64, 0x11, ttl(3600), now);
+        save_pre(&mut s1, "run-mid", &p1, 96, 0x22, ttl(3600), now);
+        save_pre(&mut s1, "run-q4idx", &p2, 128, 0x33, ttl(3600), now);
+        assert_eq!(s1.ram_bytes(), 256);
+        assert_eq!(s1.ssd_bytes(), 0);
+        drop(s1);
+
+        let mut s2 = ConversationCheckpointStore::open_with_persistence(cfg, true)
+            .unwrap()
+            .with_ssd_budget_bytes(160);
+        assert_eq!(s2.len(), 2);
+        assert_eq!(s2.ssd_bytes(), 128);
+        assert!(
+            s2.lookup_best_no_io("tenant-a", "run-expired", &p_exp, now)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            s2.lookup_best_no_io("tenant-a", "run-old", &p0, now)
+                .unwrap()
+                .is_none()
+        );
+        let step_mid = s2
+            .lookup_best_no_io("tenant-a", "run-mid", &p1, now)
+            .unwrap()
+            .expect("mid hot RAM checkpoint must survive restart");
+        match step_mid {
+            LookupStep::NeedSsdRead(pending) => {
+                let hit = ConversationCheckpointStore::execute_ssd_read(&pending).unwrap();
+                assert_eq!(hit.depth, 96);
+                assert_eq!(hit.payload.as_ref(), &[0x22u8; 64]);
+            }
+            LookupStep::Hit(_) => panic!("expected SSD reload after restart"),
+        }
+        let step_new = s2
+            .lookup_best_no_io("tenant-a", "run-q4idx", &p2, now)
+            .unwrap()
+            .expect("newest hot RAM checkpoint must survive restart");
+        match step_new {
+            LookupStep::NeedSsdRead(pending) => {
+                let hit = ConversationCheckpointStore::execute_ssd_read(&pending).unwrap();
+                assert_eq!(hit.depth, 128);
+                assert_eq!(hit.tier, Tier::Ssd);
+                assert_eq!(hit.payload.as_ref(), &[0x33u8; 64]);
+            }
+            LookupStep::Hit(_) => panic!("expected SSD reload after restart"),
         }
     }
 }

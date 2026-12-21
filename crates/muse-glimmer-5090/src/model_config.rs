@@ -12,7 +12,6 @@ pub const NUM_KEY_VALUE_HEADS: usize = 2;
 pub const HEAD_DIM: usize = 128;
 pub const Q_DIM: usize = NUM_ATTENTION_HEADS * HEAD_DIM;
 pub const KV_DIM: usize = NUM_KEY_VALUE_HEADS * HEAD_DIM;
-pub const QKVG_DIM: usize = Q_DIM + 2 * KV_DIM + Q_DIM;
 pub const SWA_WINDOW: usize = 2_048;
 pub const VOCAB_SIZE: usize = 202_048;
 pub const MAX_POSITION_EMBEDDINGS: usize = 1_048_576;
@@ -23,13 +22,9 @@ pub const QK_SCALE_FACTOR: f64 = 3.87;
 pub const OUTPUT_MULTIPLIER: f64 = 0.196_116_135_138_184_04;
 pub const FINAL_LOGIT_SOFTCAPPING: f64 = 20.0;
 
-pub const BOS_TOKEN_ID: u32 = 200_000;
 pub const EOS_TOKEN_ID: u32 = 200_001;
 pub const EOM_TOKEN_ID: u32 = 200_007;
 pub const EOT_TOKEN_ID: u32 = 200_008;
-pub const PAD_TOKEN_ID: u32 = 200_018;
-pub const START_TOKEN_ID: u32 = 200_022;
-pub const MESSAGE_TOKEN_ID: u32 = 200_023;
 pub const VIDEO_TOKEN_ID: u32 = 200_091;
 pub const IMAGE_TOKEN_ID: u32 = 200_092;
 
@@ -41,30 +36,17 @@ pub const DEFAULT_REPETITION_PENALTY: f32 = 1.0;
 pub const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::XHigh;
 
 pub const DFLASH2_NUM_LAYERS: usize = 5;
-pub const DFLASH2_HIDDEN_SIZE: usize = 6_656;
-pub const DFLASH2_INTERMEDIATE_SIZE: usize = 19_968;
-pub const DFLASH2_Q_HEADS: usize = 32;
 pub const DFLASH2_KV_HEADS: usize = 8;
 pub const DFLASH2_HEAD_DIM: usize = 128;
 pub const DFLASH2_SWA_WINDOW: usize = 2_048;
 pub const DFLASH2_BLOCK_SIZE: usize = 16;
-pub const DFLASH2_MASK_TOKEN_ID: u32 = 201_818;
 pub const DFLASH2_TARGET_LAYER_IDS: [usize; 5] = [1, 13, 25, 37, 49];
-pub const DFLASH2_CONV_KERNEL_SIZE: usize = 2;
-pub const DFLASH2_CONV_GROUP_SIZE: usize = 16;
-pub const DFLASH2_SELECTOR_RANK: usize = 256;
-pub const DFLASH2_SELECTOR_TOP_K: usize = 16;
 
-pub const VISION_NUM_LAYERS: usize = 50;
-pub const VISION_HIDDEN_SIZE: usize = 1_536;
-pub const VISION_INTERMEDIATE_SIZE: usize = 8_960;
-pub const VISION_NUM_HEADS: usize = 16;
 pub const VISION_PATCH_SIZE: usize = 14;
 pub const VISION_PATCH_TEMPORAL: usize = 2;
 pub const VISION_MERGE_SIZE: usize = 2;
 pub const VISION_MAX_IMAGE_TOKENS: usize = 4_096;
 pub const VISION_MAX_VIDEO_FRAME_TOKENS: usize = 256;
-pub const VISION_VIDEO_COMPRESSION_RATIO: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KvCacheDType {
@@ -187,14 +169,6 @@ impl MuseGlimmerConfig {
         } else {
             self.rope_theta
         }
-    }
-
-    pub fn target_block_nvfp4_bytes(&self) -> usize {
-        let attn = self.hidden_size * (self.num_attention_heads * self.head_dim) * 3
-            + self.hidden_size * (self.num_key_value_heads * self.head_dim) * 2;
-        let mlp = 3 * self.hidden_size * self.intermediate_size;
-        let params = attn + mlp;
-        (params * 9) / 16
     }
 }
 
@@ -443,9 +417,6 @@ pub fn render_chat_prompt(
     let has_strength = instructions
         .as_deref()
         .is_some_and(|s| s.to_ascii_lowercase().contains("reasoning strength:"));
-    if !has_strength {
-        sys_parts.push(format!("Reasoning strength: {}.", effort.token_budget()));
-    }
     sys_parts.push(render_valid_recipients(tools));
 
     let mut out = String::with_capacity(2048);
@@ -585,6 +556,12 @@ pub fn render_chat_prompt(
             }
             _ => {}
         }
+    }
+    if !has_strength {
+        out.push_str(&format!(
+            "<|start|>developer<|message|>Reasoning strength: {}.<|eot|>",
+            effort.token_budget()
+        ));
     }
     if add_generation_prompt {
         out.push_str("<|start|>assistant");

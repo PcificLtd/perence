@@ -1,21 +1,9 @@
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
-
-use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-
-use crate::model_config::MuseGlimmerConfig;
 
 pub const MGBIN_MAGIC: [u8; 8] = *b"MGBIN001";
 pub const DATA_ALIGN: usize = 2 * 1024 * 1024;
 pub const TENSOR_ALIGN: usize = 256;
-pub const L2_SLICE_ALIGN: usize = 512;
 pub const DIRECT_BLOCK_SIZE: usize = 4096;
-pub const NVFP4_GROUP_SIZE: usize = 16;
-pub const FP8_BLOCK_SIZE: usize = 32;
-pub const FP4_E2M1_MAX: f32 = 6.0;
 pub const FP8_E4M3_MAX: f32 = 448.0;
 
 pub const E2M1_MAGNITUDES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -133,71 +121,5 @@ pub enum MgBinDType {
     Nvfp4ScalesLinear,
     Nvfp4ScalesSwizzled,
     Mxfp8Data,
-    Mxfp8ScalesE8m0,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MgBinEntry {
-    pub name: String,
-    pub dtype: MgBinDType,
-    pub shape: Vec<usize>,
-    pub offset: u64,
-    pub nbytes: u64,
-    pub tensor_scale: f32,
-    #[serde(default)]
-    pub input_scale: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MgBinManifest {
-    pub version: u32,
-    pub include_dflash2: bool,
-    pub include_vision: bool,
-    pub data_offset: u64,
-    pub data_len: u64,
-    pub config: MuseGlimmerConfig,
-    pub entries: Vec<MgBinEntry>,
-}
-
-pub struct MgBinReader {
-    manifest: MgBinManifest,
-    index: HashMap<String, usize>,
-}
-
-impl MgBinReader {
-    pub fn open_manifest(path: impl AsRef<Path>) -> Result<Self> {
-        let mut f = File::open(path.as_ref())
-            .with_context(|| format!("open {}", path.as_ref().display()))?;
-        let mut prefix = [0u8; 16];
-        f.read_exact(&mut prefix)
-            .context("read MGBIN001 header prefix")?;
-        if prefix[0..8] != MGBIN_MAGIC {
-            bail!("invalid .mgbin magic (expected MGBIN001)");
-        }
-        let header_len = u64::from_le_bytes(prefix[8..16].try_into().expect("8 bytes")) as usize;
-        if header_len == 0 || header_len > DATA_ALIGN {
-            bail!("invalid .mgbin header length {header_len}");
-        }
-        let mut json_buf = vec![0u8; header_len];
-        f.read_exact(&mut json_buf)
-            .context("read MGBIN001 JSON manifest")?;
-        let manifest: MgBinManifest =
-            serde_json::from_slice(&json_buf).context("parse MGBIN001 JSON manifest")?;
-        let mut index = HashMap::with_capacity(manifest.entries.len());
-        for (i, e) in manifest.entries.iter().enumerate() {
-            index.insert(e.name.clone(), i);
-        }
-        Ok(Self { manifest, index })
-    }
-
-    pub fn manifest(&self) -> &MgBinManifest {
-        &self.manifest
-    }
-
-    pub fn entry(&self, name: &str) -> Result<&MgBinEntry> {
-        self.index
-            .get(name)
-            .map(|&i| &self.manifest.entries[i])
-            .with_context(|| format!("missing tensor '{name}' in MGBIN001 manifest"))
-    }
+    Mxfp8ScalesSwizzled,
 }

@@ -120,11 +120,27 @@ pub const fn global_kv_page_bytes(kv_dtype: KvCacheDType) -> usize {
 }
 
 pub const fn target_swa_ring_bytes(swa_dtype: KvCacheDType) -> usize {
-    NUM_SWA_LAYERS * 2 * NUM_KEY_VALUE_HEADS * HEAD_DIM * SWA_WINDOW * swa_dtype.bytes_per_elem()
+    let payload =
+        NUM_SWA_LAYERS * 2 * NUM_KEY_VALUE_HEADS * HEAD_DIM * SWA_WINDOW * swa_dtype.bytes_per_elem();
+    let scales = match swa_dtype {
+        KvCacheDType::Fp8E4M3 => NUM_SWA_LAYERS * 2 * NUM_KEY_VALUE_HEADS * SWA_WINDOW * 4,
+        KvCacheDType::Bf16 => 0,
+    };
+    payload + scales
 }
 
 pub const fn draft_swa_ring_bytes(swa_dtype: KvCacheDType) -> usize {
-    DFLASH2_NUM_LAYERS * 2 * DFLASH2_KV_HEADS * DFLASH2_HEAD_DIM * DFLASH2_SWA_WINDOW * swa_dtype.bytes_per_elem()
+    let payload = DFLASH2_NUM_LAYERS
+        * 2
+        * DFLASH2_KV_HEADS
+        * DFLASH2_HEAD_DIM
+        * DFLASH2_SWA_WINDOW
+        * swa_dtype.bytes_per_elem();
+    let scales = match swa_dtype {
+        KvCacheDType::Fp8E4M3 => DFLASH2_NUM_LAYERS * 2 * DFLASH2_KV_HEADS * DFLASH2_SWA_WINDOW * 4,
+        KvCacheDType::Bf16 => 0,
+    };
+    payload + scales
 }
 
 pub fn plan_muse5090_vram(req: Muse5090VramRequest) -> Result<Muse5090VramPlan, VramPlanError> {

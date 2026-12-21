@@ -78,7 +78,10 @@ fn tdd_vram_planner_fits_1m_context_in_fp8_never_4bit_kv() {
 
     assert!(plan_1m.unified_elastic_vmm);
     assert_eq!(plan_1m.kv_dtype, KvCacheDType::Fp8E4M3);
-    assert_eq!(plan_1m.swa_ring_bytes_per_slot, 59 * 1024 * 1024);
+    assert_eq!(
+        plan_1m.swa_ring_bytes_per_slot,
+        59 * 1024 * 1024 + 39 * 2 * 2048 * 2 * 4 + 5 * 2 * 2048 * 8 * 4
+    );
     assert!(plan_1m.total_committed_bytes <= RTX5090_TOTAL_VRAM_BYTES);
 
     let plan_256k = plan_muse5090_vram(Muse5090VramRequest {
@@ -109,9 +112,9 @@ fn tdd_batch_dflash_plan_and_low_stall_prefill_caps() {
     assert_eq!(snap_tc_bdf_k(4), 3);
     assert_eq!(snap_tc_bdf_k(2), 1);
     assert_eq!(snap_tc_bdf_k(0), 0);
-    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 0), 4_096);
-    assert_eq!(adaptive_prefill_chunk_cap_at_pos(2, 0), 512);
-    assert_eq!(adaptive_prefill_chunk_cap_at_pos(4, 0), 256);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 0), 4_032);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(2, 0), 128);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(4, 0), 128);
     assert_eq!(adaptive_prefill_chunk_cap_at_pos(16, 0), 128);
     assert_eq!(batched_dflash_k_for_slots(1, 16), 0);
     assert_eq!(batched_dflash_k_for_slots(2, 16), 15);
@@ -198,7 +201,7 @@ fn tdd_green_ctx_170_sm_splits_are_8sm_aligned() {
             prefill_tokens: 8192,
             has_vision_vit: false,
         }),
-        MixedDispatchMode::GreenContextOverlap(SmPartitionProfile::HeavyMixed)
+        MixedDispatchMode::GreenContextOverlap(SmPartitionProfile::LightMixed)
     );
 }
 
@@ -910,50 +913,50 @@ fn tdd_scheduler_prefill_plan_and_overrides() {
     };
 
     let p_overlap_1 = plan_prefill(1, 120_000, 14_000, 8usize << 30, 4_096);
-    assert_eq!(p_overlap_1.chunk_cap, 512);
-    assert_eq!(p_overlap_1.attn_tile, PrefillAttnTile::Tile4);
+    assert_eq!(p_overlap_1.chunk_cap, 128);
+    assert_eq!(p_overlap_1.attn_tile, PrefillAttnTile::Tile8Fp8);
 
     let p_overlap_4 = plan_prefill(4, 50_000, 4_000, 8usize << 30, 4_096);
-    assert_eq!(p_overlap_4.chunk_cap, 256);
-    assert_eq!(p_overlap_4.attn_tile, PrefillAttnTile::Tile4);
+    assert_eq!(p_overlap_4.chunk_cap, 128);
+    assert_eq!(p_overlap_4.attn_tile, PrefillAttnTile::Tile8Fp8);
 
     let p_overlap_12 = plan_prefill(12, 10_000, 4_000, 8usize << 30, 4_096);
     assert_eq!(p_overlap_12.chunk_cap, 128);
-    assert_eq!(p_overlap_12.attn_tile, PrefillAttnTile::Tile4);
+    assert_eq!(p_overlap_12.attn_tile, PrefillAttnTile::Tile8Fp8);
 
     let p_small = plan_prefill(0, 0, 512, 8usize << 30, 4_096);
-    assert_eq!(p_small.chunk_cap, 4_096);
-    assert_eq!(p_small.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_small.chunk_cap, 4_032);
+    assert_eq!(p_small.attn_tile, PrefillAttnTile::Tile16Fp8);
 
     let p_tiny_deep = plan_prefill(0, 120_000, 96, 8usize << 30, 4_096);
-    assert_eq!(p_tiny_deep.chunk_cap, 4_096);
+    assert_eq!(p_tiny_deep.chunk_cap, 4_032);
     assert_eq!(p_tiny_deep.attn_tile, PrefillAttnTile::Tile4);
 
     let p_med_deep = plan_prefill(0, 120_000, 512, 8usize << 30, 4_096);
-    assert_eq!(p_med_deep.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_med_deep.attn_tile, PrefillAttnTile::Tile16Fp8);
 
     let p_deep = plan_prefill(0, 120_000, 14_000, 8usize << 30, 4_096);
-    assert_eq!(p_deep.chunk_cap, 4_096);
-    assert_eq!(p_deep.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_deep.chunk_cap, 4_032);
+    assert_eq!(p_deep.attn_tile, PrefillAttnTile::Tile16Fp8);
 
     let p_hw_cap = plan_prefill(0, 120_000, 14_000, 8usize << 30, 2_048);
     assert_eq!(p_hw_cap.chunk_cap, 2_048);
-    assert_eq!(p_hw_cap.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_hw_cap.attn_tile, PrefillAttnTile::Tile16Fp8);
 
-    let p_low_vram_1 = plan_prefill(0, 120_000, 14_000, 4usize << 30, 4_096);
+    let p_low_vram_1 = plan_prefill(0, 120_000, 14_000, 2usize << 30, 4_096);
     assert_eq!(p_low_vram_1.chunk_cap, 2_048);
-    assert_eq!(p_low_vram_1.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_low_vram_1.attn_tile, PrefillAttnTile::Tile16Fp8);
 
-    let p_low_vram_2 = plan_prefill(0, 120_000, 14_000, 2usize << 30, 4_096);
+    let p_low_vram_2 = plan_prefill(0, 120_000, 14_000, 1536usize << 20, 4_096);
     assert_eq!(p_low_vram_2.chunk_cap, 1_024);
-    assert_eq!(p_low_vram_2.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_low_vram_2.attn_tile, PrefillAttnTile::Tile16Fp8);
 
-    let p_low_vram_3 = plan_prefill(0, 120_000, 14_000, 1usize << 30, 4_096);
+    let p_low_vram_3 = plan_prefill(0, 120_000, 14_000, 512usize << 20, 4_096);
     assert_eq!(p_low_vram_3.chunk_cap, 512);
-    assert_eq!(p_low_vram_3.attn_tile, PrefillAttnTile::Tile8Fp8);
+    assert_eq!(p_low_vram_3.attn_tile, PrefillAttnTile::Tile16Fp8);
 
-    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 120_000), 4_096);
-    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 250_000), 2_048);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 120_000), 4_032);
+    assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 250_000), 4_032);
     assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 500_000), 1_024);
     assert_eq!(adaptive_prefill_chunk_cap_at_pos(0, 900_000), 512);
 
@@ -971,4 +974,402 @@ fn tdd_scheduler_prefill_plan_and_overrides() {
     assert!(cu.contains("mg5090_engine_max_prefill_tok"));
     assert!(cu.contains("mg5090_engine_free_vram_bytes"));
     assert!(cu.contains("static constexpr int kMaxPrefillTok = 4096;"));
+}
+
+#[test]
+fn tdd_mgbin_schema_matches_pack_mgbin_and_no_dup_scales() {
+    use muse_glimmer_5090::mgbin_format::MgBinDType;
+
+    let parsed: MgBinDType = serde_json::from_str("\"Mxfp8ScalesSwizzled\"")
+        .expect("MgBinDType must accept Mxfp8ScalesSwizzled emitted by pack_mgbin.py");
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"Mxfp8ScalesSwizzled\"");
+
+    let py = include_str!("../scripts/pack_mgbin.py");
+    assert!(
+        !py.contains(".payload.tmp"),
+        "pack_mgbin.py must not double-write payload via .payload.tmp"
+    );
+    assert!(
+        !py.contains("write_swizzled=True,\n        )"),
+        "pack_mgbin.py must not write duplicate .s + .s_swz for target FFN tensors"
+    );
+    assert!(
+        py.contains("write_linear=False"),
+        "pack_mgbin.py must skip unused linear .s scales for vision fc1"
+    );
+
+    let cu = include_str!("../kernels/sm120a/muse_glimmer_5090_live_engine.cu");
+    assert!(
+        cu.contains("swz_one(eng->layers[l].ffn_gu,")
+            && cu.contains("swz_one(eng->layers[l].ffn_down,"),
+        "runtime must swizzle target ffn_gu/ffn_down scales at boot when .s_swz is omitted"
+    );
+}
+
+#[test]
+fn tdd_reasoning_effort_moved_out_of_system_block_for_prefix_stability() {
+    let msgs = vec![
+        serde_json::json!({"role": "system", "content": "Be brief."}),
+        serde_json::json!({"role": "user", "content": "Refactor foo()."}),
+    ];
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }
+    })];
+    let low = render_chat_prompt(&msgs, Some(&tools), ReasoningEffort::Low, true);
+    let xhigh = render_chat_prompt(&msgs, Some(&tools), ReasoningEffort::XHigh, true);
+
+    let sys_end_low = low.find("<|eot|>").expect("system block end");
+    let sys_end_xhigh = xhigh.find("<|eot|>").expect("system block end");
+    assert_eq!(
+        &low[..sys_end_low],
+        &xhigh[..sys_end_xhigh],
+        "system prompt must stay byte-identical across reasoning effort toggles"
+    );
+    assert!(!low[..sys_end_low].contains("Reasoning strength:"));
+    assert!(low.contains("Reasoning strength: 8."));
+    assert!(xhigh.contains("Reasoning strength: 512."));
+    assert!(low.ends_with("<|start|>assistant"));
+    assert!(xhigh.ends_with("<|start|>assistant"));
+}
+
+#[test]
+fn tdd_vram_planner_usable_vram_and_swa_fp8_scales() {
+    use muse_glimmer_5090::RTX5090_USABLE_VRAM_BYTES;
+    use muse_glimmer_5090::vram_planner::{draft_swa_ring_bytes, target_swa_ring_bytes};
+
+    const TARGET_SWA_FP8_PAYLOAD: usize = 39 * 1024 * 1024;
+    const TARGET_SWA_FP8_SCALES: usize = 39 * 2 * 2048 * 2 * 4;
+    const DRAFT_SWA_FP8_PAYLOAD: usize = 20 * 1024 * 1024;
+    const DRAFT_SWA_FP8_SCALES: usize = 5 * 2 * 2048 * 8 * 4;
+
+    assert_eq!(
+        target_swa_ring_bytes(KvCacheDType::Fp8E4M3),
+        TARGET_SWA_FP8_PAYLOAD + TARGET_SWA_FP8_SCALES
+    );
+    assert_eq!(
+        draft_swa_ring_bytes(KvCacheDType::Fp8E4M3),
+        DRAFT_SWA_FP8_PAYLOAD + DRAFT_SWA_FP8_SCALES
+    );
+    assert_eq!(target_swa_ring_bytes(KvCacheDType::Bf16), 78 * 1024 * 1024);
+    assert_eq!(draft_swa_ring_bytes(KvCacheDType::Bf16), 40 * 1024 * 1024);
+
+    let plan_1m = plan_muse5090_vram(Muse5090VramRequest {
+        total_vram_bytes: RTX5090_USABLE_VRAM_BYTES,
+        model_weights_bytes: 19_271_653_736,
+        max_seq_len: ContextPreset::Ctx1M.tokens(),
+        max_concurrent_slots: 64,
+        kv_dtype: KvCacheDType::Fp8E4M3,
+        swa_dtype: KvCacheDType::Fp8E4M3,
+        enable_dflash2: true,
+        enable_vision_scratch: true,
+    })
+    .expect("1M x 64 FP8 KV with SWA scales must fit in usable VRAM (32,110 MiB)");
+    assert_eq!(
+        plan_1m.swa_ring_bytes_per_slot,
+        TARGET_SWA_FP8_PAYLOAD + TARGET_SWA_FP8_SCALES + DRAFT_SWA_FP8_PAYLOAD + DRAFT_SWA_FP8_SCALES
+    );
+    assert!(plan_1m.total_committed_bytes <= RTX5090_USABLE_VRAM_BYTES);
+
+    let main_rs = include_str!("../src/main.rs");
+    assert!(
+        main_rs.contains("total_vram_bytes: RTX5090_USABLE_VRAM_BYTES"),
+        "main.rs must plan against RTX5090_USABLE_VRAM_BYTES, not RTX5090_TOTAL_VRAM_BYTES"
+    );
+}
+
+#[test]
+fn tdd_static_cuda_safety_and_server_hygiene_invariants() {
+    let cargo = include_str!("../Cargo.toml");
+    assert!(cargo.contains("[profile.release]"));
+    assert!(cargo.contains("lto = \"thin\""));
+    assert!(cargo.contains("codegen-units = 1"));
+    assert!(cargo.contains("panic = \"abort\""));
+    assert!(cargo.contains("strip = \"symbols\""));
+
+    let cu = include_str!("../kernels/sm120a/muse_glimmer_5090_live_engine.cu");
+    assert!(
+        cu.contains("StreamSyncOnExit") || cu.contains("fail_vis("),
+        "run_vision_encoder must sync stream before dropping pageable h_p on error returns"
+    );
+    assert!(
+        cu.contains("bool project_and_cache_df_context_batch("),
+        "project_and_cache_df_context_batch must return bool so df_ctx_len never advances on failure"
+    );
+    assert!(
+        cu.contains("if (!enable_dflash2 || !df_loaded || n_tot <= 0) return false;"),
+        "project_and_cache_df_context_batch must check parameter n_tot, not undeclared n_tok"
+    );
+    assert!(
+        cu.contains("cudaError_t swz_ae = cudaMalloc(&eng->d_extra_swz, extra_swz_bytes);")
+            && cu.contains("if (swz_ae != cudaSuccess || !eng->d_extra_swz)"),
+        "d_extra_swz allocation must check cudaMalloc result before launching swizzle kernels"
+    );
+    assert!(
+        cu.contains("d_mm_splice_cap") && cu.contains("d_mm_pos_map_cap"),
+        "prefill_chunk_mm must reuse d_mm_splice/d_mm_pos_map buffers instead of per-chunk cudaMalloc/cudaFree"
+    );
+
+    let server_rs = include_str!("../src/server.rs");
+    assert!(
+        !server_rs.contains("MuseTokenizer::byte_fallback_for_test()"),
+        "production server must not silently fall back to byte_fallback_for_test()"
+    );
+    assert!(
+        server_rs.contains(".open("),
+        "server.rs must wire BlindRunCache::open so blind cache does not have 0% hit rate"
+    );
+    assert!(
+        !server_rs.contains("_msgs_mm")
+            && server_rs.contains(
+                "let (msgs_mm, vis_opt) = extract_and_encode_vision_for_messages(&rt_c, &msgs_c)?;\n        let prompt = render_chat_prompt(&msgs_mm,"
+            ),
+        "handle_responses must pass msgs_mm, not discarded msgs_c"
+    );
+    assert!(
+        server_rs.contains("active_cancel: Option<CancelGuard>"),
+        "WS handlers must guard active_cancel with CancelGuard so write errors cancel generation"
+    );
+}
+
+#[test]
+fn tdd_live_ffi_seen_tail_cap_and_single_prefix_hash_parity() {
+    use muse_glimmer_5090::live_gpu_ffi::{
+        MAX_BATCH_SEEN_TOKENS, last_tenant_prefix_hash_64_vision,
+        rolling_tenant_prefix_hashes_64_vision, seen_tail_capped,
+    };
+
+    assert_eq!(MAX_BATCH_SEEN_TOKENS, 4096);
+    let cu = include_str!("../kernels/sm120a/muse_glimmer_5090_live_engine.cu");
+    assert!(cu.contains("static constexpr int kMaxBatchSeen = 4096;"));
+
+    let prompt: Vec<u32> = (0..5000).collect();
+    let generated: Vec<u32> = (10000..10200).collect();
+    let tail = seen_tail_capped(&prompt, &generated, MAX_BATCH_SEEN_TOKENS);
+    assert_eq!(tail.len(), 4096);
+    assert_eq!(&tail[..3896], &prompt[1104..5000]);
+    assert_eq!(&tail[3896..], &generated[..]);
+
+    let full_toks: Vec<u32> = (0..320).collect();
+    let expected = rolling_tenant_prefix_hashes_64_vision("tenant-a", &full_toks, 0x1234).last().copied();
+    let got = last_tenant_prefix_hash_64_vision("tenant-a", &full_toks, 0x1234);
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn tdd_mxf4_blackwell_and_hotpath_kernel_invariants() {
+    let mxf4 = include_str!("../kernels/sm120a/mxf4_m16_sm120a.cuh");
+    assert!(mxf4.contains("s_wsc"), "mxf4 kernel must stage vectorized weight scales in shared memory");
+    assert!(mxf4.contains("mg5090_ld_ef_u4"), "mxf4 scale tile must use vectorized 16B evict-first loads");
+    assert!(
+        !mxf4.contains("if constexpr (HT <= 7)"),
+        "mxf4 kernel must keep double-buffered pipeline enabled at HT == 8"
+    );
+
+    let cu = include_str!("../kernels/sm120a/muse_glimmer_5090_live_engine.cu");
+    let df = include_str!("../kernels/sm120a/dflash2_sm120a.cuh");
+    assert!(
+        !cu.contains("s_v_t[db + 0][j] ="),
+        "prefill attention must not use scalar bank-conflicting s_v_t stores"
+    );
+    assert!(
+        cu.contains("svt_swz_col"),
+        "prefill attention must use bank-conflict-free swizzled s_v_t indexing"
+    );
+    assert!(
+        cu.contains("s_ht[8192]"),
+        "apply_penalties must use O(n_seen) shared-memory packed hash table"
+    );
+    assert!(
+        cu.contains("mg5090_warp_incl_sum_f32") && df.contains("__shfl_up_sync"),
+        "sample_parallel_logits must use warp-parallel prefix scan instead of thread-0 202k expf loop"
+    );
+    assert!(
+        cu.contains("compute_global_decode_splits"),
+        "global decode must dynamically scale split-KV splits for 170 SMs at C=1..4"
+    );
+    assert!(
+        cu.contains("active_l2_profile"),
+        "set_l2_mode must track green-context profile across gctx_dec_stream/gctx_pf_stream"
+    );
+    assert!(
+        cu.contains("gctx_dec_stream[p]"),
+        "set_l2_mode must apply persisting window to active gctx_dec_stream"
+    );
+    assert!(
+        cu.contains("has_df_ctx") && cu.contains("project_and_cache_df_context_batch(stream, draft_k + 1"),
+        "ensure_df_round_graph must capture project_and_cache_df_context inside df_graphs"
+    );
+    assert!(
+        cu.contains("if (ej > 0.0f) osum = fmaf(partial_o["),
+        "merge_gate_bf16 must skip reading partial_o on empty splits to avoid NaN propagation"
+    );
+
+    assert!(
+        !df.contains("if (threadIdx.x != 0) { pdl_launch_dependents(); return; }"),
+        "dflash2 verify kernels must parallelize across warp/block threads"
+    );
+    assert!(
+        df.contains("s_ht[256]"),
+        "dflash2 batch verify penalty scan must use shared-memory candidate hash table"
+    );
+
+    let vis = include_str!("../kernels/sm120a/vision_sm120a.cuh");
+    assert!(
+        !vis.contains("powf(kVisRopeTheta"),
+        "vision RoPE must use precomputed inverse-frequency table instead of per-thread powf"
+    );
+    assert!(vis.contains("kVisRopeInvFreq"));
+    assert!(vis.contains("__CUDA_ARCH__ != 1210"));
+    assert!(
+        vis.contains("cp.async.cg.shared.global.L2::256B"),
+        "vision attention must use tiled async shared-memory loads guarded for sm_120a"
+    );
+
+    let build_rs = include_str!("../build.rs");
+    assert!(build_rs.contains("\"-std=c++17\""));
+}
+
+#[test]
+fn tdd_blind_cache_kv_swa_pages_fp8_bf16_only() {
+    use muse_glimmer_5090::blind_cache::{
+        BlindKvPage, BlindKvPageKind, BlindRunCache, RunKey,
+    };
+    use muse_glimmer_5090::model_config::KvCacheDType;
+
+    let mut bc = BlindRunCache::new(4 * 1024 * 1024);
+    let rk = RunKey::new("alice", "run-kv");
+    let page_fp8 = BlindKvPage {
+        kind: BlindKvPageKind::GlobalKvPage,
+        kv_dtype: KvCacheDType::Fp8E4M3,
+        layer_count: 13,
+        page_tokens: 64,
+        payload: vec![0x3Cu8; 13 * 2 * 2 * 64 * 128],
+        scales_f32_le: vec![0u8; 13 * 2 * 2 * 64 * 4],
+    };
+    assert!(bc.seal_kv_page(rk, 7, b"secret-k", &page_fp8, 60));
+    let opened = bc.open_kv_page(rk, 7, b"secret-k").expect("open sealed FP8 page");
+    assert_eq!(opened, page_fp8);
+    assert!(bc.open_kv_page(rk, 7, b"bad-key").is_none());
+    assert!(bc.open_kv_page(rk, 8, b"secret-k").is_none());
+    assert!(bc.open_kv_page(RunKey::new("bob", "run-kv"), 7, b"secret-k").is_none());
+
+    let page_bf16 = BlindKvPage {
+        kind: BlindKvPageKind::TargetSwa,
+        kv_dtype: KvCacheDType::Bf16,
+        layer_count: 39,
+        page_tokens: 64,
+        payload: vec![0xABu8; 64 * 2],
+        scales_f32_le: Vec::new(),
+    };
+    assert!(bc.seal_kv_page(rk, 9, b"secret-k", &page_bf16, 60));
+    assert_eq!(bc.open_kv_page(rk, 9, b"secret-k"), Some(page_bf16));
+
+    let bad_fp8 = BlindKvPage {
+        kind: BlindKvPageKind::DraftSwa,
+        kv_dtype: KvCacheDType::Fp8E4M3,
+        layer_count: 5,
+        page_tokens: 64,
+        payload: vec![1u8; 32],
+        scales_f32_le: vec![1u8; 3],
+    };
+    assert!(!bc.seal_kv_page(rk, 10, b"secret-k", &bad_fp8, 60));
+
+    let bad_bf16 = BlindKvPage {
+        kind: BlindKvPageKind::TargetSwa,
+        kv_dtype: KvCacheDType::Bf16,
+        layer_count: 1,
+        page_tokens: 64,
+        payload: vec![1u8; 32],
+        scales_f32_le: vec![1u8; 4],
+    };
+    assert!(!bc.seal_kv_page(rk, 11, b"secret-k", &bad_bf16, 60));
+    assert_eq!(bc.erase_run(rk), 2);
+}
+
+#[test]
+fn tdd_incremental_rolling_prefix_hasher_parity() {
+    use muse_glimmer_5090::live_gpu_ffi::{
+        PREFIX_PAGE_TOKENS, RollingPrefixHasher, last_tenant_prefix_hash_64_vision,
+        rolling_tenant_prefix_hashes_64_vision,
+    };
+
+    let toks: Vec<u32> = (0..1537).map(|i| (i * 37 + 11) as u32).collect();
+    let vis_d = 0xDEAD_BEEF_CAFE_BABEu64;
+    let expected_all = rolling_tenant_prefix_hashes_64_vision("tenant-z", &toks, vis_d);
+    let mut rh = RollingPrefixHasher::new("tenant-z", vis_d);
+    assert_eq!(rh.last_aligned_hash(), None);
+
+    rh.advance(&toks[..19]);
+    assert_eq!(rh.last_aligned_hash(), None);
+    rh.advance(&toks[19..130]);
+    assert_eq!(rh.hashed_tokens(), 130);
+    assert_eq!(rh.last_aligned_hash(), Some(expected_all[1]));
+    for chunk in toks[130..].chunks(73) {
+        rh.advance(chunk);
+    }
+    assert_eq!(rh.hashed_tokens(), toks.len());
+    assert_eq!(rh.last_aligned_hash(), expected_all.last().copied());
+    assert_eq!(
+        rh.last_aligned_hash(),
+        last_tenant_prefix_hash_64_vision("tenant-z", &toks, vis_d)
+    );
+
+    let seeded_pages = 5;
+    let mut rh_seed = RollingPrefixHasher::from_aligned_checkpoint(
+        expected_all[seeded_pages - 1],
+        seeded_pages * PREFIX_PAGE_TOKENS,
+    );
+    rh_seed.advance(&toks[seeded_pages * PREFIX_PAGE_TOKENS..]);
+    assert_eq!(rh_seed.last_aligned_hash(), expected_all.last().copied());
+}
+
+#[test]
+fn tdd_tokenizer_code_and_prose_split_boundary_prefix_reuse() {
+    use muse_glimmer_5090::tokenizer::{MuseTokenizer, split_prefix_stable_ranges};
+
+    let tok = MuseTokenizer::byte_fallback_for_test();
+    let code_block = "    let value = compute_step(alpha, beta, gamma);\n"
+        .repeat(400);
+    let commented_punct = "};\n// trailing comment must not break split\n";
+    let base = format!(
+        "<|start|>system<|message|>You are a coding assistant.\n<|eot|><|start|>user<|message|>{code_block}{commented_punct}{code_block}\n\n    fn tail() {{}}\n"
+    );
+    let ranges = split_prefix_stable_ranges(&base);
+    assert!(
+        ranges.len() >= 3,
+        "indented code must split into ~16 KiB stable ranges, got {}",
+        ranges.len()
+    );
+    for &(a, b) in &ranges[..ranges.len() - 1] {
+        if b < base.len() && !base[b..].starts_with("<|start|>") {
+            let next_b = base.as_bytes()[b];
+            assert_eq!(base.as_bytes()[b - 1], b'\n');
+            assert!(!matches!(next_b, b'\n' | b'\r' | b'/'));
+        }
+        assert!(a < b);
+    }
+    let base_ids = tok.encode(&base);
+    let ext = format!("{base}    let extra = 123;\n}};\n// next\n{code_block}");
+    let ext_ranges = split_prefix_stable_ranges(&ext);
+    assert!(ext_ranges.len() >= ranges.len());
+    assert_eq!(
+        &ext_ranges[..ranges.len() - 1],
+        &ranges[..ranges.len() - 1]
+    );
+    let ext_ids = tok.encode(&ext);
+    assert!(ext_ids.starts_with(&base_ids[..base_ids.len() - 1]));
+}
+
+#[test]
+fn tdd_live_engine_removes_unused_kdfblock() {
+    let cu = include_str!("../kernels/sm120a/muse_glimmer_5090_live_engine.cu");
+    assert!(
+        !cu.contains("kDfBlock"),
+        "unused static constexpr kDfBlock must be removed from muse_glimmer_5090_live_engine.cu"
+    );
 }

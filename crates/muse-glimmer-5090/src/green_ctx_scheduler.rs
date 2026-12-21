@@ -166,11 +166,11 @@ impl GreenCtxSchedulerBank {
             }
         } else if input.has_vision_vit || input.prefill_tokens >= HEAVY_MIXED_PREFILL_THRESHOLD_TOKENS {
             if input.active_decode_slots <= 2 {
-                SmPartitionProfile::MegaPrefillMixed
-            } else if input.active_decode_slots <= 8 {
-                SmPartitionProfile::HeavyMixed
-            } else {
                 SmPartitionProfile::BalancedMixed
+            } else if input.active_decode_slots <= 8 {
+                SmPartitionProfile::LightMixed
+            } else {
+                SmPartitionProfile::TinyMixed
             }
         } else if input.active_decode_slots >= 9 {
             SmPartitionProfile::TinyMixed

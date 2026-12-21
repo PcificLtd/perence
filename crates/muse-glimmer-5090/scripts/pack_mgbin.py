@@ -33,8 +33,9 @@ class MgBinWriter:
         self.out_path = out_path
         self.entries = []
         self.cursor = 0
-        self.tmp_path = out_path.with_suffix(".payload.tmp")
+        self.tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
         self.f = open(self.tmp_path, "wb")
+        self.f.seek(DATA_ALIGN)
 
     def add_bytes(
         self,
@@ -83,7 +84,6 @@ class MgBinWriter:
         if tail_pad:
             self.f.write(b"\x00" * tail_pad)
             self.cursor += tail_pad
-        self.f.close()
 
         manifest = {
             "version": 1,
@@ -97,18 +97,13 @@ class MgBinWriter:
         hdr_json = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
         assert 16 + len(hdr_json) <= DATA_ALIGN, f"header too large: {len(hdr_json)}"
 
-        with open(self.out_path, "wb") as out:
-            out.write(MGBIN_MAGIC)
-            out.write(struct.pack("<Q", len(hdr_json)))
-            out.write(hdr_json)
-            out.write(b"\x00" * (DATA_ALIGN - 16 - len(hdr_json)))
-            with open(self.tmp_path, "rb") as inp:
-                while True:
-                    buf = inp.read(64 * 1024 * 1024)
-                    if not buf:
-                        break
-                    out.write(buf)
-        self.tmp_path.unlink()
+        self.f.seek(0)
+        self.f.write(MGBIN_MAGIC)
+        self.f.write(struct.pack("<Q", len(hdr_json)))
+        self.f.write(hdr_json)
+        self.f.write(b"\x00" * (DATA_ALIGN - 16 - len(hdr_json)))
+        self.f.close()
+        self.tmp_path.replace(self.out_path)
 
 
 class ShardLoader:
@@ -144,6 +139,7 @@ def pack_fused_nvfp4(
     loader: ShardLoader,
     out_prefix: str,
     keys: list[str],
+    write_linear: bool = True,
     write_swizzled: bool = False,
     device: str = "cuda",
 ):
@@ -162,7 +158,8 @@ def pack_fused_nvfp4(
     s_cat = torch.cat(s_parts, dim=0) if len(s_parts) > 1 else s_parts[0]
 
     w.add_tensor(f"{out_prefix}.w", "Nvfp4Data", w_cat, tensor_scale=s2, input_scale=in_s)
-    w.add_tensor(f"{out_prefix}.s", "Nvfp4ScalesLinear", s_cat, tensor_scale=s2, input_scale=in_s)
+    if write_linear:
+        w.add_tensor(f"{out_prefix}.s", "Nvfp4ScalesLinear", s_cat, tensor_scale=s2, input_scale=in_s)
     if write_swizzled:
         swz = swizzle_scales_128x4_gpu(s_cat.to(device))
         w.add_tensor(f"{out_prefix}.s_swz", "Nvfp4ScalesSwizzled", swz, tensor_scale=s2, input_scale=in_s)
@@ -229,9 +226,17 @@ def main():
             tload,
             f"l{l}.ffn_gu",
             [f"{p}.mlp.gate_proj", f"{p}.mlp.up_proj"],
-            write_swizzled=True,
+            write_linear=True,
+            write_swizzled=False,
         )
-        pack_fused_nvfp4(w, tload, f"l{l}.ffn_down", [f"{p}.mlp.down_proj"], write_swizzled=True)
+        pack_fused_nvfp4(
+            w,
+            tload,
+            f"l{l}.ffn_down",
+            [f"{p}.mlp.down_proj"],
+            write_linear=True,
+            write_swizzled=False,
+        )
         for nm, short in [
             ("input_layernorm", "norm_in"),
             ("post_attention_layernorm", "norm_post_attn"),
@@ -297,7 +302,14 @@ def main():
                 [f"{vp}.attn.q_proj", f"{vp}.attn.k_proj", f"{vp}.attn.v_proj"],
             )
             pack_mxfp8_cat(w, tload, f"vis{vl}.o", [f"{vp}.attn.proj"])
-            pack_fused_nvfp4(w, tload, f"vis{vl}.fc1", [f"{vp}.mlp.fc1"], write_swizzled=True)
+            pack_fused_nvfp4(
+                w,
+                tload,
+                f"vis{vl}.fc1",
+                [f"{vp}.mlp.fc1"],
+                write_linear=False,
+                write_swizzled=True,
+            )
             w.add_tensor(f"vis{vl}.fc1.b", "Bf16", tload.get(f"{vp}.mlp.fc1.bias"))
             pack_mxfp8_cat(w, tload, f"vis{vl}.fc2", [f"{vp}.mlp.fc2"])
 

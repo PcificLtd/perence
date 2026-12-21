@@ -1,4 +1,4 @@
-use muse_glimmer_5090::RTX5090_TOTAL_VRAM_BYTES;
+use muse_glimmer_5090::RTX5090_USABLE_VRAM_BYTES;
 use muse_glimmer_5090::model_config::{KvCacheDType, ReasoningEffort};
 use muse_glimmer_5090::server::{ServerConfig, run_server};
 use muse_glimmer_5090::vram_planner::{
@@ -145,7 +145,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let plan = plan_muse5090_vram(Muse5090VramRequest {
-        total_vram_bytes: RTX5090_TOTAL_VRAM_BYTES,
+        total_vram_bytes: RTX5090_USABLE_VRAM_BYTES,
         model_weights_bytes: 19_271_653_736,
         max_seq_len: cfg.context_preset.tokens(),
         max_concurrent_slots: cfg.max_concurrent_slots,

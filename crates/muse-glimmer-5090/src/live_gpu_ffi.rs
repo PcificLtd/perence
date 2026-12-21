@@ -45,10 +45,10 @@ pub const fn should_snapshot_prefix_boundary(pos: usize) -> bool {
     if pos == 0 || !pos.is_multiple_of(PREFIX_PAGE_TOKENS) {
         return false;
     }
-    if pos <= 4_096 {
+    if pos <= 8_192 {
         pos.is_multiple_of(512)
     } else if pos <= 32_768 {
-        pos.is_multiple_of(2_048)
+        pos.is_multiple_of(1_024)
     } else {
         pos.is_multiple_of(8_192)
     }
@@ -92,34 +92,42 @@ pub fn plan_prefill(
     let hw_cap = max_prefill_tok.max(512);
     if active_decoders > 0 {
         let cap = match active_decoders {
-            1..=2 => 512,
-            3..=8 => 256,
+            1..=2 => 128,
+            3..=8 => 128,
             _ => 128,
+        };
+        let eff_tok = remaining_tokens.min(cap.min(hw_cap));
+        let attn_tile = if eff_tok >= 64 {
+            PrefillAttnTile::Tile8Fp8
+        } else {
+            PrefillAttnTile::Tile4
         };
         return PrefillPlan {
             chunk_cap: cap.min(hw_cap),
-            attn_tile: PrefillAttnTile::Tile4,
+            attn_tile,
         };
     }
-    let mut cap = if pos < 190_000 {
-        4_096
-    } else if pos < 380_000 {
+    let mut cap = if pos < 300_000 {
+        4_032
+    } else if pos < 450_000 {
         2_048
     } else if pos < 760_000 {
         1_024
     } else {
         512
     };
-    if free_vram_bytes < (1536usize << 20) {
+    if free_vram_bytes < (1024usize << 20) {
         cap = cap.min(512);
-    } else if free_vram_bytes < (3072usize << 20) {
+    } else if free_vram_bytes < (1792usize << 20) {
         cap = cap.min(1_024);
-    } else if free_vram_bytes < (4608usize << 20) {
+    } else if free_vram_bytes < (2560usize << 20) {
         cap = cap.min(2_048);
     }
     cap = cap.min(hw_cap);
     let eff_tok = remaining_tokens.min(cap);
-    let attn_tile = if eff_tok >= 128 {
+    let attn_tile = if eff_tok >= 256 {
+        PrefillAttnTile::Tile16Fp8
+    } else if eff_tok >= 128 {
         PrefillAttnTile::Tile8Fp8
     } else {
         PrefillAttnTile::Tile4
@@ -205,7 +213,7 @@ pub enum RequestPriority {
 
 #[derive(Debug, Clone)]
 pub struct VisionInputBatch {
-    pub embeds_bf16: Vec<u16>,
+    pub embeds_bf16: Arc<[u16]>,
     pub n_vis_tokens: usize,
     pub mm_pos_map: Vec<i32>,
 }
@@ -248,6 +256,91 @@ pub fn rolling_tenant_prefix_hashes_64_vision(
             out.push(h);
         }
     }
+    out
+}
+
+pub fn last_tenant_prefix_hash_64_vision(
+    tenant_id: &str,
+    tokens: &[u32],
+    vision_digest: u64,
+) -> Option<u64> {
+    let aligned = (tokens.len() / PREFIX_PAGE_TOKENS) * PREFIX_PAGE_TOKENS;
+    if aligned == 0 {
+        return None;
+    }
+    let mut seed = fast_hash_bytes_runtime(tenant_id.as_bytes()) ^ 0x5090_0001;
+    if vision_digest != 0 {
+        seed ^= splitmix64(vision_digest ^ 0xA1B2_C3D4_E5F6_0718);
+    }
+    let mut h = splitmix64(seed);
+    for &t in &tokens[..aligned] {
+        h = splitmix64(h ^ (t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+    Some(h)
+}
+
+pub struct RollingPrefixHasher {
+    state: u64,
+    hashed_len: usize,
+    aligned_state: Option<u64>,
+}
+
+impl RollingPrefixHasher {
+    pub fn new(tenant_id: &str, vision_digest: u64) -> Self {
+        let mut seed = fast_hash_bytes_runtime(tenant_id.as_bytes()) ^ 0x5090_0001;
+        if vision_digest != 0 {
+            seed ^= splitmix64(vision_digest ^ 0xA1B2_C3D4_E5F6_0718);
+        }
+        Self {
+            state: splitmix64(seed),
+            hashed_len: 0,
+            aligned_state: None,
+        }
+    }
+
+    pub fn from_aligned_checkpoint(state: u64, hashed_len: usize) -> Self {
+        Self {
+            state,
+            hashed_len,
+            aligned_state: (hashed_len > 0 && hashed_len.is_multiple_of(PREFIX_PAGE_TOKENS))
+                .then_some(state),
+        }
+    }
+
+    #[inline]
+    pub fn hashed_tokens(&self) -> usize {
+        self.hashed_len
+    }
+
+    #[inline]
+    pub fn advance(&mut self, tokens: &[u32]) {
+        for &t in tokens {
+            self.state = splitmix64(self.state ^ (t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            self.hashed_len += 1;
+            if self.hashed_len.is_multiple_of(PREFIX_PAGE_TOKENS) {
+                self.aligned_state = Some(self.state);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn last_aligned_hash(&self) -> Option<u64> {
+        self.aligned_state
+    }
+}
+
+pub const MAX_BATCH_SEEN_TOKENS: usize = 4096;
+
+pub fn seen_tail_capped(prompt_tokens: &[u32], generated_tokens: &[u32], cap: usize) -> Vec<u32> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let g_take = generated_tokens.len().min(cap);
+    let p_cap = cap - g_take;
+    let p_take = prompt_tokens.len().min(p_cap);
+    let mut out = Vec::with_capacity(p_take + g_take);
+    out.extend_from_slice(&prompt_tokens[prompt_tokens.len() - p_take..]);
+    out.extend_from_slice(&generated_tokens[generated_tokens.len() - g_take..]);
     out
 }
 
@@ -365,9 +458,6 @@ pub enum WorkerCommand {
     DeleteRunCache {
         tenant_id: String,
         run_id: String,
-        ack: oneshot::Sender<usize>,
-    },
-    ClearCache {
         ack: oneshot::Sender<usize>,
     },
 }
@@ -489,12 +579,6 @@ impl WorkerHandle {
             run_id,
             ack,
         });
-        rx
-    }
-
-    pub fn clear_cache(&self) -> oneshot::Receiver<usize> {
-        let (ack, rx) = oneshot::channel();
-        let _ = self.tx.send(WorkerCommand::ClearCache { ack });
         rx
     }
 }
@@ -821,20 +905,6 @@ impl LiveGpuEngine {
         {
             usize::MAX
         }
-    }
-
-    pub fn set_l2_mode(&self, active_slots: usize, slot_idx: usize, pin_swa: bool) {
-        #[cfg(feature = "cuda")]
-        unsafe {
-            ffi::mg5090_engine_set_l2_mode(
-                self.ptr,
-                active_slots as i32,
-                slot_idx as i32,
-                i32::from(pin_swa),
-            );
-        }
-        #[cfg(not(feature = "cuda"))]
-        let _ = (active_slots, slot_idx, pin_swa);
     }
 
     pub fn free_kv_pages(&self) -> usize {
@@ -1710,6 +1780,8 @@ struct SlotState {
     run_id: Option<String>,
     prompt_tokens: Vec<u32>,
     prefix_hashes: Vec<u64>,
+    vision_digest: u64,
+    prefix_hasher: RollingPrefixHasher,
     vision: Option<VisionInputBatch>,
     priority: RequestPriority,
     admitted_gen: Option<u64>,
@@ -1733,6 +1805,7 @@ struct SlotState {
     dflash_rounds_total: u64,
     dflash_ctrl: AdaptiveDFlashController,
     loop_guard: LiveLoopGuard,
+    pending_df_sync: Vec<(u32, i32)>,
 }
 
 impl SlotState {
@@ -1753,17 +1826,15 @@ impl SlotState {
         if !self.sampling.has_penalties() && !self.loop_guard.has_active_boost() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(self.prompt_tokens.len().min(2048) + self.generated_tokens.len().min(2048));
-        let p_start = self.prompt_tokens.len().saturating_sub(2048);
-        out.extend_from_slice(&self.prompt_tokens[p_start..]);
-        let g_start = self.generated_tokens.len().saturating_sub(2048);
-        out.extend_from_slice(&self.generated_tokens[g_start..]);
-        out
+        seen_tail_capped(&self.prompt_tokens, &self.generated_tokens, 4096)
     }
-}
 
-pub fn spawn_gpu_worker(engine: Arc<LiveGpuEngine>) -> WorkerHandle {
-    spawn_gpu_worker_with_mode(engine, PrefixCacheMode::Gpu)
+    fn seen_tail_for_batch(&self) -> Vec<u32> {
+        if !self.sampling.has_penalties() && !self.loop_guard.has_active_boost() {
+            return Vec::new();
+        }
+        seen_tail_capped(&self.prompt_tokens, &self.generated_tokens, MAX_BATCH_SEEN_TOKENS)
+    }
 }
 
 pub fn spawn_gpu_worker_with_mode(
@@ -1909,6 +1980,12 @@ fn run_gpu_worker_loop(
     let bdf_adapt = std::env::var("MG5090_BDF_ADAPT")
         .map(|v| v != "0")
         .unwrap_or(true);
+    let overlap_enabled = std::env::var("MG5090_OVERLAP")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let bdf_split_32 = std::env::var("MG5090_BDF_SPLIT32")
+        .map(|v| v != "0")
+        .unwrap_or(false);
     let prefill_tile_override = std::env::var("MG5090_PREFILL_TILE")
         .ok()
         .and_then(|v| parse_prefill_tile_override(&v))
@@ -2013,13 +2090,6 @@ fn run_gpu_worker_loop(
                         });
                         let _ = ack.send(removed);
                     }
-                    WorkerCommand::ClearCache { ack } => {
-                        let removed = snaps.len();
-                        for (_, m) in snaps.drain() {
-                            engine.free_snapshot(m.snap_id);
-                        }
-                        let _ = ack.send(removed);
-                    }
                 },
                 Err(_) => {
                     ecu_stop.store(true, Ordering::Relaxed);
@@ -2050,13 +2120,6 @@ fn run_gpu_worker_loop(
                         }
                         !drop_it
                     });
-                    let _ = ack.send(removed);
-                }
-                WorkerCommand::ClearCache { ack } => {
-                    let removed = snaps.len();
-                    for (_, m) in snaps.drain() {
-                        engine.free_snapshot(m.snap_id);
-                    }
                     let _ = ack.send(removed);
                 }
             }
@@ -2107,7 +2170,6 @@ fn run_gpu_worker_loop(
             let eff_cache = allow_cache && cache_mode != PrefixCacheMode::Off;
             let vis_digest = vision.as_ref().map_or(0u64, VisionInputBatch::digest);
             let slot = free_slots.pop().unwrap();
-            engine.reset_slot(slot);
             let hashes = if vis_digest != 0 {
                 if eff_cache {
                     rolling_tenant_prefix_hashes_64_vision(&tenant_id, &tokens, vis_digest)
@@ -2136,12 +2198,29 @@ fn run_gpu_worker_loop(
                     restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 }
             }
+            if reused == 0 {
+                engine.reset_slot(slot);
+            }
+            let prefix_hasher = if let Some(&last_h) = hashes.last() {
+                let aligned = hashes.len() * PREFIX_PAGE_TOKENS;
+                let mut h = RollingPrefixHasher::from_aligned_checkpoint(last_h, aligned);
+                if aligned < tokens.len() {
+                    h.advance(&tokens[aligned..]);
+                }
+                h
+            } else {
+                let mut h = RollingPrefixHasher::new(&tenant_id, vis_digest);
+                h.advance(&tokens);
+                h
+            };
             in_progress.push(SlotState {
                 slot,
                 tenant_id,
                 run_id,
                 prompt_tokens: tokens,
                 prefix_hashes: hashes,
+                vision_digest: vis_digest,
+                prefix_hasher,
                 vision,
                 priority,
                 admitted_gen,
@@ -2165,6 +2244,7 @@ fn run_gpu_worker_loop(
                 dflash_rounds_total: 0,
                 dflash_ctrl: AdaptiveDFlashController::new(if fixed_dflash_k { DFLASH2_BLOCK_SIZE } else { start_dflash_k }),
                 loop_guard: LiveLoopGuard::new(),
+                pending_df_sync: Vec::new(),
             });
         }
 
@@ -2197,7 +2277,6 @@ fn run_gpu_worker_loop(
                     )
                 });
                 let slot = free_slots.pop().unwrap();
-                engine.reset_slot(slot);
                 let (dummy_tx, _) = tmpsc::channel(1);
                 let mut reused = 0usize;
                 let mut restore_ms = 0.0f64;
@@ -2210,6 +2289,9 @@ fn run_gpu_worker_loop(
                         restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     }
                 }
+                if reused == 0 {
+                    engine.reset_slot(slot);
+                }
                 if reused == aligned {
                     engine.reset_slot(slot);
                     free_slots.push(slot);
@@ -2221,12 +2303,27 @@ fn run_gpu_worker_loop(
                         prefill_ms: 0.0,
                     });
                 } else {
+                    let prompt_aligned = tokens[..aligned].to_vec();
+                    let prefix_hasher = if let Some(&last_h) = hashes.last() {
+                        let h_len = hashes.len() * PREFIX_PAGE_TOKENS;
+                        let mut h = RollingPrefixHasher::from_aligned_checkpoint(last_h, h_len);
+                        if h_len < prompt_aligned.len() {
+                            h.advance(&prompt_aligned[h_len..]);
+                        }
+                        h
+                    } else {
+                        let mut h = RollingPrefixHasher::new(&tenant_id, 0);
+                        h.advance(&prompt_aligned);
+                        h
+                    };
                     in_progress.push(SlotState {
                         slot,
                         tenant_id,
                         run_id,
-                        prompt_tokens: tokens[..aligned].to_vec(),
+                        prompt_tokens: prompt_aligned,
                         prefix_hashes: hashes,
+                        vision_digest: 0,
+                        prefix_hasher,
                         vision: None,
                         priority: RequestPriority::Background,
                         admitted_gen: None,
@@ -2250,6 +2347,7 @@ fn run_gpu_worker_loop(
                         dflash_rounds_total: 0,
                         dflash_ctrl: AdaptiveDFlashController::new(if fixed_dflash_k { DFLASH2_BLOCK_SIZE } else { start_dflash_k }),
                         loop_guard: LiveLoopGuard::new(),
+                        pending_df_sync: Vec::new(),
                     });
                 }
             }
@@ -2327,13 +2425,23 @@ fn run_gpu_worker_loop(
             let mut take = rem.min(chunk_cap);
             let end_pos = st.prefilled + take;
             let align_end = (end_pos / PREFIX_PAGE_TOKENS) * PREFIX_PAGE_TOKENS;
+            let align_prev = align_end.saturating_sub(PREFIX_PAGE_TOKENS);
+            let skip_tail_end = st.prompt_tokens.len().saturating_sub(align_end) <= 48;
+            let force_tail_prev = st.allow_cache
+                && !st.is_warm_only
+                && end_pos == st.prompt_tokens.len()
+                && align_prev > st.prefilled
+                && align_prev >= 512;
             let force_tail_snap = st.allow_cache
                 && !st.is_warm_only
+                && !skip_tail_end
                 && end_pos == st.prompt_tokens.len()
                 && align_end > st.prefilled
                 && align_end < end_pos
                 && align_end >= PREFIX_PAGE_TOKENS;
-            if force_tail_snap {
+            if force_tail_prev {
+                take = align_prev - st.prefilled;
+            } else if force_tail_snap {
                 take = align_end - st.prefilled;
             }
             let is_last_chunk = st.prefilled + take == st.prompt_tokens.len();
@@ -2343,15 +2451,13 @@ fn run_gpu_worker_loop(
                 prefill_tokens: rem,
                 has_vision_vit: st.vision.is_some(),
             });
-            let use_overlap = st.vision.is_none()
+            let use_overlap = overlap_enabled
+                && st.vision.is_none()
                 && matches!(decision, MixedDispatchMode::GreenContextOverlap(_))
                 && engine.green_ctx_ready()
                 && !active.is_empty()
-                && active.len() <= 16
-                && rem >= PREFILL_INTERLEAVE_CHUNK
-                && std::env::var("MG5090_OVERLAP")
-                    .map(|v| v != "0")
-                    .unwrap_or(true);
+                && active.len() <= 32
+                && rem >= PREFILL_INTERLEAVE_CHUNK;
 
             let pf_slice = &st.prompt_tokens[st.prefilled..st.prefilled + take];
             let pf_seen = st.seen_tail();
@@ -2384,6 +2490,10 @@ fn run_gpu_worker_loop(
                 let top_ks_v: Vec<i32> = active.iter().map(|s| s.sampling.top_k as i32).collect();
                 let min_ps_v: Vec<f32> = active.iter().map(|s| s.sampling.min_p).collect();
                 let base_seeds_v: Vec<u64> = active.iter().map(|s| s.sampling.seed).collect();
+                let active_txs: Vec<tmpsc::Sender<WorkerEvent>> =
+                    active.iter().map(|s| s.tx.clone()).collect();
+                let active_stop_eos: Vec<bool> =
+                    active.iter().map(|s| s.sampling.stop_eos).collect();
                 let rem_caps: Vec<usize> = active
                     .iter()
                     .map(|s| s.sampling.max_new_tokens.saturating_sub(s.generated))
@@ -2426,11 +2536,16 @@ fn run_gpu_worker_loop(
                                 &solo_seen,
                             ) {
                                 Ok(tok) => {
+                                    let _ = active_txs[0].try_send(WorkerEvent::Token {
+                                        token_id: tok,
+                                        dflash_accepted: 0,
+                                        dflash_proposed: 0,
+                                    });
                                     sync_triples.push((slots_v[0], cur_toks[0], cur_pos[0]));
                                     cur_toks[0] = tok;
                                     cur_pos[0] += 1;
                                     acc_outs.push(vec![tok]);
-                                    if tok == EOS_TOKEN_ID || tok == EOT_TOKEN_ID {
+                                    if active_stop_eos[0] && (tok == EOS_TOKEN_ID || tok == EOT_TOKEN_ID) {
                                         break;
                                     }
                                 }
@@ -2456,10 +2571,15 @@ fn run_gpu_worker_loop(
                                 Ok(vs) => {
                                     let mut hit_eos = false;
                                     for (j, &t) in vs.iter().enumerate() {
+                                        let _ = active_txs[j].try_send(WorkerEvent::Token {
+                                            token_id: t,
+                                            dflash_accepted: 0,
+                                            dflash_proposed: 0,
+                                        });
                                         sync_triples.push((slots_v[j], cur_toks[j], cur_pos[j]));
                                         cur_toks[j] = t;
                                         cur_pos[j] += 1;
-                                        if t == EOS_TOKEN_ID || t == EOT_TOKEN_ID {
+                                        if active_stop_eos[j] && (t == EOS_TOKEN_ID || t == EOT_TOKEN_ID) {
                                             hit_eos = true;
                                         }
                                     }
@@ -2495,11 +2615,6 @@ fn run_gpu_worker_loop(
                             s.generated += 1;
                             s.generated_tokens.push(tok);
                             comp_added += 1;
-                            let _ = s.tx.try_send(WorkerEvent::Token {
-                                token_id: tok,
-                                dflash_accepted: 0,
-                                dflash_proposed: 0,
-                            });
                             if (s.sampling.stop_eos
                                 && (tok == EOS_TOKEN_ID || tok == EOT_TOKEN_ID))
                                 || s.generated >= s.sampling.max_new_tokens
@@ -2542,18 +2657,28 @@ fn run_gpu_worker_loop(
                         free_slots.push(f.slot);
                     }
                     if engine.enable_dflash2 && !sync_triples.is_empty() && !active.is_empty() {
-                        let mut s_sl = Vec::with_capacity(sync_triples.len());
-                        let mut s_tk = Vec::with_capacity(sync_triples.len());
-                        let mut s_po = Vec::with_capacity(sync_triples.len());
                         for (sl, tk, po) in sync_triples {
-                            if !dead_slots.contains(&sl) {
-                                s_sl.push(sl);
-                                s_tk.push(tk);
-                                s_po.push(po);
+                            if !dead_slots.contains(&sl)
+                                && let Some(s) = active.iter_mut().find(|x| x.slot as i32 == sl)
+                            {
+                                s.pending_df_sync.push((tk, po));
                             }
                         }
-                        if !s_sl.is_empty() {
-                            let _ = engine.sync_df_ctx(&s_sl, &s_tk, &s_po);
+                        let need_flush = active.iter().any(|s| s.pending_df_sync.len() >= 256);
+                        if need_flush {
+                            let mut s_sl = Vec::new();
+                            let mut s_tk = Vec::new();
+                            let mut s_po = Vec::new();
+                            for s in active.iter_mut() {
+                                for (tk, po) in s.pending_df_sync.drain(..) {
+                                    s_sl.push(s.slot as i32);
+                                    s_tk.push(tk);
+                                    s_po.push(po);
+                                }
+                            }
+                            if !s_sl.is_empty() {
+                                let _ = engine.sync_df_ctx(&s_sl, &s_tk, &s_po);
+                            }
                         }
                     }
                 }
@@ -2565,7 +2690,7 @@ fn run_gpu_worker_loop(
                     sub_map.copy_from_slice(&vis.mm_pos_map[start..end]);
                 }
                 let sub_vis = VisionInputBatch {
-                    embeds_bf16: vis.embeds_bf16.clone(),
+                    embeds_bf16: Arc::clone(&vis.embeds_bf16),
                     n_vis_tokens: vis.n_vis_tokens,
                     mm_pos_map: sub_map,
                 };
@@ -2606,7 +2731,7 @@ fn run_gpu_worker_loop(
                         && st.prefilled.is_multiple_of(PREFIX_PAGE_TOKENS)
                         && st.prefilled > st.reused_tokens
                         && (should_snapshot_prefix_boundary(st.prefilled)
-                            || (st.prefilled + PREFIX_PAGE_TOKENS > st.prompt_tokens.len()));
+                            || (st.prefilled + 2 * PREFIX_PAGE_TOKENS > st.prompt_tokens.len()));
                     if snap_here {
                         let sid = engine.snapshot_slot(st.slot, st.prefilled);
                         if sid >= 0 {
@@ -2624,7 +2749,7 @@ fn run_gpu_worker_loop(
                                         run_id: st.run_id.clone(),
                                         prefix_len: st.prefilled,
                                         prefix_tokens: st.prompt_tokens[..st.prefilled].to_vec(),
-                                        vision_digest: st.vision.as_ref().map_or(0u64, VisionInputBatch::digest),
+                                        vision_digest: st.vision_digest,
                                         is_pinned: st.is_warm_only && st.prefilled <= 2048,
                                         last_used: clock,
                                     },
@@ -2636,7 +2761,7 @@ fn run_gpu_worker_loop(
                     }
                     if is_last_chunk {
                         if st.is_warm_only {
-                            if max_host_snaps > 0 {
+                            if max_host_snaps > 0 && !snap_here {
                                 let sid = engine.snapshot_slot(st.slot, st.prefilled);
                                 if sid >= 0 {
                                     if let Some(&h) = st.prefix_hashes.last() {
@@ -2748,7 +2873,38 @@ fn run_gpu_worker_loop(
             engine.set_l2_pin_mode(active.len(), active[0].slot, pin_mode);
         }
 
-        if !ran_decode_overlap && active.len() == 1 {
+        if !ran_decode_overlap && engine.enable_dflash2 && !active.is_empty() {
+            let max_rem_active = active
+                .iter()
+                .map(|s| s.sampling.max_new_tokens.saturating_sub(s.generated))
+                .max()
+                .unwrap_or(0);
+            let any_pending = active.iter().any(|s| !s.pending_df_sync.is_empty());
+            if any_pending && max_rem_active > 32 {
+                let mut s_sl = Vec::new();
+                let mut s_tk = Vec::new();
+                let mut s_po = Vec::new();
+                for s in active.iter_mut() {
+                    for (tk, po) in s.pending_df_sync.drain(..) {
+                        s_sl.push(s.slot as i32);
+                        s_tk.push(tk);
+                        s_po.push(po);
+                    }
+                }
+                if !s_sl.is_empty() {
+                    let _ = engine.sync_df_ctx(&s_sl, &s_tk, &s_po);
+                }
+            }
+        }
+        let coalesce_burst_prefill = !ran_decode_overlap
+            && !in_progress.is_empty()
+            && !active.is_empty()
+            && active.len() < 32
+            && active.iter().all(|s| s.generated <= 1 && s.t_start.elapsed().as_millis() < 250)
+            && in_progress
+                .iter()
+                .any(|s| s.prompt_tokens.len().saturating_sub(s.prefilled) <= PREFILL_INTERLEAVE_CHUNK);
+        if !coalesce_burst_prefill && !ran_decode_overlap && active.len() == 1 {
             let rem_tokens = active[0]
                 .sampling
                 .max_new_tokens
@@ -2804,16 +2960,18 @@ fn run_gpu_worker_loop(
                                 };
                                 if fence_ok {
                                     let dec_n = s.pos - s.prompt_tokens.len();
-                                    let mut full = Vec::with_capacity(s.pos);
-                                    full.extend_from_slice(&s.prompt_tokens);
-                                    full.extend_from_slice(&s.generated_tokens[..dec_n]);
-                                    let vis_d = s.vision.as_ref().map_or(0u64, VisionInputBatch::digest);
-                                    let hs = rolling_tenant_prefix_hashes_64_vision(
-                                        &s.tenant_id,
-                                        &full,
-                                        vis_d,
-                                    );
-                                    if let Some(&h) = hs.last() {
+                                    let already = s
+                                        .prefix_hasher
+                                        .hashed_tokens()
+                                        .saturating_sub(s.prompt_tokens.len());
+                                    if dec_n > already {
+                                        s.prefix_hasher.advance(&s.generated_tokens[already..dec_n]);
+                                    }
+                                    let vis_d = s.vision_digest;
+                                    if let Some(h) = s.prefix_hasher.last_aligned_hash() {
+                                        let mut full = Vec::with_capacity(s.pos);
+                                        full.extend_from_slice(&s.prompt_tokens);
+                                        full.extend_from_slice(&s.generated_tokens[..dec_n]);
                                         let sid = engine.snapshot_slot(s.slot, s.pos);
                                         if sid >= 0 {
                                             clock += 1;
@@ -2958,7 +3116,7 @@ fn run_gpu_worker_loop(
                     }
                 }
             }
-        } else if !ran_decode_overlap && active.len() >= 2 {
+        } else if !coalesce_burst_prefill && !ran_decode_overlap && active.len() >= 2 {
             let slots: Vec<i32> = active.iter().map(|s| s.slot as i32).collect();
             let in_toks: Vec<u32> = active.iter().map(|s| s.last_tok).collect();
             let positions: Vec<i32> = active.iter().map(|s| s.pos as i32).collect();
@@ -2979,7 +3137,7 @@ fn run_gpu_worker_loop(
                 .map(|s| s.sampling.seed.wrapping_add(s.pos as u64))
                 .collect();
             let any_pen = eff_samps.iter().any(|sp| sp.has_penalties());
-            let seen_stride = if any_pen { 256usize } else { 0usize };
+            let seen_stride = if any_pen { MAX_BATCH_SEEN_TOKENS } else { 0usize };
             let mut seen_toks_flat = if any_pen {
                 vec![0u32; active.len() * seen_stride]
             } else {
@@ -2988,11 +3146,10 @@ fn run_gpu_worker_loop(
             let mut n_seen_arr = vec![0i32; active.len()];
             if any_pen {
                 for (i, s) in active.iter().enumerate() {
-                    let tail = s.seen_tail();
+                    let tail = s.seen_tail_for_batch();
                     let n = tail.len().min(seen_stride);
-                    let src_start = tail.len().saturating_sub(n);
                     seen_toks_flat[i * seen_stride..i * seen_stride + n]
-                        .copy_from_slice(&tail[src_start..]);
+                        .copy_from_slice(&tail[tail.len() - n..]);
                     n_seen_arr[i] = n as i32;
                 }
             }
@@ -3001,8 +3158,21 @@ fn run_gpu_worker_loop(
                 .map(|s| s.sampling.max_new_tokens.saturating_sub(s.generated))
                 .max()
                 .unwrap_or(0);
+            let split_bdf_groups: Vec<std::ops::Range<usize>> = if bdf_split_32
+                && engine.enable_dflash2
+                && bdf_enabled
+                && max_rem >= 2
+                && active.len() > 16
+                && active.len() <= 32
+            {
+                vec![0..16, 16..active.len()]
+            } else {
+                Vec::new()
+            };
             let mut bdf_k = if engine.enable_dflash2 && bdf_enabled && max_rem >= 2 {
-                if bdf_adapt {
+                if !split_bdf_groups.is_empty() {
+                    3
+                } else if bdf_adapt {
                     bdf_ctrl.k_for_slots(active.len(), bdf_max_b)
                 } else {
                     batched_dflash_k_for_slots(active.len(), bdf_max_b)
@@ -3031,162 +3201,183 @@ fn run_gpu_worker_loop(
             }
             if bdf_k >= 1 {
                 let raw_bdf_k = bdf_k;
-                let t_bdf_round = Instant::now();
-                match engine.decode_dflash2_batch_round(
-                    &slots,
-                    &in_toks,
-                    &positions,
-                    bdf_k,
-                    &temps,
-                    &top_ps,
-                    &top_ks,
-                    &min_ps,
-                    &seeds,
-                    &rep_pens,
-                    &freq_pens,
-                    &pres_pens,
-                    &seen_toks_flat,
-                    &n_seen_arr,
-                    seen_stride,
-                ) {
-                    Ok((tok_vecs, acc_vec)) => {
-                        let round_ms = t_bdf_round.elapsed().as_secs_f64() * 1000.0;
-                        if bdf_adapt && bdf_k_override.is_none() && !acc_vec.is_empty() {
-                            let total_committed: usize =
-                                acc_vec.iter().map(|&a| a.min(bdf_k) + 1).sum();
-                            bdf_ctrl.observe_batch_round(
-                                active.len(),
-                                raw_bdf_k,
-                                total_committed,
-                                round_ms,
-                            );
-                            if gov_log {
-                                gov_rounds_seen += 1;
-                                if gov_rounds_seen.is_multiple_of(16) {
-                                    eprintln!(
-                                        "MG5090_GOV c={} used={} comm={} ms={:.2} next={}",
-                                        active.len(),
-                                        bdf_k,
-                                        total_committed,
-                                        round_ms,
-                                        bdf_ctrl.k_for_slots(active.len(), bdf_max_b)
-                                    );
+                let groups: Vec<std::ops::Range<usize>> = if split_bdf_groups.is_empty() {
+                    std::iter::once(0..active.len()).collect()
+                } else {
+                    split_bdf_groups
+                };
+                let mut done_indices = Vec::new();
+                let mut err_msg: Option<String> = None;
+                for g in groups {
+                    let t_bdf_round = Instant::now();
+                    let flat_start = g.start * seen_stride;
+                    let flat_end = g.end * seen_stride;
+                    let g_len = g.end - g.start;
+                    match engine.decode_dflash2_batch_round(
+                        &slots[g.clone()],
+                        &in_toks[g.clone()],
+                        &positions[g.clone()],
+                        bdf_k,
+                        &temps[g.clone()],
+                        &top_ps[g.clone()],
+                        &top_ks[g.clone()],
+                        &min_ps[g.clone()],
+                        &seeds[g.clone()],
+                        &rep_pens[g.clone()],
+                        &freq_pens[g.clone()],
+                        &pres_pens[g.clone()],
+                        &seen_toks_flat[flat_start..flat_end],
+                        &n_seen_arr[g.clone()],
+                        seen_stride,
+                    ) {
+                        Ok((tok_vecs, acc_vec)) => {
+                            let round_ms = t_bdf_round.elapsed().as_secs_f64() * 1000.0;
+                            if bdf_adapt && bdf_k_override.is_none() && g_len <= 16 && !acc_vec.is_empty() && active.len() <= 16 {
+                                let total_committed: usize =
+                                    acc_vec.iter().map(|&a| a.min(bdf_k) + 1).sum();
+                                bdf_ctrl.observe_batch_round(
+                                    active.len(),
+                                    raw_bdf_k,
+                                    total_committed,
+                                    round_ms,
+                                );
+                                if gov_log {
+                                    gov_rounds_seen += 1;
+                                    if gov_rounds_seen.is_multiple_of(16) {
+                                        eprintln!(
+                                            "MG5090_GOV c={} used={} comm={} ms={:.2} next={}",
+                                            active.len(),
+                                            bdf_k,
+                                            total_committed,
+                                            round_ms,
+                                            bdf_ctrl.k_for_slots(active.len(), bdf_max_b)
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        let mut done_indices = Vec::new();
-                        for (i, ((toks, &acc), s)) in tok_vecs
-                            .iter()
-                            .zip(acc_vec.iter())
-                            .zip(active.iter_mut())
-                            .enumerate()
-                        {
-                            s.dflash_rounds_total += 1;
-                            s.dflash_accepted_total += acc as u64;
-                            dflash_rnd_added += 1;
-                            dflash_acc_added += acc as u64;
-                            let mut fin_reason: Option<&'static str> = None;
-                            for (ti, &tok) in toks.iter().enumerate() {
-                                s.last_tok = tok;
-                                s.pos += 1;
-                                s.generated += 1;
-                                s.generated_tokens.push(tok);
-                                comp_added += 1;
-                                if s.allow_cache
-                                    && cache_mode != PrefixCacheMode::Off
-                                    && max_host_snaps > 0
-                                    && should_snapshot_decode_boundary(s.pos, s.prompt_tokens.len())
-                                {
-                                    let fence_ok = match (s.run_id.as_deref(), s.admitted_gen) {
-                                        (Some(rid), Some(g)) => {
-                                            fence.can_commit(RunKey::new(&s.tenant_id, rid), g)
-                                        }
-                                        _ => true,
-                                    };
-                                    if fence_ok {
-                                        let dec_n = s.pos - s.prompt_tokens.len();
-                                        let mut full = Vec::with_capacity(s.pos);
-                                        full.extend_from_slice(&s.prompt_tokens);
-                                        full.extend_from_slice(&s.generated_tokens[..dec_n]);
-                                        let vis_d = s.vision.as_ref().map_or(0u64, VisionInputBatch::digest);
-                                        let hs = rolling_tenant_prefix_hashes_64_vision(
-                                            &s.tenant_id,
-                                            &full,
-                                            vis_d,
-                                        );
-                                        if let Some(&h) = hs.last() {
-                                            let sid = engine.snapshot_slot(s.slot, s.pos);
-                                            if sid >= 0 {
-                                                clock += 1;
-                                                insert_snap_lru(
-                                                    &engine,
-                                                    &mut snaps,
-                                                    max_host_snaps,
-                                                    h,
-                                                    SnapMeta {
-                                                        snap_id: sid,
-                                                        tenant_id: s.tenant_id.clone(),
-                                                        run_id: s.run_id.clone(),
-                                                        prefix_len: s.pos,
-                                                        prefix_tokens: full,
-                                                        vision_digest: vis_d,
-                                                        is_pinned: false,
-                                                        last_used: clock,
-                                                    },
-                                                );
+                            for (local_i, ((toks, &acc), s)) in tok_vecs
+                                .iter()
+                                .zip(acc_vec.iter())
+                                .zip(active[g.clone()].iter_mut())
+                                .enumerate()
+                            {
+                                let i = g.start + local_i;
+                                s.dflash_rounds_total += 1;
+                                s.dflash_accepted_total += acc as u64;
+                                dflash_rnd_added += 1;
+                                dflash_acc_added += acc as u64;
+                                let mut fin_reason: Option<&'static str> = None;
+                                for (ti, &tok) in toks.iter().enumerate() {
+                                    s.last_tok = tok;
+                                    s.pos += 1;
+                                    s.generated += 1;
+                                    s.generated_tokens.push(tok);
+                                    comp_added += 1;
+                                    if s.allow_cache
+                                        && cache_mode != PrefixCacheMode::Off
+                                        && max_host_snaps > 0
+                                        && should_snapshot_decode_boundary(s.pos, s.prompt_tokens.len())
+                                    {
+                                        let fence_ok = match (s.run_id.as_deref(), s.admitted_gen) {
+                                            (Some(rid), Some(g)) => {
+                                                fence.can_commit(RunKey::new(&s.tenant_id, rid), g)
+                                            }
+                                            _ => true,
+                                        };
+                                        if fence_ok {
+                                            let dec_n = s.pos - s.prompt_tokens.len();
+                                            let already = s
+                                                .prefix_hasher
+                                                .hashed_tokens()
+                                                .saturating_sub(s.prompt_tokens.len());
+                                            if dec_n > already {
+                                                s.prefix_hasher
+                                                    .advance(&s.generated_tokens[already..dec_n]);
+                                            }
+                                            let vis_d = s.vision_digest;
+                                            if let Some(h) = s.prefix_hasher.last_aligned_hash() {
+                                                let mut full = Vec::with_capacity(s.pos);
+                                                full.extend_from_slice(&s.prompt_tokens);
+                                                full.extend_from_slice(&s.generated_tokens[..dec_n]);
+                                                let sid = engine.snapshot_slot(s.slot, s.pos);
+                                                if sid >= 0 {
+                                                    clock += 1;
+                                                    insert_snap_lru(
+                                                        &engine,
+                                                        &mut snaps,
+                                                        max_host_snaps,
+                                                        h,
+                                                        SnapMeta {
+                                                            snap_id: sid,
+                                                            tenant_id: s.tenant_id.clone(),
+                                                            run_id: s.run_id.clone(),
+                                                            prefix_len: s.pos,
+                                                            prefix_tokens: full,
+                                                            vision_digest: vis_d,
+                                                            is_pinned: false,
+                                                            last_used: clock,
+                                                        },
+                                                    );
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                let _ = s.tx.try_send(WorkerEvent::Token {
-                                    token_id: tok,
-                                    dflash_accepted: if ti == 0 { acc } else { 0 },
-                                    dflash_proposed: if ti == 0 { bdf_k } else { 0 },
-                                });
-                                if s.sampling.stop_eos && (tok == EOS_TOKEN_ID || tok == EOT_TOKEN_ID)
-                                {
-                                    fin_reason = Some("stop");
-                                    break;
-                                }
-                                if s.generated >= s.sampling.max_new_tokens {
-                                    fin_reason = Some("length");
-                                    break;
-                                }
-                                match s.loop_guard.push(tok) {
-                                    LoopGuardAction::HardStop => {
-                                        loop_stops_added += 1;
+                                    let _ = s.tx.try_send(WorkerEvent::Token {
+                                        token_id: tok,
+                                        dflash_accepted: if ti == 0 { acc } else { 0 },
+                                        dflash_proposed: if ti == 0 { bdf_k } else { 0 },
+                                    });
+                                    if s.sampling.stop_eos && (tok == EOS_TOKEN_ID || tok == EOT_TOKEN_ID)
+                                    {
                                         fin_reason = Some("stop");
                                         break;
                                     }
-                                    LoopGuardAction::SoftBreak => {
-                                        loop_breaks_added += 1;
+                                    if s.generated >= s.sampling.max_new_tokens {
+                                        fin_reason = Some("length");
+                                        break;
                                     }
-                                    LoopGuardAction::Continue => {}
+                                    match s.loop_guard.push(tok) {
+                                        LoopGuardAction::HardStop => {
+                                            loop_stops_added += 1;
+                                            fin_reason = Some("stop");
+                                            break;
+                                        }
+                                        LoopGuardAction::SoftBreak => {
+                                            loop_breaks_added += 1;
+                                        }
+                                        LoopGuardAction::Continue => {}
+                                    }
+                                }
+                                if let Some(reason) = fin_reason {
+                                    done_indices.push((i, reason));
                                 }
                             }
-                            if let Some(reason) = fin_reason {
-                                done_indices.push((i, reason));
-                            }
                         }
-                        for (i, reason) in done_indices.into_iter().rev() {
-                            let f = active.remove(i);
-                            let _ = f.tx.try_send(WorkerEvent::Done {
-                                finish_reason: reason,
-                                prompt_tokens: f.prompt_tokens.len(),
-                                completion_tokens: f.generated,
-                                dflash_accepted_total: f.dflash_accepted_total,
-                                dflash_rounds_total: f.dflash_rounds_total,
-                            });
-                            engine.reset_slot(f.slot);
-                            free_slots.push(f.slot);
+                        Err(e) => {
+                            err_msg = Some(e.to_string());
+                            break;
                         }
                     }
-                    Err(e) => {
-                        for f in active.drain(..) {
-                            let _ = f.tx.try_send(WorkerEvent::Error(e.to_string()));
-                            engine.reset_slot(f.slot);
-                            free_slots.push(f.slot);
-                        }
+                }
+                if let Some(msg) = err_msg {
+                    for f in active.drain(..) {
+                        let _ = f.tx.try_send(WorkerEvent::Error(msg.clone()));
+                        engine.reset_slot(f.slot);
+                        free_slots.push(f.slot);
+                    }
+                } else {
+                    done_indices.sort_unstable_by_key(|&(i, _)| i);
+                    for (i, reason) in done_indices.into_iter().rev() {
+                        let f = active.remove(i);
+                        let _ = f.tx.try_send(WorkerEvent::Done {
+                            finish_reason: reason,
+                            prompt_tokens: f.prompt_tokens.len(),
+                            completion_tokens: f.generated,
+                            dflash_accepted_total: f.dflash_accepted_total,
+                            dflash_rounds_total: f.dflash_rounds_total,
+                        });
+                        engine.reset_slot(f.slot);
+                        free_slots.push(f.slot);
                     }
                 }
             } else {

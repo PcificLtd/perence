@@ -1,5 +1,3 @@
-use perence_probe::protocol::ShmEngineMetrics;
-use perence_probe::shm::ShmTelemetryWriter;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -224,24 +222,6 @@ impl Rtx5090TelemetryEcu {
             regime: DiscreteEcuRegime::FullPerformance,
             max_dflash_block: base_dflash_block,
             max_prefill_chunk: 8_192,
-        }
-    }
-}
-
-pub struct MuseShmPublisher {
-    writer: Option<ShmTelemetryWriter>,
-}
-
-impl MuseShmPublisher {
-    pub fn open(path: &str) -> Self {
-        Self {
-            writer: ShmTelemetryWriter::create(std::path::Path::new(path)).ok(),
-        }
-    }
-
-    pub fn publish(&mut self, metrics: &ShmEngineMetrics) {
-        if let Some(w) = self.writer.as_mut() {
-            let _ = w.write(metrics);
         }
     }
 }

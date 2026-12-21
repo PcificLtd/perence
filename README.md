@@ -8,8 +8,8 @@
 </p>
 
 <p align="center">
-  <strong>Bare-metal LLM inference in Rust and CUDA for NVIDIA Blackwell and next-generation hardware.</strong><br>
-  Built from scratch to push time to first token, prefill throughput, decode latency, high-concurrency stability, and memory efficiency to the silicon ceiling.
+  <strong>Bare-metal LLM inference in Rust and CUDA for NVIDIA Blackwell GPUs.</strong><br>
+  <strong>0.89 s</strong> cold boot &middot; <strong>1,252 tok/s</strong> C=1 decode &middot; <strong>4,129 tok/s</strong> batch &middot; <strong>99.11%</strong> coding cache hit &middot; <strong>1M</strong> token needles &middot; <strong>0 MiB</strong> telemetry overhead
 </p>
 
 <p align="center">
@@ -31,270 +31,244 @@
 
 Most inference stacks wrap GPU math inside a Python runtime, trading milliseconds of CPU scheduling overhead, memory fragmentation, and coarse kernel launches for convenience. When short interactive chats share a GPU with long document prefills, that overhead turns into stalled streams, tail-latency spikes, and wasted VRAM.
 
-Perence is an open-source, MIT-licensed native inference engine built from the ground up in Rust and CUDA (NVIDIA's GPU programming interface) with zero Python on the serving path. It originated as **Pcific Inference** inside Pcific Marketplaces Ltd and was spun out and open-sourced to push open bare-metal LLM serving forward.
+Perence is an open-source, MIT-licensed native inference engine built from scratch in Rust and CUDA (`libcuda` + `cuBLASLt`) with zero Python on the serving hot path. It originated as **Pcific Inference** inside Pcific Marketplaces Ltd and was spun out and open-sourced to squeeze every ounce of Tensor Core throughput, memory bandwidth, L2 persistence, Green Context SM isolation, RoCE v2 RDMA, and NVMe `O_DIRECT` I/O out of NVIDIA Blackwell hardware.
 
-The mission is straightforward: build the fastest, most predictable inference engine for NVIDIA Blackwell GPUs and future silicon by taking advantage of every single piece of hardware available (Tensor Cores, memory bandwidth, L2 persistence, Green Contexts, unified memory, and host storage), engineered obsessively around five metrics:
+> **Project maturity:** Perence is fast-moving bare-metal software under active development. Expect rough edges as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are welcome in GitHub Issues (credited in the fix PR), and feature/model requests live in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
 
-- **TTFT (time to first token):** fast cold boot, chunked prefill, `cuBLASLt` FP4 Tensor Core ingestion, and multi-tier prefix reuse.
-- **Prompt prefill throughput:** fused Blackwell attention and sparse MoE kernels that saturate tensor and memory pipelines.
-- **Decode latency:** sub-microsecond Rust host scheduling, CUDA Graph replay, end-to-end NVFP4 traffic reduction, and multi-token speculative verification.
-- **High-concurrency stability:** paged continuous batching (`1..=64` slots), mixed prefill/decode without starving active streams, and adaptive thermal/power control.
-- **RAM and VRAM efficiency:** exact FP8 E4M3 / BF16 KV cache (never quantized to 4-bit), memory-aware SSD vs RAM offload, and zero-overhead observability.
+---
 
-**Current flagship targets:** We ship **Muse Glimmer 1.5 30B** (`Muse-Glimmer-1.5-30B-NVFP4`) natively on a single NVIDIA RTX 5090 (`crates/muse-glimmer-5090`, 52-layer dense + 39-layer staged SWA-2048 + `DFlash-2` + 50-layer ViT-G/14 vision + native WebSockets) and **NemoChonk 5 Nano** (`NemoChonk-Nano-5-NVFP4`) on a single NVIDIA RTX PRO 6000 Blackwell (`crates/NemoChunk-Nano-PB6000`, 72-sublayer hybrid Gated Delta-Product + Dynamic Sparse Attention + 512-expert MoE + 30-layer Pixtral vision + exact Leviathan stochastic 3-token MTP + native WebSockets), with **NemoChonk 5 Small** coming soon for DGX Spark and additional GPUs. Perence also ships our full `Qwen4-35B-A3B-NVFP4` + `DFlash2` stack across RTX PRO 6000, RTX 5090, and DGX Spark GB10.
+## Model & Hardware Matrix
 
-> **Project maturity:** Perence is new, fast-moving bare-metal software under active development. Expect rough edges and bugs as kernels, hardware profiles, and model coverage evolve. Reproducible bug reports and benchmark regressions are very welcome in GitHub Issues, and you will be credited in the PR when we land the fix. If you want a feature, model, or GPU target added, let us know in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions).
+| Model | GPU Target | Crate | Cold Boot | Headline Speed | Context & Features |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Muse Glimmer 1.5 30B** (`NVFP4`) | 1x RTX 5090 (`sm_120a`, 32 GiB) | [`crates/muse-glimmer-5090`](crates/muse-glimmer-5090) | **890 ms** (`0.89 s`, from `2.44 s`) | **1,252 tok/s** `C=1` / **1,013 tok/s** `C=32` | `512K x 32`, `DFlash-2`, ViT-G/14 vision (`44 ms` TTFT), `97.33%` coding cache, WebSockets |
+| **NemoChonk 5 Nano 95B-A7B** (`NVFP4`) | 2x DGX Spark GB10 (`sm_121a`, `TP=2`) | [`crates/nemochonk`](crates/nemochonk) | **3.63 s** (`3.66 s` w/ parallel vision) | **189.84 tok/s** `C=1` MTP (`102.96` plain) / **2,593 tok/s** `C=64`* | `2x 321.5K` active (`1M` prefix cap), RoCE v2 RDMA, Pixtral 30L vision, WS prefill v2 |
+| **NemoChonk 5 Nano 95B-A7B** (`NVFP4`) | 1x RTX PRO 6000 (`sm_120a`, 96 GiB) | [`crates/NemoChunk-Nano-PB6000`](crates/NemoChunk-Nano-PB6000) | **2.30 s** (`53.85 GiB` + vision) | **361.9 tok/s** `C=1` / **793.0 tok/s** peak goodput | `1M` capable, `3.84 s` `N128K` prefill, Pixtral 30L vision, stochastic MTP, `1.24 J/tok` |
+| **Qwen4-35B-A3B** (`NVFP4` + `DFlash2`) | 1x RTX PRO 6000 SE (`sm_120a`, 96 GiB) | [`crates/perence-pro6000`](crates/perence-pro6000) / [`-v51`](crates/perence-pro6000-v51) | **3.41 s** (from `7.94 s`) | **583.3 tok/s** `C=1` / **4,129.1 tok/s** `C=64` sweep | `1M x 64` slots (`1,000,053t` needle in `35.88 s`), `99.11%` coding cache, **`0.489 J/tok`** |
+| **Qwen4-35B-A3B** (`NVFP4` + `DFlash2`) | 1x RTX 5090 (`sm_120a`, 32 GiB) | [`crates/perence-5090`](crates/perence-5090) | **0.88 s** load (`1.37 s` ready) | **655.9 tok/s** `C=1` / **3,205.0 tok/s** `C=32` sweep | `128K x 32` (`262K` needles 3/3), `99.11%` coding cache, `1,041.3 tok/s` strict JSON |
 
-## Benchmarks: NemoChonk 5 Nano (NVFP4) on RTX PRO 6000 Blackwell
+*\*`2,108.3 tok/s` at exact `FP32` GDP state default; `2,593.0 tok/s` with opt-in `BF16` GDP state. All targets run `NVFP4` weights with `FP8 E4M3` default KV cache (`BF16` opt-in; never 4-bit KV).*
 
-Measured across the full **PCIFIC-Bench** `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v1/realtime`) suites on a single **94.97 GiB ECC NVIDIA RTX PRO 6000 Blackwell** (developed and tested on the Server Edition: `188 SMs`, `128 MiB` L2, `600 W` TDP, Driver `595.112.07`, CUDA `13.2`) running `PCIFIC/NemoChonk-Nano-5-NVFP4` with native `sm_120a` kernels (TMA `cp.async.bulk` + `mbarrier` in `wy_scan_v8`, `ldmatrix`/`redux.sync`, `L2::256B` sparse gathers, conflict-free `PRMT` `s_vt` transpose, CUDA 13.2 conditional `IF` graphs, Green Contexts, 30-layer Pixtral vision, and exact Leviathan stochastic MTP). Full-suite totals are from commit `8c2a415b`, and `H1`, `H3`, `B5`, and `W` were re-verified on `229d7d66` after restoring a hybrid `4K`/`16K` prefix snapshot stride.
+---
 
-<p align="center">
-  <a href="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/nemochonk-nano-pro6000-scorecard-light.png">
-      <img src="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png" alt="NemoChonk 5 Nano (NVFP4) on RTX PRO 6000 Blackwell PCIFIC-Bench Scorecard showing 2.30s cold boot, 361.9 tok/s C=1 decode, 793.0 tok/s peak valid goodput, 63.0ms warm 8K and 35.3ms warm 17.4K TTFT, 3.84s N128K cold prefill, and 1.24 J/tok" width="100%">
-    </picture>
-  </a>
-</p>
+## Benchmarks by Target
 
-**Headline results (`crates/NemoChunk-Nano-PB6000`, `13m05s` active across both lanes, down `18.3%` from `16m01s` on `v3`; `0` KV page leaks across `32,767` pages):**
+### 1. Muse Glimmer 1.5 30B on RTX 5090 (`PR #15`, `sm_120a`, CUDA 13.2)
 
-- **Cold boot to live traffic:** `2.30 s` on `229d7d66` (`2.24 s` on `8c2a415b`, vs `1.62 s` on `v3`) from disk to serving `53.85 GiB` NVFP4 + 30-layer Pixtral vision via 64-thread, 4-slot `O_DIRECT` pinned H2D streaming, with Green Contexts and conditional graphs initialized upfront.
-- **Single-user (`C = 1`) decode:** **`361.9 tok/s`** (`2.76 ms` TPOT, `H3` HTTP `cat05`) and **`342.8 tok/s`** (`2.92 ms` TPOT, `H3` WS `cat05`) on `229d7d66`, with full-suite `H4` (`T = 0`, `n = 20` each) at **`297.6 tok/s`** HTTP / **`304.5 tok/s`** WS on strict JSON (`122.6 / 118.6 ms` TTFT, over `2.2x` faster than `v3`) and **`258.1 tok/s`** HTTP / **`259.6 tok/s`** WS on prose (`93.5 / 90.2 ms` TTFT, over `2.4x` faster than `v3`). Live `T = 1.0, top_p = 0.95` HTML+JS code generation runs at **`295.5 to 311.3 tok/s`** (`27.2 ms` TTFT), with live MTP telemetry recording `60,133` accepted tokens across `42,775` steps (`1.41` accepted/step, `0.937` average draft confidence).
-- **Multi-turn prefix and vision caching (hybrid `4K`/`16K` stride):** **`27.6 ms`** HTTP / **`26.5 ms`** WS warm `1K` TTFT (`90.9%` cached), **`76.1 ms`** HTTP / **`63.0 ms`** WS warm `8K` TTFT (`86.4%` cached, `2.64x` to `2.73x` faster than `v3`'s `201.2 / 172.1 ms`; cold `8K` dropped `3.5x` from `954.5` to `271.6 ms` WS), and **`35.3 ms`** warm `17.4K` TTFT with a changed question tail (`17,344/17,405` cached, `27.5x` faster than `970.7 ms` cold and `2.4x` faster than `v3`'s `85.2 ms`).
-- **Concurrency, energy efficiency, and zero freeze-ups:** Peak valid goodput of **`793.0 tok/s`** `B2 C = 12` HTTP (`+22.1%` vs `649.6` on `v3`), **`744.6 tok/s`** `B2 C = 12` WS (`+9.7%` vs `678.6`), **`695.8 tok/s`** `H3 C = 16` HTTP (`+22.8%` vs `566.7`), and **`641.9 tok/s`** `H3 C = 16` WS (`+14.8%` vs `559.3`). Overall full-suite valid output climbed to **`281.8 tok/s`** HTTP (`+23.4%`) and **`244.8 tok/s`** WS (`+12.5%`). Combined efficiency improved to **`1.24 J/tok`** (`$0.38 / 1M` valid tokens, down from `1.50 J/tok` / `$0.45`; HTTP alone hit **`1.15 J/tok`**, **`0.867 tok/W`**, and **`$0.36 / 1M`**) at lower power (`324 W` avg / `396 W` peak vs `334 / 414 W`), `51.1 C` avg / `55 C` peak, `0%` throttling, `12,481 MHz` GDDR7 (`0 MHz` drop), `0` ECC errors, and `0` stream stalls.
-- **Long-context, reliability, and honest notes:** **`100%`** `N128K` needle retrieval (`6/6`) with cold prefill cut **`5.0x`** from `19.0 s` to **`3.84 s`** HTTP / **`3.81 s`** WS and decode up to **`342.5 tok/s`** HTTP / **`323.5 tok/s`** WS (`+18.8%` / `+14.8%`). Fairness reached **`0.986`** HTTP (`0.940` on `v3`) and **`0.996`** WS (`0.974` on `v3`), with **`100%`** `B6` overload recovery (`12/12`), **`100%`** strict JSON (`82/82` full suite, `42/42` re-run), and `79/80` tools on the full suite (`80/80` on the `229d7d66` re-run; `1` WS call hit the `1,280`-token length cap). On WebSockets, `W` passed `8/8` (`100%`) in `3/3` standalone checks and `1/1` warm-cache (`128` snapshot) check, while `W5_live_typing_on` returned an empty visible reply after native reasoning in `2` combined runs after `H1, H3, B5`. Remaining non-valid requests (`265/299` HTTP, `261/307` WS on `8c2a415b`) were mainly `H1`/`cat02` prompts hitting the `1,024`-token cap during native thinking, plus `1` `H3_c16` Turn-1 fact miss.
-- **Previous RTX PRO 6000 `Qwen4-35B-A3B-NVFP4` 4-way shootout:** The 8-page architectural report and 4-way scorecard remain archived in [Dark PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) · [4-Way Scorecard Dark](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf).
-
-## Benchmarks: RTX 5090 4-way inference shootout
-
-Measured head-to-head on a single **32 GiB NVIDIA RTX 5090** running `Qwen4-35B-A3B-NVFP4` against **Basalt v0.7.2**, **SGLang PR #55182**, and **vLLM Nightly** (Stage 3 H2H, Mixed, and PCIFIC suites). Winning cells are highlighted; losses are shown honestly.
-
-<p align="center">
-  <a href="assets/benchmarks/rtx5090-02-scorecard.png">
-    <img src="assets/benchmarks/rtx5090-02-scorecard.png" alt="RTX 5090 4-Way Inference Scorecard comparing Perence-5090 128K and 64K against Basalt v0.7.2, SGLang PR #55182, and vLLM Nightly" width="100%">
-  </a>
-</p>
-
-**Key takeaways (even with a `-4.2%` GPU boost clock disadvantage on Perence's Pod #1: `2,835-2,880 MHz`, `575 W` TDP vs `2,962-3,000 MHz`, `600 W` TDP on Pod #2):**
-
-- **Cold boot to first token:** `4.79 s` (128K + Vision + DFlash2 via `.q4bin` `O_DIRECT`) vs `18.17 s` Basalt (`3.8x`), `120.23 s` SGLang (`25.1x`), and `130.63 s` vLLM (`27.3x`).
-- **Concurrency & efficiency (`C = 32`):** `2,124.0 tok/s` at `88 ms` TTFT and `314 W` (`6.77 tok/s/W`, `2.07x` perf/W over Basalt's `1,680.2 tok/s` at `1,195 ms` TTFT and `514 W`), while serving **2x context** (`128K x 32` slots, plus `210,635` live needle PASS on the `256K` profile) on 32 GiB VRAM.
-- **Zero mid-stream decode freezes (`4 decoders + 4x 8K prefills`):** `41.3 ms` max inter-token pause (64K) / `49.7 ms` (128K) via CUDA Green Context Split-SM execution vs `1,123.7 ms` Basalt (`27.2x`) and `7,271.2 ms` SGLang (`176x`).
-- **100% schema-valid agentic serving:** `633.7 / 874.0 tok/s` on Tool Calls (`C = 1 / C = 8`, `100%` valid) and `24/24` (`100%`) valid Strict JSON at `C = 8`.
-- **Where competitors win:** Basalt leads raw single-stream decode (`535.0 / 577.1` vs `474.9 / 458.6 tok/s`), peak host RAM (`~11.2 GiB` vs `~21 GiB`), and slightly on full-suite B1 energy (`0.58` vs `0.62 J/tok`); SGLang peaks slightly higher in raw `C = 16` aggregate (`1,489.0` at `207 ms` TTFT vs Perence `1,459.1` at `61 ms` TTFT) before collapsing to `1,205.1` at `C = 32`.
-
-<table>
-  <tr>
-    <td width="50%">
-      <a href="assets/benchmarks/rtx5090-03-concurrency.png">
-        <img src="assets/benchmarks/rtx5090-03-concurrency.png" alt="Throughput by concurrency C=1 to C=32 and perf per watt" width="100%">
-      </a>
-    </td>
-    <td width="50%">
-      <a href="assets/benchmarks/rtx5090-04-ttft.png">
-        <img src="assets/benchmarks/rtx5090-04-ttft.png" alt="Time to first token across cold prompt lengths, multi-turn cache, and C=32 load" width="100%">
-      </a>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <a href="assets/benchmarks/rtx5090-05-latency-soak-boot.png">
-        <img src="assets/benchmarks/rtx5090-05-latency-soak-boot.png" alt="Mixed decode freeze latency, 180s sustained soak, and cold boot time" width="100%">
-      </a>
-    </td>
-    <td width="50%">
-      <a href="assets/benchmarks/rtx5090-06-structured-context-power.png">
-        <img src="assets/benchmarks/rtx5090-06-structured-context-power.png" alt="Tool calls, strict JSON validity, proven context ceiling, and C=32 perf per watt" width="100%">
-      </a>
-    </td>
-  </tr>
-</table>
-
-Reproducible benchmark methodology, raw run artifacts (`experiments/runs/rtx5090_4way_shootout/`), and DGX Spark GB10 head-to-head numbers: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [benchmarks/README.md](benchmarks/README.md).
-
-## Benchmarks: Muse Glimmer 1.5 30B (NVFP4) on RTX 5090
-
-Measured across the full **PCIFIC-Bench** `v6` `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v1/realtime` and `/v1/responses`) suites plus a standalone Meta-default (`T = 1.0, top_p = 0.95, top_k = 64`) `C = 1..16` sweep on a single **32 GiB NVIDIA GeForce RTX 5090** (`170 SMs`, `96 MiB` L2 with `60 MiB` persisting, `600 W` TDP, Driver `595.112.13`, CUDA `13.2`) running `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`29.6B` dense + `DFlash-2` + 50-layer ViT-G/14 vision) via native `sm_120a` Rust + CUDA (`crates/muse-glimmer-5090`). Interactive light and dark HTML scorecards and raw logs live in [scorecard_dark.html](experiments/runs/muse_glimmer_5090_pcific_v6/scorecard_dark.html), [scorecard_light.html](experiments/runs/muse_glimmer_5090_pcific_v6/scorecard_light.html), and [experiments/runs/muse_glimmer_5090_pcific_v6/](experiments/runs/muse_glimmer_5090_pcific_v6/).
+52-layer dense + 39-layer staged `SWA-2048` + `DFlash-2` + 50-layer ViT-G/14 vision + native WebSockets (`crates/muse-glimmer-5090`).
 
 <p align="center">
   <a href="assets/benchmarks/muse-glimmer-5090-scorecard-dark.png">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/muse-glimmer-5090-scorecard-dark.png">
       <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/muse-glimmer-5090-scorecard-light.png">
-      <img src="assets/benchmarks/muse-glimmer-5090-scorecard-dark.png" alt="Muse Glimmer 1.5 30B (NVFP4) on RTX 5090 PCIFIC-Bench v6 Scorecard showing 2.18s first-boot TTFT, 424.9 tok/s aggregate valid output, 6.29s N128K cold prefill, 5.43s 169.5K+21K mid-turn resume, 603/603 valid, and 0.890 tok/W (1.124 J/tok)" width="100%">
+      <img src="assets/benchmarks/muse-glimmer-5090-scorecard-dark.png" alt="Muse Glimmer 1.5 30B RTX 5090 scorecard" width="100%">
+    </picture>
+  </a>
+  <br>
+  <sub>Baseline scorecard image from PR #14; latest PR #15 v4 Blackwell and CUDA 13.2 verified numbers are summarized below.</sub>
+</p>
+
+- **Cold boot:** **`890 ms` (`0.89 s`)**, cut **2.74x** from `2,435 ms`, plus **`1.34 GB`** smaller packed image after dropping duplicate scales in `pack_mgbin.py`.
+- **Single-stream & speculative speed:** **`1,252 tok/s`** `C=1` (`1,245.2 tok/s` in final CUDA 13.2 re-validation), **`1,245 tok/s`** `spec_tps` (`1,238.2` CUDA 13.2), **`1,013 tok/s`** at `C=32`, and mixed prefill/decode stall cut from `152 ms` to **`64 ms`**.
+- **Coding cache, JSON & vision:** **`97.33%`** coding prefix cache hit rate (`effort_toggle=97.59%`, `rf_suffix=94.89%`, warm TTFT **`45.39 ms`**), **`100%`** JSON validity at **`860.2 tok/s`**, and **`100%`** vision accuracy with TTFT cut from `112 ms` to **`44 ms`** (`62.33 ms` in final CUDA 13.2 run).
+- **Long-context needles:** **3/3 PASS** (`32K` `1.24 s / 223.6 tok/s`, `131K` `6.42 s / 206.7 tok/s`, `262K` `16.49 s / 188.0 tok/s`, **`+45.9%`** at `262K`).
+- **Kernel hygiene:** Switched `nvcc` to `-std=c++17` for CUDA 13.2 (`V13.2.86`); `HMMA` `616 -> 792`, `LDGSTS` `2 -> 68`, `STL/LDL` `224/232 -> 11/11`, `fp8_tc<16>` **`0B/0B` spill** (`fp8_tc<8>` down to `8B/8B` from `28B/28B`), zero `kDfBlock` warnings.
+
+### 2. NemoChonk 5 Nano (95B-A7B NVFP4) on 2x DGX Spark GB10 `TP=2` (`PR #16`, `sm_121a`)
+
+Dual-Spark tensor-parallel build (`crates/nemochonk`, `r15_aff256_wf`) over dual-rail PCIe Gen5 x4 ConnectX-7 RoCE v2 RDMA (`27.76 GiB` weights per rank, `S=128`-striped `V/2` vocab-parallel LM head, column-sharded `moe.latent_up`, FP8 block-32 prefill all-reduce, WebSocket prefill v2, and live **Pixtral 30L** vision).
+
+- **Cold boot:** **`3.63 s`** (`weights=3.15 s`, `tp_connect_ms=0.0`, vs `8.44 s` on 1x Spark) and **`3.66 s`** with Pixtral 30L vision loading in parallel (`0 s` added boot wait).
+- **Decode & prefill:** **`102.96 tok/s`** `C=1` plain (`105.49` sweep peak) and **`189.84 tok/s`** with MTP `d=3` (`LOSSLESS_EXACT_MATCH=true`, `rust_code d=3` `162.03 tok/s`); `PF2K` prefill in **`368.8 ms`** (**`5,553.5 tok/s`**, **3.42x** vs 1x Spark).
+- **Concurrency (`C=64`):** Engine **`2,108.3 tok/s`** at exact `FP32` GDP state default (**`2,593.0 tok/s`** opt-in `BF16` GDP state); live HTTP SSE **`1,044.5 tok/s`** (`T=1.0`, `55.1 ms` ITL) and **`1,051.9 tok/s`** (`T=0.0`, `52.0 ms` ITL).
+- **Dual-rail RDMA:** **`24.51 GB/s`** (`196.1 Gb/s`) raw ceiling, **`3.18 us`** `6 KiB` half-RTT, **`43.78 GB/s`** effective fused FP8 block-32 `f32_to_bf16` wire path (`nc_f32_to_bf16: 88 -> 0` calls), `14,000`-op stress test with `0` mismatches.
+- **Long-context & prefix caching:** `123,034` tokens **3/3 verbatim** in **`31.76 s`** (`3.63x` vs initial `115.2 s`), `160,864` tokens **3/3 verbatim** in **`44.04 s`**, concurrent **`2x 321.5K`** (**`643,078` active tokens**, `0` OOM) with turn-2 hit `cached_tokens=245,760` (`restore=6.56 / 5.78 ms`, **`5.8x` faster** than cold).
+- **Live Pixtral 30L vision, tools & WS prefill:** Rank-0 encodes once (32-image LRU cache, SSRF guard) and syncs BF16 rows only on image chunks (`OP_PREFILL_RAGGED_WITH_IMAGES`, zero text-only overhead). Live HTTP checks over tunnel passed solid red (`462.78 ms` TTFT), blue immediately after with identical text (`97.11 ms`, `cached=0`, zero collision), OCR `'HELLO 7391'` (`112.79 ms`), split `1280x720` PNG (`941.00 ms`, `1,263` prompt tokens), tool calling (`get_weather`), and WS prefill v2 (`20.98 / 22.51 ms` warm TTFT).
+- **Silicon hygiene:** All 3 `sm_121a` cubins hit **`ZERO_SPILLS_OK`** (`STACK:0` everywhere including `nc_override_embed_streams` at `REG:14`), **`0` `nvcc` warnings**, and **`ZERO_PDL_OK`** (`ACQBULK=0`, `PREEXIT=0`, `GRIDDEP=0`).
+
+### 3. NemoChonk 5 Nano on RTX PRO 6000 Blackwell (`sm_120a`, 94.97 GiB ECC)
+
+Full **PCIFIC-Bench** `default-neutral` (HTTP/SSE) and `realtime` (WebSocket `/v1/realtime`) suites on `crates/NemoChunk-Nano-PB6000` (with PR #16's prefix-cache, disconnect-cancellation, watchdog, and PDL-guard ports applied).
+
+<p align="center">
+  <a href="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks/nemochonk-nano-pro6000-scorecard-light.png">
+      <img src="assets/benchmarks/nemochonk-nano-pro6000-scorecard-dark.png" alt="NemoChonk 5 Nano (NVFP4) on RTX PRO 6000 Blackwell PCIFIC-Bench Scorecard" width="100%">
     </picture>
   </a>
 </p>
 
-**Headline results (`crates/muse-glimmer-5090`, `v6` vs `v5`, `512K x 32` slots, `0` Ampere/Hopper fallback kernels):**
+- **Cold boot:** **`2.30 s`** (`2.24 s` on `8c2a415b`) serving `53.85 GiB` NVFP4 + Pixtral 30L vision via 64-thread `O_DIRECT` streaming.
+- **Single-user (`C=1`) decode:** **`361.9 tok/s`** HTTP (`2.76 ms` TPOT) / **`342.8 tok/s`** WS (`H3 cat05`), **`304.5 tok/s`** WS / **`297.6 tok/s`** HTTP strict JSON (`H4`), **`295.5 to 311.3 tok/s`** live HTML+JS (`27.2 ms` TTFT).
+- **Prefix caching & long context:** **`27.6 ms`** HTTP / **`26.5 ms`** WS warm `1K` TTFT, **`63.0 ms`** WS warm `8K` TTFT, **`35.3 ms`** warm `17.4K` TTFT (**`27.5x` faster** than cold), **`3.84 s`** `N128K` cold prefill (**`5.0x` faster**, **6/6** needles).
+- **Goodput & efficiency:** Peak **`793.0 tok/s`** `B2 C=12` HTTP / **`744.6 tok/s`** WS, **`1.24 J/tok`** combined (**`$0.38 / 1M`** valid tokens; HTTP alone **`1.15 J/tok`**, **`$0.36 / 1M`**), **`0`** KV page leaks, **`0`** ECC errors, **`0`** stream stalls.
 
-- **First-boot TTFT (`H2`, exec to first token, `n = 3`):** **`2.18 s`** median (`2.02 / 2.18 / 2.30 s`), with `1.20 s` engine boot (`1.25 s` realtime, `19.19 GiB` flat `.mgbin` including `DFlash-2` + `50/50` ViT-G/14, `22.22 GB/s` H2D, `lt_hit=53 lt_miss=0`).
-- **Tokens per watt & energy (on-device NVML GPU power, not wall power):** **`0.890 valid tok/W`** (**`1.124 J/valid tok`**, `0.881` NVML thermal `tok/W`) on `default-neutral` at `477.5 W` avg / `600.1 W` peak and `58.3 C` avg / `73 C` peak (up from `0.836 tok/W` / `1.196 J/tok` on `v5`). Realtime WS ran **`0.851 valid tok/W`** (**`1.175 J/tok`**, `0.850` NVML) at `485.9 W` avg / `601.1 W` peak and `65.6 C` avg / `75 C` peak (`sw_power_cap` active `84.2%` HTTP / `82.9%` WS at the `600 W` limit).
-- **Throughput & `C = 1..16` concurrency:** Suite span dropped `10.8%` HTTP (`203.7 s -> 181.7 s`, **`378.8 -> 424.9 valid tok/s`**, `+12.2%`) and `11.4%` WS (`209.0 s -> 185.2 s`, **`368.9 -> 413.5 valid tok/s`**, `+12.1%`). `H3 C = 1` reached **`416.6 tok/s`** (`544.0` peak), `H4` Prose/JSON **`286.5 / 702.3 tok/s`**, `B2 C = 12` **`1,337.5 tok/s`** (`1,396.0` peak), and `H3 C = 16` WS **`870.1 tok/s`**. Standalone 4-prompt Meta-default sweep (`T = 1.0, top_p = 0.95, top_k = 64`, `0` fallbacks): **`203.5`** wall / `211.1` dec (`31.5 ms` TTFT) at `C = 1`, **`1,092.6`** wall at `C = 8`, and **`1,652.2`** wall / `2,020.2` max-stream dec (`275.5 ms` TTFT) at `C = 16`.
-- **Prefill, mid-turn resume, and prefix cache:** Scheduler-owned dynamic prefill up to `4,096` tokens + native Blackwell `sm_120a` `m16n8k32` FP8 E4M3 attention (`Tile8Fp8`) cut `N128K` cold prefill **`2.13x`** (`13.36 s -> 6.29 s` HTTP, `6.33 s` WS, `6/6` exact needles, `247.3 / 247.1 tok/s` decode) and cut `169.5K + 21K` mid-turn resume **`3.01x`** (`16.33 s` on `512/Tile4` -> **`5.43 s`**, `3,870 tok/s`, `~203 TFLOP/s` effective attention). `H1` cold `8K` dropped from `499.6` to **`398.1 ms`** (`34.6 ms` warm `1K`, `125.0 ms` warm `8K`), with a prefix-stable BPE tokenizer eliminating prefix collapse past `256 KB` and staged SWA-2048 ring commits preventing self-overwrite.
-- **Validity, fairness, and honest notes:** **`603/603`** non-cancelled valid (`298/298` HTTP, `305/305` WS; `0` empty, `0` truncated, **`82/82`** strict JSON, **`80/80`** multi-turn tools, **`8/8`** WS turns incl. cancel probe, `12/12` `B6` recovery), **`0.984`** HTTP / **`0.986`** WS Jain fairness, `0` BDF fallbacks, `0` loop breaks, and `6,833/6,851` HTTP / `6,923/6,941` WS `DFlash-2` graph hits (`2.79 / 2.78` accepted tokens/round). Under `4,096`-token overlap, `1` brief stall (`294 ms`) occurred in `H3_c16` HTTP and `2` (`476 ms`) in `H3_c4` WS.
+### 4. Qwen4-35B-A3B-NVFP4 + DFlash2 (`PR #18`, PRO 6000 SE, RTX 5090 & DGX Spark)
 
-## Supported models by architecture
+- **RTX PRO 6000 SE (`perence-pro6000` + `perence-pro6000-v51`, 188 SMs, 128 MiB L2):**
+  - Cold boot **`3.407 s`** (down **2.33x** from `7.944 s`), coding prefix cache **`99.11%`** (**`28.36 ms`** warm TTFT on CUDA 13.2).
+  - **`583.3 tok/s`** `C=1` (`0.023 ms` ITL p50), **`4,081.2 tok/s`** `C=64` (sweep best **`4,129.1 tok/s`**, **`+16.9%`** vs prior `3,532.6`), mixed max stall **`30.66 ms`**.
+  - **`4/4` fresh-prefix needles** up to **`1,000,053` tokens in `35.88 s`** (`128K` `3.43 s`, `256K` `7.54 s`, `512K` `14.74 s`), `262K` decode **`623.9 tok/s`**.
+  - **`100.0%` Happy Share** on `scenario-bench` (`1,837 ms` E2E), **`0.489 J/tok`** (**`2.05 tok/W`**, **`$0.16 / 1M`** valid tokens), **`100%`** JSON at **`841.8 tok/s`** (`922.5` sweep), **`0` spills** (`STL/LDL 0/0`).
+- **RTX 5090 (`perence-5090`, 32 GiB GDDR7, 170 SMs, 96 MiB L2):**
+  - `.q4bin` load **`0.88 s`** (`24.81 GB/s`), ready **`1.37 s`**, cold first token **`849.22 -> 17.50 ms`**.
+  - **`655.9 tok/s`** `C=1` (**`87.9%` GDDR7**, `1,574.3 GB/s` on `c4k`; `582.1` standard, `574.4` CUDA 13.2 sectors), **`3,095.0 tok/s`** `C=32` (sweep best **`3,205.0 tok/s`**, **`+106%`** vs baseline, **`+51%`** vs prior `2,124`).
+  - **`99.11%`** coding cache (**`27.47 ms`** warm TTFT), **`100%`** JSON at **`1,041.3 tok/s`** (`16.75 ms` TTFT), **`100%`** vision, **3/3 needles** (`131K` `1.95 s / 799.2 tok/s`, `262K` `4.14 s / 618.9 tok/s`), **`0` spills** (`STL/LDL 0/0`).
+- **DGX Spark GB10 (`sm_121a`):** **`0` spills**, `STL=0`, `LDL=0`, **`0` PDL** (`ACQBULK=0`, `PREEXIT=0`, `LDGSTS.BYPASS=0`).
 
-Only crates merged on `main` are linked below.
-
-| Model | Architecture / Format | Target GPU | Crate / Entrypoint | Context & Key Features |
-| --- | --- | --- | --- | --- |
-| **Muse Glimmer 1.5 30B** | Dense 52L (39 SWA-2048 + 13 Global), `NVFP4` | NVIDIA RTX 5090 (`sm_120a`, 32 GiB) | [`crates/muse-glimmer-5090`](crates/muse-glimmer-5090) | `512K x 32` slots, FP8 `m16n8k32` prefill, `DFlash-2`, 50L ViT-G/14 vision, RFC 6455 WebSockets |
-| **NemoChonk 5 Nano** | Hybrid 72-sublayer GDP + DSA + 512E MoE, `NVFP4` | NVIDIA RTX PRO 6000 (`sm_120a`, 96 GiB) | [`crates/NemoChunk-Nano-PB6000`](crates/NemoChunk-Nano-PB6000) | `1M x 64` slots, TMA/conditional graphs, 30L Pixtral vision, Leviathan 3-token MTP, WebSockets |
-| **Qwen4-35B-A3B** | Hybrid 30 GDN + 10 QSA + 256E MoE, `NVFP4` | NVIDIA RTX PRO 6000 (`sm_120a`, 96 GiB) | [`crates/perence-pro6000`](crates/perence-pro6000) | `1M x 64` slots, 8-SM Green Context ladder, `DFlash2`, Vision, `128 MiB` L2 |
-| **Qwen4-35B-A3B** | Hybrid 30 GDN + 10 QSA + 256E MoE, `NVFP4` | NVIDIA RTX 5090 (`sm_120a`, 32 GiB) | [`crates/perence-5090`](crates/perence-5090) | `128K x 32` slots (`256K` tested), Split-SM Green Contexts, `DFlash2`, Vision, `60 MiB` L2 |
-| **Qwen4-35B-A3B** | Hybrid 30 GDN + 10 QSA + 256E MoE, `NVFP4` | NVIDIA DGX Spark GB10 (`sm_121a`, 128 GiB) | [`crates/qwen4-server`](crates/qwen4-server) (`--profile gb10`) | Unified memory continuous batching up to `C = 128`, `DFlash2`, FP8 E4M3 KV |
-
-## Hardware support and roadmap
-
-| Hardware | Architecture | Status | Notes |
-| --- | --- | --- | --- |
-| **NVIDIA DGX Spark (GB10)** | Blackwell `sm_121a` | **Production (optimized)** | Unified memory (`128 GiB`), `--profile gb10`, continuous batching + `DFlash2` verified up to `C = 128` for `Qwen4-35B-A3B-NVFP4`; **NemoChonk 5 Small** coming soon. |
-| **NVIDIA RTX 5090** | Blackwell `sm_120a` | **Production (optimized)** | Primary tuned target; `muse-glimmer-5090` (`Muse-Glimmer-1.5-30B-NVFP4`, `2.18 s` boot, `512K x 32`, `DFlash-2` + ViT-G/14 + WebSockets) and `perence-5090` (`Qwen4-35B-A3B-NVFP4`, Green Context SM partitions, `60 MiB` L2 persistence). |
-| **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `sm_120a` | **Production (optimized)** | `NemoChunk-Nano-PB6000` (`NemoChonk 5 Nano`, `1.62 s` boot, `346.4 tok/s` `C = 1`, WebSockets + Pixtral vision + exact Leviathan MTP) and `perence-pro6000` (`Qwen4-35B-A3B-NVFP4`, `1M` context x `64` slots). |
-| **NVIDIA B200 / GB200 & future architectures** | Blackwell `sm_100a`+ | **Roadmap** | Datacenter Blackwell (`sm_100a`), multi-node tensor/pipeline scaling, and additional model families beyond `Qwen4-35B-A3B` as compute and time allow. |
-| **NVIDIA Hopper & Ada Lovelace (H100 / H200 / RTX 4090 / L40S)** | `sm_90` / `sm_89` | **Exploring** | We may also optimize for previous NVIDIA generations where feasible and as we get access to the compute needed to tune and verify them. |
-
-## Engineering highlights
-
-- **Pure Rust + CUDA Driver API (`qwen4-kernels`, `qwen4-server`):** Talks directly to `libcuda` and `cuBLASLt` with no Python interpreter, PyTorch runtime, or framework tax. Every custom kernel family has an exact CPU numerical reference in `qwen4-kernels` so the full test suite runs on any laptop or CI runner without a GPU.
-- **Custom Blackwell `sm_120a` / `sm_121a` CUDA and PTX kernels:** Pruned `216`-kernel domain suite (`crates/qwen4-kernels/kernels/sm120/*.cuh` + `crates/perence-5090/kernels/wide_sm120a.cuh`, `5.54 MiB` `sm_120a` cubin) with Programmatic Dependent Launch (PDL), `256B` L2 prefetching, `cluster4` DSMEM split-K GEMVs, custom small-N W4A4 & fused shared-expert kernels, always-deferred single-bank GDN replay, zero-atomic static grid-stride MoE M16, parallel 32-lane bitonic top-32 head, chunk-64 GDN & 1-pass FP8 QSA prefill, and single-launch ascending QSA decode sort.
-- **Portable multi-core host CPU tokenization & zero-bubble staging:** Parallel bit-exact BPE tokenizer (`available_parallelism().min(16)` across any x86 or ARM multi-core host CPU) plus a 16-frame page-locked pinned host staging ring (`cuMemHostAlloc`) and ElasticVMM idle slab retention on `>= 48 GiB` GPUs.
-- **End-to-end NVFP4 E2M1 (block-16) math + exact FP8/BF16 KV cache:** Dense layers, 256 routed MoE experts, and `lm_head` (`--nvfp4-lm-head`, cutting ~223 MB of memory traffic per token) run in NVFP4 with optional `128 x 4` swizzled scales (`--swizzle-nvfp4-scales`) for `cuBLASLt` FP4 Tensor Core prefill. KV cache defaults to `FP8E4M3` on all Blackwell GPUs (`bf16` opt-in; 4-bit KV is forbidden).
-- **Continuous batching + `DFlash2` speculative decoding:** Seamless switching between a CUDA-graphed single-stream fast path (`C = 1`) and a paged multi-slot pool (`C = 2..64`) with mixed prefill/decode, concurrent `DFlash2` block drafting and recurrent rollback, lossless JSON Schema structural lookahead for OpenAI `tools` / `response_format: json_schema`, and native `none`/`low`/`medium` thinking budgets.
-- **Fast cold boot and memory-aware Engram storage (`qwen4-weights`):** Pre-packed `.q4bin` flat weight images stream over multi-FD `O_DIRECT` readers, paired with an automatic SSD vs RAM policy (`TrimHostRss` vs `RetainInHostRam`) for the 20.48 GB PLE/Engram n-gram table that respects both host RAM and Linux cgroup v2 limits.
-- **Multi-tier prefix caching and ZDR security (`qwen4-cache`, work in progress):** Hybrid RadixAttention prefix tree with Copy-on-Write (CoW) page pinning, pre-baked `.q4state` tool snapshots, and a lock-free two-factor blind encrypted RAM cache (`HKDF-SHA256` + `AES-256-GCM`) bound to `x-perence-cache-key` with cryptographic erasure (`DELETE /v1/cache/run/{id}`) and `Cache-Control: no-store` VRAM scrubbing.
-- **Optional 1P1D RoCE v2 RDMA disaggregation (`qwen4-rdma`, work in progress):** 3-queue (`Bootstrap -> Prefill -> Transfer`) layer-wise pipelined KV and SSM page transfers over `libibverbs`, plus a loopback transport for local testing.
-- **Dedicated wide-SM Green Context runtimes (`perence-pro6000` & `perence-5090`):** Partitions the RTX PRO 6000's 188 SMs into a scheduler-owned 8-SM Green Context ladder up to `160/28` prefill/decode SMs (and RTX 5090's 170 SMs into `170/0`, `40/130`, `72/98`) so heavy prefill bursts cannot starve active decode streams, paired with an adaptive thermal/power ECU (`--power-mode full|auto|eco`).
-- **Zero-VRAM-overhead silicon telemetry (`PerenceUI`):** `perence-probe` + `perence-hub` stream live SM, L2 cache, and decode metrics over `/dev/shm` with `0 MiB` GPU memory overhead.
-
-Want to see how the kernels were actually built? Browse our full [experiment log](experiments/INDEX.md), including the ideas that beat our roofline targets and the failed experiments we threw away along the way.
+<p align="center">
+  <a href="assets/benchmarks/rtx5090-02-scorecard.png">
+    <img src="assets/benchmarks/rtx5090-02-scorecard.png" alt="RTX 5090 4-Way Inference Scorecard comparing Perence-5090 against Basalt v0.7.2, SGLang PR #55182, and vLLM Nightly" width="100%">
+  </a>
+  <br>
+  <sub>Earlier RTX 5090 4-way baseline vs Basalt v0.7.2, SGLang, and vLLM (before PR #18 lifted <code>C=32</code> from <code>2,124</code> to <code>3,095 to 3,205 tok/s</code> and <code>C=1</code> to <code>655.9 tok/s</code>).</sub>
+</p>
 
 <p align="center">
   <a href="assets/benchmarks/rtx5090-01-architecture.png">
-    <img src="assets/benchmarks/rtx5090-01-architecture.png" alt="Perence-5090 Hardware Architecture showing 170-SM Split-SM Green Contexts, Dynamic 60 MiB Persisting L2 Arena, Elastic 2 MiB VMM KV Pool, and Native Rust .q4bin boot" width="100%">
+    <img src="assets/benchmarks/rtx5090-01-architecture.png" alt="Perence-5090 Hardware Architecture" width="100%">
   </a>
 </p>
 
-## Quick start (5 minutes on Blackwell)
+---
 
-### Option A: One-command setup script (Linux Blackwell host, CUDA 12.8+ / 13.x)
+## Quick Start by GPU
 
-For **NemoChonk 5 Nano (`PCIFIC/NemoChonk-Nano-5-NVFP4`)** on an RTX PRO 6000 Blackwell (downloads weights from Hugging Face, compiles native `sm_120a` CUDA kernels, and launches the HTTP + WebSocket + Pixtral vision server on port `8000`):
-
-```bash
-git clone https://github.com/PcificLtd/perence.git
-cd perence
-./crates/NemoChunk-Nano-PB6000/scripts/quickstart-pro6000.sh
-```
-
-For **`Qwen4-35B-A3B-NVFP4` + `DFlash2`**, `scripts/quickstart.sh` detects your GPU (`sm_121a` DGX Spark GB10 or `sm_120a` RTX 5090 / RTX PRO 6000), builds `qwen4_live_server` with CUDA, compiles the matching `qwen4_sm120.cu` cubin, downloads `RadixArk/Qwen4-35B-A3B-NVFP4` + `DFlash2` if needed, and starts a continuous-batching OpenAI-compatible server:
+### RTX 5090 (`sm_120a`, 32 GiB)
 
 ```bash
-git clone https://github.com/PcificLtd/perence.git
-cd perence
+# Muse Glimmer 1.5 30B (0.89 s cold boot, DFlash-2 + ViT-G/14 vision + WebSockets)
+cargo build --manifest-path crates/muse-glimmer-5090/Cargo.toml --release --features cuda
+python3 crates/muse-glimmer-5090/scripts/pack_mgbin.py --help
+./crates/muse-glimmer-5090/target/release/muse-glimmer-5090 \
+  --mgbin /path/to/muse_glimmer.mgbin \
+  --tokenizer /path/to/tokenizer.json \
+  --host 0.0.0.0 --port 8020 --context 524288 --slots 32
 
-# Auto-detect GPU, build binary + cubin, fetch checkpoints, and start serving:
+# Qwen4-35B-A3B-NVFP4 + DFlash2 (auto-detects GPU, builds cubin, downloads weights)
 ./scripts/quickstart.sh
-
-# Or point at checkpoints you already downloaded:
-./scripts/quickstart.sh \
-  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
-  --dflash2-dir /path/to/DFlash2
 ```
 
-Run `./scripts/quickstart.sh --help` for `--dry-run`, `--build-only`, `--gpu gb10|sm120`, and `--no-dflash2` flags.
+### RTX PRO 6000 Blackwell (`sm_120a`, 96 GiB)
 
-### Option B: Manual build and run
+```bash
+# NemoChonk 5 Nano (one-command build + Pixtral 30L vision + HTTP/WS on :8000)
+./crates/NemoChunk-Nano-PB6000/scripts/quickstart-pro6000.sh
 
-**1. Test and lint on any machine (no GPU required):**
+# Qwen4-35B-A3B-NVFP4 + DFlash2 (1M context x 64 slots)
+cargo build --release --workspace --features cuda
+nvcc -O3 -gencode arch=compute_120a,code=sm_120a --use_fast_math -DQWEN4_WIDE_L2_SM120A -DQWEN4_ENABLE_PDL -cubin \
+  crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu -o target/qwen4_sm120a.cubin
+./target/release/perence-pro6000 \
+  --bind 0.0.0.0:8000 --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
+  --cubin target/qwen4_sm120a.cubin --dflash2-dir /path/to/DFlash2 \
+  --max-seq-len 1048576 --max-concurrent-slots 64 --l2-arena-mode ssm-only
+```
+
+### 1x & 2x DGX Spark GB10 (`sm_121a`, 128 GiB UMA)
+
+```bash
+# Build NemoChonk sm_121a cubins (0 spills, 0 PDL) + release binary on both Sparks
+cd crates/nemochonk
+./nemochonk-model/kernels/build_tp2.sh
+./nemochonk-rdma/csrc/build_cubin.sh
+cargo build --release --features cuda,tp2 -p perence-nemochonk
+
+# Rank 1 follower (spark-0799, 10.10.2.2)
+PERENCE_TP_AR_CHUNK_KIB=8192 PERENCE_GDP_AFFINE_MIN_T=256 \
+./target/release/perence-nemochonk \
+  --tp-size 2 --tp-rank 1 --tp-ip 10.10.2.2 --tp-peer 10.10.2.1 --tp-port 18765 \
+  --tp-rdma-dev auto --tp-cubin target/tp_allreduce_sm121a.cubin --tp-follower \
+  --ncbin /path/to/tp2-full-sharded/rank1.ncbin \
+  --cubin target/nemochonk_sm121a_tp2.cubin \
+  --tekken /path/to/tekken.json --max-concurrent-slots 64 --max-prefill-chunk 2048
+
+# Rank 0 leader (spark-1990, 10.10.2.1) with Pixtral 30L vision + WS prefill v2
+PERENCE_TP_AR_CHUNK_KIB=8192 PERENCE_GDP_AFFINE_MIN_T=256 \
+PERENCE_VISION_PYTHON=/path/to/cuda-python3 \
+./target/release/perence-nemochonk \
+  --tp-size 2 --tp-rank 0 --tp-ip 10.10.2.1 --tp-peer 10.10.2.2 --tp-port 18765 \
+  --tp-rdma-dev auto --tp-cubin target/tp_allreduce_sm121a.cubin \
+  --ncbin /path/to/tp2-full-sharded/rank0.ncbin \
+  --cubin target/nemochonk_sm121a_tp2.cubin \
+  --tekken /path/to/tekken.json --bind 0.0.0.0:18605 \
+  --served-model-name NemoChonk-Nano-95B-A7B-NVFP4 \
+  --max-concurrent-slots 64 --max-prefill-chunk 2048
+```
+
+For **OpenCode** setup (tools, WebSocket prefill v2, and live image input), see [`crates/nemochonk/scripts/OPENCODE_TP2_USAGE.md`](crates/nemochonk/scripts/OPENCODE_TP2_USAGE.md). For single-Spark `Qwen4-35B-A3B-NVFP4`, run `./scripts/quickstart.sh --gpu gb10`.
+
+### CPU Tests & Lint (no GPU required)
 
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --manifest-path crates/nemochonk/Cargo.toml --workspace
+cargo test --manifest-path crates/muse-glimmer-5090/Cargo.toml
+cargo test --manifest-path benchmarks/pcific-bench/Cargo.toml --workspace
 ```
 
-**2. Build binary and Blackwell cubin:**
+---
 
-```bash
-cargo build --release --workspace --features cuda
+## Key Defaults & Silicon Policy
 
-# DGX Spark GB10 (sm_121a)
-nvcc -O3 -gencode arch=compute_121a,code=sm_121a --use_fast_math -DQWEN4_ENABLE_PDL -cubin \
-  crates/qwen4-kernels/kernels/qwen4_sm120.cu \
-  -o target/qwen4_sm121a.cubin
+- **KV cache precision:** We run **`FP8 E4M3`** KV cache by default on Blackwell (`--kv-dtype fp8`) for 2x capacity and lower memory bandwidth. If you ever notice quality degradation on sensitive workloads, opt in to **`BF16`** (`--kv-dtype bf16` on Qwen4/NemoChonk, `--kv-bf16` on Muse Glimmer). **4-bit KV cache is never used or permitted.**
+- **Weights & sampling:** All flagship engines run **`NVFP4`** E2M1 block-16 weights. NemoChonk keeps Mistral's official sampling defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`) and exact `FP32` GDP state (`BF16` GDP state opt-in only).
+- **Blackwell `sm_120a` vs `sm_121a` rules:** Discrete Blackwell (`sm_120a`) uses Programmatic Dependent Launch (PDL) and wide L2 arenas; DGX Spark GB10 (`sm_121a`) strictly disables PDL (`__CUDA_ARCH__ != 1210`) and enforces zero register spills (`STACK:0`).
+- **Prefix caching & privacy:** Multi-turn prefix snapshots and WebSocket prefill (`/v1/ws/prefill`, `/v1/realtime`) cut coding warm TTFT to `21 to 45 ms`; NemoChonk clamps caching strictly before the first image token so different screenshots never collide. Qwen4 additionally ships an encrypted blind RAM cache (`HKDF-SHA256` + `AES-256-GCM`) with cryptographic erasure.
 
-# RTX 5090 (sm_120a)
-nvcc -O3 -gencode arch=compute_120a,code=sm_120a --use_fast_math -DQWEN4_ENABLE_PDL -cubin \
-  crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu \
-  -o target/qwen4_rtx5090_sm120a.cubin
+---
 
-# RTX PRO 6000 Blackwell Server Edition (sm_120a + 128 MiB wide-L2)
-nvcc -O3 -gencode arch=compute_120a,code=sm_120a --use_fast_math -DQWEN4_WIDE_L2_SM120A -DQWEN4_ENABLE_PDL -cubin \
-  crates/perence-5090/kernels/qwen4_rtx5090_sm120a.cu \
-  -o target/qwen4_sm120a.cubin
+## Repository Map
+
+```text
+crates/
+  nemochonk/              # Standalone 5-crate DGX Spark GB10 (sm_121a) NemoChonk TP=2 + RDMA + Pixtral 30L workspace
+  NemoChunk-Nano-PB6000/  # RTX PRO 6000 NemoChonk 5 Nano (sm_120a, Pixtral 30L, stochastic MTP)
+  muse-glimmer-5090/      # RTX 5090 Muse Glimmer 1.5 30B (sm_120a, DFlash-2, ViT-G/14, 0.89 s boot)
+  qwen4-core/             # Qwen4-35B-A3B & DFlash2 configs, dtypes, memory budgets
+  qwen4-weights/          # .q4bin O_DIRECT loader, NVFP4 pre-packer, SSD/RAM Engram runtime
+  qwen4-kernels/          # Native Rust CUDA backend, sm_120a/sm_121a kernels, CPU reference ops
+  qwen4-cache/            # Hybrid FP8/BF16 paged KV, RadixAttention, encrypted blind RAM cache
+  qwen4-rdma/             # Optional 1P1D RoCE v2 RDMA transport
+  qwen4-model/            # 40-layer Qwen4 forward pass & 5-layer DFlash2 verifier
+  qwen4-server/           # Continuous-batching scheduler, OpenAI HTTP/SSE & WS server
+  perence-5090/           # RTX 5090 Green Context runtime for Qwen4 (170 SMs, 60 MiB L2)
+  perence-pro6000/        # RTX PRO 6000 Green Context runtime for Qwen4 (188 SMs, 128 MiB L2)
+  perence-pro6000-v51/    # Experimental PRO 6000 v51 profile
+  perence-probe/          # 0 MiB VRAM NVML + fan/PCIe + /dev/shm telemetry daemon
+  perence-hub/            # Local PerenceUI backend & `perence-hub bench` wrapper
+benchmarks/pcific-bench/  # PCIFIC-Bench + 7-sector stress suite (PR #17)
+docs/                     # Architecture, building, benchmarks, PRO 6000 PDF reports
+experiments/              # Kernel experiment logs & roofline sweeps
+scripts/                  # Quickstart, watchdogs (SM121 PDL/L2 guards), PerenceUI launcher
+web/                      # PerenceUI frontend
 ```
 
-**3. Launch the server (continuous batching + DFlash2 enabled):**
-
-```bash
-# RTX PRO 6000 Blackwell Server Edition (1M context x 64 slots)
-./target/release/perence-pro6000 \
-  --bind 0.0.0.0:8000 \
-  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
-  --cubin target/qwen4_sm120a.cubin \
-  --dflash2-dir /path/to/DFlash2 \
-  --max-seq-len 1048576 --max-concurrent-slots 64 --l2-arena-mode ssm-only
-
-# RTX 5090 (sm_120a)
-./target/release/perence-5090 \
-  --bind 0.0.0.0:8000 \
-  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
-  --cubin target/qwen4_rtx5090_sm120a.cubin \
-  --dflash2-dir /path/to/DFlash2
-
-# DGX Spark GB10 (sm_121a)
-./target/release/qwen4_live_server \
-  --host 0.0.0.0 --port 8000 \
-  --profile gb10 --swizzle-nvfp4-scales \
-  --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
-  --cubin target/qwen4_sm121a.cubin \
-  --dflash2-dir /path/to/DFlash2
-```
-
-Both commands launch with FP8 E4M3 KV cache (the Blackwell default), a `2,048`-token prefill chunk, NVFP4 `lm_head` (required for continuous batching and DFlash2), and `128 x 4` swizzled scales for `cuBLASLt` FP4 Tensor Core prefill. Omit `--dflash2-dir` if you are running without a DFlash2 drafter checkpoint.
-
-Full build options, hardware defaults, single-stream fallback rules, and API endpoints: [docs/BUILDING.md](docs/BUILDING.md).
+---
 
 ## PerenceUI (live silicon dashboard)
 
-`PerenceUI` (`web/PerenceUI` + `crates/perence-probe` + `crates/perence-hub`) runs a local dashboard hub on your workstation (`http://127.0.0.1:7777`) and connects over SSH to a lightweight Linux probe (`0 MiB` GPU VRAM, single-threaded Rust daemon) reading NVML, sysfs, `/dev/shm/perence_telemetry.shm`, and server logs:
+`PerenceUI` (`web/PerenceUI` + `crates/perence-probe` + `crates/perence-hub`) runs a local dashboard hub (`http://127.0.0.1:7777`) and connects over SSH to the `0 MiB`-VRAM probe reading NVML, fan RPM, PCIe throughput, `/dev/shm/perence_telemetry.shm`, and server logs:
 
 ```bash
-# Optional: point at a remote Blackwell GPU host over SSH
 PERENCE_NODE_ID=rtx-5090 PERENCE_USER=root PERENCE_HOST=<ip> PERENCE_SSH_PORT=<port> PERENCE_SSH_KEY=<key> \
   ./scripts/start-perence-ui.sh
 ```
 
 Wrap any benchmark with `./target/release/perence-hub bench --name <run> -- <command>` to stream live phase markers, logs, DVR frames, and metrics straight into the UI.
 
-## Deep docs and experiments
+## Deep Docs & Reports
 
-- **Public pages and announcements:** [Perence overview](https://business.pcific.ai/perence) · [V1 to V24 engineering blog](https://business.pcific.ai/blogs/perence) · [PCIFIC joins NVIDIA Inception](https://business.pcific.ai/blogs/nvidia-inception) · [PCIFIC Business](https://business.pcific.ai/)
-- **RTX PRO 6000 Architectural Report (8 pages):** [Dark PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) · [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) · [4-Way Scorecard Dark PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) · [Light PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf)
-- [Architecture](docs/ARCHITECTURE.md): crate layout, Blackwell kernel pipeline, memory budgets, continuous batching + `DFlash2` rollback, and ZDR prefix caching.
-- [Building and running](docs/BUILDING.md): CUDA cubin builds, hardware profiles, KV/prefill defaults, `perence-5090` Green Contexts, and HTTP endpoints.
-- [Benchmarks](docs/BENCHMARKS.md) and [PCIFIC benchmark suite](benchmarks/README.md): reproducible methodology and `perence-hub bench` workflows.
-- [Experiment log](experiments/INDEX.md): engineering notes, kernel experiments, roofline sweeps, and lessons learned along the way.
+- **Public pages:** [Perence overview](https://business.pcific.ai/perence) &middot; [V1 to V24 engineering blog](https://business.pcific.ai/blogs/perence) &middot; [PCIFIC joins NVIDIA Inception](https://business.pcific.ai/blogs/nvidia-inception) &middot; [PCIFIC Business](https://business.pcific.ai/)
+- **RTX PRO 6000 reports:** [Architecture Dark PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Dark.pdf) &middot; [Light PDF](docs/reports/pro6000-architecture/out/Perence_PRO6000_Architecture_Report_Light.pdf) &middot; [4-Way Scorecard Dark PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Dark.pdf) &middot; [Light PDF](films/pro6000-4way-charts/out/Perence_PRO6000_4Way_Benchmark_Light.pdf)
+- **Guides:** [Architecture](docs/ARCHITECTURE.md) &middot; [Building & running](docs/BUILDING.md) &middot; [Benchmarks](docs/BENCHMARKS.md) &middot; [PCIFIC benchmark suite](benchmarks/README.md) &middot; [Experiment log](experiments/INDEX.md) &middot; [OpenCode TP=2 guide](crates/nemochonk/scripts/OPENCODE_TP2_USAGE.md)
 
-## Contributing and feature requests
+## Contributing & License
 
-PRs, bug reports, and feature requests are welcome. Open an issue for bugs or benchmark regressions (you will be credited in the PR when we land the fix), or drop feature, model, and hardware requests in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions). See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
+PRs, bug reports, and feature requests are welcome. Open an issue for bugs or benchmark regressions (credited in the fix PR), or post feature, model, and GPU requests in [GitHub Discussions](https://github.com/PcificLtd/perence/discussions). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## License
-
-Perence and the PCIFIC benchmark suite are licensed under the **MIT License**. See [LICENSE](LICENSE) for full text (Copyright (c) 2026 Pcific Marketplaces Ltd).
+Perence and the PCIFIC benchmark suite are licensed under the **MIT License**. See [LICENSE](LICENSE) (Copyright (c) 2026 Pcific Marketplaces Ltd).

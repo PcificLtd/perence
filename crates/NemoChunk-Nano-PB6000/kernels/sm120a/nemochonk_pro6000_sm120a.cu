@@ -25,13 +25,13 @@ __device__ __forceinline__ uint64_t l2_policy_evict_first() {
 }
 
 __device__ __forceinline__ void pdl_wait_prior() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (__CUDA_ARCH__ != 1210)
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
 
 __device__ __forceinline__ void pdl_launch_dependents() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && (__CUDA_ARCH__ != 1210)
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 }

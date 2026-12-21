@@ -5,325 +5,216 @@
 <style>
   * { box-sizing: border-box; }
   html, body {
-    margin: 0;
-    padding: 0;
-    background: #111110;
-    color: #F4F3EE;
+    margin: 0; padding: 0; background: #111110; color: #F4F3EE;
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
-  .page {
-    width: 100%;
-    padding: 28px 32px 24px 32px;
-    background: #111110;
-  }
-  .hdr {
-    margin-bottom: 18px;
-  }
-  .title {
-    font-size: 28px;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    margin: 0 0 6px 0;
-    color: #F4F3EE;
-  }
-  .subtitle {
-    font-size: 13.5px;
-    color: #9B9990;
-    margin: 0;
-  }
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
-  }
-  thead th {
-    text-align: left;
-    padding: 12px 14px;
-    border-top: 1px solid #252522;
-    border-bottom: 1px solid #252522;
-    vertical-align: top;
-  }
-  thead th.col-val {
-    background: #1B1A15;
-  }
-  .th-title {
-    font-size: 13px;
-    font-weight: 700;
-    color: #F4F3EE;
-    margin-bottom: 2px;
-  }
-  .th-sub {
-    font-size: 11px;
-    font-weight: 400;
-    color: #9B9990;
-  }
-  tbody td {
-    padding: 11px 14px;
-    border-bottom: 1px solid #252522;
-    vertical-align: top;
-  }
-  tbody td.col-val {
-    background: #1B1A15;
-  }
+  .page { width: 1280px; min-height: 1080px; padding: 28px 34px 24px 34px; background: #111110; display: flex; flex-direction: column; justify-content: space-between; }
+  .hdr { margin-bottom: 16px; }
+  .title { font-size: 27px; font-weight: 700; letter-spacing: -0.025em; margin: 0 0 6px 0; color: #F4F3EE; }
+  .subtitle { font-size: 13px; color: #9B9990; margin: 0; line-height: 1.4; }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+  thead th { text-align: left; padding: 11px 14px; border-top: 1px solid #252522; border-bottom: 1px solid #252522; vertical-align: top; }
+  thead th.col-val { background: #1B1A15; }
+  .th-title { font-size: 12.5px; font-weight: 700; color: #F4F3EE; margin-bottom: 2px; }
+  .th-sub { font-size: 10.5px; font-weight: 400; color: #9B9990; }
+  tbody td { padding: 10px 14px; border-bottom: 1px solid #252522; vertical-align: top; }
+  tbody td.col-val { background: #1B1A15; }
   .col-bench { width: 29%; }
   .col-val { width: 32%; }
   .col-det { width: 39%; }
-  .b-name {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: #F4F3EE;
-  }
-  .b-desc {
-    font-size: 11px;
-    color: #9B9990;
-    margin-top: 2px;
-  }
-  .v-main {
-    font-size: 14.5px;
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    color: #FFFFFF;
-  }
-  .v-sub {
-    font-size: 11px;
-    color: #9B9990;
-    margin-top: 2px;
-  }
-  .d-text {
-    font-size: 12px;
-    line-height: 1.45;
-    color: #E7E1CF;
-    opacity: 0.9;
-  }
+  .b-name { font-size: 13px; font-weight: 600; color: #F4F3EE; }
+  .b-desc { font-size: 10.5px; color: #9B9990; margin-top: 2px; line-height: 1.35; }
+  .v-main { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; color: #FFFFFF; }
+  .v-sub { font-size: 10.5px; color: #9B9990; margin-top: 2px; line-height: 1.35; }
+  .d-text { font-size: 11.5px; line-height: 1.42; color: #E7E1CF; opacity: 0.92; }
   .foot-box {
-    margin-top: 18px;
-    padding: 14px 16px;
-    background: #171715;
-    border: 1px solid #252522;
-    border-radius: 6px;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 20px;
-    font-size: 11px;
-    line-height: 1.48;
-    color: #9B9990;
+    margin-top: 16px; padding: 13px 16px; background: #171715; border: 1px solid #252522;
+    border-radius: 6px; display: grid; grid-template-columns: 1fr 1fr; gap: 20px;
+    font-size: 10.5px; line-height: 1.45; color: #9B9990;
   }
-  .foot-box strong {
-    color: #F4F3EE;
-    font-weight: 600;
-  }
-  .foot-bar {
-    margin-top: 14px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 16px;
-    font-size: 10.5px;
-    color: #9B9990;
-  }
-  .logo-wrap {
-    flex-shrink: 0;
-    height: 22px;
-    display: flex;
-    align-items: center;
-  }
-  .logo-wrap svg {
-    height: 22px;
-    width: auto;
-  }
+  .foot-box strong { color: #F4F3EE; font-weight: 600; }
+  .foot-bar { margin-top: 12px; display: flex; justify-content: space-between; align-items: center; gap: 16px; font-size: 10.5px; color: #9B9990; }
+  .logo-wrap { flex-shrink: 0; height: 22px; display: flex; align-items: center; }
+  .logo-wrap svg { height: 22px; width: auto; }
 </style>
 </head>
 <body>
 <div class="page">
-  <div class="hdr">
-    <h1 class="title">RTX 5090 Inference Scorecard: Muse Glimmer 1.5 30B (NVFP4)</h1>
-    <p class="subtitle">Muse-Glimmer-1.5-30B-NVFP4 (29.6B dense + DFlash-2 + 50L ViT-G/14) on a single 32 GiB NVIDIA GeForce RTX 5090. Native sm_120a pcific-bench v6 across HTTP/SSE and native WebSockets.</p>
-  </div>
-
-  <table>
-    <thead>
-      <tr>
-        <th class="col-bench">
-          <div class="th-title">Benchmark</div>
-          <div class="th-sub">pcific-bench v6 (quick, seed 20270419) &middot; Live Meta T=1.0 sweep</div>
-        </th>
-        <th class="col-val">
-          <div class="th-title">muse-glimmer-5090 (native sm_120a)</div>
-          <div class="th-sub">512K x 32 slots &middot; 4,096 chunk + FP8 m16n8k32 &middot; DFlash-2</div>
-        </th>
-        <th class="col-det">
-          <div class="th-title">Measured Detail &amp; Notes</div>
-          <div class="th-sub">Both default-neutral (HTTP) &amp; realtime (WebSocket) lanes</div>
-        </th>
-      </tr>
-    </thead>
-    <tbody>
+  <div>
+    <div class="hdr">
+      <h1 class="title">RTX 5090 Scorecard: Muse Glimmer 1.5 30B (Reproducible vs Speculative)</h1>
+      <p class="subtitle">Muse-Glimmer-1.5-30B-NVFP4 (~16 GB dense/tok) on 1x 32 GiB RTX 5090 (1,792 GB/s GDDR7). Separates engine boot from H2 first-token time and excludes synthetic repeating-prompt C=1 inflation.</p>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th class="col-bench"><div class="th-title">Benchmark &amp; Metric</div><div class="th-sub">pcific-bench v6 (PR #14) &amp; PR #15 v4 deltas labeled</div></th>
+          <th class="col-val"><div class="th-title">muse-glimmer-5090 (sm_120a)</div><div class="th-sub">512K x 32 &middot; FP8 E4M3 KV (BF16 opt-in)</div></th>
+          <th class="col-det"><div class="th-title">Methodology, Roofline &amp; Honest Notes</div><div class="th-sub">Every number states exact workload &amp; sampling</div></th>
+        </tr>
+      </thead>
+      <tbody>
         <tr>
           <td class="col-bench">
-            <div class="b-name">Cold boot to live traffic</div>
-            <div class="b-desc">H2 exec to first token (n=3) &middot; 0s JIT &middot; lower is better</div>
+            <div class="b-name">Engine boot (port ready)</div>
+            <div class="b-desc">Weights loaded &amp; HTTP port listening &middot; lower is better</div>
           </td>
           <td class="col-val">
-            <div class="v-main">2.18 s</div>
-            <div class="v-sub">1.20 s engine boot (2.02 / 2.18 / 2.30 s H2 TTFT)</div>
+            <div class="v-main">1.20 s (v6) &middot; 0.89 s (PR #15)</div>
+            <div class="v-sub">Not the same as exec-to-first-token below</div>
           </td>
           <td class="col-det">
-            <div class="d-text">19.19 GiB flat .mgbin w/ DFlash-2 + 50/50 ViT-G/14 &middot; 22.22 GB/s H2D &middot; lt_hit=53 lt_miss=0</div>
+            <div class="d-text">19.19 GiB .mgbin w/ DFlash-2 + 50/50 ViT-G/14 &middot; 22.22 GB/s H2D. PR #15 dropped 1.34 GB of duplicate scales and cut engine boot to 890 ms.</div>
           </td>
         </tr>
         <tr>
           <td class="col-bench">
-            <div class="b-name">Context window &amp; slots</div>
+            <div class="b-name">Exec to first token (H2)</div>
+            <div class="b-desc">Process start to 1st generated token (n=3) &middot; v6 suite</div>
+          </td>
+          <td class="col-val">
+            <div class="v-main">2.18 s (v6 median)</div>
+            <div class="v-sub">2.02 / 2.18 / 2.30 s across 3 cold runs</div>
+          </td>
+          <td class="col-det">
+            <div class="d-text">Includes engine boot + HTTP connect + first-token prefill/decode. PR #15 has not yet been re-measured on the H2 first-token harness.</div>
+          </td>
+        </tr>
+        <tr>
+          <td class="col-bench">
+            <div class="b-name">Realistic C=1 decode</div>
+            <div class="b-desc">Meta defaults (T=1.0, top_p=0.95, top_k=64) &middot; DFlash-2 ON</div>
+          </td>
+          <td class="col-val">
+            <div class="v-main">203.5 tok/s wall (211.1 dec)</div>
+            <div class="v-sub">31.5 ms TTFT &middot; 1.65 acc/round (2.79 full v6)</div>
+          </td>
+          <td class="col-det">
+            <div class="d-text">Plain no-drafting ceiling is ~110 tok/s (~16 GB dense / 1,792 GB/s GDDR7). Synthetic sectors.rs 1,252 tok/s is excluded (repeating 6-sentence prompt).</div>
+          </td>
+        </tr>
+        <tr>
+          <td class="col-bench">
+            <div class="b-name">Suite C=1 &amp; structured</div>
+            <div class="b-desc">pcific-bench v6 H4 Prose, H3 C=1 &amp; H4 JSON (T=0)</div>
+          </td>
+          <td class="col-val">
+            <div class="v-main">286.5 / 416.6 / 702.3 tok/s</div>
+            <div class="v-sub">H4 Prose &middot; H3 C=1 &middot; H4 strict JSON</div>
+          </td>
+          <td class="col-det">
+            <div class="d-text">Structured JSON and predictable formats accept much longer DFlash-2 block-16 drafts than open-ended prose. Do not treat JSON speed as general prose speed.</div>
+          </td>
+        </tr>
+        <tr>
+          <td class="col-bench">
+            <div class="b-name">Concurrent throughput</div>
+            <div class="b-desc">Meta T=1.0 sweep &amp; pcific-bench v6 B2 / H3</div>
+          </td>
+          <td class="col-val">
+            <div class="v-main">1,092.6 C=8 &middot; 1,652.2 C=16</div>
+            <div class="v-sub">Wall tok/s at Meta defaults (v6 sweep)</div>
+          </td>
+          <td class="col-det">
+            <div class="d-text">v6 B2 C=12 HTTP: 1,337.5 tok/s (1,396.0 pk). H3 C=16 WS: 870.1 tok/s. Full-suite valid avg: 424.9 tok/s HTTP / 413.5 WS.</div>
+          </td>
+        </tr>
+        <tr>
+          <td class="col-bench">
+            <div class="b-name">Context window &amp; KV policy</div>
             <div class="b-desc">FP8 E4M3 global KV + 39-layer staged SWA-2048</div>
           </td>
           <td class="col-val">
-            <div class="v-main">512K x 32</div>
+            <div class="v-main">512K x 32 slots</div>
             <div class="v-sub">24,974 MiB used / 7,138 MiB free at 512K</div>
           </td>
           <td class="col-det">
-            <div class="d-text">Staged SWA ring commits (0 spills) prevent self-overwrite past pos=2048; never 4-bit KV</div>
+            <div class="d-text">BF16 opt-in via --kv-bf16 if degradation is ever noticed. Never 4-bit KV. Staged SWA ring commits (0 spills) prevent overwrite past pos=2048.</div>
           </td>
         </tr>
         <tr>
           <td class="col-bench">
-            <div class="b-name">Single-user C=1 decode</div>
-            <div class="b-desc">pcific-bench H3 C=1 &amp; H4 JSON / Prose &middot; higher is better</div>
-          </td>
-          <td class="col-val">
-            <div class="v-main">416.6 / 702.3 / 286.5 tok/s</div>
-            <div class="v-sub">H3 C=1 (544.0 pk) &middot; H4 JSON &middot; H4 Prose</div>
-          </td>
-          <td class="col-det">
-            <div class="d-text">C=1..16 sweep (Meta T=1.0, top_p=0.95, top_k=64): 203.5 wall (211.1 dec, 31.5ms TTFT) to 1,652.2 C=16</div>
-          </td>
-        </tr>
-        <tr>
-          <td class="col-bench">
-            <div class="b-name">Peak validated goodput</div>
-            <div class="b-desc">pcific-bench B2 SLO &amp; H3 C=16 aggregate &middot; higher is better</div>
-          </td>
-          <td class="col-val">
-            <div class="v-main">1,337.5 / 870.1 tok/s</div>
-            <div class="v-sub">B2 C=12 HTTP (1,396.0 pk) &middot; H3 C=16 WS</div>
-          </td>
-          <td class="col-det">
-            <div class="d-text">Suite valid avg: 424.9 (HTTP, +12.2% vs v5) &amp; 413.5 tok/s (WS) &middot; 181.7 s / 185.2 s span</div>
-          </td>
-        </tr>
-        <tr>
-          <td class="col-bench">
-            <div class="b-name">Warm multi-turn prefix cache</div>
+            <div class="b-name">Warm prefix cache</div>
             <div class="b-desc">Prefix-stable BPE tokenizer + tail snapshots</div>
           </td>
           <td class="col-val">
             <div class="v-main">34.6 ms / 125.0 ms</div>
-            <div class="v-sub">Warm 1K TTFT &middot; Warm 8K TTFT</div>
+            <div class="v-sub">Warm 1K / Warm 8K TTFT (v6)</div>
           </td>
           <td class="col-det">
-            <div class="d-text">Cold 1K: 117.6 ms &middot; Cold 8K: 398.1 ms (-101.5 ms vs v5) &middot; No prefix collapse past 256 KB</div>
+            <div class="d-text">Cold 1K: 117.6 ms &middot; Cold 8K: 398.1 ms. PR #15 sectors measured 97.33% coding cache hit (45.39 ms warm TTFT; effort toggle 97.59%).</div>
           </td>
         </tr>
         <tr>
           <td class="col-bench">
-            <div class="b-name">Deep-context mid-turn resume</div>
-            <div class="b-desc">169.5K cached tokens + fresh dump (512K ctx)</div>
+            <div class="b-name">Deep-context &amp; needles</div>
+            <div class="b-desc">N128K calibrated &middot; 169.5K mid-turn resume (v6)</div>
           </td>
           <td class="col-val">
-            <div class="v-main">5.43 s / 1.75 s</div>
-            <div class="v-sub">169.5K + 21K (3,870 t/s) &middot; +6K (3,424 t/s)</div>
+            <div class="v-main">6.29 s N128K &middot; 5.43 s resume</div>
+            <div class="v-sub">PASS 3/3 HTTP &amp; 3/3 WS (exact needles)</div>
           </td>
           <td class="col-det">
-            <div class="d-text">3.01x faster vs 512/Tile4 (16.33 s) via 4,096 chunk + sm_120a FP8 m16n8k32 (~203 TFLOP/s)</div>
+            <div class="d-text">169.5K + 21K fresh chunk at 3,870 tok/s (3.01x faster vs 16.33 s). PR #15 passed 3/3 needles at 32K (1.24 s), 131K (6.42 s), 262K (16.49 s).</div>
           </td>
         </tr>
         <tr>
           <td class="col-bench">
-            <div class="b-name">N128K long-context needle</div>
-            <div class="b-desc">128K calibrated &middot; 6/6 across both lanes</div>
+            <div class="b-name">Tools, JSON, Vision &amp; WS</div>
+            <div class="b-desc">pcific-bench v6 validity + RFC 6455 WebSockets</div>
           </td>
           <td class="col-val">
-            <div class="v-main">PASS 3/3 &amp; PASS 3/3</div>
-            <div class="v-sub">6.29 s HTTP &middot; 6.33 s WS cold prefill</div>
+            <div class="v-main">603/603 valid (100%)</div>
+            <div class="v-sub">80/80 tools &middot; 82/82 JSON &middot; 8/8 WS</div>
           </td>
           <td class="col-det">
-            <div class="d-text">2.13x faster prefill vs v5 (13.36 s) &middot; 247.3 / 247.1 tok/s dec &middot; 3/3 start/mid/end exact</div>
+            <div class="d-text">298/298 HTTP, 305/305 WS non-cancelled valid, 0 empty, 0 truncated. PR #15 vision: 100% accuracy (44 ms TTFT, 62.33 ms in final CUDA 13.2 run).</div>
           </td>
         </tr>
         <tr>
           <td class="col-bench">
-            <div class="b-name">Tool calls &amp; strict JSON</div>
-            <div class="b-desc">pcific-bench cat06 tools &amp; cat05 strict JSON &middot; exact schema</div>
-          </td>
-          <td class="col-val">
-            <div class="v-main">100% / 100%</div>
-            <div class="v-sub">80/80 multi-turn tools &middot; 82/82 strict JSON</div>
-          </td>
-          <td class="col-det">
-            <div class="d-text">603/603 non-cancelled valid (298/298 HTTP, 305/305 WS) &middot; 0 empty &middot; 0 truncated</div>
-          </td>
-        </tr>
-        <tr>
-          <td class="col-bench">
-            <div class="b-name">Native WebSockets &amp; Vision</div>
-            <div class="b-desc">RFC 6455 /v1/responses + /v1/realtime + 50L ViT-G/14</div>
-          </td>
-          <td class="col-val">
-            <div class="v-main">8/8 WS turns (100%)</div>
-            <div class="v-sub">7/7 non-cancel + W4 cancel probe PASS</div>
-          </td>
-          <td class="col-det">
-            <div class="d-text">W2: 537.9 / 171.5 / 206.5 ms &middot; W5 typing OFF/ON: 328.1 / 358.7 ms &middot; W6 idle: 270.5 / 339.3 ms</div>
-          </td>
-        </tr>
-        <tr>
-          <td class="col-bench">
-            <div class="b-name">Overload recovery &amp; fairness</div>
-            <div class="b-desc">pcific-bench B6 recovery, B5 Jain index &amp; stream stalls</div>
+            <div class="b-name">Fairness &amp; stalls</div>
+            <div class="b-desc">B6 overload recovery, B5 Jain index &amp; overlap pauses</div>
           </td>
           <td class="col-val">
             <div class="v-main">100% B6 &middot; 0.986 Jain</div>
-            <div class="v-sub">12/12 recovery &middot; WS 0.986 / HTTP 0.984 Jain</div>
+            <div class="v-sub">12/12 recovery &middot; WS 0.986 / HTTP 0.984</div>
           </td>
           <td class="col-det">
-            <div class="d-text">0 BDF fallbacks &middot; 6,833/6,851 graph hits &middot; 1 brief stall (294ms) HTTP, 2 (476ms) WS</div>
+            <div class="d-text">0 BDF fallbacks, 6,833/6,851 graph hits. Disclosed stalls under 4,096-token overlap: 1 brief stall (294 ms) HTTP and 2 (476 ms) WS.</div>
           </td>
         </tr>
         <tr>
           <td class="col-bench">
-            <div class="b-name">Energy, tokens/watt &amp; thermals</div>
+            <div class="b-name">Energy, power &amp; hygiene</div>
             <div class="b-desc">On-device NVML GPU power (not wall power) &middot; v6 active</div>
           </td>
           <td class="col-val">
             <div class="v-main">0.890 tok/W &middot; 58.3 C</div>
-            <div class="v-sub">1.124 J/valid tok &middot; 477.5 W avg (600.1 W pk)</div>
+            <div class="v-sub">1.124 J/valid tok &middot; 477.5 W avg (600 W cap)</div>
           </td>
           <td class="col-det">
-            <div class="d-text">WS: 0.851 tok/W (1.175 J/tok, 485.9 W, 65.6 C) &middot; NVML thermal tok/W: 0.881 / 0.850 &middot; sw_power_cap</div>
+            <div class="d-text">CUDA 13.2 (V13.2.86, -std=c++17): fp8_tc&lt;16&gt; 0B/0B spill; caveat fp8_tc&lt;8&gt; retains 8B/8B spill. sw_power_cap active 84.2% HTTP / 82.9% WS.</div>
           </td>
         </tr>
-    </tbody>
-  </table>
-
-  <div class="foot-box">
-    <div>
-      <strong>Hardware &amp; Run Disclosure</strong><br/>
-      1x NVIDIA GeForce RTX 5090 (32 GiB GDDR7, 170 SMs, 96 MiB L2 / 60 MiB persisting, 600 W TDP, Driver 595.112.13 / CUDA 13.2, pod d90eu4l8vkmh1x). Measured uncontended across default-neutral (298/298 non-cancelled valid, 1 intentional B3_cancel) and realtime WS (305/305 non-cancelled valid, 2 intentional cancels); 56,325/57,345 DFlash-2 tokens accepted across 20,208/20,602 rounds (2.79/2.78 acc/round). sw_power_cap active 84.2% (HTTP) / 82.9% (WS) at 600 W limit (2,801 / 2,772 MHz mean vs 2,910 / 2,917 MHz base).
-    </div>
-    <div>
-      <strong>Architecture &amp; Honest Notes</strong><br/>
-      Pure Rust + native sm_120a CUDA (zero Ampere/Hopper/wgmma/wmma): scheduler-owned dynamic prefill chunk up to 4,096 tokens, native Blackwell m16n8k32 FP8 E4M3 prefill attention with transposed conflict-free shared memory, staged SWA-2048 ring commits, prefix-stable BPE tokenizer, and Pro 6000-matching Responses API streaming. Standalone 4-prompt C=1..16 sweep uses max-stream decode denominator (wall C=16: 1,652.2 vs 1,656.1 v5). 1 brief stall (294 ms) HTTP and 2 (476 ms) WS occurred under 4,096-token overlap.
-    </div>
+      </tbody>
+    </table>
   </div>
-
-  <div class="foot-bar">
-    <div>Single-GPU Blackwell scorecard; raw logs archived in experiments/runs/muse_glimmer_5090_pcific_v6/ with honest telemetry and stall counts disclosed.</div>
-    <div class="logo-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-432.1 -1021.1 5124.5 1410.2" role="img" aria-label="Perence">
+  <div>
+    <div class="foot-box">
+      <div><strong>Hardware &amp; Disclosure:</strong> 1x NVIDIA GeForce RTX 5090 (32 GiB GDDR7, 170 SMs, 96 MiB L2 / 60 MiB persisting, 600 W TDP, Driver 595.112.13, CUDA 13.2). Full-suite v6 logs archived in experiments/runs/muse_glimmer_5090_pcific_v6/ (298/298 HTTP + 305/305 WS valid).</div>
+      <div><strong>Why Two Boot Numbers &amp; No 1,252 tok/s:</strong> Engine boot (port ready: 1.20 s v6, 0.89 s PR #15) excludes HTTP connect and first-token prefill (H2: 2.18 s on v6). sectors.rs repeats 6 boilerplate sentences at T=0.0, letting DFlash-2 inflate C=1 to 1,252 tok/s; Meta T=1.0 sweep (203.5 wall / 211.1 dec) is the real baseline.</div>
+    </div>
+    <div class="foot-bar">
+      <div>Honest Blackwell scorecard &middot; PR #14 (v6) + PR #15 (v4/CUDA 13.2) clearly separated.</div>
+      <div class="logo-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="-432.1 -1021.1 5124.5 1410.2" role="img" aria-label="Perence">
   <title>Perence</title>
   <rect x="-432.1" y="-1021.1" width="5124.5" height="1410.2" rx="705.1" fill="#141414"/>
   <g transform="translate(-83.28 -848.98) scale(2.082)" fill="#ffffff"><path d="M80 135H322Q331 135 329 144L319 184Q317 190 311 190H108Q94 192 97 207L124 330Q129 352 152 352H293Q312 352 317 333L370 100Q376 73 405 73H465Q474 73 472 82L464 120Q462 128 453 128H433Q418 128 414 143L361 372Q352 408 318 408H115Q85 408 78 378L40 192C33 160 50 135 80 135Z"/><rect x="200" y="404" width="36" height="28" rx="3"/><rect x="168" y="428" width="105" height="11" rx="5.5"/></g>
   <path transform="translate(774.4 0)" fill="#ffffff" d="M67 0V-697H297.2Q415 -697 475.1 -646.7Q535.2 -596.4 535.2 -495.2Q535.2 -394 474.3 -341Q413.4 -288 297.2 -288H195.4V0H67ZM195.4 -403.2H284Q341.6 -403.2 373.7 -423.4Q405.8 -443.6 405.8 -493.6Q405.8 -542 375.3 -561.7Q344.8 -581.4 284 -581.4H195.4V-403.2ZM797.2 9.8Q733.2 9.8 687 -10.9Q640.8 -31.6 611.4 -67.5Q582 -103.4 568.1 -148.9Q554.2 -194.4 554.2 -243.6Q554.2 -291.6 567.9 -337.8Q581.6 -384 609.7 -421.2Q637.8 -458.4 682.5 -480.6Q727.2 -502.8 789.2 -502.8Q846.8 -502.8 889.8 -483.3Q932.8 -463.8 961.1 -429.2Q989.4 -394.6 1003.6 -349Q1017.8 -303.4 1017.8 -251.2Q1017.8 -243.6 1017.3 -231.2Q1016.8 -218.8 1014.8 -204.8H678.4Q683.2 -152 717.7 -125.2Q752.2 -98.4 803.6 -98.4Q842.4 -98.4 878 -111.5Q913.6 -124.6 941.6 -150.2L1003.6 -65.8Q969.4 -38.6 938.2 -21.9Q907 -5.2 873.5 2.3Q840 9.8 797.2 9.8ZM895.4 -267Q897.4 -275 898.5 -283Q899.6 -291 899.6 -298.4Q899.6 -319.4 892 -337.7Q884.4 -356 870.3 -369.8Q856.2 -383.6 836.4 -391.5Q816.6 -399.4 791.8 -399.4Q754.8 -399.4 730.1 -384.2Q705.4 -369 692.6 -345.6Q679.8 -322.2 676.8 -296.6H936.6L895.4 -267ZM1098.2 0V-493H1223.4V-359.2L1203.8 -357.2Q1207.2 -400 1230.1 -432.8Q1253 -465.6 1286.7 -484.2Q1320.4 -502.8 1355 -502.8Q1379.8 -502.8 1402.3 -496.3Q1424.8 -489.8 1449.2 -474.8L1389.2 -362.8Q1378.4 -369.4 1361 -374.3Q1343.6 -379.2 1326.8 -379.2Q1307 -379.2 1288.3 -372Q1269.6 -364.8 1255.1 -349.7Q1240.6 -334.6 1232.4 -310.4Q1227.8 -296.4 1225.3 -274.5Q1222.8 -252.6 1222.8 -211.8V0H1098.2ZM1698.2 9.8Q1634.2 9.8 1588 -10.9Q1541.8 -31.6 1512.4 -67.5Q1483 -103.4 1469.1 -148.9Q1455.2 -194.4 1455.2 -243.6Q1455.2 -291.6 1468.9 -337.8Q1482.6 -384 1510.7 -421.2Q1538.8 -458.4 1583.5 -480.6Q1628.2 -502.8 1690.2 -502.8Q1747.8 -502.8 1790.8 -483.3Q1833.8 -463.8 1862.1 -429.2Q1890.4 -394.6 1904.6 -349Q1918.8 -303.4 1918.8 -251.2Q1918.8 -243.6 1918.3 -231.2Q1917.8 -218.8 1915.8 -204.8H1579.4Q1584.2 -152 1618.7 -125.2Q1653.2 -98.4 1704.6 -98.4Q1743.4 -98.4 1779 -111.5Q1814.6 -124.6 1842.6 -150.2L1904.6 -65.8Q1870.4 -38.6 1839.2 -21.9Q1808 -5.2 1774.5 2.3Q1741 9.8 1698.2 9.8ZM1796.4 -267Q1798.4 -275 1799.5 -283Q1800.6 -291 1800.6 -298.4Q1800.6 -319.4 1793 -337.7Q1785.4 -356 1771.3 -369.8Q1757.2 -383.6 1737.4 -391.5Q1717.6 -399.4 1692.8 -399.4Q1655.8 -399.4 1631.1 -384.2Q1606.4 -369 1593.6 -345.6Q1580.8 -322.2 1577.8 -296.6H1837.6L1796.4 -267ZM1999.2 0V-493H2123.8V-381.4L2103.8 -378.6Q2116.6 -423.8 2141.8 -450.9Q2167 -478 2200.1 -490.4Q2233.2 -502.8 2268.2 -502.8Q2352.2 -502.8 2399.4 -455.3Q2446.6 -407.8 2446.6 -322V0H2322V-276Q2322 -337.8 2299.9 -366.4Q2277.8 -395 2230.8 -395Q2195.2 -395 2171.5 -378.4Q2147.8 -361.8 2135.8 -326.7Q2123.8 -291.6 2123.8 -236.4V0H1999.2ZM2760.2 9.8Q2700.4 9.8 2655.5 -11.4Q2610.6 -32.6 2580.4 -69Q2550.2 -105.4 2535.2 -151.4Q2520.2 -197.4 2520.2 -247Q2520.2 -296.2 2535.2 -342.2Q2550.2 -388.2 2580.4 -424.3Q2610.6 -460.4 2655.5 -481.6Q2700.4 -502.8 2760.2 -502.8Q2835 -502.8 2890.2 -467Q2945.4 -431.2 2972.2 -357.6L2863.6 -314.8Q2852 -350.2 2827.3 -372.6Q2802.6 -395 2760.2 -395Q2719.6 -395 2693.9 -373.5Q2668.2 -352 2656.3 -318.2Q2644.4 -284.4 2644.4 -247Q2644.4 -209.6 2656.3 -175.3Q2668.2 -141 2693.9 -119.7Q2719.6 -98.4 2760.2 -98.4Q2802.6 -98.4 2827.3 -120.6Q2852 -142.8 2863.6 -178.6L2972.2 -135.8Q2945.4 -62.2 2890.2 -26.2Q2835 9.8 2760.2 9.8ZM3265.2 9.8Q3201.2 9.8 3155 -10.9Q3108.8 -31.6 3079.4 -67.5Q3050 -103.4 3036.1 -148.9Q3022.2 -194.4 3022.2 -243.6Q3022.2 -291.6 3035.9 -337.8Q3049.6 -384 3077.7 -421.2Q3105.8 -458.4 3150.5 -480.6Q3195.2 -502.8 3257.2 -502.8Q3314.8 -502.8 3357.8 -483.3Q3400.8 -463.8 3429.1 -429.2Q3457.4 -394.6 3471.6 -349Q3485.8 -303.4 3485.8 -251.2Q3485.8 -243.6 3485.3 -231.2Q3484.8 -218.8 3482.8 -204.8H3146.4Q3151.2 -152 3185.7 -125.2Q3220.2 -98.4 3271.6 -98.4Q3310.4 -98.4 3346 -111.5Q3381.6 -124.6 3409.6 -150.2L3471.6 -65.8Q3437.4 -38.6 3406.2 -21.9Q3375 -5.2 3341.5 2.3Q3308 9.8 3265.2 9.8ZM3363.4 -267Q3365.4 -275 3366.5 -283Q3367.6 -291 3367.6 -298.4Q3367.6 -319.4 3360 -337.7Q3352.4 -356 3338.3 -369.8Q3324.2 -383.6 3304.4 -391.5Q3284.6 -399.4 3259.8 -399.4Q3222.8 -399.4 3198.1 -384.2Q3173.4 -369 3160.6 -345.6Q3147.8 -322.2 3144.8 -296.6H3404.6L3363.4 -267Z"/>
 </svg></div>
+    </div>
   </div>
 </div>
 </body>

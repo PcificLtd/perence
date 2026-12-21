@@ -7,6 +7,7 @@ pub mod loadgen;
 pub mod metrics;
 pub mod parity;
 pub mod report;
+pub mod sectors;
 pub mod telemetry;
 pub mod validators;
 pub mod workloads;

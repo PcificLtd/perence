@@ -1,5 +1,3 @@
-/// Lower process scheduling priority and pin to the last efficiency CPU core on Linux
-/// so the telemetry probe never interferes with inference worker P-cores.
 pub fn apply_low_overhead_affinity() {
     #[cfg(target_os = "linux")]
     unsafe {

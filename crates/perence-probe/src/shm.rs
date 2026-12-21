@@ -2,11 +2,12 @@ use crate::protocol::ShmEngineMetrics;
 use anyhow::{Result, bail};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 pub const SHM_SIZE: usize = 4096;
-pub const SHM_MAGIC: u64 = 0x5045_5245_4E43_4531; // "PERENCE1"
+pub const SHM_MAGIC: u64 = 0x5045_5245_4E43_4531;
 pub const SHM_VERSION_V1: u32 = 1;
 pub const SHM_VERSION: u32 = 2;
 const SHM_V1_HEADER_SIZE: usize = 552;
@@ -53,7 +54,7 @@ const _: () = assert!(std::mem::size_of::<ShmRawHeader>() == 624);
 const _: () = assert!(std::mem::size_of::<ShmRawHeader>() <= SHM_SIZE);
 
 pub struct ShmTelemetryWriter {
-    path: PathBuf,
+    file: Mutex<File>,
     seq: AtomicU64,
 }
 
@@ -70,19 +71,13 @@ impl ShmTelemetryWriter {
         f.write_all(&zeros)?;
         f.flush()?;
         Ok(Self {
-            path: path.to_path_buf(),
+            file: Mutex::new(f),
             seq: AtomicU64::new(0),
         })
     }
 
     pub fn write(&self, metrics: &ShmEngineMetrics) -> Result<()> {
-        let mut buf = [0u8; SHM_SIZE];
         let next_even = self.seq.fetch_add(2, Ordering::SeqCst) + 2;
-
-        let mut f = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        f.seek(SeekFrom::Start(16))?;
-        f.write_all(&(next_even - 1).to_le_bytes())?;
-        fence(Ordering::Release);
 
         let mut hdr = ShmRawHeader {
             magic: SHM_MAGIC,
@@ -130,23 +125,40 @@ impl ShmTelemetryWriter {
         copy_cstr(&mut hdr.active_kernel, &metrics.active_kernel);
         copy_cstr(&mut hdr.cuda_graph_break_reason, &metrics.cuda_graph_break_reason);
 
-        // SAFETY: ShmRawHeader is #[repr(C)], plain bytes, <= SHM_SIZE.
         let raw_bytes = unsafe {
             std::slice::from_raw_parts(
                 (&hdr as *const ShmRawHeader).cast::<u8>(),
                 std::mem::size_of::<ShmRawHeader>(),
             )
         };
-        buf[..raw_bytes.len()].copy_from_slice(raw_bytes);
 
-        f.seek(SeekFrom::Start(0))?;
-        f.write_all(&buf)?;
-        f.flush()?;
+        let mut f = self
+            .file
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SHM writer lock poisoned"))?;
+        write_at_offset(&mut f, 16, &(next_even - 1).to_le_bytes())?;
+        fence(Ordering::Release);
+        write_at_offset(&mut f, 0, raw_bytes)?;
         Ok(())
     }
 }
 
-/// Lock-free, zero-blocking reader for the 4 KiB SHM drop box.
+fn write_at_offset(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_at(bytes, offset)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
 pub fn read_shm_telemetry(path: &Path) -> Result<Option<ShmEngineMetrics>> {
     if !path.exists() {
         return Ok(None);
@@ -180,7 +192,6 @@ pub fn read_shm_telemetry(path: &Path) -> Result<Option<ShmEngineMetrics>> {
             continue;
         }
 
-        // SAFETY: Reading aligned copy of ShmRawHeader from zero-initialized 4 KiB buffer.
         let hdr: ShmRawHeader =
             unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<ShmRawHeader>()) };
         if hdr.magic != SHM_MAGIC
@@ -248,35 +259,33 @@ mod tests {
 
     #[test]
     fn shm_raw_header_has_zero_implicit_padding() {
-        // Every byte from offset 0 through size_of::<ShmRawHeader>() must belong to an
-        // explicitly initialized field so casting to &[u8] cannot read uninitialized padding.
-        let sum_of_fields = std::mem::size_of::<u64>() // magic
-            + std::mem::size_of::<u32>() // version
-            + std::mem::size_of::<u32>() // active_batch
-            + std::mem::size_of::<AtomicU64>() // seqlock
-            + std::mem::size_of::<u64>() // timestamp_ns
-            + std::mem::size_of::<u64>() // l2_pinned_bytes
-            + std::mem::size_of::<u32>() // kv_used_pages
-            + std::mem::size_of::<u32>() // kv_total_pages
-            + std::mem::size_of::<f64>() // prefix_hit_pct
-            + std::mem::size_of::<f64>() // gdn_slab_mib
-            + std::mem::size_of::<f64>() // spec_slab_mib
-            + std::mem::size_of::<u32>() // num_layers
-            + std::mem::size_of::<u32>() // num_hist
+        let sum_of_fields = std::mem::size_of::<u64>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<AtomicU64>()
+            + std::mem::size_of::<u64>()
+            + std::mem::size_of::<u64>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<f64>()
+            + std::mem::size_of::<f64>()
+            + std::mem::size_of::<f64>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u32>()
             + std::mem::size_of::<[f32; MAX_LAYERS]>()
             + std::mem::size_of::<[u32; MAX_HIST]>()
-            + 32 // engine
-            + 64 // model
-            + 64 // l2_owner
-            + std::mem::size_of::<u32>() // decode_sms
-            + std::mem::size_of::<u32>() // prefill_sms
-            + std::mem::size_of::<f64>() // host_kv_swap_mib
-            + std::mem::size_of::<f32>() * 4 // decode/prefill step_ms & tok_per_s
-            + std::mem::size_of::<u32>() // prefill_tokens_in_flight
-            + 48 // active_kernel
-            + std::mem::size_of::<[u8; 4]>() // explicit _pad_tail
-            + std::mem::size_of::<u64>() * 3 // cuda_graph_{hits,breaks,recaptures}
-            + 48; // cuda_graph_break_reason
+            + 32
+            + 64
+            + 64
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<f64>()
+            + std::mem::size_of::<f32>() * 4
+            + std::mem::size_of::<u32>()
+            + 48
+            + std::mem::size_of::<[u8; 4]>()
+            + std::mem::size_of::<u64>() * 3
+            + 48;
         assert_eq!(std::mem::size_of::<ShmRawHeader>(), sum_of_fields);
         assert_eq!(
             std::mem::offset_of!(ShmRawHeader, _pad_tail) + 4,
@@ -332,7 +341,6 @@ mod tests {
         assert_eq!(loaded_v2.cuda_graph_recaptures, 5);
         assert_eq!(loaded_v2.cuda_graph_break_reason, "masked_verify");
 
-        // Downgrade version field at bytes 8..12 to v1 and confirm reader zeros v2 fields safely.
         let mut raw = std::fs::read(&path).unwrap();
         raw[8..12].copy_from_slice(&SHM_VERSION_V1.to_le_bytes());
         std::fs::write(&path, &raw).unwrap();
@@ -342,6 +350,62 @@ mod tests {
         assert_eq!(loaded_v1.cuda_graph_breaks, 0);
         assert_eq!(loaded_v1.cuda_graph_recaptures, 0);
         assert!(loaded_v1.cuda_graph_break_reason.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shm_writer_updates_only_header_bytes_preserving_4k_abi_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "perence_shm_partial_write_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("partial.shm");
+        let writer = ShmTelemetryWriter::create(&path).unwrap();
+
+        let mut raw = std::fs::read(&path).unwrap();
+        assert_eq!(raw.len(), SHM_SIZE);
+        raw[SHM_SIZE - 1] = 0xA5;
+        std::fs::write(&path, &raw).unwrap();
+
+        let m = ShmEngineMetrics {
+            engine: "perence-probe-test".into(),
+            model: "Qwen4-35B-A3B-NVFP4".into(),
+            timestamp_ns: 77,
+            l2_pinned_bytes: 0,
+            l2_owner: "Unpinned".into(),
+            kv_used_pages: 1,
+            kv_total_pages: 10,
+            prefix_hit_pct: 10.0,
+            gdn_slab_mib: 32.0,
+            spec_slab_mib: 10.0,
+            active_batch: 1,
+            layer_timings_ms: vec![0.1; 2],
+            dflash_accept_hist: vec![1],
+            decode_sms: 48,
+            prefill_sms: 0,
+            host_kv_swap_mib: 0.0,
+            decode_step_ms: 1.0,
+            prefill_step_ms: 2.0,
+            prefill_tok_per_s: 100.0,
+            decode_tok_per_s: 100.0,
+            prefill_tokens_in_flight: 0,
+            active_kernel: "idle".into(),
+            cuda_graph_hits: 1,
+            cuda_graph_breaks: 0,
+            cuda_graph_recaptures: 0,
+            cuda_graph_break_reason: String::new(),
+        };
+        writer.write(&m).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), SHM_SIZE);
+        assert_eq!(
+            after[SHM_SIZE - 1],
+            0xA5,
+            "write() must not rewrite 3,472 trailing padding bytes"
+        );
+        let read_back = read_shm_telemetry(&path).unwrap().unwrap();
+        assert_eq!(read_back.engine, "perence-probe-test");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

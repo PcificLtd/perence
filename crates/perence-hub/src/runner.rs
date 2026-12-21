@@ -15,11 +15,6 @@ pub struct RunnerConfig {
     pub command: Vec<String>,
 }
 
-/// Detect phase markers in benchmark output lines:
-/// - `=== TTFT 40K ===`
-/// - `[PHASE] C=16`
-/// - `PHASE: Decode 40K`
-/// - `## Warmup`
 pub fn detect_phase_marker(line: &str) -> Option<String> {
     let t = line.trim();
     if let Some(rest) = t.strip_prefix("===").and_then(|s| s.strip_suffix("===")) {
@@ -46,7 +41,6 @@ pub fn detect_phase_marker(line: &str) -> Option<String> {
             return Some(name.to_string());
         }
     }
-    // Stage 3 / benchmark section headers like `[1/9] TTFT ladder` or `--- [7/9] Cancellations ---`
     let stripped_dashes = t
         .strip_prefix("---")
         .and_then(|s| s.strip_suffix("---"))
@@ -65,10 +59,6 @@ pub fn detect_phase_marker(line: &str) -> Option<String> {
     None
 }
 
-/// Extract numeric metrics from:
-/// - `PERENCE_METRICS_JSON:{...}` or a standalone JSON object
-/// - `basalt-bench` summary table rows (`| pp16384 | 32009 ± 12 | ...`, `| tg conv | 558 ± 7 | ...`)
-/// - `stage3_h2h_suite.py` concurrency lines (`C=16: median 1307.6 tok/s ...`)
 pub fn extract_metrics_from_line(line: &str) -> Option<BTreeMap<String, f64>> {
     let t = line.trim();
     if let Some(rest) = t.strip_prefix("PERENCE_METRICS_JSON:") {

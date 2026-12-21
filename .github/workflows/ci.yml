@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting (advisory until pre-existing drift is formatted)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Check workspace builds
+        run: cargo check --workspace --all-targets
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+      - name: Run clippy with warnings denied
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run static watchdog checks
+        run: python3 scripts/test_watchdog_static.py

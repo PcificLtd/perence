@@ -1,6 +1,6 @@
 use crate::protocol::{GpuMetrics, GpuProcessInfo};
 use libloading::{Library, Symbol};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::process::Command;
 
@@ -9,7 +9,6 @@ const NVML_ERROR_INSUFFICIENT_SIZE: c_int = 7;
 const NVML_CLOCK_GRAPHICS: c_uint = 0;
 const NVML_TEMPERATURE_GPU: c_uint = 0;
 
-/// Decode NVML clock event / throttle reason bitmask into human-readable tags.
 pub fn decode_throttle_reasons(mask: u64) -> Vec<String> {
     if mask == 0 {
         return vec!["None".to_string()];
@@ -76,6 +75,26 @@ type FnGetHandle = unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int;
 type FnGetName = unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int;
 type FnGetDriver = unsafe extern "C" fn(*mut c_char, c_uint) -> c_int;
 type FnGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> c_int;
+#[repr(C)]
+struct FanSpeedInfo {
+    version: c_uint,
+    fan: c_uint,
+    speed: c_uint,
+}
+
+type FnGetFanRpm = unsafe extern "C" fn(*mut c_void, *mut FanSpeedInfo) -> c_int;
+
+fn fan_rpm(device: *mut c_void, read: Option<FnGetFanRpm>, fan: u32) -> Option<u32> {
+    let query = read?;
+    let mut info = FanSpeedInfo {
+        version: (1 << 24) | size_of::<FanSpeedInfo>() as u32,
+        fan,
+        speed: 0,
+    };
+    (unsafe { query(device, &mut info) } == NVML_SUCCESS).then_some(info.speed)
+}
+
+type FnGetPcie = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type FnGetClock = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
 type FnGetPower = unsafe extern "C" fn(*mut c_void, *mut c_uint) -> c_int;
 type FnGetTemp = unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int;
@@ -83,11 +102,24 @@ type FnGetReasons = unsafe extern "C" fn(*mut c_void, *mut u64) -> c_int;
 type FnGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int;
 type FnGetProcs = unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfoV2) -> c_int;
 
+fn pcie_rates(device: *mut c_void, read: Option<FnGetPcie>) -> (Option<u32>, Option<u32>) {
+    const TX: c_uint = 0;
+    const RX: c_uint = 1;
+    let sample = |kind| {
+        let mut value = 0;
+        let query = read?;
+        (unsafe { query(device, kind, &mut value) } == NVML_SUCCESS).then_some(value)
+    };
+    (sample(RX), sample(TX))
+}
+
 pub struct NvmlBackend {
     _lib: Library,
     device: *mut c_void,
     fn_shutdown: Option<FnShutdown>,
     fn_util: Option<FnGetUtil>,
+    fn_fan: Option<FnGetFanRpm>,
+    fn_pcie: Option<FnGetPcie>,
     fn_clock: Option<FnGetClock>,
     fn_max_clock: Option<FnGetClock>,
     fn_power: Option<FnGetPower>,
@@ -101,20 +133,17 @@ pub struct NvmlBackend {
     static_info: NvmlStaticInfo,
 }
 
-// SAFETY: NVML device handle and function pointers are safe to query from a single owner moved across threads.
 unsafe impl Send for NvmlBackend {}
 
 impl Drop for NvmlBackend {
     fn drop(&mut self) {
         if let Some(shutdown) = self.fn_shutdown {
-            // SAFETY: library is still loaded while self._lib is alive.
             let _ = unsafe { shutdown() };
         }
     }
 }
 
 impl NvmlBackend {
-    /// Dynamically load libnvidia-ml.so.1 without creating any CUDA context (0 MiB GPU memory).
     pub fn try_load() -> Option<Self> {
         const CANDIDATES: &[&str] = &[
             "libnvidia-ml.so.1",
@@ -126,7 +155,6 @@ impl NvmlBackend {
 
         let mut loaded = None;
         for path in CANDIDATES {
-            // SAFETY: Loading standard system NVML shared library.
             if let Ok(lib) = unsafe { Library::new(path) } {
                 loaded = Some(lib);
                 break;
@@ -203,6 +231,14 @@ impl NvmlBackend {
                 .get::<FnGetUtil>(b"nvmlDeviceGetUtilizationRates\0")
                 .ok()
                 .map(|s| *s);
+            let fn_fan = lib
+                .get::<FnGetFanRpm>(b"nvmlDeviceGetFanSpeedRPM\0")
+                .ok()
+                .map(|s| *s);
+            let fn_pcie = lib
+                .get::<FnGetPcie>(b"nvmlDeviceGetPcieThroughput\0")
+                .ok()
+                .map(|s| *s);
             let fn_clock = lib
                 .get::<FnGetClock>(b"nvmlDeviceGetClockInfo\0")
                 .ok()
@@ -266,6 +302,8 @@ impl NvmlBackend {
                 device,
                 fn_shutdown,
                 fn_util,
+                fn_fan,
+                fn_pcie,
                 fn_clock,
                 fn_max_clock,
                 fn_power,
@@ -298,7 +336,6 @@ impl NvmlBackend {
     ) -> GpuMetrics {
         let mut util = NvmlUtilization::default();
         if let Some(f) = self.fn_util {
-            // SAFETY: valid device handle and out pointer.
             let _ = unsafe { f(self.device, &mut util) };
         }
 
@@ -361,7 +398,9 @@ impl NvmlBackend {
                 rc = unsafe { f(self.device, &mut cap, buf.as_mut_ptr()) };
             }
             if rc == NVML_SUCCESS {
+                let mut active_pids = Vec::with_capacity(cap as usize);
                 for p in buf.iter().take(cap as usize) {
+                    active_pids.push(p.pid);
                     let proc_name = crate::sysfs::read_proc_name(p.pid)
                         .unwrap_or_else(|| format!("pid-{}", p.pid));
                     let counters = crate::sysfs::read_proc_pid_counters(p.pid);
@@ -386,6 +425,7 @@ impl NvmlBackend {
                         delta_major_faults: delta_major,
                     });
                 }
+                prune_stale_majflt(prev_majflt, &active_pids);
             }
             *cached_procs = processes.clone();
             processes
@@ -393,8 +433,13 @@ impl NvmlBackend {
             clone_cached_processes_zero_deltas(cached_procs)
         };
 
+        let (pcie_rx_kb_s, pcie_tx_kb_s) = pcie_rates(self.device, self.fn_pcie);
         GpuMetrics {
             available: true,
+            pcie_rx_kb_s,
+            pcie_tx_kb_s,
+            gpm: None,
+            fan_rpm: [0, 1].map(|fan| fan_rpm(self.device, self.fn_fan, fan)),
             sm_util_pct: util.gpu as f64,
             mem_ctrl_util_pct: util.memory as f64,
             clock_mhz,
@@ -411,8 +456,11 @@ impl NvmlBackend {
     }
 }
 
-/// Clones cached GPU process metrics while zeroing interval fault deltas so
-/// non-refresh frames do not replay stale major-fault alerts.
+pub fn prune_stale_majflt(prev_majflt: &mut HashMap<u32, u64>, active_pids: &[u32]) {
+    let active: HashSet<u32> = active_pids.iter().copied().collect();
+    prev_majflt.retain(|pid, _| active.contains(pid));
+}
+
 pub fn clone_cached_processes_zero_deltas(cached: &[GpuProcessInfo]) -> Vec<GpuProcessInfo> {
     cached
         .iter()
@@ -424,7 +472,6 @@ pub fn clone_cached_processes_zero_deltas(cached: &[GpuProcessInfo]) -> Vec<GpuP
         .collect()
 }
 
-/// Optional fallback if NVML shared library cannot be loaded but `nvidia-smi` exists.
 pub fn sample_nvidia_smi_fallback() -> Option<GpuMetrics> {
     let out = Command::new("nvidia-smi")
         .args([
@@ -456,6 +503,10 @@ pub fn sample_nvidia_smi_fallback() -> Option<GpuMetrics> {
         temp_c: parts[6].parse().unwrap_or(0.0),
         throttle_mask: mask,
         throttle_reasons: decode_throttle_reasons(mask),
+        pcie_rx_kb_s: None,
+        pcie_tx_kb_s: None,
+        gpm: None,
+        fan_rpm: [None; 2],
         vram_used_bytes: None,
         vram_total_bytes: None,
         processes: Vec::new(),
@@ -474,8 +525,50 @@ pub fn empty_gpu_metrics() -> GpuMetrics {
         temp_c: 0.0,
         throttle_mask: 0,
         throttle_reasons: vec!["None".to_string()],
+        pcie_rx_kb_s: None,
+        pcie_tx_kb_s: None,
+        gpm: None,
+        fan_rpm: [None; 2],
         vram_used_bytes: None,
         vram_total_bytes: None,
         processes: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tachometers_distinguish_stopped_missing_and_turning_fans() {
+        unsafe extern "C" fn read(_: *mut c_void, info: *mut FanSpeedInfo) -> c_int {
+            let info = unsafe { &mut *info };
+            if info.version != 0x0100000c || info.fan > 1 {
+                return 2;
+            }
+            info.speed = info.fan * 1280;
+            NVML_SUCCESS
+        }
+        let device = std::ptr::null_mut();
+        assert_eq!(fan_rpm(device, Some(read), 0), Some(0));
+        assert_eq!(fan_rpm(device, Some(read), 1), Some(1280));
+        assert_eq!(fan_rpm(device, Some(read), 2), None);
+        assert_eq!(fan_rpm(device, None, 0), None);
+    }
+
+    #[test]
+    fn link_rates_keep_receive_and_transmit_separate_from_missing_data() {
+        unsafe extern "C" fn counter(_: *mut c_void, kind: c_uint, out: *mut c_uint) -> c_int {
+            unsafe { *out = if kind == 0 { 0 } else { 321 } };
+            NVML_SUCCESS
+        }
+        let device = std::ptr::null_mut();
+        assert_eq!(pcie_rates(device, Some(counter)), (Some(321), Some(0)));
+        assert_eq!(pcie_rates(device, None), (None, None));
+        let mut old = serde_json::to_value(empty_gpu_metrics()).unwrap();
+        old.as_object_mut().unwrap().remove("pcie_rx_kb_s");
+        old.as_object_mut().unwrap().remove("pcie_tx_kb_s");
+        let gpu: GpuMetrics = serde_json::from_value(old).unwrap();
+        assert_eq!(gpu.pcie_rx_kb_s, None);
     }
 }

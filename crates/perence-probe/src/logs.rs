@@ -131,7 +131,6 @@ impl LogTailer {
         Self { files }
     }
 
-    /// Initialize existing files to EOF so live tailing only streams new lines.
     pub fn seek_to_end(&mut self) {
         for wf in &mut self.files {
             if let Ok(meta) = std::fs::metadata(&wf.path) {

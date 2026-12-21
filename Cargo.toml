@@ -53,3 +53,6 @@ qwen4-model = { path = "crates/qwen4-model" }
 
 [profile.release]
 lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

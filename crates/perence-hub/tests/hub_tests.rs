@@ -15,6 +15,10 @@ fn make_frame(node_id: &str, seq: u64, temp_c: f64, power_w: f64, reasons: Vec<&
         seq,
         gpu: GpuMetrics {
             available: true,
+            pcie_rx_kb_s: Some(12000),
+            pcie_tx_kb_s: Some(1300),
+            gpm: None,
+            fan_rpm: [None; 2],
             sm_util_pct: 82.0,
             mem_ctrl_util_pct: 64.0,
             clock_mhz: 2650,
@@ -115,7 +119,6 @@ fn run_lifecycle_persistence_replay_and_ab_compare() {
         },
     });
 
-    // Run A (baseline)
     let run_a = store.start_run(
         "baseline".into(),
         "perence".into(),
@@ -135,7 +138,6 @@ fn run_lifecycle_persistence_replay_and_ab_compare() {
     assert_eq!(done_a.hardware.samples, 2);
     assert_eq!(done_a.hardware.throttle_frames, 1);
 
-    // Run B (candidate)
     let run_b = store.start_run(
         "candidate".into(),
         "perence".into(),
@@ -151,7 +153,6 @@ fn run_lifecycle_persistence_replay_and_ab_compare() {
         .complete_run(&run_b.id, "completed".into(), mb, None)
         .unwrap();
 
-    // Reload from disk in a brand-new HubStore instance to verify DVR replay persistence
     let reloaded = HubStore::new(dir.path().to_path_buf()).unwrap();
     let replay_a = reloaded.load_replay(&run_a.id).unwrap();
     assert_eq!(replay_a.frames.len(), 2);
@@ -195,13 +196,11 @@ async fn live_ws_and_benchmark_runner_end_to_end() {
         let _ = axum::serve(listener, app).await;
     });
 
-    // Connect a WS client to /ws/live and verify Bootstrap message arrives
     let (mut ws, _) = connect_async(format!("ws://{addr}/ws/live")).await.unwrap();
     let first = ws.next().await.unwrap().unwrap();
     let boot: HubEvent = serde_json::from_str(first.to_text().unwrap()).unwrap();
     assert!(matches!(boot, HubEvent::Bootstrap { .. }));
 
-    // Run a shell command via run_benchmark_command that emits phases, logs, and JSON metrics
     let exit_code = run_benchmark_command(RunnerConfig {
         hub_url: format!("http://{addr}"),
         name: "e2e-cli-check".into(),
@@ -253,7 +252,7 @@ fn ingest_log_returns_globally_unique_hub_assigned_ids() {
         raw: "INFO server first".into(),
     };
     let probe_entry_b = LogEntry {
-        id: 1, // Simulates probe restart or second probe reusing local ID 1
+        id: 1,
         ts_ms: 2000,
         node_id: "spark-node-1".into(),
         source: "engine".into(),
@@ -339,7 +338,6 @@ async fn discover_endpoint_and_first_party_benchmark_parsers_work() {
     use std::sync::Arc;
     use tokio::sync::{Mutex, RwLock, broadcast};
 
-    // First-party benchmark phase & metric parsers
     assert_eq!(
         detect_phase_marker("[1/9] TTFT ladder (300..40K)"),
         Some("1/9 TTFT ladder (300..40K)".to_string())
@@ -365,7 +363,6 @@ async fn discover_endpoint_and_first_party_benchmark_parsers_work() {
         .expect("stage3 concurrency line");
     assert_eq!(stage3_c.get("c16_tps"), Some(&1307.6));
 
-    // /api/discover returns default GPU node and ready-to-run hookup hints
     let dir = tempdir().unwrap();
     let mut store_inner = HubStore::new(dir.path().to_path_buf()).unwrap();
     store_inner.upsert_node(NodeSpec {
@@ -394,4 +391,49 @@ async fn discover_endpoint_and_first_party_benchmark_parsers_work() {
     assert!(disc["nodes"].as_array().unwrap().len() == 1);
 
     server.abort();
+}
+
+#[test]
+fn forwards_optional_memory_throughput_without_estimating_from_busy_time() {
+    let frame = make_frame("memory", 1, 44.0, 110.0, vec![]);
+    let mut wire = serde_json::to_value(frame).unwrap();
+    assert!(wire["gpu"]["gpm"].is_null());
+    wire["gpu"]["gpm"] = serde_json::json!({
+        "sm_active_pct": 60.0, "sm_occupancy_pct": 50.0, "tensor_util_pct": 10.0,
+        "dram_bw_util_pct": 40.0, "dram_bw_gbps": 671.25
+    });
+    let parsed: TelemetryFrame = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(parsed).unwrap()["gpu"]["gpm"],
+        wire["gpu"]["gpm"]
+    );
+}
+
+#[test]
+fn append_run_log_rejects_unknown_run_id_without_mutating_global_logs_or_alerts() {
+    let dir = tempdir().unwrap();
+    let mut store = HubStore::new(dir.path().to_path_buf()).unwrap();
+    let err = store.append_run_log(
+        "missing-run",
+        LogEntry {
+            id: 0,
+            ts_ms: 1_700_000_000_000,
+            node_id: "node-1".into(),
+            source: "bench".into(),
+            component: "engine".into(),
+            level: "ERROR".into(),
+            message: "CUDA out of memory".into(),
+            fields: BTreeMap::new(),
+            raw: "ERROR CUDA out of memory".into(),
+        },
+    );
+    assert!(err.is_err());
+    assert!(
+        store.recent_logs(10).is_empty(),
+        "unknown run_id must not pollute global logs"
+    );
+    assert!(
+        store.recent_alerts(10).is_empty(),
+        "unknown run_id must not pollute global alerts"
+    );
 }

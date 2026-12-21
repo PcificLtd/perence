@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Static hardware topology emitted by a probe on handshake.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct NodeTopology {
     pub node_id: String,
@@ -27,10 +26,15 @@ pub struct NodeTopology {
     pub probe_version: String,
 }
 
-/// Real-time GPU telemetry sampled via NVML (0 MiB GPU context) or OS backend.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GpuMetrics {
     pub available: bool,
+    pub pcie_rx_kb_s: Option<u32>,
+    pub pcie_tx_kb_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpm: Option<GpmMetrics>,
+    #[serde(default)]
+    pub fan_rpm: [Option<u32>; 2],
     pub sm_util_pct: f64,
     pub mem_ctrl_util_pct: f64,
     pub clock_mhz: u32,
@@ -45,7 +49,15 @@ pub struct GpuMetrics {
     pub processes: Vec<GpuProcessInfo>,
 }
 
-/// Active GPU compute process with host scheduling & fault counters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GpmMetrics {
+    pub sm_active_pct: f64,
+    pub sm_occupancy_pct: f64,
+    pub tensor_util_pct: f64,
+    pub dram_bw_util_pct: f64,
+    pub dram_bw_gbps: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GpuProcessInfo {
     pub pid: u32,
@@ -58,7 +70,6 @@ pub struct GpuProcessInfo {
     pub delta_major_faults: u64,
 }
 
-/// Host or unified memory breakdown.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MemoryMetrics {
     pub total_bytes: u64,
@@ -68,7 +79,6 @@ pub struct MemoryMetrics {
     pub swap_used_bytes: u64,
 }
 
-/// CPU utilization overall and per core.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CpuMetrics {
     pub total_util_pct: f64,
@@ -76,7 +86,6 @@ pub struct CpuMetrics {
     pub core_is_p_core: Vec<bool>,
 }
 
-/// NVMe / primary block device throughput.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiskMetrics {
     pub device: String,
@@ -84,7 +93,6 @@ pub struct DiskMetrics {
     pub write_mb_s: f64,
 }
 
-/// ConnectX-7 RoCE v2 / InfiniBand port telemetry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InterconnectPortMetrics {
     pub name: String,
@@ -97,7 +105,6 @@ pub struct InterconnectPortMetrics {
     pub errors_total: u64,
 }
 
-/// Aggregate interconnect telemetry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct InterconnectMetrics {
     pub ports: Vec<InterconnectPortMetrics>,
@@ -105,7 +112,6 @@ pub struct InterconnectMetrics {
     pub total_rx_gbps: f64,
 }
 
-/// Optional lock-free 4 KiB SHM drop-box telemetry published by an inference engine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShmEngineMetrics {
     pub engine: String,
@@ -149,7 +155,6 @@ pub struct ShmEngineMetrics {
     pub cuda_graph_break_reason: String,
 }
 
-/// Single telemetry frame emitted at 1..10 Hz.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryFrame {
     pub node_id: String,
@@ -163,7 +168,6 @@ pub struct TelemetryFrame {
     pub shm: Option<ShmEngineMetrics>,
 }
 
-/// Structured log entry parsed from watched files or benchmark streams.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LogEntry {
     pub id: u64,
@@ -177,7 +181,6 @@ pub struct LogEntry {
     pub raw: String,
 }
 
-/// Wire messages sent from `perence-probe` to `perence-hub` over `/ws`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProbeMessage {

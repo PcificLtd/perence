@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-const MAX_FRAMES_PER_NODE: usize = 1800; // 6 minutes @ 5 Hz
+const MAX_FRAMES_PER_NODE: usize = 1800;
 const MAX_LOGS_TOTAL: usize = 4000;
 const MAX_ALERTS_TOTAL: usize = 500;
 
@@ -69,7 +69,7 @@ impl HubStore {
         })
     }
 
-    pub fn next_log_id(&mut self) -> u64 {
+    fn next_log_id(&mut self) -> u64 {
         let id = self.next_log_id;
         self.next_log_id += 1;
         id
@@ -263,6 +263,9 @@ impl HubStore {
     }
 
     pub fn append_run_log(&mut self, run_id: &str, mut entry: LogEntry) -> Result<(LogEntry, Option<AlertEvent>)> {
+        if !self.active_runs.contains_key(run_id) {
+            bail!("active run not found: {run_id}");
+        }
         entry.id = self.next_log_id();
         if self.logs.len() >= MAX_LOGS_TOTAL {
             self.logs.pop_front();
@@ -282,8 +285,6 @@ impl HubStore {
             if let Some(a) = &alert {
                 buf.alerts.push(a.clone());
             }
-        } else {
-            bail!("active run not found: {run_id}");
         }
 
         Ok((entry, alert))

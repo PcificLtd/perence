@@ -1006,6 +1006,77 @@ pub enum Command {
         #[arg(long, default_value = "lo")]
         iface: String,
     },
+    SectorPlan {
+        #[arg(long, value_enum, default_value_t = crate::sectors::GpuProfile::Pro6000)]
+        gpu: crate::sectors::GpuProfile,
+        #[arg(long)]
+        max_concurrency: Option<usize>,
+        #[arg(long, value_delimiter = ',')]
+        context_ladder: Option<Vec<usize>>,
+    },
+    Sectors(Box<SectorsCliArgs>),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SectorsCliArgs {
+    #[arg(long, default_value = "http://127.0.0.1:8000")]
+    pub base_url: String,
+    #[arg(long, default_value = "Qwen4-35B-A3B-NVFP4")]
+    pub model: String,
+    #[arg(long)]
+    pub engine_label: Option<String>,
+    #[arg(long, value_enum, default_value_t = crate::sectors::GpuProfile::Pro6000)]
+    pub gpu: crate::sectors::GpuProfile,
+    #[arg(long, default_value = "all")]
+    pub sectors: String,
+    #[arg(long, default_value_t = PUBLIC_SEED)]
+    pub seed: u64,
+    #[arg(long, default_value = "fp8")]
+    pub kv_dtype: String,
+    #[arg(long, default_value = "runs/sectors")]
+    pub out: PathBuf,
+    #[arg(long)]
+    pub weights_file: Option<PathBuf>,
+    #[arg(long)]
+    pub weights_bytes: Option<u64>,
+    #[arg(long)]
+    pub boot_cmd: Option<String>,
+    #[arg(long)]
+    pub warm_boot_cmd: Option<String>,
+    #[arg(long, default_value_t = 90)]
+    pub ready_timeout_secs: u64,
+    #[arg(long)]
+    pub plain_base_url: Option<String>,
+    #[arg(long)]
+    pub plain_json_base_url: Option<String>,
+    #[arg(long, default_value_t = 4096)]
+    pub coding_prefix_tokens: usize,
+    #[arg(long, default_value_t = 8)]
+    pub coding_turns: usize,
+    #[arg(long, default_value_t = 5)]
+    pub c1_runs: usize,
+    #[arg(long)]
+    pub max_concurrency: Option<usize>,
+    #[arg(long, value_delimiter = ',')]
+    pub context_ladder: Option<Vec<usize>>,
+    #[arg(long)]
+    pub active_weight_gb: Option<f64>,
+    #[arg(long, default_value_t = 0)]
+    pub draft_head_bytes: u64,
+    #[arg(long, default_value_t = 4)]
+    pub json_runs: usize,
+    #[arg(long, default_value_t = 3)]
+    pub vision_runs: usize,
+    #[arg(long)]
+    pub no_vision: bool,
+    #[arg(long, default_value_t = 2)]
+    pub decode_peers: usize,
+    #[arg(long, default_value_t = 8192)]
+    pub mixed_prefill_tokens: usize,
+    #[arg(long, default_value_t = 128)]
+    pub max_completion_tokens: u32,
+    #[arg(long, default_value_t = 180)]
+    pub request_timeout_secs: u64,
 }
 
 pub async fn run_cli() -> Result<()> {
@@ -1273,6 +1344,68 @@ pub async fn run_cli() -> Result<()> {
         Command::NetemCleanup { iface } => {
             crate::telemetry::cleanup_netem(&iface)?;
             println!("netem cleanup completed for interface {iface}");
+            Ok(())
+        }
+        Command::SectorPlan {
+            gpu,
+            max_concurrency,
+            context_ladder,
+        } => {
+            let plan = crate::sectors::build_sector_plan(
+                gpu,
+                max_concurrency,
+                context_ladder.as_deref(),
+            );
+            print!("{}", plan.format_table());
+            Ok(())
+        }
+        Command::Sectors(args) => {
+            let sectors = crate::sectors::SectorId::parse_list(&args.sectors)?;
+            let mut cfg =
+                crate::sectors::SectorRunConfig::default_for(args.gpu, &args.base_url, &args.model);
+            if let Some(label) = args.engine_label {
+                cfg.engine_label = label;
+            }
+            cfg.sectors = sectors;
+            cfg.seed = args.seed;
+            cfg.kv_cache_dtype = args.kv_dtype;
+            cfg.out_dir = args.out;
+            cfg.weights_file = args.weights_file;
+            cfg.weights_bytes_override = args.weights_bytes;
+            cfg.boot_cmd = args.boot_cmd;
+            cfg.warm_boot_cmd = args.warm_boot_cmd;
+            cfg.ready_timeout_secs = args.ready_timeout_secs;
+            cfg.plain_base_url = args.plain_base_url;
+            cfg.plain_json_base_url = args.plain_json_base_url;
+            cfg.coding_prefix_tokens = args.coding_prefix_tokens;
+            cfg.coding_turns = args.coding_turns;
+            cfg.c1_runs = args.c1_runs;
+            cfg.max_concurrency = args.max_concurrency;
+            cfg.context_ladder_override = args.context_ladder;
+            if let Some(aw) = args.active_weight_gb {
+                if !aw.is_finite() || aw <= 0.0 {
+                    anyhow::bail!(
+                        "invalid --active-weight-gb '{aw}': must be a finite positive number"
+                    );
+                }
+                cfg.active_weight_gb = aw;
+                cfg.active_weight_gb_source = "cli_override".to_string();
+            }
+            cfg.draft_head_bytes = args.draft_head_bytes;
+            cfg.json_runs = args.json_runs;
+            cfg.vision_runs = args.vision_runs;
+            cfg.include_vision = !args.no_vision;
+            cfg.decode_peers = args.decode_peers;
+            cfg.mixed_prefill_tokens = args.mixed_prefill_tokens;
+            cfg.max_completion_tokens = args.max_completion_tokens;
+            cfg.request_timeout_secs = args.request_timeout_secs;
+            let report = crate::sectors::run_sectors(&cfg).await?;
+            println!(
+                "Sector suite completed: {} (kv_policy={}, allow_4bit_kv={})",
+                cfg.out_dir.join("sectors_report.json").display(),
+                report.kv_cache_policy,
+                report.allow_4bit_kv
+            );
             Ok(())
         }
     }

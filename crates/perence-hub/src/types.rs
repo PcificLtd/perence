@@ -20,11 +20,6 @@ pub enum NodeTransport {
     Local,
 }
 
-/// Parses a `--node` CLI specification into a [`NodeSpec`].
-///
-/// Supported schemes:
-/// - `ID=ws://host:port/ws` or `ID=wss://...`
-/// - `ID=ssh://user@host[:ssh_port][?key=...&ssh_port=...&remote_port=7788]`
 pub fn parse_node_arg(arg: &str) -> Result<NodeSpec> {
     let Some((id, target)) = arg.split_once('=') else {
         bail!(

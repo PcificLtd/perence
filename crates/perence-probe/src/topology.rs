@@ -338,8 +338,6 @@ fn detect_cpu_info() -> (String, u32, u32, u32) {
 
     #[cfg(not(target_os = "macos"))]
     {
-        // Use _SC_NPROCESSORS_ONLN rather than available_parallelism() so pinning to an E-core
-        // never under-reports total machine cores.
         let total = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
         let total = if total > 0 {
             total as u32

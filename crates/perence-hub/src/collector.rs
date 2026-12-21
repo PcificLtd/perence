@@ -179,7 +179,6 @@ async fn run_ws_collector(
     }
 }
 
-/// Builds the `ssh` CLI argument list for a managed local-to-remote probe port forward.
 pub fn build_ssh_tunnel_args(
     user: &str,
     host: &str,
@@ -285,7 +284,6 @@ async fn run_ssh_tunnel_collector(
         };
 
         let ws_url = format!("ws://127.0.0.1:{local_port}/ws");
-        // Wait up to 4 seconds for SSH port-forward to come up
         let mut connected_ws = None;
         for _ in 0..20 {
             if let Ok(Some(status)) = child.try_wait() {

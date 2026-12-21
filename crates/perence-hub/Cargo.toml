@@ -11,7 +11,6 @@ futures-util = "0.3"
 perence-probe = { path = "../perence-probe" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 tokio-tungstenite = "0.26"
 tower-http = { version = "0.6", features = ["fs", "cors"] }

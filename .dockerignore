@@ -1,7 +1,15 @@
 target/
 .git/
+experiments/
+films/
+AutoFA/
+web/**/node_modules/
+deploy/*.tar.gz
 *.q4bin
 *.q4state
+*.mgbin
+*.ncbin
+*.i2bin
 *.safetensors
 scratch/
 .DS_Store

@@ -335,8 +335,6 @@ async fn ws_live_handler(ws: WebSocketUpgrade, State(state): State<HubState>) ->
 async fn handle_live_ws(socket: WebSocket, state: HubState) {
     let (mut sender, mut receiver) = socket.split();
 
-    // Subscribe BEFORE taking the bootstrap snapshot so RunUpdate / Log / Alert
-    // events emitted while capturing or sending Bootstrap can never be lost.
     let mut rx = state.tx.subscribe();
     let (bootstrap, max_boot_log_id, max_boot_alert_id) = {
         let store = state.store.read().await;
